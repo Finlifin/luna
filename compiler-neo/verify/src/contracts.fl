@@ -549,6 +549,7 @@ fn collect(
     depth: u32,
     requirement: bool,
     .bindings: Slice<Binding> = Slice<Binding>.empty(),
+    .choices: ?Slice<Place> = null,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
     let v = BodyExprView<.body = body> { id: id }
@@ -561,10 +562,30 @@ fn collect(
             var scope = Vec<Binding>.new();
             scope.extend_from_slice(bindings);
             projected(body, p, base.as_slice(), id, scope.ref)!;
+            let mark = out.len();
+            var restrict = false;
             for i in p.arms.start_usize()..p.arms.end_usize() {
                 let arm = body.arms_slice()[i].*;
                 continue while not arm.reachable;
-                collect(pool, body, arm.body, out, depth + 1u32, false, .bindings = scope.as_slice())!;
+                if choices is selected? do {
+                    if base.len() == 1usize {
+                        let tag = outcome_cases.arm_tag(body, arm.pattern)!;
+                        continue while outcome_cases.excluded(selected, base.get(0usize).unwrap(), tag);
+                    }
+                }
+                outcome_cases
+                    .alternative(
+                        pool,
+                        body,
+                        arm.body,
+                        out,
+                        depth + 1u32,
+                        mark,
+                        restrict,
+                        .bindings = scope.as_slice(),
+                        .choices = choices,
+                    )!;
+                restrict = choices.is_some();
             }
         },
         .spec_op(.capability { value, required }) if requirement => {

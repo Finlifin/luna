@@ -1528,3 +1528,31 @@ test observing_a_match_for_a_view_does_not_grant_payload_ownership {
         std.panic.assert_eq(code, luna_base.diag_codes.E2225.number);
     }
 }
+
+test borrowed_native_sums_expose_payload_pointers_without_moving_values {
+    var code = 0u16;
+    let definitions = "enum ReadErr { Missing, } struct Payload { value:u32, } ";
+    let borrow =
+        [
+            "fn ok(p:*(!ReadErr Payload)) -> &p ?*Payload { p match { v! => v, error _ => null, } }",
+            "fn err(p:*(!ReadErr Payload)) -> &p ?*ReadErr { p match { _! => null, error e => e, } }",
+            "fn some(p:*?Payload) -> &p ?*Payload { p match { v? => v, null => null, } }",
+        ];
+    for i in 0usize..borrow.as_slice().len() {
+        let text = std.fmt.format("{}{}", definitions, borrow[i].*);
+        let body = expr_tests.program(text.as_str(), code.ref).unwrap();
+        std.panic.assert(expr_tests.contains(body.ref, RawOp.match_op));
+        std.panic.assert(not expr_tests.contains(body.ref, RawOp.read_ptr));
+    }
+    let take =
+        [
+            "fn take(p:*(!ReadErr Payload)) -> Payload { "
+            "p match { v! => v.*, error _ => Payload { value:0u32 }, } }",
+            "fn take(p:*?Payload) -> Payload { p match { v? => v.*, null => Payload { value:0u32 }, } }",
+        ];
+    for i in 0usize..take.as_slice().len() {
+        let text = std.fmt.format("{}{}", definitions, take[i].*);
+        std.panic.assert(expr_tests.program(text.as_str(), code.ref) matches error _);
+        std.panic.assert_eq(code, luna_base.diag_codes.E2225.number);
+    }
+}

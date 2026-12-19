@@ -529,7 +529,7 @@ impl Analysis {
                 let call = Call.read(body, id)!;
 
                 if call is site? do {
-                    self.invoke(graph, id, site)!;
+                    self.invoke(graph, id, site, cfg)!;
                 }
             },
 
@@ -825,7 +825,7 @@ impl Analysis {
         }
     }
 
-    fn invoke(*self, graph: *DependencyGraph, id: ExprId, site: Call) -> !VerifyErr void {
+    fn invoke(*self, graph: *DependencyGraph, id: ExprId, site: Call, cfg: *Cfg) -> !VerifyErr void {
         let body = self.body.*;
         let fc = self.fc.*;
         let d = if site.callee is decl? do {
@@ -847,7 +847,20 @@ impl Analysis {
                 return;
             }
         }
-        self.apply_call(graph, id, site, d)
+        let result_view =
+            site.callee.is_none()
+                and call_projections
+                    .result_matches(
+                        fc.pool,
+                        body,
+                        graph,
+                        self.output.scoped,
+                        cfg,
+                        id,
+                        site,
+                        self.output.resources.result_views.as_slice(),
+                    )!;
+        self.apply_call(graph, id, site, d, .result_view = result_view)
     }
 
     fn apply_case(
@@ -879,24 +892,20 @@ impl Analysis {
         bounds.truncate(mark);
     }
 
-    fn apply_call(*self, graph: *DependencyGraph, id: ExprId, site: Call, draft: Draft) -> !VerifyErr void {
+    fn apply_call(
+        *self,
+        graph: *DependencyGraph,
+        id: ExprId,
+        site: Call,
+        draft: Draft,
+        .result_view: bool = false,
+    ) -> !VerifyErr void {
         let body = self.body.*;
         let fc = self.fc.*;
         var d = draft;
         if site.callee.is_some() {
             call_projections.instantiate(fc, self.oracle.*, self.output.scoped, body, id, site, d.ref)!;
         }
-        let result_view =
-            site.callee.is_none()
-                and call_projections
-                    .result_matches(
-                        fc.pool,
-                        body,
-                        graph,
-                        self.output.scoped,
-                        site,
-                        self.output.resources.result_views.as_slice(),
-                    )!;
         var behavior = d.behavior;
         var flags = behavior.flags;
         flags.has_dynamic_call = flags.has_dynamic_call or site.dynamic or site.callee.is_none();

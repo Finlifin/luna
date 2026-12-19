@@ -60,6 +60,26 @@ fn return_root(pool: *SemanticPool<>, path: TermId) -> !VerifyErr ?Place {
     error VerifyErr.CfgMalformed
 }
 
+-- The argument prefix and the enclosing arm selectors use the same
+-- TermId encoding. Only the former can contribute a return dependency.
+fn call_arity(pool: *SemanticPool<>, view: TermId) -> !VerifyErr usize {
+    let size = pool.extra_slice(view).len_usize();
+    return error VerifyErr.CfgMalformed while pool.tag_of(view) != .call_view or size < 2usize;
+    let count = pool.extra_word(view, 1usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
+    return error VerifyErr.CfgMalformed while count > size - 2usize;
+    let _ = term(pool, view, 0usize)!;
+    for i in 2usize..size {
+        let operand = term(pool, view, i)!;
+        continue while i < count + 2usize;
+        return error VerifyErr.CfgMalformed while pool.tag_of(operand) != .runtime_field
+            or pool.extra_slice(operand).len != 2u32
+            or pool.extra_word(operand, 1usize).ok_or(VerifyErr.CfgMalformed)! > 1u32;
+        let base = term(pool, operand, 0usize)!;
+        return error VerifyErr.CfgMalformed while (return_root(pool, base)!).is_none();
+    }
+    count
+}
+
 -- A projected result depends on a particular interface member at
 -- a particular receiver. A different view or the raw receiver must
 -- never discharge this requirement. Abstract Self is evidence only
@@ -415,8 +435,9 @@ impl Signature {
             if pool.tag_of(path) == RawTermTag.call_view {
                 -- Without a concrete target the callable environment and all
                 -- arguments can contribute to the result at the call site.
+                let count = call_arity(pool, path)!;
                 pending.push(term(pool, path, 0usize)!);
-                for i in 2usize..pool.extra_slice(path).len_usize() {
+                for i in 2usize..count + 2usize {
                     pending.push(term(pool, path, i)!);
                 }
                 continue;

@@ -163,7 +163,12 @@ fn optional_view(b: *sigs.Binder, id: HirNodeId) -> ?TermId {
     let opt = TermId.from_raw(pool.data_of(ty))?;
     return null while pool.tag_of(opt) != RawTermTag.optional;
     let pointer = pool.alloc_term(RawTermTag.pointer, pool.data_of(opt));
-    let words = [root.raw_u32(), 0u32];
+
+    -- Frozen pattern projections carry the variant ordinal first and
+    -- the payload field second, including when reached through a borrow.
+    let present = [root.raw_u32(), 1u32];
+    let selector = pool.intern(RawTermTag.runtime_field, 0u32, present.as_slice());
+    let words = [selector.raw_u32(), 0u32];
     let path = pool.intern(RawTermTag.runtime_field, 0u32, words.as_slice());
     var seen_null = false;
     var result: ?TermId = null;
@@ -1509,6 +1514,13 @@ test optional_projection_requires_a_borrowed_payload_and_empty_alternative {
     let payload = TermId.from_raw(pool.extra_word(path, 5usize).unwrap()).unwrap();
     std.panic.assert_eq(pool.tag_of(payload), RawTermTag.runtime_field);
     std.panic.assert_eq(pool.extra_word(payload, 1usize), 0u32);
+    let arm = TermId.from_raw(pool.extra_word(payload, 0usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.tag_of(arm), RawTermTag.runtime_field);
+    std.panic.assert_eq(pool.extra_word(arm, 1usize), 1u32);
+    let formal = TermId.from_raw(pool.extra_word(arm, 0usize).unwrap()).unwrap();
+    let (_, slot, sort) = pool.bound_parts(formal);
+    std.panic.assert_eq(slot, 0u32);
+    std.panic.assert_eq(sort, 2u32);
     let method = infra_tests.find(fc.ref, input, "implicit_view");
     let through_method = transparent_view_roots(pt.ref, input, method);
     std.panic.assert_eq(through_method.len(), 1usize);

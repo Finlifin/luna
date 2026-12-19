@@ -2081,6 +2081,26 @@ test required_access_keeps_permission_alignment_and_footprint_independent {
     );
 }
 
+test callback_permissions_follow_the_selected_sum_arm {
+    let head =
+        "pub fn apply(p:?u32,q:u32,f:fn(u32)->u32) -> u32 "
+        "where outcomes p match { v? => f(v)'call_outcomes, null => f(q)'call_outcomes, } "
+        "{ p match { null => f(q), x? => ";
+    let wrong = assemble(head, "f(q)", ", } }");
+    let right = assemble(head, "f(x)", ", } }");
+    repair(7301u16, wrong.as_str(), right.as_str());
+}
+
+test unknown_discriminant_intersects_complete_callback_invocations {
+    let head =
+        "pub fn apply(p:?u32,a:u32,b:u32,f:fn(u32,u32)) "
+        "where outcomes p match { _? => f(a,b)'call_outcomes, null => ";
+    let tail = "'call_outcomes, } { f(a,b); }";
+    let swapped = assemble(head, "f(b,a)", tail);
+    let same = assemble(head, "f(a,b)", tail);
+    repair(7301u16, swapped.as_str(), same.as_str());
+}
+
 test inherited_reach_observes_the_declared_field_without_moving_it {
     let head =
         "trait Source { spec fn region(*self) -> MemoryView; "
@@ -2090,4 +2110,85 @@ test inherited_reach_observes_the_declared_field_without_moving_it {
     let other = assemble(head, "b", ".* } }");
     let selected = assemble(head, "a", ".* } }");
     repair(7304u16, other.as_str(), selected.as_str());
+}
+
+test callback_result_selection_is_independent_of_effect_permissions {
+    let head =
+        "pub fn wrap(p:?u32,a:*u32,b:*u32,f:fn(*u32)->*u32) -> &(p match { "
+        "_? => f(a)'call_view, null => f(b)'call_view, }) *u32 "
+        "where outcomes f(a)'call_outcomes, outcomes f(b)'call_outcomes "
+        "{ p match { null => f(b), _? => ";
+    let bad = assemble(head, "f(b)", ", } }");
+    let good = assemble(head, "f(a)", ", } }");
+    repair(7304u16, bad.as_str(), good.as_str());
+}
+
+test unselected_callback_results_require_coverage_of_all_arms {
+    let head =
+        "pub fn wrap(p:?u32,a:*u32,b:*u32,f:fn(*u32)->*u32) -> &(p match { "
+        "_? => f(a)'call_view, null => ";
+    let end = "'call_view, }) *u32 where outcomes f(a)'call_outcomes { f(a) }";
+    let bad = assemble(head, "f(b)", end);
+    let good = assemble(head, "f(a)", end);
+    repair(7304u16, bad.as_str(), good.as_str());
+}
+
+test carried_separation_survives_forwarding_without_authorizing_an_alias {
+    let head =
+        "pub fn distinct(p:*u32,q:*u32) where requires separated(p,q'reach) {} "
+        "pub fn relay(p:*u32,q:*u32) where requires separated(p,q'reach) { distinct(p,";
+    let bad = assemble(head, "p", "); }");
+    let good = assemble(head, "q", "); }");
+    repair(7307u16, bad.as_str(), good.as_str());
+}
+
+test borrowed_optional_views_preserve_selector_field_and_method_identity {
+    let root = "compiler-neo/driver/fixtures/wave5/sysroot";
+    let api =
+        "trait Access { spec fn view(*self) -> MemoryView; spec fn other(*self) -> MemoryView; "
+        "fn read(*self) -> &Self.as(Access).view(self) ?*u32; } "
+        "impl Access for ?T where T :- Access { spec fn view(*self) -> MemoryView { "
+        "self match { value? => T.as(Access).";
+    let tail =
+        "(value), null => empty_view(), } } "
+        "spec fn other(*self) -> MemoryView { self'refcell } "
+        "fn read(*self) -> ?*u32 { self match { value? => T.as(Access).read(value), null => null, } } } ";
+    let mismatch = assemble(api, "other", tail);
+    let matched = assemble(api, "view", tail);
+    repair(7304u16, mismatch.as_str(), matched.as_str(), .detail = "self.1.0", .sysroot = root);
+
+    let wrapper =
+        "struct Outer where T { left:?T, right:?T, } impl Outer<T> where T :- Access { "
+        "spec fn storage(*self) -> MemoryView { self.left match { "
+        "v? => T.as(Access).view(v), null => empty_view(), } } "
+        "pub fn get(*self) -> &self.storage() ?*u32 { self.";
+    let wrong = assemble(matched.as_str(), wrapper, "right.read() } }");
+    let ok = assemble(matched.as_str(), wrapper, "left.read() } }");
+    repair(7304u16, wrong.as_str(), ok.as_str(), .detail = "self.right.1.0", .sysroot = root);
+}
+
+test borrowed_error_results_distinguish_views_on_the_same_payload {
+    let api =
+        "trait Cloning { spec fn clone_view(*self) -> MemoryView; "
+        "spec fn unrelated(*self) -> MemoryView; "
+        "fn clone(*self) -> &Self.as(Cloning).clone_view(self) Self; } "
+        "impl Cloning for !E T where T :- Cloning, E :- Cloning { "
+        "spec fn unrelated(*self) -> MemoryView { self'refcell } "
+        "spec fn clone_view(*self) -> MemoryView { self match { value! => T.as(Cloning).";
+    let tail =
+        "(value), error err => E.as(Cloning).clone_view(err), } } "
+        "fn clone(*self) -> Self { self match { value! => T.as(Cloning).clone(value), "
+        "error failure => error E.as(Cloning).clone(failure), } } }";
+    let wrong = assemble(api, "unrelated", tail);
+    let ok = assemble(api, "clone_view", tail);
+    repair(7304u16, wrong.as_str(), ok.as_str(), .detail = "self.0.0");
+}
+
+test separation_distinguishes_empty_record_reach_from_an_embedded_alias {
+    let accept =
+        "fn accept(p:*u32, value:Item) where requires separated(p,value'reach) {} "
+        "pub fn store(p:*u32, n:u32) { let value = Item { index:";
+    let bad = assemble("struct Item { index:*u32, } ", accept, "p } accept(p,value); }");
+    let good = assemble("struct Item { index:u32, } ", accept, "n } accept(p,value); }");
+    repair(7307u16, bad.as_str(), good.as_str());
 }

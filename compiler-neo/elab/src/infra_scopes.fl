@@ -44,6 +44,11 @@ fn integer_or_primitive(fc: *luna_fcu.Fcu<>, text: str) -> ?TermId {
 
 struct ReachBinding {
     parent: ?*ReachBinding,
+    guard: TermId,
+    payload: ?ReachPayload,
+}
+
+struct ReachPayload {
     name: SymId,
     path: TermId,
 
@@ -51,6 +56,7 @@ struct ReachBinding {
     ty: ?TermId,
 }
 
+derive Clone, Copy for ReachPayload;
 derive Clone, Copy for ReachBinding;
 
 impl:scopes Binder {
@@ -324,7 +330,9 @@ impl:scopes Binder {
         if h.expr_tag(e) == .resolved_local or h.expr_tag(e) == .path {
             var cursor = scope;
             while cursor is binding? do {
-                return (binding.path.*, binding.ty.*) while h.node(id).unwrap().name == binding.name.*;
+                if binding.payload.* is item? do {
+                    return (item.path, item.ty) while h.node(id).unwrap().name == item.name;
+                }
                 cursor = binding.parent.*;
             }
         }
@@ -366,6 +374,20 @@ impl:scopes Binder {
                     != lifted.raw_u32();
             }
             words.push(path.raw_u32());
+        }
+
+        -- Guard paths are evidence for the result, not invocation inputs.
+        -- Keep outer decisions first even when an arm binds no payload.
+        if scope.is_some() {
+            var guards = Vec<TermId>.new();
+            var cursor = scope;
+            while cursor is frame? do {
+                guards.push(frame.guard.*);
+                cursor = frame.parent.*;
+            }
+            while guards.pop() is guard? do {
+                words.push(guard.raw_u32());
+            }
         }
         pool.intern(RawTermTag.call_view, 0u32, words.as_slice())
     }
@@ -479,6 +501,9 @@ impl:scopes Binder {
             return error ElabErr.InvalidPattern while seen[which].*;
             seen[which].* = true;
             let value = self.child(arm, 1usize)!;
+            let arm_words = [base.raw_u32(), which.as(u32)];
+            let prefix = pool.intern(RawTermTag.runtime_field, 0u32, arm_words.as_slice());
+            var binding = ReachBinding { parent: scope, guard: prefix, payload: null }
             if not optional or which == 1usize {
                 let child = self.child(pat, 0usize)!;
                 let .pattern(q)? = h.element(child) else { return error ElabErr.InvalidPattern; }
@@ -497,16 +522,12 @@ impl:scopes Binder {
                         }
                         payload = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
                     }
-                    let arm_words = [base.raw_u32(), which.as(u32)];
-                    let prefix = pool.intern(RawTermTag.runtime_field, 0u32, arm_words.as_slice());
                     let field = [prefix.raw_u32(), 0u32];
                     let path = pool.intern(RawTermTag.runtime_field, 0u32, field.as_slice());
-                    let nested = ReachBinding { parent: scope, name: name, path: path, ty: payload }
-                    result = self.reach_arm(value, result, depth + 1u32, nested.ref, replay)!;
-                    continue;
+                    binding.payload = ReachPayload { name: name, path: path, ty: payload }
                 }
             }
-            result = self.reach_arm(value, result, depth + 1u32, scope, replay)!;
+            result = self.reach_arm(value, result, depth + 1u32, binding.ref, replay)!;
         }
         return error ElabErr.NotExhaustive while not seen[0usize].* or not seen[1usize].*;
         result

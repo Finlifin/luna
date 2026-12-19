@@ -28,6 +28,28 @@ fn argument_carrier(pool: *luna_pool.SemanticPool<>, core: TermId) -> !VerifyErr
     error VerifyErr.CfgMalformed
 }
 
+-- Relative paths from a pointer to the active storage and to the value
+-- inside it. The former governs invalidation, the latter result provenance.
+struct BorrowedSum {
+    owner: Place,
+    value: Place,
+}
+
+derive Clone, Copy for BorrowedSum;
+
+impl BorrowedSum {
+    fn enter(parent: ?Self, op: luna_body_ir.RawPatOp, tag: u32, at: ExprId) -> !VerifyErr Self {
+        let owner = if parent is outer? do { outer.value } else { Place { root: .param, ordinal: 0u32 } }
+        let value = op match {
+            .optional_absent => owner,
+            .optional_present => owner.payload(1u32, 0u32, at)!,
+            .error_result => owner.payload((tag == u32.MAX).select(0u32, 1u32), 0u32, at)!,
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        Self { owner: owner, value: value }
+    }
+}
+
 impl:origins Analysis {
     fn address(
         *self,
@@ -79,17 +101,16 @@ impl:origins Analysis {
         *self,
         graph: *DependencyGraph,
         source: ExprId,
-        layers: usize,
+        path: BorrowedSum,
         slot: ?Slot,
     ) -> !VerifyErr void {
         let roots = graph.origins(.register(source), source)!;
         for i in 0usize..roots.len() {
-            var owner = roots.get(i).unwrap();
-            for _ in 0usize..layers {
-                owner = owner.project(0u32, source)!;
-            }
+            let base = roots.get(i).unwrap();
+            let owner = path.owner.rebase(base, source)!;
             if slot is local? do {
-                graph.depend(local, owner.project(0u32, source)!, .layout_owner = owner, .created = source);
+                let value = path.value.rebase(base, source)!;
+                graph.depend(local, value, .layout_owner = owner, .created = source);
             } else {
                 let direct = owner.root == .param and memory_effects.direct_receiver(self.body.*, source);
                 self
@@ -114,7 +135,7 @@ impl:origins Analysis {
         .payload: ?u32 = null,
         .component: ?Place = null,
         .carrier: ?TermId = null,
-        .borrowed: usize = 0usize,
+        .borrowed: ?BorrowedSum = null,
     ) -> !VerifyErr void {
         return error VerifyErr.MemoryBudgetExceeded(source) while depth >= 256usize;
         let body = self.body.*;
@@ -124,18 +145,19 @@ impl:origins Analysis {
         if depth == 0usize {
             subject = body.ty_of(source).ok_or(VerifyErr.CfgMalformed)!.core;
         }
-        var layers = borrowed;
+        var address = borrowed;
         if node.op matches .optional_present or .optional_absent or .error_result {
             if subject is t? do {
                 var core = argument_carrier(pool, t)!;
-                let indirect = layers != 0usize or pool.tag_of(core) == RawTermTag.pointer;
+                let indirect = address.is_some() or pool.tag_of(core) == RawTermTag.pointer;
                 if indirect {
-                    if layers == 0usize {
+                    if address.is_none() {
                         core = TermId.from_raw(pool.data_of(core)).ok_or(VerifyErr.CfgMalformed)!;
                         core = argument_carrier(pool, core)!;
                     }
-                    self.payload_origin(graph, source, layers, null)!;
-                    layers += 1usize;
+                    let path = BorrowedSum.enter(address, node.op, node.first.as(u32), source)!;
+                    self.payload_origin(graph, source, path, null)!;
+                    address = path;
                 }
                 if node.op == .error_result {
                     if pool.tag_of(core) == .error_qualified {
@@ -168,8 +190,8 @@ impl:origins Analysis {
             let t = body.locals_slice()[local.index()].ty.*;
             if carries_view(self.fc.*, t, 0u32) {
                 graph.reset(.local(local));
-                if layers != 0usize {
-                    self.payload_origin(graph, source, layers - 1usize, Slot.local(local))!;
+                if address is path? do {
+                    self.payload_origin(graph, source, path, Slot.local(local))!;
                 } else {
                     graph
                         .transfer(
@@ -181,8 +203,8 @@ impl:origins Analysis {
                         )!;
                 }
             } else if
-                layers == 0usize
-                    and (not self.output.resources.obligations.is_empty()
+                address.is_none()
+                    and (self.output.resources.explicit.*
                         or not self.output.resources.result_views.is_empty())
             {
                 self.output.scoped.bind_value(body, local, source, component)!;
@@ -197,7 +219,7 @@ impl:origins Analysis {
 
             -- Keep the same arm and field ordinals as the frozen contract.
             -- A borrowed payload is tracked by the address path above.
-            if layers == 0usize and (node.op matches .optional_present or .error_result) {
+            if address.is_none() and (node.op matches .optional_present or .error_result) {
                 let base = path.unwrap_or(Place { root: .param, ordinal: 0u32 });
                 let arm =
                     (node.op == .optional_present or node.first.as(u32) != u32.MAX).select(1u32, 0u32);
@@ -220,7 +242,7 @@ impl:origins Analysis {
                     .payload = field,
                     .component = path,
                     .carrier = subject,
-                    .borrowed = layers,
+                    .borrowed = address,
                 )!;
         }
     }
@@ -538,4 +560,23 @@ impl:origins Analysis {
             }
         }
     }
+}
+
+test borrowed_error_arms_preserve_nested_owners_and_distinct_views {
+    let at = ExprId.new(0u32).unwrap();
+    let base = Place { root: .param, ordinal: 5u32 }
+    let outer = BorrowedSum.enter(null, .optional_present, 0u32, at).unwrap();
+    let ok = BorrowedSum.enter(outer, .error_result, u32.MAX, at).unwrap();
+    let err = BorrowedSum.enter(outer, .error_result, TermId.ty_u8.raw_u32(), at).unwrap();
+    let owner = base.payload(1u32, 0u32, at).unwrap();
+    std.panic.assert_eq(outer.value.rebase(base, at).unwrap(), owner);
+    std.panic.assert(not base.project(0u32, at).unwrap().covers(owner));
+    std.panic.assert_eq(ok.owner.rebase(base, at).unwrap(), owner);
+    std.panic.assert_eq(err.owner.rebase(base, at).unwrap(), owner);
+    let success = ok.value.rebase(base, at).unwrap();
+    let failure = err.value.rebase(base, at).unwrap();
+    std.panic.assert_eq(success, owner.payload(0u32, 0u32, at).unwrap());
+    std.panic.assert_eq(failure, owner.payload(1u32, 0u32, at).unwrap());
+    std.panic.assert(not success.covers(failure));
+    std.panic.assert(not failure.covers(success));
 }

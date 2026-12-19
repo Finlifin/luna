@@ -216,7 +216,31 @@ fn truth(body: *BodyIr<>, id: ExprId, facts: Slice<Predicate>, depth: u32) -> ?b
     relation(body, id, depth)?.known(facts)
 }
 
+-- Discriminants use the same ordinals as the projection recipe. An
+-- unknown pattern cannot exclude an alternative.
+fn arm_tag(body: *BodyIr<>, id: luna_body_ir.PatId) -> !VerifyErr ?u32 {
+    let node = pattern_tree.Node.read(body, id)!;
+    node.op match {
+        .optional_present => 1u32,
+        .optional_absent => 0u32,
+        .error_result => (node.first.as(u32) != u32.MAX).select(1u32, 0u32),
+        .variant_op => node.variant,
+        _ => null,
+    }
+}
+
+fn excluded(selected: Slice<Place>, base: Place, arm: ?u32) -> bool {
+    let tag? = arm else { return false; }
+    for i in 0usize..selected.len() {
+        let path = selected[i].*;
+        continue while path.depth != base.depth + 1u32 or not base.covers(path);
+        return path.path'bitvec[0..8].as(u32) != tag;
+    }
+    false
+}
+
 struct Entry {
+    choices: Vec<Place> = Vec<Place>.new(),
     saved: Vec<?ExprId> = Vec<?ExprId>.new(),
     pool: ?*luna_pool.SemanticPool<> = null,
     facts: Vec<Predicate> = Vec<Predicate>.new(),
@@ -232,10 +256,56 @@ impl Entry {
         entry
     }
 
+    -- Only a match on an intact entry value establishes its initial
+    -- discriminant. A match on a later load or mutable local does not.
+    fn choose(
+        *self,
+        body: *BodyIr<>,
+        source: ExprId,
+        index: luna_body_ir.MatchPlanIdx,
+        child: ExprId,
+        scope: *Vec<contracts.Binding>,
+    ) -> !VerifyErr void {
+        let pool? = self.pool.* else { return; }
+        let ty = body.ty_of(source).ok_or(VerifyErr.CfgMalformed)!;
+        return while not (pool.tag_of(ty.core) matches .optional or .error_qualified);
+        let node = BodyExprView<.body = body> { id: source }
+        let .local_read(local) = node else { return; }
+        let meta = body.locals_slice()[local.index()].*;
+        return while meta.is_mutable;
+        var base: ?Place = null;
+        if meta.is_param {
+            base = Place.local(body, local)!;
+        } else {
+            for i in 0usize..scope.len() {
+                let entry = scope.get(i).unwrap();
+                continue while entry.local != local;
+                return while base.is_some() and base != entry.origin;
+                base = entry.origin;
+            }
+        }
+        let path? = base else { return; }
+        let plan = body.plan_of(index).ok_or(VerifyErr.CfgMalformed)!;
+        for i in plan.arms.start_usize()..plan.arms.end_usize() {
+            let arm = body.arms_slice()[i].*;
+            continue while arm.body != child or not arm.reachable;
+            let tag? = arm_tag(body, arm.pattern)! else { return; }
+            self.choices.push(path.project(tag, source)!);
+            let roots = [path];
+            contracts.projected(body, plan, roots.as_slice(), source, scope)!;
+            return;
+        }
+    }
+
     fn at_site(*self, body: *BodyIr<>, graph: *Cfg, id: ExprId) -> !VerifyErr void {
+        self.choices.clear();
+        var arms = Vec<ExprId>.new();
         var child = id;
         while graph.parent(child) is parent? do {
             let v = BodyExprView<.body = body> { id: parent }
+            if v matches .control_flow(.select_arm { ... }) {
+                arms.push(child);
+            }
             if v is .control_flow(.branch { condition, yes, no }) do {
                 if child == yes or no == child {
                     assume(
@@ -250,6 +320,14 @@ impl Entry {
             }
             child = parent;
         }
+        var scope = Vec<contracts.Binding>.new();
+        while arms.pop() is arm? do {
+            let v = BodyExprView<.body = body> { id: graph.parent(arm).unwrap() }
+            let .control_flow(.select_arm { scrutinee, plan, ... }) = v else {
+                return error VerifyErr.CfgMalformed;
+            }
+            self.choose(body, scrutinee, plan, arm, scope.ref)!;
+        }
     }
 
     fn append(
@@ -262,6 +340,7 @@ impl Entry {
     ) -> !VerifyErr void {
         let mark = self.facts.len();
         let start = out.len();
+        let choices: ?Slice<Place> = if implementation { self.choices.as_slice() } else { null }
         var restrict = false;
         var cursor = id;
         var level = depth;
@@ -270,14 +349,14 @@ impl Entry {
             return error VerifyErr.MemoryBudgetExceeded(cursor) while level >= 128u32;
             let v = BodyExprView<.body = body> { id: cursor }
             let .control_flow(.branch { condition, yes, no }) = v else {
-                alternative(self.pool.*, body, cursor, out, level, start, restrict)!;
+                alternative(self.pool.*, body, cursor, out, level, start, restrict, .choices = choices)!;
                 break;
             }
 
             level += 1u32;
             let selected = truth(body, condition, self.facts.as_slice(), 0u32);
             if selected != false {
-                alternative(self.pool.*, body, yes, out, level, start, restrict)!;
+                alternative(self.pool.*, body, yes, out, level, start, restrict, .choices = choices)!;
                 restrict = implementation;
             }
             break while selected == true;
@@ -318,14 +397,37 @@ fn alternative(
     depth: u32,
     start: usize,
     restrict: bool,
+    .bindings: Slice<contracts.Binding> = Slice<contracts.Binding>.empty(),
+    .choices: ?Slice<Place> = null,
 ) -> !VerifyErr void {
-    return contracts.collect(pool, body, id, out, depth, false) while not restrict;
+    return contracts
+        .collect(
+            pool,
+            body,
+            id,
+            out,
+            depth,
+            false,
+            .bindings = bindings,
+            .choices = choices,
+        ) while not restrict;
     var other = Vec<Fact>.new();
-    contracts.collect(pool, body, id, other.ref, depth, false)!;
+    contracts.collect(pool, body, id, other.ref, depth, false, .bindings = bindings, .choices = choices)!;
     var common = Vec<Fact>.new();
     return error VerifyErr.MemoryBudgetExceeded(id) while (out.len() - start) * other.len() > 65536usize;
     for i in start..out.len() {
         let x = out.get(i).unwrap();
+
+        -- An invocation is one permission. Intersecting argument facts
+        -- individually would combine different calls into a new grant.
+        continue while x.action == .call_argument;
+        if x.action == .call_outcomes {
+            if call_projections.permits(other.as_slice(), out.as_slice(), i) {
+                let end = i + 1usize + x.target.ordinal.as(usize);
+                common.extend_from_slice(out.as_slice().slice(i, end).unwrap());
+            }
+            continue;
+        }
         for j in 0usize..other.len() {
             let y = other.get(j).unwrap();
             continue while x.action != y.action;
@@ -514,7 +616,8 @@ impl Bounds {
         let list = body.contracts.outcomes_exprs.*;
         for i in 0usize..list.len_usize() {
             let id = contracts.extra_expr(body, list, i)!;
-            continue while body.op_of(id) != RawOp.if_op;
+            let op = body.op_of(id);
+            continue while op != RawOp.if_op and op != RawOp.match_op;
             self.entry.* = Entry.new(body, .pool = pool)!;
             self.entry.saved.* = snapshots(body, graph, self.frontier);
             self.original.extend_from_slice(declared);

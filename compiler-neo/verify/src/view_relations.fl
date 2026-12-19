@@ -8,7 +8,10 @@ use std.prelude.*;
 
 fn includes(bound: Place, value: Place) -> bool {
     return false while bound.projection.is_some() and bound.projection != value.projection;
-    return false while bound.carried and not value.carried;
+
+    -- Parameter roots already denote caller-owned dependencies. The
+    -- parameter slot itself is a separate stack root. The carried bit
+    -- controls substitution of empty actuals, not physical containment.
     bound.covers(value)
 }
 
