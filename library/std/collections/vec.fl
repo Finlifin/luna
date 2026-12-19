@@ -252,6 +252,16 @@ where
         deliver_alloc<alloc>(self.try_reserve(additional))
     }
 
+    fn growth_capacity(cap: usize, required: usize) -> usize {
+        let min_cap: usize = if Type.size_of(T) == 1usize { 32usize } else { 4usize }
+        let doubled = if cap == 0usize { min_cap } else { builtin.mem.checked_mul_usize(cap, 2usize).unwrap_or(required) }
+        var target_cap = if doubled > required { doubled } else { required }
+        if target_cap < min_cap {
+            target_cap = min_cap;
+        }
+        target_cap
+    }
+
     fn reserve_slow(*self, len: usize, cap: usize, additional: usize) -> !AllocErr void {
         let required? = builtin.mem.checked_add_usize(len, additional) else { return error AllocErr.InvalidLayout; }
         if Type.size_of(T) == 0usize {
@@ -259,12 +269,7 @@ where
             return;
         }
         return while required <= cap;
-        let min_cap: usize = if Type.size_of(T) == 1usize { 32usize } else { 4usize }
-        let doubled = if cap == 0usize { min_cap } else { builtin.mem.checked_mul_usize(cap, 2usize).unwrap_or(required) }
-        var target_cap = if doubled > required { doubled } else { required }
-        if target_cap < min_cap {
-            target_cap = min_cap;
-        }
+        let target_cap = Self.growth_capacity(cap, required);
         let new_layout? = buffer_layout(T, target_cap) else { return error AllocErr.InvalidLayout; }
         if cap == 0usize {
             let block = alloc.allocate(new_layout)!;
@@ -602,17 +607,41 @@ where
         return while other_len == 0usize;
         let self_len = self.raw_len.*;
         let next_len? = builtin.mem.checked_add_usize(self_len, other_len) else { return error AllocErr.InvalidLayout; }
-        self.try_reserve(other_len)!;
-        if Type.size_of(T) != 0usize {
-            let stride? = elem_stride(T) else { return error AllocErr.InvalidLayout; }
-            let bytes? = builtin.mem.checked_mul_usize(other_len, stride) else { return error AllocErr.InvalidLayout; }
-            let dst = slot_address(T, self.raw_addr.*, self_len);
-            let src = slot_address(T, other.raw_addr.*, 0usize);
-            unsafe {
-                builtin.mem.copy_bytes_nonoverlapping(dst, src, bytes);
-            }
+        if Type.size_of(T) == 0usize {
+            let _? = Layout.of(T) else { return error AllocErr.InvalidLayout; }
+            other.raw_len.* = 0usize;
+            self.raw_len.* = next_len;
+            return;
         }
-        other.raw_len.* = 0usize;
+
+        -- The source descriptor may itself live inside the destination
+        -- buffer. Finish all fallible work before draining it. A growing
+        -- append must copy the updated descriptor before retiring that buffer.
+        let stride? = elem_stride(T) else { return error AllocErr.InvalidLayout; }
+        let prefix? = builtin.mem.checked_mul_usize(self_len, stride) else { return error AllocErr.InvalidLayout; }
+        let suffix? = builtin.mem.checked_mul_usize(other_len, stride) else { return error AllocErr.InvalidLayout; }
+        let cap = self.raw_cap.*;
+        let old = self.raw_addr.*;
+        let src = other.raw_addr.*;
+        if next_len > cap {
+            let target = Self.growth_capacity(cap, next_len);
+            let layout? = buffer_layout(T, target) else { return error AllocErr.InvalidLayout; }
+            let block = alloc.allocate(layout)!;
+            let base = block.address();
+            other.raw_len.* = 0usize;
+            unsafe {
+                if prefix != 0usize {
+                    builtin.mem.copy_bytes_nonoverlapping(base, old, prefix);
+                }
+                builtin.mem.copy_bytes_nonoverlapping(base +% prefix, src, suffix);
+            }
+            self.raw_addr.* = base;
+            self.raw_cap.* = target;
+            dealloc_vec_buffer<T, A>(alloc, old, cap);
+        } else {
+            other.raw_len.* = 0usize;
+            unsafe { builtin.mem.copy_bytes_nonoverlapping(old +% prefix, src, suffix) }
+        }
         self.raw_len.* = next_len;
     }
 

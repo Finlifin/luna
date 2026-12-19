@@ -1,0 +1,31 @@
+use std.mem.{Box, FixedBufferAllocator, Layout, RawBlock}
+use std.prelude.*;
+
+fn failure_preserves_inputs() -> bool {
+    var storage = Array<u64, 1>.from_repeat(0u64);
+    let block = unsafe { RawBlock.from_raw_parts(storage.as_ptr().addr(), Layout.new(8u64, 8).unwrap()) }
+    var buf = unsafe { FixedBufferAllocator.from_raw_block(block) }
+    let alloc = buf.ref;
+    var dst = Vec<i32, .A = FixedBufferAllocator, .allocator = alloc>.new();
+    var src = Vec<i32>.new();
+    src.push(42i32);
+    dst.try_append(src.ref) match {
+        _! => false,
+        error _ => dst.is_empty() and src.len() == 1usize and src.get(0usize).unwrap() == 42i32,
+    }
+}
+
+pub fn main() -> i32 {
+    return 1i32 while not failure_preserves_inputs();
+    var dst = Vec<Box<i32>>.with_capacity(1usize);
+    dst.push(Box<i32>.new(20i32));
+    dst.append(dst.ref);
+    return 2i32 while dst.len() != 1usize;
+    var src = Vec<Box<i32>>.new();
+    src.push(Box<i32>.new(22i32));
+    dst.append(src.ref);
+    return 3i32 while not src.is_empty() or dst.len() != 2usize;
+    var x = dst.pop().unwrap();
+    var y = dst.pop().unwrap();
+    x.as_ptr().* + y.as_ptr().*
+}
