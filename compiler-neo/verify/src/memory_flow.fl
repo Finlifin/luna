@@ -180,6 +180,12 @@ impl:origins Analysis {
                             .preserve = payload.is_none() or component.is_some(),
                         )!;
                 }
+            } else if
+                layers == 0usize
+                    and (not self.output.resources.obligations.is_empty()
+                        or not self.output.resources.result_views.is_empty())
+            {
+                self.output.scoped.bind_value(body, local, source, component)!;
             }
         }
         for i in 0usize..node.children {

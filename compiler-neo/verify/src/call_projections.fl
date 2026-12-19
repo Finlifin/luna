@@ -4,7 +4,7 @@
 -}
 use calls.Call;
 use graphs.DependencyGraph;
-use luna_body_ir.{BodyExprView, BodyIr, ExprId}
+use luna_body_ir.{BodyIr, ExprId}
 use luna_pool.{RawTermTag, SemanticPool, TermId}
 use oracle.{Draft, Oracle}
 use passes.VerifyErr;
@@ -46,14 +46,8 @@ fn operand(
     scoped: *callbacks.ArgumentProofs,
     value: ExprId,
 ) -> !VerifyErr ?Place {
-    -- A function pointer may have no memory origin at all. Use the
-    -- immutable binding identity for direct aliases of a formal.
-    let node = BodyExprView<.body = body> { id: scoped.initializer(body, value) }
-    if node is .local_read(local) do {
-        let meta = body.locals_slice()[local.index()].*;
-        if meta.is_param and not meta.is_mutable {
-            return Place.local(body, local)!;
-        }
+    if scoped.formal_value(body, value)! is formal? do {
+        return formal;
     }
     let origins = graph.origins(.register(value), value)!;
     return null while origins.len() != 1usize or not graph.intact(.register(value));

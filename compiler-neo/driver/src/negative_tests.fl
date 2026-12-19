@@ -2036,3 +2036,19 @@ test projected_callback_precondition_preserves_carried_formals {
         "pub fn relay(x:u32,p:*u32) where outcomes write(p) { wrap(x,p,touch); }",
     );
 }
+
+test projected_scalar_payload_keeps_its_arm_and_formal {
+    let contract =
+        "pub fn apply(p:?u32,q:u32,f:fn(u32,u32)->u32) -> u32 "
+        "where outcomes p match { v? => f(v,q)'call_outcomes, null => empty_effect(), } "
+        "{ p match { v? => ";
+    let end = ", null => q, } }";
+    let swapped = assemble(contract, "f(q,v)", end);
+    let alias = assemble(contract, "{ let x = v; f(x,q) }", end);
+    repair(7301u16, swapped.as_str(), alias.as_str());
+    let rebound = assemble(contract, "{ var x = v; x = q; f(x,q) }", end);
+    let direct = assemble(contract, "f(v,q)", end);
+    repair(7301u16, rebound.as_str(), direct.as_str());
+    let joined = assemble(contract, "f(if q == 0u32 { q } else { v },q)", end);
+    repair(7301u16, joined.as_str(), direct.as_str());
+}

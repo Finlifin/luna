@@ -263,6 +263,7 @@ fn retains(facts: Slice<places.Fact>, .allow_result: bool = false) -> bool {
 }
 
 struct ArgumentProofs {
+    value_paths: Vec<contracts.Binding> = Vec<contracts.Binding>.new(),
     initializers: HashMap<LocalIdx, ExprId> = HashMap<LocalIdx, ExprId>.new(),
     closure_ids: Vec<ExprId> = Vec<ExprId>.new(),
     closure_drafts: Vec<oracle.Draft> = Vec<oracle.Draft>.new(),
@@ -299,6 +300,48 @@ impl ArgumentProofs {
             current = next;
         }
         current
+    }
+
+    -- Scalar payloads do not create memory origins. Keep their invocation
+    -- identity separate from reachability, using the same arm/field path
+    -- as the contract. A local shared by alternatives must agree on every
+    -- incoming path. Once ambiguous, it stays ambiguous.
+    fn bind_value(
+        *self,
+        body: *BodyIr<>,
+        local: LocalIdx,
+        source: ExprId,
+        component: ?Place,
+    ) -> !VerifyErr void {
+        return while body.locals_slice()[local.index()].is_mutable.*;
+        var origin: ?Place = null;
+        if component is path? do {
+            if self.formal_value(body, source)! is base? do {
+                origin = path.rebase(base, source)!;
+            }
+        }
+        for i in 0usize..self.value_paths.len() {
+            let prev = self.value_paths.get(i).unwrap();
+            continue while prev.local != local;
+            if prev.origin != origin {
+                self.value_paths.set(i, contracts.Binding { local: local, origin: null });
+            }
+            return;
+        }
+        self.value_paths.push(contracts.Binding { local: local, origin: origin });
+    }
+
+    fn formal_value(*self, body: *BodyIr<>, value: ExprId) -> !VerifyErr ?Place {
+        let node = BodyExprView<.body = body> { id: self.initializer(body, value) }
+        let .local_read(local) = node else { return null; }
+        let meta = body.locals_slice()[local.index()].*;
+        return null while meta.is_mutable;
+        return Place.local(body, local)! while meta.is_param;
+        for i in 0usize..self.value_paths.len() {
+            let item = self.value_paths.get(i).unwrap();
+            return item.origin while item.local == local;
+        }
+        null
     }
 
     fn save_closure(*self, literal: ExprId, facts: Slice<places.Fact>, behavior: oracle.Behavior) {
