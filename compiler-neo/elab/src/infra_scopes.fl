@@ -11,6 +11,30 @@ use sigs.{Binder, primitive, reference}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
+-- Reading a field of a dereferenced record p.*.field selects the
+-- same value as loading the field pointer p.field.*. This equivalence
+-- only applies to a value projection. A field projected through a loaded
+-- pointer must keep the intervening dereference and its distinct owner.
+fn projected_field(
+    pool: *luna_pool.SemanticPool<>,
+    base: TermId,
+    ordinal: u32,
+    through_pointer: bool,
+) -> TermId {
+    if
+        not through_pointer
+            and pool.tag_of(base) == RawTermTag.runtime_field
+            and pool.extra_word(base, 1usize) == u32.MAX
+    {
+        let field = [pool.extra_word(base, 0usize).unwrap(), ordinal];
+        let address = pool.intern(RawTermTag.runtime_field, 0u32, field.as_slice());
+        let load = [address.raw_u32(), u32.MAX];
+        return pool.intern(RawTermTag.runtime_field, 0u32, load.as_slice());
+    }
+    let field = [base.raw_u32(), ordinal];
+    pool.intern(RawTermTag.runtime_field, 0u32, field.as_slice())
+}
+
 fn child_named(scope: UnitInput, decl: DeclId, name: SymId) -> ?DeclId {
     let owner = scope.owner(decl)?;
     let h = scope.hir;
@@ -301,10 +325,8 @@ impl:scopes Binder {
                     TermId
                         .from_raw(pool.extra_word(ty, i * 2usize + 2usize).unwrap())
                         .ok_or(ElabErr.InvalidType)!;
-                let pair = [base.raw_u32(), i.as(u32)];
-
                 return (
-                    pool.intern(RawTermTag.runtime_field, 0u32, pair.as_slice()),
+                    projected_field(pool, base, i.as(u32), indirect),
                     if indirect { pool.alloc_term(RawTermTag.pointer, field.raw_u32()) } else { field },
                 );
             }
@@ -331,8 +353,7 @@ impl:scopes Binder {
 
             if entry.name == key {
                 let field = inner.resolve(inner.child(child, 0usize)!)!;
-                let pair = [base.raw_u32(), position];
-                let path = pool.intern(RawTermTag.runtime_field, 0u32, pair.as_slice());
+                let path = projected_field(pool, base, position, indirect);
                 var args = Vec<luna_pool.TypeRef>.new();
 
                 if tag == RawTermTag.nominal {
@@ -671,4 +692,21 @@ impl:scopes Binder {
         }
         self.resolve(id)
     }
+}
+
+test borrowed_record_fields_keep_loaded_pointer_boundaries {
+    var pool = luna_pool.SemanticPool<>.new();
+    let p = pool.ref;
+    let arg = p.try_bound(0u32, 1u32, 2u32).unwrap();
+    let loaded = p.intern(RawTermTag.runtime_field, 0u32, [arg.raw_u32(), u32.MAX].as_slice());
+    let field = projected_field(p, arg, 3u32, true);
+    let loaded_field = p.intern(RawTermTag.runtime_field, 0u32, [field.raw_u32(), u32.MAX].as_slice());
+    std.panic.assert_eq(projected_field(p, loaded, 3u32, false), loaded_field);
+    std.panic.assert(projected_field(p, loaded, 2u32, false) != loaded_field);
+    std.panic.assert(projected_field(p, loaded, 3u32, true) != loaded_field);
+    std
+        .panic
+        .assert(
+            projected_field(p, loaded_field, 3u32, true) != projected_field(p, loaded_field, 3u32, false),
+        );
 }

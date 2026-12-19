@@ -208,6 +208,24 @@ fn make_row(pool: *SemanticPool<>, tag: RawTermTag, items: *Vec<u32>) -> TermId 
     pool.intern(tag, 0u32, items.as_slice())
 }
 
+-- A checked AsCell on a record value can project the first field
+-- through the receiver's final load. Match only that one exchange:
+-- p.*.field is p.field.*, never the address p.field or a sibling of p.
+fn direct_projection(bound: Place, actual: Place) -> !VerifyErr bool {
+    return true while bound.covers(actual);
+    return false while bound.depth == 0u32
+        or actual.depth <= bound.depth
+        or bound.indirect'bitvec[0..1].as(u32) == 0u32
+        or bound.field_from_end(0u32) != 0u32;
+
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+    let receiver = bound.prefix(bound.depth - 1u32, site)!;
+    let field = actual.field_from_end(actual.depth - bound.depth);
+    let address = receiver.project(field, site)!;
+    let loaded = address.pointee(site)!;
+    loaded.covers(actual)
+}
+
 impl Signature {
     fn empty() -> Self = Self { returns: Vec<Place>.new() }
 
@@ -468,7 +486,10 @@ impl Signature {
             return_root(fc.pool, cell)!
         }
         let root = place.ok_or(VerifyErr.CfgMalformed)!;
-        return error VerifyErr.CfgMalformed while not info.returns.get(0usize).unwrap().covers(root);
+        return error VerifyErr.CfgMalformed while not direct_projection(
+            info.returns.get(0usize).unwrap(),
+            root,
+        )!;
         info.returns.set(0usize, root);
         info
     }
@@ -618,6 +639,21 @@ test result_dereference_is_distinct_from_field_zero_in_frozen_facts {
     var encoded = Vec<u32>.new();
     a.encode(encoded.ref);
     std.panic.assert_eq(Place.decode(encoded.as_slice(), 0usize), a);
+}
+
+test direct_view_preserves_the_loaded_receiver {
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+    let root = Place { root: .param, ordinal: 2u32 }
+    let receiver = root.project(4u32, site).unwrap();
+    let loaded = receiver.pointee(site).unwrap();
+    let address = receiver.project(3u32, site).unwrap();
+    let value = address.pointee(site).unwrap();
+    let sibling = root.project(5u32, site).unwrap();
+    let elsewhere = sibling.pointee(site).unwrap();
+    std.panic.assert(direct_projection(loaded, value).unwrap());
+    std.panic.assert(not direct_projection(loaded, address).unwrap());
+    std.panic.assert(not direct_projection(elsewhere, value).unwrap());
+    std.panic.assert(not direct_projection(loaded, address.project(0u32, site).unwrap()).unwrap());
 }
 
 test result_paths_use_the_same_slot_width_as_summary_places {

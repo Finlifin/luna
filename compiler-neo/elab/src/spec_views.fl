@@ -31,7 +31,13 @@ fn contract_origin(b: *sigs.Binder, value: TermId) -> !ElabErr TermId {
 
 -- Rebase the returned field chain of a single-receiver spec on the
 -- caller's receiver. Never transfer a result from an unrelated formal.
-fn on_receiver(fc: *Fcu<>, path: TermId, receiver: TermId, depth: u32) -> ?TermId {
+fn on_receiver(
+    fc: *Fcu<>,
+    path: TermId,
+    receiver: TermId,
+    depth: u32,
+    .value_receiver: bool = false,
+) -> ?TermId {
     if fc.pool.tag_of(path) matches .bound or .bound_large {
         let (_, slot, sort) = fc.pool.bound_parts(path);
         return null while slot != 0u32 or sort != 2u32;
@@ -40,8 +46,20 @@ fn on_receiver(fc: *Fcu<>, path: TermId, receiver: TermId, depth: u32) -> ?TermI
 
     return null while depth >= 4u32 or fc.pool.tag_of(path) != RawTermTag.runtime_field;
     let parent = TermId.from_raw(fc.pool.extra_word(path, 0usize)?)?;
-    let base = on_receiver(fc, parent, receiver, depth + 1u32)?;
-    let pair = [base.raw_u32(), fc.pool.extra_word(path, 1usize)?];
+    let base = on_receiver(fc, parent, receiver, depth + 1u32, .value_receiver = value_receiver)?;
+    let ordinal = fc.pool.extra_word(path, 1usize)?;
+
+    -- A nominal AsCell receives its argument by value. Only its first
+    -- field is known to project that value. Later steps may follow a
+    -- separate pointer and cannot commute with a load.
+    if
+        value_receiver
+            and ordinal < u32.MAX - 1u32
+            and (fc.pool.tag_of(parent) matches .bound or .bound_large)
+    {
+        return infra_scopes.projected_field(fc.pool, base, ordinal, false);
+    }
+    let pair = [base.raw_u32(), ordinal];
     fc.pool.intern(RawTermTag.runtime_field, 0u32, pair.as_slice())
 }
 
@@ -85,7 +103,8 @@ fn cell_view(
     let member = binder.member(selected, name)?;
     let file = input.for_decl(member)?;
     if transparent_path(pt, file, member, fuel) is path? do {
-        return on_receiver(fc, path, actual, 0u32);
+        let nominal = fc.pool.tag_of(ty) matches .nominal or .nominal_nullary;
+        return on_receiver(fc, path, actual, 0u32, .value_receiver = nominal);
     }
 
     -- A selector denotes only a subset of a cell. Never erase it to a
