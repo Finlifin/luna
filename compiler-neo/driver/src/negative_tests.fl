@@ -2650,6 +2650,36 @@ test block_aliases_are_lexically_scoped_and_resolve_to_their_target {
     );
 }
 
+test quoted_effects_keep_the_selected_state_view {
+    let root = "compiler-neo/driver/fixtures/wave5/sysroot";
+    let head =
+        "trait State { spec fn storage(*self)->MemoryView { self'refcell } } "
+        "struct Device {} impl State for Device { spec fn storage(*self)->MemoryView { ";
+    let tail =
+        " } } const INSTANCE:Device=Device {} "
+        "struct Store where T :- State, quote s:lift *T {} "
+        "impl Store<T,s> where T :- State, quote s:lift *T { "
+        "pub fn store(*self) where outcomes write(T.as(State).storage(s)) {} } "
+        "pub fn run(x:*Store<Device,INSTANCE.ref>) { x.store(); }";
+    let bad = assemble(head, "self'refcell", tail);
+    let good = assemble(head, "empty_view()", tail);
+    repair(7301u16, bad.as_str(), good.as_str(), .detail = "INSTANCE", .sysroot = root);
+}
+
+test forwarded_effects_require_the_same_receiver_projection {
+    let root = "compiler-neo/driver/fixtures/wave5/sysroot";
+    let head =
+        "pub fn touch(a:*T) where T, outcomes write(a'refcell) {} "
+        "trait State { fn act(*self) where outcomes write(Self.storage(self)); "
+        "spec fn storage(*self)->MemoryView { self'refcell } } "
+        "struct Store where T :- State, quote s:lift *T {} "
+        "impl Store<T,s> where T :- State, quote s:lift *T { "
+        "pub fn store(*self) where outcomes write(T.as(State).storage(s)) { ";
+    let bad = assemble(head, "touch(s);", " } }");
+    let good = assemble(head, "s.act();", " } }");
+    repair(7301u16, bad.as_str(), good.as_str(), .sysroot = root);
+}
+
 test prove_scalar_exit_before_forwarding_the_call {
     let start = "pub fn wrapper(n:usize) -> r:usize where ensures r == n, { identity(";
     let end = ") } pub fn identity(x:usize) -> r:usize where ensures r == x, { x }";
@@ -2698,4 +2728,32 @@ test checked_exit_uses_public_observations_and_a_strict_capacity_bound {
     let inclusive = assemble(start, "<=", end);
     let strict = assemble(start, "<", end);
     repair(7301u16, inclusive.as_str(), strict.as_str());
+}
+
+test private_summary_preserves_the_checked_effect_member {
+    let root = "compiler-neo/driver/fixtures/wave5/sysroot";
+    let head =
+        "pub fn touch(a:*T) where T, outcomes write(a'refcell) {} "
+        "trait State { fn act(*self) where outcomes write(Self.storage(self)); "
+        "spec fn storage(*self)->MemoryView { self'refcell } } "
+        "struct Store where T :- State, quote s:lift *T {} "
+        "impl Store<T,s> where T :- State, quote s:lift *T { fn bridge(*self) { ";
+    let tail = " } pub fn store(*self) where outcomes write(T.as(State).storage(s)) { self.bridge(); } }";
+    let bad = assemble(head, "touch(s);", tail);
+    let good = assemble(head, "s.act();", tail);
+    repair(7301u16, bad.as_str(), good.as_str(), .sysroot = root);
+}
+
+test function_quote_uses_the_selected_implementation_for_a_global {
+    let root = "compiler-neo/driver/fixtures/wave5/sysroot";
+    let head =
+        "trait State { fn act(*self) where outcomes write(Self.storage(self)); "
+        "spec fn storage(*self)->MemoryView { self'refcell } } struct Device {} "
+        "impl State for Device { fn act(*self) {} spec fn storage(*self)->MemoryView { ";
+    let tail =
+        " } } const INSTANCE:Device=Device {} pub fn act() where T :- State, quote s:lift *T, "
+        "outcomes write(T.as(State).storage(s)) { s.act(); } pub fn run(){ act<Device,INSTANCE.ref>(); }";
+    let bad = assemble(head, "self'refcell", tail);
+    let good = assemble(head, "empty_view()", tail);
+    repair(7301u16, bad.as_str(), good.as_str(), .detail = "INSTANCE", .sysroot = root);
 }

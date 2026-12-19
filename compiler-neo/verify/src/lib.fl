@@ -17,7 +17,13 @@ use quote_origins;
 use tests;
 use view_relations;
 pub use conformance.requirement;
-pub use contracts.{append_view_decision, boundary, checked_public_contract, public_contract}
+pub use contracts.{
+    append_view_decision,
+    boundary,
+    checked_contract_data,
+    checked_public_contract,
+    public_contract,
+}
 pub use drop_effects.drop_method;
 pub use outcome_cases.conditional_effects;
 pub use postconditions.prove_exit;

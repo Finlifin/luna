@@ -72,6 +72,7 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
     var words = Vec<u32>.new();
     var declared = false;
     var conditions = Vec<u32>.new();
+    var views = Vec<u32>.new();
     var forwarding = Vec<luna_pool.TermId>.new();
     var proved_empty = false;
     for i in 0usize..h.node(owner.node).unwrap().children.len_usize() {
@@ -106,7 +107,7 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
         }
 
         var diagnostics = Vec<luna_base.CompilerDiag<>>.new();
-        let encoded = luna_verify.checked_public_contract<fc>(unit.ref.body.body)# {
+        let encoded = luna_verify.checked_contract_data<fc>(unit.ref.body.body)# {
             emit_diag(d) => frontend.record(diagnostics.ref, d),
         }
 
@@ -114,10 +115,12 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
             fc.report(d);
         }
 
-        words = encoded! {
+        let (contract, projections) = encoded! {
             _ => return error DriverErr.CompilationFailed,
         }
 
+        words = contract;
+        views = projections;
         if not owner.modifiers.is_spec {
             -- Keep public scalar calls intact in a separate recipe. The
             -- ordinary pass above is authoritative for checks and effects.
@@ -223,6 +226,7 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
                 .direct_view = direct,
                 .trait_bound = bound.as_slice(),
                 .conditions = conditions.as_slice(),
+                .effect_views = views.as_slice(),
             );
     }
 }
@@ -407,6 +411,7 @@ fn provide(
                     decl: batch[i].decl.*,
                     summary: result.summary.*,
                     words: result.extra_words.as_slice(),
+                    effect_members: result.effect_members.as_slice(),
                 },
             );
     }

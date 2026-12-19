@@ -29,6 +29,7 @@ struct Contract {
 
     -- Revision-local. Only a checked definition can publish this relation.
     proven_exit: ?ExtraSlice = null,
+    effect_views: ?ExtraSlice,
     words: ExtraSlice,
     forwarding: ?ExtraSlice,
 
@@ -49,6 +50,9 @@ struct DeclColumns {
     signatures: Vec<?luna_pool.TypeId>,
     values: Vec<?TermId>,
     summaries: Vec<?FnVerificationSummary>,
+
+    -- Same lifetime as summaries, with no persistent image representation.
+    effect_members: Vec<ExtraSlice>,
     contracts: Vec<?Contract>,
     contract_extra: Vec<u32>,
     layouts: Vec<?TypeLayout>,
@@ -72,6 +76,7 @@ impl DeclColumns {
             signatures: Vec<?luna_pool.TypeId>.new(),
             values: Vec<?TermId>.new(),
             summaries: Vec<?FnVerificationSummary>.new(),
+            effect_members: Vec<ExtraSlice>.new(),
             contracts: Vec<?Contract>.new(),
             contract_extra: Vec<u32>.new(),
             layouts: Vec<?TypeLayout>.new(),
@@ -103,6 +108,7 @@ impl DeclColumns {
             self.signatures.buffer(),
             self.values.buffer(),
             self.summaries.buffer(),
+            self.effect_members.buffer(),
             self.contracts.buffer(),
             self.layouts.buffer(),
             self.body_indices.buffer(),
@@ -127,6 +133,7 @@ impl DeclColumns {
         self.signatures.push(null);
         self.values.push(null);
         self.summaries.push(null);
+        self.effect_members.push(ExtraSlice.EMPTY);
         self.contracts.push(null);
         self.layouts.push(null);
         self.body_indices.push(null);
@@ -337,6 +344,7 @@ impl DeclColumns {
         for j in 0usize..7usize {
             return false while summary.range(j).unwrap().end_usize() > self.summary_extra.len();
         }
+        self.effect_members[i].* = ExtraSlice.EMPTY;
         self.summaries[i].* = summary;
         true
     }

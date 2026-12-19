@@ -18,11 +18,13 @@ pub struct VerificationRecord {
     pub decl: DeclId,
     pub summary: FnVerificationSummary,
     pub words: Slice<u32>,
+    pub effect_members: Slice<u32> = Slice<u32>.empty(),
 }
 
 pub struct Certificate {
     pub summary: FnVerificationSummary,
     pub words: Vec<u32>,
+    pub effect_members: Vec<u32> = Vec<u32>.new(),
 }
 
 fn packed_range(cursor: *u32, len: u32) -> ?ExtraSlice {
@@ -73,11 +75,12 @@ fn commit_set_contract(
     direct_view: ?TermId,
     trait_bound: Slice<u32>,
     conditions: Slice<u32>,
+    effect_views: Slice<u32>,
 ) -> bool
 where
     outcomes
         modify(cols)
-            and read(words, forwarding, trait_bound, conditions, .heap, .external)
+            and read(words, forwarding, trait_bound, conditions, effect_views, .heap, .external)
             and write(.heap, .external)
             and kill(cols.contract_extra.buffer(), .heap, .external)
             and system(),
@@ -112,17 +115,24 @@ where
         guards = ExtraSlice.new(after.as(u32), conditions.len().as(u32));
         return false while guards.is_none();
     }
+    let last = after + conditions.len();
+    return false while effect_views.len() > u32.MAX.as(usize) - last;
+    var views: ?ExtraSlice = null;
+    if not effect_views.is_empty() {
+        views = ExtraSlice.new(last.as(u32), effect_views.len().as(u32));
+        return false while views.is_none();
+    }
     cols.contract_extra.extend_from_slice(words);
     cols.contract_extra.extend_from_slice(trait_bound);
     for i in 0usize..forwarding.len() {
         cols.contract_extra.push(forwarding[i].*.raw_u32());
     }
     cols.contract_extra.extend_from_slice(conditions);
-    cols
-        .contracts[i]
-        .* = decl_columns.Contract {
+    cols.contract_extra.extend_from_slice(effect_views);
+    cols.contracts[i].* = decl_columns.Contract {
         trait_bound: bound,
         conditions: guards,
+        effect_views: views,
         words: span,
         forwarding: recipes,
         direct_view: direct_view,
@@ -136,16 +146,20 @@ where
         modify(cols)
             and read(records, .heap, .external)
             and write(.heap, .external)
-            and kill(cols.summary_extra.buffer(), .heap, .external)
+            and kill(cols.summary_extra.buffer(), cols.contract_extra.buffer(), .heap, .external)
             and system(),
 {
     var cursor = cols.summary_extra.len().as(u32);
     var batch = Vec<FnVerificationSummary>.new();
+    var local_end = cols.contract_extra.len();
     for i in 0usize..records.len() {
         let item = records[i];
         let index? = cols.local_index(item.decl.*) else { return false; }
         return false while cols.summaries.get(index).unwrap().is_some();
         let cert? = relocate(item.summary.*, cursor.ref) else { return false; }
+        let count = item.effect_members.*.len();
+        return false while count % 2usize != 0usize or count > u32.MAX.as(usize) - local_end;
+        local_end += count;
         batch.push(cert);
     }
     for i in 0usize..records.len() {
@@ -154,6 +168,12 @@ where
             cols.summary_extra.extend_from_slice(item.summary.*.words(item.words.*, j).unwrap());
         }
         let index = cols.local_index(item.decl.*).unwrap();
+        let members = item.effect_members.*;
+        if not members.is_empty() {
+            let start = cols.contract_extra.len();
+            cols.contract_extra.extend_from_slice(members);
+            cols.effect_members[index].* = ExtraSlice.new(start.as(u32), members.len().as(u32)).unwrap();
+        }
         cols.summaries[index].* = batch.get(i).unwrap();
     }
     true
@@ -182,11 +202,12 @@ impl:verified_products DenseDeclTable {
         .direct_view: ?TermId = null,
         .trait_bound: Slice<u32> = Slice<u32>.empty(),
         .conditions: Slice<u32> = Slice<u32>.empty(),
+        .effect_views: Slice<u32> = Slice<u32>.empty(),
     ) -> bool
     where
         outcomes
             modify(self)
-                and read(words, forwarding, trait_bound, conditions, .heap, .external)
+                and read(words, forwarding, trait_bound, conditions, effect_views, .heap, .external)
                 and write(.heap, .external)
                 and kill(self.storage, .heap, .external)
                 and system(),
@@ -201,6 +222,7 @@ impl:verified_products DenseDeclTable {
             direct_view,
             trait_bound,
             conditions,
+            effect_views,
         )
     }
 
@@ -268,6 +290,18 @@ impl:verified_products DenseDeclTable {
         let i = cols.local_index(id)?;
         let contract = cols.contracts.get(i).unwrap()?;
         let span = contract.conditions?;
+        var result = Vec<u32>.new();
+        result
+            .extend_from_slice(cols.contract_extra.as_slice().slice(span.start_usize(), span.end_usize())?);
+        result
+    }
+
+    pub fn effect_views(*self, id: DeclId) -> ?Vec<u32> {
+        let guard = self.storage.read();
+        let cols = guard.as_ptr();
+        let i = cols.local_index(id)?;
+        let contract = cols.contracts.get(i).unwrap()?;
+        let span = contract.effect_views?;
         var result = Vec<u32>.new();
         result
             .extend_from_slice(cols.contract_extra.as_slice().slice(span.start_usize(), span.end_usize())?);
@@ -359,35 +393,49 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
 
         cols.contracts[i].* = null;
         cols.summaries[i].* = null;
+        cols.effect_members[i].* = ExtraSlice.EMPTY;
         cols.body_indices.get(i).unwrap().is_none() or commit_discard_body(cols, id)
     }
 
     -- Materialize only the requested function's seven ranges. The original
     -- mapped summary and cold body pages need no deserialization.
     pub fn certificate(*self, id: DeclId) -> !FlimgErr ?Certificate {
-        let s? = self.summary(id)! else { return null; }
-        var cursor = 0u32;
-        let compact = relocate(s, cursor.ref).ok_or(FlimgErr.InvalidRecord)!;
         var words = Vec<u32>.new();
-        if self.upstream(id) is image? do {
+        var members = Vec<u32>.new();
+        let summary = if self.upstream(id) is image? do {
+            let s? = image.summary(self.pool, id.raw_u32() - image.decl_base.*)! else { return null; }
             for j in 0usize..7usize {
                 let data = image.summary_extra(s.range(j).unwrap())!;
                 for k in 0usize..s.range(j).unwrap().len_usize() {
                     words.push(flimg_reader.uint(data, k * 4usize, 4usize).as(u32));
                 }
             }
+            s
         } else {
+            -- The portable summary and its projection evidence belong
+            -- to the same revision. Read them under one shared guard.
             let guard = self.decls.storage.read();
             let cols = guard.as_ptr();
+            let s? = cols.summary(id) else { return null; }
+            let index = cols.local_index(id).ok_or(FlimgErr.InvalidRecord)!;
+            let span = cols.effect_members.get(index).unwrap();
+            if not span.is_empty() {
+                let storage = cols.contract_extra.as_slice();
+                let local = storage.slice(span.start_usize(), span.end_usize());
+                members.extend_from_slice(local.ok_or(FlimgErr.InvalidRecord)!);
+            }
             for j in 0usize..7usize {
                 words.extend_from_slice(s.words(cols.summary_words(), j).ok_or(FlimgErr.InvalidRecord)!);
             }
+            s
         }
+        var cursor = 0u32;
+        let compact = relocate(summary, cursor.ref).ok_or(FlimgErr.InvalidRecord)!;
         let fresh = compact.seal(self.pool, words.as_slice())! {
             _ => return error FlimgErr.InvalidRecord,
         }
-        return error FlimgErr.InvalidRecord while fresh.summary_hash != s.summary_hash;
-        Certificate { summary: compact, words: words }
+        return error FlimgErr.InvalidRecord while fresh.summary_hash != summary.summary_hash;
+        Certificate { summary: compact, words: words, effect_members: members }
     }
 }
 

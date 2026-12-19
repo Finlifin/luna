@@ -72,7 +72,7 @@ struct Place {
     -- This bit describes the substitution, not a new alias class.
     carried: bool = false,
 
-    -- Only a result contract uses this refinement. Alias, kill and
+    -- View contracts use this refinement. Alias, kill and
     -- separation checks still see the full receiver. Encoding erases
     -- the local proof and retains that same conservative footprint.
     projection: ?luna_base.DeclId = null,
@@ -416,7 +416,7 @@ impl Fact {
     }
 
     fn covers(self, other: Self) -> bool {
-        if self.action == .returned and self.place.projection.is_some() {
+        if self.place.projection.is_some() {
             return self == other;
         }
         self.action == other.action and self.place.covers(other.place) and self.target.covers(other.target)

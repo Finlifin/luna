@@ -959,7 +959,11 @@ pub fn conditional_effects(
         effects.clear();
         contracts.collect(pool, body, expr, effects.ref, 0u32, false)!;
         for j in 0usize..effects.len() {
-            effects.get(j).unwrap().encode(out.ref);
+            -- Conditional recipes are revision-local. Never restore a
+            -- projected effect as a write to the whole receiver.
+            let fact = effects.get(j).unwrap();
+            fact.encode(out.ref);
+            out.push(if fact.place.projection is member? do { member.raw_u32() + 1u32 } else { 0u32 });
         }
     }
     out
@@ -1156,8 +1160,8 @@ fn forwarding(
         or start < boundary
         or middle < start
         or middle > data.len()
-        or (middle - start) % Fact.WIDTH != 0usize
-        or (data.len() - middle) % Fact.WIDTH != 0usize;
+        or (middle - start) % (Fact.WIDTH + 1usize) != 0usize
+        or (data.len() - middle) % (Fact.WIDTH + 1usize) != 0usize;
     let caller? = fc.decls.source(body.owner.*) else { return null; }
     let callee? = fc.decls.source(decl) else { return null; }
     let local = caller.pkg == callee.pkg and caller.owner.module == callee.owner.module;
@@ -1180,7 +1184,11 @@ fn forwarding(
     contracts.collect(fc.pool, body, outer.no, out.ref.no.allowed, 0u32, false)!;
     var pos = start;
     while pos < data.len() {
-        let f = Fact.decode(data, pos).ok_or(VerifyErr.CfgMalformed)!;
+        var f = Fact.decode(data, pos).ok_or(VerifyErr.CfgMalformed)!;
+        let extra = data[pos + Fact.WIDTH].*;
+        if extra != 0u32 {
+            f.place.projection = luna_base.DeclId.new(extra - 1u32).ok_or(VerifyErr.CfgMalformed)!;
+        }
         if pos < middle {
             out.yes.effects.push(f);
 
@@ -1192,7 +1200,7 @@ fn forwarding(
         } else {
             out.no.effects.push(f);
         }
-        pos += Fact.WIDTH;
+        pos += Fact.WIDTH + 1usize;
     }
     out
 }

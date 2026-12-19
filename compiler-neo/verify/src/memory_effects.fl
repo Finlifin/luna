@@ -43,6 +43,7 @@ struct Analysis {
     async_arm: ?ExprId = null,
     captures: ExtraSlice = ExtraSlice.EMPTY,
     escaping_exit: bool = false,
+    empty_views: ?*pipeline.EmptyViews = null,
 }
 
 fn borrowed(pool: *SemanticPool<>, ty: TermId) -> bool {
@@ -771,6 +772,11 @@ impl Analysis {
         .result_view: bool = false,
     ) -> !VerifyErr void {
         return while f.action == .empty;
+        if self.empty_views.* is evidence? do {
+            if f.place.projection is member? do {
+                return while evidence.includes(id, f.place, member);
+            }
+        }
         let from = if
             elements
                 and f.action == .returned
@@ -1401,6 +1407,7 @@ fn analyze(
     sig: *Signature,
     .projected_drops: Slice<Fact> = Slice<Fact>.empty(),
     .drop_calls: ?*drop_effects.DropCalls = null,
+    .empty_views: ?*pipeline.EmptyViews = null,
 ) -> !VerifyErr MemoryEffects {
     let bounds = declared(body, .pool = fc.pool)!;
     let id = body.owner.*;
@@ -1439,7 +1446,14 @@ fn analyze(
         callsite_behaviors: Vec<u32>.new(),
     }
 
-    var ctx = Analysis { fc: fc, body: body, oracle: oracle, output: output, root: cfg.entry.* }
+    var ctx = Analysis {
+        fc: fc,
+        body: body,
+        oracle: oracle,
+        output: output,
+        root: cfg.entry.*,
+        empty_views: empty_views,
+    }
     ctx.drop_calls = drop_calls;
     let count = body.expr_count();
     if body.flags.*.has_async_effect or body.ops_slice().contains(RawOp.effect_handle.ref) {
