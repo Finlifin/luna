@@ -3807,6 +3807,7 @@ fn is_trivially_irrefutable_pa_pat(pat: &PaPattern) -> bool {
         PaPattern::Wild => true,
         PaPattern::Bind { subpattern, .. } => is_trivially_irrefutable_pa_pat(subpattern),
         PaPattern::Tuple(elems) => elems.iter().all(is_trivially_irrefutable_pa_pat),
+        PaPattern::Record(fields) => fields.values().all(is_trivially_irrefutable_pa_pat),
         _ => false,
     }
 }
@@ -3901,15 +3902,7 @@ pub(crate) fn check_let_pattern_irrefutable(
         );
         return Err(ElabError::Failed(diag));
     }
-    let scrut_is_symbolic = scrutinee_ty.core == TermId::ANY_TYPE
-        || fcu_tyres::contains_symbolic_param(elab.pool(), scrutinee_ty.core)
-        || matches!(
-            elab.pool().view(scrutinee_ty.core),
-            TermData::AssociatedType { .. }
-                | TermData::FieldType { .. }
-                | TermData::ComptimeCall { .. }
-        );
-    if scrut_is_symbolic {
+    if scrutinee_ty.core == TermId::ANY_TYPE {
         return Ok(());
     }
     let Ok(arm) = PaMatchArm::new(0, pat.clone(), false) else {

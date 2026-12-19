@@ -2270,6 +2270,40 @@ fn main() -> i32 {
 "#,
         &["E2301", "else"],
     );
+    assert_check_rejects(
+        "issue_0258_bare_refutable_let_generic_optional",
+        r#"
+fn bad(x: ?T) -> T where T {
+    let v? = x;
+    v
+}
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2301", "else"],
+    );
+    assert_check_rejects(
+        "issue_0258_bare_refutable_let_generic_enum",
+        r#"
+enum GenericEnum where T { a(T), b }
+fn bad(x: GenericEnum<T>) -> T where T {
+    let GenericEnum.a(v) = x;
+    v
+}
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2301", "else"],
+    );
+    assert_check_rejects(
+        "issue_0258_bare_refutable_let_generic_error_result",
+        r#"
+fn bad(x: !E T) -> T where E, T {
+    let v! = x;
+    v
+}
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2301", "else"],
+    );
 
     // 4. Positive controls: adding `_ => ...` after `Then`/nested `Guard` compiles cleanly
     //    (with NO false `W2302` unreachable-arm warning), and irrefutable `let` (struct, tuple,
@@ -2351,5 +2385,273 @@ fn main() -> i32 {
 "#;
     for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
         assert_eq!(build_and_run_opt("issue_0260_positive_err_payload", positive, opt), 42);
+    }
+}
+
+#[test]
+fn issue_0261_implicit_drop_invalidates_occurrence_narrowing() {
+    // 1. Block scope exit implicit `Drop` invalidates narrowing on address-taken `opt` (`E2202`).
+    assert_check_rejects(
+        "issue_0261_block_exit_drop",
+        r#"
+struct ResetOnDrop { target: *?*u64 }
+impl Drop for ResetOnDrop {
+    fn drop(*self) -> void { self.target.*.* = null; }
+}
+fn test_block_drop() -> u64 {
+    var v: u64 = 42u64;
+    var opt: ?*u64 = v.ref;
+    let p: *?*u64 = opt.ref;
+    if opt != null {
+        do {
+            let _guard = ResetOnDrop { target: p };
+        };
+        let inner: *u64 = opt;
+        return inner.*;
+    }
+    0u64
+}
+fn main() -> i32 { test_block_drop().as(i32) }
+"#,
+        &["E2202"],
+    );
+
+    // 2. Local overwrite implicit `Drop` invalidates narrowing (`E2202`).
+    assert_check_rejects(
+        "issue_0261_overwrite_drop",
+        r#"
+struct ResetOnDrop { target: *?*u64 }
+impl Drop for ResetOnDrop {
+    fn drop(*self) -> void { self.target.*.* = null; }
+}
+fn test_overwrite_drop() -> u64 {
+    var v: u64 = 11u64;
+    var opt: ?*u64 = v.ref;
+    var dummy: ?*u64 = null;
+    let p: *?*u64 = opt.ref;
+    var g = ResetOnDrop { target: p };
+    if opt != null {
+        g = ResetOnDrop { target: dummy.ref };
+        let inner: *u64 = opt;
+        return inner.*;
+    }
+    0u64
+}
+fn main() -> i32 { test_overwrite_drop().as(i32) }
+"#,
+        &["E2202"],
+    );
+
+    // 3. Expression-statement temporary discard (`Semi`) invalidates narrowing (`E2202`).
+    assert_check_rejects(
+        "issue_0261_semi_temp_drop",
+        r#"
+struct ResetOnDrop { target: *?*u64 }
+impl Drop for ResetOnDrop {
+    fn drop(*self) -> void { self.target.*.* = null; }
+}
+fn test_semi_drop() -> u64 {
+    var v: u64 = 22u64;
+    var opt: ?*u64 = v.ref;
+    let p: *?*u64 = opt.ref;
+    if opt != null {
+        ResetOnDrop { target: p };
+        let inner: *u64 = opt;
+        return inner.*;
+    }
+    0u64
+}
+fn main() -> i32 { test_semi_drop().as(i32) }
+"#,
+        &["E2202"],
+    );
+
+    // 4. Wildcard discard (`let _ = ResetOnDrop { ... };`) invalidates narrowing (`E2202`).
+    assert_check_rejects(
+        "issue_0261_wildcard_drop",
+        r#"
+struct ResetOnDrop { target: *?*u64 }
+impl Drop for ResetOnDrop {
+    fn drop(*self) -> void { self.target.*.* = null; }
+}
+fn test_wild_drop() -> u64 {
+    var v: u64 = 33u64;
+    var opt: ?*u64 = v.ref;
+    let p: *?*u64 = opt.ref;
+    if opt != null {
+        let _ = ResetOnDrop { target: p };
+        let inner: *u64 = opt;
+        return inner.*;
+    }
+    0u64
+}
+fn main() -> i32 { test_wild_drop().as(i32) }
+"#,
+        &["E2202"],
+    );
+
+    // 5. Positive control: `Copy` locals inside a block do NOT invalidate narrowing on `opt`.
+    let positive = r#"
+fn main() -> i32 {
+    var v: i32 = 42i32;
+    var opt: ?*i32 = v.ref;
+    let _p: *?*i32 = opt.ref;
+    if opt != null {
+        do {
+            let k: i32 = 10i32;
+            let _ = k;
+        };
+        let inner: *i32 = opt;
+        return inner.*;
+    }
+    0i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("issue_0261_positive_copy_block", positive, opt), 42);
+    }
+}
+
+#[test]
+fn issue_0223_hoist_partial_eval_operands_covers_comptime_dyncall_effect_and_closure() {
+    // 1. Call with `comptime T: Type` parameter must still reject `Linear` abandonment (`E7409`).
+    assert_check_rejects(
+        "issue_0223_comptime_arg_linear",
+        r#"
+struct Ticket { id: i32 }
+impl Linear for Ticket {}
+struct FailErr { code: i32 }
+fn always_fail_lin() -> !FailErr Ticket { error FailErr { code: 1i32 } }
+fn sink_lin(comptime T: Type, a: Ticket, b: Ticket) -> i32 {
+    let Ticket { id: x } = a;
+    let Ticket { id: y } = b;
+    x + y
+}
+fn test_abandon() -> !FailErr i32 {
+    sink_lin(i32, Ticket { id: 1i32 }, always_fail_lin()!)
+}
+fn main() -> i32 {
+    test_abandon() match { v! => v, error _ => 0i32 }
+}
+"#,
+        &["E7409"],
+    );
+
+    // 2. `DynCall` must reject `Linear` abandonment on early exit in later arg (`E7409`).
+    assert_check_rejects(
+        "issue_0223_dyncall_linear",
+        r#"
+struct Ticket { id: i32 }
+impl Linear for Ticket {}
+trait Consumer {
+    fn take(*self, a: Ticket, b: Ticket) -> i32;
+}
+struct Sink {}
+impl Consumer for Sink {
+    fn take(*self, a: Ticket, b: Ticket) -> i32 {
+        let Ticket { id: x } = a;
+        let Ticket { id: y } = b;
+        x + y
+    }
+}
+fn run_dyn(d: *dyn Consumer, flag: bool) -> i32 {
+    d.take(Ticket { id: 1i32 }, if flag { return 42i32 } else { Ticket { id: 2i32 } })
+}
+fn main() -> i32 {
+    let s = Sink {};
+    run_dyn(s.ref.dyn(Consumer), true)
+}
+"#,
+        &["E7409"],
+    );
+
+    // 3. `EffectRequest` must reject `Linear` abandonment on early exit in later arg (`E7409`).
+    assert_check_rejects(
+        "issue_0223_effect_req_linear",
+        r#"
+struct Ticket { id: i32 }
+impl Linear for Ticket {}
+effect emit_lin(a: Ticket, b: Ticket) -> i32;
+fn run_eff(flag: bool) -> #emit_lin i32 {
+    emit_lin(Ticket { id: 1i32 }, if flag { return 42i32 } else { Ticket { id: 2i32 } })
+}
+fn main() -> i32 {
+    run_eff(true)# {
+        emit_lin(a, b) => {
+            let Ticket { id: x } = a;
+            let Ticket { id: y } = b;
+            resume(x + y)
+        },
+    }
+}
+"#,
+        &["E7409"],
+    );
+
+    // 4. Move-capturing closure callee must reject `Linear` abandonment when arg exits early (`E7409`).
+    assert_check_rejects(
+        "issue_0223_closure_callee_linear",
+        r#"
+struct Ticket { id: i32 }
+impl Linear for Ticket {}
+fn run_closure(flag: bool) -> i32 {
+    let tk = Ticket { id: 1i32 };
+    (|x: i32| -> i32 { let Ticket { id } = tk; id + x })(if flag { return 42i32 } else { 1i32 })
+}
+fn main() -> i32 { run_closure(true) }
+"#,
+        &["E7409"],
+    );
+
+    // 5. Positive native `-O0` & `-O2` execution: `Drop` runs exactly once on each of the 4
+    //    partial-eval early-exit paths (`comptime` arg call, `DynCall`, `EffectRequest`, and
+    //    move-capturing closure callee).
+    let positive = r#"
+struct Tracker { drops: *i32 }
+impl Drop for Tracker {
+    fn drop(*self) -> void { self.drops.*.* = self.drops.*.* + 1i32; }
+}
+struct FailErr { code: i32 }
+fn fail_t() -> !FailErr Tracker { error FailErr { code: 1i32 } }
+fn sink_t(comptime T: Type, a: Tracker, b: Tracker) -> i32 { let _ = a; let _ = b; 0i32 }
+
+trait Consumer {
+    fn take(*self, a: Tracker, b: Tracker) -> i32;
+}
+struct Sink {}
+impl Consumer for Sink {
+    fn take(*self, a: Tracker, b: Tracker) -> i32 { let _ = a; let _ = b; 0i32 }
+}
+
+effect emit_t(a: Tracker, b: Tracker) -> i32;
+
+fn case_comptime(drops: *i32) -> !FailErr i32 {
+    sink_t(i32, Tracker { drops: drops }, fail_t()!)
+}
+fn case_dyncall(d: *dyn Consumer, drops: *i32, flag: bool) -> i32 {
+    d.take(Tracker { drops: drops }, if flag { return 10i32 } else { Tracker { drops: drops } })
+}
+fn case_effect(drops: *i32, flag: bool) -> #emit_t i32 {
+    emit_t(Tracker { drops: drops }, if flag { return 10i32 } else { Tracker { drops: drops } })
+}
+fn case_closure(drops: *i32, flag: bool) -> i32 {
+    let t = Tracker { drops: drops };
+    (|x: i32| -> i32 { let _ = t; x })(if flag { return 10i32 } else { 1i32 })
+}
+
+fn main() -> i32 {
+    var drops: i32 = 0i32;
+    let _ = case_comptime(drops.ref);
+    let s = Sink {};
+    let r2 = case_dyncall(s.ref.dyn(Consumer), drops.ref, true);
+    let r3 = case_effect(drops.ref, true)# {
+        emit_t(a, b) => { let _ = a; let _ = b; resume(0i32) },
+    };
+    let r4 = case_closure(drops.ref, true);
+    if drops == 4i32 { r2 + r3 + r4 + 12i32 } else { drops }
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("issue_0223_positive_drop_on_early_exit", positive, opt), 42);
     }
 }

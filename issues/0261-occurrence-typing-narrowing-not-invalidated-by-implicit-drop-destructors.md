@@ -1,7 +1,7 @@
 # Issue 0261: Occurrence-Typing Narrowings Are Not Invalidated by Implicit `Drop` Destructors
 
 - **Severity**: Sev-0 (Missing type error `E2202` after occurrence narrowing becomes stale, resulting in invalid null-pointer dereference at `-O0` and `-O0`/`-O2` divergence)
-- **Status**: Open on `luna-s1-astra1` (`dev@652734f3`)
+- **Status**: Resolved (`swarm/fix-elab`: `invalidate_mutable_aliases_and_effects()` invoked on block scope exit with non-`Copy` locals, non-`Copy` place overwrite in `OwnedExprKind::Assign`, non-`Copy` temporary discard in `OwnedExprKind::Semi`, wildcard/`else` pattern discard in `OwnedExprKind::Let`, and loop pre-scan in `scan_hir_expr_mutations`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/unit_elab.rs:569-619` (`invalidate_mutable_aliases_and_effects`)
   - `compiler/fcu_elab/src/exprs.rs` (`OwnedExprKind::Block` scope exit, `OwnedExprKind::Assign` local overwrite, and `OwnedExprKind::Semi` temporary discard omit `invalidate_mutable_aliases_and_effects()` when an implicit `Drop` runs)

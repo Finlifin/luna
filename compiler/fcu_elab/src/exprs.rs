@@ -2188,6 +2188,12 @@ fn elaborate_expr_guarded(
                         TypeRef::from_closed(TermId::VOID),
                         range,
                     );
+                    if !decl.comptime
+                        && (matches!(file.pat(cur_pat_id).kind, OwnedPatternKind::Wild)
+                            || decl.otherwise.is_some())
+                    {
+                        maybe_invalidate_on_implicit_drop(exec, elab, bind_ty.core);
+                    }
                     Ok((lp, TypeRef::from_closed(TermId::VOID)))
                 }
             }
@@ -2220,6 +2226,7 @@ fn elaborate_expr_guarded(
             let d = elab
                 .body
                 .emit_discard(e, TypeRef::from_closed(TermId::VOID), range);
+            maybe_invalidate_on_implicit_drop(exec, elab, inner_ty.core);
             Ok((d, TypeRef::from_closed(TermId::VOID)))
         }
         OwnedExprKind::Assign(lhs, rhs) => {
@@ -2246,7 +2253,11 @@ fn elaborate_expr_guarded(
                     unify_expected(elab, rhs_ty, exp, span)?;
                 }
             }
-            commit_assign_place(elab, place, rhs_e, rhs_ty, lhs_span, range)
+            let assign_res = commit_assign_place(elab, place, rhs_e, rhs_ty, lhs_span, range)?;
+            if let Some(exp) = lhs_expected {
+                maybe_invalidate_on_implicit_drop(exec, elab, exp.core);
+            }
+            Ok(assign_res)
         }
         OwnedExprKind::AssignOp(op, lhs, rhs) => {
             elaborate_assign_op_expr(exec, elab, file, *op, *lhs, *rhs, span, range)
@@ -4980,6 +4991,7 @@ fn elaborate_block_contents(
     expected: Option<TypeRef>,
 ) -> ElabResult<(ExprId, TypeRef)> {
     elab.locals.push_scope();
+    let locals_before_block = elab.locals.len();
     let mut stmts = SmallVec::<[ExprId; 8]>::with_capacity(blk.stmts.len());
     for &s in &blk.stmts {
         match elaborate_expr(exec, elab, file, s, None) {
@@ -5054,6 +5066,28 @@ fn elaborate_block_contents(
         },
         None => (ExprId::NONE, TypeRef::from_closed(TermId::VOID)),
     };
+    if (!elab.address_taken_locals.is_empty() || !elab.active_effect_mutated_locals.is_empty())
+        && !elab.modal.contains(UnitModalFlags::IN_COMPTIME)
+        && !elab.in_const_local_init
+        && !matches!(
+            elab.body.header.phase(),
+            Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
+        )
+    {
+        let locals_end = elab.locals.len();
+        for idx in locals_before_block..locals_end {
+            let Some(slot) = elab.locals.get(LocalIdx(idx as u32)) else {
+                continue;
+            };
+            if slot.flags.contains(LocalSlotFlags::COMPTIME) {
+                continue;
+            }
+            if type_may_have_implicit_drop(elab, slot.ty.core) {
+                elab.invalidate_mutable_aliases_and_effects();
+                break;
+            }
+        }
+    }
     elab.locals.pop_scope();
     let e = elab
         .body
@@ -14730,10 +14764,22 @@ fn elaborate_call_expr(
             }
         }
     }
-    let prep_stmts = if !callee_is_abi_variadic {
-        hoist_partial_eval_operands(elab, &mut arg_exprs, range)
+    let hoist_callee = !matches!(
+        elab.body.expr_view(callee_e),
+        body_ir::ExprView::Function { .. } | body_ir::ExprView::TraitMethod { .. }
+    );
+    let (callee_e, prep_stmts) = if hoist_callee {
+        let mut all_ops: SmallVec<[ExprId; 8]> = SmallVec::with_capacity(1 + arg_exprs.len());
+        all_ops.push(callee_e);
+        all_ops.extend_from_slice(&arg_exprs);
+        let stmts = hoist_partial_eval_operands(elab, &mut all_ops, range);
+        let hoisted_callee = all_ops[0];
+        arg_exprs.clear();
+        arg_exprs.extend_from_slice(&all_ops[1..]);
+        (hoisted_callee, stmts)
     } else {
-        SmallVec::new()
+        let stmts = hoist_partial_eval_operands(elab, &mut arg_exprs, range);
+        (callee_e, stmts)
     };
     let e = elab
         .body
@@ -18693,7 +18739,7 @@ fn finish_decl_call_with_positionals(
             check_effect_ops_allowed(elab, &[(decl, req_args)], span)?;
         }
         elab.body.header.flags |= BodyFlags::HAS_EFFECTS;
-        let arg_exprs: SmallVec<[ExprId; 8]> = pre_args.iter().map(|&(e, _)| e).collect();
+        let mut arg_exprs: SmallVec<[ExprId; 8]> = pre_args.iter().map(|&(e, _)| e).collect();
         let op_args = elab
             .pool()
             .alloc_term_slice(elab.tid(), &frozen_core_inputs);
@@ -18728,7 +18774,8 @@ fn finish_decl_call_with_positionals(
         } else {
             (inst_sig, eff_ret)
         };
-        let e = elab.body.emit_effect_request(
+        let prep_stmts = hoist_partial_eval_operands(elab, &mut arg_exprs, range);
+        let raw_e = elab.body.emit_effect_request(
             body_ir::EffectOp {
                 declaration: decl,
                 arguments: op_args,
@@ -18741,6 +18788,7 @@ fn finish_decl_call_with_positionals(
             range,
         );
         elab.invalidate_mutable_aliases_and_effects();
+        let e = wrap_call_prep_if_needed(elab, &prep_stmts, raw_e, req_ret, range);
         return Ok((e, req_ret));
     }
 
@@ -18778,18 +18826,25 @@ fn finish_decl_call_with_positionals(
         } else {
             elab.pool().alloc_extra(elab.tid(), &raw_if_args)
         };
-        let non_recv_args: SmallVec<[CallArgument; 8]> = pre_args
+        let mut dyn_all_ops: SmallVec<[ExprId; 8]> = SmallVec::with_capacity(pre_args.len());
+        dyn_all_ops.push(dyn_recv_e);
+        for &(value, _) in pre_args.iter().skip(1) {
+            dyn_all_ops.push(value);
+        }
+        let dyn_prep_stmts = hoist_partial_eval_operands(elab, &mut dyn_all_ops, range);
+        let dyn_recv_e = dyn_all_ops[0];
+        let non_recv_args: SmallVec<[CallArgument; 8]> = dyn_all_ops
             .iter()
             .skip(1)
             .enumerate()
-            .map(|(idx, &(value, _))| CallArgument {
+            .map(|(idx, &value)| CallArgument {
                 parameter: (idx + 1) as u32,
                 passing: ArgumentPassing::Value,
                 is_default: false,
                 value,
             })
             .collect();
-        let dyn_e = elab.body.emit_dyn_call(
+        let dyn_raw = elab.body.emit_dyn_call(
             dyn_recv_e,
             dyn_if,
             iface_args_slice,
@@ -18801,6 +18856,7 @@ fn finish_decl_call_with_positionals(
             range,
         );
         elab.invalidate_mutable_aliases_and_effects();
+        let dyn_e = wrap_call_prep_if_needed(elab, &dyn_prep_stmts, dyn_raw, final_ret, range);
         return Ok((dyn_e, final_ret));
     }
 
@@ -35343,6 +35399,36 @@ fn body_expr_may_exit_early(body: &body_ir::BodyIrBuilder, root: ExprId) -> bool
                 ..
             } => return true,
             ExprView::EffectRequest { abi, .. } if abi != EffectAbi::DirectPassing => return true,
+            ExprView::EffectRequest { arguments, .. } => {
+                for a in arguments.iter() {
+                    stack.push(a);
+                }
+            }
+            ExprView::EffectComputation { body: inner, .. } => {
+                stack.push(inner);
+            }
+            ExprView::DynCast {
+                value,
+                env_arguments,
+                ..
+            } => {
+                stack.push(value);
+                for ev in env_arguments.iter() {
+                    stack.push(ev);
+                }
+            }
+            ExprView::Intrinsic { inputs, .. } => {
+                for a in inputs.iter() {
+                    stack.push(a);
+                }
+            }
+            ExprView::BitWritePtr { pointer, value, .. } => {
+                stack.push(pointer);
+                stack.push(value);
+            }
+            ExprView::BitAssign { value, .. } | ExprView::BitUpdate { value, .. } => {
+                stack.push(value);
+            }
             ExprView::Closure { captures, .. } => {
                 for c in captures.iter() {
                     stack.push(c.initializer);
@@ -35382,11 +35468,13 @@ fn body_expr_may_exit_early(body: &body_ir::BodyIrBuilder, root: ExprId) -> bool
                 stack.push(value);
             }
             ExprView::LetPattern {
+                pattern,
                 value,
                 guard,
                 otherwise,
                 ..
             } => {
+                push_pattern_exprs_for_effects(|p| body.pat_view(p), pattern, &mut stack);
                 stack.push(value);
                 stack.push(guard);
                 stack.push(otherwise);
@@ -35405,6 +35493,7 @@ fn body_expr_may_exit_early(body: &body_ir::BodyIrBuilder, root: ExprId) -> bool
             } => {
                 stack.push(value);
                 for arm in ExprView::match_arms(arms_raw) {
+                    push_pattern_exprs_for_effects(|p| body.pat_view(p), arm.pattern, &mut stack);
                     stack.push(arm.guard);
                     stack.push(arm.body);
                 }
@@ -35555,18 +35644,22 @@ fn hoist_partial_eval_operands(
     else {
         return stmts;
     };
-    let any_droppable_before = (0..last_exit)
-        .any(|i| type_may_need_drop_or_linear_elab(elab.pt.fcu, elab.body.expr_ty(elems[i]).core));
+    let any_droppable_before = (0..last_exit).any(|i| {
+        let ty = elab.body.expr_ty(elems[i]).core;
+        !is_comptime_only_term_elab(elab.pt.fcu, ty)
+            && !is_comptime_only_term(elab.pt.fcu, ty)
+            && type_may_need_drop_or_linear_elab(elab.pt.fcu, ty)
+    });
     if !any_droppable_before {
-        return stmts;
-    }
-    if (0..=last_exit)
-        .any(|k| is_comptime_only_term_elab(elab.pt.fcu, elab.body.expr_ty(elems[k]).core))
-    {
         return stmts;
     }
     for k in 0..=last_exit {
         let tr = elab.body.expr_ty(elems[k]);
+        if is_comptime_only_term_elab(elab.pt.fcu, tr.core)
+            || is_comptime_only_term(elab.pt.fcu, tr.core)
+        {
+            continue;
+        }
         let tmp = elab.alloc_local(
             tr,
             LocalSlotFlags::IMMUTABLE,
@@ -35611,6 +35704,44 @@ fn is_concrete_non_pointer_term(pool: &semantic_pool::SemanticPool, term: TermId
             !matches!(p, Primitive::Type | Primitive::Object | Primitive::Never)
         }
         _ => term != TermId::ANY_TYPE,
+    }
+}
+
+/// Fast, non-driving conservative check for whether dropping a runtime value of type `ty`
+/// may execute a `Drop` destructor (used to invalidate occurrence-typing narrowings without
+/// re-entering single-flight impl-header elaboration).
+fn type_may_have_implicit_drop(elab: &UnitElab<'_, '_, '_>, ty: TermId) -> bool {
+    if !type_may_need_drop_or_linear_elab(elab.pt.fcu, ty) {
+        return false;
+    }
+    if let Some(copy_trait) = elab.pt.fcu.protocols.copy_trait
+        && elab.pt.fcu.type_satisfies_trait_impl(copy_trait, ty)
+    {
+        return false;
+    }
+    true
+}
+
+/// Invalidate active occurrence-typing narrowings on address-taken and effect-mutated locals
+/// when a runtime implicit `Drop` point (scope exit, overwrite, temporary/wildcard discard)
+/// may execute a destructor for `ty`.
+fn maybe_invalidate_on_implicit_drop(
+    _exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    ty: TermId,
+) {
+    if (elab.address_taken_locals.is_empty() && elab.active_effect_mutated_locals.is_empty())
+        || elab.modal.contains(UnitModalFlags::IN_COMPTIME)
+        || elab.in_const_local_init
+        || matches!(
+            elab.body.header.phase(),
+            Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
+        )
+    {
+        return;
+    }
+    if type_may_have_implicit_drop(elab, ty) {
+        elab.invalidate_mutable_aliases_and_effects();
     }
 }
 
@@ -35819,14 +35950,16 @@ fn scan_hir_expr_mutations(
         OwnedExprKind::Assign(lhs, rhs) | OwnedExprKind::AssignOp(_, lhs, rhs) => {
             if let Some(loc) = resolve_hir_local_root(elab, file, *lhs) {
                 out.push_local(loc);
+                let loc_ty = elab.current_local_ty(loc).core;
                 if matches!(
                     file.expr(*lhs).kind,
                     OwnedExprKind::Projection(..) | OwnedExprKind::Index(..)
-                ) && matches!(
-                    elab.pool().view(elab.current_local_ty(loc).core),
-                    TermData::Pointer(_)
-                ) {
+                ) && matches!(elab.pool().view(loc_ty), TermData::Pointer(_))
+                {
                     out.has_ptr_write = true;
+                }
+                if type_may_need_drop_or_linear_elab(elab.pt.fcu, loc_ty) {
+                    out.has_call_or_effect = true;
                 }
             } else {
                 out.has_ptr_write = true;
@@ -35983,6 +36116,9 @@ fn scan_hir_expr_mutations(
             }
         }
         OwnedExprKind::Object(entries) => {
+            // Struct/record construction inside a loop or branch may introduce a value whose
+            // implicit `Drop` runs at scope exit or temporary discard and mutates aliased locals.
+            out.has_call_or_effect = true;
             for ent in entries {
                 let e = match ent {
                     OwnedObjectEntry::Value(e) | OwnedObjectEntry::Property(_, e, _) => *e,
