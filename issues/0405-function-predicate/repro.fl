@@ -1,0 +1,18 @@
+trait Callable {}
+
+impl Callable for F
+where
+    F,
+    requires Type.predicates.is_function(F),
+{}
+
+struct Item {
+    value: i32,
+}
+
+fn accept(x: T) where T :- Callable {}
+
+pub fn main() -> i32 {
+    accept(Item { value: 7i32 });
+    inline if Type.predicates.is_function(Item) { 1i32 } else { 42i32 }
+}
