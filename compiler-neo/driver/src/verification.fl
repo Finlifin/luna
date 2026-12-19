@@ -120,6 +120,27 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
         break;
     }
 
+    -- A method can depend on its enclosing impl's associated equations
+    -- without writing any clauses of its own. Freeze these element paths
+    -- from declaration evidence only, before assembling the call graph.
+    if not declared and not owner.modifiers.is_spec and luna_verify.boundary(fc, id) {
+        if owner.lexical_parent is local? do {
+            let parent = input.relocate(local).ok_or(DriverErr.CompilationFailed)!;
+            let enclosing = input.owner(parent).ok_or(DriverErr.CompilationFailed)!;
+            if enclosing.item_tag matches .impl_def or .impl_trait_def {
+                var facts = luna_elab.body_assumptions<fc>(input, id)! {
+                    err => {
+                        fc.report(err.diagnostic(input.span(owner.node)));
+                        return error DriverErr.CompilationFailed;
+                    },
+                }
+                luna_verify.append_parametric_roots(fc, id, facts.ref.ptc, words.ref)! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+            }
+        }
+    }
+
     if owner.modifiers.is_spec or owner.lexical_parent.is_some() {
         let paths = if owner.modifiers.is_spec {
             luna_elab.transparent_view_roots(pt, input, id)

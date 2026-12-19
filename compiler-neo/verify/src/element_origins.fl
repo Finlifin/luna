@@ -78,6 +78,16 @@ fn parameters(fc: *Fcu<>, result: TermId, .proof: ?*PtcSolver<> = null) -> !Veri
         continue while seen.as_slice().contains(item.ref);
         return error VerifyErr.CfgMalformed while seen.len() >= 4096usize;
         seen.push(item);
+
+        -- Only the chosen associated definition identifies an element.
+        -- The receiver and family arguments alone do not prove that any
+        -- of their parameters actually occur in the result.
+        if proof is solver? do {
+            if solver.projected_type(fc.pool, item) is resolved? do {
+                pending.push(resolved);
+                continue;
+            }
+        }
         if open_parameter(fc.pool, item) {
             out.push(item);
             if proof is solver? do {

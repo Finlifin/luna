@@ -236,6 +236,23 @@ where
             .prove(self.assumptions.as_slice(), self.args.as_slice(), self.scope_depth.*, prop, pool, fuel)
     }
 
+    -- A projection may equal an abstract parameter without having any
+    -- known constructor. Return only a checked right-hand side from the
+    -- current scope. Never inspect a normal-form definition.
+    pub fn projected_type(*self, pool: *SemanticPool<>, projection: TermId) -> ?TermId {
+        return null while not (pool.tag_of(projection) matches .associated_type or .associated_type_call);
+        for i in 0usize..self.assumptions.len() {
+            let fact = self.assumptions.get(i)?;
+            continue while fact.wait.is_some() or fact.depth > self.scope_depth.*;
+            let .ty_eq(left, right) = fact.prop else { continue; }
+            continue while left != projection or right == projection or pool.sort(right) != .ty;
+            let proof = self.prove_in(fact.prop, pool, 65536u32);
+            return right while proof.outcome matches .proved(_);
+            return null;
+        }
+        null
+    }
+
     -- A representative is justified only within the current activation.
     -- Callers must not retain it after rolling back the supporting facts.
     pub fn proven_constructor(*self, pool: *SemanticPool<>, term: TermId) -> ?TermId {

@@ -1330,3 +1330,23 @@ test nested_inherent_spec_preserves_the_actual_receiver_of_a_trait_projection {
     let sibling = std.fmt.format("{}{{ self.right.read() }} }}", common);
     repair(7304u16, sibling.as_str(), ok.as_str());
 }
+
+test only_a_proved_associated_result_transports_generic_elements {
+    let prefix =
+        "pure comptime fn payload(_key:Symbol) -> Type where V { V } "
+        "trait View { assoc Field: pure comptime fn(Symbol) -> Type; "
+        "fn get(*self, comptime key:Symbol) -> ?Field(key); } "
+        "struct Box where T { data:T, } ";
+    let method = "fn get(*self, comptime key:Symbol) -> ?Field(key) { self.take() } }";
+    let generic =
+        "impl Box<T> where T { pub fn take(*self) -> &self.* ?T { null } } "
+        "impl View for Box<T> where T { "
+        "assoc Field: pure comptime fn(Symbol) -> Type = payload<T>; ";
+    let concrete =
+        "impl Box<T> where T { pub fn take(*self) -> &self.* ?str { null } } "
+        "impl View for Box<T> where T { "
+        "assoc Field: pure comptime fn(Symbol) -> Type = payload<str>; ";
+    let bad = std.fmt.format("{}{}{}", prefix, concrete, method);
+    let ok = std.fmt.format("{}{}{}", prefix, generic, method);
+    repair(7304u16, bad.as_str(), ok.as_str());
+}

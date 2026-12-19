@@ -272,3 +272,22 @@ test active_closure_is_scoped_to_the_pool_and_assertion_prefix {
             PtcOutcome.unknown(.unprovable),
         );
 }
+
+test projected_type_keeps_only_active_and_unblocked_equations {
+    var pool = SemanticPool<>.new();
+    var solver = PtcSolver<>.new();
+    let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let parts = [8u32, 9u32, TermId.ty_u8.raw_u32(), 0u32];
+    let projection = pool.intern(RawTermTag.associated_type, 0u32, parts.as_slice());
+    let deferred = solver.checkpoint();
+    solver.assume(.ty_eq(projection, t), .wait = .candidate_set(2u32), .generation = 1u64);
+    std.panic.assert(solver.projected_type(pool.ref, projection).is_none());
+    solver.rollback(deferred);
+
+    let active = solver.checkpoint();
+    solver.assume(.ty_eq(projection, t));
+    std.panic.assert_eq(solver.projected_type(pool.ref, projection), t);
+    std.panic.assert(solver.projected_type(pool.ref, t).is_none());
+    solver.rollback(active);
+    std.panic.assert(solver.projected_type(pool.ref, projection).is_none());
+}
