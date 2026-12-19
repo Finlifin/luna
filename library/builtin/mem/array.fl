@@ -528,13 +528,18 @@ impl Debug for Array<T, N> where T :- Debug, N: usize {
 }
 
 impl VariadicCollector for Array<T, N> where T, N: usize {
-    assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { require_array_variadic_shape(T, N, _s) }
+    assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { void }
 
-    fn variadic_init() -> Tmp<S> where S {
+    fn variadic_init() -> Tmp(S) where S {
+        -- Shape validation can emit a diagnostic. Keep it outside
+        -- the pure type function that selects temporary storage.
+        const checked = require_array_variadic_shape(T, N, S);
         ()
     }
 
-    fn variadic_collect(_tmp: *Tmp<S>, args: S) -> Array<T, N> where S {
+    fn variadic_collect(_tmp: *Tmp(S), args: S) -> Array<T, N> where S {
+        -- A direct protocol call can supply its own unit temporary.
+        const checked = require_array_variadic_shape(T, N, S);
         inline if Type.predicates.is_tuple(S) and tuple_len_or_zero(S) == N {
             var buf = VariadicArrayBuffer<T, N>.uninit();
             inline for (idx, elem) in args'tuple_indexed {

@@ -1156,14 +1156,14 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { void }
+    assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { void }
     assoc Err: Type = AllocErr;
 
-    fn try_variadic_init() -> Tmp<S> where S {
+    fn try_variadic_init() -> Tmp(S) where S {
         ()
     }
 
-    fn try_variadic_collect(_tmp: *Tmp<S>, args: S) -> &args !AllocErr Self where S {
+    fn try_variadic_collect(_tmp: *Tmp(S), args: S) -> &args !AllocErr Self where S {
         inline if Type.predicates.is_tuple(S) {
             var out = Self.new();
             inline for (_idx, elem) in args'tuple_indexed {

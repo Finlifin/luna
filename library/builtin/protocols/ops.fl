@@ -112,14 +112,14 @@ pub trait RemAssign where .Rhs: Type = Self {
 
 -- ── Variadic Collectors ────────────────────────────────────────────────────
 pub trait VariadicCollector {
-    assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { void }
+    assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { void }
 
-    spec fn collect_view(tmp: *Tmp<S>) -> MemoryView where S {
+    spec fn collect_view(tmp: *Tmp(S)) -> MemoryView where S {
         empty_view()
     }
 
-    fn variadic_init() -> Tmp<S> where S;
-    fn variadic_collect(tmp: *Tmp<S>, args: S) -> &Self.as(VariadicCollector).collect_view<S>(tmp) &args Self where S;
+    fn variadic_init() -> Tmp(S) where S;
+    fn variadic_collect(tmp: *Tmp(S), args: S) -> &Self.as(VariadicCollector).collect_view<S>(tmp) &args Self where S;
 
     ^attrs.comptime_phase
     comptime fn comptime_variadic_collect(args: S) -> Self where S;
@@ -136,11 +136,11 @@ pub trait ExtendedVariadicCollector {
 }
 
 pub trait TryVariadicCollector {
-    assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { void }
+    assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { void }
     assoc Err: Type;
 
-    fn try_variadic_init() -> Tmp<S> where S;
-    fn try_variadic_collect(tmp: *Tmp<S>, args: S) -> &args !Err Self where S;
+    fn try_variadic_init() -> Tmp(S) where S;
+    fn try_variadic_collect(tmp: *Tmp(S), args: S) -> &args !Err Self where S;
 
     ^attrs.comptime_phase
     comptime fn comptime_try_variadic_collect(args: S) -> !Err Self where S;

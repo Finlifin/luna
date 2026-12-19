@@ -1,0 +1,7 @@
+use builtin.{Array, VariadicCollector}
+
+pub fn main() -> i32 {
+    var temporary = ();
+    let xs = Array<i32, 2>.as(VariadicCollector).variadic_collect(temporary.ref, (19i32, 23i32));
+    xs[0usize].* + xs[1usize].*
+}

@@ -1332,13 +1332,13 @@ impl Copy for SliceBounds {}
 fn discard_bounds_arg(value: T) where T {}
 
 impl VariadicCollector for SliceBounds {
-    assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { void }
+    assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { void }
 
-    fn variadic_init() -> Tmp<S> where S {
+    fn variadic_init() -> Tmp(S) where S {
         ()
     }
 
-    fn variadic_collect(_tmp: *Tmp<S>, args: S) -> SliceBounds where S {
+    fn variadic_collect(_tmp: *Tmp(S), args: S) -> SliceBounds where S {
         inline if S == Tuple<usize, usize> {
             let pair: Tuple<usize, usize> = args;
             let (start, end) = pair;
@@ -1385,19 +1385,17 @@ impl SpaceApply for Slice<T> where T {
 fn discard_collector_arg(value: T) where T {}
 
 impl VariadicCollector for Slice<T> where T {
-    assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { VariadicArrayBuffer<T, tuple_len_or_zero(_s)> }
+    assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { VariadicArrayBuffer<T, tuple_len_or_zero(_s)> }
 
-    spec fn collect_view(tmp: *Tmp<S>) -> SpecMemoryView where S {
+    spec fn collect_view(tmp: *Tmp(S)) -> SpecMemoryView where S {
         tmp
     }
 
-    fn variadic_init() -> Tmp<S> where S {
+    fn variadic_init() -> Tmp(S) where S {
         VariadicArrayBuffer<T, tuple_len_or_zero(S)>.uninit()
     }
 
-    fn variadic_collect(tmp: *Tmp<S>, args: S) -> &Self.as(VariadicCollector).collect_view<S>(tmp) &args Slice<T>
-    where S
-    {
+    fn variadic_collect(tmp: *Tmp(S), args: S) -> &Self.as(VariadicCollector).collect_view<S>(tmp) &args Slice<T> where S {
         inline if Type.predicates.is_tuple(S) {
             inline for (idx, elem) in args'tuple_indexed {
                 inline if elem'type == T {

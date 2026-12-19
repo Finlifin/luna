@@ -1,0 +1,9 @@
+use builtin.mem.Array;
+
+fn sum(...xs: Array<i32, 2>) -> i32 {
+    xs[0usize].* + xs[1usize].*
+}
+
+pub fn main() -> i32 {
+    sum(19i32)
+}
