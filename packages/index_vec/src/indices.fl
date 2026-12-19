@@ -20,7 +20,10 @@ unsafe impl OptionCase for Idx<Tag> where Tag {
 }
 
 impl Idx<Tag> where Tag {
-    pub pure fn new(index: usize) -> ?Self {
+    pub pure fn new(index: usize) -> result: ?Self
+    where
+        ensures (result matches _?) == (index < u32.MAX.as(usize)),
+    {
         return null while index >= u32.MAX.as(usize);
         Idx<Tag> { raw: index.as(u32) }
     }

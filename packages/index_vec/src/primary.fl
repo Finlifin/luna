@@ -89,9 +89,10 @@ impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, 
         deliver_alloc<alloc>(Self.try_with_capacity(capacity))
     }
 
-    pub fn len(*self) -> usize
+    pub fn len(*self) -> result: usize
     where
         outcomes read(self),
+        ensures result == self.length(),
     {
         self.values.len()
     }
@@ -104,9 +105,10 @@ impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, 
 
     pub fn is_empty(*self) -> bool = self.values.is_empty();
 
-    pub fn next_id(*self) -> ?Idx<Tag>
+    pub fn next_id(*self) -> result: ?Idx<Tag>
     where
         outcomes read(self),
+        ensures (result matches _?) == (self.length() < u32.MAX.as(usize)),
     {
         Idx<Tag>.new(self.len())
     }
