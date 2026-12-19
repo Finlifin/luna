@@ -726,7 +726,7 @@ impl SilverApp {
                 and kill(.heap)
                 and system(),
     {
-        self.render_parts(root_ui, (), damage)
+        self.render_parts(root_ui, Tuple<>.default(), damage)
     }
 
     -- Only the dynamic path owns a vector of children. Tuple positions are

@@ -44,7 +44,7 @@ where
             theme_ctx() => theme,
         }
         scope.set_root(root.ref);
-        scope.present_parts(app, root, ())
+        scope.present_parts(app, root, Tuple<>.default())
     }
 
     fn receive(*self, event: WidgetEvent, win: *DesktopWindow, scope: *BindingSet<Self, S, A>) -> bool;

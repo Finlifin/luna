@@ -1065,19 +1065,18 @@ impl OnceCell<T> where T {
     }
 
     pub fn get_or_init(*self, init: %c fn() -> #AsyncRuntimeOps T) -> #AsyncRuntimeOps &self *T where c: Type.vars.Closure {
-        while not self.initialized.* {
-            if not self.initializing.* {
-                self.initializing.* = true;
-                var init_guard = OnceInitGuard<T> { cell: NonNull<u8>.from_addr(unsafe { self.addr() }), armed: true }
-                let val = init()#;
-                let _ = unsafe { self.value.write(val) }
-                self.initialized.* = true;
-                self.initializing.* = false;
-                init_guard.armed = false;
-                self.waiters.wake_all();
-                break;
-            }
+        while self.initializing.* and not self.initialized.* {
             park_on_queue(self.waiters, 0usize)#;
+        }
+        if not self.initialized.* {
+            self.initializing.* = true;
+            var init_guard = OnceInitGuard<T> { cell: NonNull<u8>.from_addr(unsafe { self.addr() }), armed: true }
+            let val = init()#;
+            let _ = unsafe { self.value.write(val) }
+            self.initialized.* = true;
+            self.initializing.* = false;
+            init_guard.armed = false;
+            self.waiters.wake_all();
         }
         unsafe { self.value.as_ptr() }
     }

@@ -48,13 +48,7 @@ pub fn main() -> i32 {
     let app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_light())! {
         _ => return 4i32,
     }
-    let name = backend match {
-        .vulkan_native? => "Vulkan",
-        .wgpu_native? => "WebGPU",
-        .wgpu_fallback? => "CPU",
-        null => "Auto",
-    }
-    var ui = DesktopSession<Mounted>.new(win, app, Mounted.new(Gallery.new(name)));
+    var ui = DesktopSession<Mounted>.new(win, app, Mounted.new(Gallery.new(backend)));
     if backend is choice? do {
         ui.use_renderer(choice);
     }

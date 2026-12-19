@@ -108,11 +108,11 @@ struct Gallery {
     digits: EditBuffer,
     focused: ?usize,
     copied: bool,
-    backend: str,
+    backend: ?BackendKind,
 }
 
 impl Gallery {
-    fn new(backend: str) -> &backend Self {
+    fn new(backend: ?BackendKind) -> Self {
         let month = Month.new(2026u32, 12u32).unwrap();
         Gallery {
             page: Page.selection,
@@ -308,7 +308,7 @@ test every_page_mounts_and_routes_navigation {
 
     -- No DesktopSession has attached a hardware queue to this offscreen view.
     assert(app.backend_kind() == BackendKind.wgpu_fallback);
-    var gallery = Gallery.new("CPU");
+    var gallery = Gallery.new(.wgpu_fallback);
     for i in 0usize..12usize {
         gallery.visit(PAGES[i].*);
         assert(gallery.index() == i);

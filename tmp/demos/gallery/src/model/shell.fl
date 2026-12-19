@@ -58,7 +58,13 @@ impl Page {
 impl Gallery {
     fn rail(*self, scope: *Scope, p: Palette) -> #[theme_ctx] UiNode {
         let page = self.page.*;
-        let backend = p.status(self.backend.*, .positive, 188.0f32)#;
+        let name = self.backend.* match {
+            .vulkan_native? => "Vulkan",
+            .wgpu_native? => "WebGPU",
+            .wgpu_fallback? => "CPU",
+            null => "Auto",
+        }
+        let backend = p.status(name, .positive, 188.0f32)#;
         var rows = UiChildren.new();
         for i in 0usize..12usize {
             let item = PAGES[i].*;
