@@ -424,7 +424,7 @@ impl SepOp for Adder {
 pub fn main() -> i32 {{\n\
     var x: i32 = 10;\n\
     var a = Adder {{ v: 1 }};\n\
-    let d: dyn SepOp = a.ref.dyn(SepOp);\n\
+    let d: *dyn SepOp = a.ref.dyn(SepOp);\n\
     return d.run(x.ref, x.ref);\n\
 }}\n"
         ),
@@ -439,7 +439,7 @@ pub fn main() -> i32 {{\n\
             "{trait_defs}\n\
 pub fn main() -> i32 {{\n\
     var a = Adder {{ v: 10 }};\n\
-    let d: dyn SepOp = a.ref.dyn(SepOp);\n\
+    let d: *dyn SepOp = a.ref.dyn(SepOp);\n\
     return d.touch_self(a.v.ref);\n\
 }}\n"
         ),
@@ -454,7 +454,7 @@ pub fn main() -> i32 {{\n\
             "{trait_defs}\n\
 pub fn main() -> i32 {{\n\
     var a = Adder {{ v: 10 }};\n\
-    let d: dyn SepOp = a.ref.dyn(SepOp);\n\
+    let d: *dyn SepOp = a.ref.dyn(SepOp);\n\
     return d.bodyless_touch(a.v.ref);\n\
 }}\n"
         ),
@@ -462,12 +462,12 @@ pub fn main() -> i32 {{\n\
         &cache,
     );
 
-    // 4. Vector 4: contextual `%c dyn SepOp` arg-arg and self-arg aliasing -> E7307.
+    // 4. Vector 4: contextual `%c *dyn SepOp` arg-arg and self-arg aliasing -> E7307.
     assert_check_rejects_with_code(
         "0180_ctx_dyn_arg_alias",
         &format!(
             "{trait_defs}\n\
-fn call_ctx(d: %c dyn SepOp, x: *i32) -> i32 where c: Type.vars.Closure {{\n\
+fn call_ctx(d: %c *dyn SepOp, x: *i32) -> i32 where c: Type.vars.Closure {{\n\
     return d.run(x, x);\n\
 }}\n\
 pub fn main() -> i32 {{\n\
@@ -484,7 +484,7 @@ pub fn main() -> i32 {{\n\
         "0180_ctx_dyn_self_alias",
         &format!(
             "{trait_defs}\n\
-fn call_ctx_self(d: %c dyn SepOp, p0: *i32) -> i32 where c: Type.vars.Closure {{\n\
+fn call_ctx_self(d: %c *dyn SepOp, p0: *i32) -> i32 where c: Type.vars.Closure {{\n\
     return d.touch_self(p0);\n\
 }}\n\
 pub fn main() -> i32 {{\n\
@@ -499,7 +499,7 @@ pub fn main() -> i32 {{\n\
     // 5. Positive controls: genuinely disjoint args & self pass cleanly at -O0 and -O2.
     let positive = format!(
         "{trait_defs}\n\
-fn call_ctx_ok(d: %c dyn SepOp) -> i32\n\
+fn call_ctx_ok(d: %c *dyn SepOp) -> i32\n\
 where\n\
     c: Type.vars.Closure\n\
 {{\n\
@@ -514,7 +514,7 @@ pub fn main() -> i32 {{\n\
     var y: i32 = 20;\n\
     var other: i32 = 5;\n\
     var a = Adder {{ v: 1 }};\n\
-    let d: dyn SepOp = a.ref.dyn(SepOp);\n\
+    let d: *dyn SepOp = a.ref.dyn(SepOp);\n\
     let r1 = d.run(x.ref, y.ref);\n\
     let r2 = d.touch_self(other.ref);\n\
     let r3 = d.bodyless_touch(other.ref);\n\

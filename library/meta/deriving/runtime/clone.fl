@@ -48,36 +48,67 @@ where
 
     fn clone(*self) -> Self {
         inline if Type.predicates.is_struct(Self) {
-            const code: < src: *Self |- Any > = do {
-                const names = struct_field_names(Self);
-                var acc: < src: *Self |- Any > = '(());
-                inline for i in 0..names.len() {
-                    const sym: Symbol = names[i];
-                    inline if Type.predicates.has_field(Self, sym) {
-                        const fty = structs.FieldType(Self, sym);
-                        let prev: < src: *Self |- Any > = acc;
-                        inline if Type.align_of(fty) > Type.align_of(Self) {
-                            acc =
-                                '(
-                                    structs
-                                        .tuple_append(
-                                            ~[src = src]<prev>,
-                                            do {
-                                                let md = ManuallyDrop<fty>.new(unsafe { read_unaligned(structs.field_ptr(src, sym)) });
-                                                fty.as(Clone).clone(unsafe { md.as_ptr() })
-                                            },
-                                        )
-                                );
-                        } else {
-                            acc = '(structs.tuple_append(~[src = src]<prev>, fty.as(Clone).clone(structs.field_ptr(src, sym))));
+            const names = struct_field_names(Self);
+            const has_unaligned: bool = do {
+                var found = false;
+                for i in 0..names.len() {
+                    let sym: Symbol = names[i];
+                    if Type.predicates.has_field(Self, sym) {
+                        let fty = structs.FieldType(Self, sym);
+                        if Type.align_of(fty) > Type.align_of(Self) {
+                            found = true;
                         }
                     }
                 }
-                let final_acc: < src: *Self |- Any > = acc;
-                '(structs.construct_struct(Self, ~[src = src]<final_acc>))
+                found
             }
-            let src_ptr = self;
-            ~[src = src_ptr]<code>
+            inline if has_unaligned {
+                const code: unsafe < src: *Self |- Any > = do {
+                    var acc: unsafe < src: *Self |- Any > = '(unsafe { () });
+                    inline for i in 0..names.len() {
+                        const sym: Symbol = names[i];
+                        inline if Type.predicates.has_field(Self, sym) {
+                            const fty = structs.FieldType(Self, sym);
+                            let prev: unsafe < src: *Self |- Any > = acc;
+                            inline if Type.align_of(fty) > Type.align_of(Self) {
+                                acc =
+                                    '(
+                                        structs
+                                            .tuple_append(
+                                                unsafe { ~[src = src]<prev> },
+                                                do {
+                                                    let md = ManuallyDrop<fty>.new(unsafe { read_unaligned(structs.field_ptr(src, sym)) });
+                                                    fty.as(Clone).clone(unsafe { md.as_ptr() })
+                                                },
+                                            )
+                                    );
+                            } else {
+                                acc = '(structs.tuple_append(unsafe { ~[src = src]<prev> }, fty.as(Clone).clone(structs.field_ptr(src, sym))));
+                            }
+                        }
+                    }
+                    let final_acc: unsafe < src: *Self |- Any > = acc;
+                    '(structs.construct_struct(Self, unsafe { ~[src = src]<final_acc> }))
+                }
+                let src_ptr = self;
+                unsafe { ~[src = src_ptr]<code> }
+            } else {
+                const code: < src: *Self |- Any > = do {
+                    var acc: < src: *Self |- Any > = '(());
+                    inline for i in 0..names.len() {
+                        const sym: Symbol = names[i];
+                        inline if Type.predicates.has_field(Self, sym) {
+                            const fty = structs.FieldType(Self, sym);
+                            let prev: < src: *Self |- Any > = acc;
+                            acc = '(structs.tuple_append(~[src = src]<prev>, fty.as(Clone).clone(structs.field_ptr(src, sym))));
+                        }
+                    }
+                    let final_acc: < src: *Self |- Any > = acc;
+                    '(structs.construct_struct(Self, ~[src = src]<final_acc>))
+                }
+                let src_ptr = self;
+                ~[src = src_ptr]<code>
+            }
         } else {
             const vf_types = enum_variant_field_types(Self);
             let lv = enums.enum_variant_index(self);

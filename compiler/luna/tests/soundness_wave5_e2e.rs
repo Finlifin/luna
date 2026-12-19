@@ -276,9 +276,9 @@ impl Linear for Boxy<T> where T :- MustConsume {}
 
 pub trait Marker {}
 pub struct Wrap where T { val: i32, _m: builtin.mem.TypeMarker<T> }
-impl OptionCase for Wrap<T> where T :- Marker {
-    fn option_case_is_some(*self) -> bool { self.val.* != 0 }
-    fn option_case_null() -> Self { Wrap<T> { val: 0, _m: builtin.mem.make_type_marker<T>() } }
+unsafe impl OptionCase for Wrap<T> where T :- Marker {
+    pure fn option_case_is_some(*self) -> bool { self.val.* != 0 }
+    unsafe fn option_case_null() -> Self { Wrap<T> { val: 0, _m: builtin.mem.make_type_marker<T>() } }
 }
 
 pub fn main() -> i32 {

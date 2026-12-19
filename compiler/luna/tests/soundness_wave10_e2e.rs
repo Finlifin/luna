@@ -138,13 +138,13 @@ impl PosOp for Impl {
 }
 
 ^attrs.compilation.inline_never
-fn call_dyn(d: dyn PosOp, x: i32) -> i32 {
+fn call_dyn(d: *dyn PosOp, x: i32) -> i32 {
     d.op(x)
 }
 
 pub fn main() -> i32 {
     var imp = Impl {};
-    let d: dyn PosOp = imp.ref.dyn(PosOp);
+    let d: *dyn PosOp = imp.ref.dyn(PosOp);
     let r = call_dyn(d, -5);
     if r == -5 { 99 } else { 1 }
 }
@@ -183,12 +183,12 @@ fn make_arg(v: i32) -> i32 {
 }
 
 ^attrs.compilation.inline_never
-verified fn call_verified_dyn(d: dyn DivOp) -> i32 {
+verified fn call_verified_dyn(d: *dyn DivOp) -> i32 {
     d.div_pos(4)
 }
 
 ^attrs.compilation.inline_never
-fn call_safe_dyn(d: dyn DivOp, x: i32) -> i32 {
+fn call_safe_dyn(d: *dyn DivOp, x: i32) -> i32 {
     d.div_pos(make_arg(x))
 }
 
@@ -200,8 +200,8 @@ verified fn call_gen(op: *T, d: i32) -> i32 where T :- DivOp, requires d > 0 {
 pub fn main() -> i32 {
     var e = ExactImpl {};
     var w = WeakImpl {};
-    let d1: dyn DivOp = e.ref.dyn(DivOp);
-    let d2: dyn DivOp = w.ref.dyn(DivOp);
+    let d1: *dyn DivOp = e.ref.dyn(DivOp);
+    let d2: *dyn DivOp = w.ref.dyn(DivOp);
     if call_verified_dyn(d1) != 25 { return 1; }
     if call_verified_dyn(d2) != 25 { return 2; }
     if call_safe_dyn(e.ref.dyn(DivOp), 5) != 20 { return 3; }
@@ -517,7 +517,7 @@ impl DivOp for Impl {
 }
 pub verified fn main() -> i32 {
     var imp = Impl {};
-    let d: dyn DivOp = imp.ref.dyn(DivOp);
+    let d: *dyn DivOp = imp.ref.dyn(DivOp);
     d.div_pos(0)
 }
 "#,
@@ -536,7 +536,7 @@ impl PosOp for Impl {
 }
 pub verified fn main() -> i32 {
     var imp = Impl {};
-    let d: dyn PosOp = imp.ref.dyn(PosOp);
+    let d: *dyn PosOp = imp.ref.dyn(PosOp);
     d.op(-5)
 }
 "#,
@@ -553,7 +553,7 @@ struct Impl {}
 impl PosOp for Impl {
     verified fn op(*self, x: i32) -> i32 where requires x > 0 { x }
 }
-verified fn bad_caller(d: dyn PosOp, x: i32) -> i32 {
+verified fn bad_caller(d: *dyn PosOp, x: i32) -> i32 {
     d.op(x)
 }
 pub fn main() -> i32 {

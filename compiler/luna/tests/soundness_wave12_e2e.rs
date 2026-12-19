@@ -283,8 +283,8 @@ impl PosOut for StrongImpl {
 pub verified fn main() -> i32 {
     var e = ExactImpl {};
     var s = StrongImpl {};
-    let d1: dyn PosOut = e.ref.dyn(PosOut);
-    let d2: dyn PosOut = s.ref.dyn(PosOut);
+    let d1: *dyn PosOut = e.ref.dyn(PosOut);
+    let d2: *dyn PosOut = s.ref.dyn(PosOut);
     d1.get_pos() +% d2.get_pos()
 }
 "#;
@@ -337,7 +337,7 @@ impl PosOut for Bad {
 }
 pub verified fn main() -> i32 {
     var b = Bad {};
-    let d: dyn PosOut = b.ref.dyn(PosOut);
+    let d: *dyn PosOut = b.ref.dyn(PosOut);
     d.get_pos()
 }
 "#,

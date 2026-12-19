@@ -594,7 +594,7 @@ pub fn main() -> i32 {{\n\
         ),
         (
             "0184_trap_dyn",
-            "pub fn main() -> i32 { var l = Liar {}; let d: dyn Positive = l.ref.dyn(Positive); let _ = d.get(0); 0 }",
+            "pub fn main() -> i32 { var l = Liar {}; let d: *dyn Positive = l.ref.dyn(Positive); let _ = d.get(0); 0 }",
         ),
         (
             "0184_trap_impl_tail",
@@ -634,7 +634,7 @@ fn with_inner_closure(x: i32) -> res: i32\n\
 pub fn main() -> i32 {{\n\
     var l = Liar {{}};\n\
     var s = DefaultLiar {{}};\n\
-    let d: dyn Positive = l.ref.dyn(Positive);\n\
+    let d: *dyn Positive = l.ref.dyn(Positive);\n\
     let a = check_ensures_tail(10);\n\
     let b = check_ensures_early(true, 10);\n\
     let c = check_ensures_early(false, 0);\n\
