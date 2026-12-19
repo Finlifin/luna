@@ -23,7 +23,8 @@ fn operation(fc: *Fcu<>, symbol: str, t: TermId) -> !ElabErr RawOp {
                 or t == TermId.ty_bool
                 or t == TermId.ty_char
                 or t == TermId.ty_str
-                or t == TermId.ty_symbol => RawOp.scalar_eq,
+                or t == TermId.ty_symbol
+                or fc.pool.tag_of(t) == RawTermTag.pointer => RawOp.scalar_eq,
         "==" or "!=" if t == TermId.ty_type => RawOp.type_equal,
         "<" if numeric or t == TermId.ty_char => if integral { RawOp.int_lt } else { RawOp.scalar_lt },
         ">" if numeric or t == TermId.ty_char => if integral { RawOp.int_gt } else { RawOp.scalar_gt },
@@ -237,6 +238,11 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
 
         if (symbol matches "==" or "!=") and t == self.value_type(b) {
+            -- Pointer identity observes the two representations, never the
+            -- pointees. The full TypeRef check above includes runtime origins.
+            if fc.pool.tag_of(t.core) == RawTermTag.pointer {
+                return error self.pointer_at_comptime() while self.phase() == .comptime_phase;
+            }
             if self.compare_tags(n, a, b, symbol == "==")! is result? do {
                 return result;
             }
@@ -699,6 +705,23 @@ test negative_literals_use_the_other_operand_without_erasing_suffixes {
         );
     let mismatch = expr_tests.program("fn f(x:i8) -> bool { x == -1i16 }", code.ref);
     std.panic.assert(mismatch matches error _);
+}
+
+test runtime_pointer_equality_observes_addresses_without_reading_the_pointee {
+    var code = 0u16;
+    let same = "struct Item { x:u32, } fn same(a:*Item,b:*Item)->bool { a == b }";
+    let eq = expr_tests.program(same, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(eq.ref, RawOp.scalar_eq));
+    std.panic.assert(not expr_tests.contains(eq.ref, RawOp.read_ptr));
+    let generic = "fn apart(a:*T,b:*T)->bool where T { a != b }";
+    let ne = expr_tests.program(generic, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(ne.ref, RawOp.scalar_eq));
+    std.panic.assert(expr_tests.contains(ne.ref, RawOp.not_op));
+
+    let mixed = "fn bad(a:*u32,b:*i32)->bool { a == b }";
+    std.panic.assert(expr_tests.program(mixed, code.ref) matches error ElabErr.TypeMismatch);
+    let order = "fn bad(a:*u32,b:*u32)->bool { a < b }";
+    std.panic.assert(expr_tests.program(order, code.ref) matches error ElabErr.TypeMismatch);
 }
 
 test equality_on_unit_variants_compares_values_and_preserves_user_evidence {
