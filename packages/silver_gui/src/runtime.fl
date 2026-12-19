@@ -106,6 +106,8 @@ pub enum WidgetEvent {
     delete_surrounding(u32, u32),
     caret_at(usize, bool),
     clipboard_ready(u32, bool),
+    drop_text(?u32, Vec2),
+    drag_done(bool),
     open_file,
     save_file,
     file_cancelled,

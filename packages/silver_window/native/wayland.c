@@ -71,7 +71,13 @@ typedef struct Window {
   Transfer transfers[TRANSFERS];
   int paste_token;
   const char *pending_text, *text_type;
-  struct wl_data_offer *drag;
+  struct wl_data_offer *drag, *receiving;
+  struct wl_data_source *drag_source;
+  char *drag_payload;
+  const char *drag_type;
+  uint32_t drag_serial;
+  int drop_x, drop_y;
+  bool accept_text;
   bool accept_files, pending_files;
   Caption caption;
   PresentationClock clock;
@@ -687,6 +693,7 @@ static void leave(void *d, struct wl_pointer *p, uint32_t serial,
                   struct wl_surface *s) {
   Window *w = d;
   w->pointer_inside = false;
+  w->drag_serial = 0;
   w->caption.edge = 0;
   if (w->caption.inside) {
     w->caption.inside = false;
@@ -716,6 +723,7 @@ static void button(void *d, struct wl_pointer *p, uint32_t serial,
     fprintf(stderr, "silver %s %llu\n", state ? "press" : "release",
             (unsigned long long)sw_now_ns());
   if (caption_button(w, w->caption.inside, serial, time, code, state)) return;
+  if (code == 272) w->drag_serial = state ? serial : 0;
   int id = code == 272 ? 1 : code == 273 ? 3 : 2;
   mouse(w, state ? 5 : 7, id | (key_modifiers(w->keys) << 8));
 }
@@ -866,6 +874,7 @@ static void capabilities(void *d, struct wl_seat *s, uint32_t caps) {
     }
   } else if (w->pointer) {
     w->pointer_inside = false;
+  w->drag_serial = 0;
     if (w->shape) {
       wp_cursor_shape_device_v1_destroy(w->shape);
       w->shape = NULL;
@@ -1033,7 +1042,7 @@ static void global(void *d, struct wl_registry *r, uint32_t name,
   BIND(decorations, zxdg_decoration_manager_v1, 1, 1)
   BIND(viewporter, wp_viewporter, 1, 1)
   BIND(scales, wp_fractional_scale_manager_v1, 1, 1)
-  BIND(manager, wl_data_device_manager, 1, 1)
+  BIND(manager, wl_data_device_manager, 1, 3)
   BIND(ime, zwp_text_input_manager_v3, 1, 1)
 }
 static void removed(void *d, struct wl_registry *r, uint32_t name) {}
@@ -1090,6 +1099,9 @@ void sw_close(Window *w) {
   DROP(ime, zwp_text_input_manager_v3);
   for (int i = 0; i < TRANSFERS; i++) transfer_close(&w->transfers[i]);
   DROP(drag, wl_data_offer);
+  DROP(receiving, wl_data_offer);
+  DROP(drag_source, wl_data_source);
+  g_free(w->drag_payload);
   DROP(offer, wl_data_offer);
   DROP(pending, wl_data_offer);
   DROP(source, wl_data_source);

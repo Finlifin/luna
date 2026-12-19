@@ -73,6 +73,7 @@ impl CanvasFrame {
 }
 
 pub trait CanvasView {
+    fn drag_start(*self, tag: u32, win: *DesktopWindow) -> bool = false;
     fn window_requests(*self, win: *DesktopWindow) -> bool = false;
     fn file_dialog_failed(*self) -> bool = false;
     fn open_file(*self, path: str) -> bool = false;
@@ -94,6 +95,7 @@ pub struct CanvasSurface {
     config: CanvasConfig,
     dirty: bool = true,
     pointer: ?Vec2 = null,
+    grab: ?Vec2 = null,
     capture: ?u32 = null,
     button: u8 = 0u8,
     hover: ?u32 = null,
@@ -171,6 +173,7 @@ impl CanvasSurface {
         requires T :- CanvasView,
     {
         self.pointer.* = null;
+        self.grab.* = null;
         self.hover.* = null;
         self.capture.* = null;
         self.button.* = 0u8;
@@ -186,7 +189,7 @@ impl CanvasSurface {
         event match {
             .exposed => self.request_repaint(),
             .key_down(key, mods) => self.dispatch(view, CanvasEvent.key(key.*, mods.*)),
-            .focus_lost => self.cancel(view),
+            .focus_lost or .drag_done(_) => self.cancel(view),
             .mouse_wheel(steps) => {
                 let at? = self.pointer.* else { return; }
                 if steps.* != 0i32 and self.app.hit_test_tag(at) == tag {
@@ -200,6 +203,7 @@ impl CanvasSurface {
                 return while b.* == 2u8 and hit != tag;
                 self.pointer.* = at;
                 self.button.* = b.*;
+                self.grab.* = if hit == tag { null } else { at }
                 self.capture.* = hit;
                 self.hover.* = hit;
                 self.controls(view);
@@ -231,6 +235,7 @@ impl CanvasSurface {
                 self.hover.* = self.app.hit_test_tag(at);
                 self.capture.* = null;
                 self.button.* = 0u8;
+                self.grab.* = null;
                 self.controls(view);
                 if old is pressed? do {
                     return while pressed == tag or self.hover.* != pressed;
@@ -239,6 +244,16 @@ impl CanvasSurface {
             },
             _ => {},
         }
+    }
+
+    -- One drag attempt per press, after a six logical pixel threshold.
+    fn drag_candidate(*self) -> ?u32 {
+        let origin? = self.grab.* else { return null; }
+        let point? = self.pointer.* else { return null; }
+        let delta = point.sub(origin);
+        return null while delta.x * delta.x + delta.y * delta.y < 36.0f32;
+        self.grab.* = null;
+        self.capture.*
     }
 
     pub fn run(win: *DesktopWindow, config: CanvasConfig, view: *T) -> !GuiErr void
@@ -281,6 +296,14 @@ impl CanvasSurface {
                     .resized(_, _) => {
                         resize = true;
                         surface.cancel(view);
+                    },
+                    .mouse_move(_, _) => {
+                        surface.input(view, event.ref);
+                        if surface.drag_candidate() is source? do {
+                            if view.drag_start(source, win) {
+                                surface.cancel(view);
+                            }
+                        }
                     },
                     _ => surface.input(view, event.ref),
                 }

@@ -44,6 +44,7 @@ const STAGE: u32 = 7u32;
 const PREV: u32 = 8u32;
 const NEXT: u32 = 9u32;
 const CLOSE: u32 = 10u32;
+const FILE_NAME: u32 = 11u32;
 const TAB: u32 = 100u32;
 const STRIP: f32 = 44.0f32;
 
@@ -219,6 +220,8 @@ impl Component for Viewer {
             self.control(OPEN, "Open SVG", 100.0f32, false)#,
             label {
                 name,
+                tag: FILE_NAME,
+                interaction: Interaction { role: .label, focusable: false },
                 width: px(w - 496.0f32),
                 height: 30px,
                 font_px: 15u16,
@@ -334,6 +337,15 @@ impl Viewer {
 }
 
 impl CanvasView for Viewer {
+    fn drag_start(*self, tag: u32, win: *DesktopWindow) -> bool {
+        if tag == FILE_NAME {
+            return win.start_drag(self.tabs.current().doc.path.as_str(), .file = true);
+        }
+        return false while tag < TAB;
+        let page? = self.tabs.at((tag - TAB).as(usize)) else { return false; }
+        win.start_drag(page.doc.path.as_str(), .file = true)
+    }
+
     fn window_requests(*self, win: *DesktopWindow) -> bool {
         return false while not self.choose_pending.*;
         self.choose_pending.* = false;

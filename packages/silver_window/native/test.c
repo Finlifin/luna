@@ -89,6 +89,22 @@ static void test_transfers(void) {
   assert(!strcmp(w.queue[1].text, "/tmp/a b.svg"));
   free(w.queue[0].text);
   free(w.queue[1].text);
+  assert(!sw_drag(&w, "outside grab", 0));
+  char *uri=drag_data("/tmp/one two#.svg", true);
+  assert(uri && !strcmp(uri,"file:///tmp/one%20two%23.svg\r\n"));
+  g_free(uri);
+  assert(!pipe2(fd,O_CLOEXEC|O_NONBLOCK));
+  w.drag_source=(struct wl_data_source*)&w;
+  w.drag_payload=drag_data("拖放",false);
+  send_copy(&w,w.drag_source,mime,fd[1]);
+  drag_complete(&w,w.drag_source,true);
+  assert(!w.drag_source && !w.drag_payload && w.queue[2].kind==DRAG_DONE);
+  w.drop_x=24; w.drop_y=36;
+  w.transfers[1]=(Transfer){.fd=fd[0],.event=DROP_TEXT};
+  while (w.transfers[1].fd>=0) advance_transfer(&w,&w.transfers[1]);
+  assert(w.count==4 && w.queue[3].kind==DROP_TEXT);
+  assert(!strcmp(w.queue[3].text,"拖放") && w.copy[0]=='z');
+  free(w.queue[3].text);
   free(w.copy);
 }
 

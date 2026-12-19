@@ -651,6 +651,30 @@ where
                         queue.post(root, WidgetEvent.clipboard_ready(id.*, ok.*));
                         break;
                     },
+                    .drag_done(ok) => {
+                        capture = null;
+                        drag_value = null;
+                        scroll_pointer.cancel(queue.ref, routes.ref);
+                        queue.post(root, WidgetEvent.press_tag(null));
+                        queue.post(root, WidgetEvent.drag_done(ok.*));
+                    },
+                    .drop_text(x, y, _) => {
+                        let point = app.surface_point(Vec2.new(x.*.as(f32), y.*.as(f32)));
+                        let target = app.hit_test_tag(point);
+                        if self.keyboard_navigation.* and (target matches _?) {
+                            app.focus_tag(target);
+                            queue.post(root, WidgetEvent.focus_changed(app.focused_tag()));
+                            if app.focused_tag() == target {
+                                if app.editor_offset(point) is pos? do {
+                                    queue.post(root, WidgetEvent.caret_at(pos, false));
+                                    queue.post(root, WidgetEvent.commit_text);
+                                    break;
+                                }
+                            }
+                        }
+                        queue.post(root, WidgetEvent.drop_text(target, point));
+                        break;
+                    },
                     .accessible_action(id, tag) => {
                         if app.accepts_activation(id.*, tag.*) {
                             queue.post(routes.target(queue.ref, tag.*), WidgetEvent.action(tag.*));

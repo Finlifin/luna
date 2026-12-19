@@ -24,6 +24,7 @@ or opening an invalid file leaves the current document in place.
 
 Open several paths on the command line, select multiple files in the
 portal, or drop local files. Each tab retains its own viewport and grid.
+Drag a filename or tab to another application to offer its local file.
 Use Ctrl+Tab and Ctrl+Shift+Tab to cycle, Ctrl+W to close a tab, and Escape
 to quit. The strip disappears when one document remains.
 

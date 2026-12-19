@@ -15,7 +15,7 @@ Linux 读屏支持可通过 `SILVER_ACCESSIBILITY=1` 或 `DesktopWindow.accessib
 3. 有重绘需求且 frame_ready 返回 true 时，按 physical_size 绘制。present_bytes 接收连续 RGBA8，present_xrgb 接收 XRGB8888。窗口不缩放输入。尺寸不匹配、帧回调未到或缓冲区忙时返回 false，保留脏标记。
 4. 空闲时调用 wait_event。合成器通知、键盘重复和缓冲区释放均能唤醒。平台层仅在 wl_buffer.release 后重用缓冲区。
 
-当前原生窗口支持 Linux Wayland，呈现路径包括原生 Vulkan、可选 WebGPU 和共享内存。触控映射第一个触点，输入法提供 text-input-v3 事件。文本复制按需分段发送，窗口可同时为八个读者服务。`request_paste()` 返回请求编号，收到匹配的 `clipboard_ready` 后在下次 poll 前用 `event_text()` 读取。接收端的缓冲预算为 256 MiB，超限、内嵌 NUL 或读错误都会拒绝整次传输。兼容接口 `get_clipboard()` 仍会同步等待。`accept_files(true)` 开启 text/uri-list 入站拖放，只接收本机文件。验证入口见 tmp/demos/calculator。
+当前原生窗口支持 Linux Wayland，呈现路径包括原生 Vulkan、可选 WebGPU 和共享内存。触控映射第一个触点，输入法提供 text-input-v3 事件。文本复制按需分段发送，窗口可同时为八个读者服务。`request_paste()` 返回请求编号，收到匹配的 `clipboard_ready` 后在下次 poll 前用 `event_text()` 读取。接收端的缓冲预算为 256 MiB，超限、内嵌 NUL 或读错误都会拒绝整次传输。兼容接口 `get_clipboard()` 仍会同步等待。`accept_files(true)` 开启 text/uri-list 入站拖放，只接收本机文件。`accept_text(true)` 接收 UTF-8 文本和落点。开启键盘导航时，文本落入编辑框会先更新焦点和插入光标。其余目标通过 `WidgetEvent.drop_text` 读取 `event_text()`。在客户区主键按住时调用 `start_drag(text)` 或 `start_drag(path, .file=true)` 发起复制拖放，完成或取消时接收 `drag_done`。拖出需要 wl_data_device_manager v3，源数据与剪贴板独立。验证入口见 tmp/demos/calculator。
 
 ### 窗口装饰
 

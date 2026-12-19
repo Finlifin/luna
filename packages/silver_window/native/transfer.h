@@ -1,6 +1,6 @@
 // One window owns all pending descriptors. Poll in the same loop as Wayland
 // so neither a stalled reader nor a slow drag source can block redraw.
-enum { PASTE_READY = 13, FILE_READY = 14 };
+enum { PASTE_READY = 13, FILE_READY = 14, DROP_TEXT = 19, DRAG_DONE = 20 };
 static const char mime[] = "text/plain;charset=utf-8";
 static const char uris[] = "text/uri-list";
 
@@ -32,8 +32,14 @@ static bool begin_receive(Transfer *t, struct wl_data_offer *o,
 static int read_chunk(Transfer *t) {
   if (t->capacity == t->used) {
     size_t n = t->capacity ? t->capacity * 2 : 16384;
-    if (n > 256 * 1024 * 1024)
-      return -1;
+    if (n > 256 * 1024 * 1024) {
+      // A payload exactly at the limit still needs its EOF probe.
+      char byte;
+      ssize_t last = read(t->fd, &byte, 1);
+      if (last == 0)
+        return 1;
+      return last < 0 && (errno == EAGAIN || errno == EINTR) ? 0 : -1;
+    }
     char *data = realloc(t->data, n + 1);
     if (!data)
       return -1;
@@ -72,8 +78,21 @@ static void advance_transfer(Window *w, Transfer *t) {
     if (t->event == PASTE_READY)
       emit(w, PASTE_READY, result > 0, w->paste_token, 0,
            result > 0 ? t->data : NULL);
-    else if (result > 0)
-      offer_files(w, t->data);
+    else {
+      if (result > 0 && t->event == DROP_TEXT) {
+        if (g_utf8_validate(t->data, -1, NULL))
+          emit(w, DROP_TEXT, w->drop_x, w->drop_y, 0, t->data);
+        else
+          result = -1;
+      } else if (result > 0)
+        offer_files(w, t->data);
+      if (w->receiving) {
+        if (result > 0 && wl_data_offer_get_version(w->receiving) >= 3)
+          wl_data_offer_finish(w->receiving);
+        wl_data_offer_destroy(w->receiving);
+        w->receiving = NULL;
+      }
+    }
     transfer_close(t);
     return;
   }
@@ -103,12 +122,15 @@ static void target(void *d, struct wl_data_source *s, const char *type) {}
 static void send_copy(void *d, struct wl_data_source *s, const char *type,
                       int fd) {
   Window *w = d;
-  if (w->copy && w->source == s && fcntl(fd, F_SETFL, O_NONBLOCK) >= 0) {
+  const char *payload = w->source == s        ? w->copy
+                        : w->drag_source == s ? w->drag_payload
+                                              : NULL;
+  if (payload && fcntl(fd, F_SETFL, O_NONBLOCK) >= 0) {
     for (int i = 2; i < TRANSFERS; i++) {
       Transfer *t = &w->transfers[i];
       if (t->fd >= 0)
         continue;
-      char *snapshot = strdup(w->copy);
+      char *snapshot = strdup(payload);
       if (!snapshot)
         break;
       *t = (Transfer){.fd = fd, .data = snapshot, .capacity = strlen(snapshot)};
@@ -118,14 +140,74 @@ static void send_copy(void *d, struct wl_data_source *s, const char *type,
   }
   close(fd);
 }
+static void drag_complete(Window *w, struct wl_data_source *s, bool success) {
+  if (w->drag_source != s)
+    return;
+  g_clear_pointer(&w->drag_payload, g_free);
+  w->drag_source = NULL;
+  emit(w, DRAG_DONE, success, 0, 0, NULL);
+}
+static void drag_finished(void *d, struct wl_data_source *s) {
+  drag_complete(d, s, true);
+  wl_data_source_destroy(s);
+}
+static void source_action(void *d, struct wl_data_source *s, uint32_t action) {}
+static void source_drop(void *d, struct wl_data_source *s) {}
 static void cancelled(void *d, struct wl_data_source *s) {
   Window *w = d;
   if (w->source == s)
     w->source = NULL;
+  else
+    drag_complete(w, s, false);
   wl_data_source_destroy(s);
 }
 static const struct wl_data_source_listener source_listener = {
-    .target = target, .send = send_copy, .cancelled = cancelled};
+    .target = target,
+    .send = send_copy,
+    .cancelled = cancelled,
+    .dnd_drop_performed = source_drop,
+    .dnd_finished = drag_finished,
+    .action = source_action};
+
+static char *drag_data(const char *data, bool file) {
+  if (!data || !*data || !g_utf8_validate(data, -1, NULL))
+    return NULL;
+  if (!file)
+    return g_strdup(data);
+  char *absolute = g_canonicalize_filename(data, NULL);
+  char *uri = g_filename_to_uri(absolute, NULL, NULL);
+  g_free(absolute);
+  if (!uri)
+    return NULL;
+  char *list = g_strconcat(uri, "\r\n", NULL);
+  g_free(uri);
+  return list;
+}
+int sw_drag(Window *w, const char *data, int file) {
+  if (!w->device || !w->drag_serial || w->drag_source ||
+      wl_data_device_manager_get_version(w->manager) < 3)
+    return 0;
+  char *payload = drag_data(data, file);
+  if (!payload)
+    return 0;
+  struct wl_data_source *s =
+      wl_data_device_manager_create_data_source(w->manager);
+  if (!s) {
+    g_free(payload);
+    return 0;
+  }
+  w->drag_source = s;
+  w->drag_payload = payload;
+  wl_data_source_add_listener(s, &source_listener, w);
+  wl_data_source_offer(s, file ? uris : mime);
+  if (!file)
+    wl_data_source_offer(s, "text/plain");
+  wl_data_source_set_actions(s, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+  wl_data_device_start_drag(w->device, s, w->surface, NULL, w->drag_serial);
+  w->drag_serial = 0;
+  wl_display_flush(w->display);
+  return 1;
+}
 
 static void offered(void *d, struct wl_data_offer *o, const char *type) {
   Window *w = d;
@@ -138,7 +220,9 @@ static void offered(void *d, struct wl_data_offer *o, const char *type) {
   if (!strcmp(type, uris))
     w->pending_files = true;
 }
-static const struct wl_data_offer_listener offer_listener = {.offer = offered};
+static void offer_action(void *d, struct wl_data_offer *o, uint32_t action) {}
+static const struct wl_data_offer_listener offer_listener = {
+    .offer = offered, .source_actions = offer_action, .action = offer_action};
 static void new_offer(void *d, struct wl_data_device *dev,
                       struct wl_data_offer *o) {
   Window *w = d;
@@ -172,9 +256,20 @@ static void drag_enter(void *d, struct wl_data_device *dev, uint32_t serial,
   drag_end(w, dev);
   if (!o)
     return;
-  bool accept = s == w->surface && o == w->pending && w->pending_files &&
-                w->accept_files && w->transfers[1].fd < 0;
-  wl_data_offer_accept(o, serial, accept ? uris : NULL);
+  const char *type = (w->pending_files && w->accept_files) ? uris
+                     : w->accept_text                      ? w->pending_text
+                                                           : NULL;
+  bool accept =
+      s == w->surface && o == w->pending && type && w->transfers[1].fd < 0;
+  if (accept) {
+    w->drag_type = type;
+    w->drop_x = pixels(wl_fixed_to_int(x), w->scale);
+    w->drop_y = pixels(wl_fixed_to_int(y), w->scale);
+    if (wl_data_offer_get_version(o) >= 3)
+      wl_data_offer_set_actions(o, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY,
+                                WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
+  }
+  wl_data_offer_accept(o, serial, accept ? type : NULL);
   if (o == w->pending)
     w->pending = NULL;
   if (accept)
@@ -183,15 +278,26 @@ static void drag_enter(void *d, struct wl_data_device *dev, uint32_t serial,
     wl_data_offer_destroy(o);
 }
 static void drag_motion(void *d, struct wl_data_device *dev, uint32_t time,
-                        wl_fixed_t x, wl_fixed_t y) {}
+                        wl_fixed_t x, wl_fixed_t y) {
+  Window *w = d;
+  if (!w->drag)
+    return;
+  w->drop_x = pixels(wl_fixed_to_int(x), w->scale);
+  w->drop_y = pixels(wl_fixed_to_int(y), w->scale);
+}
 static void dropped(void *d, struct wl_data_device *dev) {
   Window *w = d;
-  begin_receive(&w->transfers[1], w->drag, uris, FILE_READY);
+  if (begin_receive(&w->transfers[1], w->drag, w->drag_type,
+                    w->drag_type == uris ? FILE_READY : DROP_TEXT)) {
+    w->receiving = w->drag;
+    w->drag = NULL;
+  }
   drag_end(w, dev);
 }
 static const struct wl_data_device_listener device_listener = {
     new_offer, drag_enter, drag_end, drag_motion, dropped, selection};
 
+void sw_accept_text(Window *w, int enabled) { w->accept_text = enabled; }
 void sw_accept_files(Window *w, int enabled) { w->accept_files = enabled; }
 int sw_copy(Window *w, const char *str) {
   if (!w->device || !w->serial)
