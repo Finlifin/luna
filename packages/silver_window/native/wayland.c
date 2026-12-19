@@ -104,7 +104,10 @@ typedef struct Window {
   struct wl_data_device *device;
   struct wl_data_source *source;
   struct wl_data_offer *offer, *pending;
-  char *copy, *paste, *commit;
+  char *copy, *paste, *commit, *preedit;
+  int preedit_start, preedit_end;
+  int ime_x, ime_y, ime_h;
+  bool ime_inside;
   uint32_t serial;
   int w, h, next_w, next_h, scale, x, y, finger, repeat_ms, repeat_delay;
   uint32_t repeat_key;
@@ -881,13 +884,20 @@ static void seat_name(void *d, struct wl_seat *s, const char *name) {}
 static const struct wl_seat_listener seat_listener = {capabilities, seat_name};
 static void ime_enter(void *d, struct zwp_text_input_v3 *i,
                       struct wl_surface *s) {
+  Window *w = d;
+  w->ime_inside = true;
+  w->ime_h = 0;
   zwp_text_input_v3_enable(i);
   zwp_text_input_v3_commit(i);
 }
 static void ime_leave(void *d, struct zwp_text_input_v3 *i,
                       struct wl_surface *s) {
   Window *w = d;
+  w->ime_inside = false;
   w->composing = false;
+  free(w->preedit);
+  w->preedit = NULL;
+  emit(w, 10, 0, 0, 0, "");
   free(w->commit);
   w->commit = NULL;
 }
@@ -895,7 +905,10 @@ static void preedit(void *d, struct zwp_text_input_v3 *i, const char *str,
                     int32_t a, int32_t b) {
   Window *w = d;
   w->composing = str && *str;
-  emit(w, 10, a, b, 0, str ? str : "");
+  free(w->preedit);
+  w->preedit = strdup(str ? str : "");
+  w->preedit_start = a;
+  w->preedit_end = b;
 }
 static void commit(void *d, struct zwp_text_input_v3 *i, const char *str) {
   Window *w = d;
@@ -913,6 +926,45 @@ static void done(void *d, struct zwp_text_input_v3 *i, uint32_t serial) {
     free(w->commit);
     w->commit = NULL;
   }
+  if (w->preedit) {
+    emit(w, 10, w->preedit_start, w->preedit_end, 0, w->preedit);
+    free(w->preedit);
+    w->preedit = NULL;
+  }
+}
+
+void sw_caret(Window *w, int x, int y, int height) {
+  if (!w->ime_inside || !w->input || !w->scale) return;
+  x = (int)((int64_t)x * 120 / w->scale);
+  y = (int)((int64_t)y * 120 / w->scale);
+  height = (int)((int64_t)height * 120 / w->scale) + 1;
+  if (x == w->ime_x && y == w->ime_y && height == w->ime_h) return;
+  w->ime_x = x;
+  w->ime_y = y;
+  w->ime_h = height;
+  zwp_text_input_v3_set_cursor_rectangle(w->input, x, y, 1, height);
+  zwp_text_input_v3_commit(w->input);
+}
+
+// The protocol caps the surrounding text at 4000 bytes, on UTF-8 boundaries.
+void sw_surrounding(Window *w, const char *text, uint32_t cursor, uint32_t anchor, int password) {
+  if (!w->ime_inside || !w->input) return;
+  size_t len = strlen(text);
+  if (cursor > len || anchor > len) return;
+  size_t lo = cursor > 2000 ? cursor - 2000 : 0;
+  while (lo && (text[lo] & 0xc0) == 0x80) lo++;
+  size_t hi = len - lo > 4000 ? lo + 4000 : len;
+  while (hi > lo && (text[hi] & 0xc0) == 0x80) hi--;
+  if (password) lo = hi = anchor = cursor = 0;
+  if (anchor < lo || anchor > hi) anchor = cursor;
+  char buf[4001];
+  memcpy(buf, text + lo, hi - lo);
+  buf[hi - lo] = 0;
+  zwp_text_input_v3_set_content_type(w->input,
+      password ? ZWP_TEXT_INPUT_V3_CONTENT_HINT_HIDDEN_TEXT | ZWP_TEXT_INPUT_V3_CONTENT_HINT_SENSITIVE_DATA : 0,
+      password ? ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_PASSWORD : ZWP_TEXT_INPUT_V3_CONTENT_PURPOSE_NORMAL);
+  zwp_text_input_v3_set_surrounding_text(w->input, buf, cursor - lo, anchor - lo);
+  zwp_text_input_v3_commit(w->input);
 }
 static const struct zwp_text_input_v3_listener input_listener = {
     .enter = ime_enter,
@@ -990,6 +1042,7 @@ void sw_close(Window *w) {
   free(w->paste);
   free(w->copy);
   free(w->commit);
+  free(w->preedit);
   for (int i = 0; i < 3; i++)
     discard(&w->buffers[i]);
   if (w->theme)

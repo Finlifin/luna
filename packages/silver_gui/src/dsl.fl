@@ -154,6 +154,7 @@ struct Editing {
     anchor: usize,
     focused: bool,
     placeholder: bool,
+    multiline: bool = false,
 }
 
 derive Clone, Copy, Debug, Eq for Editing;
@@ -404,10 +405,10 @@ impl UiNode {
         self.decorate().inks.push(start, end, rgb)
     }
 
-    pub fn editable(self, cursor: usize, anchor: usize, focused: bool, .placeholder: bool = false) -> &self Self {
+    pub fn editable(self, cursor: usize, anchor: usize, focused: bool, .placeholder: bool = false, .multiline: bool = false) -> &self Self {
         var node = self;
-        node.props.single_line = true;
-        node.props.editing = Editing { cursor: cursor, anchor: anchor, focused: focused, placeholder: placeholder }
+        node.props.single_line = not multiline;
+        node.props.editing = Editing { cursor: cursor, anchor: anchor, focused: focused, placeholder: placeholder, multiline: multiline }
         node
     }
 

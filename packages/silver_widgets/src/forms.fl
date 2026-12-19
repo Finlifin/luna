@@ -9,6 +9,7 @@ pub enum FieldKind {
     search,
     password,
     digits,
+    multiline,
 }
 
 pub enum Edit {
@@ -20,6 +21,10 @@ pub enum Edit {
     left,
     right,
     select_all,
+    line_start,
+    line_end,
+    up,
+    down,
     undo,
     redo,
     word_left,
@@ -37,21 +42,35 @@ struct Snapshot {
     anchor: usize,
 }
 
+struct Splice {
+    at: usize,
+    removed: String,
+    inserted: String,
+    cursor: usize,
+    anchor: usize,
+}
+
 pub struct EditBuffer {
+    graphemes: silver_text.Graphemes,
+    preedit: String,
+    composing_cursor: usize = 0usize,
+    typing: bool = false,
     now: Snapshot,
-    past: Vec<Snapshot>,
-    future: Vec<Snapshot>,
+    past: Vec<Splice>,
+    future: Vec<Splice>,
     kind: FieldKind,
     limit: usize,
     awaiting_paste: ?u32 = null,
 }
 
 impl EditBuffer {
-    pub fn new(kind: FieldKind, .limit: usize = 256usize) -> Self {
+    pub fn new(kind: FieldKind, .limit: usize = usize.MAX) -> Self {
         EditBuffer {
+            graphemes: silver_text.Graphemes.new(),
+            preedit: String.new(),
             now: Snapshot { text: String.new(), cursor: 0usize, anchor: 0usize },
-            past: Vec<Snapshot>.new(),
-            future: Vec<Snapshot>.new(),
+            past: Vec<Splice>.new(),
+            future: Vec<Splice>.new(),
             kind: kind,
             limit: limit,
         }
@@ -65,22 +84,8 @@ impl EditBuffer {
         String.from_str(self.text().slice(lo.as(u64), hi.as(u64)).unwrap())
     }
 
-    fn previous(*self, i: usize) -> usize {
-        var pos = i.saturating_sub(1usize);
-        while pos > 0usize and not self.now.text.is_char_boundary(pos) {
-            pos -= 1usize;
-        }
-        pos
-    }
-
-    fn next(*self, i: usize) -> usize {
-        let n = self.now.text.len();
-        var pos = (i + 1usize).min(n);
-        while pos < n and not self.now.text.is_char_boundary(pos) {
-            pos += 1usize;
-        }
-        pos
-    }
+    fn previous(*self, i: usize) -> usize = self.graphemes.previous(self.text(), i);
+    fn next(*self, i: usize) -> usize = self.graphemes.next(self.text(), i);
 
     fn word_class(*self, i: usize) -> u8 {
         let ch = self.now.text.byte(i).unwrap().as(char);
@@ -118,32 +123,89 @@ impl EditBuffer {
         i
     }
 
-    fn change(*self, lo: usize, hi: usize, replacement: str) -> bool {
+    fn splice(*self, lo: usize, hi: usize, replacement: str) {
+        let suffix = String.from_str(self.text().slice(hi.as(u64), self.text().byte_length()).unwrap());
+        assert(self.now.text.truncate(lo));
+        self.now.text.push_str(replacement);
+        self.now.cursor.* = self.now.text.len();
+        self.now.anchor.* = self.now.cursor.*;
+        self.now.text.push_str(suffix.as_str());
+    }
+
+    fn change(*self, lo: usize, hi: usize, replacement: str, .typed: bool = false) -> bool {
         let n = self.now.text.len();
-        let mut_text = self.text();
-        var joined = String.from_str(mut_text.slice(0u64, lo.as(u64)).unwrap());
-        joined.push_str(replacement);
-        let cursor = joined.len();
-        joined.push_str(mut_text.slice(hi.as(u64), n.as(u64)).unwrap());
-        return false while joined.len() > self.limit.*;
-        if joined.equals_str(mut_text) {
+        return false while lo > hi or hi > n or replacement.len().as(usize) > self.limit.* - (n - (hi - lo));
+        let removed = String.from_str(self.text().slice(lo.as(u64), hi.as(u64)).unwrap());
+        if removed.equals_str(replacement) {
             return false while lo == hi;
-            self.now.cursor.* = cursor;
-            self.now.anchor.* = cursor;
+            self.now.cursor.* = hi;
+            self.now.anchor.* = hi;
             return true;
+        }
+        self.future.clear();
+        let merge = typed and self.typing.* and lo == hi and self.past.len() > 0usize;
+        self.typing.* = typed;
+        if merge {
+            let last = self.past[self.past.len() - 1usize];
+            if last.at.* + last.inserted.len() == lo {
+                last.inserted.push_str(replacement);
+                self.splice(lo, hi, replacement);
+                return true;
+            }
         }
         if self.past.len() >= 64usize {
             let _ = self.past.remove(0usize);
         }
-        self.past.push(self.snapshot());
-        self.future.clear();
-        self.now.* = Snapshot { text: joined, cursor: cursor, anchor: cursor }
+        self
+            .past
+            .push(Splice { at: lo, removed: removed, inserted: String.from_str(replacement), cursor: self.now.cursor.*, anchor: self.now.anchor.* });
+        self.splice(lo, hi, replacement);
         true
     }
 
-    fn snapshot(*self) -> Snapshot {
-        Snapshot { text: String.from_str(self.text()), cursor: self.now.cursor.*, anchor: self.now.anchor.* }
+    fn accepts(*self, ch: char) -> bool {
+        return true while self.kind.* == .multiline and (ch == '\n' or ch == '\t');
+        ch >= ' ' and (self.kind.* != .digits or (ch >= '0' and ch <= '9'))
     }
+
+    fn line_edge(*self, index: usize, end: bool) -> usize {
+        var at = index;
+        if end {
+            while at < self.now.text.len() and self.now.text.byte(at) != 10u8 {
+                at += 1usize;
+            }
+        } else {
+            while at > 0usize and self.now.text.byte(at - 1usize) != 10u8 {
+                at -= 1usize;
+            }
+        }
+        at
+    }
+
+    fn adjacent(*self, cursor: usize, down: bool) -> usize {
+        let start = self.line_edge(cursor, false);
+        let end = self.line_edge(cursor, true);
+        return cursor while if down { end == self.now.text.len() } else { start == 0usize }
+        var dest = if down { end + 1usize } else { self.line_edge(start - 1usize, false) }
+        let limit = self.line_edge(dest, true);
+        var pos = start;
+        while pos < cursor and dest < limit {
+            pos = self.next(pos);
+            dest = self.next(dest);
+        }
+        dest
+    }
+
+    pub fn select(*self, anchor: usize, cursor: usize) -> bool {
+        return false while not self.now.text.is_char_boundary(anchor) or not self.now.text.is_char_boundary(cursor);
+        self.typing.* = false;
+        self.now.cursor.* = cursor;
+        self.now.anchor.* = anchor;
+        true
+    }
+
+    pub fn cursor(*self) -> usize = self.now.cursor.*;
+    pub fn anchor(*self) -> usize = self.now.anchor.*;
 
     pub fn paste(*self, text: str) -> bool
     where
@@ -160,7 +222,7 @@ impl EditBuffer {
     {
         return false while text.len() == 0usize;
         for ch in text.chars() {
-            return false while ch < ' ' or (self.kind.* == FieldKind.digits and (ch < '0' or ch > '9'));
+            return false while not self.accepts(ch);
         }
         self.change(self.now.anchor.*.min(self.now.cursor.*), self.now.anchor.*.max(self.now.cursor.*), text)
     }
@@ -180,22 +242,28 @@ impl EditBuffer {
         let cursor = self.now.cursor.*;
         let lo = cursor.min(self.now.anchor.*);
         let hi = cursor.max(self.now.anchor.*);
+        if not (edit matches .insert(_)) {
+            self.typing.* = false;
+        }
         let target = edit match {
             .insert(ch) => {
                 var s = String.new();
                 s.push_char(ch);
-                return self.paste(s.as_str());
+                return false while not self.accepts(ch);
+                return self.change(lo, hi, s.as_str(), .typed = ch != '\n');
             },
             .undo => {
                 let prior? = self.past.pop() else { return false; }
-                self.future.push(self.snapshot());
-                self.now.* = prior;
+                self.splice(prior.at, prior.at + prior.inserted.len(), prior.removed.as_str());
+                self.now.cursor.* = prior.cursor;
+                self.now.anchor.* = prior.anchor;
+                self.future.push(prior);
                 return true;
             },
             .redo => {
                 let next? = self.future.pop() else { return false; }
-                self.past.push(self.snapshot());
-                self.now.* = next;
+                self.splice(next.at, next.at + next.removed.len(), next.inserted.as_str());
+                self.past.push(next);
                 return true;
             },
             .backspace => return self.change(if lo == hi { self.previous(lo) } else { lo }, hi, ""),
@@ -206,6 +274,10 @@ impl EditBuffer {
             .word_right => self.word_end(cursor),
             .erase_left => return self.change(if lo == hi { self.word_start(cursor) } else { lo }, hi, ""),
             .erase_right => return self.change(lo, if lo == hi { self.word_end(cursor) } else { hi }, ""),
+            .line_start => self.line_edge(cursor, false),
+            .line_end => self.line_edge(cursor, true),
+            .up => self.adjacent(cursor, false),
+            .down => self.adjacent(cursor, true),
             .home => 0usize,
             .end => self.now.text.len(),
             .select_all => {
@@ -245,8 +317,11 @@ impl EditBuffer {
         key match {
             .backspace => Edit.backspace,
             .delete => Edit.delete,
-            .home => Edit.home,
-            .end => Edit.end,
+            .home => Edit.line_start,
+            .end => Edit.line_end,
+            .up if self.kind.* == .multiline => Edit.up,
+            .down if self.kind.* == .multiline => Edit.down,
+            .enter if self.kind.* == .multiline => Edit.insert('\n'),
             .left => Edit.left,
             .right => Edit.right,
             _ => null,
@@ -258,6 +333,7 @@ impl EditBuffer {
         outcomes
             modify(self)
                 and modify(win)
+                and kill(self.preedit.buffer())
                 and read(.heap)
                 and write(.heap)
                 and kill(.heap)
@@ -266,6 +342,41 @@ impl EditBuffer {
                 and kill(self.future.buffer())
                 and kill(self.now.text.buffer()),
     {
+        if event is .caret_at(offset, extending) do {
+            var pos = offset.min(self.now.text.len());
+            if self.kind.* == .search {
+                pos = offset.saturating_sub("⌕   ".len().as(usize)).min(self.now.text.len());
+            }
+            if self.kind.* == .password {
+                pos = 0usize;
+                for _ in 0usize..(offset / "•".len().as(usize)) {
+                    pos = self.next(pos);
+                }
+            }
+            return self.select(if extending { self.now.anchor.* } else { pos }, pos);
+        }
+        if event is .preedit(a, _) do {
+            let value = win.event_text();
+            self.set_preedit(value.as_str(), a);
+            return true;
+        }
+        if event matches .commit_text {
+            let value = win.event_text();
+            self.preedit.clear();
+            if builtin.text.decode_utf8_char(value.as_str(), 0u64) is (ch, end)? do {
+                if end == value.as_str().byte_length() {
+                    return self.apply(.insert(ch));
+                }
+            }
+            return self.paste(value.as_str());
+        }
+        if event is .delete_surrounding(before, after) do {
+            return false while self.kind.* == .password;
+            let start = self.now.cursor.*.min(self.now.anchor.*).saturating_sub(before.as(usize));
+            let end = (self.now.cursor.*.max(self.now.anchor.*) + after.as(usize)).min(self.now.text.len());
+            return false while not self.now.text.is_char_boundary(start) or not self.now.text.is_char_boundary(end);
+            return self.change(start, end, "");
+        }
         if event is .clipboard_ready(id, ok) do {
             return false while not self.awaiting_paste.*.contains(id);
             self.awaiting_paste.* = null;
@@ -300,6 +411,19 @@ impl EditBuffer {
         self.apply(edit, .selecting = mods.shift)
     }
 
+    pub fn set_preedit(*self, value: str, cursor: i32)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.preedit.buffer()) and kill(.heap) and system(),
+    {
+        self.preedit.* = String.from_str(value);
+        let offset = if cursor < 0i32 { self.preedit.len() } else { cursor.as(usize).min(self.preedit.len()) }
+        self.composing_cursor.* = if self.preedit.is_char_boundary(offset) { offset } else { self.preedit.len() }
+    }
+
+    pub fn sync_context(*self, win: *DesktopWindow) {
+        win.surrounding(self.text(), self.now.cursor.*, self.now.anchor.*, .password = self.kind.* == .password);
+    }
+
     fn display_offset(*self, byte: usize) -> usize {
         if self.kind.* == FieldKind.search {
             return "⌕   ".len().as(usize) + byte;
@@ -320,21 +444,36 @@ impl EditBuffer {
         }
         return String.from_str(self.text()) while self.kind.* != FieldKind.password;
         var out = String.new();
-        for ch in self.text().chars() {
+        var pos = 0usize;
+        while pos < self.now.text.len() {
             out.push_str("•");
+            pos = self.next(pos);
         }
         out
     }
 
-    pub fn field(*self, p: Palette, placeholder: str, focused: bool, width: f32) -> #[theme_ctx] UiNode {
-        let value = self.display(focused);
+    pub fn field(*self, p: Palette, placeholder: str, focused: bool, width: f32, .height: f32 = 42.0f32) -> #[theme_ctx] UiNode {
+        var value = self.display(focused);
+        var cursor = self.display_offset(self.now.cursor.*);
+        var anchor = self.display_offset(self.now.anchor.*);
+        if focused and not self.preedit.is_empty() and self.kind.* != .password {
+            let lo = cursor.min(anchor);
+            let hi = cursor.max(anchor);
+            let mut_value = value.as_str();
+            var text = String.from_str(mut_value.slice(0u64, lo.as(u64)).unwrap());
+            text.push_str(self.preedit.as_str());
+            text.push_str(mut_value.slice(hi.as(u64), mut_value.byte_length()).unwrap());
+            value = text;
+            cursor = lo + self.composing_cursor.*;
+            anchor = lo;
+        }
         let empty = value.is_empty();
         let body = if empty { placeholder } else { value.as_str() }
         let node =
             label {
                 body,
                 width: px(width),
-                height: 42px,
+                height: px(height),
                 radius: p.metrics.radius,
                 bg: linear_rgb(p.surface),
                 color: linear_rgb(if empty { p.muted } else { p.ink }),
@@ -343,7 +482,7 @@ impl EditBuffer {
                 single_line: true,
                 font_px: p.metrics.font,
             }#;
-        node.editable(self.display_offset(self.now.cursor.*), self.display_offset(self.now.anchor.*), focused, .placeholder = empty)
+        node.editable(cursor, anchor, focused, .placeholder = empty, .multiline = self.kind.* == .multiline)
     }
 }
 
@@ -385,4 +524,28 @@ test editing_shortcuts_and_mask_offsets {
     assert(password.display(true).equals_str("••"));
     assert(password.display_offset(1usize) == 3usize);
     assert(password.display_offset(4usize) == 6usize);
+}
+
+test multiline_transactions_and_preedit {
+    var notes = EditBuffer.new(.multiline);
+    assert(notes.paste("一二\nabc\n"));
+    assert(notes.apply(.up) and notes.cursor() == 7usize);
+    assert(notes.apply(.right) and notes.apply(.up) and notes.cursor() == 3usize);
+    assert(notes.apply(.line_end) and notes.cursor() == 6usize);
+    assert(notes.apply(.insert('x')) and notes.apply(.insert('y')));
+    assert(notes.apply(.undo) and notes.text() == "一二\nabc\n");
+    assert(notes.apply(.redo) and notes.text() == "一二xy\nabc\n");
+    assert(not notes.select(1usize, 2usize));
+    assert(notes.select(6usize, 8usize));
+    notes.set_preedit("拼", 3i32);
+    let composed = notes.field(Palette.light(), "", true, 200.0f32, .height = 110.0f32)# {
+        theme_ctx() => silver_gui.Theme.silver_light(),
+    }
+    assert(composed.text() == "一二拼\nabc\n" and notes.selected().equals_str("xy"));
+    var password = EditBuffer.new(.password);
+    password.set_preedit("private", 7i32);
+    let hidden = password.field(Palette.light(), "Secret", true, 200.0f32)# {
+        theme_ctx() => silver_gui.Theme.silver_light(),
+    }
+    assert(hidden.text() == "Secret");
 }

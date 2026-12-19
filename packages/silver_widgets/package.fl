@@ -8,6 +8,7 @@ pub const PACKAGE = {
         std: { namespace: "lang.flurry" },
         silver_window: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_window" },
         silver_gui: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_gui" },
+        silver_text: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_text" },
         silver_layout: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_layout" },
     },
 }

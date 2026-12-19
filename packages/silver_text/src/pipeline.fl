@@ -137,6 +137,8 @@ pub struct ClusterEntry {
 derive Clone, Copy, Debug for ClusterEntry;
 
 pub struct TextLineMetrics {
+    pub byte_start: usize,
+    pub byte_end: usize,
     line_index: u32,
     y: f32,
     pub baseline_y: f32,
@@ -266,7 +268,7 @@ impl TextLayout {
         offset using the laid-out `ClusterMap` (respecting RTL cluster polarity).
     -}
     pub fn hit_test_caret(*self, x: f32, y: f32) -> usize {
-        if self.clusters.len() == 0usize {
+        if self.lines.len() == 0usize {
             return 0usize;
         }
         let lh = f32_max(1.0f32, self.line_height.*);
@@ -274,7 +276,7 @@ impl TextLayout {
         let max_line = if self.lines.len() == 0usize { 0usize } else { self.lines.len() - 1usize }
         let target_line = if raw_line > max_line { max_line } else { raw_line }
 
-        var best_offset: usize = 0usize;
+        var best_offset = self.lines[target_line].byte_start.*;
         var best_dist: f32 = 1.0e30f32;
         for i in 0usize..self.clusters.len() {
             let c = self.clusters[i].*;
@@ -301,6 +303,12 @@ impl TextLayout {
     -}
     pub fn caret_rect(*self, byte_offset: usize) -> Rect {
         let lh = self.line_height.*;
+        for i in 0usize..self.lines.len() {
+            let line = self.lines[i].*;
+            if line.byte_start == byte_offset and line.byte_end == byte_offset {
+                return Rect.new(0.0f32, line.y, 2.0f32, lh);
+            }
+        }
         for i in 0usize..self.clusters.len() {
             let c = self.clusters[i].*;
             if byte_offset <= c.byte_start {
@@ -535,7 +543,7 @@ where
             }
             i = i + 1usize;
         }
-        if line_start < n or line_starts.len() == 0usize {
+        if line_start < n or line_starts.len() == 0usize or (n > 0usize and items[n - 1usize].is_newline.*) {
             line_starts.push(line_start);
             line_ends.push(n);
         }
@@ -622,6 +630,8 @@ where
             lines
                 .push(
                     TextLineMetrics {
+                        byte_start: if ls < n { items[ls].byte_start.* } else { total.as(usize) },
+                        byte_end: if le < n { items[le].byte_start.* } else { total.as(usize) },
                         line_index: li.as(u32),
                         y: line_y,
                         baseline_y: line_y + baseline_offset,

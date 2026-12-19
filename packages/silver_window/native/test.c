@@ -94,6 +94,16 @@ static void test_transfers(void) {
 
 int main(void) {
   test_transfers();
+  Window ime = {0};
+  preedit(&ime, NULL, "候选", 3, 6);
+  commit(&ime, NULL, "已");
+  delete_text(&ime, NULL, 2, 3);
+  done(&ime, NULL, 1);
+  assert(ime.count == 3 && ime.queue[0].kind == 11);
+  assert(ime.queue[1].kind == 4 && !strcmp(ime.queue[1].text, "已"));
+  assert(ime.queue[2].kind == 10 && !strcmp(ime.queue[2].text, "候选"));
+  free(ime.queue[1].text);
+  free(ime.queue[2].text);
   test_caption_input();
   test_caption_surface();
   Window *w = sw_open("Silver native test", 484, 728);

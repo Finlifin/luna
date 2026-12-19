@@ -106,6 +106,7 @@ struct Gallery {
     name: EditBuffer,
     secret: EditBuffer,
     digits: EditBuffer,
+    notes: EditBuffer,
     focused: ?usize,
     copied: bool,
     backend: ?BackendKind,
@@ -132,6 +133,7 @@ impl Gallery {
             name: EditBuffer.new(.text),
             secret: EditBuffer.new(.password),
             digits: EditBuffer.new(.digits, .limit = 6usize),
+            notes: EditBuffer.new(.multiline),
             focused: null,
             copied: false,
             backend: backend,
@@ -151,7 +153,8 @@ impl Gallery {
         n match {
             0 => self.name,
             1 => self.secret,
-            _ => self.digits,
+            2usize => self.digits,
+            _ => self.notes,
         }
     }
 
@@ -229,15 +232,22 @@ impl MountableView<Change, Command> for Gallery {
 
     fn receive(*self, event: WidgetEvent, win: *DesktopWindow, scope: *Scope) -> bool {
         if event is .focus_changed(target) do {
+            if self.focused.* is old? do {
+                self.field(old).set_preedit("", 0i32);
+            }
+            win.surrounding("", 0usize, 0usize);
             self.focused.* = null;
             if target is tag? do {
-                if scope.message(tag) is .focus(index)? do { self.focused.* = index; }
+                if scope.message(tag) is .focus(index)? do {
+                    self.focused.* = index;
+                }
             }
             scope.refresh();
             return true;
         }
         if self.focused.* is index? do {
             if self.field(index).input(event, win) {
+                self.field(index).sync_context(win);
                 scope.refresh();
                 return true;
             }

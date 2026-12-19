@@ -119,6 +119,8 @@ const Native: Type = DynamicLink {
     sw_paste: fn(usize) -> usize,
     sw_accept_files: fn(usize, i32) -> void,
     sw_request_paste: fn(usize) -> i32,
+    sw_caret: fn(usize, i32, i32, i32) -> void,
+    sw_surrounding: fn(usize, usize, u32, u32, i32) -> void,
     sw_event_text: fn(usize) -> usize,
     sw_width: fn(usize) -> u32,
     sw_height: fn(usize) -> u32,
@@ -391,6 +393,32 @@ impl DesktopWindow {
             _ => return false,
         }
         ok != 0i32
+    }
+
+    pub fn caret(*self, x: i32, y: i32, height: i32) {
+        unsafe {
+            self.lib.sw_caret(self.handle.*, x, y, height);
+        }
+    }
+
+    pub fn surrounding(*self, value: str, cursor: usize, anchor: usize, .password: bool = false) {
+        let api = self.lib;
+        let h = self.handle.*;
+        let _ =
+            with_cstr(
+                if password { "" } else { value },
+                |p|
+                    unsafe {
+                        api
+                            .sw_surrounding(
+                                h,
+                                p.addr(),
+                                password.select(0u32, cursor.as(u32)),
+                                password.select(0u32, anchor.as(u32)),
+                                password.select(1i32, 0i32),
+                            );
+                    },
+            );
     }
 
     pub fn accept_files(*self, enabled: bool) {

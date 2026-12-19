@@ -595,3 +595,32 @@ test raster_scale_preserves_wrap_and_caret_geometry {
         }
     }
 }
+
+test empty_lines_keep_caret_byte_positions {
+    var atlas = GlyphAtlas.new(512u32, 512u32, 32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var shaper = TextShaper.new(64usize)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var layout = shaper.layout_text(atlas.ref, "A\n\n你\n", TextStyle.new(16u16), 200.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(layout.line_count() == 4usize);
+    for byte in [2usize, 7usize] {
+        let caret = layout.caret_rect(byte);
+        check(caret.x == 0.0f32 and layout.hit_test_caret(15.0f32, caret.y + 1.0f32) == byte);
+    }
+}
+
+test grapheme_navigation_preserves_emoji_and_accents {
+    var cursor = grapheme.Graphemes.new();
+    let text = "á👩‍💻Z";
+    if cursor.available() {
+        check(cursor.next(text, 0usize) == 3usize);
+        check(cursor.next(text, 3usize) == 14usize);
+        check(cursor.previous(text, 14usize) == 3usize);
+    }
+    check(cursor.next(text, 14usize) == 15usize);
+    check(cursor.previous(text, 15usize) == 14usize);
+}

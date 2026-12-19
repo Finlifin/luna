@@ -499,6 +499,11 @@ where
                         let tag = app.surface_hit(pos);
                         hover = tag;
                         if capture is down? do {
+                            if self.keyboard_navigation.* {
+                                if app.editor_offset(point) is offset? do {
+                                    queue.post(root, WidgetEvent.caret_at(offset, true));
+                                }
+                            }
                             if app.slider_at(down, app.surface_point(raw)) is value? do {
                                 if value != drag_value.unwrap_or(-1.0f32) {
                                     drag_value = value;
@@ -539,6 +544,11 @@ where
                             hover = capture;
                             queue.post(routes.target(queue.ref, capture), WidgetEvent.press_tag(capture));
                             queue.post(routes.target(queue.ref, capture), WidgetEvent.pointer_down(point));
+                            if self.keyboard_navigation.* {
+                                if app.editor_offset(point) is offset? do {
+                                    queue.post(root, WidgetEvent.caret_at(offset, win.button_modifiers().shift));
+                                }
+                            }
                             if capture is tag? do {
                                 drag_value = app.slider_at(tag, point);
                                 if drag_value is value? do {
@@ -628,6 +638,13 @@ where
                     },
                     -- Payloads in the native event record live until the next poll.
                     -- Yield the batch here so consumers can copy them exactly once.
+                    .preedit(_, start, end) => {
+                        queue.post(root, WidgetEvent.preedit(start.*, end.*));
+                        break;
+                    },
+                    .delete_surrounding(before, after) => {
+                        queue.post(root, WidgetEvent.delete_surrounding(before.*, after.*));
+                    },
                     .clipboard_ready(id, ok) => {
                         queue.post(root, WidgetEvent.clipboard_ready(id.*, ok.*));
                         break;
@@ -640,11 +657,14 @@ where
                         continue while app.dismissed_by.* matches _?;
                         blink_at = 0u64;
                         app.show_caret(true);
+                        if self.keyboard_navigation.* and app.editing_focus() {
+                            queue.post(root, WidgetEvent.commit_text);
+                            break;
+                        }
                         for ch in s.as_str().chars() {
                             queue.post(root, WidgetEvent.text_char(ch));
                         }
                     },
-                    _ => {},
                 }
             }
             app.set_motion_input(hover, capture);
@@ -755,6 +775,11 @@ where
                 err => return driver.finish_session(report("presentation", err))#,
             }
             state.sampled.* = false;
+            if app.caret_node.* matches _? {
+                if app.ime_caret.* is r? do {
+                    win.caret(r.x.as(i32), r.y.as(i32), r.height.as(i32));
+                }
+            }
             present = false;
             if not app.raster.busy.* and not app.raster.gpu.* {
                 present = not win.present_bytes(app.rgba_bytes());

@@ -272,6 +272,7 @@ pure fn props_visual_eq(a: UiProps, b: UiProps) -> bool {
 struct MountedNodeMeta {
     inks: InkSpans,
     scroll_x: f32,
+    scroll_y: f32 = 0.0f32,
     identity: Identity,
     projection: ?u64,
     group: ?u32,
@@ -360,6 +361,7 @@ pub struct SilverApp {
     last_viewport_h: f32,
     last_scale_factor: f32,
     last_direction: Direction,
+    ime_caret: ?Rect = null,
     caret_node: ?NodeId,
     caret_visible: bool,
     theme_dirty: bool,
@@ -1976,6 +1978,11 @@ impl SilverApp {
         nid
     }
 
+    fn editing_focus(*self) -> bool {
+        let id? = self.focused.* else { return false; }
+        self.mounted[id.index()].props.editing.* matches _?
+    }
+
     fn show_caret(*self, visible: bool) {
         return while self.caret_visible.* == visible;
         self.caret_visible.* = visible;
@@ -2000,6 +2007,24 @@ impl SilverApp {
             );
     }
 
+    fn editor_offset(*self, point: Vec2) -> ?usize {
+        let id? = self.focused.* else { return null; }
+        let p = self.mounted[id.index()].props.*;
+        let editing? = p.editing else { return null; }
+        return 0usize while editing.placeholder;
+        let rect? = self.scene.computed_rect(id) else { return null; }
+        let scale = self.surface_scale.*;
+        let px = (p.font_px.as(f32) * scale).round().as(u16).max(1u16);
+        let style = TextStyle.new(px).with_direction(self.direction.*);
+        let width = if editing.multiline { ((rect.width - 24.0f32) * scale).max(1.0f32) } else { 0.0f32 }
+        var layout = self.shaper.layout_text(self.atlas, self.mounted[id.index()].text.as_str(), style, width)! {
+            _ => return null,
+        }
+        let x = (point.x - rect.x - 12.0f32) * scale + self.mounted[id.index()].scroll_x.*;
+        let y = if editing.multiline { (point.y - rect.y - 8.0f32) * scale + self.mounted[id.index()].scroll_y.* } else { 0.0f32 }
+        layout.hit_test_caret(x, y)
+    }
+
     fn emit_editor(*self, id: NodeId, rect: Rect, props: UiProps, editing: dsl.Editing, slot: ?u32) -> !GuiErr void {
         if not editing.focused and self.caret_node.*.contains(id) {
             self.caret_node.* = null;
@@ -2011,20 +2036,21 @@ impl SilverApp {
         let clip = Rect.new(rect.x + padding, rect.y, (rect.width - padding * 2.0f32).max(0.0f32), rect.height);
         let stroke = scale.round().max(1.0f32);
         let height = (px.as(f32) * 1.32f32).round();
-        let top = (rect.center().y - height * 0.5f32).round();
+        var top = if editing.multiline { rect.y + 8.0f32 * scale } else { (rect.center().y - height * 0.5f32).round() }
         let accent = props.border_color.unwrap_or(self.theme.*.text_primary);
         let ink = props.text_color.unwrap_or(self.theme.*.text_primary);
         var x = clip.x;
         self.stream.emit_push_clip(clip);
         if self.mounted[idx].text.len() > 0usize {
             let style = TextStyle.new(px).with_direction(self.direction.*);
-            var line = self.shaper.layout_text(self.atlas, self.mounted[idx].text.as_str(), style, 0.0f32)! {
+            let wrap = if editing.multiline { clip.width.max(1.0f32) } else { 0.0f32 }
+            var line = self.shaper.layout_text(self.atlas, self.mounted[idx].text.as_str(), style, wrap)! {
                 err => return error GuiErr.FontFailed(err),
             }
             let cursor = if editing.placeholder { 0.0f32 } else { line.caret_rect(editing.cursor).x }
             let room = (clip.width - stroke).max(0.0f32);
             let previous = self.mounted[idx].scroll_x.*;
-            let scroll = if editing.focused and not editing.placeholder {
+            let scroll = if editing.focused and not editing.placeholder and not editing.multiline {
                 previous.min(cursor).min(line.bounds().width - room).max(cursor - room).max(0.0f32)
             } else {
                 0.0f32
@@ -2032,19 +2058,46 @@ impl SilverApp {
             self.mounted[idx].scroll_x.* = scroll;
             let left = clip.x - scroll;
             x = left + cursor;
-            if editing.focused and not editing.placeholder and editing.anchor != editing.cursor {
+            var origin_y = rect.y + 8.0f32 * scale;
+            if editing.multiline {
+                let caret = line.caret_rect(editing.cursor);
+                let viewport = (clip.height - 16.0f32 * scale).max(height);
+                let prev = self.mounted[idx].scroll_y.*;
+                let dy = prev.min(caret.y).min(line.bounds().height - viewport).max(caret.bottom() - viewport).max(0.0f32);
+                self.mounted[idx].scroll_y.* = dy;
+                origin_y -= dy;
+                top = origin_y + caret.y;
+                if editing.focused and not editing.placeholder and editing.anchor != editing.cursor {
+                    let other = line.caret_rect(editing.anchor);
+                    let first = if editing.cursor < editing.anchor { caret } else { other }
+                    let last = if editing.cursor < editing.anchor { other } else { caret }
+                    var y = first.y;
+                    while y <= last.y and caret.height > 0.0f32 {
+                        let start = if y == first.y { first.x } else { 0.0f32 }
+                        let end = if y + caret.height > last.y { last.x } else { clip.width }
+                        self
+                            .text_mark(
+                                Rect.new(left + start.min(end), origin_y + y, f32_abs(end - start), caret.height),
+                                self.theme.*.selection,
+                                slot,
+                            );
+                        y += caret.height;
+                    }
+                }
+            } else if editing.focused and not editing.placeholder and editing.anchor != editing.cursor {
                 let anchor = left + line.caret_rect(editing.anchor).x;
                 self.text_mark(Rect.new(x.min(anchor), top, f32_abs(x - anchor), height), self.theme.*.selection, slot);
             }
             if line.line_count() > 0usize {
                 let baseline = (rect.center().y + px.as(f32) * 0.36f32).round();
-                let origin = Vec2.new(left, baseline - line.line_at(0usize).baseline_y);
+                let origin = Vec2.new(left, if editing.multiline { origin_y } else { baseline - line.line_at(0usize).baseline_y });
                 line.set_inks(self.mounted[idx].inks);
                 self.stream.emit_text(line, origin, ink);
             }
         }
         if editing.focused {
             self.caret_node.* = id;
+            self.ime_caret.* = Rect.new(x, top, stroke, height);
             if self.caret_visible.* {
                 self.text_mark(Rect.new(x.round(), top, stroke, height), accent, slot);
             }

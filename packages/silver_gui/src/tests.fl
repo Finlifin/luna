@@ -2467,3 +2467,19 @@ test overlay_bounds_modal_focus_and_passthrough {
         }
     }
 }
+
+test multiline_input_pointer_maps_to_rendered_lines {
+    let cfg = window_config { title: "Caret", width: 270u32, height: 160u32 }
+    let theme = Theme.silver_light();
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
+    let node = label { "abc\n你好\n", width: 270px, height: 160px, tag: 9u32, font_px: 18u16 }# {
+        theme_ctx() => theme,
+    }
+    let editor = node.editable(10usize, 1usize, true, .multiline = true);
+    let _ = app.render_tree(editor, null)! { _ => builtin.control.runtime_abort(), }
+    app.focus_tag(9u32);
+    let caret = app.ime_caret.unwrap();
+    check(caret.y > 12.0f32);
+    check(app.editor_offset(Vec2.new(12.0f32, caret.y + 1.0f32)) == 4usize);
+    check(app.editor_offset(Vec2.new(12.0f32, 9.0f32)) == 0usize);
+}

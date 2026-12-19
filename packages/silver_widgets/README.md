@@ -4,7 +4,7 @@
 
 - `checkbox` 支持未选、混合、选中。`radio`、`switch_row`、`chip` 和 `segment` 接受受控状态。
 - `segments`、`pager`、`rating` 和 `Bars.plot` 的首个目标是 first_tag，随后以零为起点加上原始数据索引。日历以每月 1 日作为第一个目标。
-- `EditBuffer` 提供 UTF-8 码点移动、选择、替换、撤销与重做，默认最多 256 字节，保留 64 次历史。密码模式仅遮蔽显示。宿主将聚焦字段的事件传给 `EditBuffer.input`，由组件处理键盘与剪贴板。支持 Ctrl+A/C/X/V、Ctrl+Z/Y、Ctrl+Shift+Z、按词移动和删除。密码禁止复制和剪切。字号固定，超长内容跟随光标横向滚动。
+- `EditBuffer` 提供 字素移动、选择、替换、撤销与重做，可用 .limit 限定字节数，保留 64 次增量历史。Linux 自动加载 libutf8proc.so.3 或 .2，缺失时退回 UTF-8 码点移动。密码模式仅遮蔽显示。宿主将聚焦字段的事件传给 `EditBuffer.input`，由组件处理键盘与剪贴板。支持 Ctrl+A/C/X/V、Ctrl+Z/Y、Ctrl+Shift+Z、按词移动和删除。密码禁止复制和剪切。字号固定，超长内容跟随光标横向滚动。
 - `Viewport` 对固定行高的索引区间做裁剪。`items` 仅构建可见行，数据由调用者持有。
 - `Month` 支持公历 1 至 9999 年，周一为每周首日。月份偏移越界返回 null。
 
@@ -15,3 +15,8 @@
 用 `Menu.item` 注册共享动作，最后在窗口根节点用 `menu.popup(base, viewport, anchor, dismiss)` 合成。锚点使用内容区的逻辑像素。遮罩和 Escape 都发出 dismiss 对应的动作，受控模型在收到动作后移除弹层。菜单可用方向键和 Enter 操作。示例见 Markdown Viewer 的右键菜单。
 
 `ComboBox.trigger` 与 `choices` 分离构建，便于把候选菜单放到窗口根部。前缀过滤后仍使用原始索引。`Palette.confirm` 提供双按钮模态确认，`Palette.tooltip` 生成允许指针穿透的提示。窗口内浮层受内容区裁剪。
+
+## 文本输入
+
+`EditBuffer.new(.multiline)` 配合 `field(..., .height = 140.0f32)` 提供自动换行、换行输入、纵向光标跟随和拖选。上下键按逻辑行移动。编辑器每次重排当前字段，适用于表单和中小文本。
+启用 `session.enable_navigation()` 后，按 `focus_changed` 切换字段，把事件交给活动字段的 `input`，编辑后调用 `sync_context`。预编辑内容不进入撤销栈，密码不发送周边文本。详见 Gallery 的 Text input 页面。

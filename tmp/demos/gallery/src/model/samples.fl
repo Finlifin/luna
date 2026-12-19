@@ -138,9 +138,10 @@ impl Gallery {
         let text = self.name.field(p, hints[0usize].*, focus.contains(0usize), 520.0f32)#;
         let pass = self.secret.field(p, hints[1usize].*, focus.contains(1usize), 520.0f32)#;
         let pin = self.digits.field(p, hints[2usize].*, focus.contains(2usize), 520.0f32)#;
+        let notes = self.notes.field(p, "Write a note…", focus.contains(3usize), 520.0f32, .height = 116.0f32)#;
         let fields = vbox {
             width: 520px,
-            height: 254px,
+            height: 410px,
             gap: 12.0f32,
             p.caption(titles[0usize].*, 520.0f32)#,
             s.on(.focus(0usize), text),
@@ -148,8 +149,10 @@ impl Gallery {
             s.on(.focus(1usize), pass),
             p.caption(titles[2usize].*, 520.0f32)#,
             s.on(.focus(2usize), pin),
+            p.caption("Notes", 520.0f32)#,
+            s.on(.focus(3usize), notes),
         }
-        vbox { width: 544px, height: 332px, gap: 12.0f32, fields, p.caption("Tab switches fields. Ctrl + A selects all.", 520.0f32)# }
+        vbox { width: 544px, height: 462px, gap: 12.0f32, fields, p.caption("Tab switches fields. Ctrl + A selects all.", 520.0f32)# }
     }
 
     fn navigation(*self, s: *Scope, p: Palette) -> #[theme_ctx] UiNode {

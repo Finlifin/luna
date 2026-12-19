@@ -24,3 +24,6 @@ mod fonts;
 pub mod selection;
 
 pub use selection.{RunRange, SelectionRun, SelectionSource, TextAnchor, TextPos, TextSelection}
+
+mod grapheme;
+pub use grapheme.Graphemes;
