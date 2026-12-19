@@ -417,8 +417,7 @@ impl:types Binder {
             return TermId.from_raw(pool.data_of(domain)).ok_or(ElabErr.InvalidType);
         }
         let id = self.parent().ok_or(ElabErr.UnknownName)!;
-        var outer = self.nested(id)!;
-        outer.frames = self.outer_frames();
+        var outer = self.enclosing(id)!;
         outer.clause_domain(name)
     }
 
@@ -474,9 +473,24 @@ impl:types Binder {
         }
 
         let id? = self.parent() else { return null; }
+        var outer = self.enclosing(id)!;
+        outer.binding(name)
+    }
+
+    -- A concrete method receives the enclosing impl's arguments first.
+    -- Keep the method and impl levels distinct until actuals are present.
+    -- Only the direct lexical parent can consume this frame.
+    fn enclosing(*self, id: DeclId) -> !ElabErr Binder {
         var outer = self.nested(id)!;
         outer.frames = self.outer_frames();
-        outer.binding(name)
+        let unit? = self.evidence.* else { return outer; }
+        return outer while unit.owner.* != self.decl.* or unit.subst.is_empty();
+        let frame? = unit.body.body.impl_frame.* else { return outer; }
+        return outer while frame.prefix() == 0usize;
+        return error ElabErr.InvalidCall while unit.subst.len() < frame.prefix();
+        outer.alias_args = unit.subst.as_slice();
+        outer.frames = self.frames.*;
+        outer
     }
 
     fn receiver(*self) -> !ElabErr TermId {
@@ -491,8 +505,7 @@ impl:types Binder {
             or .deriver_def => self.fc.*.pool.alloc_term(RawTermTag.rigid_type, self.decl.*.raw_u32()),
             _ => {
                 let id? = self.parent() else { return error ElabErr.InvalidType; }
-                var outer = self.nested(id)!;
-                outer.frames = self.outer_frames();
+                var outer = self.enclosing(id)!;
                 outer.receiver()
             },
         }

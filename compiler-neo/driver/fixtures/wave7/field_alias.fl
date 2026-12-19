@@ -1,0 +1,42 @@
+trait Score {
+    fn score(*self) -> u32;
+}
+
+derive fn by_fields for Score
+where
+    requires Type.predicates.is_struct(Self),
+{
+    fn score(*self) -> u32 {
+        const names = meta.names(Self);
+        var sum = 0u32;
+        inline for i in 0..names.len() {
+            const key: Symbol = names[i];
+            inline if Type.predicates.has_field(Self, key) {
+                const fty = meta.FieldType(Self, key);
+                sum += fty.as(Score).score(meta.field_ptr(self, key));
+            }
+        }
+        sum
+    }
+}
+
+struct Cell where T {
+    item: T,
+}
+
+derive Score.use(by_fields) for Cell<T> where T :- Score;
+
+struct Word {
+    n: u32,
+}
+
+impl Score for Word {
+    fn score(*self) -> u32 {
+        self.n.*
+    }
+}
+
+pub fn main() -> u32 {
+    let obj = Cell<Word> { item: Word { n: 42u32 } }
+    obj.ref.as(Score).score()
+}
