@@ -162,7 +162,7 @@ impl:origins Analysis {
                             .local(local),
                             source,
                             .component = component,
-                            .preserve = payload.is_none(),
+                            .preserve = payload.is_none() or component.is_some(),
                         )!;
                 }
             }

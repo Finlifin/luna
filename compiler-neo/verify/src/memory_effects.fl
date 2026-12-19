@@ -666,13 +666,28 @@ impl Analysis {
                 -- A cell projection describes the slot itself.
                 break while builtin.math.bit_and(path.path.wrapping_shr(suffix * 8u32), 255u64) != 0u64;
 
-                let sources = graph.origins(.local(local), id)!;
+                -- Loading a pointer through a local consumes only the
+                -- dereference. Retain the fields leading to the pointer
+                -- on intact inputs. A repacked value already carries its
+                -- component origins directly.
+                let consumed = suffix + 1u32;
+                let field = Place {
+                    root: path.root,
+                    ordinal: path.ordinal,
+                    depth: path.depth - consumed,
+                    path: if consumed == path.depth {
+                        0u64
+                    } else {
+                        path.path.wrapping_shr(consumed * 8u32)
+                    },
+                }
+                let sources = graph.origins(.local(local), id, .component = field)!;
                 if sources.is_empty() {
                     -- An opaque descriptor can carry a dependency even
                     -- when its representation has only scalar fields.
                     if meta.is_param or meta.is_env_param {
                         let formal = Place.local(body, local)!;
-                        graph.depend(.register(id), path.tail(suffix, formal, id)!);
+                        graph.depend(.register(id), path.tail(suffix, field.rebase(formal, id)!, id)!);
                         return;
                     }
 

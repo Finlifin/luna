@@ -133,7 +133,7 @@ impl Context {
         String<>.from_str(self.fc.strings.get(meta.name).unwrap_or(""))
     }
 
-    fn field(self, ty: TermId, ordinal: usize) -> ?Tuple<SymId, TermId> {
+    fn field(self, ty: TermId, ordinal: usize) -> ?Tuple<SymId, TermId, bool> {
         let pool = self.fc.pool;
         var t = ty;
         if pool.tag_of(t) == RawTermTag.pointer {
@@ -142,7 +142,7 @@ impl Context {
 
         if pool.tag_of(t) == RawTermTag.record {
             let name = SymId.new(pool.extra_word(t, 1usize + ordinal * 2usize)?)?;
-            return (name, TermId.from_raw(pool.extra_word(t, 2usize + ordinal * 2usize)?)?);
+            return (name, TermId.from_raw(pool.extra_word(t, 2usize + ordinal * 2usize)?)?, false);
         }
 
         let tag = pool.tag_of(t);
@@ -156,7 +156,14 @@ impl Context {
         }
 
         let decl = DeclId.new(raw)?;
-        self.fc.decls.named_field(decl, ordinal)
+        let (name, payload) = self.fc.decls.named_field(decl, ordinal)?;
+
+        -- The signature stores an unnamed unary payload directly. The
+        -- memory path still includes the variant's argument position.
+        let unary =
+            self.fc.decls.metadata(decl)?.kind == .enumeration
+                and pool.tag_of(payload) != RawTermTag.record;
+        (name, payload, unary)
     }
 
     fn path(self, p: Place) -> String<> {
@@ -201,7 +208,16 @@ impl Context {
 
             let k = p.path.wrapping_shr(depth * 8u32)'bitvec[0..8].as(usize);
             let entry = self.field(ty, k);
-            let (field, next) = entry.unwrap_or((SymId.empty, TermId.ty_any));
+            let (field, next, unary) = entry.unwrap_or((SymId.empty, TermId.ty_any, false));
+            if unary and depth != 0u32 {
+                let position = depth - 1u32;
+                if
+                    builtin.math.bit_and(p.indirect.wrapping_shr(position), 1u32) == 0u32
+                        and p.path.wrapping_shr(position * 8u32)'bitvec[0..8].as(u32) == 0u32
+                {
+                    depth = position;
+                }
+            }
             let symbol = self.fc.strings.get(field).unwrap_or("");
             name.push_str(".");
             if symbol.is_empty() {

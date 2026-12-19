@@ -7,7 +7,7 @@ use engine.DriverEngine;
 use requests.SessionOptions;
 use std.prelude.*;
 
-fn repair(code: u16, invalid: str, valid: str) {
+fn repair(code: u16, invalid: str, valid: str, .detail: str = "") {
     let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
     let path = std.fmt.format("/tmp/luna-verify-{}-{}-{}.fl", std.process.id(), code, stamp);
     var engine = DriverEngine<>.new(SessionOptions.default_options());
@@ -19,6 +19,9 @@ fn repair(code: u16, invalid: str, valid: str) {
     std.panic.assert_eq(rejected.exit_code, 1i32);
     std.panic.assert_eq(rejected.diagnostics.len(), 1usize);
     std.panic.assert_eq(rejected.diagnostics[0usize].code.*.number, code);
+    if not detail.is_empty() {
+        std.panic.assert(rejected.diagnostics[0usize].message.as_str().contains(detail));
+    }
     let span = rejected.diagnostics[0usize].primary.*;
     std.panic.assert(span.start.as(u64) + span.len.as(u64) <= invalid.byte_length());
     std.panic.assert(span.len > 0u32 or code == 7309u16);
@@ -1583,4 +1586,32 @@ test replaced_variant_views_renew_only_the_result_of_the_current_call {
 
     let stored = assemble(api, packed, "let p = c.ptr.*; let x = Choice.b(c); let _ = x.renew(); p.* }");
     repair(7302u16, stored.as_str(), current.as_str());
+}
+
+test returning_through_a_local_keeps_the_field_before_the_load {
+    let api =
+        "struct Cell { ptr:*u32, } struct Wrapper { left:*Cell, right:*Cell, } "
+        "impl Wrapper { pub fn get(*self) -> &self.right.*.ptr.* *u32 { self.right.*.ptr.* } } "
+        "pub fn show(w:Wrapper) -> ";
+    let body = " *u32 { var x = w; x.get() }";
+    let actual = assemble(api, "&w.right.ptr.*", body);
+    let sibling = assemble(api, "&w.left.ptr.*", body);
+    let truncated = assemble(api, "&w.left.*", body);
+
+    repair(7304u16, sibling.as_str(), actual.as_str());
+    repair(7304u16, truncated.as_str(), actual.as_str());
+}
+
+test returning_through_a_variant_local_preserves_the_payload_path {
+    let api =
+        "struct Cell { ptr:*u32, } struct Wrapper { left:*Cell, right:*Cell, } "
+        "impl Wrapper { pub fn get(*self) -> &self.right.*.ptr.* *u32 { self.right.*.ptr.* } } "
+        "enum Packet { wrap(Wrapper), } impl Packet { "
+        "pub spec fn region(self) -> MemoryView { self match { .wrap(w) => ";
+    let body =
+        "'refcell, } } pub fn obtain(self) -> &self.region() *u32 { "
+        "self match { .wrap(w) => { var x=w; x.get() }, } } }";
+    let actual = assemble(api, "w.right.ptr.*", body);
+    let sibling = assemble(api, "w.left.ptr.*", body);
+    repair(7304u16, sibling.as_str(), actual.as_str(), .detail = "self.wrap.right.ptr.*");
 }
