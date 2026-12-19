@@ -1,0 +1,22 @@
+{-
+    `luna_mach_ir`: Target-independent SSA-form MachIR, flat CSR DDG,
+    Shobaki CC '22 + RP-aware Pre-RA and microarch reservation-table Post-RA
+    schedulers, 3-tier hybrid SSA register allocator (ASPLOS '25 SPL-DP /
+    bounded Unison / SSA Chordal + Rideau-Serpette-Leroy parallel copy lowering),
+    independent linear-time regalloc2-style post-RA verifier, and CertifiedBound
+    monotonic stack frame layout engine.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "luna_mach_ir",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    description: "SSA MachIR, CSR DDG scheduling, 3-tier hybrid SSA regalloc, post-RA verifier and "
+        ++ "CertifiedBound frame layout",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        luna_base: { path: "../base" },
+        soa_kit: { path: "../../packages/soa_kit" },
+        index_vec: { path: "../../packages/index_vec" },
+    },
+}

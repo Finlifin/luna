@@ -1,0 +1,339 @@
+{-
+    `luna_mach_ir.ids` — Zero-overhead niche handles using `discrete_tag` and
+    phantom domain wrappers. Every handle preserves `size_of(?Id) == size_of(Id)`.
+-}
+use builtin.fmt.{ByteWriter, Debug}
+use std.hash.{Hash, Hasher}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+-- Virtual register handle: 31-bit dense index; high bit reserved as ?VReg niche (4B).
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum VReg {
+    at: 0b0 (index: BitVec<31>),
+}
+
+impl Clone for VReg {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for VReg {}
+
+impl Eq for VReg {
+    fn eq(*self, other: *Self) -> bool
+    where
+        outcomes read(self, other) =
+        self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl Ord for VReg {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u32();
+        let b = other.*.raw_u32();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for VReg {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for VReg {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("VReg(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+unsafe impl Send for VReg {}
+
+unsafe impl Sync for VReg {}
+
+impl VReg {
+    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i > u32.MAX.as(usize);
+        Self.try_from(i.as(u32))
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+-- Physical register handle: 1B [bank: 3 | hw_index: 5]; unencoded banks 4..7 provide 1B ?PReg niche.
+-- bank 0 = GPR (0..31), bank 1 = VEC (XMM/YMM/ZMM 0..31), bank 2 = KMASK (k0..k7), bank 3 = FLAGS.
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum PReg {
+    gpr: 0b000 (hw: BitVec<5>),
+    vec: 0b001 (hw: BitVec<5>),
+    kmask: 0b010 (hw: BitVec<5>),
+    flags: 0b011 (hw: BitVec<5>),
+}
+
+impl Clone for PReg {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for PReg {}
+
+impl Eq for PReg {
+    fn eq(*self, other: *Self) -> bool
+    where
+        outcomes read(self, other) =
+        self.*.raw_u8() == other.*.raw_u8();
+}
+
+impl Ord for PReg {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u8();
+        let b = other.*.raw_u8();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for PReg {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u8(self.*.raw_u8());
+    }
+}
+
+impl Debug for PReg {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("PReg(")!;
+        let bits = self.*.raw_u8();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+unsafe impl Send for PReg {}
+
+unsafe impl Sync for PReg {}
+
+impl PReg {
+    pub const FLAT_COUNT: usize = 73usize;
+
+    pub pure fn from_raw(raw: u8) -> ?Self = Self.try_from(raw);
+
+    pub pure fn gp(hw: u8) -> ?Self {
+        return null while hw >= 32u8;
+        .gpr { hw: hw'bitvec[0..5] }
+    }
+
+    pub pure fn vec_reg(hw: u8) -> ?Self {
+        return null while hw >= 32u8;
+        .vec { hw: hw'bitvec[0..5] }
+    }
+
+    pub pure fn kmask_reg(hw: u8) -> ?Self {
+        return null while hw >= 8u8;
+        .kmask { hw: hw'bitvec[0..5] }
+    }
+
+    pub pure fn flags_reg() -> Self = .flags { hw: 0u8'bitvec[0..5] }
+
+    pub pure fn raw_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn hw_index(self) -> u8 = self'bitvec[0..5].as(u8);
+
+    pub pure fn bank_bits(self) -> u8 = self'bitvec[5..8].as(u8);
+
+    -- Flat dense index for verifier & reservation tables: 0..31 GP, 32..63 VEC, 64..71 KMASK, 72 FLAGS.
+    pub pure fn flat_index(self) -> usize {
+        self match {
+            .gpr { hw } => hw.as(usize),
+            .vec { hw } => 32usize + hw.as(usize),
+            .kmask { hw } => 64usize + hw.as(usize),
+            .flags { hw: _ } => 72usize,
+        }
+    }
+}
+
+-- Allocation target location: 4B zero-niche encoding (0b11 prefix unencoded -> ?PhysLoc is 4B).
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum PhysLoc {
+    reg: 0b00 (preg: BitVec<8>) (pad: BitVec<22>),
+    stack: 0b01 (slot: BitVec<30>),
+    remat: 0b10 (const_id: BitVec<30>),
+}
+
+impl Clone for PhysLoc {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for PhysLoc {}
+
+impl Eq for PhysLoc {
+    fn eq(*self, other: *Self) -> bool
+    where
+        outcomes read(self, other) =
+        self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl Hash for PhysLoc {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for PhysLoc {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("PhysLoc(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+unsafe impl Send for PhysLoc {}
+
+unsafe impl Sync for PhysLoc {}
+
+impl PhysLoc {
+    pub const MAX_SLOT: u32 = 0x3FFF_FFFFu32;
+
+    pub pure fn from_reg(r: PReg) -> Self {
+        .reg { preg: r'bitvec, pad: 0u32'bitvec[0..22] }
+    }
+
+    pub pure fn from_stack(slot_idx: u32) -> ?Self {
+        return null while slot_idx > Self.MAX_SLOT;
+        .stack { slot: slot_idx'bitvec[0..30] }
+    }
+
+    pub pure fn from_remat(const_id: u32) -> ?Self {
+        return null while const_id > Self.MAX_SLOT;
+        .remat { const_id: const_id'bitvec[0..30] }
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn as_reg(self) -> ?PReg {
+        self match {
+            .reg { preg, pad: _ } => PReg.from_raw(preg.as(u8)),
+            _ => null,
+        }
+    }
+
+    pub pure fn as_stack_slot(self) -> ?u32 {
+        self match {
+            .stack { slot } => slot.as(u32),
+            _ => null,
+        }
+    }
+
+    pub pure fn as_remat(self) -> ?u32 {
+        self match {
+            .remat { const_id } => const_id.as(u32),
+            _ => null,
+        }
+    }
+
+    pub pure fn is_reg(self) -> bool = self matches .reg { preg: _, pad: _ };
+
+    pub pure fn is_stack(self) -> bool = self matches .stack { slot: _ };
+
+    pub pure fn is_remat(self) -> bool = self matches .remat { const_id: _ };
+}
+
+-- Shared 31-bit dense base wrapped in phantom domain tags (preserves 4B ?MachId niche).
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum MachDenseU31 {
+    at: 0b0 (index: BitVec<31>),
+}
+
+impl Clone for MachDenseU31 {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for MachDenseU31 {}
+
+pub struct MachId where Tag {
+    raw: MachDenseU31,
+}
+
+impl Clone for MachId<Tag> where Tag {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for MachId<Tag> where Tag {}
+
+impl Eq for MachId<Tag> where Tag {
+    fn eq(*self, other: *Self) -> bool
+    where
+        outcomes read(self, other) =
+        self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl Ord for MachId<Tag> where Tag {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u32();
+        let b = other.*.raw_u32();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for MachId<Tag> where Tag {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for MachId<Tag> where Tag {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("MachId(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+unsafe impl Send for MachId<Tag> where Tag {}
+
+unsafe impl Sync for MachId<Tag> where Tag {}
+
+impl MachId<Tag> where Tag {
+    pub pure fn new(raw: u32) -> ?Self {
+        let dense = MachDenseU31.try_from(raw)?;
+        Self { raw: dense }
+    }
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i > u32.MAX.as(usize);
+        Self.new(i.as(u32))
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self.raw'bitvec.as(u32);
+
+    pub pure fn index(self) -> usize = self.raw'bitvec.as(usize);
+}
+
+pub struct MachInstTag {}
+
+pub struct MachBlockTag {}
+
+pub struct SpillSlotTag {}
+
+pub struct SplNodeTag {}
+
+pub struct MachSymTag {}
+
+pub typealias MachInstId = MachId<MachInstTag>;
+pub typealias MachBlockId = MachId<MachBlockTag>;
+pub typealias SpillSlotId = MachId<SpillSlotTag>;
+pub typealias SplNodeId = MachId<SplNodeTag>;
+pub typealias MachSymId = MachId<MachSymTag>;

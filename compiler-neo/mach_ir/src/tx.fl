@@ -1,0 +1,117 @@
+{-
+    `luna_mach_ir.tx` — O(1) speculative transaction guard (`impl Linear MachTx`)
+    over `MachFunc`. Enforces explicit commit/rollback via linear destructuring
+    and monotonically increments `func.epoch` on every commit and rollback so
+    stale observations can never pass freshness checks across nested rollbacks.
+-}
+use ids.{PhysLoc, SplNodeId}
+use ir.MachFunc;
+use std.mem.Allocator;
+use std.prelude.*;
+
+pub struct MachMark {
+    pub inst_len: usize,
+    pub operand_len: usize,
+    pub vreg_len: usize,
+    pub assigned_len: usize,
+    pub block_len: usize,
+    pub block_inst_len: usize,
+    pub block_param_len: usize,
+    pub block_succ_len: usize,
+    pub block_pred_len: usize,
+    pub edge_arg_len: usize,
+    pub spl_len: usize,
+    pub imm64_len: usize,
+    pub spill_slot_len: usize,
+    pub edit_len: usize,
+    pub edge_copy_len: usize,
+    pub span_len: usize,
+    pub spl_root: ?SplNodeId,
+    pub ssa_valid: bool,
+    pub start_epoch: u64,
+}
+
+derive Clone, Copy, Eq, Debug for MachMark;
+
+pub struct MachTx {
+    mark: MachMark,
+}
+
+impl Linear for MachTx {}
+
+impl MachTx {
+    pub fn begin(
+        func: *MachFunc<.A = A, .allocator = alloc>,
+    ) -> Self where A :- Allocator, quote alloc: lift *A {
+        Self {
+            mark: MachMark {
+                inst_len: func.hot.len(),
+                operand_len: func.operands.len(),
+                vreg_len: func.vreg_classes.len(),
+                assigned_len: func.vreg_assigned.len(),
+                block_len: func.blocks.len(),
+                block_inst_len: func.block_insts.len(),
+                block_param_len: func.block_params.len(),
+                block_succ_len: func.block_succs.len(),
+                block_pred_len: func.block_preds.len(),
+                edge_arg_len: func.edge_args.len(),
+                spl_len: func.spl_nodes.len(),
+                imm64_len: func.imm64_pool.len(),
+                spill_slot_len: func.spill_slots.len(),
+                edit_len: func.edits.len(),
+                edge_copy_len: func.edge_copies.len(),
+                span_len: func.debug_spans.len(),
+                spl_root: func.spl_root.*,
+                ssa_valid: func.ssa_valid.*,
+                start_epoch: func.epoch.*,
+            },
+        }
+    }
+
+    pub fn commit(
+        self,
+        func: *MachFunc<.A = A, .allocator = alloc>,
+    ) where A :- Allocator, quote alloc: lift *A {
+        let MachTx { mark: _ } = self;
+        func.epoch.* += 1u64;
+    }
+
+    pub fn rollback(self, func: *MachFunc<.A = A, .allocator = alloc>)
+    where
+        A :- Allocator,
+        quote alloc: lift *A,
+        outcomes
+            modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
+                and kill(func.state_view(), .heap)
+                and system(),
+    {
+        let MachTx { mark } = self;
+        func.hot.truncate(mark.inst_len);
+        func.operands.truncate(mark.operand_len);
+        func.vreg_classes.truncate(mark.vreg_len);
+        func.vreg_def_inst.truncate(mark.vreg_len);
+        func.vreg_remat_const.truncate(mark.vreg_len);
+        if mark.assigned_len == 0usize and func.vreg_assigned.capacity() != 0usize {
+            func.vreg_assigned.* = Vec<?PhysLoc, .A = A, .allocator = alloc>.new();
+        } else {
+            func.vreg_assigned.truncate(mark.assigned_len);
+        }
+        func.blocks.truncate(mark.block_len);
+        func.block_insts.truncate(mark.block_inst_len);
+        func.block_params.truncate(mark.block_param_len);
+        func.block_succs.truncate(mark.block_succ_len);
+        func.block_preds.truncate(mark.block_pred_len);
+        func.edge_args.truncate(mark.edge_arg_len);
+        func.spl_nodes.truncate(mark.spl_len);
+        func.imm64_pool.truncate(mark.imm64_len);
+        func.spill_slots.truncate(mark.spill_slot_len);
+        func.edits.truncate(mark.edit_len);
+        func.edge_copies.truncate(mark.edge_copy_len);
+        func.debug_spans.truncate(mark.span_len);
+        func.spl_root.* = mark.spl_root;
+        func.ssa_valid.* = mark.ssa_valid;
+
+        -- Monotonically increment epoch even on rollback to invalidate stale observations.
+        func.epoch.* += 1u64;
+    }
+}

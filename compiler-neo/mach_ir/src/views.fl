@@ -1,0 +1,129 @@
+{-
+    `luna_mach_ir.views` — 4-byte `quote`-bound `StableVariantPatternView`
+    providing ADT-level pattern matching directly over flat SoA `MachFunc`.
+-}
+use ids.MachInstId;
+use ir.{MachFunc, MachInstFlags, MachInstHotRow}
+use luna_base.ExtraSlice;
+use std.mem.{Allocator, DefaultAllocator}
+use std.prelude.*;
+
+pub enum MachInstViewTag {
+    invalid,
+    copy_op,
+    call,
+    branch,
+    mem_op,
+    osdc_barrier,
+    alu_or_simd,
+}
+
+derive Clone, Copy, Eq, Debug for MachInstViewTag;
+
+pub struct MachInstSummary {
+    pub id: MachInstId,
+    pub opcode: u16,
+    pub flags: MachInstFlags,
+    pub sched_class: u16,
+    pub mem_chain: u16,
+    pub operands: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for MachInstSummary;
+
+pub pure comptime fn MachInstViewPayload(tag: Symbol) -> Type {
+    tag match {
+        .invalid => void,
+        .copy_op => MachInstSummary,
+        .call => MachInstSummary,
+        .branch => MachInstSummary,
+        .mem_op => MachInstSummary,
+        .osdc_barrier => MachInstSummary,
+        .alu_or_simd => MachInstSummary,
+        _ => NoReturn,
+    }
+}
+
+-- 4-byte zero-overhead view handle; owning `MachFunc` lives solely in `quote` env.
+pub struct MachInstView
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    quote func: *MachFunc<.A = A, .allocator = allocator>,
+{
+    pub id: MachInstId,
+}
+
+impl MachInstView<
+    .func = func,
+    .A = A,
+    .allocator = alloc>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote func: *MachFunc<.A = A, .allocator = alloc>,
+{
+    fn read_valid(*self) -> ?MachInstHotRow {
+        let row = func.inst_row(self.id.*)?;
+        return null while row.operands.end_usize() > func.operands.len();
+        row
+    }
+
+    fn summary(*self) -> MachInstSummary {
+        let row = self.read_valid().unwrap();
+        MachInstSummary {
+            id: self.id.*,
+            opcode: row.opcode,
+            flags: row.flags,
+            sched_class: row.sched_class,
+            mem_chain: row.mem_chain,
+            operands: row.operands,
+        }
+    }
+}
+
+impl VariantPatternView
+    for MachInstView<
+        .func = func,
+        .A = A,
+        .allocator = alloc>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote func: *MachFunc<.A = A, .allocator = alloc>,
+{
+    assoc Tag: Type = MachInstViewTag;
+    assoc View: pure comptime fn(Symbol) -> Type = MachInstViewPayload;
+
+    fn variant_pattern_view_tag(*self) -> MachInstViewTag {
+        let row? = self.read_valid() else { return .invalid; }
+        let f = row.flags;
+        when {
+            f.is_copy => .copy_op,
+            f.is_call => .call,
+            f.is_terminator => .branch,
+            f.has_side_effect and not f.has_mem_read and not f.has_mem_write => .osdc_barrier,
+            f.has_mem_read or f.has_mem_write => .mem_op,
+            else => .alu_or_simd,
+        }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline when {
+            tag == .invalid => (),
+            else => self.summary(),
+        }
+    }
+}
+
+unsafe impl StableVariantPatternView
+    for MachInstView<
+        .func = func,
+        .A = A,
+        .allocator = alloc>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    quote func: *MachFunc<.A = A, .allocator = alloc>,
+{}

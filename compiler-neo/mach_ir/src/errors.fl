@@ -1,0 +1,56 @@
+{-
+    `luna_mach_ir.errors` — Error enumerations for MachIR construction, scheduling,
+    3-tier register allocation, post-RA verification, and frame budget checks.
+-}
+use std.prelude.*;
+
+pub enum MachErr {
+    InstIndexOverflow,
+    BlockIndexOverflow,
+    VRegIndexOverflow,
+    SlotIndexOverflow,
+    SplIndexOverflow,
+    MalformedOperandSlice,
+    InvalidBlock,
+    InvalidInst,
+    InvalidVReg,
+    InvalidSsaForm,
+    FrameBoundExceeded { actual: u32, limit: u32 },
+    UnsupportedTargetOp,
+    FuelExhausted,
+}
+
+derive Clone, Copy, Eq, Debug for MachErr;
+
+pub enum RegAllocErr {
+    InvalidSsaForm,
+    NoAllocatableRegister,
+    CertifiedFrameBoundExceeded { actual: u32, limit: u32 },
+    DpBudgetExhausted,
+    UnisonBudgetExhausted,
+    VerifierMismatch,
+    EmptyParallelMove,
+}
+
+derive Clone, Copy, Eq, Debug for RegAllocErr;
+
+pub enum VerifyAllocErr {
+    UseValueMismatch { block: u32, inst: u32, expected_vreg: u32 },
+    FixedConstraintViolated { block: u32, inst: u32 },
+    EarlyClobberOverlap { block: u32, inst: u32 },
+    TiedOperandDiverged { block: u32, inst: u32 },
+    ClobberedLiveReg { block: u32, inst: u32 },
+    PhiEdgeMismatch { from_block: u32, to_block: u32, expected_vreg: u32 },
+    CalleeSavedNotRestored { preg_raw: u8 },
+    UnassignedVReg { vreg: u32 },
+}
+
+derive Clone, Copy, Eq, Debug for VerifyAllocErr;
+
+pub enum SchedErr {
+    DdgCycleDetected,
+    BlockTooLarge,
+    InvalidDdgEdge,
+}
+
+derive Clone, Copy, Eq, Debug for SchedErr;

@@ -1,0 +1,241 @@
+{-
+    Phase 1 Benchmark Workload: `bitvec_automata`
+
+    Showcases Flurry's BitVec algebra, exhaustive 32-bit `discrete_tag`
+    bit-pattern decoding, and 64-state bit-parallel Shift-Or / NFA-DFA
+    automaton execution (targeting E-Graph BitVec superoptimization, pattern
+    DAG compression, LOSPRE, and SPL-DP register allocation).
+
+    Deterministic inputs -> prints canonical `u64` checksum for differential
+    equivalence verification across `TPDE`, `max-opt`, and `backend_llvm`.
+-}
+use attrs.compilation.inline_always;
+use std.prelude.*;
+
+const FNV_OFFSET: u64 = 0xCBF29CE484222325u64;
+const FNV_PRIME: u64 = 0x100000001B3u64;
+const BENCH_ITERS: usize = 32usize;
+const PACKET_WORDS: usize = 16384usize;
+const STREAM_BYTES: usize = 32768usize;
+
+{-
+    Exhaustive 32-bit protocol packet word layout (covers all 2^32 bit patterns).
+-}
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum PacketWord {
+    data_frame: 0b00 (prio: BitVec<3>) (chan: BitVec<5>) (flags: BitVec<6>) (payload_len: BitVec<16>),
+    ctrl_frame: 0b01 (opcode: BitVec<6>) (target: BitVec<8>) (seq: BitVec<16>),
+    ack_frame: 0b10 (window: BitVec<10>) (sack_mask: BitVec<20>),
+    ext_frame: 0b11 (kind: BitVec<4>) (tag: BitVec<10>) (meta: BitVec<16>),
+}
+
+^inline_always
+pure fn fnv_mix(h: u64, v: u64) -> u64 {
+    builtin.math.bit_xor(h, v) *% FNV_PRIME
+}
+
+^inline_always
+pure fn xorshift64(s: u64) -> u64 {
+    var x = s;
+    x = builtin.math.bit_xor(x, builtin.math.wrapping_shl(x, 13u32));
+    x = builtin.math.bit_xor(x, builtin.math.wrapping_shr(x, 7u32));
+    x = builtin.math.bit_xor(x, builtin.math.wrapping_shl(x, 17u32));
+    x
+}
+
+^inline_always
+pure fn rotl64(x: u64, k: u32) -> u64 {
+    let sh = k % 64u32;
+    if sh == 0u32 {
+        return x;
+    }
+    let lo = builtin.math.wrapping_shl(x, sh);
+    let hi = builtin.math.wrapping_shr(x, 64u32 - sh);
+    (lo'bitvec or hi'bitvec).as(u64)
+}
+
+fn build_packet_words(count: usize) -> Vec<u32> {
+    var out = Vec<u32>.with_capacity(count);
+    var st: u64 = 0xA5A55A5A12345678u64;
+    var i: usize = 0usize;
+    while i < count {
+        st = xorshift64(st);
+        out.ref.push(st'bitvec[0..32].as(u32));
+        i += 1usize;
+    }
+    out
+}
+
+fn build_byte_stream(count: usize) -> Vec<u8> {
+    var out = Vec<u8>.with_capacity(count);
+    var st: u64 = 0xDEADBEEFCAFEBABEu64;
+    let tokens: Array<u8, 16> =
+        [
+            0x66u8,
+            0x6Eu8,
+            0x20u8,
+            0x6Cu8,
+            0x65u8,
+            0x74u8,
+            0x20u8,
+            0x76u8,
+            0x61u8,
+            0x72u8,
+            0x20u8,
+            0x72u8,
+            0x65u8,
+            0x74u8,
+            0x3Bu8,
+            0x0Au8,
+        ];
+    var i: usize = 0usize;
+    while i < count {
+        st = xorshift64(st);
+        if (st % 8u64) == 0u64 {
+            let idx = (st % 16u64).as(usize);
+            out.ref.push(tokens[idx].*);
+        } else {
+            out.ref.push((0x61u64 +% (st % 26u64)).as(u8));
+        }
+        i += 1usize;
+    }
+    out
+}
+
+{-
+    Part A: Exhaustive 32-bit `PacketWord` bit-pattern decoder + BitVec bitfield
+    folding (exercises bit extraction, popcount, rotate, and branchless folding).
+-}
+fn decode_packets(words: Slice<u32>) -> u64 {
+    var acc: u64 = FNV_OFFSET;
+    var i: usize = 0usize;
+    let n = words.len();
+    while i < n {
+        let w = words[i].*;
+        let low8 = w'bitvec[0..8].as(u8).as(u64);
+        let mid8 = w'bitvec[8..16].as(u8).as(u64);
+        let score: u64 = w.as(PacketWord) match {
+            .data_frame { prio, chan, flags, payload_len } => {
+                let p = prio.as(u8).as(u64);
+                let c = chan.as(u8).as(u64);
+                let f = flags.as(u8).as(u64);
+                let l = payload_len.as(u16).as(u64);
+                (p *% 17u64) +% (c *% 31u64) +% (f.count_ones().as(u64) *% 7u64) +% l
+            },
+            .ctrl_frame { opcode, target, seq } => {
+                let op = opcode.as(u8).as(u64);
+                let tgt = target.as(u8).as(u64);
+                let sq = seq.as(u16).as(u64);
+                builtin.math.bit_xor(op *% 257u64, tgt *% 13u64) +% sq
+            },
+            .ack_frame { window, sack_mask } => {
+                let win = window.as(u16).as(u64);
+                let sack = sack_mask.as(u32);
+                (win *% 3u64) +% (sack.count_ones().as(u64) *% 65537u64) +% sack.trailing_zeros().as(u64)
+            },
+            .ext_frame { kind, tag, meta } => {
+                let k = kind.as(u8).as(u64);
+                let t = tag.as(u16).as(u64);
+                let m = meta.as(u16).as(u64);
+                rotl64(k +% t +% m, (k % 15u64).as(u32))
+            },
+        }
+        acc = fnv_mix(acc, score +% low8 +% builtin.math.wrapping_shl(mid8, 8u32));
+        i += 1usize;
+    }
+    acc
+}
+
+{-
+    Builds a 256-entry bit-parallel Shift-Or transition mask table packing 8
+    distinct 8-state lexical patterns into one 64-bit state word (8 bits/lane).
+-}
+fn build_shift_or_masks() -> Vec<u64> {
+    var table = Vec<u64>.with_capacity(256usize);
+    var b: usize = 0usize;
+    while b < 256usize {
+        -- In Shift-Or, 0 means active transition; start with all 1s.
+        table.ref.push(0xFFFFFFFFFFFFFFFFu64);
+        b += 1usize;
+    }
+
+    -- 8 short 4-byte keywords/tokens mapped across 8-bit lanes [lane*8 .. lane*8+7]
+    let patterns: Array<str, 8> = ["func", "let ", "var ", "ret;", "pure", "when", "enum", "impl"];
+    var lane: usize = 0usize;
+    while lane < 8usize {
+        let pat = patterns[lane].*;
+        let plen = pat.byte_length();
+        var pos: u64 = 0u64;
+        while pos < plen and pos < 8u64 {
+            if pat.byte(pos) is ch_u8? do {
+                let ch = ch_u8.as(usize);
+                let bit_idx = (lane * 8usize + pos.as(usize)).as(u32);
+                let clear_bit = (not builtin.math.wrapping_shl(1u64, bit_idx)'bitvec).as(u64);
+                let cur = table[ch].*;
+                let _ = table.ref.set(ch, (cur'bitvec and clear_bit'bitvec).as(u64));
+            }
+            pos += 1u64;
+        }
+        lane += 1usize;
+    }
+    table
+}
+
+{-
+    Part B: Runs the 8-lane packed 64-state Shift-Or automaton over `stream`.
+    Every lane has length 4, so bit `lane*8 + 3` being 0 indicates a match!
+-}
+fn run_bit_parallel_automaton(stream: Slice<u8>, masks: Slice<u64>) -> u64 {
+    -- Lane boundaries prevent shift carry from leaking across 8-bit lanes
+    const LANE_ENTRY_MASK: u64 = 0x0101010101010101u64;
+    const LANE_ACCEPT_MASK: u64 = 0x0808080808080808u64;
+    const SHIFT_KEEP_MASK: u64 = 0xFEFEFEFEFEFEFEFEu64;
+
+    var state: u64 = 0xFFFFFFFFFFFFFFFFu64;
+    var match_count: u64 = 0u64;
+    var digest: u64 = FNV_OFFSET;
+
+    var i: usize = 0usize;
+    let n = stream.len();
+    while i < n {
+        let ch = stream[i].*.as(usize);
+        let shifted = (builtin.math.wrapping_shl(state, 1u32)'bitvec and SHIFT_KEEP_MASK'bitvec).as(u64);
+        let m = masks[ch].*;
+
+        -- Enter bit 0 of each lane cleanly as 0, then OR with character mask
+        let entered = (shifted'bitvec and (not LANE_ENTRY_MASK'bitvec)).as(u64);
+        state = (entered'bitvec or m'bitvec).as(u64);
+
+        let hits = ((not state'bitvec) and LANE_ACCEPT_MASK'bitvec).as(u64);
+        if hits != 0u64 {
+            match_count = match_count +% hits.count_ones().as(u64);
+            let first_lane = (hits.trailing_zeros() / 8u32).as(u64);
+            digest = fnv_mix(digest, builtin.math.wrapping_shl(i.as(u64), 4u32) +% first_lane);
+        }
+        i += 1usize;
+    }
+    fnv_mix(digest, match_count)
+}
+
+pub fn main() -> i32 {
+    let words = build_packet_words(PACKET_WORDS);
+    let stream = build_byte_stream(STREAM_BYTES);
+    let masks = build_shift_or_masks();
+
+    var checksum: u64 = FNV_OFFSET;
+    var iter: usize = 0usize;
+    while iter < BENCH_ITERS {
+        let a = decode_packets(words.as_slice());
+        let b = run_bit_parallel_automaton(stream.as_slice(), masks.as_slice());
+        checksum = fnv_mix(checksum, a);
+        checksum = fnv_mix(checksum, b +% iter.as(u64));
+        iter += 1usize;
+    }
+
+    println("bench=bitvec_automata iters={} checksum={}", BENCH_ITERS, checksum)! {
+        _ => return 1i32,
+    }
+    0i32
+}
