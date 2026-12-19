@@ -193,6 +193,56 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
     }
 
+    -- A pure wrapper is transparent here only if its whole body is
+    -- the query on the incoming type. Inspect the published IR without
+    -- executing an initializer or interpreting a function name.
+    fn field_names_query(*self, decl: DeclId) -> ?u8 {
+        let src = fc.decls.source(decl)?;
+        return null while not src.owner.modifiers.is_comptime or not src.owner.modifiers.is_pure;
+        let guard = fc.decls.body(decl)?;
+        let body = guard.view();
+        let root = body.root.*?;
+        var id = root;
+        let top = BodyExprView<.body = body> { id: id }
+        if top is .control_flow(.block { statements, result, ... }) do {
+            return null while statements.len != 0u32;
+            id = result?;
+        }
+        let query = BodyExprView<.body = body> { id: id }
+        let .reflection(.query { op: .reflect_unary, selector, operand }) = query else { return null; }
+        let param = BodyExprView<.body = body> { id: operand }
+        let .local_read(slot) = param else { return null; }
+        return null while slot.index() != 0usize;
+        let input = body.locals_slice()[slot.index()].*;
+        return null while not input.is_param or input.ty != ty(TermId.ty_type);
+        selector
+    }
+
+    -- Only the names depend on the outer descriptor alone. Feed the
+    -- original expression to the VM so observations and budgets still
+    -- belong to the ordinary evaluation, including for a forwarding call.
+    fn fixed_names(*self, id: ExprId, mark: luna_body_ir.BodyMark) -> ?bool {
+        let body = self.unit.*.body.body;
+        let view = BodyExprView<.body = body> { id: id }
+        let (sel, argument) = view match {
+            .reflection(.query { op: .reflect_unary, selector, operand }) => (selector, operand),
+            .call(.simple { callee, arguments }) => {
+                return null while arguments.len != 1u32;
+                let target = BodyExprView<.body = body> { id: callee }
+                let .constant(.function(d)) = target else { return null; }
+                let index = body.extra_slice()[arguments.start_usize()].*;
+                (self.field_names_query(d)?, ExprId.new(index)?)
+            },
+            _ => return null,
+        }
+        let arg = BodyExprView<.body = body> { id: argument }
+        let .constant(.type_value(t)) = arg else { return null; }
+        return null while t.has_runtime_env() or argument.index() < mark.expr_len;
+        let tag = fc.pool.tag_of(t.core);
+        (sel == expr_intrinsics.STRUCT_NAMES and tag == .nominal)
+            or (sel == expr_intrinsics.RECORD_NAMES and tag == .record)
+    }
+
     fn fold_call(
         *self,
         n: HirNode,
@@ -205,7 +255,10 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return error ElabErr.InvalidCall while t.has_runtime_env();
         return root while self.checking_inline.*;
         var bindings = Vec<ExprId>.new();
-        if open_comptime_call(fc, self.unit.*.body.body, mark, bindings.ref) {
+        if
+            open_comptime_call(fc, self.unit.*.body.body, mark, bindings.ref)
+                and not self.fixed_names(root, mark).unwrap_or(false)
+        {
             return self.emit(n, RawOp.residual_comptime, root.raw_u32().as(u64), t);
         }
         let before = self.unit.*.body.checkpoint();

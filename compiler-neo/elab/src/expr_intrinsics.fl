@@ -12,6 +12,9 @@ use luna_pool.{RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
+const STRUCT_NAMES: u8 = 7u8;
+const RECORD_NAMES: u8 = 9u8;
+
 -- A qualified selector names exactly one leaf, even when siblings
 -- in different groups have the same name. Groups have no ordinal.
 fn qualified_leaf(
@@ -532,7 +535,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let source = self.check(arg, ty(TermId.ty_type));
         self.staging.* = before;
         let subject = source!;
-        let names = selector <= 3u8 or selector == 7u8 or selector == 9u8;
+        let names = selector <= 3u8 or selector == STRUCT_NAMES or selector == RECORD_NAMES;
         let element = names.select(TermId.ty_symbol, TermId.ty_type);
         return error ElabErr.InvalidDeclaration while domain != ty(element);
         let op = if selector <= 4u8 { RawOp.enum_structure } else { RawOp.reflect_unary }
@@ -744,9 +747,9 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             "enum_variant_field_names" => return self.metadata_list_call(n, d, 3u8),
             "enum_variant_field_types" => return self.metadata_list_call(n, d, 4u8),
             "struct_field_types" => return self.metadata_list_call(n, d, 6u8),
-            "struct_field_names" => return self.metadata_list_call(n, d, 7u8),
+            "struct_field_names" => return self.metadata_list_call(n, d, STRUCT_NAMES),
             "record_field_types" => return self.metadata_list_call(n, d, 8u8),
-            "record_field_names" => return self.metadata_list_call(n, d, 9u8),
+            "record_field_names" => return self.metadata_list_call(n, d, RECORD_NAMES),
             _ => {},
         }
 

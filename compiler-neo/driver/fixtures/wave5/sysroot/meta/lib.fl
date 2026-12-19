@@ -90,3 +90,12 @@ pub pure comptime fn fingerprint(target: str, bytes: Sequence<u8>) -> str {
 
 pub const combine: comptime fn(comptime T: Type, Sequence<T>, Sequence<T>) -> Sequence<T> =
     .list_concat'builtin;
+
+pub const names: pure comptime fn(Type) -> Sequence<Symbol> = .struct_field_names'builtin;
+const sequence_len: comptime fn(comptime T: Type, Sequence<T>) -> Integer = .list_length'builtin;
+
+impl Sequence<T> where T {
+    pub pure comptime fn len(self) -> Integer {
+        sequence_len(T, self)
+    }
+}

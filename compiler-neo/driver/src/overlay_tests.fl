@@ -519,6 +519,39 @@ test opaque_closure_results_keep_only_their_declared_or_owned_origins {
     }
 }
 
+test open_field_names_require_a_fixed_head_and_a_transparent_query {
+    let path = std.fmt.format("/tmp/luna-field-names-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let record =
+        "struct Record where T { a:T, b:u32, } impl Record<T> where T { "
+        "pub fn count(*self) -> u32 { const names = ";
+    let body =
+        "; var seen = 0u32; inline for i in 0..names.len() { "
+        "const key:Symbol = names[i]; inline if Type.predicates.has_field(Self,key) { "
+        "seen += 1u32; } } seen } } ";
+    let transparent = "pure comptime fn labels(t:Type) -> meta.Sequence<Symbol> { meta.names(t) } ";
+    let ill_typed =
+        "pure comptime fn labels(t:Type) -> meta.Sequence<Symbol> { "
+        "const bytes:u32 = false; meta.names(t) } ";
+    let wrapped = std.fmt.format("{}labels(Self){}", record, body);
+    let programs =
+        [
+            std.fmt.format("{}meta.names(Self){}", record, body),
+            std.fmt.format("{}{}", transparent, wrapped.as_str()),
+            std.fmt.format("{}{}", wrapped.as_str(), transparent),
+            std.fmt.format("{}{}", ill_typed, wrapped.as_str()),
+        ];
+    for i in 0usize..programs.len() {
+        engine.set_overlay(req.path, programs[i].as_str()).unwrap();
+        let checked = engine.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(checked.exit_code, (i < 3usize).select(0i32, 1i32));
+        if i == 3usize {
+            std.panic.assert_eq(checked.diagnostics[0usize].code.*.number, 2202u16);
+        }
+    }
+}
+
 test inline_deriver_selects_the_known_head_of_an_open_subject {
     let path = std.fmt.format("/tmp/luna-open-head-{}.fl", std.process.id());
     let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
