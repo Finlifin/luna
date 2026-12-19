@@ -1,0 +1,10 @@
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    var items = builtin.repeat_n(14i32, 3usize);
+    let x = items.next().unwrap();
+    let y = items.next_back().unwrap();
+    let z = items.next().unwrap();
+    return 1i32 while items.next().is_some();
+    x + y + z
+}

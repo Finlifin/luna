@@ -30,7 +30,7 @@ use primitives.{
     usize as IterationIndex,
     void as IterationUnit,
 }
-use protocols.memory.{empty_view, union_view}
+use protocols.memory.{carried_view, connect, empty_view, modify, system, union_view}
 use protocols.resources.{Clone, Copy, repeatable, nonescaping_args}
 use protocols.traits.Default;
 use types.tuple.Tuple;
@@ -400,7 +400,16 @@ pub trait Iterator {
         (out_left, out_right)
     }
 
-    inline fn try_fold(self, initial: A, f: %c fn(A, Item) -> !E A) -> !E A where A, E, c: IterationType.vars.Closure {
+    inline fn try_fold(self, initial: A, f: %c fn(A, Item) -> !E A) -> !E A
+    where
+        A, E, c: IterationType.vars.Closure,
+        requires repeatable(f),
+        outcomes
+            modify(carried_view(self), carried_view(initial), carried_view(f), .heap, .external)
+                and connect(carried_view(self), .external)
+                and connect(carried_view(initial), .external)
+                and system(),
+    {
         var accumulator = initial;
         self.iterate()# {
             emit_item(value) => {
@@ -484,7 +493,16 @@ pub trait Iterator {
         accumulator
     }
 
-    inline fn fold(self, initial: A, f: %c fn(A, Item) -> A) -> A where A, c: IterationType.vars.Closure {
+    inline fn fold(self, initial: A, f: %c fn(A, Item) -> A) -> A
+    where
+        A, c: IterationType.vars.Closure,
+        requires repeatable(f),
+        outcomes
+            modify(carried_view(self), carried_view(initial), carried_view(f), .heap, .external)
+                and connect(carried_view(self), .external)
+                and connect(carried_view(initial), .external)
+                and system(),
+    {
         var accumulator = initial;
         self.iterate()# {
             emit_item(value) => {
@@ -951,6 +969,10 @@ pub trait FromIterator where T {
 impl IntoIterator for ?T where T {
     assoc Iter: IterationType = OnceIter<T>;
 
+    spec fn iter_view(self) -> MemoryView {
+        carried_view(self)
+    }
+
     fn into_iter(self) -> OnceIter<T> {
         OnceIter<T> { item: self }
     }
@@ -963,6 +985,10 @@ where
     requires not IterationType.predicates.is_error(T),
 {
     assoc Iter: IterationType = OnceIter<T>;
+
+    spec fn iter_view(self) -> MemoryView {
+        carried_view(self)
+    }
 
     fn into_iter(self) -> OnceIter<T> {
         self match {
@@ -1148,6 +1174,10 @@ impl Iterator for OnceIter<T> where T {
 }
 
 impl StepIterator for OnceIter<T> where T {
+    spec fn item_view(*self) -> MemoryView {
+        carried_view(self.item.*)
+    }
+
     fn next(*self) -> ?T {
         unsafe { raw.replace(self.item, null) }
     }
@@ -1359,6 +1389,16 @@ impl Iterator for RepeatNIter<T> where T :- Clone {
 }
 
 impl StepIterator for RepeatNIter<T> where T :- Clone {
+    spec fn item_view(*self) -> MemoryView {
+        union_view(
+            carried_view(self.value.*),
+            self.value match {
+                value? => T.as(Clone).clone_view(value),
+                null => empty_view(),
+            },
+        )
+    }
+
     fn next(*self) -> ?T {
         let rem = self.remaining.*;
         if rem == 0 {
@@ -1368,16 +1408,13 @@ impl StepIterator for RepeatNIter<T> where T :- Clone {
             self.remaining.* = 0;
             return unsafe { raw.replace(self.value, null) }
         }
-        self.remaining.* = rem - 1;
-        let cur = unsafe { raw.read(self.value) }
-        cur match {
+        -- Clone directly from the stored item until its final transfer.
+        self.value match {
             val? => {
-                let cloned = T.as(Clone).clone(val.ref);
-                unsafe { raw.write(self.value, val) }
-                cloned
+                self.remaining.* = rem - 1;
+                T.as(Clone).clone(val)
             },
             null => {
-                unsafe { raw.write(self.value, null) }
                 self.remaining.* = 0;
                 null
             },
@@ -1437,6 +1474,10 @@ impl Iterator for SuccessorsIter<T, c> where T, c: IterationType.vars.Closure {
 }
 
 impl StepIterator for SuccessorsIter<T, c> where T, c: IterationType.vars.Closure {
+    spec fn item_view(*self) -> MemoryView {
+        carried_view(self.next_item.*)
+    }
+
     fn next(*self) -> ?T {
         let cur = unsafe { raw.replace(self.next_item, null) }
         cur match {
@@ -2532,14 +2573,22 @@ where
         }
     }
 
-    pub fn peek_copy(*self) -> ?T
+    pub fn peek_copy(*self) -> &(I.as(StepIterator).item_view(self.iter), carried_view(self.peeked.*)) ?T
     where
         requires T :- Copy,
     {
-        self.peek_with(|p| p.*)
+        let cached = unsafe { raw.replace(self.peeked, null) }
+        let item: ?T = cached match {
+            stored? => stored,
+            null => self.iter.as(StepIterator).next(),
+        }
+        unsafe { raw.write(self.peeked, item) }
+        item
     }
 
-    pub fn next_if(*self, pred: %c pure fn(*T) -> bool) -> &I.as(StepIterator).item_view(self.iter) ?T where c: IterationType.vars.Closure {
+    pub fn next_if(*self, pred: %c pure fn(*T) -> bool) -> &(I.as(StepIterator).item_view(self.iter), carried_view(self.peeked.*)) ?T
+    where c: IterationType.vars.Closure, requires nonescaping_args(pred)
+    {
         let cur = unsafe { raw.replace(self.peeked, null) }
         let inner: ?T = cur match {
             stored? => stored,
@@ -2591,7 +2640,7 @@ where
     requires I.Item == T,
 {
     spec fn item_view(*self) -> MemoryView {
-        I.as(StepIterator).item_view(self.iter)
+        union_view(I.as(StepIterator).item_view(self.iter), carried_view(self.peeked.*))
     }
 
     fn next(*self) -> ?T {
