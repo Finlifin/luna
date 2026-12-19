@@ -17,7 +17,9 @@ tmp/demos/csv_editor/run.sh --bench
 | 选择 | 点击、方向键、Tab。左右移动可查看第六列以后的字段 |
 | 翻页、首尾行、跳到指定行 | Page Up / Page Down、Home / End、Ctrl G |
 | 修改 | 直接输入替换，Enter、F2 或再点已选单元格保留原值编辑 |
-| 编辑中 | 左右移动光标，Backspace / Delete 删除，Enter 确认，Esc 取消 |
+| 草稿 | 左右移动，按住 Shift 扩选，Ctrl A 全选，Ctrl X / C / V 剪切、复制、粘贴 |
+| 多行单元格 | Shift Enter 换行，Enter 确认，Esc 取消 |
+| 草稿内撤销、重做 | Ctrl Z、Ctrl Y 或 Ctrl Shift Z |
 | 复制当前单元格、粘贴文本 | Ctrl C、Ctrl V |
 | 撤销、重做已确认的修改 | Ctrl Z、Ctrl Y |
 | 另存副本 | Ctrl S 或 Save copy |

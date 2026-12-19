@@ -146,6 +146,33 @@ test wide_and_long {
     assert(model.address().equals_str("H1"));
 }
 
+test mounted_formula_selection_and_composition {
+    let sheet? = Sheet.open("abc,123\nxyz,456") else { builtin.control.runtime_abort(); }
+    var mounted = editor.bindings.Mounted.new(Editor.new(sheet, String.from_str("Formula")));
+    var app = mount();
+    let _ = app.render_component(mounted.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let rect? = app.rect_of_tag(editor.layout.FIELD) else { builtin.control.runtime_abort(); }
+    mounted.model.begin(true);
+    assert(mounted.model.draft.apply(.left, .selecting = true));
+    mounted.model.draft.set_preedit("文", 3);
+    mounted.scope.publish(editor.bindings.Change.formula);
+    mounted.flush(app.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let _ = app.animate(mounted.ref)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(app.hit_test_tag(rect.center()).contains(editor.layout.FIELD));
+    assert(mounted.model.sheet.current() == "abc");
+    mounted.model.draft.set_preedit("", 0);
+    assert(mounted.model.draft.paste("文"));
+    assert(mounted.model.finish());
+    assert(mounted.model.sheet.current() == "ab文");
+    assert(mounted.model.sheet.revert(false) and mounted.model.sheet.current() == "abc");
+}
+
 test mounted_grid_updates_only_subscribed_coordinates {
     let text = sample(50000usize);
     let sheet? = Sheet.open(text.as_str()) else { builtin.control.runtime_abort(); }
