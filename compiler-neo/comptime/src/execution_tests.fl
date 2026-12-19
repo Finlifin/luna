@@ -1286,3 +1286,52 @@ test code_composition_checks_interfaces_without_running_fragment_children_in_bot
         }
     }
 }
+
+fn nested_method_operand(
+    pool: *SemanticPool<>,
+    body: *BodyIr<>,
+    instance: TermId,
+    compiled: bool,
+) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId {
+    var machine = kernel.Vm.new(pool, VmBudget.default_budget());
+    let args = engine.values(Slice<TermId>.empty());
+    if compiled {
+        let bc = compile_body_to_bc(body)!;
+        let result = tier1.run(machine.ref, bc.ref, args.as_slice(), .instance = instance)#!;
+        return result.as_term_id().ok_or(ComptimeErr.InvalidValue);
+    }
+    var scratch = bytecode.create(body.owner.*);
+    let result = tier0.run(machine.ref, body, scratch.ref, args.as_slice(), .instance = instance)#!;
+    result.as_term_id().ok_or(ComptimeErr.InvalidValue)
+}
+
+fn eval_nested_operand(
+    pool: *SemanticPool<>,
+    body: *BodyIr<>,
+    instance: TermId,
+    compiled: bool,
+) -> !ComptimeErr TermId {
+    nested_method_operand(pool, body, instance, compiled)# {
+        comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+        comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+}
+
+test nested_method_instance_keeps_both_binder_levels_in_both_tiers {
+    var pool = SemanticPool<>.new();
+    let types = [TermId.ty_bool, TermId.ty_u32];
+    let pair = [3u32, 2u32, types[0usize].*.raw_u32(), types[1usize].*.raw_u32()];
+    let instance = pool.intern(.val_fn, 0u32, pair.as_slice());
+    for i in 0usize..2usize {
+        var b = builder();
+        b.body.impl_frame = luna_body_ir.ImplFrame { ordinary: 1u32, quotes: 0u32, nested: true }
+        let formal = pool.try_bound(i.as(u32), 0u32, 0u32).unwrap();
+        let root = b.push_expr(.type_value, formal.raw_u32().as(u64), ty(TermId.ty_type));
+        let body = b.finish(root).unwrap();
+        let expected = types[1usize - i].*;
+        for j in 0usize..2usize {
+            let result = eval_nested_operand(pool.ref, body.ref, instance, j == 1usize);
+            std.panic.assert_eq(result.unwrap(), expected);
+        }
+    }
+}

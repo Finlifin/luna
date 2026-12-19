@@ -85,6 +85,12 @@ fn run(
     return error ComptimeErr.InvalidBody while n > 65790usize or root.index() >= n;
     var f = Frame { base: 0usize, first: 0usize, count: n }
 
+    var prefix = 0usize;
+    if body.impl_frame.* is enclosing? do {
+        if enclosing.nested {
+            prefix = enclosing.prefix();
+        }
+    }
     if vm is machine? do {
         return error ComptimeErr.InvalidBody while args.len() > body.param_count.*.as(usize)
             or (expression.is_none() and args.len() != body.param_count.*.as(usize));
@@ -94,7 +100,9 @@ fn run(
 
         f = machine.enter(n)!;
         f.instance = instance;
+        f.impl_prefix = prefix;
     } else {
+        bc.impl_prefix.* = prefix;
         bc.num_regs.* = n.min(255usize).as(u8);
         bc.spill_slots.* = (n - bc.num_regs.*.as(usize)).as(u16);
         bc.consts.push(body.ty_of(root).unwrap().core);
