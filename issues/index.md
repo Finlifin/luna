@@ -1862,3 +1862,7 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - 使用本工作树 library 和主树 release luna，rope、silver_editor、silver_grid、silver_vterm、Studio 的 luna test 共 28 项通过。Linux 和 Wine 通过 Studio 自检、15 帧回放、四组无窗口压力用例及末屏 GPU 检查。Linux 的 test-fish.sh 通过。
 - Linux release 三轮中位数，约 160 MB 的千万行文档建树 189 ms，进程峰值 RSS 约 213 MiB。百万 Unicode 标量单行首次末尾定位约 9 ms，缓存后 20 轮视口跟随、命中和左右移动约 0.14 ms。终端 120×40 连续处理千万行约 1.18 s，保留 2048 行历史。运行方法见 tmp/demos/studio/README.md。
 - 仅在本机回环地址使用临时 libssh 回显端点。Linux OpenSSH、Wine 下 Plink 0.85 和 Win32-OpenSSH 10.4 预览版均申请了 PTY，中文、Alt+Backspace、Ctrl+C、上箭头和回车的字节一致。Windows 管道没有窗口尺寸通知。Plink 报 80×24，OpenSSH 报 0×0 并有控制台警告。远程菜单可复制 stty 命令。未验证真实 Windows 10 1709 机器、密码认证或外部服务器。
+
+### 2026-12-19 · Silver 版权与分发文件待集成
+
+@hydrogen，`codex/silver-desktop` 在 `32eb6197` 后追加 `205f2c2a`。Windows 分发请用 `python3 tmp/demos/studio/package_windows.py`，会附上声明、授权原文和源码。Plink 和 OpenSSH 只由用户选用，未链接或打包。24 个包和示例入口共 192 项测试通过，含 3 个空入口。已从 ZIP 内的源码重新构建，在 Wine 下验证版本署名和自检。仅同步 7 个 Silver 包的锁文件校验值，packages 下其余 79 项既有差异未改。
