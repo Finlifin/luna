@@ -815,3 +815,310 @@ fn main() -> i32 {
         "Issue 0257 positive Copy Then pattern must pass, got:\n{diags}"
     );
 }
+
+#[test]
+fn issue_0190_moving_local_allocator_while_runtime_dependent_box_live_fails() {
+    let dir = fresh_temp_dir("issue-0190");
+
+    // Negative: moving `arena` while `b: Box<i32, .A = ArenaAllocator, .allocator = arena.ref>` is live -> E7403.
+    let bad_move_arena = r#"
+use std.prelude.*;
+use std.mem.{AllocErr, Box, ArenaAllocator};
+
+fn consume_arena(a: ArenaAllocator) { let _ = a; }
+
+fn test_arena_move() -> !AllocErr i32 {
+    var arena = ArenaAllocator.new();
+    let b = Box<i32, .A = ArenaAllocator, .allocator = arena.ref>.new(12345)!;
+    consume_arena(arena);
+    b.get()
+}
+
+fn main() -> i32 {
+    test_arena_move() match {
+        error _ => 1,
+        v! => v,
+    }
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_move_arena", bad_move_arena);
+    assert!(
+        errs > 0 && diags.contains("E7403"),
+        "Issue 0190: moving local allocator while runtime-dependent Box is live must fail E7403, got errs={errs}:\n{diags}"
+    );
+
+    // Positive: consuming `b` FIRST releases its env borrow so `consume_arena(arena)` succeeds.
+    let good_consume_order = r#"
+use std.prelude.*;
+use std.mem.{AllocErr, Box, ArenaAllocator};
+
+fn consume_arena(a: ArenaAllocator) { let _ = a; }
+
+fn test_good_order() -> !AllocErr i32 {
+    var arena = ArenaAllocator.new();
+    let b = Box<i32, .A = ArenaAllocator, .allocator = arena.ref>.new(12345)!;
+    let v = b.into_inner();
+    consume_arena(arena);
+    v
+}
+
+fn main() -> i32 {
+    test_good_order() match {
+        error _ => 1,
+        v! => v,
+    }
+}
+"#;
+    let (errs, diags) = check_case(&dir, "good_consume_order", good_consume_order);
+    assert_eq!(
+        errs, 0,
+        "Issue 0190 positive: consuming Box before moving local allocator must pass, got:\n{diags}"
+    );
+}
+
+#[test]
+fn issue_0211_box_leak_and_into_raw_preserve_parametric_pointer_provenance() {
+    let dir = fresh_temp_dir("issue-0211");
+
+    // Repro 1: returning `Box<*i32>.new(local_x.ref).into_raw()` -> E7306.
+    let bad_stack_leak = r#"
+use std.prelude.*;
+use std.mem.Box;
+
+fn make_dangling_stack() -> *(*i32) {
+    var local_x = 12345;
+    let b = Box<*i32>.new(local_x.ref);
+    b.into_raw()
+}
+
+fn main() -> i32 {
+    let _ = make_dangling_stack();
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_stack_leak", bad_stack_leak);
+    assert!(
+        errs > 0 && diags.contains("E7306"),
+        "Issue 0211 Repro 1 (`Box<*i32>.new(local_x.ref).into_raw()`) must fail E7306, got errs={errs}:\n{diags}"
+    );
+
+    // Repro 2: returning `Box<str>.new(s.as_str()).leak()` -> E7306.
+    let bad_str_leak = r#"
+use std.prelude.*;
+use std.mem.Box;
+use std.string.String;
+
+fn launder_freed_str() -> *str {
+    let s = String.from_str("hello_freed_heap_string");
+    let view: str = s.as_str();
+    Box<str>.new(view).leak()
+}
+
+fn main() -> i32 {
+    let _ = launder_freed_str();
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_str_leak", bad_str_leak);
+    assert!(
+        errs > 0 && diags.contains("E7306"),
+        "Issue 0211 Repro 2 (`Box<str>.new(s.as_str()).leak()`) must fail E7306, got errs={errs}:\n{diags}"
+    );
+
+    // Positive: `Box<i32>.new(42).leak()` has no local provenance and remains valid.
+    let good_owned_leak = r#"
+use std.prelude.*;
+use std.mem.Box;
+
+fn leak_owned() -> *i32 {
+    Box<i32>.new(42).leak()
+}
+
+fn main() -> i32 {
+    let p = leak_owned();
+    p.*
+}
+"#;
+    let (errs, diags) = check_case(&dir, "good_owned_leak", good_owned_leak);
+    assert_eq!(
+        errs, 0,
+        "Issue 0211 positive `Box<i32>.new(42).leak()` must pass, got:\n{diags}"
+    );
+}
+
+#[test]
+fn issue_0193_linear_locals_rejected_across_indirect_capturing_effect_calls() {
+    let dir = fresh_temp_dir("issue-0193");
+
+    // Vector 1 (direct helper), Vector 2 (fn pointer), Vector 3 (`dyn Trait` method).
+    let bad_helper = r#"
+struct LinToken { id: i32 }
+impl Linear for LinToken {}
+fn consume_lin(t: LinToken) -> i32 { let { id } = t; id }
+effect bail(catch k: builtin.Continuation) -> i32;
+fn do_bail() -> #bail i32 { bail()# }
+
+fn body_helper_bail() -> #bail i32 {
+    let tok = LinToken { id: 1 };
+    let _ = do_bail();
+    consume_lin(tok)
+}
+fn main() -> i32 {
+    body_helper_bail()# { bail(k) => { let _ = k; 10 } }
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_helper", bad_helper);
+    assert!(
+        errs > 0 && diags.contains("E7409"),
+        "Issue 0193 Vector 1 (helper `#bail`) must fail E7409, got errs={errs}:\n{diags}"
+    );
+
+    let bad_fn_ptr = r#"
+struct LinToken { id: i32 }
+impl Linear for LinToken {}
+fn consume_lin(t: LinToken) -> i32 { let { id } = t; id }
+effect bail(catch k: builtin.Continuation) -> i32;
+fn do_bail() -> #bail i32 { bail()# }
+
+fn body_closure_bail(f: fn() -> #bail i32) -> #bail i32 {
+    let tok = LinToken { id: 2 };
+    let _ = f();
+    consume_lin(tok)
+}
+fn main() -> i32 {
+    body_closure_bail(do_bail)# { bail(k) => { let _ = k; 20 } }
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_fn_ptr", bad_fn_ptr);
+    assert!(
+        errs > 0 && diags.contains("E7409"),
+        "Issue 0193 Vector 2 (fn ptr `#bail`) must fail E7409, got errs={errs}:\n{diags}"
+    );
+
+    let bad_dyn_trait = r#"
+struct LinToken { id: i32 }
+impl Linear for LinToken {}
+fn consume_lin(t: LinToken) -> i32 { let { id } = t; id }
+effect bail(catch k: builtin.Continuation) -> i32;
+
+trait Bailer {
+    fn go(*self) -> #bail i32;
+}
+struct B {}
+impl Bailer for B {
+    fn go(*self) -> #bail i32 { bail()# }
+}
+
+fn body_dyn_bail(d: dyn Bailer) -> #bail i32 {
+    let tok = LinToken { id: 3 };
+    let _ = d.go();
+    consume_lin(tok)
+}
+fn main() -> i32 {
+    var b = B {};
+    let d: dyn Bailer = b.ref.dyn(Bailer);
+    body_dyn_bail(d)# { bail(k) => { let _ = k; 30 } }
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_dyn_trait", bad_dyn_trait);
+    assert!(
+        errs > 0 && diags.contains("E7409"),
+        "Issue 0193 Vector 3 (`dyn Trait` `#bail`) must fail E7409, got errs={errs}:\n{diags}"
+    );
+
+    // Positive: `direct_passing` helper while holding a `Linear` local MUST still pass!
+    let good_dp = r#"
+struct LinToken { id: i32 }
+impl Linear for LinToken {}
+fn consume_lin(t: LinToken) -> i32 { let { id } = t; id }
+^attrs.effects.direct_passing
+effect ask() -> i32;
+fn read_ask() -> #ask i32 { ask()# }
+
+fn body_dp() -> #ask i32 {
+    let tok = LinToken { id: 7 };
+    let n = read_ask();
+    n + consume_lin(tok)
+}
+fn main() -> i32 {
+    body_dp()# { ask() => 1 }
+}
+"#;
+    let (errs, diags) = check_case(&dir, "good_dp", good_dp);
+    assert_eq!(
+        errs, 0,
+        "Issue 0193 positive `direct_passing` helper with live Linear local must pass, got:\n{diags}"
+    );
+}
+
+#[test]
+fn issue_0185_eq_and_null_cmp_borrow_locals_without_moving_linear_or_dropping_skip() {
+    let dir = fresh_temp_dir("issue-0185");
+
+    // Negative: `tok == null` must NOT silently discharge a `Linear` `?LinToken` -> E7409.
+    let bad_linear_null_cmp = r#"
+struct LinToken {}
+impl Linear for LinToken {}
+
+fn test_linear_discharge() -> i32 {
+    let tok: ?LinToken = LinToken {};
+    if tok == null {
+        return 1;
+    }
+    0
+}
+fn main() -> i32 { test_linear_discharge() }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_linear_null_cmp", bad_linear_null_cmp);
+    assert!(
+        errs > 0 && diags.contains("E7409"),
+        "Issue 0185: `tok == null` must not discharge `?LinToken`, expected E7409, got errs={errs}:\n{diags}"
+    );
+
+    // Positive + Runtime O0: `o != null` borrows `o: ?Track`, allows occurrence-typed move inside
+    // `if o != null`, AND drops `o` at scope exit when not moved (`DROPS == 1`).
+    let run_opt_null_cmp_drop = r#"
+static DROPS: i32 = 0;
+struct Track { id: i32 }
+impl Drop for Track {
+    fn drop(*self) -> void {
+        DROPS = DROPS + 1;
+    }
+}
+
+fn test_occ_narrow_use() -> i32 {
+    let o: ?Track = Track { id: 7 };
+    if o != null {
+        let t: Track = o;
+        return t.id;
+    }
+    0
+}
+
+fn test_local_ne_null_drop() -> i32 {
+    DROPS = 0;
+    do {
+        let o: ?Track = Track { id: 1 };
+        if o != null { let _z = 1; }
+    };
+    DROPS
+}
+
+fn main() -> i32 {
+    let r1 = test_occ_narrow_use();
+    let d = test_local_ne_null_drop();
+    if r1 == 7 and d == 1 { return 0; }
+    10 + d
+}
+"#;
+    let rc = build_and_run_case(
+        &dir,
+        "run_opt_null_cmp_drop",
+        run_opt_null_cmp_drop,
+        OptimizationLevel::O0,
+    );
+    assert_eq!(
+        rc, 0,
+        "Issue 0185: `o != null` must preserve `o` for occurrence narrowing and scope-exit drop (got rc={rc})"
+    );
+}

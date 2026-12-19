@@ -1,7 +1,7 @@
 # Issue 0211: `collect_value_type_params` Skips `TermData::Pointer(_)`, Allowing 100%-Safe Stack & Heap UAF via `Box.leak()` / `Box.into_raw()`
 
 - **Severity**: Sev-0 (Compiler-wide reachability laundering: 100%-safe stack and heap use-after-free via any generic function returning `*T`, including `Box.leak()` and `Box.into_raw()`)
-- **Status**: Open on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: Resolved on branch `swarm/fix-verify` (`append_parametric_reachability` collects pointer-target type params in return types so by-value container parameters such as `Box.into_raw(self) -> *T` and `Box.leak(self) -> *T` propagate `PARAMETRIC_VALUE_PROVENANCE_FIELD` without affecting `classify_container_store`).
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:150-260` (`collect_value_type_params` skips `TermData::Pointer(_)` at lines 256-258)
   - `library/std/mem/boxed.fl:82-86, 100-102` (`Box.into_raw(self) -> *T`, `Box.leak(self) -> *T`)

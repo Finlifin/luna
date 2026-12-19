@@ -508,7 +508,19 @@ pub(crate) fn append_parametric_reachability(
     };
     let mut ret_tparams: SmallVec<[TermId; 4]> = SmallVec::new();
     collect_value_type_params(fcu, result, 0, &mut ret_tparams);
-    if ret_tparams.is_empty() {
+    // Issue 0211: a generic function returning `*T` / `?*T` / `!E *T` (such as
+    // `Box.into_raw(self) -> *T` or `Box.leak(self) -> *T`) gives the caller dereference access
+    // to any views stored inside `T` (`T = *i32`, `T = str`). Collect pointer-target type params
+    // separately so by-value parameters carrying `T` propagate `PARAMETRIC_VALUE_PROVENANCE_FIELD`
+    // without polluting `collect_value_type_params` (which `classify_container_store` uses to
+    // distinguish `*T` comparisons like `Ord.cmp(*T, *T)` from container stores).
+    let mut all_ret_tparams: SmallVec<[TermId; 4]> = SmallVec::new();
+    collect_all_type_params(fcu, result, 0, &mut all_ret_tparams);
+    let ptr_ret_tparams: SmallVec<[TermId; 4]> = all_ret_tparams
+        .into_iter()
+        .filter(|tp| !ret_tparams.contains(tp))
+        .collect();
+    if ret_tparams.is_empty() && ptr_ret_tparams.is_empty() {
         return;
     }
     let param_vec: SmallVec<[semantic_pool::ParamSpec; 8]> = params.into_iter().collect();
@@ -588,6 +600,7 @@ pub(crate) fn append_parametric_reachability(
                     )
                 );
                 if term_contains_any_tparam(fcu, param.ty, &ret_tparams, 0)
+                    || term_contains_any_tparam(fcu, param.ty, &ptr_ret_tparams, 0)
                     || is_ret_callback
                     || (has_ret_producing_callback && !is_plain_scalar)
                 {

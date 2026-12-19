@@ -158,6 +158,9 @@ struct LocalTrackExtra {
     /// Field indices for which per-field dynamic drop flags have been emitted.
     field_drop_flags_emitted: SmallVec<[u32; 4]>,
     borrowed_fields: SmallVec<[u32; 4]>,
+    /// Outer locals pinned by this local's runtime-dependent `TypeRef.env` (`HAS_LOCAL`,
+    /// e.g. custom allocator `a.ref` in `Box<T, .allocator = a.ref>`; Issue 0190).
+    env_borrows: SmallVec<[LocalIdx; 2]>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -382,6 +385,22 @@ impl FlowState {
         }
     }
 
+    fn release_env_borrows_held_by(&mut self, holder: LocalIdx) {
+        let envs: SmallVec<[LocalIdx; 2]> = self
+            .locals
+            .get_mut(holder.index())
+            .and_then(|t| t.extra.as_deref_mut())
+            .map(|e| std::mem::take(&mut e.env_borrows))
+            .unwrap_or_default();
+        for owner in envs {
+            self.release_borrow_target(BorrowTarget {
+                owner,
+                is_mut: false,
+                field: None,
+            });
+        }
+    }
+
     fn release_borrow_held_by(&mut self, holder: LocalIdx) {
         let held = self
             .locals
@@ -390,6 +409,7 @@ impl FlowState {
         if let Some(target) = held {
             self.release_borrow_target(target);
         }
+        self.release_env_borrows_held_by(holder);
     }
 }
 
@@ -982,6 +1002,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     track.callable_invocations = 0;
                     track.callable_origin_param = origin_param;
                 }
+                self.acquire_env_borrows(state, binding, expr);
                 None
             }
 
@@ -1479,6 +1500,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         );
                     }
                 }
+                self.acquire_env_borrows(state, root, expr);
                 None
             }
 
@@ -2859,6 +2881,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     expr,
                     callee,
                     callee_contract.as_ref().map(|c| c.effect_row),
+                    callee_contract
+                        .as_ref()
+                        .is_some_and(|c| c.flags.contains(VerifyFlags::HAS_NON_DIRECT_EFFECT)),
                 );
                 let call_may_unwind = callee_contract.as_ref().is_none_or(|c| {
                     !c.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND)
@@ -3026,6 +3051,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     expr,
                     callee,
                     callee_contract.as_ref().map(|c| c.effect_row),
+                    callee_contract
+                        .as_ref()
+                        .is_some_and(|c| c.flags.contains(VerifyFlags::HAS_NON_DIRECT_EFFECT)),
                 );
                 let call_may_unwind = callee_contract.as_ref().is_none_or(|c| {
                     !c.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND)
@@ -3268,6 +3296,16 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     state.release_borrow_target(bt);
                 }
                 self.last_expr_is_owned_dyn = false;
+                // Issue 0193: enforce `Linear` consumption across `dyn Trait` calls whose
+                // trait method signature declares non-`DirectPassing` (capturing/abortable) effects.
+                let member_row = self
+                    .pt
+                    .fcu
+                    .decls
+                    .sigs
+                    .get(member.0)
+                    .map(|s| crate::provider::inspect_fn_signature(self.pt.fcu, s.sig).2);
+                self.check_call_effects(state, expr, ExprId::NONE, member_row, false);
                 self.mark_live_drops_across_unwind(state);
                 if self.body.ty(expr).core == TermId::NEVER {
                     state.diverged = true;
@@ -3984,15 +4022,34 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 None
             }
 
-            ExprView::IntBinary { left, right, .. }
-            | ExprView::FloatBinary { left, right, .. }
+            ExprView::IntBinary {
+                op:
+                    body_ir::IntegerOp::Equal
+                    | body_ir::IntegerOp::NotEqual
+                    | body_ir::IntegerOp::Less
+                    | body_ir::IntegerOp::LessEqual
+                    | body_ir::IntegerOp::Greater
+                    | body_ir::IntegerOp::GreaterEqual,
+                left,
+                right,
+            }
             | ExprView::ScalarEq(left, right)
             | ExprView::TemplateEq(left, right)
             | ExprView::ScalarLe(left, right)
             | ExprView::ScalarLt(left, right)
             | ExprView::ScalarGt(left, right)
             | ExprView::ScalarGe(left, right)
-            | ExprView::BitEq(left, right)
+            | ExprView::BitEq(left, right) => {
+                // Issue 0185: equality and comparison expressions inspect/borrow local operands
+                // (`check_local_readable`) rather than moving affine/`Linear` ownership; non-local
+                // temporaries are evaluated and checked for discarded `Linear` / `Drop` values.
+                self.check_borrowed_cmp_operand(state, left, expr);
+                self.check_borrowed_cmp_operand(state, right, expr);
+                None
+            }
+
+            ExprView::IntBinary { left, right, .. }
+            | ExprView::FloatBinary { left, right, .. }
             | ExprView::BitConcat(left, right)
             | ExprView::TypeEqual(left, right)
             | ExprView::ListConcat(left, right)
@@ -4287,7 +4344,106 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             self.emit_cleanup_site(expr, CleanupAction::ClearDropFlag, local, local_ty);
         }
 
+        state.release_env_borrows_held_by(local);
         state.locals[idx].holds_borrow.take()
+    }
+
+    /// Issue 0190: pin outer locals referenced by `binding`'s runtime-dependent `TypeRef.env`
+    /// (`HAS_LOCAL`, e.g. custom allocator `a.ref` in `Box<T, .allocator = a.ref>`) with a shared
+    /// borrow for as long as `binding` remains live, rejecting moving/overwriting the allocator
+    /// before `binding` is moved or dropped (`E7403`).
+    fn acquire_env_borrows(&mut self, state: &mut FlowState, binding: LocalIdx, site: ExprId) {
+        let Some(meta) = self.body.locals.get(binding.index()) else {
+            return;
+        };
+        let env_id = meta.ty.env;
+        if env_id == semantic_pool::RuntimeEnvId::EMPTY
+            || !self
+                .pt
+                .fcu
+                .pool
+                .env_flags(env_id)
+                .contains(semantic_pool::RuntimeEnvFlags::HAS_LOCAL)
+        {
+            return;
+        }
+        let atoms: SmallVec<[semantic_pool::RuntimeAtom; 4]> =
+            self.pt.fcu.pool.env_atoms(env_id).iter().copied().collect();
+        let mut pinned: SmallVec<[LocalIdx; 2]> = SmallVec::new();
+        for atom in atoms {
+            if let semantic_pool::RuntimeAtomKind::Local { slot, .. } = atom.as_entry() {
+                let env_loc = LocalIdx(slot);
+                if env_loc != binding && env_loc.index() < state.locals.len() {
+                    if !pinned.contains(&env_loc) {
+                        pinned.push(env_loc);
+                    }
+                    if let Some(bt) = state.locals[env_loc.index()].holds_borrow
+                        && bt.owner != binding
+                        && bt.owner.index() < state.locals.len()
+                        && !pinned.contains(&bt.owner)
+                    {
+                        pinned.push(bt.owner);
+                    }
+                }
+            }
+        }
+        if pinned.is_empty() {
+            return;
+        }
+        for &env_loc in &pinned {
+            state.acquire_borrow(env_loc, false, None, site);
+        }
+        if let Some(track) = state.locals.get_mut(binding.index()) {
+            let dst = &mut track.extra_mut().env_borrows;
+            for env_loc in pinned {
+                dst.push(env_loc);
+            }
+        }
+    }
+
+    fn check_borrowed_cmp_operand(&mut self, state: &mut FlowState, operand: ExprId, site: ExprId) {
+        if let Some((local, field)) = self.resolve_root_local(operand) {
+            let is_copy = self
+                .local_is_copy
+                .get(local.index())
+                .copied()
+                .unwrap_or(true)
+                && !state
+                    .locals
+                    .get(local.index())
+                    .is_some_and(|t| t.is_oneshot_closure);
+            if !is_copy {
+                self.check_local_readable(state, local, field, operand);
+                return;
+            }
+        }
+        if let Some(bt) = self.check_expr(state, operand) {
+            state.release_borrow_target(bt);
+        }
+        if operand.is_some() && operand.index() < self.body.node_count() {
+            let oty = self.body.ty(operand).core;
+            if self
+                .pt
+                .fcu
+                .requires_exact_use(oty, &self.proven_linear_rigids)
+            {
+                self.emit_error(
+                    site,
+                    diag_code::LINEAR_NOT_CONSUMED,
+                    "cannot discard temporary `Linear` value in comparison; linear values must be consumed exactly once",
+                );
+            } else if !is_copy_with_proven_rigids(
+                self.pt,
+                oty,
+                self.provider,
+                &self.proven_copy_rigids,
+                0,
+            ) && self.provider.needs_drop_type(self.pt, oty)
+            {
+                self.has_implicit_drop = true;
+                self.record_drop_root(oty);
+            }
+        }
     }
 
     fn resolve_field_chain(&self, mut expr: ExprId) -> (ExprId, SmallVec<[Option<u32>; 4]>) {
@@ -4689,9 +4845,13 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         expr: ExprId,
         callee: ExprId,
         contract_row: Option<TermId>,
+        force_may_abort: bool,
     ) {
         use semantic_pool::TermData;
         let mut row = contract_row.unwrap_or_else(|| {
+            if callee.is_none() || callee.index() >= self.body.node_count() {
+                return TermId::EMPTY_ROW;
+            }
             let mut sig = self.pt.fcu.pool.callback_base(self.body.ty(callee).core);
             if let TermData::Closure { signature, .. }
             | TermData::ContextualClosure { signature, .. } = self.pt.fcu.pool.view(sig)
@@ -4700,7 +4860,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             }
             crate::provider::inspect_fn_signature(self.pt.fcu, sig).2
         });
-        let mut may_abort = false;
+        let mut may_abort = force_may_abort;
         while row != TermId::EMPTY_ROW {
             let TermData::Computation { effects, result } = self.pt.fcu.pool.view(row) else {
                 may_abort = true;
@@ -4974,6 +5134,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     track.state = InitState::Live;
                     track.init_expr = Some(site);
                 }
+                self.acquire_env_borrows(state, local, site);
                 if inner.is_some() {
                     self.bind_pattern(state, inner, site);
                 }
@@ -4986,6 +5147,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     track.state = InitState::Live;
                     track.init_expr = Some(site);
                 }
+                self.acquire_env_borrows(state, local, site);
                 if inner.is_some() {
                     self.bind_pattern(state, inner, site);
                 }
@@ -5360,6 +5522,14 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     for &(fi, mexpr) in &o_extra.field_move_exprs {
                         if !dst.iter().any(|&(f, _)| f == fi) {
                             dst.push((fi, mexpr));
+                        }
+                    }
+                }
+                if !o_extra.env_borrows.is_empty() {
+                    let dst = &mut acc.locals[i].extra_mut().env_borrows;
+                    for &env_loc in &o_extra.env_borrows {
+                        if !dst.contains(&env_loc) {
+                            dst.push(env_loc);
                         }
                     }
                 }
