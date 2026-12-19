@@ -2724,3 +2724,36 @@ test retained_mesh_strokes_repaint_and_clip_at_device_scale {
         }
     }
 }
+
+test fractional_resize_keeps_matching_bitmaps_and_updates_geometry {
+    let cfg = window_config { title: "Resize", width: 400u32, height: 200u32 }
+    let theme = Theme.silver_dark();
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let icon = app.svg_icon("<svg viewBox='0 0 10 10'><rect width='10' height='10' fill='red'/></svg>", .size = 10u16)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let first = app.atlas.generation();
+    for width in [400u32, 408u32, 412u32, 424u32] {
+        let previous = app.atlas.generation();
+        app.fit_surface(width, width / 2u32)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        let text = label { "Text", width: 180px, height: 42px, font_px: 20u16, single_line: true }# {
+            theme_ctx() => theme,
+        }
+        let tree = hbox { width: 400px, height: 200px, dsl.svg_image(icon), text }
+        let _ = app.render_tree(tree, null)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        check(f32_abs(app.surface_point(Vec2.new(width.as(f32), 0.0f32)).x - 400.0f32) < 0.001f32);
+        if width <= 408u32 {
+            check(app.atlas.generation() == first);
+        } else {
+            -- First the text crosses a pixel boundary, then the icon does.
+            check(app.atlas.generation() != previous);
+        }
+        check(app.atlas.entry_at(0usize).unwrap().width == if width == 424u32 { 11u32 } else { 10u32 });
+    }
+}

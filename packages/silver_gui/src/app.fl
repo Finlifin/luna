@@ -444,8 +444,10 @@ pub struct SilverApp {
     repaint_skipped_frames: u64,
 }
 
+pure fn device_size(size: u16, scale: f32) -> f32 = (size.as(f32) * scale).round().max(1.0f32);
+
 fn raster_icon(atlas: *GlyphAtlas, source: str, size: u16, scale: f32) -> !GuiErr silver_text.GlyphEntry {
-    let px = (size.as(f32) * scale).round().max(1.0f32);
+    let px = device_size(size, scale);
     return error GuiErr.FontFailed(FontErr.AtlasFull) while px > atlas.rgba_width().as(f32) - 2.0f32;
     let canvas = silver_svg.render_svg(source, px.as(u32), px.as(u32))! {
         err => return error GuiErr.SvgFailed(err),
@@ -601,6 +603,23 @@ impl SilverApp {
         }
     }
 
+    -- Fractional resize samples often share the same glyph and icon bitmaps.
+    -- Layout and clip geometry still use the exact, unrounded surface scale.
+    fn raster_size_changed(*self, scale: f32) -> bool {
+        let prev = self.surface_scale.*;
+        for i in 0usize..self.icons.len() {
+            let size = self.icons[i].size.*;
+            return true while device_size(size, prev) != device_size(size, scale);
+        }
+        for i in 0usize..self.mounted.len() {
+            let item = self.mounted[i];
+            continue while item.text.len() == 0usize and (item.props.editing.* matches null);
+            let size = item.props.font_px.*;
+            return true while device_size(size, prev) != device_size(size, scale);
+        }
+        false
+    }
+
     -- Fit a logical scene onto an SDR surface without reflowing its layout.
     pub fn fit_surface(*self, width: u32, height: u32) -> !GuiErr void
     where
@@ -637,8 +656,10 @@ impl SilverApp {
         let scale = (sx < sy).select(sx, sy);
         if scale != self.surface_scale.* {
             self.stream.clear_commands();
-            self.stream.invalidate_text();
-            self.atlas.reset();
+            if self.raster_size_changed(scale) {
+                self.stream.invalidate_text();
+                self.atlas.reset();
+            }
         }
         self.surface_scale.* = scale;
         self.surface_origin.* =
@@ -2361,7 +2382,7 @@ impl SilverApp {
         return 0usize while editing.placeholder;
         let rect? = self.scene.computed_rect(id) else { return null; }
         let scale = self.surface_scale.*;
-        let px = (p.font_px.as(f32) * scale).round().as(u16).max(1u16);
+        let px = device_size(p.font_px, scale).as(u16);
         let style = TextStyle.new(px).with_direction(self.direction.*);
         let width = if editing.multiline { ((rect.width - 24.0f32) * scale).max(1.0f32) } else { 0.0f32 }
         var layout = self.shaper.layout_text(self.atlas, self.mounted[id.index()].text.as_str(), style, width)! {
@@ -2378,7 +2399,7 @@ impl SilverApp {
         }
         let idx = id.index();
         let scale = self.surface_scale.*;
-        let px = (props.font_px.as(f32) * scale).round().as(u16).max(1u16);
+        let px = device_size(props.font_px, scale).as(u16);
         let padding = 12.0f32 * scale;
         let clip = Rect.new(rect.x + padding, rect.y, (rect.width - padding * 2.0f32).max(0.0f32), rect.height);
         let stroke = scale.round().max(1.0f32);
@@ -2756,7 +2777,7 @@ impl SilverApp {
         if props.editing is editing? do {
             self.emit_editor(nid, rect, props, editing, local)!;
         } else if txt.len() > 0usize {
-            var px = (props.font_px.as(f32) * scale).round().as(u16).max(1u16);
+            var px = device_size(props.font_px, scale).as(u16);
             let tc = props.text_color match {
                 c? => c,
                 null => t.text_primary,
