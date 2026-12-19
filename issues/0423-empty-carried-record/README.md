@@ -34,3 +34,15 @@
 可以区分两例。[STM 调用](stm.fl) 展示这一区别对实际接口的影响。
 事务的读日志可在加载值时扩容，随后才调用回调。两种 `modify`
 入口都需要保证回调不借用该日志。两次更新后预期进程返回 42。
+
+[SecondaryTable 插入契约](secondary-contract.patch) 要求待插入值与旧槽位缓冲区分离。
+在仓库根目录应用补丁后，Stage‑0 的 `test packages/index_vec --sysroot library`
+通过，但 `build compiler-neo/luna --sysroot library` 在
+`compiler-neo/pool/src/layout.fl` 的 `self.defs.try_insert(..., def)`
+报告 E7307。这里的 `Definition` 只有枚举、可选的编码信息与索引范围，
+不携带缓冲区依赖。修复后应同时核对上述两个入口和 `alias.fl` 拒绝例。
+
+此补丁与上面的两个容器补丁独立。验证 Stage‑1 时可在隔离副本根目录用
+`patch -p1 < issues/0423-empty-carried-record/secondary-contract.patch` 应用，
+再执行 Stage‑1 的 `test packages/index_vec --sysroot library`。分离前提只
+约束调用入口，转发函数的内存效果仍须单独验证。

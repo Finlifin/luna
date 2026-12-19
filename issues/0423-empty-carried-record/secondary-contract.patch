@@ -1,0 +1,16 @@
+diff --git a/packages/index_vec/src/secondary.fl b/packages/index_vec/src/secondary.fl
+index 1f0c19f01..5f54f4956 100644
+--- a/packages/index_vec/src/secondary.fl
++++ b/packages/index_vec/src/secondary.fl
+@@ -27,4 +27,5 @@ impl SecondaryTable<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Alloc
+     pub fn try_insert(*self, id: Idx<Tag>, value: T) -> !AllocErr ?T
+     where
++        requires separated(self.slots.buffer(), value'reach),
+         outcomes
+             modify(self, A.as(Allocator).alloc_state_view(alloc))
+@@ -57,4 +58,5 @@ impl SecondaryTable<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Alloc
+     pub fn insert(*self, id: Idx<Tag>, value: T) -> !DecideAllocErr(alloc) ?T
+     where
++        requires separated(self.slots.buffer(), value'reach),
+         outcomes
+             modify(self, A.as(Allocator).alloc_state_view(alloc))
