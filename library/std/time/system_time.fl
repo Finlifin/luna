@@ -154,6 +154,6 @@ impl Debug for SystemTime {
     }
 }
 
-impl Send for SystemTime {}
+unsafe impl Send for SystemTime {}
 
-impl Sync for SystemTime {}
+unsafe impl Sync for SystemTime {}

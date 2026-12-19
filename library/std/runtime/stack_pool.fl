@@ -31,9 +31,9 @@ pub enum StackPoolErr {
 
 derive Clone, Copy, Eq, Debug for StackPoolErr;
 
-impl Send for StackPoolErr {}
+unsafe impl Send for StackPoolErr {}
 
-impl Sync for StackPoolErr {}
+unsafe impl Sync for StackPoolErr {}
 
 pub struct StackSlot {
     stack_base: usize,
@@ -69,7 +69,7 @@ impl StackSlot {
     }
 }
 
-impl Send for StackSlot {}
+unsafe impl Send for StackSlot {}
 
 pub unsafe trait StackPool {
     fn acquire_stack(*self, min_bytes: usize) -> &self !StackPoolErr StackSlot;
@@ -462,7 +462,7 @@ where
     }
 }
 
-impl Send for BoundedStackPool<slot_bytes, .A = A, .allocator = alloc>
+unsafe impl Send for BoundedStackPool<slot_bytes, .A = A, .allocator = alloc>
 where
     slot_bytes: usize,
     A: Type,
@@ -694,7 +694,7 @@ where
     }
 }
 
-impl Send for GuardedStackPool<.A = A, .allocator = alloc>
+unsafe impl Send for GuardedStackPool<.A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator + Sync,

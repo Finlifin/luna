@@ -45,9 +45,9 @@ impl Debug for SendErr<T> where T: Type {
     }
 }
 
-impl Send for SendErr<T> where T :- Send {}
+unsafe impl Send for SendErr<T> where T :- Send {}
 
-impl Sync for SendErr<T> where T :- Sync {}
+unsafe impl Sync for SendErr<T> where T :- Sync {}
 
 pub enum TrySendErr where T: Type {
     Full(T),
@@ -70,9 +70,9 @@ impl Debug for TrySendErr<T> where T: Type {
     }
 }
 
-impl Send for TrySendErr<T> where T :- Send {}
+unsafe impl Send for TrySendErr<T> where T :- Send {}
 
-impl Sync for TrySendErr<T> where T :- Sync {}
+unsafe impl Sync for TrySendErr<T> where T :- Sync {}
 
 pub enum RecvErr {
     Disconnected,
@@ -80,9 +80,9 @@ pub enum RecvErr {
 
 derive Clone, Copy, Eq, Debug for RecvErr;
 
-impl Send for RecvErr {}
+unsafe impl Send for RecvErr {}
 
-impl Sync for RecvErr {}
+unsafe impl Sync for RecvErr {}
 
 pub enum TryRecvErr {
     Empty,
@@ -91,9 +91,9 @@ pub enum TryRecvErr {
 
 derive Clone, Copy, Eq, Debug for TryRecvErr;
 
-impl Send for TryRecvErr {}
+unsafe impl Send for TryRecvErr {}
 
-impl Sync for TryRecvErr {}
+unsafe impl Sync for TryRecvErr {}
 
 pub enum RecvTimeoutErr {
     Timeout,
@@ -102,9 +102,9 @@ pub enum RecvTimeoutErr {
 
 derive Clone, Copy, Eq, Debug for RecvTimeoutErr;
 
-impl Send for RecvTimeoutErr {}
+unsafe impl Send for RecvTimeoutErr {}
 
-impl Sync for RecvTimeoutErr {}
+unsafe impl Sync for RecvTimeoutErr {}
 
 -- ── Shared Ring Buffer Helpers ───────────────────────────────────────────────
 fn slot_stride() -> ?usize where T {
@@ -181,11 +181,11 @@ where
     refs: AtomicUsize,
 }
 
-impl Send for MpscQueueState<T> where T :- Send {}
+unsafe impl Send for MpscQueueState<T> where T :- Send {}
 
-impl Send for MpscShared<T> where T :- Send {}
+unsafe impl Send for MpscShared<T> where T :- Send {}
 
-impl Sync for MpscShared<T> where T :- Send {}
+unsafe impl Sync for MpscShared<T> where T :- Send {}
 
 pure fn chan_ring_index(head: usize, offset: usize, cap: usize) -> usize {
     if cap == 0 or head >= cap or offset >= cap {
@@ -595,7 +595,7 @@ where
     }
 }
 
-impl Send for MpscSender<T, .A = A, .allocator = alloc>
+unsafe impl Send for MpscSender<T, .A = A, .allocator = alloc>
 where
     T :- Send,
     A: Type,
@@ -603,7 +603,7 @@ where
     quote alloc: lift *A,
 {}
 
-impl Sync for MpscSender<T, .A = A, .allocator = alloc>
+unsafe impl Sync for MpscSender<T, .A = A, .allocator = alloc>
 where
     T :- Send,
     A: Type,
@@ -611,7 +611,7 @@ where
     quote alloc: lift *A,
 {}
 
-impl Send for MpscReceiver<T, .A = A, .allocator = alloc>
+unsafe impl Send for MpscReceiver<T, .A = A, .allocator = alloc>
 where
     T :- Send,
     A: Type,
@@ -638,11 +638,11 @@ where
     refs: AtomicUsize,
 }
 
-impl Send for MpmcQueueState<T> where T :- Send {}
+unsafe impl Send for MpmcQueueState<T> where T :- Send {}
 
-impl Send for MpmcShared<T> where T :- Send {}
+unsafe impl Send for MpmcShared<T> where T :- Send {}
 
-impl Sync for MpmcShared<T> where T :- Send {}
+unsafe impl Sync for MpmcShared<T> where T :- Send {}
 
 fn mpmc_drop_shared(alloc: *A, shared_addr: usize)
 where
@@ -941,7 +941,7 @@ where
     }
 }
 
-impl Send for MpmcSender<T, .A = A, .allocator = alloc>
+unsafe impl Send for MpmcSender<T, .A = A, .allocator = alloc>
 where
     T :- Send,
     A: Type,
@@ -949,7 +949,7 @@ where
     quote alloc: lift *A,
 {}
 
-impl Sync for MpmcSender<T, .A = A, .allocator = alloc>
+unsafe impl Sync for MpmcSender<T, .A = A, .allocator = alloc>
 where
     T :- Send,
     A: Type,
@@ -957,7 +957,7 @@ where
     quote alloc: lift *A,
 {}
 
-impl Send for MpmcReceiver<T, .A = A, .allocator = alloc>
+unsafe impl Send for MpmcReceiver<T, .A = A, .allocator = alloc>
 where
     T :- Send,
     A: Type,
@@ -965,7 +965,7 @@ where
     quote alloc: lift *A,
 {}
 
-impl Sync for MpmcReceiver<T, .A = A, .allocator = alloc>
+unsafe impl Sync for MpmcReceiver<T, .A = A, .allocator = alloc>
 where
     T :- Send,
     A: Type,
@@ -1184,7 +1184,7 @@ where
     }
 }
 
-impl Send for OneshotSender<T, .A = A, .allocator = alloc>
+unsafe impl Send for OneshotSender<T, .A = A, .allocator = alloc>
 where
     T :- Send,
     A: Type,
@@ -1192,7 +1192,7 @@ where
     quote alloc: lift *A,
 {}
 
-impl Send for OneshotReceiver<T, .A = A, .allocator = alloc>
+unsafe impl Send for OneshotReceiver<T, .A = A, .allocator = alloc>
 where
     T :- Send,
     A: Type,
@@ -1223,13 +1223,13 @@ where
     refs: AtomicUsize,
 }
 
-impl Send for BroadcastSlot<T> where T :- Send {}
+unsafe impl Send for BroadcastSlot<T> where T :- Send {}
 
-impl Send for BroadcastState<T> where T :- Send {}
+unsafe impl Send for BroadcastState<T> where T :- Send {}
 
-impl Send for BroadcastShared<T> where T :- Send {}
+unsafe impl Send for BroadcastShared<T> where T :- Send {}
 
-impl Sync for BroadcastShared<T> where T :- Send {}
+unsafe impl Sync for BroadcastShared<T> where T :- Send {}
 
 fn broadcast_drop_shared(alloc: *A, shared_addr: usize)
 where
@@ -1520,7 +1520,7 @@ where
     }
 }
 
-impl Send for BroadcastSender<T, .A = A, .allocator = alloc>
+unsafe impl Send for BroadcastSender<T, .A = A, .allocator = alloc>
 where
     T :- Send + Clone,
     A: Type,
@@ -1528,7 +1528,7 @@ where
     quote alloc: lift *A,
 {}
 
-impl Sync for BroadcastSender<T, .A = A, .allocator = alloc>
+unsafe impl Sync for BroadcastSender<T, .A = A, .allocator = alloc>
 where
     T :- Send + Clone,
     A: Type,
@@ -1536,7 +1536,7 @@ where
     quote alloc: lift *A,
 {}
 
-impl Send for BroadcastReceiver<T, .A = A, .allocator = alloc>
+unsafe impl Send for BroadcastReceiver<T, .A = A, .allocator = alloc>
 where
     T :- Send + Clone,
     A: Type,

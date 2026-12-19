@@ -102,25 +102,25 @@ impl Drop for UnixListener {
     }
 }
 
-impl Send for TcpStream {}
+unsafe impl Send for TcpStream {}
 
-impl Sync for TcpStream {}
+unsafe impl Sync for TcpStream {}
 
-impl Send for TcpListener {}
+unsafe impl Send for TcpListener {}
 
-impl Sync for TcpListener {}
+unsafe impl Sync for TcpListener {}
 
-impl Send for UdpSocket {}
+unsafe impl Send for UdpSocket {}
 
-impl Sync for UdpSocket {}
+unsafe impl Sync for UdpSocket {}
 
-impl Send for UnixStream {}
+unsafe impl Send for UnixStream {}
 
-impl Sync for UnixStream {}
+unsafe impl Sync for UnixStream {}
 
-impl Send for UnixListener {}
+unsafe impl Send for UnixListener {}
 
-impl Sync for UnixListener {}
+unsafe impl Sync for UnixListener {}
 
 impl TcpListener {
     pub unsafe fn from_raw_fd(fd: i64) -> Self {

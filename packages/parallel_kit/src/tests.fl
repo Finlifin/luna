@@ -17,7 +17,7 @@ struct Add {
     value: usize,
 }
 
-impl Send for Add {}
+unsafe impl Send for Add {}
 
 impl Task for Add {
     fn run(self, worker: usize) -> Control {
@@ -65,7 +65,7 @@ struct Rendezvous {
     wait: bool,
 }
 
-impl Send for Rendezvous {}
+unsafe impl Send for Rendezvous {}
 
 impl Task for Rendezvous {
     fn run(self, worker: usize) -> Control {
@@ -97,7 +97,7 @@ struct Stop {
     retired: Arc<AtomicUsize>,
 }
 
-impl Send for Stop {}
+unsafe impl Send for Stop {}
 
 impl Drop for Stop {
     fn drop(*self) {
@@ -178,9 +178,9 @@ struct LockedArena {
     backing: Mutex<FixedBufferAllocator>,
 }
 
-impl Send for LockedArena {}
+unsafe impl Send for LockedArena {}
 
-impl Sync for LockedArena {}
+unsafe impl Sync for LockedArena {}
 
 impl LockedArena {
     unsafe fn new(block: RawBlock) -> Self = Self { backing: Mutex<FixedBufferAllocator>.new(FixedBufferAllocator.from_raw_block(block)) }

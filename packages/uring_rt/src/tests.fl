@@ -223,14 +223,14 @@ struct WakeWorkerArgs {
     wake_h: CoreWakeHandle,
 }
 
-impl Send for WakeWorkerArgs {}
+unsafe impl Send for WakeWorkerArgs {}
 
 struct PingClientArgs {
     port: u16,
     ok_addr: usize,
 }
 
-impl Send for PingClientArgs {}
+unsafe impl Send for PingClientArgs {}
 
 struct ReuseportWorkerArgs {
     port: u16,
@@ -238,7 +238,7 @@ struct ReuseportWorkerArgs {
     stop_addr: usize,
 }
 
-impl Send for ReuseportWorkerArgs {}
+unsafe impl Send for ReuseportWorkerArgs {}
 
 test cross_core_eventfd_wakes_sleeping_uring_runtime {
     var rt = UringRuntime.new()! {

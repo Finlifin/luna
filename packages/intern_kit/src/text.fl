@@ -115,8 +115,8 @@ impl FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Alloc
     }
 }
 
-impl Send for StringInterner<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {}
+unsafe impl Send for StringInterner<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {}
 
-impl Send for FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {}
+unsafe impl Send for FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {}
 
-impl Sync for FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Sync, quote alloc: lift *A {}
+unsafe impl Sync for FrozenStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Sync, quote alloc: lift *A {}

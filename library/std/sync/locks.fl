@@ -22,9 +22,9 @@ pub enum TryLockErr {
 
 derive Clone, Copy, Eq, Debug for TryLockErr;
 
-impl Send for TryLockErr {}
+unsafe impl Send for TryLockErr {}
 
-impl Sync for TryLockErr {}
+unsafe impl Sync for TryLockErr {}
 
 -- ── Mutex & MutexGuard ───────────────────────────────────────────────────────
 
@@ -148,9 +148,9 @@ where
     }
 }
 
-impl Send for Mutex<T> where T :- Send {}
+unsafe impl Send for Mutex<T> where T :- Send {}
 
-impl Sync for Mutex<T> where T :- Send {}
+unsafe impl Sync for Mutex<T> where T :- Send {}
 
 -- ── RwLock & Guards ──────────────────────────────────────────────────────────
 
@@ -359,9 +359,9 @@ where
     }
 }
 
-impl Send for RwLock<T> where T :- Send + Sync {}
+unsafe impl Send for RwLock<T> where T :- Send + Sync {}
 
-impl Sync for RwLock<T> where T :- Send + Sync {}
+unsafe impl Sync for RwLock<T> where T :- Send + Sync {}
 
 -- ── Condvar & WaitTimeoutResult ──────────────────────────────────────────────
 pub struct WaitTimeoutResult {
@@ -388,9 +388,9 @@ impl Debug for WaitTimeoutResult {
     }
 }
 
-impl Send for WaitTimeoutResult {}
+unsafe impl Send for WaitTimeoutResult {}
 
-impl Sync for WaitTimeoutResult {}
+unsafe impl Sync for WaitTimeoutResult {}
 
 pub struct Condvar {
     seq: AtomicU32,
@@ -471,9 +471,9 @@ impl Default for Condvar {
     }
 }
 
-impl Send for Condvar {}
+unsafe impl Send for Condvar {}
 
-impl Sync for Condvar {}
+unsafe impl Sync for Condvar {}
 
 -- ── OnceLock & LazyLock ──────────────────────────────────────────────────────
 pub struct OnceInitErr where T: Type {
@@ -496,9 +496,9 @@ impl Debug for OnceInitErr<T> where T: Type {
     }
 }
 
-impl Send for OnceInitErr<T> where T :- Send {}
+unsafe impl Send for OnceInitErr<T> where T :- Send {}
 
-impl Sync for OnceInitErr<T> where T :- Sync {}
+unsafe impl Sync for OnceInitErr<T> where T :- Sync {}
 
 {-
     Thread-safe one-time cell `OnceLock<T>`.
@@ -706,9 +706,9 @@ impl Default for OnceLock<T> where T: Type {
     }
 }
 
-impl Send for OnceLock<T> where T :- Send {}
+unsafe impl Send for OnceLock<T> where T :- Send {}
 
-impl Sync for OnceLock<T> where T :- Send + Sync {}
+unsafe impl Sync for OnceLock<T> where T :- Send + Sync {}
 
 pub struct LazyLock where T: Type, c: Type.vars.Closure {
     once: OnceLock<T>,
@@ -786,14 +786,14 @@ impl Drop for LazyLock<T, c> where T: Type, c: Type.vars.Closure {
     }
 }
 
-impl Send for LazyLock<T, c>
+unsafe impl Send for LazyLock<T, c>
 where
     T :- Send,
     c: Type.vars.Closure,
     requires (%c fn() -> T) :- Send,
 {}
 
-impl Sync for LazyLock<T, c>
+unsafe impl Sync for LazyLock<T, c>
 where
     T :- Send + Sync,
     c: Type.vars.Closure,
@@ -825,16 +825,16 @@ impl Debug for BarrierWaitResult {
     }
 }
 
-impl Send for BarrierWaitResult {}
+unsafe impl Send for BarrierWaitResult {}
 
-impl Sync for BarrierWaitResult {}
+unsafe impl Sync for BarrierWaitResult {}
 
 struct BarrierState {
     count: usize,
     generation_id: usize,
 }
 
-impl Send for BarrierState {}
+unsafe impl Send for BarrierState {}
 
 pub struct Barrier {
     lock: Mutex<BarrierState>,
@@ -869,9 +869,9 @@ impl Barrier {
     }
 }
 
-impl Send for Barrier {}
+unsafe impl Send for Barrier {}
 
-impl Sync for Barrier {}
+unsafe impl Sync for Barrier {}
 
 -- ── Semaphore & SemaphorePermit ──────────────────────────────────────────────
 pub struct Semaphore {
@@ -961,6 +961,6 @@ impl Drop for SemaphorePermit {
     }
 }
 
-impl Send for Semaphore {}
+unsafe impl Send for Semaphore {}
 
-impl Sync for Semaphore {}
+unsafe impl Sync for Semaphore {}

@@ -35,6 +35,6 @@ impl Display for TimeErr {
     }
 }
 
-impl Send for TimeErr {}
+unsafe impl Send for TimeErr {}
 
-impl Sync for TimeErr {}
+unsafe impl Sync for TimeErr {}

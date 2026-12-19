@@ -1198,9 +1198,9 @@ pub struct CoreWakeHandle {
 
 derive Clone, Copy, Eq, Debug for CoreWakeHandle;
 
-impl Send for CoreWakeHandle {}
+unsafe impl Send for CoreWakeHandle {}
 
-impl Sync for CoreWakeHandle {}
+unsafe impl Sync for CoreWakeHandle {}
 
 impl CoreWakeHandle {
     pub fn from_raw_fd(fd: i32) -> Self {

@@ -96,9 +96,9 @@ impl Debug for ThreadId {
     }
 }
 
-impl Send for ThreadId {}
+unsafe impl Send for ThreadId {}
 
-impl Sync for ThreadId {}
+unsafe impl Sync for ThreadId {}
 
 const PARK_EMPTY: u32 = 0u32;
 const PARK_NOTIFIED: u32 = 1u32;
@@ -275,9 +275,9 @@ impl Drop for Thread {
     }
 }
 
-impl Send for Thread {}
+unsafe impl Send for Thread {}
 
-impl Sync for Thread {}
+unsafe impl Sync for Thread {}
 
 struct ThreadPacketHeader {
     thread_info: Thread,
@@ -580,7 +580,7 @@ where
     }
 }
 
-impl Send for ThreadJoinHandle<T, .A = A, .allocator = alloc>
+unsafe impl Send for ThreadJoinHandle<T, .A = A, .allocator = alloc>
 where
     T :- Send,
     A: Type,
@@ -655,7 +655,7 @@ where
     }
 }
 
-impl Send for ScopedJoinHandle<T, .A = A, .allocator = alloc>
+unsafe impl Send for ScopedJoinHandle<T, .A = A, .allocator = alloc>
 where
     T :- Send,
     A: Type,

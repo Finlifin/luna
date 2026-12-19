@@ -1256,13 +1256,13 @@ static MPSC_DROPS: AtomicU64 = static_atomic_u64(0u64);
 static MPMC_DROPS: AtomicU64 = static_atomic_u64(0u64);
 
 struct ZstDropMpsc {}
-impl Send for ZstDropMpsc {}
+unsafe impl Send for ZstDropMpsc {}
 impl Drop for ZstDropMpsc {
     fn drop(*self) { let _ = MPSC_DROPS.fetch_add(1u64, AtomicOrdering.acq_rel); }
 }
 
 struct ZstDropMpmc {}
-impl Send for ZstDropMpmc {}
+unsafe impl Send for ZstDropMpmc {}
 impl Drop for ZstDropMpmc {
     fn drop(*self) { let _ = MPMC_DROPS.fetch_add(1u64, AtomicOrdering.acq_rel); }
 }
@@ -1290,7 +1290,7 @@ static BOX_DROPS: AtomicU64 = static_atomic_u64(0u64);
 struct CountDrop {
     tag: u64,
 }
-impl Send for CountDrop {}
+unsafe impl Send for CountDrop {}
 impl Drop for CountDrop {
     fn drop(*self) {
         let _ = BOX_DROPS.fetch_add(1u64, AtomicOrdering.acq_rel);
@@ -1367,8 +1367,8 @@ impl Drop for TrackBox {
     }
 }
 
-impl Send for TrackBox {}
-impl Sync for TrackBox {}
+unsafe impl Send for TrackBox {}
+unsafe impl Sync for TrackBox {}
 
 struct FakeWords {
     w0: usize,
@@ -1376,8 +1376,8 @@ struct FakeWords {
     w2: usize,
 }
 derive Clone, Copy for FakeWords;
-impl Send for FakeWords {}
-impl Sync for FakeWords {}
+unsafe impl Send for FakeWords {}
+unsafe impl Sync for FakeWords {}
 
 struct RealBox {
     bx: Box<u64>,
@@ -1387,8 +1387,8 @@ impl Clone for RealBox {
         RealBox { bx: Box<u64>.new(self.bx.get()) }
     }
 }
-impl Send for RealBox {}
-impl Sync for RealBox {}
+unsafe impl Send for RealBox {}
+unsafe impl Sync for RealBox {}
 
 fn main() -> i32 {
     let d_before = DROPS.load(AtomicOrdering.acquire);
@@ -1723,6 +1723,113 @@ fn main() -> i32 {
         assert_exit_zero(
             &build_and_run_output(dir.path(), "ok_o2", ok_src, OptimizationLevel::O2),
             "raw_ptrs ok O2",
+        );
+    });
+}
+
+/// Issue #0130 (DR-0014): `std.sync.Send` and `std.sync.Sync` must be
+/// `pub unsafe trait`, rejecting safe `impl Send` / `impl Sync` forgery on
+/// structs wrapping `!Send` fields (`Rc`, `*T`) as well as directly on
+/// `Rc<Local>`, `*Local`, and `MutexGuard<Local>`.
+#[test]
+fn issue_0130_dr0014_send_sync_require_unsafe_impl() {
+    with_large_stack(|| {
+        let dir = TempCaseDir::new("0130");
+
+        let cases: &[(&str, &str)] = &[
+            (
+                "safe_send_rc_wrapper",
+                r#"
+use std.mem.Rc;
+use std.sync.Send;
+struct Bad { r: Rc<i32> }
+impl Send for Bad {}
+fn main() -> i32 { 0 }
+"#,
+            ),
+            (
+                "safe_sync_rc_wrapper",
+                r#"
+use std.mem.Rc;
+use std.sync.Sync;
+struct Bad { r: Rc<i32> }
+impl Sync for Bad {}
+fn main() -> i32 { 0 }
+"#,
+            ),
+            (
+                "safe_send_raw_ptr_wrapper",
+                r#"
+use std.sync.Send;
+struct BadPtr { p: *i32 }
+impl Send for BadPtr {}
+fn main() -> i32 { 0 }
+"#,
+            ),
+            (
+                "safe_send_rc_local",
+                r#"
+use std.mem.Rc;
+use std.sync.Send;
+struct Local { x: i32 }
+impl Send for Rc<Local> {}
+fn main() -> i32 { 0 }
+"#,
+            ),
+            (
+                "safe_send_ptr_local",
+                r#"
+use std.sync.Send;
+struct Local { x: i32 }
+impl Send for *Local {}
+fn main() -> i32 { 0 }
+"#,
+            ),
+            (
+                "safe_send_mutex_guard_local",
+                r#"
+use std.sync.{MutexGuard, Send};
+struct Local { x: i32 }
+unsafe impl Send for Local {}
+impl Send for MutexGuard<Local> {}
+fn main() -> i32 { 0 }
+"#,
+            ),
+        ];
+
+        for (name, src) in cases {
+            let (errs, diag) = check_case(dir.path(), name, src);
+            assert!(
+                errs > 0,
+                "case `{name}`: expected safe `impl Send`/`Sync` to be rejected, got:\n{diag}"
+            );
+        }
+
+        // Positive O0/O2: explicit `unsafe impl Send`/`Sync` still works across threads.
+        let ok_src = r#"
+use std.sync.{Send, Sync, thread};
+
+struct Counter { v: i32 }
+unsafe impl Send for Counter {}
+unsafe impl Sync for Counter {}
+
+fn main() -> i32 {
+    let c = Counter { v: 42 };
+    let h = thread.spawn(|| -> i32 { c.v }) match {
+        ok! => ok,
+        error _ => return 1,
+    };
+    let got = h.join() match { v! => v, error _ => return 2 };
+    if got == 42 { 0 } else { 3 }
+}
+"#;
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "ok_o0", ok_src, OptimizationLevel::O0),
+            "0130 ok O0",
+        );
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "ok_o2", ok_src, OptimizationLevel::O2),
+            "0130 ok O2",
         );
     });
 }

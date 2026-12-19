@@ -1553,8 +1553,8 @@ struct Rows {
     items: Vec<u32>,
 }
 
-impl Send for Rows {}
-impl Sync for Rows {}
+unsafe impl Send for Rows {}
+unsafe impl Sync for Rows {}
 
 impl Rows {
     fn append(*self, value: u32)
@@ -1595,8 +1595,8 @@ struct Rows {
     items: Vec<u32>,
 }
 
-impl Send for Rows {}
-impl Sync for Rows {}
+unsafe impl Send for Rows {}
+unsafe impl Sync for Rows {}
 
 impl Rows {
     fn append(*self, value: u32)

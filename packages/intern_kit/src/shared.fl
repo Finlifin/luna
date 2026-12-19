@@ -18,7 +18,7 @@ where
     table: Mutex<Interner<T, .Tag = Tag, .A = A, .allocator = allocator>>,
 }
 
-impl Send for ConcurrentInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
+unsafe impl Send for ConcurrentInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
 where
     T :- Eq + Hash + Send,
     Tag,
@@ -26,7 +26,7 @@ where
     quote alloc: lift *A,
 {}
 
-impl Sync for ConcurrentInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
+unsafe impl Sync for ConcurrentInterner<T, .Tag = Tag, .A = A, .allocator = alloc>
 where
     T :- Eq + Hash + Send,
     Tag,
@@ -98,9 +98,9 @@ where
     table: Mutex<StringInterner<.Tag = Tag, .A = A, .allocator = allocator>>,
 }
 
-impl Send for ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {}
+unsafe impl Send for ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {}
 
-impl Sync for ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {}
+unsafe impl Sync for ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {}
 
 impl ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allocator + Send + Sync, quote alloc: lift *A {
     pub fn new() -> Self {
