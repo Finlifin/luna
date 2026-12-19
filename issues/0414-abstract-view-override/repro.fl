@@ -1,0 +1,33 @@
+pub trait Access {
+    spec fn view(*self) -> MemoryView {
+        self'refcell
+    }
+
+    spec fn other(*self) -> MemoryView;
+
+    fn get(*self) -> &Self.as(Access).view(self) ?*u32;
+    fn alt(*self) -> &Self.as(Access).other(self) ?*u32;
+}
+
+pub struct Wrapper where T :- Access {
+    left: T,
+}
+
+impl Access for Wrapper<T> where T :- Access {
+    spec fn view(*self) -> MemoryView {
+        let selected = T.as(Access).view(self.left);
+        selected
+    }
+
+    spec fn other(*self) -> MemoryView {
+        T.as(Access).other(self.left)
+    }
+
+    fn alt(*self) -> ?*u32 {
+        T.as(Access).alt(self.left)
+    }
+
+    fn get(*self) -> ?*u32 {
+        T.as(Access).alt(self.left)
+    }
+}
