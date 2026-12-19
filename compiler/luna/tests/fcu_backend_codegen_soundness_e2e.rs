@@ -1294,3 +1294,179 @@ pub fn main() -> i32 {
         );
     }
 }
+
+#[test]
+fn issue_0198_field_level_align_layout_offset_and_runtime_parity() {
+    // Regression for #0198: field-level `^attrs.layout.align(N)` must raise the
+    // field's offset, runtime pointer alignment, and enclosing struct/union alignment
+    // identically across comptime reflection, IIR layout folding, LLVM struct lowering
+    // (including fields following an over-aligned field, pattern matching, const/static
+    // initializers, array strides, and structural pattern-enum niches), and C ABI.
+    let src = r#"
+struct FieldAligned {
+    tag: u8,
+    ^attrs.layout.align(64)
+    val: u64,
+}
+
+struct ThreeFields {
+    tag: u8,
+    ^attrs.layout.align(64)
+    val: u64,
+    tail: u8,
+}
+
+struct FirstAligned {
+    ^attrs.layout.align(32)
+    head: u16,
+    tail: u8,
+}
+
+^attrs.layout.base_type(u8)
+enum MiniState {
+    idle = 0b0000_0001,
+    busy = 0b0000_0010,
+}
+
+struct WithNiche {
+    tag: u8,
+    ^attrs.layout.align(32)
+    state: MiniState,
+    tail: u8,
+}
+
+const CONST_THREE: ThreeFields = ThreeFields { tag: 7u8, val: 99u64, tail: 13u8 };
+
+fn check_match(x: ThreeFields) -> i32 {
+    x match {
+        ThreeFields { tag, val, tail } => {
+            if tag == 7u8 and val == 99u64 and tail == 13u8 {
+                0i32
+            } else {
+                20i32
+            }
+        }
+    }
+}
+
+fn check_niche(opt: ?WithNiche) -> i32 {
+    opt match {
+        null => 1i32,
+        w? => {
+            if w.tag == 5u8 and w.tail == 9u8 {
+                w.state match {
+                    .busy => 2i32,
+                    .idle => 30i32,
+                }
+            } else {
+                31i32
+            }
+        }
+    }
+}
+
+pub fn main() -> i32 {
+    -- 1. Comptime/IIR layout reflection parity
+    if Type.align_of(FieldAligned) != 64usize or Type.size_of(FieldAligned) != 128usize {
+        return 1i32;
+    }
+    if Type.align_of(ThreeFields) != 64usize or Type.size_of(ThreeFields) != 128usize {
+        return 2i32;
+    }
+    if Type.align_of(FirstAligned) != 32usize or Type.size_of(FirstAligned) != 32usize {
+        return 3i32;
+    }
+    if builtin.mem.stride_of(FirstAligned) != 32usize {
+        return 4i32;
+    }
+    if Type.align_of(WithNiche) != 32usize or Type.size_of(WithNiche) != 64usize {
+        return 5i32;
+    }
+    if Type.size_of(?WithNiche) != 64usize or Type.align_of(?WithNiche) != 32usize {
+        return 6i32;
+    }
+
+    -- 2. Runtime field offsets, pointer alignment, mutation, and reads
+    var fa = FieldAligned { tag: 1u8, val: 77u64 };
+    let fa_base = unsafe { builtin.mem.ptr_addr(fa.ref) };
+    let fa_val = unsafe { builtin.mem.ptr_addr(fa.val.ref) };
+    if fa_base % 64usize != 0usize or fa_val % 64usize != 0usize {
+        return 7i32;
+    }
+    if fa_val - fa_base != 64usize {
+        return 8i32;
+    }
+
+    var tf = ThreeFields { tag: 3u8, val: 11u64, tail: 5u8 };
+    tf.tag = 7u8;
+    tf.val = 99u64;
+    tf.tail = 13u8;
+    let tf_base = unsafe { builtin.mem.ptr_addr(tf.ref) };
+    let tf_val = unsafe { builtin.mem.ptr_addr(tf.val.ref) };
+    let tf_tail = unsafe { builtin.mem.ptr_addr(tf.tail.ref) };
+    if tf_base % 64usize != 0usize or tf_val % 64usize != 0usize {
+        return 9i32;
+    }
+    if tf_val - tf_base != 64usize {
+        return 10i32;
+    }
+    -- Crucial: tail follows val directly at 64 + 8 = 72 (not 128).
+    if tf_tail - tf_base != 72usize {
+        return 11i32;
+    }
+    if tf.tag != 7u8 or tf.val != 99u64 or tf.tail != 13u8 {
+        return 12i32;
+    }
+
+    -- 3. Pattern match + const initializer parity
+    let m1 = check_match(tf);
+    if m1 != 0i32 {
+        return m1;
+    }
+    let m2 = check_match(CONST_THREE);
+    if m2 != 0i32 {
+        return m2 + 1i32;
+    }
+
+    -- 4. Leading over-aligned field + array element stride parity
+    var arr = [
+        FirstAligned { head: 100u16, tail: 1u8 },
+        FirstAligned { head: 200u16, tail: 2u8 },
+    ];
+    let a0 = unsafe { builtin.mem.ptr_addr(arr[0usize]) };
+    let a0_head = unsafe { builtin.mem.ptr_addr(arr[0usize].head) };
+    let a0_tail = unsafe { builtin.mem.ptr_addr(arr[0usize].tail) };
+    let a1 = unsafe { builtin.mem.ptr_addr(arr[1usize]) };
+    if a0 % 32usize != 0usize or a1 % 32usize != 0usize {
+        return 13i32;
+    }
+    if a0_head - a0 != 0usize or a0_tail - a0 != 2usize or a1 - a0 != 32usize {
+        return 14i32;
+    }
+    if arr[0usize].head.* != 100u16 or arr[0usize].tail.* != 1u8 or arr[1usize].head.* != 200u16 or arr[1usize].tail.* != 2u8 {
+        return 15i32;
+    }
+
+    -- 5. Structural pattern-enum niche following an over-aligned field
+    let opt_none: ?WithNiche = null;
+    let opt_some: ?WithNiche = WithNiche { tag: 5u8, state: .busy, tail: 9u8 };
+    if check_niche(opt_none) != 1i32 {
+        return 16i32;
+    }
+    if check_niche(opt_some) != 2i32 {
+        return 17i32;
+    }
+
+    42i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run("issue_0198_field_align_parity", src, opt);
+        assert_eq!(
+            out.status.code(),
+            Some(42),
+            "field-level align parity failed at {opt:?}; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

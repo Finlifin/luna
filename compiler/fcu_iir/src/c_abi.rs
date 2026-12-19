@@ -429,7 +429,10 @@ fn flatten_physical_type_for_target(
             let mut truncated = false;
             for f in fields {
                 if let PhysicalLlvmType::Alignment(a) = f {
-                    max_align = max_align.max(*a as u64);
+                    if !*packed {
+                        offset = align_up(offset, *a as u64);
+                        max_align = max_align.max(*a as u64);
+                    }
                     continue;
                 }
                 let (fsz, fal) = physical_type_size_align_for_target(f, target);
@@ -838,10 +841,19 @@ fn flatten_term_for_c_abi(
                     };
                     let mut unaligned = false;
                     let mut truncated = false;
-                    for w in words.chunks_exact(2) {
+                    for (fi, w) in words.chunks_exact(2).enumerate() {
                         let fty = TermId(w[1]);
                         let fphys = lower_term_with_subst(fcu, fty, &resolved_args, depth + 1);
-                        let (fsz, fal) = physical_type_size_align_for_target(&fphys, target);
+                        let (fsz, natural_fal) = physical_type_size_align_for_target(&fphys, target);
+                        let fal = if packed {
+                            natural_fal
+                        } else {
+                            natural_fal.max(
+                                fcu.decls
+                                    .field_alignment(&fcu.pool, decl, fi as u32)
+                                    .unwrap_or(1),
+                            )
+                        };
                         if !packed {
                             offset = align_up(offset, fal);
                             max_align = max_align.max(fal);
@@ -881,7 +893,7 @@ fn flatten_term_for_c_abi(
                     let mut max_align = u64::from(hdr.align_override).max(1);
                     let mut unaligned = false;
                     let mut truncated = false;
-                    for w in words.chunks_exact(2) {
+                    for (fi, w) in words.chunks_exact(2).enumerate() {
                         let fty = TermId(w[1]);
                         let info = flatten_term_for_c_abi(
                             fcu,
@@ -894,7 +906,12 @@ fn flatten_term_for_c_abi(
                             depth + 1,
                         );
                         max_bytes = max_bytes.max(info.size);
-                        max_align = max_align.max(info.align);
+                        let fal = info.align.max(
+                            fcu.decls
+                                .field_alignment(&fcu.pool, decl, fi as u32)
+                                .unwrap_or(1),
+                        );
+                        max_align = max_align.max(fal);
                         unaligned |= info.unaligned;
                         truncated |= info.truncated;
                     }

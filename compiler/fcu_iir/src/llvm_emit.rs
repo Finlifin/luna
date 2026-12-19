@@ -1422,17 +1422,30 @@ fn lower_layout<const HFA: bool>(
                             }
                         }
                         let words = fcu.pool.extra_slice(hdr.fields);
-                        let mut fields: Vec<_> = words
-                            .chunks_exact(2)
-                            .map(|w| {
-                                lower_layout::<HFA>(fcu, TermId(w[1]), &resolved_args, depth + 1)
-                            })
-                            .collect();
                         // LLVM struct types cannot declare an explicit alignment.
                         // A zero-length array of aligned elements raises both the
                         // aggregate alignment and its stride, including when nested.
-                        // Keep all source field offsets, indices and ordinary ABIs.
+                        // Field-level `^attrs.layout.align(N)` inserts a zero-sized
+                        // `Alignment(N)` marker immediately before the field so
+                        // subsequent fields remain tightly packed at `offset + size`
+                        // while raising the field's offset and aggregate alignment (#0198).
                         let target = fcu_target_data(fcu);
+                        let has_field_aligns = hdr.packed_mode == 0
+                            && fcu.decls.nominal_field_aligns.get(decl.0).is_some();
+                        let mut fields = Vec::with_capacity(words.len() / 2);
+                        for (fi, w) in words.chunks_exact(2).enumerate() {
+                            let fphys =
+                                lower_layout::<HFA>(fcu, TermId(w[1]), &resolved_args, depth + 1);
+                            if has_field_aligns
+                                && let Some(fa) =
+                                    fcu.decls.field_alignment(&fcu.pool, decl, fi as u32)
+                                && fa > 1
+                                && physical_type_size_align_for_target(&fphys, target).1 < fa
+                            {
+                                fields.push(PhysicalLlvmType::Alignment(fa as u32));
+                            }
+                            fields.push(fphys);
+                        }
                         if hdr.packed_mode == 0
                             && hdr.align_override > 1
                             && fields.iter().all(|field| {
@@ -1453,10 +1466,16 @@ fn lower_layout<const HFA: bool>(
                         let mut members = Vec::new();
                         let mut max_bytes = 0u64;
                         let mut max_align = u64::from(hdr.align_override).max(1);
-                        for w in words.chunks_exact(2) {
+                        for (fi, w) in words.chunks_exact(2).enumerate() {
                             let fphys =
                                 lower_layout::<HFA>(fcu, TermId(w[1]), &resolved_args, depth + 1);
-                            let (fb, fa) = physical_type_size_align_for_target(&fphys, target);
+                            let (fb, natural_fa) =
+                                physical_type_size_align_for_target(&fphys, target);
+                            let fa = natural_fa.max(
+                                fcu.decls
+                                    .field_alignment(&fcu.pool, decl, fi as u32)
+                                    .unwrap_or(1),
+                            );
                             if HFA && fb != 0 {
                                 members.push(fphys);
                             }
@@ -2104,6 +2123,48 @@ pub(crate) fn is_overaligned_newtype(fcu: &Fcu, ty_term: TermId) -> bool {
     let inner = lower_layout::<false>(fcu, TermId(w[1]), &resolved_args, 0);
     physical_type_size_align_for_target(&inner, fcu_target_data(fcu)).1
         < u64::from(hdr.align_override)
+}
+
+/// Maps a logical field index to its physical LLVM struct member index by skipping
+/// zero-sized `PhysicalLlvmType::Alignment(_)` markers inserted for field-level
+/// `^attrs.layout.align(N)` overrides (#0198).
+#[inline]
+fn physical_struct_field_index(phys: &PhysicalLlvmType, logical_idx: u32) -> u32 {
+    if let PhysicalLlvmType::Struct { fields, .. } = phys
+        && let Some((phys_idx, _)) = fields
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| !matches!(f, PhysicalLlvmType::Alignment(_)))
+            .nth(logical_idx as usize)
+    {
+        return phys_idx as u32;
+    }
+    logical_idx
+}
+
+/// Maps a logical struct field index of `struct_term` to its physical LLVM struct
+/// index (#0198). O(1) identity fast path when the nominal has no field-level
+/// alignment overrides.
+pub(crate) fn struct_physical_field_index(
+    fcu: &Fcu,
+    struct_term: TermId,
+    logical_idx: u32,
+) -> u32 {
+    let unwrapped = unwrap_value_term(fcu, struct_term);
+    let TermData::Nominal { decl, .. } = fcu.pool.view(unwrapped) else {
+        return logical_idx;
+    };
+    let Some(hdr) = fcu.decls.nominals.get(decl.0) else {
+        return logical_idx;
+    };
+    if hdr.packed_mode != 0
+        || !matches!(hdr.kind, DeclKind::Struct | DeclKind::SyntheticStruct)
+        || fcu.decls.nominal_field_aligns.get(decl.0).is_none()
+    {
+        return logical_idx;
+    }
+    let phys = lower_term_to_physical_type(fcu, unwrapped);
+    physical_struct_field_index(&phys, logical_idx)
 }
 
 /// Returns `true` when `ty_term` is a scalar-backed enum (`PatternEnum`, `UnitTag`,
@@ -5231,12 +5292,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                     PhysicalLlvmType::Struct { fields, packed } => {
                         let mut out = Vec::with_capacity(fields.len());
-                        for (i, fp) in fields.iter().enumerate() {
+                        let mut logical_idx = 0usize;
+                        for fp in fields {
                             let fty = self.intern_physical_type(fp);
+                            if matches!(fp, PhysicalLlvmType::Alignment(_)) {
+                                out.push(self.sink.const_null(fty));
+                                continue;
+                            }
                             let fv = items
-                                .get(i)
+                                .get(logical_idx)
                                 .and_then(|&it| self.emit_const_term_for_phys(it, fp, depth + 1))
                                 .unwrap_or_else(|| self.sink.const_null(fty));
+                            logical_idx += 1;
                             out.push(fv);
                         }
                         Some(self.sink.const_struct(target_ty, &out, *packed))
@@ -5263,12 +5330,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                     PhysicalLlvmType::Struct { fields, packed } => {
                         let mut out = Vec::with_capacity(fields.len());
-                        for (i, fp) in fields.iter().enumerate() {
+                        let mut logical_idx = 0usize;
+                        for fp in fields {
                             let fty = self.intern_physical_type(fp);
+                            if matches!(fp, PhysicalLlvmType::Alignment(_)) {
+                                out.push(self.sink.const_null(fty));
+                                continue;
+                            }
                             let fv = items
-                                .get(i)
+                                .get(logical_idx)
                                 .and_then(|&it| self.emit_const_term_for_phys(it, fp, depth + 1))
                                 .unwrap_or_else(|| self.sink.const_null(fty));
+                            logical_idx += 1;
                             out.push(fv);
                         }
                         Some(self.sink.const_struct(target_ty, &out, *packed))
@@ -5358,14 +5431,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             packed,
                         } => {
                             let mut out = Vec::with_capacity(phys_fields.len());
-                            for (i, fp) in phys_fields.iter().enumerate() {
+                            let mut logical_idx = 0usize;
+                            for fp in phys_fields {
                                 let fty = self.intern_physical_type(fp);
+                                if matches!(fp, PhysicalLlvmType::Alignment(_)) {
+                                    out.push(self.sink.const_null(fty));
+                                    continue;
+                                }
                                 let fv = items
-                                    .get(i)
+                                    .get(logical_idx)
                                     .and_then(|&it| {
                                         self.emit_const_term_for_phys(it, fp, depth + 1)
                                     })
                                     .unwrap_or_else(|| self.sink.const_null(fty));
+                                logical_idx += 1;
                                 out.push(fv);
                             }
                             return Some(self.sink.const_struct(target_ty, &out, *packed));
@@ -5398,6 +5477,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         None => {
                             if let Some(niche) = self.fcu.structural_pattern_enum_niche(it) {
                                 Some(self.emit_structural_niche_null(
+                                    it,
                                     phys,
                                     target_ty,
                                     &niche.field_path,
@@ -6123,9 +6203,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 };
             if !is_union_or_newtype {
                 let cur_ty = self.lower_type(cur_term);
+                let phys_idx = struct_physical_field_index(self.fcu, cur_term, fld.index);
                 ptr = self
                     .sink
-                    .build_struct_gep(cur_ty, ptr, fld.index, "place_gep");
+                    .build_struct_gep(cur_ty, ptr, phys_idx, "place_gep");
             }
             if let Some(next_t) = self.project_field_term(cur_term, fld.index) {
                 cur_term = next_t;
@@ -8626,7 +8707,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let mut agg = self.sink.const_undef(inst_ty);
                 for (fi, &item) in items_vec.iter().enumerate() {
                     let v = self.emit_inst(ctx, item)?;
-                    agg = self.sink.build_insert_value(agg, v, fi as u32, "agg_ins");
+                    let phys_idx = struct_physical_field_index(self.fcu, inst_ty_term, fi as u32);
+                    agg = self.sink.build_insert_value(agg, v, phys_idx, "agg_ins");
                 }
                 if !ctx.terminated {
                     self.emit_osdc_clear_hoisted_operands(ctx, &items_vec);
@@ -8857,8 +8939,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         slot
                     } else {
                         let struct_ty = self.lower_type(val_term);
+                        let phys_idx = struct_physical_field_index(self.fcu, val_term, index);
                         self.sink
-                            .build_struct_gep(struct_ty, slot, index, "vfld_gep")
+                            .build_struct_gep(struct_ty, slot, phys_idx, "vfld_gep")
                     };
                     return Ok(self.sink.build_load_volatile(inst_ty, fld_ptr, "vfld_load"));
                 }
@@ -8913,7 +8996,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         return Ok(raw);
                     }
                 }
-                Ok(self.sink.build_extract_value(v, index, "fld"))
+                let phys_idx = struct_physical_field_index(self.fcu, val_term, index);
+                Ok(self.sink.build_extract_value(v, phys_idx, "fld"))
             }
             IirInstView::Closure {
                 body,
@@ -9653,7 +9737,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         continue;
                     }
                     let st_ty = self.lower_type(ty);
-                    addr = self.sink.build_struct_gep(st_ty, addr, index, "addr_fld");
+                    let phys_idx = struct_physical_field_index(self.fcu, ty, index);
+                    addr = self
+                        .sink
+                        .build_struct_gep(st_ty, addr, phys_idx, "addr_fld");
                 }
                 Ok(addr)
             }
@@ -9839,7 +9926,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                 }
                 let struct_ty = self.lower_type(pointee_term);
-                Ok(self.sink.build_struct_gep(struct_ty, ptr, index, "ptr_fld"))
+                let phys_idx = struct_physical_field_index(self.fcu, pointee_term, index);
+                Ok(self
+                    .sink
+                    .build_struct_gep(struct_ty, ptr, phys_idx, "ptr_fld"))
             }
             IirInstView::OptionalPresent(inner) => {
                 let v = self.emit_inst(ctx, inner)?;
@@ -11141,40 +11231,98 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
     fn emit_structural_niche_null(
         &mut self,
+        cur_ty: TermId,
         phys: &PhysicalLlvmType,
         target_ty: LlvmTypeId,
         path: &[u32],
         bit_width: u32,
         sentinel: u128,
     ) -> LlvmValId {
+        let unwrapped_ty = unwrap_value_term(self.fcu, cur_ty);
+        if let TermData::Nominal { decl, .. } = self.fcu.pool.view(unwrapped_ty)
+            && self
+                .fcu
+                .decls
+                .nominals
+                .get(decl.0)
+                .is_some_and(|h| h.kind == DeclKind::Newtype)
+        {
+            let inner_ty_term = self
+                .project_field_term(unwrapped_ty, 0)
+                .unwrap_or(TermId::ANY_TYPE);
+            if is_overaligned_newtype(self.fcu, unwrapped_ty)
+                && let PhysicalLlvmType::Struct { fields, packed } = phys
+                && fields.len() == 2
+                && matches!(fields[1], PhysicalLlvmType::Alignment(_))
+            {
+                let inner_ll_ty = self.intern_physical_type(&fields[0]);
+                let inner_val = self.emit_structural_niche_null(
+                    inner_ty_term,
+                    &fields[0],
+                    inner_ll_ty,
+                    path,
+                    bit_width,
+                    sentinel,
+                );
+                if bit_width <= 64 {
+                    let pad_ty = self.intern_physical_type(&fields[1]);
+                    let pad_val = self.sink.const_null(pad_ty);
+                    return self
+                        .sink
+                        .const_struct(target_ty, &[inner_val, pad_val], *packed);
+                }
+                let agg = self.sink.const_null(target_ty);
+                return self.sink.build_insert_value(agg, inner_val, 0, "niche_align");
+            }
+            return self.emit_structural_niche_null(
+                inner_ty_term,
+                phys,
+                target_ty,
+                path,
+                bit_width,
+                sentinel,
+            );
+        }
         let Some((&first, rest)) = path.split_first() else {
-            if let PhysicalLlvmType::Struct { fields, packed: false } = phys
+            if let PhysicalLlvmType::Struct { fields, packed } = phys
                 && fields.len() == 2
                 && matches!(fields[1], PhysicalLlvmType::Alignment(_))
             {
                 let inner_ty = self.intern_physical_type(&fields[0]);
                 let inner_val = self.emit_structural_niche_null(
+                    unwrapped_ty,
                     &fields[0],
                     inner_ty,
                     &[],
                     bit_width,
                     sentinel,
                 );
+                if bit_width <= 64 {
+                    let pad_ty = self.intern_physical_type(&fields[1]);
+                    let pad_val = self.sink.const_null(pad_ty);
+                    return self
+                        .sink
+                        .const_struct(target_ty, &[inner_val, pad_val], *packed);
+                }
                 let agg = self.sink.const_null(target_ty);
                 return self.sink.build_insert_value(agg, inner_val, 0, "niche_align");
             }
             return self.const_int_u128(target_ty, bit_width, sentinel);
         };
+        let phys_first = physical_struct_field_index(phys, first);
+        let next_ty = self
+            .project_field_term(unwrapped_ty, first)
+            .unwrap_or(TermId::ANY_TYPE);
         if let PhysicalLlvmType::Struct { fields, packed } = phys
-            && (first as usize) < fields.len()
+            && (phys_first as usize) < fields.len()
         {
             if bit_width <= 64 {
                 let mut vals = Vec::with_capacity(fields.len());
                 for (i, fp) in fields.iter().enumerate() {
                     let fty = self.intern_physical_type(fp);
-                    if i == first as usize {
+                    if i == phys_first as usize {
                         vals.push(self.emit_structural_niche_null(
-                            fp, fty, rest, bit_width, sentinel,
+                            next_ty, fp, fty, rest, bit_width, sentinel,
                         ));
                     } else {
                         vals.push(self.sink.const_null(fty));
@@ -11182,13 +11330,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 return self.sink.const_struct(target_ty, &vals, *packed);
             }
-            let fp = &fields[first as usize];
+            let fp = &fields[phys_first as usize];
             let fty = self.intern_physical_type(fp);
-            let inner_v = self.emit_structural_niche_null(fp, fty, rest, bit_width, sentinel);
+            let inner_v =
+                self.emit_structural_niche_null(next_ty, fp, fty, rest, bit_width, sentinel);
             let agg = self.sink.const_null(target_ty);
             return self
                 .sink
-                .build_insert_value(agg, inner_v, first, "niche_null");
+                .build_insert_value(agg, inner_v, phys_first, "niche_null");
         }
         self.sink.const_null(target_ty)
     }
@@ -11220,6 +11369,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         if let Some(niche) = self.fcu.structural_pattern_enum_niche(inner_ty) {
             let phys = lower_term_to_physical_type(self.fcu, inner_ty);
             return Ok(self.emit_structural_niche_null(
+                inner_ty,
                 &phys,
                 inner_llvm_ty,
                 &niche.field_path,
@@ -11261,23 +11411,38 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
         if let Some(niche) = self.fcu.structural_pattern_enum_niche(inner_ty) {
             let mut cur = scrut_val;
-            let mut cur_phys = lower_term_to_physical_type(self.fcu, inner_ty);
+            let mut cur_ty = unwrap_value_term(self.fcu, inner_ty);
+            let mut cur_phys = lower_term_to_physical_type(self.fcu, cur_ty);
             for &fi in &niche.field_path {
-                while let PhysicalLlvmType::Struct {
-                    fields,
-                    packed: false,
-                } = &cur_phys
+                while let TermData::Nominal { decl, .. } = self.fcu.pool.view(cur_ty)
+                    && self
+                        .fcu
+                        .decls
+                        .nominals
+                        .get(decl.0)
+                        .is_some_and(|h| h.kind == DeclKind::Newtype)
                 {
-                    if fields.len() == 2 && matches!(fields[1], PhysicalLlvmType::Alignment(_)) {
+                    if is_overaligned_newtype(self.fcu, cur_ty)
+                        && let PhysicalLlvmType::Struct { fields, packed: false } = &cur_phys
+                        && fields.len() == 2
+                        && matches!(fields[1], PhysicalLlvmType::Alignment(_))
+                    {
                         cur = self.sink.build_extract_value(cur, 0, "niche_aw");
                         cur_phys = fields[0].clone();
-                    } else {
-                        break;
                     }
+                    cur_ty = unwrap_value_term(
+                        self.fcu,
+                        self.project_field_term(cur_ty, 0).unwrap_or(TermId::ANY_TYPE),
+                    );
                 }
-                cur = self.sink.build_extract_value(cur, fi, "niche_f");
+                let phys_fi = physical_struct_field_index(&cur_phys, fi);
+                cur = self.sink.build_extract_value(cur, phys_fi, "niche_f");
+                cur_ty = unwrap_value_term(
+                    self.fcu,
+                    self.project_field_term(cur_ty, fi).unwrap_or(TermId::ANY_TYPE),
+                );
                 if let PhysicalLlvmType::Struct { fields, .. } = cur_phys
-                    && let Some(next) = fields.into_iter().nth(fi as usize)
+                    && let Some(next) = fields.into_iter().nth(phys_fi as usize)
                 {
                     cur_phys = next;
                 } else {
@@ -11828,7 +11993,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         None => (self.infer_const_val_type(fval), None),
                     };
                     let fv = self.emit_const_term_val(fval, f_llvm_ty, f_phys.as_ref())?;
-                    agg = self.sink.build_insert_value(agg, fv, fi as u32, "cnom");
+                    let phys_idx = struct_physical_field_index(self.fcu, nom_ty, fi as u32);
+                    agg = self.sink.build_insert_value(agg, fv, phys_idx, "cnom");
                 }
                 Ok(agg)
             }
@@ -12085,6 +12251,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     {
                         let phys = lower_term_to_physical_type(self.fcu, inner_t);
                         return Ok(self.emit_structural_niche_null(
+                            inner_t,
                             &phys,
                             expected_ty,
                             &niche.field_path,
@@ -13574,9 +13741,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         let ft = self
                             .project_field_term(eff_ty_term, fi as u32)
                             .unwrap_or(TermId::ANY_TYPE);
+                        let phys_idx =
+                            struct_physical_field_index(self.fcu, eff_ty_term, fi as u32);
                         let fptr = self
                             .sink
-                            .build_struct_gep(agg_ty, scrut_val, fi as u32, "pat_fptr");
+                            .build_struct_gep(agg_ty, scrut_val, phys_idx, "pat_fptr");
                         self.emit_pattern_match_inner(ctx, sp, fptr, ft, true, fail_bb, used_fail)?;
                     }
                     return Ok(());
@@ -13621,8 +13790,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             }
                         }
                     } else {
+                        let phys_idx =
+                            struct_physical_field_index(self.fcu, eff_ty_term, fi as u32);
                         self.sink
-                            .build_extract_value(scrut_val, fi as u32, "pat_fld")
+                            .build_extract_value(scrut_val, phys_idx, "pat_fld")
                     };
                     if matches!(ctx.unit.patterns.view(sp), PatView::Wild) {
                         deferred_wilds.push((sp, fv, ft));
@@ -16108,9 +16279,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     env_sources,
                 } => {
                     let st_ty = self.lower_type(*struct_ty_term);
-                    let fld_ptr =
-                        self.sink
-                            .build_struct_gep(st_ty, slot_ptr, *field_idx, "osdc_fld_ptr");
+                    let phys_idx =
+                        struct_physical_field_index(self.fcu, *struct_ty_term, *field_idx);
+                    let fld_ptr = self
+                        .sink
+                        .build_struct_gep(st_ty, slot_ptr, phys_idx, "osdc_fld_ptr");
                     let fid = self.drop_callee(unit, *drop_glue_idx)?;
                     let mut call_args = Vec::with_capacity(1 + env_sources.len());
                     call_args.push(fld_ptr);

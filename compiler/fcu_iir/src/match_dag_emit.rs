@@ -1564,7 +1564,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let next_ty = self.project_field_term(cur_ty, idx).ok_or_else(|| {
                         EmitError::MalformedUnit("DAG TupleField out of bounds".into())
                     })?;
-                    cur_val = self.sink.build_extract_value(cur_val, idx, "dag_tf");
+                    let phys_idx =
+                        crate::llvm_emit::struct_physical_field_index(self.fcu, cur_ty, idx);
+                    cur_val = self.sink.build_extract_value(cur_val, phys_idx, "dag_tf");
                     cur_ty = next_ty;
                 }
                 CompactPlaceStep::RecordField(sym) => {
@@ -1585,7 +1587,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             self.resolve_record_field(cur_ty, sym).ok_or_else(|| {
                                 EmitError::MalformedUnit("DAG RecordField unresolved".into())
                             })?;
-                        cur_val = self.sink.build_extract_value(cur_val, fidx, "dag_rf");
+                        let phys_idx =
+                            crate::llvm_emit::struct_physical_field_index(self.fcu, cur_ty, fidx);
+                        cur_val = self.sink.build_extract_value(cur_val, phys_idx, "dag_rf");
                         cur_ty = next_ty;
                     }
                 }

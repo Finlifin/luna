@@ -189,6 +189,12 @@ impl LayoutWorld for FcuLayoutWorld<'_> {
         (hdr.align_override > 0).then_some(u64::from(hdr.align_override))
     }
 
+    fn field_alignment(&mut self, decl: DeclId, index: u32) -> Option<u64> {
+        self.fcu
+            .decls
+            .field_alignment(&self.fcu.pool, decl, index)
+    }
+
     fn is_c_abi_nominal(&mut self, decl: DeclId) -> bool {
         self.fcu
             .decls

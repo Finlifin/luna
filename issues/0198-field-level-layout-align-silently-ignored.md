@@ -1,7 +1,7 @@
 # Issue 0198: Field-Level `^attrs.layout.align(N)` Silently Ignored Across Elaboration, Layout Reflection, and LLVM Codegen (Including Conflict with `^attrs.layout.byte`)
 
 - **Severity**: Sev-1 (Silent ABI/layout corruption, `Type.size_of`/`Type.align_of` & LLVM layout mismatch against documented field alignment contract, and silent acceptance of forbidden packed+align combination)
-- **Status**: `Open` (reproduced on `luna-s1-wave17` / `sound/fixes@caae69a5`, still present in `dev@5d7e15bf`)
+- **Status**: `Resolved` — frontend (`fcu`/`fcu_elab`, `daff2c95`) records per-field `^attrs.layout.align(N)` in `DenseDeclTable::nominal_field_aligns`, rejects invalid values and `E2107` packed+field-align conflicts, and wires `fcu_elab::FcuLayoutWorld::field_alignment`; backend (`comptime_vm`/`fcu_iir`) wires `HostLayoutWorld::field_alignment` and `FcuLayoutWorld::field_alignment`, inserts zero-sized `PhysicalLlvmType::Alignment(N)` markers immediately before over-aligned struct fields (and folds field alignment into `Union` and `c_abi.rs`), maps logical-to-physical indices across GEP/insert/extract/pattern/const/niche/drop lowering, and verifies O0/O2 layout, offset, pointer alignment, and niche parity in `issue_0198_field_level_align_layout_offset_and_runtime_parity`.
 - **Affected Subsystem**:
   - `compiler/fcu/src/decl_table.rs` (no per-field alignment table on nominals)
   - `compiler/fcu_elab/src/nominals.rs` (field attributes never extract `__flurry_align` or check packed conflict)
