@@ -869,7 +869,10 @@ where
 
     pub fn get_mut(*self) -> &self.map.buffer() *V = self.get();
 
-    pub fn into_mut(self) -> &self.map.buffer() *V {
+    pub fn into_mut(self) -> &self.map.buffer() *V
+    where
+        outcomes read(self.map),
+    {
         let m = self.map;
         let cap = m.raw_cap.*;
         let k_off = fast_keys_offset(K, cap);
@@ -1031,6 +1034,15 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    -- The entry's default cell is the backing allocation. Inserting a
+    -- missing key also updates metadata in the map descriptor.
+    pub spec fn map_storage(self) -> MemoryView {
+        self match {
+            .occupied(entry) => entry.map,
+            .vacant(entry) => entry.map,
+        }
+    }
+
     pub spec fn buffer(self) -> MemoryView {
         self match {
             .occupied(entry) => entry.map.buffer(),
@@ -1053,7 +1065,7 @@ where
     pub fn try_or_insert(self, default: V) -> &self.buffer() !AllocErr *V
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, self.map_storage(), A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
                 and kill(self.buffer())
@@ -1072,7 +1084,7 @@ where
     pub fn or_insert(self, default: V) -> &self.buffer() !DecideAllocErr(alloc) *V
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, self.map_storage(), A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
                 and kill(self.buffer())
@@ -1086,7 +1098,7 @@ where
     where
         c: Type.vars.Closure,
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, self.map_storage(), A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
                 and kill(self.buffer())
@@ -1103,7 +1115,7 @@ where
     where
         c: Type.vars.Closure,
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, self.map_storage(), A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
                 and kill(self.buffer())
