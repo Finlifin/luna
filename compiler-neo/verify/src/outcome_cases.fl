@@ -361,42 +361,63 @@ fn relation(
     Predicate { left: operand(body, id, saved, 0u32, encoding)?, right: .literal(1i128), allowed: 2u8 }
 }
 
+-- Local guards may compare a captured operand with a frozen constant.
+-- Supplying the pool for this purpose must not authorize spec calls or
+-- synthesize bounds from arbitrary conditional expressions.
+fn local_relation(
+    body: *BodyIr<>,
+    id: ExprId,
+    pool: ?*luna_pool.SemanticPool<>,
+    .saved: ?*Snapshots = null,
+) -> ?Predicate {
+    let source? = pool else { return relation(body, id, 0u32, .saved = saved); }
+    let local = Encoding { pool: source, choices: false }
+    relation(body, id, 0u32, .saved = saved, .encoding = local.ref)
+}
+
 fn assume(
     body: *BodyIr<>,
     id: ExprId,
     yes: bool,
     facts: *Vec<Predicate>,
     depth: u32,
+    pool: ?*luna_pool.SemanticPool<>,
     .saved: ?*Snapshots = null,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 64u32 or facts.len() >= 65536usize;
     let v = BodyExprView<.body = body> { id: id }
     if v is .arithmetic(.binary { op, left, right }) do {
         if (op == RawOp.and_op and yes) or (op == RawOp.or_op and not yes) {
-            assume(body, left, yes, facts, depth + 1u32, .saved = saved)!;
-            return assume(body, right, yes, facts, depth + 1u32, .saved = saved);
+            assume(body, left, yes, facts, depth + 1u32, pool, .saved = saved)!;
+            return assume(body, right, yes, facts, depth + 1u32, pool, .saved = saved);
         }
     }
-    if relation(body, id, 0u32, .saved = saved) is proposition? do {
+    if local_relation(body, id, pool, .saved = saved) is proposition? do {
         facts.push(if yes { proposition } else { proposition.negate() });
     }
 }
 
-fn truth(body: *BodyIr<>, id: ExprId, facts: Slice<Predicate>, depth: u32) -> ?bool {
+fn truth(
+    body: *BodyIr<>,
+    id: ExprId,
+    facts: Slice<Predicate>,
+    depth: u32,
+    pool: ?*luna_pool.SemanticPool<>,
+) -> ?bool {
     return null while depth >= 64u32;
     let v = BodyExprView<.body = body> { id: id }
     if v is .arithmetic(.binary { op, left, right }) do {
         if (op matches .and_op or .or_op) {
             let decisive = op == RawOp.or_op;
-            let a = truth(body, left, facts, depth + 1u32);
+            let a = truth(body, left, facts, depth + 1u32, pool);
             return decisive while a == decisive;
-            let b = truth(body, right, facts, depth + 1u32);
+            let b = truth(body, right, facts, depth + 1u32, pool);
             return decisive while b == decisive;
             return null while a.is_none() or b.is_none();
             return not decisive;
         }
     }
-    relation(body, id, depth)?.known(facts)
+    local_relation(body, id, pool)?.known(facts)
 }
 
 -- Discriminants use the same ordinals as the projection recipe. An
@@ -437,7 +458,7 @@ impl Entry {
         var entry = Self { pool: pool }
         let pre = body.contracts.requires_exprs.*;
         for i in 0usize..pre.len_usize() {
-            assume(body, contracts.extra_expr(body, pre, i)!, true, entry.ref.facts, 0u32)!;
+            assume(body, contracts.extra_expr(body, pre, i)!, true, entry.ref.facts, 0u32, pool)!;
         }
         entry
     }
@@ -503,7 +524,7 @@ impl Entry {
                 no_exits = body.ty_of(other).ok_or(VerifyErr.CfgMalformed)!.core == TermId.ty_noreturn;
             }
             continue while yes_exits == no_exits;
-            assume(body, condition, no_exits, self.facts, 0u32, .saved = self.saved)!;
+            assume(body, condition, no_exits, self.facts, 0u32, self.pool.*, .saved = self.saved)!;
         }
     }
 
@@ -525,7 +546,15 @@ impl Entry {
             }
             if v is .control_flow(.branch { condition, yes, no }) do {
                 if child == yes or no == child {
-                    assume(body, condition, child == yes, self.facts, 0u32, .saved = self.saved)!;
+                    assume(
+                        body,
+                        condition,
+                        child == yes,
+                        self.facts,
+                        0u32,
+                        self.pool.*,
+                        .saved = self.saved,
+                    )!;
                 }
             }
             child = parent;
@@ -567,7 +596,7 @@ impl Entry {
             let selected: ?bool = if self.in_fallback.* and implementation and cursor == id {
                 false
             } else {
-                truth(body, condition, self.facts.as_slice(), 0u32)
+                truth(body, condition, self.facts.as_slice(), 0u32, self.pool.*)
             }
             if selected != false {
                 alternative(self.pool.*, body, yes, out, level, start, restrict, .choices = choices)!;
@@ -577,7 +606,7 @@ impl Entry {
 
             -- Every subsequent case, including else, is reached only
             -- under the complement of every earlier condition.
-            assume(body, condition, false, self.facts, 0u32)!;
+            assume(body, condition, false, self.facts, 0u32, self.pool.*)!;
             cursor = no.ok_or(VerifyErr.CfgMalformed)!;
         }
         self.facts.truncate(mark);
@@ -905,10 +934,10 @@ fn encode_condition(body: *BodyIr<>, id: ExprId, out: *Vec<u32>, depth: u32, enc
             let facts = encoding.facts.*;
             if not facts.is_empty() {
                 let identity = op == RawOp.and_op;
-                if truth(body, left, facts, depth + 1u32) == identity {
+                if truth(body, left, facts, depth + 1u32, encoding.pool.*) == identity {
                     return encode_condition(body, right, out, depth + 1u32, encoding);
                 }
-                if truth(body, right, facts, depth + 1u32) == identity {
+                if truth(body, right, facts, depth + 1u32, encoding.pool.*) == identity {
                     return encode_condition(body, left, out, depth + 1u32, encoding);
                 }
             }
@@ -1100,10 +1129,10 @@ impl Recipe {
         }
         return false while op != RawOp.or_op;
         let facts = encoding.facts.*;
-        if truth(body, left, facts, depth + 1u32) == false {
+        if truth(body, left, facts, depth + 1u32, encoding.pool.*) == false {
             return self.implied(body, right, encoding, depth + 1u32);
         }
-        truth(body, right, facts, depth + 1u32) == false
+        truth(body, right, facts, depth + 1u32, encoding.pool.*) == false
             and self.implied(body, left, encoding, depth + 1u32)
     }
 }

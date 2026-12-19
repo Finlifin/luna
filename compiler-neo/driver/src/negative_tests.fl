@@ -2490,6 +2490,17 @@ test frozen_integer_guard_limits_retain_their_identity {
     repair(7301u16, changed.as_str(), good.as_str());
 }
 
+test local_guards_compare_frozen_limits_without_losing_high_bits {
+    let header =
+        "const TOP:u64 = 18446744073709551615u64; "
+        "pub fn signal() where outcomes system(), {} "
+        "pub fn step(n:u64) where outcomes case n < TOP => empty_effect(), "
+        "case else => system(), { if n >= ";
+    let good = assemble(header, "TOP", " { signal(); } }");
+    let wrong = assemble(header, "4294967295u64", " { signal(); } }");
+    repair(7301u16, wrong.as_str(), good.as_str());
+}
+
 test conditional_limit_requires_the_same_observation_and_order {
     let header =
         "pub mod provider { pub struct Segment { private used:usize, private room:usize, } "
