@@ -1,0 +1,11 @@
+use std.collections.VecDeque;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    var source = VecDeque<i32>.new();
+    source.push_back(42i32);
+    source.push_front(1i32);
+    let view = source.as_slices();
+    let rest = view.as(ListPatternView).list_pattern_view_rest(1usize);
+    rest.first().unwrap()
+}

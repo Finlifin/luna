@@ -713,6 +713,7 @@ where
         requires:lasting reach_static(body),
         outcomes
             modify(self'cell, next_thread_id_seq'cell, park_tls_init_state'cell, park_tls_key'cell, A.as(Allocator).alloc_state_view(alloc))
+                and modify(carried_view(body))
                 and read(.external)
                 and write(.external)
                 and kill(.external)
@@ -979,6 +980,7 @@ where
         requires (%c fn() -> T) :- Send,
         outcomes
             modify(self, next_thread_id_seq'cell, park_tls_init_state'cell, park_tls_key'cell, A.as(Allocator).alloc_state_view(alloc))
+                and modify(carried_view(body))
                 and read(.external)
                 and write(.external)
                 and kill(self.children.buffer())
@@ -1266,6 +1268,7 @@ where
     requires:lasting reach_static(body),
     outcomes
         modify(next_thread_id_seq'cell, park_tls_init_state'cell, park_tls_key'cell, A.as(Allocator).alloc_state_view(allocator))
+            and modify(carried_view(body))
             and read(.external)
             and write(.external)
             and kill(.external)

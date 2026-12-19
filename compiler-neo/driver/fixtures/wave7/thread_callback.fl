@@ -1,0 +1,9 @@
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let answer = 42i32;
+    let thread = std.sync.thread.spawn(|| -> i32 { answer })! {
+        _ => return 1i32,
+    }
+    thread.join().unwrap()
+}

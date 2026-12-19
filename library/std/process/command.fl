@@ -824,7 +824,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(args'cell)
+                and read(carried_view(args))
                 and read(.heap)
                 and write(.heap)
                 and kill(self.args.buffer())
@@ -844,7 +844,7 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(args'cell)
+                and read(carried_view(args))
                 and read(.heap)
                 and write(.heap)
                 and kill(self.args.buffer())

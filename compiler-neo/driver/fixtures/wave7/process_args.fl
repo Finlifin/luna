@@ -1,0 +1,8 @@
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    var command = std.process.Command<>.new("/bin/sh");
+    let args = ["-c", "exit 42"];
+    let _ = command.args(args.as_slice());
+    command.status().unwrap().code().unwrap()
+}
