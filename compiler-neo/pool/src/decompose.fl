@@ -262,6 +262,36 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
                 continue;
             }
 
+            -- Substitution erases an empty context. Invert only that
+            -- identity, checking the signature at its original binder depth.
+            let right = pool.tag_of(b);
+            if
+                (tag == .contextual_closure and right == .function)
+                    or (right == .contextual_closure and tag == .function)
+            {
+                let forward = tag == .contextual_closure;
+                let wrapped = if forward { a } else { b }
+                return false while pool.extra_slice(wrapped).len != 2u32;
+                for i in 0usize..2usize {
+                    let raw = pool.extra_word(wrapped, i).ok_or(FreezeErr.InvalidReference)!;
+                    let part = TermId.from_raw(raw).ok_or(FreezeErr.InvalidReference)!;
+                    let plain = when {
+                        i == 0usize => TermId.val_empty_closure_ctx,
+                        forward => b,
+                        else => a,
+                    }
+                    stack
+                        .try_push(
+                            Pair {
+                                pattern: if forward { part } else { plain },
+                                value: if forward { plain } else { part },
+                                depth: pair.depth,
+                                path: pair.path,
+                            },
+                        )!;
+                }
+                continue;
+            }
             return false while tag != pool.tag_of(b);
             if data_is_term(tag) {
                 let x = TermId.from_raw(pool.data_of(a)).unwrap();
@@ -318,8 +348,9 @@ test a_projected_signature_does_not_freeze_the_context_it_will_infer {
     std.panic.assert_eq(pool.extra_word(actual.core, 0usize).unwrap(), TermId.ty_u32.raw_u32());
     let failed = inf.try_freeze_application(pool.ref, TypeRef.pure_core(qualified), args.as_slice(), 0u32);
     std.panic.assert(failed matches error FreezeErr.UnresolvedMeta(_));
-    let empty = inf.try_intern_term(.frozen(TypeRef.pure_core(TermId.val_empty_closure_ctx))).unwrap();
-    inf.try_assign(m, empty).unwrap();
+    let application = inf.try_instantiate(qualified, .empty, args.as_slice()).unwrap();
+    let named = inf.try_intern_term(.frozen(actual)).unwrap();
+    std.panic.assert(inf.unify_in(pool.ref, application, named).unwrap());
     let closed = inf
         .try_freeze_application(pool.ref, TypeRef.pure_core(qualified), args.as_slice(), 0u32)! {
         _ => std.panic.panic("cannot freeze projected application"),
