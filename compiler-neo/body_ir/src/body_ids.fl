@@ -297,6 +297,7 @@ pub enum RawOp {
     callback_repeatable = 175,
     callback_nonescaping_args = 176,
     callback_returns_only = 177,
+    mem_sub_view = 178,
 }
 
 ^attrs.layout.base_type(u8)
@@ -579,6 +580,7 @@ impl RawOp {
             .mem_effect_atomic => "mem_effect_atomic",
             .mem_effect_join => "mem_effect_join",
             .mem_separated => "mem_separated",
+            .mem_sub_view => "mem_sub_view",
             .assert_reachability => "assert_reachability",
             .quote_expr => "quote_expr",
             .splice_expr => "splice_expr",

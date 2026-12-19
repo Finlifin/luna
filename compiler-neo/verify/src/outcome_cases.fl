@@ -530,7 +530,7 @@ impl Bounds {
         out.clear();
         for i in 0usize..self.original.len() {
             let fact = self.original.get(i).unwrap();
-            if fact.action matches .separated or .returned {
+            if fact.action matches .sub_view or .separated or .returned {
                 out.push(fact);
             }
         }

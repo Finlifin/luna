@@ -1,0 +1,84 @@
+{-
+    Each work item is a checked upper bound for the original view.
+    Only positive containment edges enter the worklist. In particular,
+    a cycle cannot manufacture disjointness or a new lifetime root.
+-}
+use places.{Fact, Place}
+use std.prelude.*;
+
+fn includes(bound: Place, value: Place) -> bool {
+    return false while bound.projection.is_some() and bound.projection != value.projection;
+    return false while bound.carried and not value.carried;
+    bound.covers(value)
+}
+
+fn closure(facts: Slice<Fact>, source: Place) -> Vec<Place> {
+    var queue = Vec<Place>.new();
+    queue.push(source);
+    var at = 0usize;
+
+    while at < queue.len() {
+        let node = queue.get(at).unwrap();
+        at += 1usize;
+
+        for i in 0usize..facts.len() {
+            let edge = facts[i].*;
+            continue while edge.action != .sub_view or not includes(edge.place, node);
+            var seen = false;
+            for j in 0usize..queue.len() {
+                if queue.get(j).unwrap() == edge.target {
+                    seen = true;
+                    break;
+                }
+            }
+            if not seen {
+                queue.push(edge.target);
+            }
+        }
+    }
+    queue
+}
+
+fn contains(facts: Slice<Fact>, source: Place, bound: Place) -> bool {
+    return true while includes(bound, source);
+    let upper = closure(facts, source);
+    for i in 0usize..upper.len() {
+        return true while includes(bound, upper.get(i).unwrap());
+    }
+    false
+}
+
+fn separated(facts: Slice<Fact>, first: Place, second: Place) -> bool {
+    for i in 0usize..facts.len() {
+        let edge = facts[i].*;
+        continue while edge.action != .separated;
+        return true while contains(facts, first, edge.place) and contains(facts, second, edge.target);
+        return true while contains(facts, second, edge.place) and contains(facts, first, edge.target);
+    }
+    false
+}
+
+test containment_preserves_cycles_and_lifetime_roots {
+    let a = Place { root: .param, ordinal: 0u32 }
+    let b = Place { root: .param, ordinal: 1u32 }
+    let c = Place { root: .param, ordinal: 2u32 }
+    let d = Place { root: .param, ordinal: 3u32 }
+    let forever = Place { root: .immortal, ordinal: 0u32 }
+    let global = Place { root: .global, ordinal: 2u32 }
+    let heap = Place { root: .heap, ordinal: 0u32 }
+    let edges =
+        [
+            Fact { action: .sub_view, place: a, target: b },
+            Fact { action: .sub_view, place: b, target: a },
+            Fact { action: .sub_view, place: b, target: c },
+            Fact { action: .separated, place: c, target: d },
+        ];
+    let facts = edges.as_slice();
+    std.panic.assert(contains(facts, a, c));
+    std.panic.assert(not contains(facts, c, a));
+    std.panic.assert(separated(facts, d, a));
+    std.panic.assert(not separated(facts, a, b));
+    std.panic.assert(not contains(facts, a, forever));
+    std.panic.assert(contains(facts, global, forever));
+    std.panic.assert(not contains(facts, heap, forever));
+}

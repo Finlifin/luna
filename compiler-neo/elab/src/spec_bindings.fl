@@ -24,6 +24,7 @@ enum Operation {
     empty_view,
     union_view,
     str_view,
+    sub_view,
     separated,
     reach_static,
     reach_subset,
@@ -45,6 +46,7 @@ impl Operation {
             "mem_empty_view" => .empty_view,
             "mem_union_view" => .union_view,
             "mem_str_view" => .str_view,
+            "mem_sub_view" => .sub_view,
             "mem_separated" => .separated,
             "mem_reach_static" => .reach_static,
             "mem_reach_subset" => .reach_subset,
@@ -64,7 +66,7 @@ impl Operation {
             .empty_view => callable(fc, view, empty),
             .union_view => callable(fc, view, [view].as_slice()),
             .str_view => callable(fc, view, [TermId.ty_str].as_slice()),
-            .separated => callable(fc, TermId.ty_bool, [view, view].as_slice()),
+            .sub_view or .separated => callable(fc, TermId.ty_bool, [view, view].as_slice()),
             .reach_static or .reach_subset or .addr_ptr => {
                 let first = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
                 let second = fc.pool.try_bound(0u32, 1u32, 0u32).unwrap();
@@ -138,6 +140,7 @@ fn lower(
             state.packet(n, RawOp.mem_view_union, .word(1u32), items.as_slice(), result)
         },
         .str_view => state.emit(n, RawOp.mem_spec_unary, pack_sub(2u8, x), result),
+        .sub_view => state.emit(n, RawOp.mem_sub_view, pack2(x, y), result),
         .separated => state.emit(n, RawOp.mem_separated, pack2(x, y), result),
         .reach_static => state.emit(n, RawOp.mem_reach_static, x.as(u64), result),
         .reach_subset => state.emit(n, RawOp.mem_reach_subset, pack2(x, y), result),

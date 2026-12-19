@@ -359,6 +359,12 @@ impl:scopes Binder {
             return self.recipe(id, true);
         }
 
+        if kind == .take_view and row.view.unwrap().kind == .take_reach {
+            return self.reach(self.child(id, 0usize)!);
+        }
+        if kind == .take_view and row.view.unwrap().kind == .take_call_view {
+            return self.recipe(id, true);
+        }
         if kind == .take_view and row.view.unwrap().kind == .take_cell {
             let (parent, _) = self.reach_path(self.child(id, 0usize)!, 0u32)!;
             let pair = [parent.raw_u32(), u32.MAX - 1u32];

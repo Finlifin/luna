@@ -746,9 +746,13 @@ impl Analysis {
 
         -- A recursive return may still lack its draft origins. Once the
         -- component stabilizes every separation claim must be justified.
-        if f.action == .separated and (from.is_empty() or to.is_empty()) and self.oracle.*.final_round.* {
+        if
+            (f.action matches .sub_view or .separated)
+                and (from.is_empty() or to.is_empty())
+                and self.oracle.*.final_round.*
+        {
             return while (from.is_empty() and self.empty_carried(site, f.place)!)
-                or (to.is_empty() and self.empty_carried(site, f.target)!);
+                or (f.action == .separated and to.is_empty() and self.empty_carried(site, f.target)!);
             return error VerifyErr
                 .SeparationUnproven(passes.MemoryIssue { id: id, fact: f, declaration: site.callee });
         }
@@ -762,6 +766,10 @@ impl Analysis {
 
             for j in 0usize..to.len() {
                 let t = to.get(j).unwrap();
+                if f.action == .sub_view {
+                    self.output.resources.require_subset(p, t, id)!;
+                    continue;
+                }
                 if f.action == .separated {
                     self.output.resources.require_separation(p, t, id)!;
                     continue;
@@ -1209,7 +1217,7 @@ fn analyze(
     for i in 0usize..resources.obligations.len() {
         let f = resources.obligations.get(i).unwrap();
 
-        if f.action == .separated {
+        if f.action matches .separated or .sub_view {
             resources.facts.push(f);
             resources.sites.push(cfg.entry.*);
         }

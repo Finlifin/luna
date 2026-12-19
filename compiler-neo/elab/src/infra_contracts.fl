@@ -560,7 +560,7 @@ fn declared_protocol(
     -- A use alias changes the caller's spelling, never the selected operation.
     let operation = fc.strings.get(row.name)?;
     if file.package_name is pkg? do {
-        return operation while fc.strings.get(pkg) == "builtin";
+        return operation while fc.strings.get(pkg) == "builtin" or fc.strings.get(pkg) == "verification";
         return null;
     }
     return operation while input.builtin_root == file.hir.module.*;
@@ -589,6 +589,28 @@ fn explicit_cell(
     let target = state.child(row, 0usize)!;
     let role = state.kind(target);
     let m = ty(TermId.ty_memory_view);
+
+    if take.kind == .take_reach {
+        let source = state.synth(target, null)!;
+        return state.emit(row, RawOp.mem_spec_unary, pack_sub(3u8, source.raw_u32()), m);
+    }
+    if take.kind matches .take_call_outcomes or .take_call_view {
+        return error state
+            .reject(
+                .InvalidExpression,
+                luna_base.diag_codes.E2250,
+                "a callback projection requires a call expression",
+                .at = state.input.*.span(id),
+            ) while role != .call;
+
+        -- Elaborate an ordinary call in the specification region. Its
+        -- result is observed here and has no executable control-flow edge.
+        let call = state.synth(target, null)!;
+        let effects = take.kind == .take_call_outcomes;
+        let kind = effects.select(4u8, 5u8);
+        let result = if effects { ty(TermId.ty_memory_effect) } else { m }
+        return state.emit(row, RawOp.mem_spec_unary, pack_sub(kind, call.raw_u32()), result);
+    }
 
     if take.kind == .take_cell {
         return error state
@@ -690,11 +712,12 @@ fn predicate_view(
         }
         return state.emit(n, operation, operand.raw_u32().as(u64), expected);
     }
-    return state.check(id, expected) while protocol != "separated";
+    return state.check(id, expected) while protocol != "separated" and protocol != "sub_view";
     return error ElabErr.InvalidCall while n.children.len != 3u32;
     let left = view(state, state.child(n, 1usize)!)!;
     let right = view(state, state.child(n, 2usize)!)!;
-    state.emit(n, RawOp.mem_separated, pack2(left.raw_u32(), right.raw_u32()), expected)
+    let relation = if protocol == "sub_view" { RawOp.mem_sub_view } else { RawOp.mem_separated }
+    state.emit(n, relation, pack2(left.raw_u32(), right.raw_u32()), expected)
 }
 
 fn view(
@@ -721,6 +744,7 @@ fn view(
             "global" => 3u32,
             "tls" => 4u32,
             "external" => 5u32,
+            "immortal" => 6u32,
             _ => return error ElabErr.InvalidExpression,
         }
         return state.emit(row, RawOp.mem_spec_nullary, pack_sub(0u8, root), m);

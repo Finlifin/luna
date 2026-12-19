@@ -84,6 +84,7 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
                 or .callback_repeatable
                 or .mem_reach_static
                 or .mem_reach_subset
+                or .mem_sub_view
                 or .code_seq => {
                     -- Both words are local expression references, never
                     -- handles. Validate postorder before exposing a packet.
@@ -94,7 +95,7 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
                             or .callback_repeatable
                             or .mem_reach_static)
                             and at != 0usize
-                        or (op matches .mem_reach_subset or .code_seq) and at >= i;
+                        or (op matches .mem_sub_view or .mem_reach_subset or .code_seq) and at >= i;
                 },
                 .trait_test => {
                     mark(tags, at, .ty)!;

@@ -94,7 +94,10 @@ impl HirItemId {
 
 -- 全部 13 种源码级 Take View（零通用字符串投影）
 pub enum HirTakeViewKind {
-    builtin_sym,          -- .sym'builtin（仅 6 内置包绑定层）
+    builtin_sym, -- .sym'builtin（仅 6 内置包绑定层）
+    take_reach,
+    take_call_outcomes,
+    take_call_view,
     take_old,             -- x'old
     take_cell,            -- x'cell
     take_ref_cell,        -- p'refcell / p'refcell(range)
@@ -522,6 +525,9 @@ impl HirTakeViewKind {
             .type_of => 10u8,
             .multi_deref => 11u8,
             .dst_deref => 12u8,
+            .take_reach => 13u8,
+            .take_call_outcomes => 14u8,
+            .take_call_view => 15u8,
         }
     }
 }

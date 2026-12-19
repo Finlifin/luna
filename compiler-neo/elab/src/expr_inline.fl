@@ -317,7 +317,14 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             return self.tag_text(n);
         }
 
-        if view.kind == .take_cell or view.kind == .take_ref_cell {
+        if
+            view.kind
+                matches .take_cell
+                or .take_ref_cell
+                or .take_reach
+                or .take_call_view
+                or .take_call_outcomes
+        {
             let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
             return error ElabErr.InvalidExpression while not owner.modifiers.is_spec
                 and not self.checking_contract.*;

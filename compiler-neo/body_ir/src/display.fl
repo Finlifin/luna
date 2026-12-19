@@ -387,6 +387,7 @@ impl Print<A, alloc> where A :- Allocator, quote alloc: lift *A {
             or .code_seq
             or .mem_effect_join
             or .mem_reach_subset
+            or .mem_sub_view
             or .mem_separated
             or .index => format_into(self.line, " (children {} {})", lo, hi)!,
             _ => {},

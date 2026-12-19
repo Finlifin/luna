@@ -169,6 +169,10 @@ impl DropTarget {
             let place = source.get(i).unwrap();
             for j in 0usize..destinations.len() {
                 let target = destinations.get(j).unwrap();
+                if fact.action == .sub_view {
+                    resources.require_subset(place, target, self.at)!;
+                    continue;
+                }
                 if fact.action == .separated {
                     resources.require_separation(place, target, self.at)!;
                     continue;

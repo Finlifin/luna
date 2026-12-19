@@ -125,9 +125,13 @@ impl ResourceGraph {
 
     fn separated(*self, a: Place, b: Place) -> bool {
         return true while a.disjoint(b);
-        let f = Fact { action: .separated, place: a, target: b }
-        let g = Fact { action: .separated, place: b, target: a }
-        f.permits(self.obligations.as_slice()) or g.permits(self.obligations.as_slice())
+        view_relations.separated(self.obligations.as_slice(), a, b)
+    }
+
+    fn require_subset(*self, a: Place, b: Place, id: ExprId) -> !VerifyErr void {
+        return while view_relations.contains(self.obligations.as_slice(), a, b);
+        let f = Fact { action: .sub_view, place: a, target: b }
+        return error VerifyErr.SeparationUnproven(MemoryIssue { id: id, fact: f });
     }
 
     fn require_separation(*self, a: Place, b: Place, id: ExprId) -> !VerifyErr void {
@@ -142,7 +146,7 @@ impl ResourceGraph {
         var modifies = false;
         for i in 0usize..self.facts.len() {
             let f = self.facts.get(i).unwrap();
-            continue while f.action matches .returned or .empty or .separated;
+            continue while f.action matches .returned or .empty or .separated or .sub_view;
             return 4u8 while f.action == .system_event;
             read = true;
             general = general or not (f.place.root matches .param or .env_param);

@@ -321,7 +321,15 @@ fn views(
 
         .spec_op(.root { empty, kind }) => {
             return while empty;
-            let root = Root.decode(kind).ok_or(VerifyErr.CfgMalformed)!;
+            return error VerifyErr.CfgMalformed while kind > 6u32;
+
+            -- Packet root six is immortal. Place tags also encode formal
+            -- arguments, whose established wire numbers remain unchanged.
+            let root = if kind == 6u32 {
+                Root.immortal
+            } else {
+                Root.decode(kind).ok_or(VerifyErr.CfgMalformed)!
+            }
             out.push(Place { root: root, ordinal: 0u32 });
         },
 
@@ -482,6 +490,10 @@ fn action(
         targets.push(Place.EXTERNAL);
     }
 
+    -- A ⊆ (B ∪ C) never establishes A ⊆ B and A ⊆ C independently.
+    return error VerifyErr.CfgMalformed while kind == .sub_view
+        and not sources.is_empty()
+        and targets.len() != 1usize;
     for i in 0usize..sources.len() {
         for j in 0usize..targets.len() {
             return error VerifyErr.MemoryBudgetExceeded(id) while out.len() >= 65536usize;
@@ -545,6 +557,9 @@ fn collect(
         .spec_op(
             .condition_check { role: _, condition },
         ) => collect(pool, body, condition, out, depth + 1u32, requirement)!,
+        .spec_op(.binary { op, left, right })
+            if op == RawOp.mem_sub_view
+                and requirement => action(pool, body, id, .sub_view, left, right, out)!,
         .spec_op(.binary { op, left, right })
             if op == RawOp.mem_separated
                 and requirement => action(pool, body, id, .separated, left, right, out)!,

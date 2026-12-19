@@ -18,6 +18,7 @@ enum Root {
     env_param,
     temporary,
     impl_quote,
+    immortal,
 }
 
 derive Clone, Copy, Eq, Debug for Root;
@@ -35,6 +36,7 @@ impl Root {
             .env_param => 7u32,
             .temporary => 8u32,
             .impl_quote => 9u32,
+            .immortal => 10u32,
         }
     }
 
@@ -50,6 +52,7 @@ impl Root {
             7u32 => .env_param,
             8u32 => .temporary,
             9u32 => .impl_quote,
+            10u32 => .immortal,
             _ => null,
         }
     }
@@ -173,6 +176,7 @@ impl Place {
     }
 
     fn covers(self, other: Self) -> bool {
+        return true while self.root == .immortal and (other.root matches .global or .constant);
         return false while self.root != other.root
             or self.ordinal != other.ordinal
             or self.depth > other.depth;
@@ -249,6 +253,7 @@ enum Action {
     connect,
     system_event,
     separated,
+    sub_view,
     returned,
 
     -- A declaration-only template for opaque element provenance.
@@ -272,6 +277,7 @@ impl Action {
             .connect => 4u32,
             .system_event => 5u32,
             .separated => 7u32,
+            .sub_view => 14u32,
             .returned => 8u32,
             .element_source => 10u32,
             .repeatable => 11u32,
@@ -290,6 +296,7 @@ impl Action {
             4u32 => .connect,
             5u32 => .system_event,
             7u32 => .separated,
+            14u32 => .sub_view,
             8u32 => .returned,
             10u32 => .element_source,
             11u32 => .repeatable,

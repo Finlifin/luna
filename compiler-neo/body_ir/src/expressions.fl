@@ -88,6 +88,7 @@ impl:expr_builder BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator
             or .code_seq
             or .mem_effect_join
             or .mem_reach_subset
+            or .mem_sub_view
             or .mem_separated
             or .index => true,
             _ => false,

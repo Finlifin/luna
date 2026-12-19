@@ -61,7 +61,7 @@ impl Task for Job {
         let result = self.stage match {
             .signatures => ensure_decl_sig(pt.ref, self.source, self.decl),
             .contracts(failed) => {
-                verification.register(pt.ref, self.source, self.decl)! {
+                verify_units.register(pt.ref, self.source, self.decl)! {
                     _ => failed.report(),
                 }
                 return Control.proceed;
@@ -71,7 +71,7 @@ impl Task for Job {
                 let inputs = [self.source];
                 let batch =
                     [Pending { source: 0usize, module: self.source.hir.module.*.index(), decl: self.decl }];
-                verification.publish(pt.ref, inputs.as_slice(), batch.as_slice(), false, discard)! {
+                verify_units.publish(pt.ref, inputs.as_slice(), batch.as_slice(), false, discard)! {
                     _ => failed.report(),
                 }
                 return Control.proceed;
@@ -298,7 +298,7 @@ fn analyze(
             }
         }
         if complete {
-            verification.publish(pt.ref, inputs, batch, true, discard, .checks = checks.ref)! {
+            verify_units.publish(pt.ref, inputs, batch, true, discard, .checks = checks.ref)! {
                 .CompilationFailed => complete = false,
                 err => return error err,
             }
