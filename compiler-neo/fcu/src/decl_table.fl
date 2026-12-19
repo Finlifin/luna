@@ -44,6 +44,9 @@ pub struct DeclSource {
     pub declaration: ?luna_base.DiagSpan = null,
     pub file: FileId,
     pub owner: HirOwnerRecord,
+
+    -- Dense identity of a direct trait impl parent in this revision.
+    pub trait_impl: ?DeclId = null,
 }
 
 derive Clone, Copy, Eq, Debug for DeclSource;

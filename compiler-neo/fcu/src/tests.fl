@@ -208,6 +208,11 @@ test bucket_partitions_and_freeze_order {
     e.name = SymId.new(3u32);
     std.panic.assert(index.add(0u32, e));
     let frozen = index.freeze();
+    std.panic.assert(frozen.unique_row(id).is_none());
+    for i in 0usize..frozen.len() {
+        let decl = frozen.entry(i).unwrap().impl_decl;
+        std.panic.assert_eq(frozen.unique_row(decl).unwrap(), i);
+    }
     let group = frozen.bucket(id, 0u32);
     std.panic.assert_eq(group.len, 3u32);
     std.panic.assert_eq(frozen.entry(group.start_usize()).unwrap().impl_decl.raw_u32(), 4u32);
@@ -216,6 +221,22 @@ test bucket_partitions_and_freeze_order {
     std.panic.assert_eq(frozen.blanket(id).len, 1u32);
     std.panic.assert_eq(frozen.inherent(0u32).len, 1u32);
     std.panic.assert_eq(frozen.named(e.impl_decl).len, 1u32);
+}
+
+test repeated_impl_rows_preserve_bucket_order {
+    var builder = ImplIndexBuilder.new();
+    let decl = DeclId.new(2u32).unwrap();
+    let entry = ImplEntry {
+        impl_decl: decl,
+        trait_decl: DeclId.new(1u32).unwrap(),
+        subject: TermId.ty_u8,
+        phase: .runtime,
+    }
+    std.panic.assert(builder.add(0u32, entry));
+    std.panic.assert(builder.add(1u32, entry));
+    let index = builder.freeze();
+    std.panic.assert(index.unique_row(decl).is_none());
+    std.panic.assert_eq(index.len(), 2usize);
 }
 
 test arena_backed_mounted_pool {

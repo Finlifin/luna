@@ -53,11 +53,22 @@ fn member_for(fc: *Fcu<>, implementation: DeclId, iface: DeclId, member: DeclId)
     null
 }
 
-pub fn requirement(fc: *Fcu<>, member: DeclId) -> !VerifyErr ?DeclId {
+-- HIR declaration keys are not dense offsets. Use the parent recorded
+-- during registration, then check its actual associated member table.
+-- Imported and synthetic declarations can lack local source information.
+fn owner_rows(fc: *Fcu<>, member: DeclId) -> Tuple<usize, usize> {
     if fc.decls.source(member) is source? do {
-        return null while source.owner.lexical_parent.is_none();
+        let owner? = source.trait_impl else { return (0usize, 0usize); }
+        if fc.impl_index.unique_row(owner) is row? do {
+            return (row, row + 1usize);
+        }
     }
-    for i in 0usize..fc.impl_index.len() {
+    (0usize, fc.impl_index.len())
+}
+
+pub fn requirement(fc: *Fcu<>, member: DeclId) -> !VerifyErr ?DeclId {
+    let (start, end) = owner_rows(fc, member);
+    for i in start..end {
         let owner = fc.impl_index.entry(i).ok_or(VerifyErr.CfgMalformed)!;
         continue while owner.inherent;
         let mapped = member_for(fc, owner.impl_decl, owner.trait_decl, member)!;
@@ -70,7 +81,8 @@ pub fn requirement(fc: *Fcu<>, member: DeclId) -> !VerifyErr ?DeclId {
 -- A Self projection uses the implementation that owns the verified
 -- method. Do not take the default when the override is opaque.
 fn view_member(fc: *Fcu<>, member: DeclId, view_decl: DeclId) -> !VerifyErr ?DeclId {
-    for i in 0usize..fc.impl_index.len() {
+    let (start, end) = owner_rows(fc, member);
+    for i in start..end {
         let entry = fc.impl_index.entry(i).ok_or(VerifyErr.CfgMalformed)!;
         continue while entry.inherent;
         let owner = entry.impl_decl;

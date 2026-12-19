@@ -180,12 +180,19 @@ impl DeclColumns {
         let base = (start - self.base.*).as(usize);
         for i in 0usize..owners.len() {
             let owner = owners[i].*;
-            continue while owner.item_tag != .impl_def;
+            continue while not (owner.item_tag matches .impl_def or .impl_trait_def);
             for j in 0usize..hir.node(owner.node).unwrap().children.len_usize() {
                 let child = hir.child(owner.node, j).unwrap();
                 let .item(item) = hir.element(child).unwrap() else { continue; }
                 continue while owners[item.index()].lexical_parent.* != owner.decl_id;
-                self.meta[base + item.index()].inherent_member.* = true;
+                let index = base + item.index();
+                if owner.item_tag == .impl_def {
+                    self.meta[index].inherent_member.* = true;
+                } else {
+                    var source = self.sources.get(index).unwrap().unwrap();
+                    source.trait_impl = DeclId.new(start + i.as(u32)).unwrap();
+                    self.sources.set(index, source);
+                }
             }
         }
         ExtraSlice.new(start, owners.len().as(u32)).unwrap()

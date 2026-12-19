@@ -254,10 +254,13 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
         let old? = cols.source(id) else { return false; }
         return false while old.file != next.file
             or old.owner.decl_id != next.owner.decl_id
+            or old.owner.lexical_parent != next.owner.lexical_parent
             or old.owner.item_tag != next.owner.item_tag;
         let header = old.owner.header_hash != next.owner.header_hash;
         return false while header and next.owner.item_tag != .fn_def;
-        cols.sources[i].* = next;
+        var refreshed = next;
+        refreshed.trait_impl = old.trait_impl;
+        cols.sources[i].* = refreshed;
 
         if header {
             if self.units.lookup(anal_unit.AnalUnit.of(.decl_sig, id.raw_u32())) is slot? do {

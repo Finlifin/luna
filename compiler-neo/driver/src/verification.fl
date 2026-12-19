@@ -335,33 +335,48 @@ fn publish(
 test independent_contract_failures_retain_their_declaration_spans {
     let path = std.fmt.format("/tmp/contract-failures-{}.fl", std.process.id());
     let req = requests.SemanticRequest { path: path.as_str() }
-    var compiler = engine.DriverEngine<>.new(requests.SessionOptions.default_options());
     let source =
         "fn a(p:*u32) where outcomes connect(.local,.external) {}\n"
         "fn b(p:*u32) where outcomes connect(.local,.external) {}";
-    compiler.set_overlay(req.path, source).unwrap();
-    let failed = compiler.execute_semantic(.check_cmd, req).unwrap();
-    std.panic.assert_eq(failed.exit_code, 1i32);
-    std.panic.assert_eq(failed.diagnostics.len(), 2usize);
-    std
-        .panic
-        .assert(failed.diagnostics[0usize].primary.start.* < failed.diagnostics[1usize].primary.start.*);
+    let counts = [1u16, 4u16];
+    for i in 0usize..counts.len() {
+        var opts = requests.SessionOptions.default_options();
+        opts.jobs = counts[i].*;
+        var compiler = engine.DriverEngine<>.new(opts);
+        compiler.set_overlay(req.path, source).unwrap();
+        let failed = compiler.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(failed.exit_code, 1i32);
+        std.panic.assert_eq(failed.diagnostics.len(), 2usize);
+        std
+            .panic
+            .assert(
+                failed.diagnostics[0usize].primary.start.* < failed.diagnostics[1usize].primary.start.*,
+            );
+    }
 }
 
 test public_body_failures_do_not_suppress_independent_checks {
     let path = std.fmt.format("/tmp/public-bodies-{}.fl", std.process.id());
     let req = requests.SemanticRequest { path: path.as_str() }
-    var compiler = engine.DriverEngine<>.new(requests.SessionOptions.default_options());
     let source =
         "pub fn a(x:str) -> str { x }\n"
         "pub fn b() -> u32 { true }\n"
         "pub fn c(y:str) -> str { y }";
-    compiler.set_overlay(req.path, source).unwrap();
-    let failed = compiler.execute_semantic(.check_cmd, req).unwrap();
-    std.panic.assert_eq(failed.exit_code, 1i32);
-    std.panic.assert_eq(failed.diagnostics.len(), 3usize);
-    std.panic.assert_eq(failed.diagnostics[0usize].code.number.*, 7304u16);
-    std.panic.assert_eq(failed.diagnostics[2usize].code.number.*, 7304u16);
+    let counts = [1u16, 4u16];
+    for i in 0usize..counts.len() {
+        var opts = requests.SessionOptions.default_options();
+        opts.jobs = counts[i].*;
+        var compiler = engine.DriverEngine<>.new(opts);
+        compiler.set_overlay(req.path, source).unwrap();
+        let failed = compiler.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(failed.exit_code, 1i32);
+        std.panic.assert_eq(failed.diagnostics.len(), 3usize);
+        std.panic.assert_eq(failed.diagnostics[0usize].code.number.*, 7304u16);
+        std.panic.assert_eq(failed.diagnostics[2usize].code.number.*, 7304u16);
+        compiler.set_overlay(req.path, "pub fn a() -> u32 { 42u32 }").unwrap();
+        let repaired = compiler.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(repaired.exit_code, 0i32);
+    }
 }
 
 test parameter_cell_connections_relocate_value_dependencies {

@@ -6,6 +6,7 @@
 use luna_base.{DeclId, ExtraSlice, SymId}
 use luna_pool.{RawTermTag, SemanticPool, TermId}
 use ordered_map.OrderedMap;
+use std.collections.HashMap;
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -126,6 +127,7 @@ pub struct ImplIndexBuilder {
 }
 
 pub struct FrozenImplIndex {
+    by_decl: HashMap<DeclId, usize>,
     buckets: OrderedMap<Bucket, ExtraSlice>,
     rows: Vec<Candidate>,
     terms: Vec<TermId>,
@@ -284,7 +286,22 @@ impl ImplIndexBuilder {
 
             let _ = buckets.insert(key, ExtraSlice.new(start.as(u32), (i - start).as(u32)).unwrap());
         }
-        FrozenImplIndex { buckets: buckets, rows: rows, terms: terms, obligations: obligations }
+        var by_decl = HashMap<DeclId, usize>.new();
+        for j in 0usize..rows.len() {
+            let decl = rows.get(j).unwrap().entry.impl_decl;
+            if by_decl.insert(decl, j).is_some() {
+                -- Multiple rows can represent one owner. Preserve the
+                -- original bucket order for these uncommon lookups.
+                let _ = by_decl.insert(decl, rows.len());
+            }
+        }
+        FrozenImplIndex {
+            by_decl: by_decl,
+            buckets: buckets,
+            rows: rows,
+            terms: terms,
+            obligations: obligations,
+        }
     }
 }
 
@@ -314,6 +331,12 @@ impl FrozenImplIndex {
             .buckets
             .get(Bucket { owner: decl.raw_u32(), family: 0u32, head: NAMED })
             .unwrap_or(ExtraSlice.EMPTY)
+    }
+
+    pub fn unique_row(*self, decl: DeclId) -> ?usize {
+        let row = self.by_decl.get(decl)?;
+        return null while row == self.rows.len();
+        row
     }
 
     pub fn entry(*self, index: usize) -> ?ImplEntry {

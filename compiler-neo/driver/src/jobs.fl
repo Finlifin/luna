@@ -9,14 +9,33 @@ use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use providers.{ensure_decl_sig, ensure_fn_body, ensure_impl_bucket, kind_for}
 use requests.DriverErr;
 use std.prelude.*;
-use std.sync.Send;
+use std.sync.{Arc, AtomicBool, Send}
+
+-- Tasks own a reference to their group's failure flag. A failed job
+-- must not cancel siblings that can still report independent errors.
+struct Failures {
+    flag: Arc<AtomicBool>,
+}
+
+impl Failures {
+    fn new() -> Self = Self { flag: Arc<AtomicBool>.new(AtomicBool.new(false)) }
+
+    fn share(*self) -> Self = Self { flag: Arc<AtomicBool>.as(Clone).clone(self.flag) }
+
+    -- SAFETY: the arc owns the flag and all shared accesses are atomic.
+    fn report(*self) {
+        unsafe { self.flag.as_ptr() }.store(true, .release);
+    }
+
+    fn any(*self) -> bool = unsafe { self.flag.as_ptr() }.load(.acquire);
+}
 
 enum Stage {
     signatures,
+    contracts(Failures),
     bodies,
+    verify_public { failed: Failures, discard: bool },
 }
-
-derive Clone, Copy, Eq for Stage;
 
 struct Job {
     root: *Fcu<>,
@@ -41,7 +60,22 @@ impl Task for Job {
         var pt = PerThread<fc>.new(worker.as(u8));
         let result = self.stage match {
             .signatures => ensure_decl_sig(pt.ref, self.source, self.decl),
+            .contracts(failed) => {
+                verification.register(pt.ref, self.source, self.decl)! {
+                    _ => failed.report(),
+                }
+                return Control.proceed;
+            },
             .bodies => ensure_fn_body(pt.ref, self.source, self.decl),
+            .verify_public { failed, discard } => {
+                let inputs = [self.source];
+                let batch =
+                    [Pending { source: 0usize, module: self.source.hir.module.*.index(), decl: self.decl }];
+                verification.publish(pt.ref, inputs.as_slice(), batch.as_slice(), false, discard)! {
+                    _ => failed.report(),
+                }
+                return Control.proceed;
+            },
         }
         let _ = result! {
             _ => {
@@ -189,7 +223,8 @@ fn analyze(
     var pt = PerThread<fc>.new(0u8);
     var local = Vec<Pending>.new();
     var interfaces = Vec<Pending>.new();
-    var invalid_contract = false;
+    let invalid_contract = Failures.new();
+    var contracts = TaskGroup<Job>.new();
 
     for i in 0usize..inputs.len() {
         continue while refreshing and not revision.unwrap().changed[i].*;
@@ -201,14 +236,10 @@ fn analyze(
                 matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def);
             continue while derivations.template_member(input, owner)!;
             let id = input.decl(j).unwrap();
-            verification.register(pt.ref, input, id)! {
-                .CompilationFailed => {
-                    invalid_contract = true;
-                    continue;
-                },
-
-                err => return error err,
-            }
+            contracts
+                .push(
+                    Job { root: fc, source: input, decl: id, stage: .contracts(invalid_contract.share()) },
+                );
             continue while owner.body.is_none() or owner.item_tag == .fn_decl;
 
             let job = Pending { source: i, module: input.hir.module.*.index(), decl: id }
@@ -222,7 +253,12 @@ fn analyze(
 
     -- Report independent declarations, but never let a body consult
     -- an incomplete set of public memory facts.
-    return error DriverErr.CompilationFailed while invalid_contract;
+    -- Every worker reads the frozen signatures and publishes only its
+    -- own declaration. The failure flag lives until the group joins.
+    let _ = threads.run(contracts)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    return error DriverErr.CompilationFailed while invalid_contract.any();
     local
         .as_slice()
         .sort_unstable_by(
@@ -290,15 +326,16 @@ fn analyze(
 
     -- Interface calls depend only on the registered contracts. Failure of
     -- one public body must not hide independent errors in later batches.
-    var failed = not unavailable.is_empty();
+    let failed = Failures.new();
     start = 0usize;
     while start < interfaces.len() {
         let end = (start + workers).min(interfaces.len());
         elaborate(fc, inputs, threads.ref, public_jobs.slice(start, end).unwrap())!;
 
+        var verification_jobs = TaskGroup<Job>.new();
         for i in start..end {
             if fc.decls.body(public_jobs[i].decl.*).is_none() {
-                failed = true;
+                failed.report();
                 continue;
             }
 
@@ -311,16 +348,26 @@ fn analyze(
                 }
                 continue while needs_group;
             }
-            let one = public_jobs.slice(i, i + 1usize).unwrap();
-            verification.publish(pt.ref, inputs, one, false, discard)! {
-                .CompilationFailed => failed = true,
-                err => return error err,
-            }
+            let job = public_jobs[i].*;
+            verification_jobs
+                .push(
+                    Job {
+                        root: fc,
+                        source: inputs[job.source].*,
+                        decl: job.decl,
+                        stage: .verify_public { failed: failed.share(), discard: discard },
+                    },
+                );
+        }
+
+        -- Join before elaborating more bodies to bound live IR storage.
+        let _ = threads.run(verification_jobs)! {
+            _ => return error DriverErr.CompilationFailed,
         }
 
         start = end;
     }
-    return error DriverErr.CompilationFailed while failed;
+    return error DriverErr.CompilationFailed while not unavailable.is_empty() or failed.any();
 }
 
 fn elaborate(
@@ -342,20 +389,27 @@ fn elaborate(
 test failed_private_groups_do_not_hide_independent_interface_errors {
     let path = std.fmt.format("/tmp/private-recovery-{}.fl", std.process.id());
     let req = requests.SemanticRequest { path: path.as_str() }
-    var compiler = engine.DriverEngine<>.new(requests.SessionOptions.default_options());
     let source =
         "fn bad() -> *u32 { let n = 1u32; n.ref }\n"
         "pub fn depends() -> *u32 { bad() }\n"
         "pub fn other() -> bool { 1u32 }\n"
         "pub fn leak(x:str) -> str { x }";
-    compiler.set_overlay(req.path, source).unwrap();
-    let failed = compiler.execute_semantic(.check_cmd, req).unwrap();
-    std.panic.assert_eq(failed.exit_code, 1i32);
-    std.panic.assert_eq(failed.diagnostics.len(), 3usize);
-    std.panic.assert_eq(failed.diagnostics[0usize].code.number.*, 7306u16);
-    std.panic.assert_eq(failed.diagnostics[1usize].code.number.*, 2202u16);
-    std.panic.assert_eq(failed.diagnostics[2usize].code.number.*, 7304u16);
-    compiler.set_overlay(req.path, "fn bad() -> u32 { 1u32 } pub fn depends() -> u32 { bad() }").unwrap();
-    let fixed = compiler.execute_semantic(.check_cmd, req).unwrap();
-    std.panic.assert_eq(fixed.exit_code, 0i32);
+    let counts = [1u16, 4u16];
+    for i in 0usize..counts.len() {
+        var opts = requests.SessionOptions.default_options();
+        opts.jobs = counts[i].*;
+        var compiler = engine.DriverEngine<>.new(opts);
+        compiler.set_overlay(req.path, source).unwrap();
+        let failed = compiler.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(failed.exit_code, 1i32);
+        std.panic.assert_eq(failed.diagnostics.len(), 3usize);
+        std.panic.assert_eq(failed.diagnostics[0usize].code.number.*, 7306u16);
+        std.panic.assert_eq(failed.diagnostics[1usize].code.number.*, 2202u16);
+        std.panic.assert_eq(failed.diagnostics[2usize].code.number.*, 7304u16);
+        compiler
+            .set_overlay(req.path, "fn bad() -> u32 { 1u32 } pub fn depends() -> u32 { bad() }")
+            .unwrap();
+        let fixed = compiler.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(fixed.exit_code, 0i32);
+    }
 }
