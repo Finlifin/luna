@@ -29,6 +29,7 @@ use silver_gui.{Animator, BindingSet, MountableView, SilverApp, SvgIcon, Theme, 
 
 mod glass;
 mod rows;
+mod project;
 mod rules;
 
 const BG: u32 = 0x151516u32;
@@ -112,17 +113,25 @@ pub struct Lab {
     origin: Vec2,
     sport: glass.Sport,
     rules: rules.Rules,
+    project: project.Project,
     suppress: bool = false,
 }
 
 impl Lab {
     pub fn new(icons: Icons, page: usize) -> Self {
-        Lab { icons: icons, page: page, rules: rules.Rules.new(), origin: Vec2.new(0.0f32, 0.0f32), sport: glass.Sport {} }
+        Lab {
+            icons: icons,
+            page: page,
+            rules: rules.Rules.new(),
+            project: project.Project.new(),
+            origin: Vec2.new(0.0f32, 0.0f32),
+            sport: glass.Sport {},
+        }
     }
 
     fn bar(*self) -> #[theme_ctx] UiNode {
-        let names = ["Rules", "Strike analysis"];
-        let ids = [0usize, 2usize];
+        let names = ["Rules", "Project", "Strike analysis"];
+        let ids = [0usize, 1usize, 2usize];
         var tabs = UiChildren.new();
         for i in 0usize..names.len() {
             let on = self.page.* == ids[i].*;
@@ -150,6 +159,8 @@ impl Lab {
         if id == 1u32 {
             if self.page.* == 0usize {
                 self.rules.* = rules.Rules.new();
+            } else if self.page.* == 1usize {
+                self.project.* = project.Project.new();
             } else {
                 self.sport.* = glass.Sport {}
             }
@@ -158,6 +169,8 @@ impl Lab {
         } else {
             if self.page.* == 0usize {
                 self.rules.action(id, self.origin.*);
+            } else if self.page.* == 1usize {
+                self.project.action(id);
             } else {
                 self.sport.action(id);
             }
@@ -171,18 +184,72 @@ impl Animator for Lab {
 
 impl MountableView<usize, u32> for Lab {
     fn compose(*self, scope: *Scope) -> #[theme_ctx] UiNode {
-        let body = if self.page.* == 0usize { self.rules.view(self.icons.*)# } else { self.sport.view(self.icons.*)# }
+        let body = if self.page.* == 0usize {
+            self.rules.view(self.icons.*)#
+        } else if self.page.* == 1usize {
+            self.project.view(self.icons.*)#
+        } else {
+            self.sport.view(self.icons.*)#
+        }
         let root = vbox { width: 1040px, height: 760px, bg: linear_rgb(BG), self.bar()#, body }
-        if self.page.* == 0usize { self.rules.popup(root)# } else { root }
+        if self.page.* == 0usize {
+            self.rules.popup(root)#
+        } else if self.page.* == 1usize {
+            self.project.popup(root)#
+        } else {
+            root
+        }
     }
 
     fn tick(*self, dt: f32) -> bool = false;
 
     fn receive(*self, event: WidgetEvent, win: *DesktopWindow, s: *Scope) -> bool {
+        if self.page.* == 1usize and self.project.editing.* {
+            if event matches .desktop_key(.escape, _) {
+                self.project.editing.* = false;
+                s.refresh();
+                return true;
+            }
+            if event matches .desktop_key(.enter, _) {
+                s.refresh();
+                self.project.action(305u32);
+                return true;
+            }
+            if
+                event
+                    matches .desktop_key(_, _)
+                    or .commit_text
+                    or .text_char(_)
+                    or .caret_at(_, _)
+                    or .preedit(_, _)
+                    or .delete_surrounding(_, _)
+                    or .clipboard_ready(_, _)
+            {
+                s.refresh();
+                let _ = self.project.edit.input(event, win);
+                return true;
+            }
+        }
         event match {
+            .context_menu(id, p) if self.page.* == 1usize => {
+                if id.unwrap_or(0u32) >= 1000u32 {
+                    self.project.active.* = ((id.unwrap() - 1000u32) / 32u32).as(usize);
+                    self.project.editing.* = false;
+                    self.project.menu.* = p;
+                    s.refresh();
+                }
+            },
+            .wheel(n) if self.page.* == 1usize => {
+                self.project.rows.scroll(n, self.project.tree.visible().len());
+                s.refresh();
+            },
             .press_tag(id) => {
                 self.held.* = id.unwrap_or(0u32);
                 self.suppress.* = false;
+                if self.project.rows.dragging.* {
+                    self.project.rows.clear();
+                    s.refresh();
+                }
                 if self.rules.rows.dragging.* {
                     self.rules.rows.clear();
                     s.refresh();
@@ -197,8 +264,19 @@ impl MountableView<usize, u32> for Lab {
                 if id % 32u32 == 0u32 {
                     let done = event matches .pointer_up(_);
                     let key = (id / 32u32).as(usize);
-                    let changed = self.rules.rows.motion(self.rules.tree, key, p, self.origin.*, done);
+                    let changed = if self.page.* == 1usize {
+                        self.project.rows.motion(self.project.tree, key, p, self.origin.*, done)
+                    } else {
+                        self.rules.rows.motion(self.rules.tree, key, p, self.origin.*, done)
+                    }
                     if changed {
+                        if done {
+                            if self.page.* == 1usize {
+                                self.project.rows.reveal(self.project.tree, key);
+                            } else {
+                                self.rules.rows.reveal(self.rules.tree, key);
+                            }
+                        }
                         self.suppress.* = true;
                         s.refresh();
                     }

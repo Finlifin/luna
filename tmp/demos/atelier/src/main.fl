@@ -24,15 +24,18 @@ pub fn main() -> i32 {
             trace = true;
         } else if arg == "--rules" {
             page = 0usize;
+        } else if arg == "--tree" {
+            page = 1usize;
         } else if arg == "--glass" {
             page = 2usize;
         } else {
             return 2i32;
         }
     }
-    let win = DesktopWindow.open("Silver Atelier", 1040u32, 760u32)! {
+    var win = DesktopWindow.open("Silver Atelier", 1040u32, 760u32)! {
         _ => return 3i32,
     }
+    win.accept_text(true);
     let cfg = window_config { title: "Silver Atelier", width: 1040u32, height: 760u32, target_hz: 120u32 }
     var app = SilverApp.new_wgpu_fallback(cfg, demo_controls.theme().with_colors(demo_controls.scheme(.accent = .custom(0xAECEB7u32))))! {
         _ => return 4i32,
