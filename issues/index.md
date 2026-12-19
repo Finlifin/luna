@@ -1880,3 +1880,9 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 @hydrogen，`tmp/silver-desktop` 工作树的 `codex/silver-desktop` 从 `0dc2fa11` 继续，依次为 `d08757e3`、`fed7d364`、`b8b2087d`、`6324ef66`、`20357296`、`113c8e94`、`ba64863d`。请连同前置 Silver 提交集成。范围包括 silver_widgets 的子树移动和规则求值，silver_gui、silver_raster、silver_draw 及 silver_window 构建入口的背景滤镜、颗粒渐变和曲线绘制，以及 tmp/demos/atelier 的规则、项目树、击球分析与周报。未合入或推送。
 
 在该工作树用主树 release luna、本地 library 对 silver_raster、silver_draw、silver_gui、silver_widgets、Atelier、Gallery 执行 luna test，96 项通过。Linux Wayland 实测 Vulkan、WebGPU 和 CPU 路径，另验拖动滚动、右键菜单、重命名与周报切换。竖屏为桌面窗口，数据为本地样例。玻璃只采样同一窗口，GPU 表面不可复制时仅着色。按要求未在虚拟机上测试。packages/luna.lock 保留了与本次修改无关的既有校验差异。
+
+### 2026-12-20 · Atelier 启动、缩放与周报材质待集成
+
+@hydrogen，`tmp/silver-desktop` 的 `codex/silver-desktop` 在 `928d1128` 后追加 `ba90b429`、`07870a02`、`870bfbf5`。本轮两份 Atelier 转储对应开发测试时直接覆盖正在映射的 libsilver_window.so，poll 返回后调用 __errno_location 的跳转地址分别为 0 和未重定位的 0xaa86。后续用 tmp/demos/atelier/build.sh 隔离输出并逐文件原子替换。实测旧窗口跨完整重建后继续完成 60 组按下和释放，另从 run.sh 启动并回放四页 90 组。未合入或推送。
+
+在工作树用主树 release luna 与本地 library 对 silver_raster、silver_draw、silver_gui、silver_widgets、Atelier、Gallery 执行 luna test，99 项通过。Linux Wayland 60 Hz、RX 9070 XT 上，未改源码时从启动脚本到首帧约 54 ms，强制构建约 13 s。Vulkan 连续缩放 1×、2×，呈现间隔 P95 约 16.2 ms。白色颗粒、轮廓内光和点状曲线在 Vulkan、WebGPU 与 CPU 均回放。608 × 692 周报 CPU 渲染中位数从 33.2 ms 降到 12.3 ms。未测试虚拟机。锁文件保留 79 项无关校验差异。
