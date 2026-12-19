@@ -54,7 +54,7 @@ impl Grid {
     }
 
     -- Stable order for flood fills and deterministic routing tie breaks.
-    pub fn neighbors(self, cell: Cell, visit: %c fn(Cell)) where c: Type.vars.Closure {
+    pub fn neighbors(self, cell: Cell, visit: %c fn(Cell)) where c: Type.vars.Closure, requires repeatable(visit) {
         return while self.index_of(cell).is_none();
         let x = cell.x;
         let y = cell.y;

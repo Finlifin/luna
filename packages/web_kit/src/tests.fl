@@ -112,8 +112,8 @@ test algebraic_effect_middleware_composition {
 
 -- ── Bench 2: <= 60-Line Business HTTP/JSON/SSE Gateway End-to-End Test ───────
 struct EchoPayload {
-    name: String,
-    count: u64,
+    pub name: String,
+    pub count: u64,
 }
 
 derive JsonEncode, JsonDecode for EchoPayload;

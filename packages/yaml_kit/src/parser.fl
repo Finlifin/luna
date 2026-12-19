@@ -350,7 +350,7 @@ where
         let b? = self.cursor.peek() else { return self.emit_node(YamlNode.null_val, 1usize); }
 
         let lead? = YamlInlineLeadByte.try_from(b) else {
-            let cow = self.cursor.read_plain_scalar<.A = A, .allocator = alloc>(min_indent, false, true)!;
+            let cow = self.cursor.read_plain_scalar<.A = A, .alloc = alloc>(min_indent, false, true)!;
             self.expect_end_of_line_or_comment()!;
             return self.emit_plain_scalar_node(cow);
         }
@@ -373,16 +373,16 @@ where
                 id
             },
             .pipe or .gt => {
-                let cow = self.cursor.read_block_scalar<.A = A, .allocator = alloc>(parent_indent, is_root)!;
+                let cow = self.cursor.read_block_scalar<.A = A, .alloc = alloc>(parent_indent, is_root)!;
                 self.emit_cow_str_node(cow)
             },
             .squote => {
-                let cow = self.cursor.read_single_quoted<.A = A, .allocator = alloc>()!;
+                let cow = self.cursor.read_single_quoted<.A = A, .alloc = alloc>()!;
                 self.expect_end_of_line_or_comment()!;
                 self.emit_cow_str_node(cow)
             },
             .dquote => {
-                let cow = self.cursor.read_double_quoted<.A = A, .allocator = alloc>()!;
+                let cow = self.cursor.read_double_quoted<.A = A, .alloc = alloc>()!;
                 self.expect_end_of_line_or_comment()!;
                 self.emit_cow_str_node(cow)
             },
@@ -497,15 +497,15 @@ where
         let b? = self.cursor.peek() else { return error YamlErr.UnexpectedEof; }
         when {
             b == YamlByte.squote.as(u8) => {
-                let cow = self.cursor.read_single_quoted<.A = A, .allocator = alloc>()!;
+                let cow = self.cursor.read_single_quoted<.A = A, .alloc = alloc>()!;
                 ParsedKey<A, alloc> { text: cow, is_plain: false }
             },
             b == YamlByte.dquote.as(u8) => {
-                let cow = self.cursor.read_double_quoted<.A = A, .allocator = alloc>()!;
+                let cow = self.cursor.read_double_quoted<.A = A, .alloc = alloc>()!;
                 ParsedKey<A, alloc> { text: cow, is_plain: false }
             },
             else => {
-                let cow = self.cursor.read_plain_scalar<.A = A, .allocator = alloc>(0usize, in_flow, false)!;
+                let cow = self.cursor.read_plain_scalar<.A = A, .alloc = alloc>(0usize, in_flow, false)!;
                 ParsedKey<A, alloc> { text: cow, is_plain: true }
             },
         }
@@ -677,7 +677,7 @@ where
         let b? = self.cursor.peek() else { return error YamlErr.UnterminatedFlow; }
 
         let lead? = YamlFlowLeadByte.try_from(b) else {
-            let cow = self.cursor.read_plain_scalar<.A = A, .allocator = alloc>(0usize, true, true)!;
+            let cow = self.cursor.read_plain_scalar<.A = A, .alloc = alloc>(0usize, true, true)!;
             return self.emit_plain_scalar_node(cow);
         }
 
@@ -687,11 +687,11 @@ where
             .lbracket => self.parse_flow_seq(depth),
             .lbrace => self.parse_flow_map(depth),
             .squote => {
-                let cow = self.cursor.read_single_quoted<.A = A, .allocator = alloc>()!;
+                let cow = self.cursor.read_single_quoted<.A = A, .alloc = alloc>()!;
                 self.emit_cow_str_node(cow)
             },
             .dquote => {
-                let cow = self.cursor.read_double_quoted<.A = A, .allocator = alloc>()!;
+                let cow = self.cursor.read_double_quoted<.A = A, .alloc = alloc>()!;
                 self.emit_cow_str_node(cow)
             },
             .rbracket or .rbrace or .comma => error YamlErr.UnexpectedToken,

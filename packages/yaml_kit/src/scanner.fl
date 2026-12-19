@@ -477,12 +477,12 @@ impl YamlCursor {
                 if self.peek_is(YamlByte.squote.as(u8)) {
                     -- Escaped `''`: switch to owned slow path
                     self.pos.* = end;
-                    return self.read_single_quoted_slow<.A = A, .allocator = alloc>(start);
+                    return self.read_single_quoted_slow<.A = A, .alloc = alloc>(start);
                 }
-                return self.borrow_cow_str<.A = A, .allocator = alloc>(start, end);
+                return self.borrow_cow_str<.A = A, .alloc = alloc>(start, end);
             }
             if is_line_break(b) {
-                return self.read_single_quoted_slow<.A = A, .allocator = alloc>(start);
+                return self.read_single_quoted_slow<.A = A, .alloc = alloc>(start);
             }
             self.advance(1usize);
         }
@@ -570,10 +570,10 @@ impl YamlCursor {
             if b == YamlByte.dquote.as(u8) {
                 let end = self.pos.*;
                 self.advance(1usize);
-                return self.borrow_cow_str<.A = A, .allocator = alloc>(start, end);
+                return self.borrow_cow_str<.A = A, .alloc = alloc>(start, end);
             }
             if b == YamlByte.backslash.as(u8) or is_line_break(b) {
-                return self.read_double_quoted_slow<.A = A, .allocator = alloc>(start);
+                return self.read_double_quoted_slow<.A = A, .alloc = alloc>(start);
             }
             self.advance(1usize);
         }
@@ -1019,19 +1019,19 @@ impl YamlCursor {
         let first_end = self.scan_plain_line_end(in_flow);
 
         -- Fast path: single-line plain scalar (zero allocation, zero copy!)
-        return self.borrow_cow_str<.A = A, .allocator = alloc>(start, first_end) while not allow_multiline;
-        let next_b? = self.peek() else { return self.borrow_cow_str<.A = A, .allocator = alloc>(start, first_end); }
+        return self.borrow_cow_str<.A = A, .alloc = alloc>(start, first_end) while not allow_multiline;
+        let next_b? = self.peek() else { return self.borrow_cow_str<.A = A, .alloc = alloc>(start, first_end); }
         if not is_line_break(next_b) {
-            return self.borrow_cow_str<.A = A, .allocator = alloc>(start, first_end);
+            return self.borrow_cow_str<.A = A, .alloc = alloc>(start, first_end);
         }
 
         -- Check if a valid continuation line follows; if not, stay zero-copy!
         let after_first = self.pos.*;
         let has_cont = self.peek_has_plain_continuation(min_indent, in_flow)!;
         self.pos.* = after_first;
-        return self.borrow_cow_str<.A = A, .allocator = alloc>(start, first_end) while not has_cont;
+        return self.borrow_cow_str<.A = A, .alloc = alloc>(start, first_end) while not has_cont;
 
-        self.read_plain_multiline_slow<.A = A, .allocator = alloc>(start, first_end, min_indent, in_flow)
+        self.read_plain_multiline_slow<.A = A, .alloc = alloc>(start, first_end, min_indent, in_flow)
     }
 
     fn peek_has_plain_continuation(*self, min_indent: usize, in_flow: bool) -> !YamlErr bool {

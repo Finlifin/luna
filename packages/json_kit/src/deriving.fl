@@ -709,7 +709,7 @@ where
             and verification.read(.heap)
             and verification.write(.heap)
             and connect(value'cell, slot)
-            and kill(slot.value.*)
+            and kill(slot.value.*'cell)
             and kill(.heap)
             and system(),
 {
@@ -722,7 +722,7 @@ pub fn take_decode_slot(slot: *DecodeSlot<T>) -> !DeserializeErr T
 where
     T: Type,
     requires T :- JsonDecode,
-    outcomes modify(slot) and verification.read(.heap) and verification.write(.heap) and kill(slot.value.*) and kill(.heap) and system(),
+    outcomes modify(slot) and verification.read(.heap) and verification.write(.heap) and kill(slot.value.*'cell) and kill(.heap) and system(),
 {
     return T.default_when_missing() while not slot.present.*;
     slot.present.* = false;

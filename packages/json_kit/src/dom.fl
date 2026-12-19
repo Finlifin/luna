@@ -7023,7 +7023,7 @@ where
         self.unescape_slab.len()
     }
 
-    fn resolve_span(*self, start: usize, tagged_len: u32) -> &self.unescape_slab.buffer() ?str {
+    fn resolve_span(*self, start: usize, tagged_len: u32) -> &(self.unescape_slab.buffer(), self.input_base) ?str {
         let is_slab = builtin.math.bit_and(tagged_len, BORROWED_SLAB_BIT) != 0u32;
         let len = builtin.math.bit_and(tagged_len, BORROWED_LEN_MASK).as(usize);
         return "" while len == 0usize;
@@ -7077,7 +7077,7 @@ where
         }
     }
 
-    pub fn as_str(*self, id: JsonNodeId) -> &self.unescape_slab.buffer() ?str {
+    pub fn as_str(*self, id: JsonNodeId) -> &(self.unescape_slab.buffer(), self.input_base) ?str {
         let cn? = self.nodes.get(id.index()) else { return null; }
         return null while cn.tag != TAG_STRING;
         let start = cn.payload.as(usize);
@@ -7120,7 +7120,7 @@ where
         }
     }
 
-    pub fn object_entry_key(*self, id: JsonNodeId, index: usize) -> &self.unescape_slab.buffer() ?str {
+    pub fn object_entry_key(*self, id: JsonNodeId, index: usize) -> &(self.unescape_slab.buffer(), self.input_base) ?str {
         let cn? = self.nodes.get(id.index()) else { return null; }
         return null while not is_tag_object(cn.tag) or index >= cn.aux.as(usize);
         let entry? = self.object_entries.get(cn.payload.as(usize).wrapping_add(index)) else { return null; }

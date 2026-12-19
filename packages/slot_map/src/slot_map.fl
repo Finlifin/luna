@@ -329,6 +329,7 @@ where
     pub fn for_each_ref(*self, f: %c fn(SlotKey, *V))
     where
         c: Type.vars.Closure,
+        requires repeatable(f),
         outcomes modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         for i in 0usize..self.len() {

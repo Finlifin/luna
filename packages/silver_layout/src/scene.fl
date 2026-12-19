@@ -102,19 +102,19 @@ impl NodeDirtyFlags {
 
 -- ── SoA Node Row (stored column-wise in `soa_kit.SoaVec`) ────────────────────
 pub struct LayoutNodeRow {
-    parent: ?NodeId,
-    first_child: ?NodeId,
-    last_child: ?NodeId,
-    next_sibling: ?NodeId,
-    child_count: u32,
-    flags: NodeFlags,
-    dirty: NodeDirtyFlags,
-    style: LayoutStyle,
-    intrinsic: Size,
-    computed: Rect,
-    cached_avail: Size,
-    cached_measured: Size,
-    has_measure_cache: bool,
+    pub parent: ?NodeId,
+    pub first_child: ?NodeId,
+    pub last_child: ?NodeId,
+    pub next_sibling: ?NodeId,
+    pub child_count: u32,
+    pub flags: NodeFlags,
+    pub dirty: NodeDirtyFlags,
+    pub style: LayoutStyle,
+    pub intrinsic: Size,
+    pub computed: Rect,
+    pub cached_avail: Size,
+    pub cached_measured: Size,
+    pub has_measure_cache: bool,
 }
 
 derive Clone, Copy, SoaRecord for LayoutNodeRow;

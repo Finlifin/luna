@@ -180,6 +180,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    outcomes modify(out) and kill(out.buffer()) and read(.external) and write(.external) and kill(.external) and system(),
 {
     let cn = reg.counters.len();
     for ci in 0usize..cn {

@@ -467,7 +467,7 @@ impl UiChildren {
         }
     }
 
-    pub fn from_fn(count: usize, build: %c fn(usize) -> UiNode) -> Self where c: Type.vars.Closure {
+    pub fn from_fn(count: usize, build: %c fn(usize) -> UiNode) -> Self where c: Type.vars.Closure, requires repeatable(build) {
         var items = Vec<UiNode>.with_capacity(count);
         for index in 0usize..count {
             items.push(build(index));
@@ -491,7 +491,7 @@ pub fn each(
     count: usize,
     key: %k fn(usize) -> u64,
     build: %c fn(usize) -> #[theme_ctx] UiNode,
-) -> #[theme_ctx] UiChildren where k: Type.vars.Closure, c: Type.vars.Closure {
+) -> #[theme_ctx] UiChildren where k: Type.vars.Closure, c: Type.vars.Closure, requires repeatable(key), requires repeatable(build) {
     var items = Vec<UiNode>.with_capacity(count);
     for i in 0usize..count {
         let id = key(i);
@@ -502,7 +502,7 @@ pub fn each(
     UiChildren { items: items }
 }
 
-pub fn repeat(count: usize, build: %c fn(usize) -> #[theme_ctx] UiNode) -> #[theme_ctx] UiChildren where c: Type.vars.Closure {
+pub fn repeat(count: usize, build: %c fn(usize) -> #[theme_ctx] UiNode) -> #[theme_ctx] UiChildren where c: Type.vars.Closure, requires repeatable(build) {
     var items = Vec<UiNode>.with_capacity(count);
     for index in 0usize..count {
         items.push(build(index)#);
