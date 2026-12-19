@@ -32,7 +32,13 @@ derive Copy, Clone for Alternatives;
 
 impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn pattern_slot(*self, name: SymId, subject: TypeRef) -> !ElabErr LocalIdx {
-        let scope? = self.alternatives.* else { return self.declare(name, subject, false, false); }
+        let scope? = self.alternatives.* else {
+            let slot = self.declare(name, subject, false, false)!;
+            if self.observing_pattern.* {
+                self.observed_slots.push(slot);
+            }
+            return slot;
+        }
         let u = self.unit.*;
 
         for i in scope.start..scope.end {
@@ -1082,7 +1088,34 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     }
 
     fn match_node(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
-        let value = self.check(self.child(n, 0usize)!, null, .deliver_value = true)!;
+        let source = self.child(n, 0usize)!;
+
+        -- A specification producing a memory view observes a place. Its
+        -- payload bindings denote subplaces, never new owned values.
+        let observing =
+            tag == .match_expr
+                and self.kind(source) == .deref
+                and want == ty(TermId.ty_memory_view)
+                and self.in_spec_context();
+        let value = if observing {
+            self.check_place(source)!
+        } else {
+            self.check(source, null, .deliver_value = true)!
+        }
+        let mark = self.observed_slots.len();
+        let result = self.match_arms(n, tag, want, value, observing);
+        self.observed_slots.truncate(mark);
+        result
+    }
+
+    fn match_arms(
+        *self,
+        n: HirNode,
+        tag: HirExprTag,
+        want: ?TypeRef,
+        value: ExprId,
+        observing: bool,
+    ) -> !ElabErr ExprId {
         let subject = self.value_type(value);
         let shape = self.value_operand(subject).ok_or(ElabErr.InvalidType)!;
         return error ElabErr.TypeMismatch while tag == .opt_handle
@@ -1108,7 +1141,12 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         var result = want;
         for i in 1usize..n.children.len_usize() {
             let arm = self.node(self.child(n, i)!);
-            let p = self.pattern(self.child(arm, 0usize)!, subject, domains.ref)!;
+            let pattern_id = self.child(arm, 0usize)!;
+            let previous = self.observing_pattern.*;
+            self.observing_pattern.* = observing;
+            let checked = self.pattern(pattern_id, subject, domains.ref);
+            self.observing_pattern.* = previous;
+            let p = checked!;
             let body = self.check(self.child(arm, 1usize)!, result)!;
             let t = self.value_type(body);
 
@@ -1355,4 +1393,40 @@ test matching_borrowed_optionals_keeps_the_address_of_the_payload {
     std.panic.assert(expr_tests.program(double, code.ref) matches error ElabErr.InvalidPattern);
     let no = "fn run(x:?u32) -> u32 { x match { n? => n.*, null => 0, } }";
     std.panic.assert(expr_tests.program(no, code.ref) matches error _);
+}
+
+test observing_a_match_for_a_view_does_not_grant_payload_ownership {
+    var code = 0u16;
+    let definitions = "struct Resource { x:u32, } enum ValueErr { Lost, } ";
+    let safe =
+        "spec fn view(p:*(!ValueErr Resource)) -> MemoryView { "
+        "p.* match { value! => value.ref'refcell, error err => err.ref'refcell, } }";
+    let consume =
+        "spec fn sink(v:Resource) -> MemoryView { v'cell } "
+        "spec fn view(p:*(!ValueErr Resource)) -> MemoryView { "
+        "p.* match { value! => sink(value), error err => err.ref'refcell, } }";
+    let take =
+        "fn take(p:*(!ValueErr Resource)) -> Resource { "
+        "p.* match { value! => value, error err => Resource { x:0u32 }, } }";
+
+    let _ =
+        expr_tests
+            .program(
+                std.fmt.format("{}{}", definitions, safe).as_str(),
+                code.ref,
+                .builtin_protocols = true,
+            )
+            .unwrap();
+    let invalid = [consume, take];
+    for i in 0usize..invalid.as_slice().len() {
+        let result =
+            expr_tests
+                .program(
+                    std.fmt.format("{}{}", definitions, invalid[i].*).as_str(),
+                    code.ref,
+                    .builtin_protocols = true,
+                );
+        std.panic.assert(result matches error ElabErr.InvalidExpression);
+        std.panic.assert_eq(code, luna_base.diag_codes.E2225.number);
+    }
 }

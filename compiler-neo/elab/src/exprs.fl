@@ -67,6 +67,8 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     observed_types: Vec<TermId> = Vec<TermId>.new(),
     classifiers: Vec<receiver_cases.Definition> = Vec<receiver_cases.Definition>.new(),
     checking_contract: bool = false,
+    observing_pattern: bool = false,
+    observed_slots: Vec<LocalIdx> = Vec<LocalIdx>.new(),
     spec_call: ?spec_views.Invocation = null,
     spec_depth: u32 = 0u32,
     in_ensures: bool = false,
@@ -228,6 +230,18 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         if self.local(name) is slot? do {
+            if self.observed_slots.as_slice().contains(slot.ref) {
+                let t = self.unit.*.body.body.locals_slice()[slot.index()].ty.*;
+                let capture =
+                    not self.frames.is_empty()
+                        and slot.index() < self.frames.get_ref(self.frames.len() - 1usize).unwrap().base.*;
+                return error self
+                    .reject(
+                        .InvalidExpression,
+                        luna_base.diag_codes.E2225,
+                        "cannot move a non-`Copy` payload from an observed place",
+                    ) while (capture or self.place_site.* != id) and self.needs_move(t);
+            }
             let bindings = self.unit.*.static_formals.as_slice();
             for i in 0usize..bindings.len() {
                 let (param, value) = bindings[i].*;
