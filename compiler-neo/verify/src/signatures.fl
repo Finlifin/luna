@@ -33,31 +33,29 @@ fn term(pool: *SemanticPool<>, id: TermId, index: usize) -> !VerifyErr TermId {
     item
 }
 
-fn return_root(pool: *SemanticPool<>, path: TermId) -> !VerifyErr ?Place {
-    var current = path;
-    var depth = 0u32;
-    var fields = 0u64;
-    var indirect = 0u32;
-    for _ in 0usize..128usize {
-        let tag = pool.tag_of(current);
-        if (tag matches .bound or .bound_large) {
-            let (_, index, _) = pool.bound_parts(current);
-            return Place { root: .param, ordinal: index, depth: depth, path: fields, indirect: indirect }
-        }
-        return null while tag != RawTermTag.runtime_field;
-        let ordinal = pool.extra_word(current, 1usize).ok_or(VerifyErr.CfgMalformed)!;
-        return error VerifyErr.CfgMalformed while depth >= Place.MAX_DEPTH;
-        if ordinal >= u32.MAX - 1u32 {
-            indirect += 1u32.wrapping_shl(depth);
-            fields += (u32.MAX - ordinal).as(u64).wrapping_shl(depth * 8u32);
-        } else {
-            return error VerifyErr.CfgMalformed while ordinal > 255u32;
-            fields += ordinal.as(u64).wrapping_shl(depth * 8u32);
-        }
-        depth += 1u32;
-        current = term(pool, current, 0usize)!;
+-- Decode the leaf first. At the root the final depth is known, so
+-- unwinding uses the same width for every ordinal as Place.project.
+fn return_root(pool: *SemanticPool<>, path: TermId, .offset: u32 = 0u32) -> !VerifyErr ?Place {
+    let tag = pool.tag_of(path);
+    if tag matches .bound or .bound_large {
+        let (_, index, _) = pool.bound_parts(path);
+        return Place { root: .param, ordinal: index, depth: offset }
     }
-    error VerifyErr.CfgMalformed
+    return null while tag != RawTermTag.runtime_field;
+    return error VerifyErr.CfgMalformed while offset >= Place.MAX_DEPTH;
+    let ordinal = pool.extra_word(path, 1usize).ok_or(VerifyErr.CfgMalformed)!;
+    let parent = term(pool, path, 0usize)!;
+    let root? = return_root(pool, parent, .offset = offset + 1u32)! else { return null; }
+    var value = root;
+    let indirect = ordinal >= u32.MAX - 1u32;
+    let index = if indirect { u32.MAX - ordinal } else { ordinal }
+    let width = Place.stride(value.depth);
+    return error VerifyErr.CfgMalformed while index.wrapping_shr(width) != 0u32;
+    value.path += index.as(u64).wrapping_shl(offset * width);
+    if indirect {
+        value.indirect += 1u32.wrapping_shl(offset);
+    }
+    value
 }
 
 -- The argument prefix and the enclosing arm selectors use the same
@@ -620,6 +618,34 @@ test result_dereference_is_distinct_from_field_zero_in_frozen_facts {
     var encoded = Vec<u32>.new();
     a.encode(encoded.ref);
     std.panic.assert_eq(Place.decode(encoded.as_slice(), 0usize), a);
+}
+
+test result_paths_use_the_same_slot_width_as_summary_places {
+    var pool = SemanticPool<>.new();
+    let p = pool.ref;
+    let arg = p.try_bound(0u32, 0u32, 2u32).unwrap();
+    var term_id = arg;
+    var place = Place { root: .param, ordinal: 0u32 }
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+    for i in 0u32..15u32 {
+        let index = if i == 9u32 { u32.MAX } else { i }
+        term_id = p.intern(RawTermTag.runtime_field, 0u32, [term_id.raw_u32(), index].as_slice());
+        place = if index == u32.MAX {
+            place.pointee(site).unwrap()
+        } else {
+            place.project(index, site).unwrap()
+        }
+        std.panic.assert_eq(return_root(p, term_id).unwrap().unwrap(), place);
+    }
+    let extra = p.intern(RawTermTag.runtime_field, 0u32, [term_id.raw_u32(), 0u32].as_slice());
+    std.panic.assert(return_root(p, extra) matches error VerifyErr.CfgMalformed);
+
+    -- A high field number cannot fit after narrowing a deep path.
+    term_id = p.intern(RawTermTag.runtime_field, 0u32, [arg.raw_u32(), 128u32].as_slice());
+    for _ in 0usize..8usize {
+        term_id = p.intern(RawTermTag.runtime_field, 0u32, [term_id.raw_u32(), 0u32].as_slice());
+    }
+    std.panic.assert(return_root(p, term_id) matches error VerifyErr.CfgMalformed);
 }
 
 -- Only by-value storage can carry the opaque environment back out.
