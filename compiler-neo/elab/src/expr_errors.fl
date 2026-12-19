@@ -470,7 +470,11 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         let result? = required else { return error ElabErr.TypeMismatch; }
-        return error ElabErr.TypeMismatch while not self.accepts_member(result, err);
+
+        -- A constructed error and a propagated label require the same
+        -- membership proof. An open recipe alone cannot grant a label.
+        return error ElabErr.TypeMismatch while not self.accepts_member(result, err)
+            and not (self.guarantees_member(result, err)!);
         self.emit(n, RawOp.error_convert, pack_sub(1u8, value.raw_u32()), result)
     }
 
@@ -1023,6 +1027,40 @@ test source_row_checks_only_proven_quote_branches {
         [
             "fn run() -> !OtherErr u32 { next<different.ref>()! }",
             "fn run() -> !OtherErr u32 where quote x:lift *u32 { next<x>()! }",
+        ];
+    for i in 0usize..bad.as_slice().len() {
+        let result =
+            expr_tests
+                .program(
+                    std.fmt.format("{}{}", defs, bad[i].*).as_str(),
+                    code.ref,
+                    .builtin_protocols = true,
+                );
+        std.panic.assert(result matches error ElabErr.TypeMismatch);
+    }
+}
+
+test constructing_an_error_requires_a_proven_member_of_the_active_row {
+    var code = 0u16;
+    let defs =
+        "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "enum RetryErr { Busy, } static special:u32 = 1u32; "
+        "struct Key where quote value:lift Type.vars.Any {} "
+        "pure comptime fn choices(quote a:lift Type.vars.Any) -> Group<Type> { "
+        "if Key<a> == Key<special.ref> { [] } else { [RetryErr] } } "
+        "fn run() -> !choices(a) u32 where quote a:lift *u32, quote b:lift *u32 { ";
+    let good = "inline if Key<a> == Key<special.ref> { 0u32 } else { error RetryErr.Busy } }";
+    let body =
+        expr_tests
+            .program(std.fmt.format("{}{}", defs, good).as_str(), code.ref, .builtin_protocols = true)
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.error_convert));
+
+    let bad =
+        [
+            "inline if Key<a> == Key<special.ref> { error RetryErr.Busy } else { 0u32 } }",
+            "inline if Key<b> == Key<special.ref> { 0u32 } else { error RetryErr.Busy } }",
+            "error RetryErr.Busy }",
         ];
     for i in 0usize..bad.as_slice().len() {
         let result =
