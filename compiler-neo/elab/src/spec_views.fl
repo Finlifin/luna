@@ -516,6 +516,44 @@ fn inherited_view(
     binder.member(implementation, declaration.name).unwrap_or(view)
 }
 
+-- A decision can project a different payload in each arm. Interpret the
+-- typed match plan instead of encoding a single symbolic projection.
+pub fn view_decision(
+    pt: *luna_fcu.PerThread<fc>,
+    input: UnitInput,
+    unit: *unit_elab.UnitElab<>,
+) -> ?ExprId where quote fc: *Fcu {
+    let decl = unit.owner.*;
+    let owner = input.owner(decl)?;
+    return null while not owner.modifiers.is_spec;
+    let root = single_expression(input, owner.body?)?;
+    let .expr(e)? = input.hir.element(root) else { return null; }
+    return null while input.hir.expr_tag(e) != .match_expr;
+    let sig = sigs.function_core(fc, fc.decls.signature(decl)?.term())?;
+    return null while fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32();
+
+    sigs.bind_parameters<fc>(input, unit)! {
+        _ => return null,
+    }
+    var state = Expressions<
+        fc,
+        exprs.RuntimeOwner> {
+        pt: pt,
+        input: input,
+        unit: unit,
+        returns: unit.result.*,
+        site: root,
+        frames: Vec<closures.Frame>.new(),
+    }
+    state.checking_contract = true;
+    state.spec_depth = 1u32;
+    let checked = state.ref.check(root, ty(TermId.ty_memory_view))! {
+        _ => return null,
+    }
+    return null while not state.issues.is_empty();
+    checked
+}
+
 pub fn transparent_view_roots(
     pt: *luna_fcu.PerThread<fc>,
     input: UnitInput,

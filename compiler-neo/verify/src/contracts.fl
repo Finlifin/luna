@@ -206,6 +206,28 @@ fn views(
     }
 }
 
+-- Return paths and effect bounds must agree on tag and payload ordinals.
+-- If any arm is opaque, do not publish a subset as the full footprint.
+pub fn append_view_decision(
+    pool: *luna_pool.SemanticPool<>,
+    body: *BodyIr<>,
+    root: ExprId,
+    words: *Vec<u32>,
+) -> !VerifyErr void {
+    var complete = Vec<Place>.new();
+    views(pool, body, root, complete.ref, 0u32)! {
+        .CfgMalformed => return,
+        err => return error err,
+    }
+    for i in 0usize..complete.len() {
+        return while complete.get(i).unwrap().root != .param;
+    }
+    for i in 0usize..complete.len() {
+        let path = Fact { action: .returned, place: complete.get(i).unwrap() }
+        path.encode(words);
+    }
+}
+
 fn action(
     pool: ?*SemanticPool<>,
     body: *BodyIr<>,

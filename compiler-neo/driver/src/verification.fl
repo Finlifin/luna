@@ -148,6 +148,15 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
             luna_elab.inherited_view_roots(pt, input, id)
         }
 
+        if owner.modifiers.is_spec and paths.is_empty() {
+            var unit = UnitElab<>.new(id);
+            if luna_elab.view_decision(pt, input, unit.ref) is root? do {
+                luna_verify.append_view_decision(fc.pool, unit.ref.body.body, root, words.ref)! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+            }
+        }
+
         -- A symbolic union is one local proof. Never publish a proper
         -- subset as the portable footprint of the full declaration.
         for i in 0usize..paths.len() {

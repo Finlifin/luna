@@ -1534,3 +1534,29 @@ test repeated_wrapper_preserves_the_exact_immutable_closure_initializer {
     let ok = assemble(prefix, ", requires repeatable(g)", calls);
     repair(7402u16, bad.as_str(), ok.as_str());
 }
+
+test returning_a_variant_view_uses_the_same_payload_as_its_read_bound {
+    let api =
+        "enum Choice { first(*u32,*u32), second(*u32,*u32), } "
+        "spec fn source(c:Choice) -> MemoryView { c match { "
+        ".first(a,b) => a'refcell, .second(a,b) => b'refcell, } } "
+        "pub fn get(c:Choice) -> &source(c) *u32 { c match { .first(a,b) => ";
+    let end = ", .second(a,b) => b, } }";
+    let ok = assemble(api, "a", end);
+    let bad = assemble(api, "b", end);
+    repair(7304u16, bad.as_str(), ok.as_str());
+}
+
+test a_match_arm_may_forward_another_view_of_the_selected_field {
+    let api =
+        "struct Desc { data:*u32, other:*u32, } struct Item { desc:*Desc, } "
+        "enum Entry { a(Item), b(Item), } "
+        "impl Desc { pub spec fn storage(*self) -> MemoryView { self.data.*'refcell } } "
+        "impl Entry { pub spec fn storage(self) -> MemoryView { self match { "
+        ".a(x) => x.desc.storage(), .b(x) => x.desc.storage(), } } "
+        "pub fn get(self) -> &self.storage() *u32 { self match { .a(x) => x.desc.";
+    let end = ".*, .b(x) => x.desc.data.*, } } }";
+    let ok = assemble(api, "data", end);
+    let bad = assemble(api, "other", end);
+    repair(7304u16, bad.as_str(), ok.as_str());
+}

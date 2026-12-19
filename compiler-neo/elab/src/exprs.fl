@@ -512,7 +512,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .handler_use => self.handler_application(n, want)!,
             .call => {
                 let value = self.call_expression(n, want)!;
-                if self.spec_call.*.is_some() and self.value_type(value).core == TermId.ty_memory_view {
+                if self.spec_depth.* != 0u32 and self.value_type(value).core == TermId.ty_memory_view {
                     spec_views.referent(self, n, value)!
                 } else {
                     value
