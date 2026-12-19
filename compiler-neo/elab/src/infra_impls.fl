@@ -184,7 +184,7 @@ fn pure_expression(callee: *Binder, args: Slice<TypeRef>, n: usize) -> !ElabErr 
 -- An associated expression can supply an ordinary pure lambda. Its
 -- parameters introduce a new frame. Resolve a single tail expression
 -- symbolically before substituting the family arguments under that frame.
-fn lambda_result(b: *Binder, args: Slice<TypeRef>) -> ?TermId {
+fn lambda_result(b: *Binder, captures: Slice<TypeRef>, args: Slice<TypeRef>) -> ?TermId {
     let file = b.input.*;
     let h = file.hir;
     let annotation = b.expression(b.owner.node.*, 0usize)?;
@@ -198,7 +198,9 @@ fn lambda_result(b: *Binder, args: Slice<TypeRef>) -> ?TermId {
     let n = h.node(closure)?.children.len_usize();
     return null while n < args.len() + 1usize or n > args.len() + 2usize;
     let pool = b.fc.*.pool;
-    b.frames.* += 1u32;
+    if not args.is_empty() {
+        b.frames.* += 1u32;
+    }
     for i in 0usize..args.len() {
         let param = h.child(closure, i)?;
         let p = h.node(param)?;
@@ -216,23 +218,22 @@ fn lambda_result(b: *Binder, args: Slice<TypeRef>) -> ?TermId {
         tail = h.child(tail, 0usize)?;
     }
 
-    -- Only direct pure applications to formal parameters are eligible.
-    -- In particular this path must never invoke a nested comptime effect
-    -- or lose a dependency of a value captured by the implementation.
-    let .expr(call) = h.element(tail)? else { return null; }
-    return null while h.expr_tag(call) != .call;
-    let target = file.resolved(h.child(tail, 0usize)?)?;
-    let owner = file.for_decl(target)?.owner(target)?;
-    return null while owner.item_tag != .fn_def
-        or not owner.modifiers.is_pure
-        or not owner.modifiers.is_comptime;
-    for i in 1usize..h.node(tail)?.children.len_usize() {
-        let .expr(a) = h.element(h.child(tail, i)?)? else { return null; }
-        return null while h.expr_tag(a) != .resolved_param;
+    -- Resolve the type expression symbolically. Nested calls must stay
+    -- as recipes and NF applications retain their original heads.
+    b.invocations.* = null;
+    let raw = b.resolve(tail).ok()?;
+    return null while pool.sort(raw) != .ty;
+    return pool.subst_term(raw, args).core while captures.is_empty();
+
+    -- Eliminate the lambda binder first. Keep its arguments outside
+    -- the impl binder so a caller's S cannot alias a captured T.
+    var lifted = Vec<TypeRef>.new();
+    for i in 0usize..args.len() {
+        let t = pool.try_lift_under_binders(args[i].core.*, 1u32).ok()?;
+        lifted.push(TypeRef.pure_core(t));
     }
-    let raw = b.recipe(tail, false, .deferred = true).ok()?;
-    return null while pool.sort(raw) != .ty or pool.tag_of(raw) != RawTermTag.comptime_call;
-    pool.subst_term(raw, args).core
+    let body_type = pool.subst_term(raw, lifted.as_slice());
+    pool.subst_term(body_type.core, captures).core
 }
 
 -- Only an ordinary function whose result is Type can justify a lexical
@@ -286,8 +287,12 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
     }
 
     if callee.owner.item_tag == .assoc_decl {
-        return null while n != 0usize;
-        return lambda_result(callee.ref, args.as_slice());
+        let values = args.as_slice();
+        return lambda_result(
+            callee.ref,
+            values.slice(0usize, n).unwrap(),
+            values.slice(n, values.len()).unwrap(),
+        );
     }
     let body = pure_expression(callee.ref, args.as_slice(), n)! {
         .Unsupported => return null,

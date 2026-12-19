@@ -1503,3 +1503,40 @@ test conditional_error_row_in_an_enclosing_quote_frame {
         std.panic.assert(result matches error ElabErr.TypeMismatch);
     }
 }
+
+test associated_lambda_keeps_impl_captures_outside_the_argument_frame {
+    let defs =
+        "trait Build { assoc Slot: pure comptime fn(Type) -> Type; "
+        "fn init(a:S, b:Self) -> &a &b Slot(S) where S; } "
+        "struct Pair where T,U { a:T,b:U, } struct Box where T { t:T, } "
+        "impl Build for Box<T> where T { assoc Slot: pure comptime fn(Type) -> Type = "
+        "|s: Type| -> Type { Pair<T,s> } fn init(a:S,b:Self) -> &a &b Slot(S) where S { ";
+    let good = "Pair<T,S> { a:b.t,b:a } } } fn run() {}";
+    let bad = "Pair<S,T> { a:a,b:b.t } } } fn run() {}";
+    var code = 0u16;
+    let _ =
+        expr_tests
+            .program(std.fmt.format("{}{}", defs, good).as_str(), code.ref, .nested_owner = true)
+            .unwrap();
+    let swapped =
+        expr_tests.program(std.fmt.format("{}{}", defs, bad).as_str(), code.ref, .nested_owner = true);
+    std.panic.assert(swapped matches error ElabErr.TypeMismatch);
+}
+
+test only_ordinary_associated_lambdas_prove_their_tail_type {
+    let ordinary =
+        "trait Make { assoc Slot: pure comptime fn(Type) -> Type; fn init() -> Slot(S) where S; } "
+        "struct Box {} impl Make for Box { assoc Slot: pure comptime fn(Type) -> Type = "
+        "|s:Type| -> Type { void } fn init() -> Slot(S) where S { () } } fn run() {}";
+    let normal =
+        "trait Make { assoc Slot: for<S:Type> Type; fn init() -> Slot<S> where S; } "
+        "struct Box {} impl Make for Box { assoc Slot: for<S:Type> Type = "
+        "|s:Type| -> Type { void } fn init() -> Slot<S> where S { () } } fn run() {}";
+    var code = 0u16;
+    let _ = expr_tests.program(ordinary, code.ref, .nested_owner = true).unwrap();
+    std
+        .panic
+        .assert(
+            expr_tests.program(normal, code.ref, .nested_owner = true) matches error ElabErr.TypeMismatch,
+        );
+}
