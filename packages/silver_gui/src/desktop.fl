@@ -649,6 +649,11 @@ where
                         queue.post(root, WidgetEvent.clipboard_ready(id.*, ok.*));
                         break;
                     },
+                    .accessible_action(id, tag) => {
+                        if app.accepts_activation(id.*, tag.*) {
+                            queue.post(routes.target(queue.ref, tag.*), WidgetEvent.action(tag.*));
+                        }
+                    },
                     .file_failed => queue.post(root, WidgetEvent.file_failed),
                     .file_cancelled => queue.post(root, WidgetEvent.file_cancelled),
                     .save_file(_) => {
@@ -780,6 +785,7 @@ where
             app.queue_frame(view, present or state.sampled.* or driver.listening.*)! {
                 err => return driver.finish_session(report("presentation", err))#,
             }
+            app.publish_semantics(win);
             state.sampled.* = false;
             if app.caret_node.* matches _? {
                 if app.ime_caret.* is r? do {

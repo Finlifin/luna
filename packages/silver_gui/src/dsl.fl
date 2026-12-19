@@ -339,6 +339,7 @@ enum Identity {
 derive Clone, Copy, Eq for Identity;
 
 struct Decoration {
+    accessible_name: ?Box<String> = null,
     inks: InkSpans,
     identity: Identity,
     animation: ?Motion,
@@ -379,6 +380,12 @@ impl UiNode {
         var item = self;
         item.props.interaction = behavior;
         item
+    }
+
+    pub fn named(self, title: str) -> &self Self {
+        var node = self;
+        node.decorate().accessible_name.* = Box<String>.new(String.from_str(title));
+        node
     }
 
     pub fn action(self, command: interaction.Action) -> &self Self {

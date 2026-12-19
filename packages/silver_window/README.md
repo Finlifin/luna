@@ -2,7 +2,9 @@
 
 导入 `silver_window.native.DesktopWindow` 可单独运行原生窗口。原来的 `silver_desktop` 包重新导出接口。`WindowManager` 仍提供逻辑状态、模拟输入和无窗口测试。原生窗口只由显式的 `DesktopWindow.open` 创建。
 
-从仓库根运行 `packages/silver_window/native/build.sh`，将 `packages/silver_window/target/native/libsilver_window.so` 复制到应用可执行文件的目录。Linux 加载器先检查可执行文件所在目录，再按系统动态库搜索路径查找。生成代码和库只写入 target。依赖 Linux、Wayland 客户端及光标库、xkbcommon、GLib 2、libportal、提供 xdg-dialog-v1 及 xdg-foreign-v2 的 wayland-protocols、wayland-scanner、pkg-config 和 C11 编译器。
+从仓库根运行 `packages/silver_window/native/build.sh`，将 `packages/silver_window/target/native/libsilver_window.so` 复制到应用可执行文件的目录。Linux 加载器先检查可执行文件所在目录，再按系统动态库搜索路径查找。生成代码和库只写入 target。依赖 Linux、Wayland 客户端及光标库、xkbcommon、GLib 2、libportal、ATK 及 atk-bridge-2.0、提供 xdg-dialog-v1 及 xdg-foreign-v2 的 wayland-protocols、wayland-scanner、pkg-config 和 C11 编译器。
+
+Linux 读屏支持可通过 `SILVER_ACCESSIBILITY=1` 或 `DesktopWindow.accessibility(true)` 开启。请确保进程允许 ATK 桥接并且可访问 AT-SPI 总线。DesktopSession 在布局后发布可见语义树，支持角色、名称、窗口内边界、焦点、选中和禁用状态，以及按钮等控件的激活。复合按钮默认使用可见子标签，图标按钮应通过 `node.named("Open")` 提供名称。编辑框的名称独立于输入值。尚未实现文本范围和全局屏幕坐标查询。
 
 多窗口应用在同一 UI 线程对每个窗口排空事件并绘制，然后调用 `DesktopWindow.wait_many(windows)` 一次等待。子窗口可用 `set_parent(parent.ref, .modal=true)` 请求模态，缺少相应合成器协议时返回 false，传 null 解除关系。
 

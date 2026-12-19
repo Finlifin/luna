@@ -2398,6 +2398,10 @@ test keyboard_routing_and_semantics {
     let tree = app.semantics();
     check(tree.len() == 4usize and tree[1].focused.* and tree[1].name.as_str() == "Save");
     check(tree[2].disabled.* and tree[2].role.* == .button);
+    let key = tree[1].id.*.index().as(u32) + 1u32;
+    check(app.accepts_activation(key, 1u32) and not app.accepts_activation(key, 3u32));
+    check(not app.accepts_activation(tree[2].id.*.index().as(u32) + 1u32, 2u32));
+    check(not app.accepts_activation(0u32, 0u32));
 }
 
 fn action_test_view(accept: Action, disabled: Action) -> #[theme_ctx] UiNode {
@@ -2424,12 +2428,13 @@ test scoped_key_precedence {
             height: 120px,
             tag: 1u32,
             interaction: outer,
-            hbox { width: 100px, height: 40px, tag: 2u32, interaction: inner },
+            (hbox { width: 100px, height: 40px, tag: 2u32, interaction: inner }).named("Inner"),
         }
         let _ = app.render_tree(ui, null)! {
             _ => builtin.control.runtime_abort(),
         }
         check(app.focus_next() == 2u32);
+        check(app.semantics()[1].name.as_str() == "Inner");
         check(app.route_key(chord.key, chord.modifiers) == .activate(1u32));
     }
 }
@@ -2460,6 +2465,10 @@ test overlay_bounds_modal_focus_and_passthrough {
         check(app.hit_test_tag(Vec2.new(250.0f32, 160.0f32)) == if popup { 3u32 } else { 1u32 });
         check(app.hit_test_tag(Vec2.new(15.0f32, 16.0f32)) == if popup { 2u32 } else { 1u32 });
         if popup {
+            let visible = app.semantics();
+            for j in 0usize..visible.len() {
+                check(not visible[j].tag.*.contains(1u32));
+            }
             check(app.focused_tag() == 3u32 and app.focus_next() == 3u32);
             check(app.route_key(.escape, KeyMod.default()) == .activate(2u32));
         } else {
@@ -2471,12 +2480,16 @@ test overlay_bounds_modal_focus_and_passthrough {
 test multiline_input_pointer_maps_to_rendered_lines {
     let cfg = window_config { title: "Caret", width: 270u32, height: 160u32 }
     let theme = Theme.silver_light();
-    var app = SilverApp.new_wgpu_fallback(cfg, theme)! { _ => builtin.control.runtime_abort(), }
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
     let node = label { "abc\n你好\n", width: 270px, height: 160px, tag: 9u32, font_px: 18u16 }# {
         theme_ctx() => theme,
     }
     let editor = node.editable(10usize, 1usize, true, .multiline = true);
-    let _ = app.render_tree(editor, null)! { _ => builtin.control.runtime_abort(), }
+    let _ = app.render_tree(editor, null)! {
+        _ => builtin.control.runtime_abort(),
+    }
     app.focus_tag(9u32);
     let caret = app.ime_caret.unwrap();
     check(caret.y > 12.0f32);

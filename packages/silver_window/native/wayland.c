@@ -66,7 +66,8 @@ typedef struct Window {
   struct xdg_wm_dialog_v1 *dialogs;
   struct xdg_dialog_v1 *dialog;
   char *export_handle;
-  bool accessibility;
+  struct Access *accessibility;
+  GHashTable *accessible_nodes;
   Transfer transfers[TRANSFERS];
   int paste_token;
   const char *pending_text, *text_type;
@@ -987,6 +988,7 @@ static const struct zwp_text_input_v3_listener input_listener = {
     .done = done};
 #include "transfer.h"
 #include "services.h"
+#include "accessibility.h"
 static void shm_format(void *d, struct wl_shm *shm, uint32_t format) {
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
   // RGBA bytes already match XBGR on little-endian displays.
@@ -1069,6 +1071,7 @@ void sw_close(Window *w) {
   if (w->field)                                                                \
   iface##_destroy(w->field)
   stop_picker(w);
+  close_access(w);
   free(w->export_handle);
   DROP(dialog, xdg_dialog_v1);
   DROP(dialogs, xdg_wm_dialog_v1);
@@ -1162,6 +1165,7 @@ Window *sw_open_mode(const char *title, int width, int height, int mode) {
   w->top = xdg_surface_get_toplevel(w->xdg);
   xdg_toplevel_add_listener(w->top, &top_listener, w);
   sw_title(w, title);
+  if (g_strcmp0(getenv("SILVER_ACCESSIBILITY"), "1") == 0) sw_accessibility(w, 1);
   xdg_toplevel_set_app_id(w->top, "org.flurry.silver");
   if (w->decorations) {
     w->deco = zxdg_decoration_manager_v1_get_toplevel_decoration(w->decorations,

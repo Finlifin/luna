@@ -35,3 +35,7 @@ Copy 复制关键调用片段，完整的组件组合和事件接线见 src/mode
 - render 统计合成线程从采样到后端提交返回的墙钟耗时。两条 GPU 路径都包含可能的驱动等待，GPU 执行可异步继续。
 - release-present 从窗口接到松键开始，inject-present 从虚拟指针发送松键开始。终点均取下一次按下前的首个 wp_presentation 时间戳。要求同一窗口内有 render 记录。依赖合成器的单调时钟。按数值匹配延迟回传的时间戳，未按帧 ID 追踪像素变化，重复呈现可能低估延迟。
 - layout present interval 统计每次松键后 700 ms 内相邻呈现时间差。无头输出不含物理输入设备、屏幕扫描及像素响应。不能据此认定实机刷新率。
+
+在 Wayland 会话内构建 Gallery 后可运行 `python3 tmp/demos/gallery/atspi.py`。
+此测试使用 PyGObject、Atspi 2.0 和独立的 D-Bus 会话，按名称找到 Buttons，
+激活后检查是否出现 Duplicate。测试仅对自己的子进程启用无障碍桥接。

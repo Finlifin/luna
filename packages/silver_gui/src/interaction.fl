@@ -28,6 +28,38 @@ pub enum Role {
     separator,
 }
 
+impl Role {
+    fn native_role(self) -> u32 {
+        self match {
+            .automatic or .group => 0u32,
+            .button => 1u32,
+            .checkbox => 2u32,
+            .radio => 3u32,
+            .switch_control => 4u32,
+            .text_field => 5u32,
+            .slider => 6u32,
+            .progress => 7u32,
+            .list => 8u32,
+            .list_item => 9u32,
+            .table => 10u32,
+            .row => 11u32,
+            .tree => 12u32,
+            .tab => 13u32,
+            .menu => 14u32,
+            .menu_item => 15u32,
+            .dialog => 16u32,
+            .image => 17u32,
+            .label => 18u32,
+            .scroll_area => 19u32,
+            .separator => 20u32,
+        }
+    }
+
+    fn activatable(self) -> bool {
+        self matches .button or .checkbox or .radio or .switch_control or .list_item or .row or .tab or .menu_item
+    }
+}
+
 pub enum Phase {
     capture,
     target,
@@ -107,6 +139,7 @@ pub struct SemanticNode {
     pub tag: ?u32,
     pub disabled: bool,
     pub focused: bool,
+    pub focusable: bool,
     pub checked: bool,
     pub value: f32,
 }

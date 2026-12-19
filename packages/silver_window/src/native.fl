@@ -102,6 +102,7 @@ pub enum DesktopEvent {
     clipboard_ready(u32, bool),
     open_file(String),
     save_file(String),
+    accessible_action(u32, u32),
     file_cancelled,
     file_failed,
     preedit(String, i32, i32),
@@ -146,6 +147,10 @@ const Native: Type = DynamicLink {
     sw_refresh: fn(usize) -> u64,
     sw_motion_ns: fn(usize) -> u64,
     sw_now: fn() -> u64,
+    sw_accessibility: fn(usize, i32) -> i32,
+    sw_access_begin: fn(usize) -> i32,
+    sw_access_node: fn(usize, u32, u32, u32, u32, u32, i32, i32, i32, i32, usize) -> void,
+    sw_access_end: fn(usize) -> void,
     sw_parent: fn(usize, usize, i32) -> i32,
     sw_wait_many: fn(usize, usize, i32) -> void,
     sw_choose: fn(usize, usize, i32, usize) -> i32,
@@ -408,6 +413,31 @@ impl DesktopWindow {
         }
     }
 
+    pub fn accessibility(*self, enable: bool) -> bool {
+        unsafe { self.lib.sw_accessibility(self.handle.*, enable.select(1i32, 0i32)) } != 0i32
+    }
+
+    pub fn access_begin(*self) -> bool = unsafe { self.lib.sw_access_begin(self.handle.*) } != 0i32;
+
+    pub fn access_end(*self) {
+        unsafe {
+            self.lib.sw_access_end(self.handle.*);
+        }
+    }
+
+    pub fn access_node(*self, id: u32, parent: u32, role: u32, tag: u32, flags: u32, x: i32, y: i32, width: i32, height: i32, name: str) {
+        let api = self.lib;
+        let h = self.handle.*;
+        let _ =
+            with_cstr(
+                name,
+                |p|
+                    unsafe {
+                        api.sw_access_node(h, id, parent, role, tag, flags, x, y, width, height, p.addr());
+                    },
+            );
+    }
+
     pub fn set_parent(*self, parent: ?*DesktopWindow, .modal: bool = false) -> bool {
         let h = parent match {
             p? => p.handle.*,
@@ -578,6 +608,7 @@ impl DesktopWindow {
             15 => return DesktopEvent.file_cancelled,
             16 => return DesktopEvent.file_failed,
             17 => return DesktopEvent.save_file(read_string(addr)),
+            18 => return DesktopEvent.accessible_action(x.as(u32), y.as(u32)),
             2 => return DesktopEvent.resized(x.as(u32), y.as(u32)),
             3 => return DesktopEvent.key_down(DesktopKey.from_xkb(x), KeyMod.from_xkb(y.as(u16))),
             4 => return DesktopEvent.text_input(read_string(addr)),

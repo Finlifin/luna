@@ -52,6 +52,7 @@ use silver_layout.{
 }
 use silver_raster.{FillStyle, OklchColor, RasterCanvas}
 use silver_text.{FontErr, GlyphAtlas, InkSpans, TextShaper, TextStyle}
+use silver_window.native.DesktopWindow;
 use silver_window.native.{DesktopKey, KeyMod}
 use silver_window.{WindowConfig, WindowErr, WindowId, WindowManager}
 use std.collections.{HashMap, Vec}
@@ -270,6 +271,7 @@ pure fn props_visual_eq(a: UiProps, b: UiProps) -> bool {
 
 -- ── Retained Node Metadata & SilverApp ───────────────────────────────────────
 struct MountedNodeMeta {
+    accessible_name: ?Box<String> = null,
     inks: InkSpans,
     scroll_x: f32,
     scroll_y: f32 = 0.0f32,
@@ -1390,10 +1392,81 @@ impl SilverApp {
         }
     }
 
+    fn semantic_root(*self) -> ?NodeId {
+        if self.dismissed_by.* matches _? { self.focus_root() } else { self.root_node.* }
+    }
+
+    pub fn accepts_activation(*self, key: u32, tag: u32) -> bool {
+        return false while key == 0u32 or key.as(usize) > self.mounted.len();
+        let id = NodeId.from_index(key.as(usize) - 1usize);
+        let root? = self.semantic_root() else { return false; }
+        self.enabled_in(id, root) and self.mounted[id.index()].props.tag.*.contains(tag) and self.role_of(id).activatable()
+    }
+
+    fn publish_semantics(*self, win: *DesktopWindow) {
+        return while not win.access_begin();
+        let nodes = self.semantics();
+        for i in 0usize..nodes.len() {
+            let n = nodes[i];
+            let parent = n.parent.* match {
+                p? => p.index().as(u32) + 1u32,
+                null => 0u32,
+            }
+            let r = n.bounds.*;
+            let flags =
+                n.disabled.*.select(1u32, 0u32)
+                    + n.focused.*.select(2u32, 0u32)
+                    + n.checked.*.select(4u32, 0u32)
+                    + ((n.tag.* matches _?) and n.role.*.activatable()).select(8u32, 0u32)
+                    + n.focusable.*.select(16u32, 0u32);
+            win
+                .access_node(
+                    n.id.*.index().as(u32) + 1u32,
+                    parent,
+                    n.role.*.native_role(),
+                    n.tag.*.unwrap_or(0u32),
+                    flags,
+                    r.x.as(i32),
+                    r.y.as(i32),
+                    r.width.as(i32),
+                    r.height.as(i32),
+                    n.name.as_str(),
+                );
+        }
+        win.access_end();
+    }
+
+    fn semantic_name(*self, id: NodeId) -> String {
+        let node = self.mounted[id.index()];
+        if node.accessible_name is name? do {
+            return String.from_str(name.as_ptr().as_str());
+        }
+
+        -- An editor's value is not its accessible name.
+        return String.new() while node.props.editing.* matches _?;
+        if node.text.len() > 0usize or not self.role_of(id).activatable() {
+            return String.from_str(node.text.as_str());
+        }
+        var title = String.new();
+        var child = self.scene.first_child(id);
+        while child is c? do {
+            child = self.following(c, id);
+            let f? = self.scene.flags(c) else { continue; }
+            continue while not f.visible or f.occluded or self.role_of(c) != .label;
+            let label_node = self.mounted[c.index()];
+            continue while label_node.text.len() == 0usize;
+            if title.len() > 0usize {
+                title.push_str(" ");
+            }
+            title.push_str(label_node.text.as_str());
+        }
+        title
+    }
+
     pub fn semantics(*self) -> Vec<SemanticNode> {
         var result = Vec<SemanticNode>.new();
-        let root? = self.root_node.* else { return result; }
-        var next = self.root_node.*;
+        let root? = self.semantic_root() else { return result; }
+        var next: ?NodeId = root;
         while next is id? do {
             next = self.following(id, root);
             let node = self.mounted[id.index()];
@@ -1408,10 +1481,11 @@ impl SilverApp {
                         parent: self.scene.parent_of(id),
                         bounds: r,
                         role: self.role_of(id),
-                        name: String.from_str(node.text.as_str()),
+                        name: self.semantic_name(id),
                         tag: p.tag,
                         checked: p.interaction.checked,
                         focused: self.focused.*.contains(id),
+                        focusable: (p.tag matches _?) and p.interaction.focusable.unwrap_or(node.kind.* != .scroll_track),
                         disabled: not self.enabled_in(id, root),
                         value: p.progress_value,
                     },
@@ -1614,6 +1688,7 @@ impl SilverApp {
         self.motion_dirty.* = true;
         self.forget_binding(id);
         self.mounted[id.index()].animation.* = null;
+        self.mounted[id.index()].accessible_name.* = null;
         self.mounted[id.index()].text.* = String.new();
         self.mounted[id.index()].inks.* = InkSpans.new();
         self.mounted[id.index()].kind.* = UiNodeKind.spacer;
@@ -1692,12 +1767,12 @@ impl SilverApp {
         var needs_layout = kind_changed;
         var needs_paint = kind_changed;
         let old_props = self.mounted[idx].props.*;
-        let (animation, inks): Tuple<?silver_draw.Motion, InkSpans> = node.decoration match {
+        let (animation, inks, accessible): Tuple<?silver_draw.Motion, InkSpans, ?Box<String>> = node.decoration match {
             config? => {
                 let fields = config.into_inner();
-                (fields.animation, fields.inks)
+                (fields.animation, fields.inks, fields.accessible_name)
             },
-            null => (null, InkSpans.new()),
+            null => (null, InkSpans.new(), null),
         }
         if not self.mounted[idx].inks.same(inks.ref) {
             self.mounted[idx].inks.* = inks;
@@ -1706,6 +1781,7 @@ impl SilverApp {
         if self.mounted[idx].animation.* != animation {
             needs_paint = true;
         }
+        self.mounted[idx].accessible_name.* = accessible;
         self.mounted[idx].animation.* = animation;
         if
             kind_changed
@@ -1926,17 +2002,18 @@ impl SilverApp {
             let _ = self.bindings.insert(name.as(u64), nid);
         }
         let identity = node.identity();
-        let (animation, inks): Tuple<?silver_draw.Motion, InkSpans> = node.decoration match {
+        let (animation, inks, accessible): Tuple<?silver_draw.Motion, InkSpans, ?Box<String>> = node.decoration match {
             config? => {
                 let fields = config.into_inner();
-                (fields.animation, fields.inks)
+                (fields.animation, fields.inks, fields.accessible_name)
             },
-            null => (null, InkSpans.new()),
+            null => (null, InkSpans.new(), null),
         }
         if node.projection is token? do {
             let _ = self.bindings.insert(token, nid);
         }
         let meta_node = MountedNodeMeta {
+            accessible_name: accessible,
             inks: inks,
             scroll_x: 0.0f32,
             identity: identity,

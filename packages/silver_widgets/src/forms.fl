@@ -482,7 +482,7 @@ impl EditBuffer {
                 single_line: true,
                 font_px: p.metrics.font,
             }#;
-        node.editable(cursor, anchor, focused, .placeholder = empty, .multiline = self.kind.* == .multiline)
+        node.editable(cursor, anchor, focused, .placeholder = empty, .multiline = self.kind.* == .multiline).named(placeholder)
     }
 }
 

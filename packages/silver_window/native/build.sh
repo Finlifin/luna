@@ -22,7 +22,7 @@ for path in unstable/xdg-foreign/xdg-foreign-unstable-v2 staging/xdg-dialog/xdg-
   set -- "$@" "$out/$name.c"
 done
 cc -std=c11 -O2 -fPIC -shared -Wall -Wextra -Werror -Wno-unused-parameter -I"$out" wayland.c "$@" \
-  $(pkg-config --cflags --libs wayland-client xkbcommon wayland-cursor vulkan glib-2.0 libportal) -Wl,-z,defs,-z,nodelete -o "$out/libsilver_window.so.tmp"
+  $(pkg-config --cflags --libs wayland-client xkbcommon wayland-cursor vulkan glib-2.0 libportal atk-bridge-2.0 atk) -Wl,-z,defs,-z,nodelete -o "$out/libsilver_window.so.tmp"
 mv "$out/libsilver_window.so.tmp" "$out/libsilver_window.so"
 
 if [ "${SILVER_WEBGPU_TEST:-0}" = 1 ] || [ "${SILVER_WEBGPU:-0}" = 1 ]; then
@@ -30,6 +30,6 @@ if [ "${SILVER_WEBGPU_TEST:-0}" = 1 ] || [ "${SILVER_WEBGPU:-0}" = 1 ]; then
 fi
 if [ "${SILVER_WINDOW_TEST:-0}" = 1 ]; then
   cc -std=c11 -g -fsanitize=address,undefined -I"$out" test.c "$@" \
-    $(pkg-config --cflags --libs wayland-client xkbcommon wayland-cursor vulkan glib-2.0 libportal) -o "$out/smoke"
+    $(pkg-config --cflags --libs wayland-client xkbcommon wayland-cursor vulkan glib-2.0 libportal atk-bridge-2.0 atk) -o "$out/smoke"
   timeout 8 "$out/smoke"
 fi
