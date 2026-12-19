@@ -617,6 +617,13 @@ fn transparent_path(
         h.expr_tag(e)? match {
             .block_expr or .return_expr => {},
             .take_view => {
+                if not cell and row.view?.kind == .take_reach {
+                    -- Preserve field and dereference steps in the selected
+                    -- result bound, just as for carried_view(value).
+                    return binder.ref.reach(id)! {
+                        _ => return null,
+                    }
+                }
                 return null while cell or row.view?.kind != .take_ref_cell;
                 cell = true;
             },

@@ -2080,3 +2080,14 @@ test required_access_keeps_permission_alignment_and_footprint_independent {
         "outcomes read(p) { p.* }",
     );
 }
+
+test inherited_reach_observes_the_declared_field_without_moving_it {
+    let head =
+        "trait Source { spec fn region(*self) -> MemoryView; "
+        "fn get(*self) -> &Self.as(Source).region(self) *u32; } "
+        "struct Pair { a:*u32,b:*u32, } impl Source for Pair { "
+        "spec fn region(*self) -> MemoryView { self.a.*'reach } fn get(*self) -> *u32 { self.";
+    let other = assemble(head, "b", ".* } }");
+    let selected = assemble(head, "a", ".* } }");
+    repair(7304u16, other.as_str(), selected.as_str());
+}

@@ -591,7 +591,8 @@ fn explicit_cell(
     let m = ty(TermId.ty_memory_view);
 
     if take.kind == .take_reach {
-        let source = state.synth(target, null)!;
+        -- Observation does not move an indirect payload out of its owner.
+        let source = state.check_place(target)!;
         return state.emit(row, RawOp.mem_spec_unary, pack_sub(3u8, source.raw_u32()), m);
     }
     if take.kind matches .take_call_outcomes or .take_call_view {
@@ -785,20 +786,6 @@ fn view(
         -- different region and taking its address would expose the slot.
         let source = state.check_place(state.child(row, 1usize)!)!;
         return state.emit(row, RawOp.mem_spec_unary, pack_sub(3u8, source.raw_u32()), m);
-    }
-    if state.kind(id) == .symbol {
-        let key? = row.name else { return error ElabErr.InvalidExpression; }
-        let root = fc.strings.get(key).unwrap_or("") match {
-            "constant" => 0u32,
-            "heap" => 1u32,
-            "local" => 2u32,
-            "global" => 3u32,
-            "tls" => 4u32,
-            "external" => 5u32,
-            "immortal" => 6u32,
-            _ => return error ElabErr.InvalidExpression,
-        }
-        return state.emit(row, RawOp.mem_spec_nullary, pack_sub(0u8, root), m);
     }
     spec_views.referent(state, row, state.check(id, m)!)!
 }

@@ -397,6 +397,19 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let sym? = n.name else { return error ElabErr.InvalidExpression; }
 
             if self.operand_type(context) is t? do {
+                if t.core == TermId.ty_memory_view and self.in_spec_context() {
+                    let root = fc.strings.get(sym).unwrap_or("") match {
+                        "constant" => 0u32,
+                        "heap" => 1u32,
+                        "local" => 2u32,
+                        "global" => 3u32,
+                        "tls" => 4u32,
+                        "external" => 5u32,
+                        "immortal" => 6u32,
+                        _ => return error ElabErr.InvalidExpression,
+                    }
+                    return self.emit(n, RawOp.mem_spec_nullary, luna_body_ir.pack_sub(0u8, root), t);
+                }
                 if self.nominal(t.core).is_some() {
                     return self.constructor(n, t, sym, null);
                 }
@@ -538,4 +551,20 @@ test contextual_integers_require_a_fit_for_every_constructor {
     let other = "fn f() -> T where T, requires T == u32 or T == bool { 0 }";
     std.panic.assert(expr_tests.program(other, code.ref) matches error ElabErr.TypeMismatch);
     std.panic.assert(expr_tests.program("fn f() -> T where T { 1 }", code.ref) matches error _);
+}
+
+test spec_memory_roots_use_the_argument_type {
+    var code = 0u16;
+    let accepted =
+        expr_tests
+            .program(
+                "spec fn subset(x:MemoryView, y:MemoryView) -> bool { true } "
+                "spec fn observe(x:*?T) -> bool where T { subset(x.*'reach, .immortal) }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(accepted.ref, RawOp.mem_spec_nullary));
+    std.panic.assert(not expr_tests.contains(accepted.ref, RawOp.lit_sym));
+    let other = expr_tests.program("fn tag() -> Symbol { .immortal }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(other.ref, RawOp.lit_sym));
 }
