@@ -346,3 +346,207 @@ fn main() -> i32 {
         "Issue 0299: consuming Linear effect arg in handler arm must pass, got:\n{diags}"
     );
 }
+
+#[test]
+fn issue_0276_scan_expr_locals_visits_pattern_exprs() {
+    let dir = fresh_temp_dir("issue-0276");
+
+    // 1. AddressOf hidden in `PatView::Then` must populate `address_taken`, so `WritePtr` havocs `x`.
+    let writeptr_verified = r#"
+verified fn test1_writeptr_hidden_addr() -> i32 {
+    var x: i64 = 1i64;
+    var dummy: i64 = 0i64;
+    var p: *i64 = dummy.ref;
+    let _ = 1u64 match {
+        _ and do { p = x.ref; true } is _ => 0i32,
+    };
+    p.* = 99i64;
+    asserts x == 1i64;
+    0
+}
+fn main() -> i32 { test1_writeptr_hidden_addr() }
+"#;
+    let (errs, diags) = check_case(&dir, "writeptr_verified", writeptr_verified);
+    assert!(
+        errs > 0 && diags.contains("E7504"),
+        "Issue 0276: hidden AddressOf in PatView::Then must prevent proving stale `x == 1`, got errs={errs}:\n{diags}"
+    );
+
+    // 2. Mutation hidden in `PatView::Then` inside a loop must populate `loop_modified`.
+    let loop_verified = r#"
+verified fn test2_loop_hidden_mutation() -> i32 {
+    var x: i64 = 1i64;
+    var i: i64 = 0i64;
+    while i < 2i64 {
+        if i == 1i64 {
+            asserts x == 1i64;
+        }
+        let _ = 1u64 match {
+            _ and do { x = 99i64; true } is _ => 0i32,
+        };
+        i = i + 1i64;
+    }
+    0
+}
+fn main() -> i32 { test2_loop_hidden_mutation() }
+"#;
+    let (errs, diags) = check_case(&dir, "loop_verified", loop_verified);
+    assert!(
+        errs > 0 && diags.contains("E7504"),
+        "Issue 0276: hidden mutation in loop PatView::Then must prevent proving loop-invariant `x == 1`, got errs={errs}:\n{diags}"
+    );
+
+    // 3. Mutation hidden in `EffectHandle` arm `PatView::Then` must populate `handler_mod_set`.
+    let handler_verified = r#"
+effect ping(v: u64) -> void;
+
+verified fn test3_handler_pattern_mutation() -> i32 {
+    var x: i64 = 1i64;
+    do {
+        ping(1u64);
+        asserts x == 1i64;
+        0
+    }# {
+        ping(_ and do { x = 99i64; true } is _) => {
+            resume(());
+        },
+        ping(_) => {
+            resume(());
+        },
+    }
+}
+fn main() -> i32 { test3_handler_pattern_mutation() }
+"#;
+    let (errs, diags) = check_case(&dir, "handler_verified", handler_verified);
+    assert!(
+        errs > 0 && diags.contains("E7504"),
+        "Issue 0276: hidden mutation in handler PatView::Then must prevent proving stale `x == 1`, got errs={errs}:\n{diags}"
+    );
+}
+
+#[test]
+fn issue_0298_call_preconditions_and_decreases_use_arg_snapshots() {
+    let dir = fresh_temp_dir("issue-0298");
+
+    // Negative A: self-recursive `decreases n` must reject passing `m == n` before arg 1 sets `m = n - 1`.
+    let bad_inf_rec = r#"
+^attrs.purity.p5
+verified fn loop_forever(n: i32, dummy: i32) -> i32
+where
+    requires n >= 0,
+    decreases n,
+{
+    if n == 0 {
+        return 0;
+    }
+    var m: i32 = n;
+    loop_forever(m, if true { m = n - 1; 0 } else { 0 })
+}
+fn main() -> i32 { loop_forever(5, 0) }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_inf_rec", bad_inf_rec);
+    assert!(
+        errs > 0 && (diags.contains("E7501") || diags.contains("E7504")),
+        "Issue 0298: infinite recursion disguised by later-arg mutation must fail, got errs={errs}:\n{diags}"
+    );
+
+    // Negative B: callee `requires a > 0` must reject passing `x == 0` before arg 1 sets `x = 1`.
+    let bad_div0 = r#"
+^attrs.purity.p5
+verified fn div_pos(a: i32, dummy: i32) -> i32
+where
+    requires a > 0,
+{
+    100 / a
+}
+
+^attrs.purity.p5
+verified fn verified_div_by_zero() -> i32 {
+    var x: i32 = 0;
+    div_pos(x, if true { x = 1; 0 } else { 0 })
+}
+fn main() -> i32 { verified_div_by_zero() }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_div0", bad_div0);
+    assert!(
+        errs > 0 && diags.contains("E7504"),
+        "Issue 0298: callee precondition violated by arg 0 before arg 1 mutates x must fail E7504, got errs={errs}:\n{diags}"
+    );
+
+    // Positive: valid `decreases n` and valid `requires a > 0` remain accepted.
+    let good_verified = r#"
+^attrs.purity.p5
+verified fn div_pos(a: i32, dummy: i32) -> i32
+where
+    requires a > 0,
+{
+    100 / a
+}
+
+^attrs.purity.p5
+verified fn count_down(n: i32, acc: i32) -> i32
+where
+    requires n >= 0,
+    decreases n,
+{
+    if n == 0 {
+        return acc;
+    }
+    count_down(n - 1, acc)
+}
+
+fn main() -> i32 {
+    div_pos(2, 0) + count_down(3, 0)
+}
+"#;
+    let (errs, diags) = check_case(&dir, "good_verified", good_verified);
+    assert_eq!(
+        errs, 0,
+        "Issue 0298: valid verified decreases and preconditions must pass, got:\n{diags}"
+    );
+}
+
+#[test]
+fn issue_0267_let_pattern_walks_pattern_exprs_and_preserves_pre_guard_else_env() {
+    let dir = fresh_temp_dir("issue-0267");
+
+    // Negative A: `PatView::Then` mutation in `let` must update `env` so `asserts x == 1` fails.
+    let bad_then = r#"
+verified fn check_then_in_let() -> i32 {
+    var x: i64 = 1i64;
+    let _ and do { x = 100i64; true } is _ = 1u64;
+    asserts x == 1i64;
+    0
+}
+fn main() -> i32 { check_then_in_let() }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_then", bad_then);
+    assert!(
+        errs > 0 && diags.contains("E7504"),
+        "Issue 0267: PatView::Then mutation in LetPattern must invalidate `x == 1`, got errs={errs}:\n{diags}"
+    );
+
+    // Negative B: refutable `let One.a(_) if { x = 1; false } = e else { ... }` must not assume `x == 1` in `else`.
+    let bad_else_guard = r#"
+enum One {
+    a(u64),
+    b,
+}
+
+verified fn check_unexecuted_guard_in_else(e: One) -> i32 {
+    var x: i64 = 0i64;
+    let One.a(_) if do { x = 1i64; false } = e else {
+        asserts x == 1i64;
+        return 1;
+    };
+    0
+}
+fn main() -> i32 { check_unexecuted_guard_in_else(One.b) }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_else_guard", bad_else_guard);
+    assert!(
+        errs > 0 && diags.contains("E7504"),
+        "Issue 0267: pattern-mismatch path into `else` must not assume guard ran, got errs={errs}:\n{diags}"
+    );
+}
+

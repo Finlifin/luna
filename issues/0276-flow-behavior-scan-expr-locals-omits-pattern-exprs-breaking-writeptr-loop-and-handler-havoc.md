@@ -1,7 +1,7 @@
 # Issue 0276: `flow_behavior` `scan_expr_locals` Omits Embedded Pattern Expressions (`PatView::Then` / `PatView::Guard`), Breaking `WritePtr` Havoc, Loop Invariants, and Handler Havoc
 
 - **Severity**: Sev-0 (Unsound arithmetic / reachability proving in `flow_behavior`: statically elides `assumes` and `assumes false` runtime traps across `WritePtr`, `while` loops, and `EffectHandle` blocks)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved on `swarm/fix-verify` (`fcu_verify/src/flow_behavior.rs`: `push_pattern_exprs` wired into `visit_flow_exprs`, `expr_may_continue_loop`, and `EffectHandle` arm scan/walk)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/flow_behavior.rs:338-440` (`scan_expr_locals` does not traverse embedded pattern expressions inside `Match`, `LetPattern`, or `EffectHandle`)
   - Consumers broken by the incomplete local sets:
