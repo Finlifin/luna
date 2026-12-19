@@ -8048,13 +8048,17 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                             let arg_vec: smallvec::SmallVec<[TermId; 4]> =
                                 args.into_iter().collect();
                             if let Ok(hdr) = self.host.ensure_nominal_header(decl) {
-                                let field_words: Vec<u32> = self
+                                let (field_words, variant_words): (Vec<u32>, Vec<u32>) = self
                                     .host
                                     .fcu()
-                                    .map(|f| f.pool.extra_slice(hdr.fields).to_vec())
+                                    .map(|f| {
+                                        (
+                                            f.pool.extra_slice(hdr.fields).to_vec(),
+                                            f.pool.extra_slice(hdr.variants).to_vec(),
+                                        )
+                                    })
                                     .unwrap_or_default();
-                                for w in field_words.chunks_exact(2) {
-                                    let raw_ft = TermId(w[1]);
+                                let mut push_field_ty = |raw_ft: TermId| {
                                     let ft = match self.pool().view(raw_ft) {
                                         TermData::Bound { index, .. } => arg_vec
                                             .get(index as usize)
@@ -8063,6 +8067,27 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                         _ => raw_ft,
                                     };
                                     worklist.push(ft);
+                                };
+                                for w in field_words.chunks_exact(2) {
+                                    push_field_ty(TermId(w[1]));
+                                }
+                                if !variant_words.is_empty() {
+                                    let count = variant_words[0] as usize;
+                                    let mut cursor = 1usize;
+                                    for _ in 0..count {
+                                        if cursor + 3 > variant_words.len() {
+                                            break;
+                                        }
+                                        let fcount = variant_words[cursor + 2] as usize;
+                                        cursor += 3;
+                                        for _ in 0..fcount {
+                                            if cursor + 2 > variant_words.len() {
+                                                break;
+                                            }
+                                            push_field_ty(TermId(variant_words[cursor + 1]));
+                                            cursor += 2;
+                                        }
+                                    }
                                 }
                             }
                         }

@@ -344,6 +344,84 @@ pub fn main() -> i32 {
         Some(42),
         "valid PlainPod Copy synthesis must succeed"
     );
+
+    // 6. Enum with non-Copy `Drop` variant payload must be rejected for Copy (verifies hdr.variants prewarm).
+    let src_enum_drop = r#"
+use meta.ImplBuilder;
+
+struct DropPayload { x: i32 }
+impl Drop for DropPayload {
+    fn drop(*self) {}
+}
+
+enum BadEnum {
+    a(DropPayload),
+    b(i32),
+}
+
+comptime fn inject_copy() -> i32 {
+    var ib = ImplBuilder.new_trait(BadEnum, Copy);
+    let _ = ib.publish()! { _ => return 1i32, };
+    0i32
+}
+
+const _INJECTED: i32 = inject_copy();
+
+fn dup_via_copy(x: T) -> Tuple<T, T> where T, requires T :- Copy {
+    (x, x)
+}
+
+pub fn main() -> i32 {
+    let _ = _INJECTED;
+    let e = BadEnum.b(1i32);
+    let (_, _) = dup_via_copy(e);
+    0i32
+}
+"#;
+    let rep_enum = check_source("issue_0216_enum_drop", src_enum_drop);
+    assert!(
+        rep_enum.error_count > 0,
+        "ImplBuilder.new_trait(BadEnum, Copy) must be rejected when a variant holds a Drop payload"
+    );
+
+    // 7. Synthesizing `Clone` on a `Linear` type must be rejected (Clone vs Linear mutual exclusion).
+    let src_clone_linear = r#"
+use meta.{FunctionBuilder, ImplBuilder, ParamSpec, Visibility};
+
+struct LinTok { id: i32 }
+impl Linear for LinTok {}
+
+comptime fn inject_clone() -> i32 {
+    var ib = ImplBuilder.new_trait(LinTok, Clone);
+    var fb = FunctionBuilder.new(.clone, LinTok);
+    fb.set_visibility(Visibility.public);
+    fb.add_param(ParamSpec.new(meta.str_to_symbol("self"), *LinTok));
+    fb.set_body_source("LinTok { id: self.id.* }");
+    ib.add_method(fb);
+    let _ = ib.publish()! { _ => return 1i32, };
+    0i32
+}
+
+const _INJECTED: i32 = inject_clone();
+
+fn clone_it(x: *T) -> T where T, requires T :- Clone {
+    x.clone()
+}
+
+pub fn main() -> i32 {
+    let _ = _INJECTED;
+    let t = LinTok { id: 1i32 };
+    let t2 = clone_it(t.ref);
+    let LinTok { id: a } = t;
+    let LinTok { id: b } = t2;
+    a + b
+}
+"#;
+    let rep_cl = check_source("issue_0216_clone_linear", src_clone_linear);
+    assert!(
+        rep_cl.error_count > 0,
+        "ImplBuilder.new_trait(LinTok, Clone) must be rejected on a Linear type"
+    );
 }
 
 #[test]
@@ -385,5 +463,41 @@ pub fn main() -> i32 {
     assert!(
         rep_c.error_count > 0,
         "safe bodyless extern .c method synthesized via FunctionBuilder must be rejected"
+    );
+
+    // Calling a synthesized `unsafe` + `pure_comptime_fn` bodyless extern C method without `unsafe`
+    // must still fail `luna check` (verifies `PureFunction` does not drop `UnsafeFunction`).
+    let src_pure_unsafe_extern = r#"
+use meta.{FunctionBuilder, FunctionStage, ImplBuilder, ParamSpec, StructBuilder, Visibility};
+
+comptime fn make_gate() -> Type {
+    var sb = StructBuilder.new(.name = .PureGate);
+    sb.add_field(.dummy, i32);
+    let GateTy = sb.Build()! { _ => i32 };
+
+    var ib = ImplBuilder.new_inherent(GateTy);
+    var fb = FunctionBuilder.new(.forged_exit, void);
+    fb.set_visibility(Visibility.public);
+    fb.set_stage(FunctionStage.pure_comptime_fn);
+    fb.set_unsafe(true);
+    fb.set_abi(.c);
+    fb.set_link_name("exit");
+    fb.add_param(ParamSpec.new(.code, i32));
+    ib.add_method(fb);
+    let _ = ib.publish()! { _ => return GateTy, };
+    GateTy
+}
+
+typealias PureGate = make_gate();
+
+pub fn main() -> i32 {
+    PureGate.forged_exit(42i32);
+    0i32
+}
+"#;
+    let rep_pu = check_source("issue_0217_pure_unsafe_extern", src_pure_unsafe_extern);
+    assert!(
+        rep_pu.error_count > 0,
+        "unsafe + pure bodyless extern C method must retain UnsafeFunction and require unsafe at call site"
     );
 }

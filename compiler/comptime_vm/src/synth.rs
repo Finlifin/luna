@@ -754,10 +754,20 @@ impl StagedSynthDefs {
                     return false;
                 }
             }
+        } else if clone_tr == Some(trait_decl) {
+            if let Some(lt) = linear_tr
+                && self.target_has_trait_impl(pool, fcu, target_ty, lt)
+            {
+                return false;
+            }
         }
 
         // 4. Required trait methods, associated items, and method modifier parity.
-        if let Some(th) = fcu.decls.traits.get(trait_decl.0) {
+        // Fail closed if the trait header has not been loaded.
+        let Some(th) = fcu.decls.traits.get(trait_decl.0) else {
+            return false;
+        };
+        {
             let trait_is_comptime_only = trait_meta.flags.contains(DeclFlags::IS_COMPTIME);
             let members = fcu.pool.extra_slice(th.members);
             let phases = fcu.pool.extra_slice(th.member_phases);
@@ -910,7 +920,7 @@ impl StagedSynthDefs {
             return false;
         }
         let Some((fields, env)) = self.collect_nominal_field_types(pool, fcu, target_ty) else {
-            return true;
+            return false;
         };
         for raw_fty in fields {
             let fty = match pool.view(raw_fty) {
@@ -964,7 +974,7 @@ impl StagedSynthDefs {
             return false;
         }
         let Some((fields, env)) = self.collect_nominal_field_types(pool, fcu, target_ty) else {
-            return true;
+            return false;
         };
         for raw_fty in fields {
             let fty = match pool.view(raw_fty) {
@@ -1834,12 +1844,13 @@ impl StagedSynthDefs {
                     .intern_term(tid, &TermKey::ComptimeFunction(sig_term));
             }
             let eff_unsafe = m.is_unsafe || m.body_source.is_none();
-            if m.is_pure {
-                sig_term = fcu.pool.intern_term(tid, &TermKey::PureFunction(sig_term));
-            } else if eff_unsafe {
+            if eff_unsafe {
                 sig_term = fcu
                     .pool
                     .intern_term(tid, &TermKey::UnsafeFunction(sig_term));
+            }
+            if m.is_pure {
+                sig_term = fcu.pool.intern_term(tid, &TermKey::PureFunction(sig_term));
             }
             let mut f_flags = DeclFlags::IS_SYNTHETIC;
             if m.is_public {
@@ -2258,12 +2269,13 @@ impl StagedSynthDefs {
                         .intern_term(tid, &TermKey::ComptimeFunction(sig_term));
                 }
                 let eff_unsafe = m.is_unsafe || m.body_source.is_none();
-                if m.is_pure {
-                    sig_term = fcu.pool.intern_term(tid, &TermKey::PureFunction(sig_term));
-                } else if eff_unsafe {
+                if eff_unsafe {
                     sig_term = fcu
                         .pool
                         .intern_term(tid, &TermKey::UnsafeFunction(sig_term));
+                }
+                if m.is_pure {
+                    sig_term = fcu.pool.intern_term(tid, &TermKey::PureFunction(sig_term));
                 }
 
                 let mut m_flags = DeclFlags::IS_SYNTHETIC | scope_flags;
