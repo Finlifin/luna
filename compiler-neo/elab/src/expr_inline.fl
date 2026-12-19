@@ -96,6 +96,34 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         value.select(TermId.val_true, TermId.val_false)
     }
 
+    -- Only a known symbol can be replayed with an open type. A local
+    -- key must have an immutable constant initializer in the VM frame.
+    fn fixed_field_key(*self, id: ExprId, mark: luna_body_ir.BodyMark) -> bool {
+        let body = self.unit.*.body.body;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: id }
+        let .reflection(.binary { op: .type_has_field, left, right }) = view else { return false; }
+        let subject = luna_body_ir.BodyExprView<.body = body> { id: left }
+        let .constant(.type_value(t)) = subject else { return false; }
+        return false while t.has_runtime_env() or not (fc.pool.tag_of(t.core) matches .nominal or .record);
+        let key = luna_body_ir.BodyExprView<.body = body> { id: right }
+        var expr = right;
+        if key is .local_read(slot) do {
+            let local = body.locals_slice()[slot.index()].*;
+            return false while local.is_param or local.is_mutable or not local.is_comptime;
+            let (_, value)? = expr_stage.local_binding(body, slot, mark.expr_len) else { return false; }
+            expr = value;
+        }
+        let symbol = luna_body_ir.BodyExprView<.body = body> { id: expr }
+        symbol match {
+            .constant(.symbol(_)) => true,
+            .constant(
+                .comptime_value(v),
+            ) => not v.has_runtime_env() and fc.pool.tag_of(v.core) == .val_symbol,
+            .constant(.term(v)) => fc.pool.tag_of(v) == .val_symbol,
+            _ => false,
+        }
+    }
+
     fn fold_selector(
         *self,
         id: HirNodeId,
@@ -114,7 +142,10 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             },
         }
         var bindings = Vec<ExprId>.new();
-        if expr_stage.open_comptime_call(fc, self.unit.*.body.body, mark, bindings.ref, .selector = true) {
+        if
+            expr_stage.open_comptime_call(fc, self.unit.*.body.body, mark, bindings.ref, .selector = true)
+                and not self.fixed_field_key(expression, mark)
+        {
             let known = self.known_selector(expression);
             self.unit.*.body.rollback(mark);
             return known;

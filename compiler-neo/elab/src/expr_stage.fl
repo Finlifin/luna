@@ -59,6 +59,18 @@ where
     }
 }
 
+-- A direct reflection wrapper cannot hide initialization, side effects
+-- or an earlier exit. Inspect the root after stripping an empty block.
+fn query_root(body: *BodyIr<>) -> ?ExprId {
+    let root = body.root.*?;
+    let top = BodyExprView<.body = body> { id: root }
+    if top is .control_flow(.block { statements, result, ... }) do {
+        return null while statements.len != 0u32;
+        return result;
+    }
+    root
+}
+
 -- A VM evaluating a subexpression has a fresh frame. Only replay
 -- immutable leaf bindings, never an initializer that might call user
 -- code. An open local belongs to the enclosing comptime invocation.
@@ -201,13 +213,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return null while not src.owner.modifiers.is_comptime or not src.owner.modifiers.is_pure;
         let guard = fc.decls.body(decl)?;
         let body = guard.view();
-        let root = body.root.*?;
-        var id = root;
-        let top = BodyExprView<.body = body> { id: id }
-        if top is .control_flow(.block { statements, result, ... }) do {
-            return null while statements.len != 0u32;
-            id = result?;
-        }
+        let id = query_root(body)?;
         let query = BodyExprView<.body = body> { id: id }
         let .reflection(.query { op: .reflect_unary, selector, operand }) = query else { return null; }
         let param = BodyExprView<.body = body> { id: operand }

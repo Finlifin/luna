@@ -512,6 +512,27 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         ty(reduced)
     }
 
+    -- A field projection substitutes the actual arguments into a declared
+    -- field type. The result can retain a binder from the caller. The
+    -- ordinary invocation below still checks constraints and runs the VM.
+    fn open_field_query(*self, decl: DeclId, args: Slice<TermId>) -> bool {
+        return false while args.len() != 2usize;
+        let subject = args[0usize].*;
+        let tag = fc.pool.tag_of(subject);
+        return false while not (tag matches .nominal or .record)
+            or fc.pool.tag_of(args[1usize].*) != .val_symbol;
+        let guard? = fc.decls.body(decl) else { return false; }
+        let body = guard.view();
+        let id? = expr_stage.query_root(body) else { return false; }
+        let query = BodyExprView<.body = body> { id: id }
+        let .reflection(.binary { op: .struct_field_type, left, right }) = query else { return false; }
+        let a = BodyExprView<.body = body> { id: left }
+        let b = BodyExprView<.body = body> { id: right }
+        let .local_read(ta) = a else { return false; }
+        let .local_read(tb) = b else { return false; }
+        ta.index() == 0usize and tb.index() == 1usize
+    }
+
     -- Ordinary comptime functions need not be injective. First let the
     -- arguments determine the substitution. Reduce the application when
     -- all its inputs are available, then compare the resulting type.
@@ -546,7 +567,8 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
 
-        return t while not infra_rows.all_closed(pool, terms.as_slice());
+        return t while not infra_rows.all_closed(pool, terms.as_slice())
+            and (n != 0usize or not self.open_field_query(d, terms.as_slice()));
         var source = self.input.*;
         var previous = source.type_calls;
         var depth = 0u32;
