@@ -126,7 +126,7 @@ struct NonSyncAlloc {}
 
 impl Send for NonSyncAlloc {}
 
-impl Allocator for NonSyncAlloc {
+unsafe impl Allocator for NonSyncAlloc {
     fn allocate(*self, _layout: Layout) -> !AllocErr RawBlock {
         error AllocErr.OutOfMemory
     }

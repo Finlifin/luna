@@ -865,7 +865,7 @@ pub struct BudgetAllocator {
     alloc_calls: u32,
 }
 
-impl Allocator for BudgetAllocator {
+unsafe impl Allocator for BudgetAllocator {
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         self.alloc_calls.* = self.alloc_calls.*.wrapping_add(1u32);
         let sz = layout.byte_size();

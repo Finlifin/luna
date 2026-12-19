@@ -136,7 +136,7 @@ fn make_opt_pair(some: bool) -> ?Tuple<Tracked, Tracked> {
 }
 
 struct TrackAlloc { deallocs: i32 }
-impl Allocator for TrackAlloc {
+unsafe impl Allocator for TrackAlloc {
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         DefaultAllocator.default.allocate(layout)
     }

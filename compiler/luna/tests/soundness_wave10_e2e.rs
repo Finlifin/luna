@@ -254,7 +254,7 @@ impl Ord for Item {
 struct TagAlloc {
     deallocs: i32,
 }
-impl Allocator for TagAlloc {
+unsafe impl Allocator for TagAlloc {
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         DefaultAllocator.default.allocate(layout)
     }

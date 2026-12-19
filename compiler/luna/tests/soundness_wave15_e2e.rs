@@ -817,7 +817,7 @@ use std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};
 static DEALLOCS: AtomicU64 = static_atomic_u64(0u64);
 
 struct TrackAlloc {}
-impl Allocator for TrackAlloc {
+unsafe impl Allocator for TrackAlloc {
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         DefaultAllocator.default.allocate(layout)
     }

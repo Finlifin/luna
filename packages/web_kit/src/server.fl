@@ -366,7 +366,7 @@ pub fn serve_http1_connection(
                     shift_vec_left(rx_buf.ref, consumed);
 
                     -- O(1) scratchpad rewind: 0 system malloc/free across warm Keep-Alive requests!
-                    scratch.reset();
+                    unsafe { scratch.reset(); }
                 },
             }
         }

@@ -1064,7 +1064,7 @@ impl Splice for MimAllocator {
 
 pub typealias SlabAllocator = MimAllocator;
 
-impl Allocator for MimAllocator {
+unsafe impl Allocator for MimAllocator {
     spec fn alloc_state_view(*self) -> MemoryView {
         empty_view()
     }

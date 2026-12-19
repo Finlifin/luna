@@ -90,14 +90,14 @@ impl FixedBufferAllocator {
         FixedBufferMark { offset: self.offset.*, live_count: self.live_count.* }
     }
 
-    pub fn rewind(*self, saved: FixedBufferMark) {
+    pub unsafe fn rewind(*self, saved: FixedBufferMark) {
         if saved.offset <= self.offset.* {
             self.offset.* = saved.offset;
             self.live_count.* = saved.live_count;
         }
     }
 
-    pub fn reset(*self) {
+    pub unsafe fn reset(*self) {
         self.offset.* = 0;
         self.live_count.* = 0;
     }
@@ -154,7 +154,7 @@ impl FixedBufferAllocator {
     }
 }
 
-impl Allocator for FixedBufferAllocator {
+unsafe impl Allocator for FixedBufferAllocator {
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         self.alloc_raw(layout)
     }
@@ -281,7 +281,9 @@ where
     quote backing: lift *Backing,
 {
     fn drop(*self) {
-        self.reset();
+        unsafe {
+            self.reset();
+        }
     }
 }
 
@@ -416,7 +418,7 @@ where
         }
     }
 
-    pub fn rewind(*self, saved: ArenaMark) {
+    pub unsafe fn rewind(*self, saved: ArenaMark) {
         self.raw_saved_cursor.* = 0;
         self.raw_saved_end.* = 0;
         self.raw_saved_data_start.* = 0;
@@ -461,7 +463,7 @@ where
         Retain the single largest slab while releasing all other slabs back to
         `backing`, resetting the bump cursor with ZERO syscalls on repeated reuse.
     -}
-    pub fn reset_retain(*self) {
+    pub unsafe fn reset_retain(*self) {
         self.raw_saved_cursor.* = 0;
         self.raw_saved_end.* = 0;
         self.raw_saved_data_start.* = 0;
@@ -533,7 +535,7 @@ where
         self.raw_chunk_count.* = 1;
     }
 
-    pub fn reset(*self) {
+    pub unsafe fn reset(*self) {
         var cur = self.raw_head_addr.*;
         self.raw_head_addr.* = 0;
         self.raw_cursor.* = 0;
@@ -731,7 +733,7 @@ where
     }
 }
 
-impl Allocator for ArenaAllocator<.Backing = Backing, .backing = backing>
+unsafe impl Allocator for ArenaAllocator<.Backing = Backing, .backing = backing>
 where
     Backing: Type,
     requires Backing :- Allocator,

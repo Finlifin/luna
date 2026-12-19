@@ -191,7 +191,7 @@ impl LockedArena {
     }
 }
 
-impl Allocator for LockedArena {
+unsafe impl Allocator for LockedArena {
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         let guard = self.backing.lock();
         guard.as_ptr().allocate(layout)

@@ -784,3 +784,250 @@ fn main() -> i32 {
         );
     });
 }
+
+/// Issues #0137, #0174, #0191, #0241 (DR-0012):
+/// - `Allocator` is `pub unsafe trait` (safe `impl Allocator` rejected).
+/// - `RawBlock.from_raw_parts` requires `unsafe`.
+/// - Bulk reclamation (`reset`/`reset_retain`/`rewind`) on `ArenaAllocator`,
+///   `FixedBufferAllocator`, `PoolAllocator`, `ScratchAllocator`, and
+///   `CursorAllocator` requires `unsafe`.
+/// - `CursorAllocator.allocate` rejects alignment wraparound instead of
+///   returning NULL `0x0` or corrupting `cursor_addr`.
+/// - `Box.{into_raw, leak}` declare `&alloc *T` reachability and still allow
+///   escaping allocations from global `DefaultAllocator.default`.
+#[test]
+fn issue_0137_0174_0191_0241_dr0012_allocator_safety() {
+    with_large_stack(|| {
+        let dir = TempCaseDir::new("dr0012");
+
+        // 1. Safe `impl Allocator` is rejected because `Allocator` is an `unsafe trait`.
+        let (errs, diag) = check_case(
+            dir.path(),
+            "safe_impl_allocator",
+            r#"
+use std.mem.{AllocErr, Allocator, Layout, RawBlock};
+
+struct BadAlloc {}
+
+impl Allocator for BadAlloc {
+    fn allocate(*self, _layout: Layout) -> !AllocErr RawBlock {
+        error AllocErr.OutOfMemory
+    }
+    fn allocate_zeroed(*self, _layout: Layout) -> !AllocErr RawBlock {
+        error AllocErr.OutOfMemory
+    }
+    unsafe fn deallocate(*self, _block: RawBlock) {}
+    unsafe fn reallocate(*self, _block: RawBlock, _new_layout: Layout) -> !AllocErr RawBlock {
+        error AllocErr.OutOfMemory
+    }
+}
+
+fn main() -> i32 { 0 }
+"#,
+        );
+        assert!(
+            errs > 0,
+            "expected safe `impl Allocator` to be rejected, got:\n{diag}"
+        );
+
+        // 2. Safe `RawBlock.from_raw_parts` is rejected (`E2262`).
+        let (errs, diag) = check_case(
+            dir.path(),
+            "safe_raw_block",
+            r#"
+use std.mem.{Layout, RawBlock};
+fn main() -> i32 {
+    let l? = Layout.of(u64) else { return 1; }
+    let _ = RawBlock.from_raw_parts(0x1000usize, l);
+    0
+}
+"#,
+        );
+        assert!(
+            errs > 0 && diag.contains("E2262"),
+            "expected E2262 on safe `RawBlock.from_raw_parts`, got errs={errs}:\n{diag}"
+        );
+
+        // 3. Safe bulk `reset` / `reset_retain` / `rewind` rejected (`E2262`).
+        let bulk_cases: &[(&str, &str)] = &[
+            (
+                "arena_reset",
+                r#"
+use std.mem.ArenaAllocator;
+fn main() -> i32 {
+    var a = ArenaAllocator.new();
+    a.reset();
+    0
+}
+"#,
+            ),
+            (
+                "arena_reset_retain",
+                r#"
+use std.mem.ArenaAllocator;
+fn main() -> i32 {
+    var a = ArenaAllocator.new();
+    a.reset_retain();
+    0
+}
+"#,
+            ),
+            (
+                "arena_rewind",
+                r#"
+use std.mem.ArenaAllocator;
+fn main() -> i32 {
+    var a = ArenaAllocator.new();
+    let m = a.mark();
+    a.rewind(m);
+    0
+}
+"#,
+            ),
+            (
+                "fixed_reset",
+                r#"
+use std.mem.{FixedBufferAllocator, Layout, RawBlock};
+fn main() -> i32 {
+    var buf = Array<u8, 64>.from_repeat(0u8);
+    let l? = Layout.new(64u64, 1u64) else { return 1; }
+    var a = unsafe { FixedBufferAllocator.from_raw_block(RawBlock.from_raw_parts(builtin.mem.ptr_addr(buf.as_ptr()), l)) };
+    a.reset();
+    0
+}
+"#,
+            ),
+            (
+                "fixed_rewind",
+                r#"
+use std.mem.{FixedBufferAllocator, Layout, RawBlock};
+fn main() -> i32 {
+    var buf = Array<u8, 64>.from_repeat(0u8);
+    let l? = Layout.new(64u64, 1u64) else { return 1; }
+    var a = unsafe { FixedBufferAllocator.from_raw_block(RawBlock.from_raw_parts(builtin.mem.ptr_addr(buf.as_ptr()), l)) };
+    let m = a.mark();
+    a.rewind(m);
+    0
+}
+"#,
+            ),
+            (
+                "pool_reset",
+                r#"
+use std.mem.PoolAllocator;
+fn main() -> i32 {
+    var p = PoolAllocator<i32>.new();
+    p.reset();
+    0
+}
+"#,
+            ),
+            (
+                "pool_reset_retain",
+                r#"
+use std.mem.PoolAllocator;
+fn main() -> i32 {
+    var p = PoolAllocator<i32>.new();
+    p.reset_retain();
+    0
+}
+"#,
+            ),
+            (
+                "scratch_reset",
+                r#"
+use std.mem.ScratchAllocator;
+fn main() -> i32 {
+    var buf = Array<u8, 64>.from_repeat(0u8);
+    var s = unsafe { ScratchAllocator.from_raw_parts(builtin.mem.ptr_addr(buf.as_ptr()), 64usize) };
+    s.reset();
+    0
+}
+"#,
+            ),
+            (
+                "scratch_rewind",
+                r#"
+use std.mem.ScratchAllocator;
+fn main() -> i32 {
+    var buf = Array<u8, 64>.from_repeat(0u8);
+    var s = unsafe { ScratchAllocator.from_raw_parts(builtin.mem.ptr_addr(buf.as_ptr()), 64usize) };
+    let m = s.mark();
+    s.rewind(m);
+    0
+}
+"#,
+            ),
+            (
+                "cursor_reset",
+                r#"
+use std.mem.CursorAllocator;
+fn main() -> i32 {
+    var buf = Array<u8, 64>.from_repeat(0u8);
+    var c = unsafe { CursorAllocator.from_raw_parts(builtin.mem.ptr_addr(buf.as_ptr()), 64usize) };
+    c.reset();
+    0
+}
+"#,
+            ),
+        ];
+
+        for (name, src) in bulk_cases {
+            let (errs, diag) = check_case(dir.path(), name, src);
+            assert!(
+                errs > 0 && diag.contains("E2262"),
+                "case `{name}`: expected E2262, got errs={errs}:\n{diag}"
+            );
+        }
+
+        // 4. Positive O0/O2: CursorAllocator alignment wraparound returns OutOfMemory
+        // (never NULL 0x0 or corrupted pos), unsafe reset works, and global Box.leak escapes.
+        let ok_src = r#"
+use std.mem.{Allocator, Box, CursorAllocator, Layout};
+
+fn leak_global() -> *i32 {
+    let b = Box<i32>.new(42);
+    b.leak()
+}
+
+fn main() -> i32 {
+    -- #0241 alignment wraparound near usize::MAX must return OutOfMemory, not 0x0!
+    let hi_base: usize = 0xFFFFFFFFFFFFFF01usize;
+    var hi_cur = unsafe { CursorAllocator.from_raw_parts(hi_base, 128usize) };
+    let big_layout? = Layout.new(8u64, 256u64) else { return 1; }
+    let wrap_rejected = hi_cur.allocate(big_layout) match {
+        _! => false,
+        error _ => true,
+    };
+    if not wrap_rejected or hi_cur.cursor_addr() != hi_base {
+        return 2;
+    }
+
+    -- Normal CursorAllocator + unsafe reset + global Box.leak.
+    var backing = Array<u8, 256>.from_repeat(0u8);
+    let base = unsafe { builtin.mem.ptr_addr(backing.as_ptr()) };
+    var cur = unsafe { CursorAllocator.from_raw_parts(base, 256usize) };
+    do {
+        let b = Box<u64, .A = CursorAllocator, .allocator = cur.ref>.try_new(77u64) match {
+            v! => v,
+            error _ => return 3,
+        };
+        if b.into_inner() != 77u64 { return 4; }
+    };
+    unsafe { cur.reset(); }
+    if cur.used() != 0usize { return 5; }
+
+    let leaked = leak_global();
+    if leaked.* == 42 { 0 } else { 6 }
+}
+"#;
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "ok_o0", ok_src, OptimizationLevel::O0),
+            "dr0012 ok O0",
+        );
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "ok_o2", ok_src, OptimizationLevel::O2),
+            "dr0012 ok O2",
+        );
+    });
+}

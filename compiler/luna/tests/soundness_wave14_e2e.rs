@@ -131,7 +131,7 @@ impl Drop for Tracked {
 }
 
 struct TrackAlloc {}
-impl Allocator for TrackAlloc {
+unsafe impl Allocator for TrackAlloc {
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         DefaultAllocator.default.allocate(layout)
     }
@@ -747,7 +747,7 @@ impl Drop for Tracked {
 }
 
 struct TrackAlloc {}
-impl Allocator for TrackAlloc {
+unsafe impl Allocator for TrackAlloc {
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         DefaultAllocator.default.allocate(layout)
     }

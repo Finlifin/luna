@@ -101,7 +101,7 @@ pub fn deserialize_finish_reader(reader: *JsonRawReader) -> !DeserializeErr void
     reader.expect_eof()
 }
 
-impl Allocator for JsonCursorAlloc {
+unsafe impl Allocator for JsonCursorAlloc {
     fn allocate(*self, _layout: Layout) -> !AllocErr RawBlock
     where
         outcomes modify(Self.as(Allocator).alloc_state_view(self)) and read(.heap) and write(.heap) and kill(.heap),

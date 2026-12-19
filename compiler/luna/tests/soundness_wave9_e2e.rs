@@ -124,7 +124,7 @@ struct TagAlloc {
     id: i32,
     dealloc_sum: i32,
 }
-impl Allocator for TagAlloc {
+unsafe impl Allocator for TagAlloc {
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         DefaultAllocator.default.allocate(layout)
     }
