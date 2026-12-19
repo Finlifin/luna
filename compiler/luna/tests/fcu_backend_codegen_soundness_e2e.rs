@@ -1192,3 +1192,105 @@ pub fn main() -> i32 {
         );
     }
 }
+
+#[test]
+fn issue_0207_i686_linux_layout_matches_llvm_datalayout() {
+    let src = r#"
+struct Pair64 {
+    tag: u8,
+    val: u64,
+}
+
+struct PairF64 {
+    tag: u8,
+    val: f64,
+}
+
+const SZ_U64_STRUCT: usize = Type.size_of(Pair64);
+const AL_U64_STRUCT: usize = Type.align_of(Pair64);
+const AL_U64: usize = Type.align_of(u64);
+const SZ_F64_STRUCT: usize = Type.size_of(PairF64);
+const AL_F64_STRUCT: usize = Type.align_of(PairF64);
+const AL_F64: usize = Type.align_of(f64);
+
+^attrs.abi(.c)
+pub fn layout_code() -> i32 {
+    (SZ_U64_STRUCT * 10000usize
+        + AL_U64_STRUCT * 1000usize
+        + AL_U64 * 100usize
+        + SZ_F64_STRUCT * 10usize
+        + AL_F64_STRUCT
+        + AL_F64)
+        .as(i32)
+}
+
+^attrs.abi(.c)
+pub fn u64_field_offset(p: *Pair64) -> usize {
+    let base = unsafe { builtin.mem.ptr_addr(p) };
+    let fptr = unsafe { builtin.mem.ptr_addr(p.val) };
+    fptr - base
+}
+
+^attrs.abi(.c)
+pub fn f64_field_offset(p: *PairF64) -> usize {
+    let base = unsafe { builtin.mem.ptr_addr(p) };
+    let fptr = unsafe { builtin.mem.ptr_addr(p.val) };
+    fptr - base
+}
+
+pub fn main() -> i32 {
+    var x = Pair64 { tag: 1u8, val: 2u64 };
+    var y = PairF64 { tag: 1u8, val: 2.0f64 };
+    layout_code() + u64_field_offset(x.ref).as(i32) + f64_field_offset(y.ref).as(i32)
+}
+"#;
+    let case = TempCase::new("issue_0207_i686");
+    let entry = case.write("main.fl", src);
+    let bytes = emit_artifact_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O2,
+            lto_mode: LtoMode::None,
+            jobs: 2,
+            verify_modules: true,
+            target_triple: Some("i686-unknown-linux-gnu".to_owned()),
+            ..FcuBuildOptions::default()
+        },
+        SingleModuleArtifact::LlvmIr,
+    )
+    .unwrap_or_else(|e| panic!("[issue_0207 i686 O2] emit LLVM IR failed: {e}"));
+    let ir = String::from_utf8(bytes).expect("LLVM IR is valid UTF-8");
+    assert!(
+        ir.contains("target triple = \"i686-unknown-linux-gnu\""),
+        "expected i686 target triple in IR:\n{ir}"
+    );
+    // 12 * 10000 + 4 * 1000 + 4 * 100 + 12 * 10 + 4 + 4 = 124528
+    assert!(
+        ir.contains("ret i32 124528"),
+        "expected i686 layout_code() == 124528 (size=12, align=4 for Pair64 & PairF64), got:\n{ir}"
+    );
+    for fn_name in ["u64_field_offset", "f64_field_offset"] {
+        let needle = format!("@{fn_name}(");
+        let mut line_start = None;
+        let mut offset = 0usize;
+        for line in ir.split_inclusive('\n') {
+            if line.starts_with("define ") && line.contains(&needle) {
+                line_start = Some(offset);
+                break;
+            }
+            offset += line.len();
+        }
+        let line_start =
+            line_start.unwrap_or_else(|| panic!("missing define @{fn_name} in IR:\n{ir}"));
+        let body_end = ir[line_start..]
+            .find("\n}")
+            .map_or(ir.len(), |i| line_start + i + 2);
+        let fn_ir = &ir[line_start..body_end];
+        assert!(
+            fn_ir.contains("ret i32 4"),
+            "expected LLVM i686 {fn_name} to fold to exact offset 4 matching Flurry layout:\n{fn_ir}"
+        );
+    }
+}

@@ -23,8 +23,9 @@ use semantic_pool::{DeclId, PackedMode, Primitive, TermData, TermId};
 use smallvec::{SmallVec, smallvec};
 
 use crate::llvm_emit::{
-    PhysicalLlvmType, SubstTerm, collect_list_or_tuple_elems, lower_term_to_physical_type,
-    lower_term_with_subst, physical_type_size_align, resolve_in_env,
+    PhysicalLlvmType, SubstTerm, collect_list_or_tuple_elems, fcu_target_data,
+    lower_term_to_physical_type, lower_term_with_subst, physical_type_size_align,
+    physical_type_size_align_for_target, resolve_in_env,
 };
 use crate::unit::CallConv;
 
@@ -237,7 +238,18 @@ fn flatten_physical_type(
     ptr_bits: u32,
     out: &mut Vec<LeafAtom>,
 ) -> FlattenInfo {
-    let ptr_bytes = (ptr_bits as u64).div_ceil(8).max(1);
+    let target = semantic_pool::TargetData::new(ptr_bits)
+        .unwrap_or_else(|_| semantic_pool::TargetData::x86_64());
+    flatten_physical_type_for_target(ty, base_offset, target, out)
+}
+
+fn flatten_physical_type_for_target(
+    ty: &PhysicalLlvmType,
+    base_offset: u64,
+    target: semantic_pool::TargetData,
+    out: &mut Vec<LeafAtom>,
+) -> FlattenInfo {
+    let ptr_bytes = target.pointer_bytes().max(1);
     match ty {
         PhysicalLlvmType::Void | PhysicalLlvmType::Alignment(_) => FlattenInfo {
             size: 0,
@@ -246,7 +258,7 @@ fn flatten_physical_type(
             truncated: false,
         },
         PhysicalLlvmType::Int(bits) => {
-            let (bytes, align) = physical_type_size_align(ty, ptr_bits);
+            let (bytes, align) = physical_type_size_align_for_target(ty, target);
             if *bits > 64 && bytes == 16 {
                 // `i128` / `u128` occupies two `INTEGER` eightbytes on 64-bit targets.
                 out.push(LeafAtom {
@@ -337,15 +349,16 @@ fn flatten_physical_type(
                 size: 8,
                 kind: LeafKind::Float64,
             });
+            let align = target.f64_align();
             FlattenInfo {
                 size: 8,
-                align: 8,
-                unaligned: base_offset % 8 != 0,
+                align,
+                unaligned: base_offset % align != 0,
                 truncated: false,
             }
         }
         PhysicalLlvmType::Array { elem, len } => {
-            let (elem_sz, elem_al) = physical_type_size_align(elem, ptr_bits);
+            let (elem_sz, elem_al) = physical_type_size_align_for_target(elem, target);
             let elem_stride = align_up(elem_sz, elem_al);
             let align = elem_al.max(1);
             let total_size = elem_stride.saturating_mul(*len);
@@ -355,8 +368,12 @@ fn flatten_physical_type(
                 // Zero-sized arrays contribute no scalar leaves and are not truncated.
             } else if *len <= 32 {
                 for i in 0..*len {
-                    let info =
-                        flatten_physical_type(elem, base_offset + i * elem_stride, ptr_bits, out);
+                    let info = flatten_physical_type_for_target(
+                        elem,
+                        base_offset + i * elem_stride,
+                        target,
+                        out,
+                    );
                     unaligned |= info.unaligned;
                     truncated |= info.truncated;
                 }
@@ -372,7 +389,7 @@ fn flatten_physical_type(
             }
         }
         PhysicalLlvmType::Vector { elem, len } => {
-            let (elem_sz, elem_al) = physical_type_size_align(elem, ptr_bits);
+            let (elem_sz, elem_al) = physical_type_size_align_for_target(elem, target);
             let total = elem_sz.saturating_mul(*len as u64);
             let align = if total == 0 {
                 elem_al.max(1)
@@ -415,12 +432,13 @@ fn flatten_physical_type(
                     max_align = max_align.max(*a as u64);
                     continue;
                 }
-                let (fsz, fal) = physical_type_size_align(f, ptr_bits);
+                let (fsz, fal) = physical_type_size_align_for_target(f, target);
                 if !*packed {
                     offset = align_up(offset, fal);
                     max_align = max_align.max(fal);
                 }
-                let info = flatten_physical_type(f, base_offset + offset, ptr_bits, out);
+                let info =
+                    flatten_physical_type_for_target(f, base_offset + offset, target, out);
                 unaligned |= info.unaligned;
                 truncated |= info.truncated;
                 offset += fsz;
@@ -766,9 +784,10 @@ fn flatten_term_for_c_abi(
     contains_union: &mut bool,
     depth: u32,
 ) -> FlattenInfo {
+    let target = fcu_target_data(fcu);
     if depth > 24 {
         let phys = lower_term_with_subst(fcu, raw_term, subst, depth);
-        return flatten_physical_type(&phys, base_offset, ptr_bits, out);
+        return flatten_physical_type_for_target(&phys, base_offset, target, out);
     }
     let resolved = resolve_in_env(fcu, raw_term, subst);
     let term = resolved.term;
@@ -803,7 +822,7 @@ fn flatten_term_for_c_abi(
                 .collect();
             let Some(hdr) = fcu.decls.nominals.get(decl.0) else {
                 let phys = lower_term_with_subst(fcu, term, cur_env, depth);
-                return flatten_physical_type(&phys, base_offset, ptr_bits, out);
+                return flatten_physical_type_for_target(&phys, base_offset, target, out);
             };
             match hdr.kind {
                 DeclKind::Struct | DeclKind::SyntheticStruct
@@ -822,7 +841,7 @@ fn flatten_term_for_c_abi(
                     for w in words.chunks_exact(2) {
                         let fty = TermId(w[1]);
                         let fphys = lower_term_with_subst(fcu, fty, &resolved_args, depth + 1);
-                        let (fsz, fal) = physical_type_size_align(&fphys, ptr_bits);
+                        let (fsz, fal) = physical_type_size_align_for_target(&fphys, target);
                         if !packed {
                             offset = align_up(offset, fal);
                             max_align = max_align.max(fal);
@@ -917,7 +936,7 @@ fn flatten_term_for_c_abi(
                 }
                 _ => {
                     let phys = lower_term_with_subst(fcu, term, cur_env, depth);
-                    flatten_physical_type(&phys, base_offset, ptr_bits, out)
+                    flatten_physical_type_for_target(&phys, base_offset, target, out)
                 }
             }
         }
@@ -928,7 +947,7 @@ fn flatten_term_for_c_abi(
             let mut truncated = false;
             for elem in elems {
                 let fphys = lower_term_with_subst(fcu, elem, cur_env, depth + 1);
-                let (fsz, fal) = physical_type_size_align(&fphys, ptr_bits);
+                let (fsz, fal) = physical_type_size_align_for_target(&fphys, target);
                 offset = align_up(offset, fal);
                 max_align = max_align.max(fal);
                 let info = flatten_term_for_c_abi(
@@ -959,7 +978,7 @@ fn flatten_term_for_c_abi(
             let mut truncated = false;
             for (_, fty) in fields {
                 let fphys = lower_term_with_subst(fcu, fty, cur_env, depth + 1);
-                let (fsz, fal) = physical_type_size_align(&fphys, ptr_bits);
+                let (fsz, fal) = physical_type_size_align_for_target(&fphys, target);
                 offset = align_up(offset, fal);
                 max_align = max_align.max(fal);
                 let info = flatten_term_for_c_abi(
@@ -999,11 +1018,12 @@ fn flatten_term_for_c_abi(
                         .unwrap_or(0);
                     let Some(elem_st) = resolved_args.first() else {
                         let phys = lower_term_with_subst(fcu, term, cur_env, depth);
-                        return flatten_physical_type(&phys, base_offset, ptr_bits, out);
+                        return flatten_physical_type_for_target(&phys, base_offset, target, out);
                     };
                     let elem_phys =
                         lower_term_with_subst(fcu, elem_st.term, &elem_st.env, depth + 1);
-                    let (elem_sz, elem_al) = physical_type_size_align(&elem_phys, ptr_bits);
+                    let (elem_sz, elem_al) =
+                        physical_type_size_align_for_target(&elem_phys, target);
                     let elem_stride = align_up(elem_sz, elem_al);
                     let align = elem_al.max(1);
                     let total_size = elem_stride.saturating_mul(len);
@@ -1096,7 +1116,7 @@ fn flatten_term_for_c_abi(
                     let mut truncated = false;
                     for st in elems {
                         let fphys = lower_term_with_subst(fcu, st.term, &st.env, depth + 1);
-                        let (fsz, fal) = physical_type_size_align(&fphys, ptr_bits);
+                        let (fsz, fal) = physical_type_size_align_for_target(&fphys, target);
                         offset = align_up(offset, fal);
                         max_align = max_align.max(fal);
                         let info = flatten_term_for_c_abi(
@@ -1122,13 +1142,13 @@ fn flatten_term_for_c_abi(
                 }
                 _ => {
                     let phys = lower_term_with_subst(fcu, term, cur_env, depth);
-                    flatten_physical_type(&phys, base_offset, ptr_bits, out)
+                    flatten_physical_type_for_target(&phys, base_offset, target, out)
                 }
             }
         }
         _ => {
             let phys = lower_term_with_subst(fcu, term, cur_env, depth);
-            flatten_physical_type(&phys, base_offset, ptr_bits, out)
+            flatten_physical_type_for_target(&phys, base_offset, target, out)
         }
     }
 }

@@ -165,7 +165,12 @@ impl LayoutWorld for FcuLayoutWorld<'_> {
     }
 
     fn target(&self) -> Option<TargetData> {
-        TargetData::new(self.fcu.target_pointer_bits).ok()
+        TargetData::for_arch_os(
+            &self.fcu.target_arch,
+            &self.fcu.target_os,
+            self.fcu.target_pointer_bits,
+        )
+        .ok()
     }
 
     fn normal_form_role(&mut self, head: DeclId) -> Option<NormalFormRole> {

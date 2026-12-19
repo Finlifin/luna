@@ -1367,11 +1367,13 @@ fn lower_layout<const HFA: bool>(
                     len: 2,
                 },
             };
+            let target = fcu_target_data(fcu);
             let res_phys = lower_layout::<HFA>(fcu, result, cur_env, depth + 1);
-            let (mut max_bytes, mut max_align) = physical_type_size_align(&res_phys, ptr_bits);
+            let (mut max_bytes, mut max_align) =
+                physical_type_size_align_for_target(&res_phys, target);
             for err_t in errors {
                 let ep = lower_layout::<HFA>(fcu, err_t, cur_env, depth + 1);
-                let (eb, ea) = physical_type_size_align(&ep, ptr_bits);
+                let (eb, ea) = physical_type_size_align_for_target(&ep, target);
                 if eb > max_bytes {
                     max_bytes = eb;
                 }
@@ -1379,7 +1381,7 @@ fn lower_layout<const HFA: bool>(
                     max_align = ea;
                 }
             }
-            let payload_phys = union_payload_physical_type(max_bytes, max_align);
+            let payload_phys = union_payload_physical_type_for_target(max_bytes, max_align, target);
             PhysicalLlvmType::Struct {
                 fields: vec![tag_phys, payload_phys],
                 packed: false,
@@ -1430,10 +1432,11 @@ fn lower_layout<const HFA: bool>(
                         // A zero-length array of aligned elements raises both the
                         // aggregate alignment and its stride, including when nested.
                         // Keep all source field offsets, indices and ordinary ABIs.
+                        let target = fcu_target_data(fcu);
                         if hdr.packed_mode == 0
                             && hdr.align_override > 1
                             && fields.iter().all(|field| {
-                                physical_type_size_align(field, fcu.target_pointer_bits).1
+                                physical_type_size_align_for_target(field, target).1
                                     < u64::from(hdr.align_override)
                             })
                         {
@@ -1445,6 +1448,7 @@ fn lower_layout<const HFA: bool>(
                         };
                     }
                     DeclKind::Union => {
+                        let target = fcu_target_data(fcu);
                         let words = fcu.pool.extra_slice(hdr.fields);
                         let mut members = Vec::new();
                         let mut max_bytes = 0u64;
@@ -1452,7 +1456,7 @@ fn lower_layout<const HFA: bool>(
                         for w in words.chunks_exact(2) {
                             let fphys =
                                 lower_layout::<HFA>(fcu, TermId(w[1]), &resolved_args, depth + 1);
-                            let (fb, fa) = physical_type_size_align(&fphys, ptr_bits);
+                            let (fb, fa) = physical_type_size_align_for_target(&fphys, target);
                             if HFA && fb != 0 {
                                 members.push(fphys);
                             }
@@ -1463,7 +1467,8 @@ fn lower_layout<const HFA: bool>(
                                 max_align = fa;
                             }
                         }
-                        let storage = union_payload_physical_type(max_bytes, max_align);
+                        let storage =
+                            union_payload_physical_type_for_target(max_bytes, max_align, target);
                         if HFA && let Some(view) = crate::c_abi::union_hfa_view(&members, &storage)
                         {
                             return view;
@@ -1471,6 +1476,7 @@ fn lower_layout<const HFA: bool>(
                         return storage;
                     }
                     DeclKind::Newtype => {
+                        let target = fcu_target_data(fcu);
                         let words = fcu.pool.extra_slice(hdr.fields);
                         if let Some(w) = words.chunks_exact(2).next() {
                             let inner = lower_layout::<HFA>(
@@ -1480,7 +1486,7 @@ fn lower_layout<const HFA: bool>(
                                 depth + 1,
                             );
                             if hdr.align_override > 1
-                                && physical_type_size_align(&inner, ptr_bits).1
+                                && physical_type_size_align_for_target(&inner, target).1
                                     < u64::from(hdr.align_override)
                             {
                                 return PhysicalLlvmType::Struct {
@@ -1505,10 +1511,11 @@ fn lower_layout<const HFA: bool>(
                         };
                     }
                     DeclKind::Enum | DeclKind::SyntheticEnum => {
+                        let target = fcu_target_data(fcu);
                         if let Some(pe) = fcu.pattern_enums.read().get(&decl) {
                             let inner = PhysicalLlvmType::Int(pe.bit_width.max(1));
                             if hdr.align_override > 1
-                                && physical_type_size_align(&inner, ptr_bits).1
+                                && physical_type_size_align_for_target(&inner, target).1
                                     < u64::from(hdr.align_override)
                             {
                                 return PhysicalLlvmType::Struct {
@@ -1539,7 +1546,7 @@ fn lower_layout<const HFA: bool>(
                                             packed: false,
                                         }
                                     } else if hdr.align_override > 1
-                                        && physical_type_size_align(&single, ptr_bits).1
+                                        && physical_type_size_align_for_target(&single, target).1
                                             < u64::from(hdr.align_override)
                                     {
                                         return PhysicalLlvmType::Struct {
@@ -1566,16 +1573,17 @@ fn lower_layout<const HFA: bool>(
                                 PhysicalLlvmType::Struct {
                                     fields: vec![
                                         PhysicalLlvmType::Int(tag_bits),
-                                        union_payload_physical_type(
+                                        union_payload_physical_type_for_target(
                                             info.max_payload_bytes,
                                             info.max_payload_align,
+                                            target,
                                         ),
                                     ],
                                     packed: false,
                                 }
                             }
                         };
-                        return apply_enum_align_override(base, hdr.align_override, ptr_bits);
+                        return apply_enum_align_override(base, hdr.align_override, target);
                     }
                     _ => {}
                 }
@@ -1799,8 +1807,12 @@ struct EnumPhysicalLayoutInfo {
 }
 
 /// Construct an LLVM payload union storage type with exact `(align_up(max_bytes, max_align), max_align)`
-/// matching `semantic_pool::union_layout`.
-fn union_payload_physical_type(max_bytes: u64, max_align: u64) -> PhysicalLlvmType {
+/// matching `semantic_pool::union_layout` for `target`.
+fn union_payload_physical_type_for_target(
+    max_bytes: u64,
+    max_align: u64,
+    target: semantic_pool::TargetData,
+) -> PhysicalLlvmType {
     if max_bytes == 0 {
         if max_align > 1 {
             return PhysicalLlvmType::Struct {
@@ -1826,11 +1838,11 @@ fn union_payload_physical_type(max_bytes: u64, max_align: u64) -> PhysicalLlvmTy
             elem: Box::new(PhysicalLlvmType::Int(32)),
             len: max_bytes.div_ceil(4).max(1),
         },
-        8 => PhysicalLlvmType::Array {
+        8 if target.i64_align() == 8 => PhysicalLlvmType::Array {
             elem: Box::new(PhysicalLlvmType::Int(64)),
             len: max_bytes.div_ceil(8).max(1),
         },
-        16 => PhysicalLlvmType::Array {
+        16 if target.i128_align() == 16 => PhysicalLlvmType::Array {
             elem: Box::new(PhysicalLlvmType::Int(128)),
             len: max_bytes.div_ceil(16).max(1),
         },
@@ -1867,7 +1879,6 @@ fn enum_physical_layout_info(
     let mut max_bytes = 0u64;
     let mut max_align = 1u64;
     let mut single_variant_fields = Vec::new();
-    let ptr_bits = fcu.target_pointer_bits;
     for vi in 0..count {
         if cursor + 3 > words.len() {
             break;
@@ -1888,14 +1899,15 @@ fn enum_physical_layout_info(
                 ));
                 cursor += 2;
             }
+            let target = fcu_target_data(fcu);
             let (sz, al) = if fphys.len() == 1 {
-                physical_type_size_align(&fphys[0], ptr_bits)
+                physical_type_size_align_for_target(&fphys[0], target)
             } else {
                 let st = PhysicalLlvmType::Struct {
                     fields: fphys.clone(),
                     packed: false,
                 };
-                physical_type_size_align(&st, ptr_bits)
+                physical_type_size_align_for_target(&st, target)
             };
             if sz > max_bytes {
                 max_bytes = sz;
@@ -2028,15 +2040,25 @@ pub fn target_features_inline_compatible(
     true
 }
 
+#[inline]
+pub(crate) fn fcu_target_data(fcu: &Fcu) -> semantic_pool::TargetData {
+    semantic_pool::TargetData::for_arch_os(
+        &fcu.target_arch,
+        &fcu.target_os,
+        fcu.target_pointer_bits,
+    )
+    .unwrap_or_else(|_| semantic_pool::TargetData::x86_64())
+}
+
 /// Append or wrap `PhysicalLlvmType::Alignment(align_override)` onto an enum physical
 /// representation when `align_override > 1` exceeds its natural alignment (#0246).
 fn apply_enum_align_override(
     phys: PhysicalLlvmType,
     align_override: u32,
-    ptr_bits: u32,
+    target: semantic_pool::TargetData,
 ) -> PhysicalLlvmType {
     if align_override <= 1
-        || physical_type_size_align(&phys, ptr_bits).1 >= u64::from(align_override)
+        || physical_type_size_align_for_target(&phys, target).1 >= u64::from(align_override)
     {
         return phys;
     }
@@ -2080,7 +2102,8 @@ pub(crate) fn is_overaligned_newtype(fcu: &Fcu, ty_term: TermId) -> bool {
         .map(|a| resolve_in_env(fcu, a, &[]))
         .collect();
     let inner = lower_layout::<false>(fcu, TermId(w[1]), &resolved_args, 0);
-    physical_type_size_align(&inner, fcu.target_pointer_bits).1 < u64::from(hdr.align_override)
+    physical_type_size_align_for_target(&inner, fcu_target_data(fcu)).1
+        < u64::from(hdr.align_override)
 }
 
 /// Returns `true` when `ty_term` is a scalar-backed enum (`PatternEnum`, `UnitTag`,
@@ -2093,10 +2116,11 @@ pub(crate) fn is_overaligned_scalar_enum(fcu: &Fcu, decl: DeclId, ty_term: TermI
     if !matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum) || hdr.align_override <= 1 {
         return false;
     }
+    let target = fcu_target_data(fcu);
     if let Some(pe) = fcu.pattern_enums.read().get(&decl) {
-        let (_, a) = physical_type_size_align(
+        let (_, a) = physical_type_size_align_for_target(
             &PhysicalLlvmType::Int(pe.bit_width.max(1)),
-            fcu.target_pointer_bits,
+            target,
         );
         return a < u64::from(hdr.align_override);
     }
@@ -2110,10 +2134,8 @@ pub(crate) fn is_overaligned_scalar_enum(fcu: &Fcu, decl: DeclId, ty_term: TermI
     let info = enum_physical_layout_info(fcu, hdr.variants, &resolved_args, 0);
     match info.repr {
         EnumPhysicalRepr::UnitTag { tag_bits } => {
-            let (_, a) = physical_type_size_align(
-                &PhysicalLlvmType::Int(tag_bits),
-                fcu.target_pointer_bits,
-            );
+            let (_, a) =
+                physical_type_size_align_for_target(&PhysicalLlvmType::Int(tag_bits), target);
             a < u64::from(hdr.align_override)
         }
         EnumPhysicalRepr::SingleVariantPayload { field_count: 1 } => info
@@ -2121,37 +2143,40 @@ pub(crate) fn is_overaligned_scalar_enum(fcu: &Fcu, decl: DeclId, ty_term: TermI
             .first()
             .is_some_and(|single| {
                 !matches!(single, PhysicalLlvmType::Void)
-                    && physical_type_size_align(single, fcu.target_pointer_bits).1
+                    && physical_type_size_align_for_target(single, target).1
                         < u64::from(hdr.align_override)
             }),
         _ => false,
     }
 }
 
-/// Compute exact `(size_bytes, align_bytes)` for a [`PhysicalLlvmType`] matching x86-64/SysV ABI.
-pub fn physical_type_size_align(ty: &PhysicalLlvmType, ptr_bits: u32) -> (u64, u64) {
-    let ptr_bytes = (ptr_bits as u64).div_ceil(8).max(1);
+/// Compute exact `(size_bytes, align_bytes)` for a [`PhysicalLlvmType`] matching `target`'s ABI
+/// (e.g. 4-byte `i64`/`f64` alignment on `i686-unknown-linux-gnu`; #0207).
+pub fn physical_type_size_align_for_target(
+    ty: &PhysicalLlvmType,
+    target: semantic_pool::TargetData,
+) -> (u64, u64) {
+    let ptr_bytes = target.pointer_bytes().max(1);
     match ty {
         PhysicalLlvmType::Void => (0, 1),
         PhysicalLlvmType::Alignment(bytes) => (0, u64::from(*bytes)),
         PhysicalLlvmType::Int(bits) => {
-            // LLVM allocates whole alignment units, not the next power of
-            // two in bytes. A u32 width cannot overflow a u64 byte layout.
-            let layout = semantic_pool::layout::integer_layout((*bits).max(1))
-                .expect("physical integer width fits the layout domain");
+            let layout =
+                semantic_pool::layout::integer_layout_for_target((*bits).max(1), Some(target))
+                    .expect("physical integer width fits the layout domain");
             (layout.size, layout.align)
         }
         PhysicalLlvmType::Float16 | PhysicalLlvmType::BFloat16 => (2, 2),
         PhysicalLlvmType::Float32 => (4, 4),
-        PhysicalLlvmType::Float64 => (8, 8),
+        PhysicalLlvmType::Float64 => (8, target.f64_align()),
         PhysicalLlvmType::Ptr | PhysicalLlvmType::FnPtr => (ptr_bytes, ptr_bytes),
         PhysicalLlvmType::Array { elem, len } => {
-            let (es, ea) = physical_type_size_align(elem, ptr_bits);
+            let (es, ea) = physical_type_size_align_for_target(elem, target);
             let stride = if ea > 0 { es.div_ceil(ea) * ea } else { es };
             (stride.saturating_mul(*len), ea.max(1))
         }
         PhysicalLlvmType::Vector { elem, len } => {
-            let (es, ea) = physical_type_size_align(elem, ptr_bits);
+            let (es, ea) = physical_type_size_align_for_target(elem, target);
             let total = es.saturating_mul(*len as u64);
             let align = if total == 0 {
                 ea.max(1)
@@ -2171,7 +2196,7 @@ pub fn physical_type_size_align(ty: &PhysicalLlvmType, ptr_bits: u32) -> (u64, u
             let mut offset = 0u64;
             let mut max_align = 1u64;
             for f in fields {
-                let (fs, fa) = physical_type_size_align(f, ptr_bits);
+                let (fs, fa) = physical_type_size_align_for_target(f, target);
                 let eff_a = if *packed { 1 } else { fa.max(1) };
                 if eff_a > max_align {
                     max_align = eff_a;
@@ -2183,6 +2208,15 @@ pub fn physical_type_size_align(ty: &PhysicalLlvmType, ptr_bits: u32) -> (u64, u
             (total, max_align)
         }
     }
+}
+
+/// Compute exact `(size_bytes, align_bytes)` for a [`PhysicalLlvmType`] using default scalar
+/// alignments for `ptr_bits`. Prefer [`physical_type_size_align_for_target`] when target arch/OS
+/// is known.
+pub fn physical_type_size_align(ty: &PhysicalLlvmType, ptr_bits: u32) -> (u64, u64) {
+    let target = semantic_pool::TargetData::new(ptr_bits)
+        .unwrap_or_else(|_| semantic_pool::TargetData::x86_64());
+    physical_type_size_align_for_target(ty, target)
 }
 
 fn term_bit_packed_width(fcu: &Fcu, term: TermId, depth: u32) -> Option<u32> {

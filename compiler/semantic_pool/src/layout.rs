@@ -8,7 +8,7 @@
 use crate::handles::{Sort, SymId, TermId};
 use crate::pool::SemanticPool;
 use crate::term::{Primitive, TermData};
-use crate::worlds::{LayoutWorld, NormalFormRole};
+use crate::worlds::{LayoutWorld, NormalFormRole, TargetData};
 use smallvec::SmallVec;
 use std::fmt;
 
@@ -264,15 +264,24 @@ pub fn align_up(value: u64, align: u64) -> Result<u64, LayoutError> {
 }
 
 pub fn integer_layout(bits: u32) -> Result<TypeLayout, LayoutError> {
+    integer_layout_for_target(bits, None)
+}
+
+pub fn integer_layout_for_target(
+    bits: u32,
+    target: Option<TargetData>,
+) -> Result<TypeLayout, LayoutError> {
     if bits == 0 {
         return Ok(TypeLayout { size: 0, align: 1 });
     }
     let raw_bytes = u64::from(bits).div_ceil(8);
-    let align = raw_bytes
-        .checked_next_power_of_two()
-        .unwrap_or(16)
-        .min(16)
-        .max(1);
+    let align = if raw_bytes <= 4 {
+        raw_bytes.checked_next_power_of_two().unwrap_or(4).max(1)
+    } else if raw_bytes <= 8 {
+        target.map_or(8, TargetData::i64_align)
+    } else {
+        target.map_or(16, TargetData::i128_align)
+    };
     let size = align_up(raw_bytes, align)?;
     Ok(TypeLayout { size, align })
 }
@@ -370,11 +379,27 @@ pub fn error_result_layout_with_tag(
     branch_count: usize,
     branches: &[TypeLayout],
 ) -> Result<LayoutWithNiche, LayoutError> {
+    error_result_layout_with_tag_for_target(tag_repr, branch_count, branches, None)
+}
+
+pub fn error_result_layout_with_tag_for_target(
+    tag_repr: ErrorTagRepr,
+    branch_count: usize,
+    branches: &[TypeLayout],
+    target: Option<TargetData>,
+) -> Result<LayoutWithNiche, LayoutError> {
     let (tag, niche) = match tag_repr {
-        ErrorTagRepr::LocalCompact { bits } => {
-            (integer_layout(bits)?, tag_niche(branch_count, bits))
-        }
-        ErrorTagRepr::OpenTypeId128Align8 => (OPEN_ERROR_TYPE_ID_TAG_LAYOUT, None),
+        ErrorTagRepr::LocalCompact { bits } => (
+            integer_layout_for_target(bits, target)?,
+            tag_niche(branch_count, bits),
+        ),
+        ErrorTagRepr::OpenTypeId128Align8 => (
+            TypeLayout {
+                size: 16,
+                align: target.map_or(8, TargetData::i64_align),
+            },
+            None,
+        ),
     };
     let payload = union_layout(branches)?;
     let layout = struct_layout(&[tag, payload])?;
@@ -841,7 +866,7 @@ fn layout_with_niche_at(
             }),
         }),
         TermData::Primitive(Primitive::SizedInt { width, .. }) => {
-            Ok(no_niche(integer_layout(width.into())?))
+            Ok(no_niche(integer_layout_for_target(width.into(), world.target())?))
         }
         TermData::Primitive(Primitive::I8 | Primitive::U8) => {
             Ok(no_niche(TypeLayout { size: 1, align: 1 }))
@@ -852,12 +877,17 @@ fn layout_with_niche_at(
         TermData::Primitive(Primitive::I32 | Primitive::U32 | Primitive::F32) => {
             Ok(no_niche(TypeLayout { size: 4, align: 4 }))
         }
-        TermData::Primitive(Primitive::I64 | Primitive::U64 | Primitive::F64) => {
-            Ok(no_niche(TypeLayout { size: 8, align: 8 }))
-        }
+        TermData::Primitive(Primitive::I64 | Primitive::U64) => Ok(no_niche(TypeLayout {
+            size: 8,
+            align: world.target().map_or(8, TargetData::i64_align),
+        })),
+        TermData::Primitive(Primitive::F64) => Ok(no_niche(TypeLayout {
+            size: 8,
+            align: world.target().map_or(8, TargetData::f64_align),
+        })),
         TermData::Primitive(Primitive::I128 | Primitive::U128) => Ok(no_niche(TypeLayout {
             size: 16,
-            align: 16,
+            align: world.target().map_or(16, TargetData::i128_align),
         })),
         TermData::Primitive(Primitive::Isize | Primitive::Usize | Primitive::Continuation) => {
             Ok(no_niche(pointer_layout(world, ty)?))
@@ -882,7 +912,7 @@ fn layout_with_niche_at(
             if width > MAX_BIT_WIDTH {
                 return Err(LayoutError::Unsupported(ty));
             }
-            let layout = integer_layout(width)?;
+            let layout = integer_layout_for_target(width, world.target())?;
             let storage_bits = layout.size * 8;
             let niche = if width > 0 && u64::from(width) < storage_bits && storage_bits <= 64 {
                 let valid = 1u64 << width;
@@ -981,7 +1011,7 @@ fn layout_with_niche_at(
             for &err in &errors {
                 branches.push(layout_with_niche_at(world, err, depth + 1, visiting, fuel)?.layout);
             }
-            error_result_layout_with_tag(tag_repr, branch_count, &branches)
+            error_result_layout_with_tag_for_target(tag_repr, branch_count, &branches, world.target())
         }
         TermData::Tuple(items) => {
             fields_layout_with_niche(world, &items, None, depth + 1, visiting, fuel)
@@ -1151,7 +1181,7 @@ fn layout_with_niche_at(
                             BitPackedError::UnsupportedField { .. } => LayoutError::Unsupported(ty),
                             BitPackedError::WidthOverflow => LayoutError::Overflow,
                         })?;
-                    let layout = integer_layout(bp.total_bits)?;
+                    let layout = integer_layout_for_target(bp.total_bits, world.target())?;
                     Ok(no_niche(layout))
                 }
                 NominalLayoutIds::Union(fields) => {
@@ -1189,7 +1219,7 @@ fn layout_with_niche_at(
                 }
                 NominalLayoutIds::EnumUnit(count) => {
                     let bits = unit_enum_tag_bits(count)?;
-                    let mut layout = integer_layout(bits)?;
+                    let mut layout = integer_layout_for_target(bits, world.target())?;
                     if let Some(explicit) = decl_align
                         && explicit > layout.align
                     {
@@ -1221,7 +1251,7 @@ fn layout_with_niche_at(
                     if width > MAX_BIT_WIDTH {
                         Err(LayoutError::Unsupported(ty))
                     } else {
-                        let mut layout = integer_layout(width)?;
+                        let mut layout = integer_layout_for_target(width, world.target())?;
                         let niche_bits = (layout.size * 8) as u32;
                         if let Some(explicit) = decl_align
                             && explicit > layout.align
@@ -1253,7 +1283,7 @@ fn layout_with_niche_at(
                         .layout
                     } else {
                         let tag_bits = sum_tag_bits(variants.len())?;
-                        let tag = integer_layout(tag_bits)?;
+                        let tag = integer_layout_for_target(tag_bits, world.target())?;
                         let mut payloads =
                             SmallVec::<[TypeLayout; 8]>::with_capacity(variants.len());
                         for v in &variants {

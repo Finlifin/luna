@@ -123,7 +123,9 @@ impl TargetLayout {
     /// Checked semantic facts for front-end invocation configuration. Do not
     /// infer them from the compiler process or change primitive type identity.
     pub fn semantic_target(&self) -> Result<semantic_pool::TargetData, String> {
-        semantic_pool::TargetData::new(self.pointer_bits).map_err(str::to_owned)
+        semantic_pool::TargetData::for_triple(&self.triple)
+            .or_else(|_| semantic_pool::TargetData::new(self.pointer_bits))
+            .map_err(str::to_owned)
     }
 }
 
