@@ -1,0 +1,10 @@
+use std.panic.{CallerLocation, PanicInfo}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    var src = String.from_str("before");
+    let site = CallerLocation.new(src.as_str(), 42u32, 1u32);
+    let b = PanicInfo.new("located", site, true);
+    src.push_str("extra");
+    b.location().unwrap().file().len().as(i32)
+}

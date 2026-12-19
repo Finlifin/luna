@@ -1,0 +1,14 @@
+use std.collections.HashMap;
+
+pub fn main() -> i32 {
+    var map = HashMap<str, u32>.new();
+    let _ = map.insert("x", 42u32);
+    var index = 0usize;
+    while index < 128usize {
+        if map.clone_key_at(index) is key? do {
+            return if key == "x" { 42i32 } else { 1i32 }
+        }
+        index += 1usize;
+    }
+    2i32
+}

@@ -1507,7 +1507,7 @@ impl AsCell for PanicInfo {
 }
 
 impl PanicInfo {
-    pub pure fn new(message: str, location: ?CallerLocation, is_unwind: bool) -> &(message, opt_caller_location_view(location)) Self {
+    pub pure fn new(message: str, location: ?CallerLocation, is_unwind: bool) -> &(message, location) Self {
         PanicInfo { raw_message: message, raw_location: location, raw_is_unwind: is_unwind }
     }
 

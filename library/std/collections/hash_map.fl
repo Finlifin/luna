@@ -1197,7 +1197,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn clone_key_at(*self, index: usize) -> ?K {
+    pub fn clone_key_at(*self, index: usize) -> &self.* &self.buffer() ?K {
         let k_ptr? = self.key_ptr_at(index) else { return null; }
         K.as(Clone).clone(k_ptr)
     }

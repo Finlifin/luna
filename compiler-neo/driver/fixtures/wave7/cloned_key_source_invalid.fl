@@ -1,0 +1,11 @@
+use std.collections.HashMap;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    var source = String.from_str("x");
+    var map = HashMap<str, u32>.new();
+    let _ = map.insert(source.as_str(), 42u32);
+    let key = map.clone_key_at(0usize);
+    source.push_str("more");
+    key.unwrap().len().as(i32)
+}

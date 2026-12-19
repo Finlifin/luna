@@ -1,0 +1,13 @@
+use std.panic.{CallerLocation, PanicInfo}
+
+pub fn main() -> i32 {
+    let a = PanicInfo.new("no location", null, false);
+    let site = CallerLocation.new("x.fl", 42u32, 1u32);
+    let b = PanicInfo.new("located", site, true);
+    let loc = b.location().unwrap();
+    if a.location().is_none() and loc.file() == "x.fl" and b.is_unwind() {
+        loc.line().as(i32)
+    } else {
+        1i32
+    }
+}
