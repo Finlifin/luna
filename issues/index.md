@@ -1854,3 +1854,11 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - 默认客户端标题栏，原生循环可接管绘制。Wayland 菜单使用 xdg_popup，Studio 用 GPU 网格绘制分区菜单。分支内 9 个 demo 的 release 构建通过，包括计算器。计算器用输入采样更新复制反馈，先前自定义槽位的默认 trait 方法特化问题仍需编译器单独跟踪。
 - 该工作树以主树 release luna、本树 library 运行 15 个 luna test 入口，112 项通过，含 Maya 空测试入口。Wayland 原生 ASan/UBSan 测试覆盖标题栏、菜单显示、选择和取消。silver_bench 的 Vulkan 运行完成 1200 帧。
 - 实际 Fish 交互式 PTY 验证了 Alt+Backspace。Studio 在 Linux、Wine X11 和 Wine Wayland 通过 15 帧回放，覆盖菜单及编辑命令。Wine Wayland 在 168/120 缩放下回读 14×28 字格，尚未验证原生 Windows 或逐个 demo 手工点击。
+
+### 2026-12-19 · Silver 极端文档与 SSH 客户端待集成
+
+@hydrogen，`tmp/silver-desktop` 工作树的 `codex/silver-desktop` 自 `cf9a8ade` 追加 `251cc53c`、`a34d7c94`、`59e357a7`。请连同前置改动集成到 dev。需要同步重建 silver_session，Studio 的运行目录已和构建中间产物分离。尚未合入或推送。
+
+- 使用本工作树 library 和主树 release luna，rope、silver_editor、silver_grid、silver_vterm、Studio 的 luna test 共 28 项通过。Linux 和 Wine 通过 Studio 自检、15 帧回放、四组无窗口压力用例及末屏 GPU 检查。Linux 的 test-fish.sh 通过。
+- Linux release 三轮中位数，约 160 MB 的千万行文档建树 189 ms，进程峰值 RSS 约 213 MiB。百万 Unicode 标量单行首次末尾定位约 9 ms，缓存后 20 轮视口跟随、命中和左右移动约 0.14 ms。终端 120×40 连续处理千万行约 1.18 s，保留 2048 行历史。运行方法见 tmp/demos/studio/README.md。
+- 仅在本机回环地址使用临时 libssh 回显端点。Linux OpenSSH、Wine 下 Plink 0.85 和 Win32-OpenSSH 10.4 预览版均申请了 PTY，中文、Alt+Backspace、Ctrl+C、上箭头和回车的字节一致。Windows 管道没有窗口尺寸通知。Plink 报 80×24，OpenSSH 报 0×0 并有控制台警告。远程菜单可复制 stty 命令。未验证真实 Windows 10 1709 机器、密码认证或外部服务器。
