@@ -1,5 +1,6 @@
 use List;
 use builtin.fmt.{ByteWriter, Debug}
+use builtin.mem.{ManuallyDrop, read_unaligned}
 use builtin.{Integer, Symbol, Type, bool, str, usize, void}
 use enums as enums;
 use reflection.structure.{
@@ -70,7 +71,13 @@ where
                     inline if Type.predicates.has_field(Self, sym) {
                         const prefix: str = struct_field_prefix(short_type_name, i, sym);
                         output.write_str(prefix)!;
-                        structs.field_ptr(self, sym).as(Debug).write_debug(output)!;
+                        const fty = structs.FieldType(Self, sym);
+                        inline if Type.align_of(fty) > Type.align_of(Self) {
+                            let md = ManuallyDrop<fty>.new(unsafe { read_unaligned(structs.field_ptr(self, sym)) });
+                            unsafe { md.as_ptr() }.as(Debug).write_debug(output)!;
+                        } else {
+                            structs.field_ptr(self, sym).as(Debug).write_debug(output)!;
+                        }
                     }
                 }
                 output.write_str(" }")

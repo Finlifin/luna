@@ -1833,3 +1833,116 @@ fn main() -> i32 {
         );
     });
 }
+
+/// Issue #0219: Built-in `derive Eq`, `Clone`, `Debug`, `Hash`, `Ord` on
+/// `^attrs.packed.byte` structs must copy misaligned fields (`align_of(F) >
+/// align_of(Self)`) via `read_unaligned` into aligned `ManuallyDrop<F>` locals
+/// instead of passing unaligned `*F` pointers that trigger `#GP`/`SIGSEGV`.
+#[test]
+fn issue_0219_packed_struct_derives_unaligned_safe() {
+    with_large_stack(|| {
+        let dir = TempCaseDir::new("0219");
+
+        let src = r#"
+use std.simd.Simd;
+use std.string.String;
+use std.hash.DefaultHasher;
+use std.mem.Box;
+use std.sync.atomics.{AtomicOrdering, AtomicU32, static_atomic_u32};
+
+static PACKED_DROPS: AtomicU32 = static_atomic_u32(0u32);
+
+struct TrackDrop {
+    bx: Box<i32>,
+}
+
+impl Clone for TrackDrop {
+    fn clone(*self) -> Self {
+        TrackDrop { bx: Box<i32>.new(self.bx.get()) }
+    }
+}
+
+impl Eq for TrackDrop {
+    fn eq(*self, other: *Self) -> bool {
+        self.bx.get() == other.bx.get()
+    }
+}
+
+impl Drop for TrackDrop {
+    fn drop(*self) {
+        let _ = PACKED_DROPS.fetch_add(1u32, AtomicOrdering.relaxed);
+    }
+}
+
+^attrs.packed.byte
+struct PackedSimd {
+    tag: u8,
+    vec: Simd<f64, 4>,
+}
+
+derive Clone, Copy, Eq, Debug for PackedSimd;
+
+^attrs.packed.byte
+struct PackedOrd {
+    tag: u8,
+    val: u128,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for PackedOrd;
+
+^attrs.packed.byte
+struct PackedDrop {
+    tag: u8,
+    td: TrackDrop,
+}
+
+derive Clone, Eq for PackedDrop;
+
+^attrs.compilation.inline_never
+fn run_checks(a: *PackedSimd, b: *PackedSimd, c: *PackedOrd, d: *PackedOrd) -> i32 {
+    if not a.as(Eq).eq(b) { return 1; }
+    let cloned = b.as(Clone).clone();
+    if not cloned.ref.as(Eq).eq(a) { return 2; }
+    var out = String.new();
+    b.as(builtin.fmt.Debug).write_debug(out.ref)! { _ => return 3, };
+    if out.len() == 0usize { return 4; }
+    if not (c.as(Ord).cmp(d) matches .less) { return 5; }
+    var h = DefaultHasher.new();
+    d.as(Hash).hash(h.ref);
+    let _ = h.finish();
+    0
+}
+
+fn main() -> i32 {
+    let arr: Array<PackedSimd, 2> = [
+        PackedSimd { tag: 1u8, vec: Simd<f64, 4>.splat(3.25f64) },
+        PackedSimd { tag: 1u8, vec: Simd<f64, 4>.splat(3.25f64) },
+    ];
+    let ord_arr: Array<PackedOrd, 2> = [
+        PackedOrd { tag: 1u8, val: 10u128 },
+        PackedOrd { tag: 1u8, val: 20u128 },
+    ];
+    let rc = run_checks(arr[0usize], arr[1usize], ord_arr[0usize], ord_arr[1usize]);
+    if rc != 0 { return rc; }
+
+    let before = PACKED_DROPS.load(AtomicOrdering.acquire);
+    do {
+        let p1 = PackedDrop { tag: 1u8, td: TrackDrop { bx: Box<i32>.new(7) } };
+        let p2 = p1.as(Clone).clone();
+        if not p1.as(Eq).eq(p2.ref) { return 6; }
+    };
+    let after = PACKED_DROPS.load(AtomicOrdering.acquire);
+    if (after - before) != 2u32 { return 7; }
+    0
+}
+"#;
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "packed_o0", src, OptimizationLevel::O0),
+            "0219 packed O0",
+        );
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "packed_o2", src, OptimizationLevel::O2),
+            "0219 packed O2",
+        );
+    });
+}

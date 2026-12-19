@@ -1,3 +1,4 @@
+use builtin.mem.{ManuallyDrop, read_unaligned}
 use builtin.{Any, Clone, Symbol, Type, usize}
 use enums as enums;
 use reflection.structure.{enum_variant_field_types, struct_field_names}
@@ -55,7 +56,21 @@ where
                     inline if Type.predicates.has_field(Self, sym) {
                         const fty = structs.FieldType(Self, sym);
                         let prev: < src: *Self |- Any > = acc;
-                        acc = '(structs.tuple_append(~[src = src]<prev>, fty.as(Clone).clone(structs.field_ptr(src, sym))));
+                        inline if Type.align_of(fty) > Type.align_of(Self) {
+                            acc =
+                                '(
+                                    structs
+                                        .tuple_append(
+                                            ~[src = src]<prev>,
+                                            do {
+                                                let md = ManuallyDrop<fty>.new(unsafe { read_unaligned(structs.field_ptr(src, sym)) });
+                                                fty.as(Clone).clone(unsafe { md.as_ptr() })
+                                            },
+                                        )
+                                );
+                        } else {
+                            acc = '(structs.tuple_append(~[src = src]<prev>, fty.as(Clone).clone(structs.field_ptr(src, sym))));
+                        }
                     }
                 }
                 let final_acc: < src: *Self |- Any > = acc;

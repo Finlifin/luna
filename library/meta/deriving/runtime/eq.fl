@@ -1,3 +1,4 @@
+use builtin.mem.{ManuallyDrop, read_unaligned}
 use builtin.{Eq, Symbol, Type, bool, usize}
 use enums as enums;
 use reflection.structure.{enum_variant_field_types, struct_field_names}
@@ -14,10 +15,19 @@ where
             inline for i in 0..names.len() {
                 const sym: Symbol = names[i];
                 inline if Type.predicates.has_field(Self, sym) {
-                    let lhs = structs.field_ptr(self, sym);
-                    let rhs = structs.field_ptr(other, sym);
-                    if not lhs.as(Eq).eq(rhs) {
-                        return false;
+                    const fty = structs.FieldType(Self, sym);
+                    inline if Type.align_of(fty) > Type.align_of(Self) {
+                        let lhs_md = ManuallyDrop<fty>.new(unsafe { read_unaligned(structs.field_ptr(self, sym)) });
+                        let rhs_md = ManuallyDrop<fty>.new(unsafe { read_unaligned(structs.field_ptr(other, sym)) });
+                        if not unsafe { lhs_md.as_ptr() }.as(Eq).eq(unsafe { rhs_md.as_ptr() }) {
+                            return false;
+                        }
+                    } else {
+                        let lhs = structs.field_ptr(self, sym);
+                        let rhs = structs.field_ptr(other, sym);
+                        if not lhs.as(Eq).eq(rhs) {
+                            return false;
+                        }
                     }
                 }
             }
