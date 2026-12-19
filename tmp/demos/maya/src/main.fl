@@ -1,6 +1,5 @@
 -- Copyright (c) 2026 Finlifin
 -- SPDX-License-Identifier: MPL-2.0
-
 use std.prelude.*;
 
 mod layout;
@@ -36,9 +35,11 @@ fn window(app: *Editor, c: *Canvas, smoke: bool, direct: bool, profile: bool, me
         let (pw, ph) = win.physical_size();
         let dpi = win.dpi_scale().max(1.0);
         if dirty and win.frame_ready() {
+            let feedback = app.feedback.tick(win.now_ns());
             c.reuse.* =
                 c.direct.*
                     and navigation
+                    and not feedback
                     and c.generation.* > 0u64
                     and app.tool.* == Tool.select
                     and app.drawer.* == 0
@@ -76,7 +77,7 @@ fn window(app: *Editor, c: *Canvas, smoke: bool, direct: bool, profile: bool, me
             if shown and smoke {
                 return 0;
             }
-            dirty = not shown or profile;
+            dirty = not shown or profile or feedback;
             navigation = true;
         }
         if not dirty or not win.frame_ready() {
@@ -84,6 +85,24 @@ fn window(app: *Editor, c: *Canvas, smoke: bool, direct: bool, profile: bool, me
         }
         while true {
             let ev? = win.poll_event() else { break; }
+            let editing = app.menu.* == 11;
+            if editing {
+                let input: ?silver_gui.WidgetEvent = ev.ref match {
+                    .key_down(k, mods) if k.* != DesktopKey.enter and k.* != DesktopKey.escape => silver_gui.WidgetEvent.desktop_key(k.*, mods.*),
+                    .text_input(_) => silver_gui.WidgetEvent.commit_text,
+                    .clipboard_ready(id, ok) => silver_gui.WidgetEvent.clipboard_ready(id.*, ok.*),
+                    .preedit(_, a, b) => silver_gui.WidgetEvent.preedit(a.*, b.*),
+                    .delete_surrounding(a, b) => silver_gui.WidgetEvent.delete_surrounding(a.*, b.*),
+                    _ => null,
+                }
+                if input is event? do {
+                    let _ = app.query.input(event, win.ref);
+                    app.query.sync_context(win.ref);
+                    navigation = false;
+                    dirty = true;
+                    continue;
+                }
+            }
             ev match {
                 .quit => return 0,
                 .backend_failed => return 4,
@@ -100,7 +119,11 @@ fn window(app: *Editor, c: *Canvas, smoke: bool, direct: bool, profile: bool, me
                 .mouse_move(x, y) => {
                     let previous = app.layout.shelf_at(app.x.*, app.y.*);
                     app.motion(logical(x, dpi), logical(y, dpi));
-                    if app.drag.* != 0 or app.radial.* or app.layout.shelf_at(app.x.*, app.y.*) != previous {
+                    let hovered = app.layout.shelf_at(app.x.*, app.y.*);
+                    if hovered >= 0 and hovered != previous and app.drag.* == 0 {
+                        app.feedback.flash();
+                    }
+                    if app.drag.* != 0 or app.radial.* or hovered != previous {
                         if app.drag.* < 1 or app.drag.* > 3 {
                             navigation = false;
                         }
@@ -145,6 +168,12 @@ fn window(app: *Editor, c: *Canvas, smoke: bool, direct: bool, profile: bool, me
                     dirty = true;
                 },
                 _ => {},
+            }
+            if editing != (app.menu.* == 11) {
+                win.accept_text(not editing);
+                if not editing {
+                    app.query.sync_context(win.ref);
+                }
             }
         }
     }

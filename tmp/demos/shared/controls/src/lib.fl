@@ -106,3 +106,9 @@ test feedback_settles {
     assert(not pulse.tick(10000000000u64));
     assert(pulse.tint(0u32, 0xffffffu32) == 0u32);
 }
+
+test custom_canvas_matches_controls {
+    let c = scheme();
+    assert(c.accent == demo_style.ACCENT);
+    assert(c.tint == demo_style.TINT);
+}

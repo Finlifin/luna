@@ -75,9 +75,11 @@ fn exercise(app: *Editor, c: *Canvas) -> i32 {
     app.press(c, 100, app.layout.bar.* + 89, 1, false, false);
     return 10 while app.scene.active.unwrap_or(99usize) != 0usize;
     app.press(c, 1284, 15, 1, false, false);
-    app.key(DesktopKey.char(108u8), false, false);
-    app.key(DesktopKey.char(111u8), false, false);
-    app.key(DesktopKey.char(111u8), false, false);
+    return 56 while app.menu.* != 11 or not app.query.paste("lox");
+    return 57 while not app.query.apply(.left, .selecting = true) or not app.query.apply(.insert('o'));
+    return 58 while not app.query.apply(.undo) or app.query.text() != "lox";
+    return 59 while not app.query.apply(.redo) or app.query.text() != "loo";
+    app.draw(c);
     app.key(DesktopKey.enter, false, false);
     return 26 while app.pending.* != 36;
     app.key(DesktopKey.escape, false, false);
@@ -180,7 +182,8 @@ fn exercise(app: *Editor, c: *Canvas) -> i32 {
     app.wheel(1);
     return 49 while app.cam.zoom.* <= zoom or app.cam.zoom.* > zoom * 1.05;
     c.bracket(10, 10, 40, 32);
-    return 50 while c.rgb[c.at(30, 13)].* != 0x303030u32 or c.rgb[c.at(30, 38)].* != 0x303030u32;
+    return 50 while c.rgb[c.at(30, 13)].* != 0x2e3838u32 or c.rgb[c.at(30, 38)].* != 0x2e3838u32;
+    return 60 while c.rgb[c.at(30, 41)].* != 0x8bc7b9u32;
     app.draw(c);
     0
 }
