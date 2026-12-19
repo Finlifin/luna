@@ -188,6 +188,15 @@ impl:origins Analysis {
                 let base = path.unwrap_or(Place { root: .param, ordinal: 0u32 });
                 path = base.project(i.as(u32), source)!;
             }
+
+            -- Keep the same arm and field ordinals as the frozen contract.
+            -- A borrowed payload is tracked by the address path above.
+            if layers == 0usize and (node.op matches .optional_present or .error_result) {
+                let base = path.unwrap_or(Place { root: .param, ordinal: 0u32 });
+                let arm =
+                    (node.op == .optional_present or node.first.as(u32) != u32.MAX).select(1u32, 0u32);
+                path = base.payload(arm, i.as(u32), source)!;
+            }
             if node.variant is tag? do {
                 let base = path.unwrap_or(Place { root: .param, ordinal: 0u32 });
                 path = base.payload(tag, i.as(u32), source)!;
@@ -306,6 +315,8 @@ impl:origins Analysis {
         actual: ExprId,
         unknown_contract: bool,
         infer_result: bool,
+        .projected: bool = false,
+        .result_view: bool = false,
         .observe: bool = false,
     ) -> !VerifyErr void {
         let body = self.body.*;
@@ -322,13 +333,24 @@ impl:origins Analysis {
 
         for i in 0usize..paths.len() {
             let p = paths.get(i).unwrap();
-            self.output.resources.record(Fact { action: .read, place: p }, id, .fc = self.fc.*)!;
+            self
+                .output
+                .resources
+                .record(Fact { action: .read, place: p }, id, .projected = projected, .fc = self.fc.*)!;
 
             -- The default bound follows the view's capability even when
             -- its origin is still a parameter. Forwarding a read-only
             -- string must not publish a write to the caller's storage.
             if not observe and carrier != TermId.ty_str and (p.root != .constant or pointer) {
-                self.output.resources.record(Fact { action: .write, place: p }, id, .fc = self.fc.*)!;
+                self
+                    .output
+                    .resources
+                    .record(
+                        Fact { action: .write, place: p },
+                        id,
+                        .projected = projected,
+                        .fc = self.fc.*,
+                    )!;
                 graph.invalidate(p, id, .layout_only = true);
             }
 
@@ -339,12 +361,13 @@ impl:origins Analysis {
                     .record(
                         Fact { action: .connect, place: p, target: Place.EXTERNAL },
                         id,
+                        .projected = projected,
                         .fc = self.fc.*,
                     )!;
             }
 
             if infer_result and carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32) {
-                graph.depend(.register(id), p);
+                graph.depend(.register(id), p, .projected_result = result_view);
             }
         }
     }

@@ -287,6 +287,9 @@ pub enum RawTermTag {
     val_closure_snap = 69,
     val_closure = 70,
     val_store_handle = 71,
+
+    -- [callable path, arity, actual paths...]. No executable call or DeclId.
+    call_view = 72,
 }
 
 impl Clone for RawTermTag {

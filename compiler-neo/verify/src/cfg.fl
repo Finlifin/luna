@@ -497,6 +497,8 @@ impl Builder {
             .capture(.store { capture: _, value }) => self.append(value)!,
             .splice(s) => self.append(s.code)!,
             .spec_op(.condition_check { role: _, condition }) => self.append(condition)!,
+            -- A projected call is type checked but never executed.
+            .spec_op(.unary { kind: 4u8, ... }) or .spec_op(.unary { kind: 5u8, ... }) => {},
             -- A spec primitive constructs a value. Its operands still
             -- execute in this region and must pass purity verification.
             .spec_op(.unary { kind: _, operand: x })

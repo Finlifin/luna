@@ -242,21 +242,27 @@ impl Context {
 
     fn footprint(self, f: Fact) -> String<> {
         let name = self.path(f.place);
-        f.action match {
-            .read => std.fmt.format("read({})", name.as_str()),
-            .write => std.fmt.format("write({})", name.as_str()),
-            .move => std.fmt.format("move({})", name.as_str()),
-            .kill => std.fmt.format("kill({})", name.as_str()),
-            .system_event => String<>.from_str("system()"),
-            .connect => std.fmt.format("connect({}, {})", name.as_str(), self.path(f.target).as_str()),
-            .sub_view => std.fmt.format("sub_view({}, {})", name.as_str(), self.path(f.target).as_str()),
-            .separated => std.fmt.format("separated({}, {})", name.as_str(), self.path(f.target).as_str()),
-            .nonescaping_args => std.fmt.format("nonescaping_args({})", name.as_str()),
-            .returns_only => std.fmt.format("returns_only({})", name.as_str()),
-            .repeatable => std.fmt.format("repeatable({})", name.as_str()),
-            .returned or .element_source => std.fmt.format("&{}", name.as_str()),
-            .empty => String<>.from_str("empty_effect()"),
+        let operation = f.action match {
+            .read => "read",
+            .write => "write",
+            .move => "move",
+            .kill => "kill",
+            .connect => "connect",
+            .sub_view => "sub_view",
+            .separated => "separated",
+            .nonescaping_args => "nonescaping_args",
+            .returns_only => "returns_only",
+            .repeatable => "repeatable",
+            .call_argument => "argument",
+            .call_outcomes => return std.fmt.format("{}(...)'call_outcomes", name.as_str()),
+            .returned or .element_source => return std.fmt.format("&{}", name.as_str()),
+            .system_event => return String<>.from_str("system()"),
+            .empty => return String<>.from_str("empty_effect()"),
         }
+        if f.action matches .connect or .sub_view or .separated {
+            return std.fmt.format("{}({}, {})", operation, name.as_str(), self.path(f.target).as_str());
+        }
+        std.fmt.format("{}({})", operation, name.as_str())
     }
 
     fn start(self, code: DiagCode, site: ?ExprId, message: str) -> CompilerDiag<> {

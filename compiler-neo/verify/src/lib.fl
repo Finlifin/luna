@@ -10,6 +10,7 @@ pub use passes.{
     cleanup_count,
     cleanup_site,
 }
+use call_projections;
 use element_origins;
 use places;
 use quote_origins;

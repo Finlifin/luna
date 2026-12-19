@@ -140,6 +140,7 @@ fn returned(ctx: *Analysis, graph: *DependencyGraph, value: ExprId, at: ExprId) 
             .record(
                 Fact { action: .returned, place: p },
                 at,
+                .projected = graph.projected_result(.register(value), p),
                 .created = graph.origin(.register(value), p),
                 .fc = ctx.fc.*,
             )!;
@@ -851,9 +852,13 @@ impl Analysis {
         bounds.truncate(mark);
     }
 
-    fn apply_call(*self, graph: *DependencyGraph, id: ExprId, site: Call, d: Draft) -> !VerifyErr void {
+    fn apply_call(*self, graph: *DependencyGraph, id: ExprId, site: Call, draft: Draft) -> !VerifyErr void {
         let body = self.body.*;
         let fc = self.fc.*;
+        var d = draft;
+        if site.callee.is_some() {
+            call_projections.instantiate(fc, self.oracle.*, body, id, site, d.ref)!;
+        }
         var behavior = d.behavior;
         var flags = behavior.flags;
         flags.has_dynamic_call = flags.has_dynamic_call or site.dynamic or site.callee.is_none();
@@ -864,7 +869,15 @@ impl Analysis {
 
         if d.default_bound {
             let observe = d.behavior.flags.is_spec;
-            if not observe {
+            let resources = self.output.resources;
+            let projected =
+                site.callee.is_none()
+                    and call_projections.matches_site(body, graph, site, resources.obligations.as_slice())!;
+            let result_view =
+                site.callee.is_none()
+                    and call_projections
+                        .result_matches(fc.pool, body, graph, site, resources.result_views.as_slice())!;
+            if not observe and not projected {
                 self
                     .output
                     .resources
@@ -911,6 +924,8 @@ impl Analysis {
                         site.argument(body, i)!,
                         unknown_contract and not confined and not through_result,
                         infer_result and not confined,
+                        .projected = projected,
+                        .result_view = result_view,
                         .observe = observe,
                     )!;
             }
@@ -1206,7 +1221,7 @@ fn analyze(
         obligations: bounds,
         explicit: not body.contracts.outcomes_exprs.*.is_empty(),
         interface: boundary(fc, id),
-        explicit_return: not sig.returns.is_empty(),
+        explicit_return: sig.declares_reach.*,
         pure_call: sig.pure_call.*,
         requirement: requirement,
         collect_returns: true,
@@ -1223,6 +1238,7 @@ fn analyze(
         }
     }
 
+    resources.result_views.extend_from_slice(sig.views.as_slice());
     for i in 0usize..sig.returns.len() {
         resources.obligations.push(Fact { action: .returned, place: sig.returns.get(i).unwrap() });
     }

@@ -1916,3 +1916,53 @@ test inherited_projection_steps_keep_their_defining_scope {
         assemble(cell, proxy, "pub fn consume(c:*proxy.Wrapper) where outcomes read(c.cell.region()) {}");
     repair(2271u16, direct.as_str(), relay.as_str());
 }
+
+test transitive_view_bound_requires_a_path_to_the_requested_target {
+    repair(
+        7307u16,
+        "pub fn target(x:*u32,y:*u32) where requires sub_view(x,y) {} "
+        "pub fn forward(a:*u32,b:*u32,c:*u32) where requires sub_view(a,b), "
+        "requires sub_view(b,a) { target(a,c); }",
+        "pub fn target(x:*u32,y:*u32) where requires sub_view(x,y) {} "
+        "pub fn forward(a:*u32,b:*u32,c:*u32) where requires sub_view(a,b), "
+        "requires sub_view(b,c) { target(a,c); }",
+    );
+}
+
+test projected_outcomes_do_not_authorize_a_wrapper_write {
+    repair(
+        7301u16,
+        "pub fn apply(p:*u32,f:fn(*u32)) where outcomes f(p)'call_outcomes { p.* = 1u32; f(p); }",
+        "pub fn apply(p:*u32,f:fn(*u32)) where outcomes f(p)'call_outcomes { f(p); }",
+    );
+}
+
+test projected_outcomes_keep_argument_order {
+    repair(
+        7301u16,
+        "pub fn apply(p:*u32,q:*u32,f:fn(*u32,*u32)) where outcomes f(p,q)'call_outcomes { f(q,p); }",
+        "pub fn apply(p:*u32,q:*u32,f:fn(*u32,*u32)) where outcomes f(p,q)'call_outcomes { f(p,q); }",
+    );
+}
+
+test callback_result_bound_requires_the_callback_result {
+    repair(
+        7304u16,
+        "pub fn apply(p:*u32,f:fn(*u32)->*u32) -> &f(p)'call_view *u32 "
+        "where outcomes f(p)'call_outcomes { p }",
+        "pub fn apply(p:*u32,f:fn(*u32)->*u32) -> &f(p)'call_view *u32 "
+        "where outcomes f(p)'call_outcomes { f(p) }",
+    );
+}
+
+test projected_call_survives_private_summary_publication {
+    repair(
+        7301u16,
+        "fn wrap(p:*u32,f:fn(*u32)) where outcomes f(p)'call_outcomes { f(p); } "
+        "pub fn touch(p:*u32) where outcomes write(p) { p.* = 1u32; } "
+        "pub fn run(p:*u32) where outcomes read(p) { wrap(p,touch); }",
+        "fn wrap(p:*u32,f:fn(*u32)) where outcomes f(p)'call_outcomes { f(p); } "
+        "pub fn touch(p:*u32) where outcomes write(p) { p.* = 1u32; } "
+        "pub fn run(p:*u32) where outcomes write(p) { wrap(p,touch); }",
+    );
+}

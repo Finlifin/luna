@@ -22,6 +22,7 @@ struct ResourceGraph {
     requirement: ?luna_base.DeclId = null,
     value_receiver: bool = false,
     indirect_read: bool = false,
+    result_views: Vec<luna_pool.TermId> = Vec<luna_pool.TermId>.new(),
 }
 
 -- The global root preserves the nominal address for call and quote
@@ -43,6 +44,7 @@ impl ResourceGraph {
         id: ExprId,
         .fc: ?*luna_fcu.Fcu<> = null,
         .receiver_read: bool = false,
+        .projected: bool = false,
         .created: ?ExprId = null,
         .local: ?LocalIdx = null,
     ) -> !VerifyErr void {
@@ -64,6 +66,10 @@ impl ResourceGraph {
             .StackEscape(
                 issue,
             ) while fact.action == .connect and p.private_storage() and not fact.target.private_storage();
+
+        -- A matched symbolic invocation accounts for its own effects
+        -- only. Stack escape and immutable storage checks above still apply.
+        return while projected;
         return while fact.action == .connect and fact.target.private_storage();
         return while p.private_storage() or (immutable and fact.action == .read);
 
@@ -172,6 +178,8 @@ enum Slot {
 derive Clone, Copy, Eq, Debug for Slot;
 
 struct Link {
+    projected_result: bool = false,
+
     -- A complete formal still has its own field order. A new aggregate
     -- merely inherits its operands' origins, not their field numbering.
     structural: bool = false,
@@ -230,6 +238,7 @@ impl DependencyGraph {
                 or existing.place != link.place
                 or existing.layout_owner != link.layout_owner;
             var merged = existing;
+            merged.projected_result = existing.projected_result and link.projected_result;
             if
                 existing.killed.is_none()
                     and (link.killed.is_some()
@@ -279,6 +288,7 @@ impl DependencyGraph {
         slot: Slot,
         place: Place,
         .structural: bool = false,
+        .projected_result: bool = false,
         .layout_owner: ?Place = null,
         .created: ?ExprId = null,
     ) {
@@ -292,11 +302,23 @@ impl DependencyGraph {
                     Link {
                         slot: slot,
                         place: place,
+                        projected_result: projected_result,
                         structural: structural,
                         layout_owner: layout_owner,
                         created: origin,
                     },
                 );
+    }
+
+    fn projected_result(*self, slot: Slot, place: Place) -> bool {
+        var found = false;
+        for i in 0usize..self.edges.len() {
+            let edge = self.edges.get(i).unwrap();
+            continue while edge.slot != slot or edge.place != place;
+            return false while not edge.projected_result;
+            found = true;
+        }
+        found
     }
 
     fn origin(*self, slot: Slot, place: Place) -> ?ExprId {
@@ -339,6 +361,7 @@ impl DependencyGraph {
                 .depend(
                     target,
                     p,
+                    .projected_result = link.projected_result and not fresh and project.is_none(),
                     .structural = preserve and link.structural,
                     .layout_owner = region,
                     .created = if fresh { id } else { link.created },

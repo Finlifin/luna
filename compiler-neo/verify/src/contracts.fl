@@ -59,7 +59,9 @@ fn projected(
             while at < step.path.len_usize() {
                 let part = body.projection(step.path, at).ok_or(VerifyErr.CfgMalformed)!;
                 return error VerifyErr.CfgMalformed while part.op == .then_op;
-                path = if part.op == .variant_op {
+                path = if part.op == .error_result {
+                    path.payload((part.tag == u32.MAX).select(0u32, 1u32), part.field, id)!
+                } else if part.op == .optional_present or part.op == .variant_op {
                     path.payload(part.tag, part.field, id)!
                 } else {
                     path.project(part.field, id)!
@@ -474,18 +476,19 @@ fn action(
     a: ?ExprId,
     b: ?ExprId,
     out: *Vec<Fact>,
+    .bindings: Slice<Binding> = Slice<Binding>.empty(),
 ) -> !VerifyErr void {
     var sources = Vec<Place>.new();
     var targets = Vec<Place>.new();
     if a is value? do {
-        views(pool, body, value, sources.ref, 0u32, .connecting = kind == .connect)!;
+        views(pool, body, value, sources.ref, 0u32, .bindings = bindings, .connecting = kind == .connect)!;
     } else {
         return error VerifyErr.CfgMalformed while not (kind matches .system_event or .empty);
         sources.push(Place.EXTERNAL);
     }
 
     if b is value? do {
-        views(pool, body, value, targets.ref, 0u32)!;
+        views(pool, body, value, targets.ref, 0u32, .bindings = bindings)!;
     } else {
         targets.push(Place.EXTERNAL);
     }
@@ -524,6 +527,20 @@ fn action(
     }
 }
 
+fn formal_path(
+    pool: ?*SemanticPool<>,
+    body: *BodyIr<>,
+    id: ExprId,
+    bindings: Slice<Binding>,
+) -> !VerifyErr Place {
+    var paths = Vec<Place>.new();
+    views(pool, body, id, paths.ref, 0u32, .bindings = bindings)!;
+    return error VerifyErr.CfgMalformed while paths.len() != 1usize;
+    let path = paths.get(0usize).unwrap();
+    return error VerifyErr.CfgMalformed while path.private_storage();
+    path
+}
+
 fn collect(
     pool: ?*SemanticPool<>,
     body: *BodyIr<>,
@@ -531,10 +548,38 @@ fn collect(
     out: *Vec<Fact>,
     depth: u32,
     requirement: bool,
+    .bindings: Slice<Binding> = Slice<Binding>.empty(),
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
     let v = BodyExprView<.body = body> { id: id }
     v match {
+        .control_flow(.select_arm { scrutinee, plan, ... }) if not requirement => {
+            let p = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!;
+            return error VerifyErr.CfgMalformed while not p.is_exhaustive or not body.validate_plan(p);
+            var base = Vec<Place>.new();
+            views(pool, body, scrutinee, base.ref, depth + 1u32, .bindings = bindings)!;
+            var scope = Vec<Binding>.new();
+            scope.extend_from_slice(bindings);
+            projected(body, p, base.as_slice(), id, scope.ref)!;
+            for i in p.arms.start_usize()..p.arms.end_usize() {
+                let arm = body.arms_slice()[i].*;
+                continue while not arm.reachable;
+                collect(pool, body, arm.body, out, depth + 1u32, false, .bindings = scope.as_slice())!;
+            }
+        },
+        .spec_op(.unary { kind: 4u8, operand }) if not requirement => {
+            let site = (calls.Call.read(body, operand)!).ok_or(VerifyErr.CfgMalformed)!;
+            let callback = site.function.ok_or(VerifyErr.CfgMalformed)!;
+            let function = formal_path(pool, body, callback, bindings)!;
+            return error VerifyErr.CfgMalformed while function.root != .param;
+            return error VerifyErr.MemoryBudgetExceeded(id) while site.count() + out.len() >= 65536usize;
+            let arity = Place { root: .external, ordinal: site.count().as(u32) }
+            out.push(Fact { action: .call_outcomes, place: function, target: arity });
+            for i in 0usize..site.count() {
+                let path = formal_path(pool, body, site.argument(body, i)!, bindings)!;
+                out.push(Fact { action: .call_argument, place: function, target: path });
+            }
+        },
         .control_flow(.branch { ... })
             if not requirement => outcome_cases.collect(pool, body, id, out, depth)!,
         .spec_op(.atomic_effect { kind, view, target }) if not requirement => {
@@ -546,6 +591,7 @@ fn collect(
                 view,
                 target,
                 out,
+                .bindings = bindings,
             )!;
         },
 
@@ -556,7 +602,7 @@ fn collect(
 
         .spec_op(
             .condition_check { role: _, condition },
-        ) => collect(pool, body, condition, out, depth + 1u32, requirement)!,
+        ) => collect(pool, body, condition, out, depth + 1u32, requirement, .bindings = bindings)!,
         .spec_op(.binary { op, left, right })
             if op == RawOp.mem_sub_view
                 and requirement => action(pool, body, id, .sub_view, left, right, out)!,
@@ -564,8 +610,8 @@ fn collect(
             if op == RawOp.mem_separated
                 and requirement => action(pool, body, id, .separated, left, right, out)!,
         .spec_op(.binary { op, left, right }) if op == RawOp.mem_effect_join => {
-            collect(pool, body, left, out, depth + 1u32, requirement)!;
-            collect(pool, body, right, out, depth + 1u32, requirement)!;
+            collect(pool, body, left, out, depth + 1u32, requirement, .bindings = bindings)!;
+            collect(pool, body, right, out, depth + 1u32, requirement, .bindings = bindings)!;
         },
 
         _ if requirement => {},

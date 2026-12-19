@@ -252,6 +252,10 @@ fn defer_use(
 fn retains(facts: Slice<places.Fact>, .allow_result: bool = false) -> bool {
     for i in 0usize..facts.len() {
         let f = facts[i].*;
+
+        -- An uninstantiated callback may retain an argument independently
+        -- of whether the wrapper itself declares any connect operation.
+        return true while f.action == .call_argument and f.target.root == .param;
         return true while f.place.root == .param
             and (f.action == .connect or (not allow_result and f.action == .returned));
     }

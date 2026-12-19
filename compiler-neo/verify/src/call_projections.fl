@@ -1,0 +1,174 @@
+{-
+    Match the invocation as a whole. Authorizing each argument separately
+    would lose order, aliases, and the identity of the called function.
+-}
+use calls.Call;
+use graphs.DependencyGraph;
+use luna_body_ir.{BodyExprView, BodyIr, ExprId}
+use luna_pool.{RawTermTag, SemanticPool, TermId}
+use oracle.{Draft, Oracle}
+use passes.VerifyErr;
+use places.{Fact, Place}
+use std.prelude.*;
+
+fn declared(fc: *luna_fcu.Fcu<>, id: luna_base.DeclId) -> !VerifyErr bool {
+    let contract = fc.contract_words(id)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    let words? = contract else { return false; }
+    return error VerifyErr.CfgMalformed while words.len() % Fact.WIDTH != 0usize;
+    for i in 0usize..words.len() / Fact.WIDTH {
+        let item = Fact.decode(words.as_slice(), i * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
+        return true while item.action == .call_outcomes;
+    }
+    false
+}
+
+fn permits(bounds: Slice<Fact>, actual: Slice<Fact>, at: usize) -> bool {
+    let header = actual[at].*;
+    let n = header.target.ordinal.as(usize);
+    return false while n >= actual.len() - at;
+    for i in 0usize..bounds.len() {
+        continue while bounds[i].* != header or n >= bounds.len() - i;
+        var same = true;
+        for j in 1usize..n + 1usize {
+            let arg = actual[at + j].*;
+            same = same and arg.action == .call_argument and bounds[i + j].* == arg;
+        }
+        return true while same;
+    }
+    false
+}
+
+fn operand(body: *BodyIr<>, graph: *DependencyGraph, value: ExprId) -> !VerifyErr ?Place {
+    let node = BodyExprView<.body = body> { id: value }
+    if node is .local_read(local) do {
+        let meta = body.locals_slice()[local.index()].*;
+        if meta.is_param and not meta.is_mutable {
+            return Place.local(body, local)!;
+        }
+    }
+    let origins = graph.origins(.register(value), value)!;
+    return null while origins.len() != 1usize or not graph.intact(.register(value));
+    origins.get(0usize)
+}
+
+fn matches_site(
+    body: *BodyIr<>,
+    graph: *DependencyGraph,
+    site: Call,
+    facts: Slice<Fact>,
+) -> !VerifyErr bool {
+    let callback? = site.function else { return false; }
+    let function? = operand(body, graph, callback)! else { return false; }
+    for i in 0usize..facts.len() {
+        let header = facts[i].*;
+        continue while header.action != .call_outcomes
+            or header.place != function
+            or header.target.ordinal.as(usize) != site.count();
+        return error VerifyErr.CfgMalformed while site.count() >= facts.len() - i;
+        var same = true;
+        for j in 0usize..site.count() {
+            let item = facts[i + 1usize + j].*;
+            return error VerifyErr.CfgMalformed while item.action != .call_argument
+                or item.place != function;
+            let actual = operand(body, graph, site.argument(body, j)!)!;
+            same = same and actual == item.target;
+        }
+        return true while same;
+    }
+    false
+}
+
+fn result_matches(
+    pool: *SemanticPool<>,
+    body: *BodyIr<>,
+    graph: *DependencyGraph,
+    site: Call,
+    views: Slice<TermId>,
+) -> !VerifyErr bool {
+    let callback? = site.function else { return false; }
+    let function? = operand(body, graph, callback)! else { return false; }
+    for i in 0usize..views.len() {
+        let view = views[i].*;
+        continue while pool.tag_of(view) != RawTermTag.call_view
+            or pool.extra_slice(view).len_usize() != site.count() + 2usize;
+        let path = TermId.from_raw(pool.extra_word(view, 0usize).unwrap()).ok_or(VerifyErr.CfgMalformed)!;
+        continue while signatures.return_root(pool, path)! != function;
+        var same = true;
+        for j in 0usize..site.count() {
+            let raw = pool.extra_word(view, j + 2usize).ok_or(VerifyErr.CfgMalformed)!;
+            let arg = TermId.from_raw(raw).ok_or(VerifyErr.CfgMalformed)!;
+            let actual? = operand(body, graph, site.argument(body, j)!)! else { return false; }
+            same = same and signatures.return_root(pool, arg)! == actual;
+        }
+        return true while same;
+    }
+    false
+}
+
+fn substitute(path: Place, args: Slice<Fact>, id: ExprId) -> !VerifyErr Place {
+    return path while path.root != .param;
+    let index = path.ordinal.as(usize);
+    return error VerifyErr.CfgMalformed while index >= args.len();
+    path.rebase(args[index].target.*, id)
+}
+
+-- Resolve a known actual by its public declaration. Unknown targets
+-- keep the ordinary opaque effect bound, including possible retention.
+fn instantiate(
+    fc: *luna_fcu.Fcu<>,
+    oracle: *Oracle,
+    body: *BodyIr<>,
+    id: ExprId,
+    site: Call,
+    d: *Draft,
+) -> !VerifyErr void {
+    var expanded = Vec<Fact>.new();
+    var i = 0usize;
+    while i < d.facts.len() {
+        let fact = d.facts.get(i).unwrap();
+        i += 1usize;
+        return error VerifyErr.CfgMalformed while fact.action == .call_argument;
+        if fact.action != .call_outcomes {
+            expanded.push(fact);
+            continue;
+        }
+        let count = fact.target.ordinal.as(usize);
+        return error VerifyErr.CfgMalformed while count > d.facts.len() - i or fact.place.root != .param;
+        let start = i;
+        for j in 0usize..count {
+            let arg = d.facts.get(start + j).unwrap();
+            return error VerifyErr.CfgMalformed while arg.action != .call_argument
+                or arg.place != fact.place;
+        }
+        i += count;
+        let actual = site.argument(body, fact.place.ordinal.as(usize))!;
+        let target? = calls.target(body, actual) else {
+            d.default_bound.* = true;
+            d.declared_bound.* = false;
+            continue;
+        }
+        let nested = oracle.resolve(fc, body.owner.*, target)!;
+        d.behavior.absorb(nested.behavior);
+        if nested.default_bound {
+            d.default_bound.* = true;
+            d.declared_bound.* = false;
+        }
+        let list = d.facts.as_slice();
+        let args = list.slice(start, i).unwrap();
+        for j in 0usize..nested.facts.len() {
+            let access = nested.facts.get(j).unwrap();
+            continue while access.action matches .returned or .empty;
+            if access.action matches .call_outcomes or .call_argument {
+                d.default_bound.* = true;
+                d.declared_bound.* = false;
+                continue;
+            }
+            let p = substitute(access.place, args, id)!;
+            let q = substitute(access.target, args, id)!;
+            expanded.push(Fact { action: access.action, place: p, target: q });
+        }
+    }
+    d.facts.* = expanded;
+}

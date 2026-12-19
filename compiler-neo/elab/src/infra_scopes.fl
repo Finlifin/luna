@@ -42,6 +42,15 @@ fn integer_or_primitive(fc: *luna_fcu.Fcu<>, text: str) -> ?TermId {
     fc.pool.integer_type(width.as(u16), first == 105u8)
 }
 
+struct ReachBinding {
+    parent: ?*ReachBinding,
+    name: SymId,
+    path: TermId,
+    ty: TermId,
+}
+
+derive Clone, Copy for ReachBinding;
+
 impl:scopes Binder {
     fn intrinsic(*self, sym: SymId) -> !ElabErr TermId {
         let fc = self.fc.*;
@@ -303,9 +312,125 @@ impl:scopes Binder {
         error ElabErr.UnknownName
     }
 
-    -- A comma - separated reach list is the conjunction of its members.
-    -- Preserve the written order in the nested result qualifiers.
-    fn reach_qualified(*self, id: HirNodeId, inner: TermId, depth: u32) -> !ElabErr TermId {
+    fn reach_operand(*self, id: HirNodeId, scope: ?*ReachBinding) -> !ElabErr Tuple<TermId, TermId> {
+        let h = self.input.*.hir;
+        let .expr(e)? = h.element(id) else { return error ElabErr.InvalidType; }
+        if h.expr_tag(e) == .resolved_local or h.expr_tag(e) == .path {
+            var cursor = scope;
+            while cursor is binding? do {
+                return (binding.path.*, binding.ty.*) while h.node(id).unwrap().name == binding.name.*;
+                cursor = binding.parent.*;
+            }
+        }
+        self.reach_path(id, 0u32)
+    }
+
+    fn callback_view(*self, call: HirNodeId, scope: ?*ReachBinding) -> !ElabErr TermId {
+        let h = self.input.*.hir;
+        let pool = self.fc.*.pool;
+        let row = h.node(call).unwrap();
+        let .expr(e) = row.element else { return error ElabErr.InvalidCall; }
+        return error ElabErr.InvalidCall while h.expr_tag(e) != .call or row.children.is_empty();
+        let (callee, ty) = self.reach_operand(self.child(call, 0usize)!, scope)!;
+        var function = ty;
+        for _ in 0usize..128usize {
+            let tag = pool.tag_of(function);
+            break while not (tag matches .contextual_closure or .closure_qualified or .refinement);
+            let at = (tag == RawTermTag.contextual_closure).select(1usize, 0usize);
+            let raw = pool.extra_word(function, at).ok_or(ElabErr.InvalidType)!;
+            function = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
+        }
+        let core = pool.function_core(function).ok_or(ElabErr.InvalidCall)!;
+        let count = row.children.len - 1u32;
+        return error ElabErr.InvalidCall while pool.extra_word(core, 1usize) != count;
+        var words = Vec<u32>.new();
+        words.push(callee.raw_u32());
+        words.push(count);
+        for i in 0usize..count.as(usize) {
+            let (path, actual) = self.reach_operand(self.child(call, i + 1usize)!, scope)!;
+
+            -- Parameter types under a nested callable have one more
+            -- binder than the expressions supplied by the enclosing item.
+            let lifted = pool.try_lift_under_binders(actual, 1u32)! {
+                _ => return error ElabErr.BudgetExhausted,
+            }
+            return error ElabErr.InvalidType while pool.extra_word(core, i + 2usize) != lifted.raw_u32();
+            words.push(path.raw_u32());
+        }
+        pool.intern(RawTermTag.call_view, 0u32, words.as_slice())
+    }
+
+    -- The union of branch results is a safe result bound. Payload
+    -- paths keep the discriminant and field, as in the decision plan.
+    fn reach_arms(
+        *self,
+        id: HirNodeId,
+        inner: TermId,
+        depth: u32,
+        scope: ?*ReachBinding,
+    ) -> !ElabErr TermId {
+        let h = self.input.*.hir;
+        let pool = self.fc.*.pool;
+        let (base, ty) = self.reach_operand(self.child(id, 0usize)!, scope)!;
+        let tag = pool.tag_of(ty);
+        let optional = tag == RawTermTag.optional;
+        return error ElabErr.InvalidPattern while not optional and tag != RawTermTag.error_qualified;
+        var seen = [false, false];
+        var result = inner;
+        var i = h.node(id).unwrap().children.len_usize();
+        while i > 1usize {
+            i -= 1usize;
+            let arm = self.child(id, i)!;
+            return error ElabErr.InvalidPattern while h.node(arm).unwrap().children.len != 2u32;
+            let pat = self.child(arm, 0usize)!;
+            let .pattern(p)? = h.element(pat) else { return error ElabErr.InvalidPattern; }
+            let which = h.pat_tag(p).unwrap() match {
+                .opt_null if optional => 0usize,
+                .opt_some if optional => 1usize,
+                .err_ok if not optional => 0usize,
+                .err_err if not optional => 1usize,
+                _ => return error ElabErr.InvalidPattern,
+            }
+            return error ElabErr.InvalidPattern while seen[which].*;
+            seen[which].* = true;
+            let value = self.child(arm, 1usize)!;
+            if not optional or which == 1usize {
+                let child = self.child(pat, 0usize)!;
+                let .pattern(q)? = h.element(child) else { return error ElabErr.InvalidPattern; }
+                let kind = h.pat_tag(q).unwrap();
+                return error ElabErr.InvalidPattern while not (kind matches .binding or .wild);
+                if kind == .binding {
+                    let name = h.node(child).unwrap().name.ok_or(ElabErr.InvalidPattern)!;
+                    let raw = if optional {
+                        pool.data_of(ty)
+                    } else {
+                        return error ElabErr.InvalidType while which == 1usize
+                            and pool.extra_slice(ty).len != 3u32;
+                        pool.extra_word(ty, 2usize * which).ok_or(ElabErr.InvalidType)!
+                    }
+                    let payload = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
+                    let arm_words = [base.raw_u32(), which.as(u32)];
+                    let prefix = pool.intern(RawTermTag.runtime_field, 0u32, arm_words.as_slice());
+                    let field = [prefix.raw_u32(), 0u32];
+                    let path = pool.intern(RawTermTag.runtime_field, 0u32, field.as_slice());
+                    let nested = ReachBinding { parent: scope, name: name, path: path, ty: payload }
+                    result = self.reach_qualified(value, result, depth + 1u32, .scope = nested.ref)!;
+                    continue;
+                }
+            }
+            result = self.reach_qualified(value, result, depth + 1u32, .scope = scope)!;
+        }
+        return error ElabErr.NotExhaustive while not seen[0usize].* or not seen[1usize].*;
+        result
+    }
+
+    fn reach_qualified(
+        *self,
+        id: HirNodeId,
+        inner: TermId,
+        depth: u32,
+        .scope: ?*ReachBinding = null,
+    ) -> !ElabErr TermId {
         return error ElabErr.BudgetExhausted while depth >= 128u32;
         let h = self.input.hir.*;
         let row = h.node(id).unwrap();
@@ -316,11 +441,23 @@ impl:scopes Binder {
             return error ElabErr.InvalidType while i == 0usize;
             while i > 0usize {
                 i -= 1usize;
-                result = self.reach_qualified(self.child(id, i)!, result, depth + 1u32)!;
+                result = self.reach_qualified(self.child(id, i)!, result, depth + 1u32, .scope = scope)!;
             }
             return result;
         }
-        let path = self.reach(id)!;
+        if h.expr_tag(e) == .match_expr {
+            return self.reach_arms(id, inner, depth, scope);
+        }
+        let path = when {
+            h.expr_tag(e) == .take_view
+                and row.view.unwrap().kind
+                    == .take_call_view => self.callback_view(self.child(id, 0usize)!, scope)!,
+            h.expr_tag(e) == .take_view and row.view.unwrap().kind == .take_reach and scope.is_some() => {
+                let (source, _) = self.reach_operand(self.child(id, 0usize)!, scope)!;
+                source
+            },
+            else => self.reach(id)!,
+        }
         let words = [inner.raw_u32(), TermId.ty_reachability.raw_u32(), path.raw_u32()];
         self.fc.*.pool.intern(RawTermTag.refinement, 0u32, words.as_slice())
     }
@@ -361,9 +498,6 @@ impl:scopes Binder {
 
         if kind == .take_view and row.view.unwrap().kind == .take_reach {
             return self.reach(self.child(id, 0usize)!);
-        }
-        if kind == .take_view and row.view.unwrap().kind == .take_call_view {
-            return self.recipe(id, true);
         }
         if kind == .take_view and row.view.unwrap().kind == .take_cell {
             let (parent, _) = self.reach_path(self.child(id, 0usize)!, 0u32)!;

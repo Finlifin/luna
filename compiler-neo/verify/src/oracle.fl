@@ -322,6 +322,12 @@ struct Oracle {
 
 impl Oracle {
     fn resolve(*self, fc: *Fcu<>, caller: DeclId, id: DeclId) -> !VerifyErr Draft {
+        -- An SCC draft contains concrete effects, not ordered callback
+        -- recipes. A private wrapper still exports its symbolic invocation
+        -- to local callers, including while the component is being solved.
+        if not boundary(fc, id) and (call_projections.declared(fc, id)!) {
+            return Draft.from_declaration(fc, id);
+        }
         if self.indices.get(id) is idx? do {
             let item = self.table.get_ref(idx).ok_or(VerifyErr.CfgMalformed)!;
             var d = Draft { behavior: item.behavior.* }

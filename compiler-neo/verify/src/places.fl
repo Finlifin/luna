@@ -254,6 +254,8 @@ enum Action {
     system_event,
     separated,
     sub_view,
+    call_outcomes,
+    call_argument,
     returned,
 
     -- A declaration-only template for opaque element provenance.
@@ -278,6 +280,8 @@ impl Action {
             .system_event => 5u32,
             .separated => 7u32,
             .sub_view => 14u32,
+            .call_outcomes => 15u32,
+            .call_argument => 16u32,
             .returned => 8u32,
             .element_source => 10u32,
             .repeatable => 11u32,
@@ -297,6 +301,8 @@ impl Action {
             5u32 => .system_event,
             7u32 => .separated,
             14u32 => .sub_view,
+            15u32 => .call_outcomes,
+            16u32 => .call_argument,
             8u32 => .returned,
             10u32 => .element_source,
             11u32 => .repeatable,

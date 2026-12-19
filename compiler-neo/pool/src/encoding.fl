@@ -182,7 +182,7 @@ fn role(tag: RawTermTag, i: usize, second: u32) -> Word {
 
             i == 0usize or (i >= 2usize and i - 2usize < count)
         },
-        .error_qualified or .closure_qualified or .val_list_concat => i != 1usize,
+        .call_view or .error_qualified or .closure_qualified or .val_list_concat => i != 1usize,
         .deferred_error_result
         or .contextual_closure
         or .field_type
@@ -290,6 +290,7 @@ fn valid_shape(tag: RawTermTag, n: usize, a: u32, b: u32, c: u32, d: u32, e: u32
         or .closure_qualified
         or .val_list_concat
         or .val_fn
+        or .call_view
         or .val_closure_snap => second + 2usize,
         .function or .type_core => {
             let size = second + 2usize + (second + 15usize) / 16usize;

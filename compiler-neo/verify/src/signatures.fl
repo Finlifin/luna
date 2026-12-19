@@ -296,6 +296,7 @@ impl Signature {
         for i in 0usize..self.views.len() {
             let call = self.views.get(i).unwrap();
             unresolved.push(call);
+            continue while pool.tag_of(call) == RawTermTag.call_view;
             let before = self.returns.len();
             let raw = pool.extra_word(call, 0usize).ok_or(VerifyErr.CfgMalformed)!;
             let view_decl = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
@@ -406,6 +407,15 @@ impl Signature {
                 continue;
             }
 
+            if pool.tag_of(path) == RawTermTag.call_view {
+                -- Without a concrete target the callable environment and all
+                -- arguments can contribute to the result at the call site.
+                pending.push(term(pool, path, 0usize)!);
+                for i in 2usize..pool.extra_slice(path).len_usize() {
+                    pending.push(term(pool, path, i)!);
+                }
+                continue;
+            }
             continue while pool.tag_of(path) != RawTermTag.comptime_call;
             let types = pool.extra_word(path, 2usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
             let count = pool.extra_word(path, 3usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
@@ -522,8 +532,9 @@ impl Signature {
                     if root is p? do {
                         self.returns.push(p);
                     } else if
-                        pool.tag_of(path) == RawTermTag.comptime_call
-                            and pool.extra_word(path, 1usize) == TermId.ty_memory_view.raw_u32()
+                        pool.tag_of(path) == RawTermTag.call_view
+                            or (pool.tag_of(path) == RawTermTag.comptime_call
+                                and pool.extra_word(path, 1usize) == TermId.ty_memory_view.raw_u32())
                     {
                         self.views.push(path);
                     }
