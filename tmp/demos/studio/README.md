@@ -17,7 +17,7 @@ tmp/demos/studio/run.sh --wine --terminal
 Ctrl+F 打开查找，已有查询会被选中。支持 Shift 扩选、鼠标拖选、剪贴板和独立的撤销历史。Enter 查找，F3 继续，Esc 退出查找。
 
 脚本使用本工作树的 library 和 release 版 luna，可用 LUNA 指定编译器。
-需要 OpenGL 4.3、glslangValidator、C 编译器和 OpenGL 开发头文件。
+构建需要 glslangValidator、C 编译器和 OpenGL 开发头文件。
 Linux 使用 Wayland、EGL、FreeType、Fontconfig 及 silver_window 的原生构建依赖。
 Wine 在 Wayland 下优先使用原生 Wayland 驱动，若可用则从 wlr-randr 读取统一缩放。多屏比例不一致时可传入 `SILVER_GRID_DPI=134`（约 140%）。可用 `SILVER_WINE_X11=1` 保留 X11 驱动。
 Windows x64 从 Linux 用 Zig 交叉编译，运行需要 Wine。只构建时在可选的
@@ -55,12 +55,15 @@ Windows x64 解压后在程序目录运行。使用已有的 Plink 或 OpenSSH�
 ## 绘制和验证
 
 CPU 负责文档、协议、排版和字体轮廓提取。GPU 计算着色器生成抗锯齿字形图集，
-用实例化绘制合成网格、选区和光标。无软件绘制回退。Windows 当前依赖单个
+用实例化绘制合成网格、选区和光标。硬件 OpenGL 4.3 不可用时自动回退 CPU，可设置 SILVER_GRID_BACKEND=cpu 或 gpu 强制后端。
+--render-test 验证当前后端的字形和连续提交，--gpu-test 与 --stress-gpu 仍要求硬件加速。
+Windows 当前依赖单个
 GDI 字体的 BMP 轮廓，复杂文字塑形、彩色 emoji 及完整 xterm 扩展尚未覆盖。
 
 ```sh
 tmp/demos/studio/run.sh --self-test
 tmp/demos/studio/run.sh --gpu-test
+SILVER_GRID_BACKEND=cpu tmp/demos/studio/run.sh --render-test
 tmp/demos/studio/run.sh --replay
 ```
 

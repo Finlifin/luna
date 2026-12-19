@@ -4,8 +4,8 @@ typedef struct {
 } Input;
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
-#include <windows.h>
 #include <wchar.h>
+#include <windows.h>
 #include <windowsx.h>
 #define API __declspec(dllexport)
 typedef struct {
@@ -148,11 +148,12 @@ static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
   }
   return DefWindowProcW(hwnd, msg, w, l);
 }
-static bool platform_open(Platform *p, const char *title, bool decorated) {
+static bool platform_open(Platform *p, const char *title, bool decorated,
+                          bool cpu) {
   HMODULE user = GetModuleHandleW(L"user32.dll");
-  BOOL(WINAPI *aware)(HANDLE) =
+  BOOL(WINAPI * aware)(HANDLE) =
       (void *)GetProcAddress(user, "SetProcessDpiAwarenessContext");
-  UINT(WINAPI *dpi_for_window)(HWND) =
+  UINT(WINAPI * dpi_for_window)(HWND) =
       (void *)GetProcAddress(user, "GetDpiForWindow");
   if (!aware || !aware((HANDLE)(intptr_t)-4)) // PER_MONITOR_AWARE_V2
     SetProcessDPIAware();
@@ -167,10 +168,9 @@ static bool platform_open(Platform *p, const char *title, bool decorated) {
   WCHAR label[256];
   if (!MultiByteToWideChar(CP_UTF8, 0, title, -1, label, 256))
     return false;
-  p->hwnd = CreateWindowExW(0, cls.lpszClassName, label,
-                            decorated ? WS_OVERLAPPEDWINDOW : WS_POPUP,
-                            CW_USEDEFAULT, CW_USEDEFAULT, 1100, 760, NULL, NULL,
-                            instance, p);
+  p->hwnd = CreateWindowExW(
+      0, cls.lpszClassName, label, decorated ? WS_OVERLAPPEDWINDOW : WS_POPUP,
+      CW_USEDEFAULT, CW_USEDEFAULT, 1100, 760, NULL, NULL, instance, p);
   if (!p->hwnd)
     return false;
   p->dc = GetDC(p->hwnd);
@@ -192,7 +192,10 @@ static bool platform_open(Platform *p, const char *title, bool decorated) {
   p->scale = MulDiv(dpi, 120, 96);
   if (dpi != 96)
     SetWindowPos(p->hwnd, NULL, 0, 0, MulDiv(1100, dpi, 96),
-                 MulDiv(760, dpi, 96), SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
+                 MulDiv(760, dpi, 96),
+                 SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER);
+  if (cpu)
+    return true;
   PIXELFORMATDESCRIPTOR pf = {.nSize = sizeof(pf),
                               .nVersion = 1,
                               .dwFlags = PFD_DRAW_TO_WINDOW |
@@ -205,7 +208,6 @@ static bool platform_open(Platform *p, const char *title, bool decorated) {
   p->context = wglCreateContext(p->dc);
   if (!p->context || !wglMakeCurrent(p->dc, p->context))
     return false;
-  ShowWindow(p->hwnd, SW_SHOW);
   return true;
 }
 static void platform_close(Platform *p) {
@@ -218,6 +220,22 @@ static void platform_close(Platform *p) {
   if (p->hwnd)
     DestroyWindow(p->hwnd);
   free(p->paste);
+}
+static bool platform_ready(Platform *p) {
+  (void)p;
+  return true;
+}
+static void platform_show(Platform *p) { ShowWindow(p->hwnd, SW_SHOW); }
+static bool present_cpu(Platform *p, const uint32_t *pixels, bool verify) {
+  (void)verify;
+  BITMAPINFO info = {.bmiHeader = {.biSize = sizeof(BITMAPINFOHEADER),
+                                   .biWidth = p->width,
+                                   .biHeight = -p->height,
+                                   .biPlanes = 1,
+                                   .biBitCount = 32,
+                                   .biCompression = BI_RGB}};
+  return SetDIBitsToDevice(p->dc, 0, 0, p->width, p->height, 0, 0, 0, p->height,
+                           pixels, &info, DIB_RGB_COLORS) != 0;
 }
 static bool swap_frame(Platform *p) { return SwapBuffers(p->dc) != 0; }
 static void platform_wait(Platform *p, int ms) {
@@ -296,6 +314,8 @@ extern Window *sw_open_mode(const char *, int, int, int);
 extern void sw_close(Window *);
 extern int sw_width(Window *), sw_height(Window *), sw_scale(Window *),
     sw_poll(Window *, Input *);
+extern int sw_ready(Window *);
+extern int sw_present(Window *, const uint8_t *, int, int, int);
 extern void sw_wait(Window *, int);
 extern int sw_copy(Window *, const char *);
 extern const char *sw_paste(Window *);
@@ -303,6 +323,8 @@ extern struct wl_surface *sw_egl_surface(Window *);
 extern struct wl_display *sw_egl_display(Window *);
 typedef struct {
   Window *win;
+  bool cpu;
+  const uint32_t *pending;
   EGLDisplay display;
   EGLSurface surface;
   EGLContext context;
@@ -310,23 +332,29 @@ typedef struct {
   int width, height, scale;
 } Platform;
 static bool configure(Platform *p) {
-  struct wl_surface *surface = sw_egl_surface(p->win);
-  if (!surface)
-    return false;
   p->width = sw_width(p->win);
   p->height = sw_height(p->win);
   p->scale = sw_scale(p->win);
+  if (p->cpu)
+    return true;
+  struct wl_surface *surface = sw_egl_surface(p->win);
+  if (!surface)
+    return false;
   if (!p->egl)
     p->egl = wl_egl_window_create(surface, p->width, p->height);
   else
     wl_egl_window_resize(p->egl, p->width, p->height, 0, 0);
   return p->egl != NULL;
 }
-static bool platform_open(Platform *p, const char *title, bool decorated) {
+static bool platform_open(Platform *p, const char *title, bool decorated,
+                          bool cpu) {
+  p->cpu = cpu;
   p->win = decorated ? sw_open(title, 1100, 760)
                      : sw_open_mode(title, 1100, 760, 2 /* DECOR_HIDDEN */);
   if (!p->win || !configure(p))
     return false;
+  if (cpu)
+    return true;
   p->display = eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR,
                                      sw_egl_display(p->win), NULL);
   if (!p->display || !eglInitialize(p->display, NULL, NULL) ||
@@ -369,14 +397,34 @@ static void platform_close(Platform *p) {
   if (p->win)
     sw_close(p->win);
 }
+static bool platform_ready(Platform *p) { return !p->cpu || sw_ready(p->win); }
+static void platform_show(Platform *p) { (void)p; }
+static bool present_cpu(Platform *p, const uint32_t *pixels, bool verify) {
+  // The compositor can suspend callbacks while occluded. Keep only the
+  // latest owned framebuffer and flush it on the next callback or poll.
+  p->pending = NULL;
+  if (p->width != sw_width(p->win) || p->height != sw_height(p->win))
+    return !verify; // A resize event requests a fresh frame.
+  if (!verify && !sw_ready(p->win)) {
+    p->pending = pixels;
+    return true;
+  }
+  return sw_present(p->win, (const uint8_t *)pixels, p->width, p->height, 1);
+}
 static bool swap_frame(Platform *p) {
   return eglSwapBuffers(p->display, p->surface);
 }
 static void platform_wait(Platform *p, int ms) { sw_wait(p->win, ms); }
 static int next_event(Platform *p, Input *event) {
   int kind = sw_poll(p->win, event);
-  if (kind == 2 && !configure(p))
+  if (kind == 2) {
+    p->pending = NULL;
+    if (!configure(p))
+      return 12;
+  } else if (p->pending && sw_ready(p->win) &&
+             !present_cpu(p, p->pending, false)) {
     return 12;
+  }
   return kind;
 }
 static bool copy_text(Platform *p, const char *s) {

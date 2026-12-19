@@ -154,6 +154,7 @@ fn render_stress() -> i32 {
     var surface = silver_grid.Surface.open("Silver stress")! {
         _ => return 75i32,
     }
+    return 75i32 while not surface.is_gpu();
     var doc = lines();
     let rc = render(doc.ref, surface.ref);
     return rc while rc != 0i32;

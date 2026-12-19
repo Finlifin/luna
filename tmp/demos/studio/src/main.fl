@@ -20,10 +20,11 @@ pub fn main() -> i32 {
     if args.len() == 2usize and args[1usize].as_str().starts_with("--stress-") {
         return stress.run(args[1usize].as_str());
     }
-    if args.len() > 1usize and args[1usize].as_str() == "--gpu-test" {
-        var window = silver_grid.Surface.open("Silver GPU")! {
+    if args.len() > 1usize and (args[1usize].as_str() == "--gpu-test" or args[1usize].as_str() == "--render-test") {
+        var window = silver_grid.Surface.open("Silver Grid")! {
             _ => return 33i32,
         }
+        return 33i32 while args[1usize].as_str() == "--gpu-test" and not window.is_gpu();
         var editor = Editor.new("pub fn sample() -> i32 {\n    42i32\n}");
         var editor_view = silver_grid.EditorView {}
         editor_view.paint(editor.ref, window.ref, 1usize, 4usize, true);
@@ -35,10 +36,18 @@ pub fn main() -> i32 {
         vt.feed_bytes(text.as_bytes(), term.ref);
         var term_view = silver_grid.TerminalView.new();
         term_view.paint(term.ref, window.ref, 5usize, true);
-        window.label(0usize, 0usize, "Silver GPU 1234", 0xffffffu32, 0u32);
+        window.label(0usize, 0usize, "Silver Grid 1234", 0xffffffu32, 0u32);
         window.present(.verify = true)! {
             _ => return 34i32,
         }
+        -- A Wayland callback may arrive behind the initial configure events.
+        for _ in 0usize..250usize {
+            break while window.ready();
+            if window.poll() matches null {
+                window.wait(5i32);
+            }
+        }
+        return 35i32 while not window.ready();
         window.present(.verify = true)! {
             _ => return 35i32,
         }

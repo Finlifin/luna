@@ -14,6 +14,8 @@ derive Clone, Copy, Eq, Debug for GridErr;
 
 const Native: Type = DynamicLink {
     sg_open_mode: fn(usize, i32) -> usize,
+    sg_ready: fn(usize) -> i32,
+    sg_is_gpu: fn(usize) -> i32,
     sg_close: fn(usize) -> void,
     sg_poll: fn(usize, usize) -> i32,
     sg_size: fn(usize, i32) -> i32,
@@ -71,6 +73,9 @@ fn open_handle(port: *Native, title: str, decorated: bool) -> usize =
     }
 
 impl Surface {
+    pub fn ready(*self) -> bool = unsafe { self.api.sg_ready(self.handle.*) != 0i32 };
+    pub fn is_gpu(*self) -> bool = unsafe { self.api.sg_is_gpu(self.handle.*) != 0i32 }
+
     pub fn open(title: str, .decorated: bool = true) -> !GridErr Self {
         assert(Type.size_of(Cell) == 20usize and Type.size_of(Input) == 24usize);
         let path = inline if build.target.is_windows() { "silver_grid.dll" } else { "\$ORIGIN/libsilver_grid.so" }
@@ -78,7 +83,7 @@ impl Surface {
             _ => return error GridErr.Unavailable,
         }
         let handle = open_handle(api.ref, title, decorated);
-        return error GridErr.HardwareRequired while handle == 0usize;
+        return error GridErr.Unavailable while handle == 0usize;
         var surface = Surface { api: api, handle: handle, width: 0usize, height: 0usize, unit: 0usize, cells: Vec<Cell>.new() }
         surface.resize()!;
         surface

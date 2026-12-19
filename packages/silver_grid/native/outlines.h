@@ -1,4 +1,4 @@
-// Geometry only. Coverage, antialiasing and compositing run on the GPU.
+// Shared outline geometry for both coverage backends.
 typedef struct {
   float x, y;
 } Point;

@@ -50,9 +50,14 @@ typedef struct {
   Item *items;
   size_t count;
   bool ready;
+  uint8_t *masks;
+  uint32_t *pixels;
+  size_t capacity;
 } Grid;
 _Static_assert(sizeof(Cell) == 20 && sizeof(Item) == 16 && sizeof(Edge) == 16,
                "grid ABI");
+
+#include "software.h"
 
 static bool attach(GLuint program, GLenum type, const char *source) {
   GLuint shader = glCreateShader(type);
@@ -89,6 +94,12 @@ static bool init(Grid *g, int tile) {
   if (!fonts_init(&g->fonts, &g->window, tile))
     return false;
   memset(g->slots, 0, sizeof(g->slots));
+  if (!g->ready) {
+    free(g->masks);
+    g->masks = calloc(CAP, tile * tile);
+    g->tile = g->masks ? tile : 0;
+    return g->masks != NULL;
+  }
   g->tile = tile;
   glDeleteTextures(1, &g->texture);
   glGenTextures(1, &g->texture);
@@ -113,15 +124,24 @@ API void sg_close(Grid *g) {
   }
   fonts_close(&g->fonts, &g->window);
   platform_close(&g->window);
+  free(g->pixels);
+  free(g->masks);
   free(g->items);
   free(g->path.edges);
   free(g);
 }
-API Grid *sg_open_mode(const char *title, int decorated) {
+static Grid *open_backend(const char *title, int decorated, bool cpu) {
   Grid *g = calloc(1, sizeof(Grid));
   if (!g)
     return NULL;
-  if (!platform_open(&g->window, title, decorated != 0) || !load_gl())
+  if (!platform_open(&g->window, title, decorated != 0, cpu))
+    goto fail;
+  if (cpu) {
+    fprintf(stderr, "Silver Grid: CPU rasterizer\n");
+    platform_show(&g->window);
+    return g;
+  }
+  if (!load_gl())
     goto fail;
   g->ready = true;
   const char *renderer = (const char *)glGetString(GL_RENDERER);
@@ -144,12 +164,25 @@ API Grid *sg_open_mode(const char *title, int decorated) {
   glBindVertexArray(g->vao);
   if (glGetError() != GL_NO_ERROR)
     goto fail;
+  platform_show(&g->window);
   return g;
 fail:
-  fprintf(stderr, "Silver Grid requires a hardware OpenGL 4.3 context\n");
   sg_close(g);
   return NULL;
 }
+API Grid *sg_open_mode(const char *title, int decorated) {
+  const char *mode = getenv("SILVER_GRID_BACKEND");
+  if (mode && !strcmp(mode, "cpu"))
+    return open_backend(title, decorated, true);
+  Grid *g = open_backend(title, decorated, false);
+  if (g || (mode && !strcmp(mode, "gpu")))
+    return g;
+  // A failed WGL setup may already have fixed the DC pixel format.
+  // Reopen with a fresh native target suitable for software presentation.
+  return open_backend(title, decorated, true);
+}
+API int sg_ready(Grid *g) { return platform_ready(&g->window); }
+API int sg_is_gpu(Grid *g) { return g->ready; }
 static void upload(Grid *g, int index, const void *data, size_t n) {
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, g->buffers[index]);
   glBufferData(GL_SHADER_STORAGE_BUFFER, n, data, GL_STREAM_DRAW);
@@ -158,14 +191,19 @@ static void upload(Grid *g, int index, const void *data, size_t n) {
 static void dispatch_jobs(Grid *g) {
   if (!g->queued)
     return;
-  upload(g, 1, g->path.edges, g->path.count * sizeof(Edge));
-  upload(g, 2, g->jobs, g->queued * sizeof(Job));
-  glUseProgram(g->compute);
-  glUniform1i(0, g->tile);
-  int groups = (g->tile + 7) / 8;
-  glDispatchCompute(groups, groups, g->queued);
-  glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT |
-                  GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+  if (!g->ready) {
+    for (size_t i = 0; i < g->queued; ++i)
+      cpu_mask(g, g->jobs[i]);
+  } else {
+    upload(g, 1, g->path.edges, g->path.count * sizeof(Edge));
+    upload(g, 2, g->jobs, g->queued * sizeof(Job));
+    glUseProgram(g->compute);
+    glUniform1i(0, g->tile);
+    int groups = (g->tile + 7) / 8;
+    glDispatchCompute(groups, groups, g->queued);
+    glMemoryBarrier(GL_TEXTURE_FETCH_BARRIER_BIT |
+                    GL_SHADER_IMAGE_ACCESS_BARRIER_BIT);
+  }
   g->dispatched += g->queued;
   g->queued = 0;
   g->path.count = 0;
@@ -267,6 +305,8 @@ API int sg_frame(Grid *g, const Cell *cells, int cols, int rows, int width,
   if (g->path.failed)
     return 0;
   dispatch_jobs(g);
+  if (!g->ready)
+    return cpu_frame(g, cols, rows, verify);
   if (resized)
     upload(g, 0, g->items, count * sizeof(Item));
   else if (first < end) {
@@ -299,8 +339,8 @@ API int sg_frame(Grid *g, const Cell *cells, int cols, int rows, int width,
     }
     fprintf(stderr, "GPU glyph: %d ink pixels, %d background, %u cached jobs\n",
             ink, empty, g->dispatched);
-    fprintf(stderr, "Grid: %dx%d, scale %d/120, cell %dx%d, solid %d\n",
-            w, h, g->window.scale, width, 2 * width, solid);
+    fprintf(stderr, "Grid: %dx%d, scale %d/120, cell %dx%d, solid %d\n", w, h,
+            g->window.scale, width, 2 * width, solid);
     if (!ink || !empty)
       return 0;
   }

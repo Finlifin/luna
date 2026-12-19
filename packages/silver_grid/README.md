@@ -1,6 +1,6 @@
 # silver_grid
 
-面向 Silver 编辑器和终端的固定网格 GPU 表面。Linux 复用 silver_window 的 Wayland 窗口、输入与剪贴板，使用 EGL。Windows 使用 Win32 和 WGL。两端要求硬件 OpenGL 4.3，初始化失败不走软件绘制。当前约定一个 UI 线程拥有一个活动 Surface。
+面向 Silver 编辑器和终端的固定网格 GPU 表面。Linux 复用 silver_window 的 Wayland 窗口、输入与剪贴板，使用 EGL。Windows 使用 Win32 和 WGL。两端优先使用硬件 OpenGL 4.3。初始化失败时自动使用 CPU，共用轮廓、字形缓存和实例数据，按相同的八重纵向采样规则计算覆盖率。Windows 使用 GDI DIB，Linux 使用 Wayland 共享内存。可设置 SILVER_GRID_BACKEND=cpu 或 gpu 强制后端，用 Surface.is_gpu() 检查实际选择。当前约定一个 UI 线程拥有一个活动 Surface。
 
 每格 20 字节，输入为标量、前景和背景 RGB、样式位、组合标记。EditorView 只访问视口内的行，TerminalView 按终端模式映射颜色和光标。按顺序调用 Surface.open、poll、resize、paint 和 present，坐标通过 Surface.at 从物理像素转成网格。wait 可以阻塞等待窗口事件。正常绘制不读回像素。
 
