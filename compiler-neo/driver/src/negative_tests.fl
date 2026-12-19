@@ -1022,6 +1022,18 @@ test opaque_descriptors_transport_elements_without_borrowing_the_receiver_cell {
     );
 }
 
+test quoted_receiver_does_not_manufacture_a_caller_bound {
+    let prefix = "trait Score { fn score(*self) -> u32; } fn apply(p:*T) -> u32 where T";
+    let body =
+        " { const code: < x:*T |- u32 > = do { const target = T; "
+        "'(target.as(Score).score(x)) } ~[x=p]<code> }";
+    repair(
+        2901u16,
+        std.fmt.format("{}{}", prefix, body).as_str(),
+        std.fmt.format("{} :- Score{}", prefix, body).as_str(),
+    );
+}
+
 test descriptor_elements_follow_nested_value_fields_only {
     let common =
         "struct Pair where T { v:T, } struct Buffer where T { addr:usize, } "

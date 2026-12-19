@@ -1124,12 +1124,13 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         *self,
         call: luna_body_ir.WitnessCall,
         proof: luna_body_ir.BodyWitnessRecord,
-        member: DeclId,
+        requested: ?DeclId,
     ) -> !ElabErr WitnessIdx {
         let source = self.source.*;
         let caller = self.caller.*;
         let subject = self.caller.*.captured_type(self.witness.*, proof.subject)!;
-        return error ElabErr.InvalidType while proof.phase != .runtime_phase or subject == proof.subject;
+        return error ElabErr.InvalidType while proof.phase != .runtime_phase
+            or (subject == proof.subject and requested.is_some());
         let method = ExprId.new(self.extra(call.arguments.start_usize())!).ok_or(ElabErr.InvalidCall)!;
         let view = BodyExprView<.body = source> { id: method }
         let .call(
@@ -1137,11 +1138,16 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         ) = view else {
             return error ElabErr.InvalidCall;
         }
+        let member = requested.unwrap_or(original);
         return error ElabErr.InvalidCall while original != member
             or abstract != proof.subject
             or iface != proof.trait_decl
             or method_arguments.ok_or(ElabErr.InvalidCall)!.len != 0u32;
-        let args = expr_methods.type_arguments(source, interface_arguments)!;
+        let originals = expr_methods.type_arguments(source, interface_arguments)!;
+        var args = Vec<TypeRef>.new();
+        for i in 0usize..originals.len() {
+            args.push(caller.captured_type(self.witness.*, originals.get(i).unwrap())!);
+        }
         let unit = caller.unit.*;
         let slot =
             WitnessIdx.new(self.dest.*.body.witnesses_slice().len().as(u32)).ok_or(ElabErr.InvalidCall)!;
@@ -1162,12 +1168,17 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let implementation = w.kind match {
             .frozen_impl(d) or .mounted_named_impl(d) => d,
             .local_impl(i) => DeclId.new(i).ok_or(ElabErr.InvalidDeclaration)!,
+            -- The destination overlay proved a declared bound. Keep the
+            -- contract as the target until concrete instance selection.
+            .caller_assumption(_) => iface,
             _ => return error ElabErr.UnresolvedMandatoryObligation,
         }
         let scope = caller.input.*.for_decl(member).ok_or(ElabErr.InvalidDeclaration)!;
         let contract = scope.owner(member).ok_or(ElabErr.InvalidDeclaration)!;
         let target = caller.method_id(implementation, contract.name).unwrap_or(member);
-        return error ElabErr.InvalidCall while target == member and contract.body.is_none();
+        return error ElabErr.InvalidCall while target == member
+            and contract.body.is_none()
+            and not (w.kind matches .caller_assumption(_));
         let inputs = expr_methods.type_arguments(self.dest.*.body, w.impl_subst)!;
         let subst = if target == member { args.as_slice() } else { inputs.as_slice() }
         let sig = caller.instance_signature(caller.signature(target)!, iface, subject, subst, target)!;
@@ -1192,7 +1203,12 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         if proof.kind is .dependent_member(member) do {
             return self.select_captured(call, proof, member);
         }
-        return error ElabErr.InvalidCall while proof.kind matches .caller_assumption(_);
+
+        -- The numeric assumption slot belongs to the source overlay. Prove
+        -- the goal again even when the receiver has no captured bindings.
+        if proof.kind matches .caller_assumption(_) {
+            return self.select_captured(call, proof, null);
+        }
         let types = expr_methods.type_arguments(src, proof.impl_subst)!;
         var deliveries = Vec<luna_body_ir.RuntimeDelivery>.new();
         let range = proof.env_deliveries;

@@ -1,0 +1,27 @@
+trait Score where A {
+    fn score(*self, x: A) -> u32;
+}
+
+struct Word {
+    n: u32,
+}
+
+impl Score<u32> for Word {
+    fn score(*self, x: u32) -> u32 {
+        self.n.* + x
+    }
+}
+
+fn apply(p: *T, a: A) -> u32 where T :- Score<A>, A {
+    const code: < x: *T, y: A |- u32 > = do {
+        const target = T;
+        const U = A;
+        '(target.as(Score<U>).score(x, y))
+    }
+    ~[x = p, y = a]<code>
+}
+
+pub fn main() -> u32 {
+    let a = Word { n: 40u32 }
+    apply(a.ref, 2u32)
+}

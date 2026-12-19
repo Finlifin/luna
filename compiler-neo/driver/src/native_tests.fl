@@ -224,6 +224,15 @@ test external_declarations_share_the_definition_calling_convention {
     std.panic.assert(dump.payload.as_str().contains("call win64cc i32 @calculate"));
 }
 
+test spliced_trait_calls_reestablish_bounds_in_the_destination {
+    native(
+        "quote_bound.fl",
+        42i32,
+        .fixtures = "compiler-neo/driver/fixtures/wave7",
+        .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
+    );
+}
+
 test derived_local_type_aliases_retain_the_concrete_impl_receiver {
     native(
         "field_alias.fl",
