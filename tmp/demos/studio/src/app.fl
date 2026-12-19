@@ -514,7 +514,7 @@ impl App {
     }
 }
 
-fn run(mode: Mode, path: str, replay: bool) -> i32 {
+fn run(mode: Mode, path: str, replay: bool, decorated: bool) -> i32 {
     let text = if path.is_empty() {
         String.from_str(SAMPLE)
     } else {
@@ -522,7 +522,7 @@ fn run(mode: Mode, path: str, replay: bool) -> i32 {
             _ => return 40i32,
         }
     }
-    var s = Surface.open("Silver Studio")! {
+    var s = Surface.open("Silver Studio", .decorated = decorated)! {
         _ => return 41i32,
     }
     let l = layout(mode, s.cols(), s.rows());

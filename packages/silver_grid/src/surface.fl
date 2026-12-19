@@ -13,7 +13,7 @@ pub enum GridErr {
 derive Clone, Copy, Eq, Debug for GridErr;
 
 const Native: Type = DynamicLink {
-    sg_open: fn(usize) -> usize,
+    sg_open_mode: fn(usize, i32) -> usize,
     sg_close: fn(usize) -> void,
     sg_poll: fn(usize, usize) -> i32,
     sg_size: fn(usize, i32) -> i32,
@@ -65,19 +65,19 @@ pub struct Surface {
     cells: Vec<Cell>,
 }
 
-fn open_handle(port: *Native, title: str) -> usize =
-    with_cstr(title, |s| unsafe { port.sg_open(s.addr()) })! {
+fn open_handle(port: *Native, title: str, decorated: bool) -> usize =
+    with_cstr(title, |s| unsafe { port.sg_open_mode(s.addr(), decorated.select(1i32, 0i32)) })! {
         _ => 0usize,
     }
 
 impl Surface {
-    pub fn open(title: str) -> !GridErr Self {
+    pub fn open(title: str, .decorated: bool = true) -> !GridErr Self {
         assert(Type.size_of(Cell) == 20usize and Type.size_of(Input) == 24usize);
         let path = inline if build.target.is_windows() { "silver_grid.dll" } else { "\$ORIGIN/libsilver_grid.so" }
         let api = Native.instantiate(path)! {
             _ => return error GridErr.Unavailable,
         }
-        let handle = open_handle(api.ref, title);
+        let handle = open_handle(api.ref, title, decorated);
         return error GridErr.HardwareRequired while handle == 0usize;
         var surface = Surface { api: api, handle: handle, width: 0usize, height: 0usize, unit: 0usize, cells: Vec<Cell>.new() }
         surface.resize()!;

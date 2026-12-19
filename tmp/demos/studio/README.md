@@ -1,6 +1,6 @@
 # Silver Studio
 
-在仓库根目录运行。默认上下分屏，F6 或单击切换焦点。单独启动编辑器时不启动 shell。
+在仓库根目录运行。默认显示标题栏，传入 `--no-decoration` 可关闭。默认上下分屏，F6 或单击切换焦点。单独启动编辑器时不启动 shell。
 
 ```sh
 tmp/demos/studio/run.sh

@@ -38,9 +38,11 @@ pub fn main() -> i32 {
     var mode = app.Mode.both;
     var file = String.new();
     var replay = false;
+    var decorated = true;
     for i in 1usize..args.len() {
         let arg = args[i].as_str();
         when {
+            arg == "--no-decoration" => decorated = false,
             arg == "--terminal" => mode = app.Mode.terminal,
             arg == "--editor" => mode = app.Mode.editor,
             arg == "--replay" => replay = true,
@@ -50,7 +52,7 @@ pub fn main() -> i32 {
     }
     return 30i32 while mode == app.Mode.terminal and not file.is_empty();
     return 30i32 while replay and (mode != app.Mode.both or not file.is_empty());
-    app.run(mode, file.as_str(), replay)
+    app.run(mode, file.as_str(), replay, decorated)
 }
 
 fn self_test() -> i32 {

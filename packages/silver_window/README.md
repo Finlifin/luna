@@ -23,14 +23,14 @@ Linux 读屏支持可通过 `SILVER_ACCESSIBILITY=1` 或 `DesktopWindow.accessib
 
 | WindowDecoration | 请求与回退 |
 | --- | --- |
-| `.system`（默认） | 请求系统装饰，保持已有原生应用的行为。 |
+| `.system` | 请求系统装饰，保持已有原生应用的行为。 |
 | `.automatic` | 优先系统装饰，合成器要求客户端绘制或缺少装饰协议时使用 Silver。 |
-| `.client` | 优先 Silver，合成器选择系统装饰时撤下 Silver 标题栏。 |
+| `.client`（默认） | 优先 Silver，合成器选择系统装饰时撤下 Silver 标题栏。 |
 | `.hidden` | 请求客户端装饰并省略 Silver 标题栏，系统仍可强制显示装饰。 |
 
 Silver 标题栏需要 Wayland 子表面支持。标题栏高 36 个逻辑像素，位于内容上方，全屏时隐藏。初始尺寸、`physical_size()`、指针和绘制坐标均相对内容区。合成器指定外部尺寸时扣除标题栏高度。标题栏使用独立的共享内存缓冲区，跟随窗口缩放、主题和焦点，悬停无需重绘文档或画布。
 
-拖动标题栏移动窗口，双击切换最大化，右键请求窗口菜单，拖动四边或四角调整大小。关闭按钮发送普通关闭请求，应用可以取消。直接编写原生事件循环时，选择 `.client` 或 `.automatic` 后应在排空事件后检查 `caption()`，有返回值时按给出的物理尺寸绘制 RGBA8 并调用 `present_caption`。主题改变时使用 `caption(.refresh = true)`。
+拖动标题栏移动窗口，双击切换最大化，右键请求窗口菜单，拖动四边或四角调整大小。关闭按钮发送普通关闭请求，应用可以取消。原生窗口使用 PangoCairo 绘制独立的默认标题栏。要自行接管绘制，选择 `.client` 或 `.automatic` 后应在排空事件后检查 `caption()`，有返回值时按给出的物理尺寸绘制 RGBA8 并调用 `present_caption`。主题改变时使用 `caption(.refresh = true)`。
 
 ### 光标主题
 

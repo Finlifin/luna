@@ -10,6 +10,7 @@
 #include "xdg-dialog-v1.h"
 #include <libportal/portal.h>
 #include <glib.h>
+#include <pango/pangocairo.h>
 #include <pthread.h>
 #include <signal.h>
 #include <errno.h>
@@ -1209,14 +1210,16 @@ Window *sw_open_mode(const char *title, int width, int height, int mode) {
   while (!w->ready)
     if (wl_display_dispatch(w->display) < 0)
       goto fail;
-  if (!w->closed)
+  if (!w->closed) {
+    caption_default(w);
     return w;
+  }
 fail:
   sw_close(w);
   return NULL;
 }
 Window *sw_open(const char *title, int width, int height) {
-  return sw_open_mode(title, width, height, DECOR_SYSTEM);
+  return sw_open_mode(title, width, height, DECOR_CLIENT);
 }
 int sw_attach_feed(Window *w, SilverDmaFeed *feed) {
   if (!feed || feed->ready < 0 ||
@@ -1298,6 +1301,7 @@ void sw_wait_many(Window **windows, size_t n, int ms) {
     return;
   bool services = false;
   for (size_t i = 0; i < n; i++) {
+    caption_default(windows[i]);
     if (windows[i]->picker || windows[i]->accessibility)
       services = true;
     if (windows[i]->count || windows[i]->closed)

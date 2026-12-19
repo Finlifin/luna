@@ -315,7 +315,7 @@ test ime_window_is_bounded_at_character_boundaries {
 }
 
 impl DesktopWindow {
-    pub fn open(title: str, width: u32, height: u32, .decoration: WindowDecoration = .system) -> !DesktopErr Self {
+    pub fn open(title: str, width: u32, height: u32, .decoration: WindowDecoration = .client) -> !DesktopErr Self {
         -- On Linux the dynamic loader resolves $ORIGIN against the executable.
         -- A packaged window library takes precedence over a system installation.
         var lib = Native.instantiate("\$ORIGIN/libsilver_window.so")! {

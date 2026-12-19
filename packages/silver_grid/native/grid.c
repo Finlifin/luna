@@ -114,11 +114,11 @@ API void sg_close(Grid *g) {
   free(g->path.edges);
   free(g);
 }
-API Grid *sg_open(const char *title) {
+API Grid *sg_open_mode(const char *title, int decorated) {
   Grid *g = calloc(1, sizeof(Grid));
   if (!g)
     return NULL;
-  if (!platform_open(&g->window, title) || !load_gl())
+  if (!platform_open(&g->window, title, decorated != 0) || !load_gl())
     goto fail;
   g->ready = true;
   const char *renderer = (const char *)glGetString(GL_RENDERER);
@@ -214,6 +214,7 @@ static unsigned glyph(Grid *g, uint32_t cp, bool wide, bool mark) {
   return first;
 }
 
+API Grid *sg_open(const char *title) { return sg_open_mode(title, 1); }
 API int sg_size(Grid *g, int axis) {
   Platform *p = &g->window;
   if (axis == 0)

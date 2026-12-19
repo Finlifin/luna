@@ -63,8 +63,9 @@ int sw_caption_info(Window *w, CaptionInfo *out, int refresh) {
   Caption *c = &w->caption;
   if (!c->height || w->closed)
     return 0;
-  if (refresh)
+  if (refresh || !c->managed)
     c->dirty = true;
+  c->managed = true;
   if (!c->dirty || !caption_buffer(w))
     return 0;
   *out = (CaptionInfo){sw_width(w),
@@ -77,6 +78,100 @@ int sw_caption_info(Window *w, CaptionInfo *out, int refresh) {
                        w->scale,
                        c->title};
   return 1;
+}
+
+static void caption_submit(Window *w, Buffer *b) {
+  Caption *c = &w->caption;
+  int width = b->w, height = b->h;
+  if (c->view)
+    wp_viewport_set_destination(c->view, w->w, c->height);
+  else
+    wl_surface_set_buffer_scale(c->surface, w->scale / 120);
+  wl_surface_attach(c->surface, b->buffer, 0, 0);
+  wl_surface_damage_buffer(c->surface, 0, 0, width, height);
+  b->busy = true;
+  wl_surface_commit(c->surface);
+  c->dirty = false;
+}
+
+static cairo_t *shell_canvas(Buffer *b, int scale) {
+  cairo_surface_t *dst = cairo_image_surface_create_for_data(
+      (unsigned char *)b->pixels, CAIRO_FORMAT_RGB24, b->w, b->h, b->w * 4);
+  cairo_t *cr = cairo_create(dst);
+  cairo_surface_destroy(dst);
+  cairo_scale(cr, scale / 120., scale / 120.);
+  return cr;
+}
+
+static void shell_text(cairo_t *cr, const char *s, int x, int y, int width,
+                       int height) {
+  if (!s || !*s || width <= 0)
+    return;
+  PangoLayout *layout = pango_cairo_create_layout(cr);
+  PangoFontDescription *font = pango_font_description_from_string("Sans 14px");
+  pango_layout_set_font_description(layout, font);
+  pango_font_description_free(font);
+  pango_layout_set_single_paragraph_mode(layout, true);
+  pango_layout_set_width(layout, width * PANGO_SCALE);
+  pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+  pango_layout_set_text(layout, s, -1);
+  int h;
+  pango_layout_get_pixel_size(layout, NULL, &h);
+  cairo_move_to(cr, x, y + (height - h) / 2);
+  pango_cairo_show_layout(cr, layout);
+  g_object_unref(layout);
+}
+
+// Supply a separate title surface until a Silver GUI painter takes over.
+static void caption_default(Window *w) {
+  Caption *c = &w->caption;
+  if (c->managed || !c->height || !c->dirty || w->closed)
+    return;
+  int width = sw_width(w), height = pixels(c->height, w->scale);
+  Buffer *b = caption_buffer(w);
+  if (!b || width < 1 || height < 1 || (int64_t)width * height > 33554432 ||
+      !allocate(w, b, width, height, false))
+    return;
+  cairo_t *cr = shell_canvas(b, w->scale);
+  cairo_set_source_rgb(cr, .095, .12, .16);
+  cairo_paint(cr);
+  cairo_set_source_rgb(cr, .81, .86, .94);
+  int stride = button_width(w);
+  shell_text(cr, c->title, 16, 0, w->w - 3 * stride - 32, c->height);
+  for (int i = 1; i <= 3 && stride; ++i) {
+    int x = w->w - i * stride;
+    if (c->over == i) {
+      cairo_set_source_rgb(cr, i == CAPTION_CLOSE ? .76 : .22, .22, .28);
+      cairo_rectangle(cr, x, 0, stride, c->height);
+      cairo_fill(cr);
+    }
+    cairo_set_source_rgb(cr, .9, .93, .98);
+    cairo_save(cr);
+    cairo_translate(cr, x + stride / 2 + .5, c->height / 2 + .5);
+    cairo_set_line_width(cr, 1.3);
+    if (i == CAPTION_CLOSE) {
+      cairo_move_to(cr, -5, -5);
+      cairo_line_to(cr, 5, 5);
+      cairo_move_to(cr, -5, 5);
+      cairo_line_to(cr, 5, -5);
+    } else if (i == CAPTION_ZOOM) {
+      if (c->maximized) {
+        cairo_rectangle(cr, -5, -3, 8, 8);
+        cairo_move_to(cr, -3, -5);
+        cairo_line_to(cr, 5, -5);
+        cairo_line_to(cr, 5, 3);
+      } else {
+        cairo_rectangle(cr, -5, -5, 10, 10);
+      }
+    } else {
+      cairo_move_to(cr, -5, 3);
+      cairo_line_to(cr, 5, 3);
+    }
+    cairo_stroke(cr);
+    cairo_restore(cr);
+  }
+  cairo_destroy(cr);
+  caption_submit(w, b);
 }
 
 int sw_caption_present(Window *w, const uint8_t *rgba, int width, int height) {
@@ -96,15 +191,7 @@ int sw_caption_present(Window *w, const uint8_t *rgba, int width, int height) {
       memcpy(&pixel, rgba + 4 * i, sizeof pixel);
       b->pixels[i] = swap_rb(pixel);
     }
-  if (c->view)
-    wp_viewport_set_destination(c->view, w->w, c->height);
-  else
-    wl_surface_set_buffer_scale(c->surface, w->scale / 120);
-  wl_surface_attach(c->surface, b->buffer, 0, 0);
-  wl_surface_damage_buffer(c->surface, 0, 0, width, height);
-  b->busy = true;
-  wl_surface_commit(c->surface);
-  c->dirty = false;
+  caption_submit(w, b);
   return 1;
 }
 

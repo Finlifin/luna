@@ -127,7 +127,7 @@ static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
   }
   return DefWindowProcW(hwnd, msg, w, l);
 }
-static bool platform_open(Platform *p, const char *title) {
+static bool platform_open(Platform *p, const char *title, bool decorated) {
   SetProcessDPIAware();
   HINSTANCE instance = GetModuleHandleW(NULL);
   WNDCLASSW cls = {.style = CS_OWNDC,
@@ -140,7 +140,8 @@ static bool platform_open(Platform *p, const char *title) {
   WCHAR label[256];
   if (!MultiByteToWideChar(CP_UTF8, 0, title, -1, label, 256))
     return false;
-  p->hwnd = CreateWindowExW(0, cls.lpszClassName, label, WS_OVERLAPPEDWINDOW,
+  p->hwnd = CreateWindowExW(0, cls.lpszClassName, label,
+                            decorated ? WS_OVERLAPPEDWINDOW : WS_POPUP,
                             CW_USEDEFAULT, CW_USEDEFAULT, 1100, 760, NULL, NULL,
                             instance, p);
   if (!p->hwnd)
@@ -248,6 +249,7 @@ static const char *paste_text(Platform *p) {
 #include <wayland-egl.h>
 typedef struct Window Window;
 extern Window *sw_open(const char *, int, int);
+extern Window *sw_open_mode(const char *, int, int, int);
 extern void sw_close(Window *);
 extern int sw_width(Window *), sw_height(Window *), sw_scale(Window *),
     sw_poll(Window *, Input *);
@@ -277,8 +279,9 @@ static bool configure(Platform *p) {
     wl_egl_window_resize(p->egl, p->width, p->height, 0, 0);
   return p->egl != NULL;
 }
-static bool platform_open(Platform *p, const char *title) {
-  p->win = sw_open(title, 1100, 760);
+static bool platform_open(Platform *p, const char *title, bool decorated) {
+  p->win = decorated ? sw_open(title, 1100, 760)
+                     : sw_open_mode(title, 1100, 760, 2 /* DECOR_HIDDEN */);
   if (!p->win || !configure(p))
     return false;
   p->display = eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR,

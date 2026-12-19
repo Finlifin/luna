@@ -1,5 +1,6 @@
 #include "wayland.c"
 #include <assert.h>
+#include <fontconfig/fontconfig.h>
 #include <stdio.h>
 
 static void test_caption_input(void) {
@@ -151,7 +152,12 @@ int main(void) {
   test_caption_input();
   test_caption_surface();
   Window *w = sw_open("Silver native test", 484, 728);
-  assert(w && !w->caption.surface);
+  assert(w && w->caption.mode == DECOR_CLIENT);
+  if (w->caption.client && w->caption.manager)
+    assert(w->caption.surface && w->caption.height && !w->caption.dirty);
+  Window *hidden = sw_open_mode("Frameless", 200, 100, DECOR_HIDDEN);
+  assert(hidden && !hidden->caption.surface && !hidden->caption.height);
+  sw_close(hidden);
   Window *other = sw_open("Silver child", 320, 180);
   assert(other && !sw_parent(w, w, 0));
   if (w->exporter && other->importer)
@@ -289,4 +295,8 @@ int main(void) {
     assert(!sw_gpu_wait(gpu));
     sw_close(w);
   }
+  // The standalone sanitizer executable owns all process font caches.
+  pango_cairo_font_map_set_default(NULL);
+  cairo_debug_reset_static_data();
+  FcFini();
 }
