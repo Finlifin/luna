@@ -2396,3 +2396,13 @@ test layout_guard_retains_its_operation_and_polarity {
     repair(7301u16, wrong.as_str(), good.as_str());
     repair(7301u16, reversed.as_str(), good.as_str());
 }
+
+test implicit_receiver_borrows_static_storage_only_for_a_static_place {
+    let head =
+        "struct Cell { data:u32, } impl Cell { pub fn get(*self)->&self *u32 "
+        "where outcomes empty_effect() { self.data } } "
+        "static item:Cell = Cell {data:42u32} pub fn inspect()->*u32 { ";
+    let bad = assemble(head, "Cell {data:42u32}", ".get() }");
+    let good = assemble(head, "item", ".get() }");
+    repair(7306u16, bad.as_str(), good.as_str());
+}

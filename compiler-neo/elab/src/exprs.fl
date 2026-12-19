@@ -142,6 +142,16 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn value_type(*self, e: ExprId) -> TypeRef = self.unit.*.body.body.ty_of(e).unwrap();
 
     fn emit(*self, n: HirNode, op: RawOp, data: u64, result: TypeRef) -> ExprId {
+        -- Borrowing a dereferenced place uses the original pointer.
+        -- No load occurs, so no read effect or temporary is introduced.
+        if op == RawOp.address_of {
+            let body = self.unit.*.body.body;
+            let place = ExprId.new(data.as(u32)).unwrap();
+            let view = luna_body_ir.BodyExprView<.body = body> { id: place }
+            if view is .memory(.unary { op: .read_ptr, value }) do {
+                return value while self.value_type(value) == result;
+            }
+        }
         self.unit.*.body.push_expr(op, data, result, .span = n.span)
     }
 
@@ -196,6 +206,19 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return error ElabErr.UnknownName while not row.modifiers.is_comptime
             or not (row.item_tag matches .fn_def or .fn_decl);
         binder.ref.function(row.node, row.modifiers, false)
+    }
+
+    -- A static has a frozen initializer and a distinct storage identity.
+    -- Read its place at runtime so address formation (including an implicit
+    -- method borrow) can recover that identity through the dereference.
+    fn runtime_static(*self, n: HirNode, d: DeclId, sig: TermId) -> ?ExprId {
+        return null while self.phase() != .runtime_phase;
+        let source = fc.decls.source(d)?;
+        return null while source.owner.item_tag != .static_def;
+        let owner = self.input.*.owner(self.source_owner())?;
+        return null while owner.item_tag == .static_def;
+        let addr = self.emit(n, RawOp.static_address, d.raw_u32().as(u64), self.pointer_to(ty(sig)));
+        self.emit(n, RawOp.read_ptr, addr.raw_u32().as(u64), ty(sig))
     }
 
     fn constant_value(*self, n: HirNode, d: DeclId, sig: TermId) -> !ElabErr ?ExprId {
@@ -329,6 +352,9 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
 
             let sig = self.signature(d)!;
+            if self.runtime_static(n, d, sig) is value? do {
+                return value;
+            }
             if sigs.function_core(fc, sig).is_some() {
                 self.check_callable_value(d)!;
                 return self.emit(n, RawOp.function, d.raw_u32().as(u64), ty(sig));
