@@ -1,6 +1,9 @@
 mod grid;
 mod parser;
 mod tests;
+mod session;
+
+pub use session.{Activity, Session, SessionErr}
 
 pub use grid.{
     Arrow,

@@ -1,0 +1,52 @@
+use silver_editor.Editor;
+use silver_vterm.{Activity, Session, TermColor, TermGrid, VtParser}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    var e = Editor.new("hello\n水");
+    e.navigate(.last);
+    e.erase()! {
+        _ => return 20i32,
+    }
+    return 21i32 while not e.undo() or not e.contents().equals_str("hello\n水");
+    var grid = TermGrid.new(96u16, 24u16, 200usize)! {
+        _ => return 1i32,
+    }
+    var parser = VtParser.new();
+    let data = String.from_str("\x{1b}[31mA\x{1b}[?1049hX\x{1b}[?1049l");
+    parser.feed_bytes(data.as_bytes(), grid.ref);
+    return 2i32 while grid.cell_at(0u16, 0u16).fg != TermColor.indexed(1u8);
+    var session = Session.open(grid.ref)! {
+        _ => return 3i32,
+    }
+    session.resize(grid.ref, 100u16, 30u16)! {
+        _ => return 4i32,
+    }
+    let command = inline if build.target.is_windows() {
+        "set STEST=PASS\r\necho SILVER-%STEST%\r\nexit\r\n"
+    } else {
+        "x=PASS; echo SILVER-\$x; exit\n"
+    }
+    session.send(command)! {
+        _ => return 5i32,
+    }
+    for _ in 0usize..500usize {
+        let state = session.pump(grid.ref)! {
+            _ => return 6i32,
+        }
+        if state == Activity.updated {
+            for r in 0u16..grid.rows() {
+                let line = grid.row_text(r);
+                if line.as_str().find("SILVER-PASS") != null {
+                    std.fmt.println("Silver VT, child I/O and editor history passed")! {
+                        _ => return 7i32,
+                    }
+                    return 0i32;
+                }
+            }
+        }
+        break while state == Activity.closed;
+        std.time.sleep(std.time.Duration.from_millis(5u64));
+    }
+    8i32
+}
