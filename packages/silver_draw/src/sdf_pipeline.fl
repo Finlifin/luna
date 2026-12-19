@@ -50,6 +50,7 @@ pub const SDF_FLAG_LINEAR_GRADIENT: u32 = 2u32;
 pub const SDF_FLAG_OKLCH_GRADIENT: u32 = 4u32;
 pub const SDF_FLAG_HDR_BLOOM: u32 = 8u32;
 pub const SDF_FLAG_TRACK1_SPRING: u32 = 16u32;
+pub const SDF_FLAG_MESH: u32 = 128u32;
 pub const SDF_FLAG_BACKDROP: u32 = 64u32;
 pub const SDF_FLAG_COLOR_GLYPH: u32 = 32u32;
 
@@ -476,7 +477,19 @@ impl SdfInstanceBatch {
                             var ca = [0.0f32, 0.0f32, 0.0f32, 0.0f32];
                             var cb = [0.0f32, 0.0f32, 0.0f32, 0.0f32];
                             var gp = [0.0f32, 0.0f32, 0.0f32, 0.0f32];
+                            var bottom = 0u32;
+                            var glow = 0u32;
                             q.fill match {
+                                .mesh(m) => {
+                                    flags = bit_or(flags, SDF_FLAG_MESH);
+                                    ca = color_to_vec4(LinearColor.from_hex(m.top_left, 1.0f32));
+                                    cb = color_to_vec4(LinearColor.from_hex(m.top_right, 1.0f32));
+                                    gp = color_to_vec4(LinearColor.from_hex(m.bottom_left, m.grain));
+                                    bottom = m.bottom_right;
+                                    if m.glow is rgb? do {
+                                        glow = bit_or(rgb, 0xFF000000u32);
+                                    }
+                                },
                                 .solid(c) => {
                                     if layer == 0u32 and flags == 0u32 and not qf.dma_surface and c.a == 1.0f32 and pres.opacity == 1.0f32 {
                                         if
@@ -532,7 +545,7 @@ impl SdfInstanceBatch {
                                         clip_rect: clip,
                                         grad_pts: gp,
                                         params: [if qf.has_border { q.border_width } else { 0.0f32 }, filter.blur, filter.refraction, pres.opacity],
-                                        meta: [kind, flags, 0u32, 0u32],
+                                        meta: [kind, flags, bottom, glow],
                                     },
                                 );
                         }

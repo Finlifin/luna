@@ -1,33 +1,15 @@
 -- Copyright (c) 2026 Finlifin
 -- SPDX-License-Identifier: MPL-2.0
 use silver_gui.style.linear_rgb;
-use silver_gui.{
-    AlignItems,
-    BackdropFilter,
-    FillStyle,
-    LogicalInsets,
-    Rect,
-    Size,
-    UiChildren,
-    UiNode,
-    Vec2,
-    WideTrack,
-    button,
-    hbox,
-    label,
-    svg_button,
-    svg_image,
-    theme_ctx,
-    vbox,
-    wide_slider,
-}
+use silver_gui.{AlignItems, LogicalInsets, UiChildren, UiNode, Vec2, button, hbox, label, svg_button, svg_image, theme_ctx, vbox}
 use silver_widgets.widgets.px;
 use std.prelude.*;
 
 use silver_desktop.DesktopWindow;
-use silver_gui.{Animator, BindingSet, MountableView, SilverApp, SvgIcon, Theme, Visual, WidgetEvent}
+use silver_gui.{Animator, BindingSet, MountableView, SilverApp, SvgIcon, Visual, WidgetEvent}
 
 mod glass;
+mod weekly;
 mod rows;
 mod project;
 mod rules;
@@ -112,16 +94,20 @@ pub struct Lab {
     held: u32 = 0u32,
     origin: Vec2,
     sport: glass.Sport,
+    portrait: bool,
+    week: weekly.Week,
     rules: rules.Rules,
     project: project.Project,
     suppress: bool = false,
 }
 
 impl Lab {
-    pub fn new(icons: Icons, page: usize) -> Self {
+    pub fn new(icons: Icons, page: usize, portrait: bool) -> Self {
         Lab {
             icons: icons,
             page: page,
+            portrait: portrait,
+            week: weekly.Week.new(),
             rules: rules.Rules.new(),
             project: project.Project.new(),
             origin: Vec2.new(0.0f32, 0.0f32),
@@ -130,15 +116,12 @@ impl Lab {
     }
 
     fn bar(*self) -> #[theme_ctx] UiNode {
-        let names = ["Rules", "Project", "Strike analysis"];
-        let ids = [0usize, 1usize, 2usize];
+        let names = ["Rules", "Project", "Strike analysis", "Weekly"];
+
         var tabs = UiChildren.new();
         for i in 0usize..names.len() {
-            let on = self.page.* == ids[i].*;
-            tabs
-                .push(
-                    btn(10u32 + ids[i].*.as(u32), names[i].*, 124.0f32, .bg = if on { 0x313133u32 } else { BG }, .ink = if on { INK } else { DIM })#,
-                );
+            let on = self.page.* == i;
+            tabs.push(btn(10u32 + i.as(u32), names[i].*, 124.0f32, .bg = if on { 0x313133u32 } else { BG }, .ink = if on { INK } else { DIM })#);
         }
         hbox {
             width: 1040px,
@@ -161,6 +144,8 @@ impl Lab {
                 self.rules.* = rules.Rules.new();
             } else if self.page.* == 1usize {
                 self.project.* = project.Project.new();
+            } else if self.page.* == 3usize {
+                self.week.* = weekly.Week.new();
             } else {
                 self.sport.* = glass.Sport {}
             }
@@ -171,6 +156,8 @@ impl Lab {
                 self.rules.action(id, self.origin.*);
             } else if self.page.* == 1usize {
                 self.project.action(id);
+            } else if self.page.* == 3usize {
+                self.week.action(id);
             } else {
                 self.sport.action(id);
             }
@@ -184,7 +171,12 @@ impl Animator for Lab {
 
 impl MountableView<usize, u32> for Lab {
     fn compose(*self, scope: *Scope) -> #[theme_ctx] UiNode {
-        let body = if self.page.* == 0usize {
+        if self.portrait.* {
+            return self.week.view(true)#;
+        }
+        let body = if self.page.* == 3usize {
+            self.week.view(false)#
+        } else if self.page.* == 0usize {
             self.rules.view(self.icons.*)#
         } else if self.page.* == 1usize {
             self.project.view(self.icons.*)#
@@ -289,6 +281,16 @@ impl MountableView<usize, u32> for Lab {
                     s.refresh();
                     self.rules.move_effect(self.held.*, p);
                 }
+            },
+            .pointer_down(p) or .pointer_move(p) or .pointer_up(p) if self.held.* == 700u32 => {
+                let x = p.x - if self.portrait.* { 24.0f32 } else { 240.0f32 }
+                if self.week.focus(x) {
+                    s.refresh();
+                }
+            },
+            .wheel(n) if self.page.* == 3usize => {
+                self.week.shift(n < 0i32);
+                s.refresh();
             },
             .pointer_down(p) => self.origin.* = p,
             .pointer_move(p) or .pointer_up(p) if self.held.* == 201u32 => {

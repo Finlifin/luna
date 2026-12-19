@@ -98,7 +98,42 @@ impl OklchColor {
     }
 }
 
+-- Opaque local gradient. Colors are packed sRGB. The optional fifth
+-- control point lies at the midpoint of the bottom edge.
+pub struct MeshGradient {
+    pub top_left: u32,
+    pub top_right: u32,
+    pub bottom_left: u32,
+    pub bottom_right: u32,
+    pub glow: ?u32 = null,
+    pub grain: f32 = 0.0f32,
+}
+
+derive Clone, Copy, Eq, Debug for MeshGradient;
+
+pure fn blend(a: LinearColor, b: LinearColor, t: f32) -> LinearColor {
+    LinearColor.new(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, 1.0f32)
+}
+
+impl MeshGradient {
+    pub pure fn sample(self, u: f32, v: f32, x: f32, y: f32) -> LinearColor {
+        let upper = blend(LinearColor.from_hex(self.top_left, 1.0f32), LinearColor.from_hex(self.top_right, 1.0f32), u);
+        let lower = blend(LinearColor.from_hex(self.bottom_left, 1.0f32), LinearColor.from_hex(self.bottom_right, 1.0f32), u);
+        var color = blend(upper, lower, v * v);
+        if self.glow is rgb? do {
+            let dx = (u - 0.5f32) * 2.0f32;
+            let k = (1.0f32 - dx * dx) * v * v * v;
+            color = blend(color, LinearColor.from_hex(rgb, 1.0f32), k * k);
+        }
+        let f = x * 0.06711056f32 + y * 0.00583715f32;
+        let n = 52.982f32 * (f - builtin.math.floor(f));
+        let t = (n - builtin.math.floor(n) - 0.5f32) * f32_clamp(self.grain, 0.0f32, 1.0f32);
+        LinearColor.new(color.r + t * (color.r + 0.02f32), color.g + t * (color.g + 0.02f32), color.b + t * (color.b + 0.02f32), 1.0f32)
+    }
+}
+
 pub enum FillStyle {
+    mesh(MeshGradient),
     solid(LinearColor),
     linear_gradient(LinearColor, LinearColor, Vec2, Vec2),
     oklch_gradient(OklchColor, OklchColor, Vec2, Vec2),
@@ -109,6 +144,7 @@ derive Clone, Copy, Debug for FillStyle;
 impl FillStyle {
     pub pure fn sample(self, x: f32, y: f32) -> LinearColor {
         self match {
+            .mesh(m) => m.sample(f32_clamp(x, 0.0f32, 1.0f32), f32_clamp(y, 0.0f32, 1.0f32), x, y),
             .solid(c) => c,
             .linear_gradient(c0, c1, p0, p1) => {
                 let dx = p1.x - p0.x;

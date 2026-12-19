@@ -1,32 +1,13 @@
 -- Copyright (c) 2026 Finlifin
 -- SPDX-License-Identifier: MPL-2.0
 use lab.rows.{Rows, guide, marker, tag}
-use lab.{BG, DIM, INK, Icons, MINT, PANEL, PEACH, at, btn, txt}
+use lab.{BG, DIM, Icons, MINT, PANEL, PEACH, btn, txt}
 use silver_gui.style.linear_rgb;
 use silver_gui.{Action, Overlay}
-use silver_gui.{
-    AlignItems,
-    BackdropFilter,
-    FillStyle,
-    LogicalInsets,
-    Rect,
-    Size,
-    UiChildren,
-    UiNode,
-    Vec2,
-    WideTrack,
-    button,
-    hbox,
-    label,
-    svg_button,
-    svg_image,
-    theme_ctx,
-    vbox,
-    wide_slider,
-}
+use silver_gui.{AlignItems, LogicalInsets, Rect, Size, UiChildren, UiNode, Vec2, hbox, svg_image, theme_ctx, vbox}
 use silver_widgets.widgets.px;
-use silver_widgets.{Branch, Outline, Placement, Rule}
 use silver_widgets.{EditBuffer, Palette}
+use silver_widgets.{Outline}
 use std.prelude.*;
 
 const METHODS: Array<str, 4> = ["GET", "POST", "HEAD", "PUT"];

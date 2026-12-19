@@ -151,6 +151,18 @@ void main(){
  float alpha=clamp(0.5-d,0,1);
  if(kind==2u&&s.params.y>0.5)alpha=1.0/(1.0+exp(clamp(1.65*d/(s.params.y*0.45),-20,20)));
  if(alpha<=0.0)discard;
+ if((flags&128u)!=0u){
+    vec2 uvMesh=clamp((p-s.box.xy)/s.box.zw,0.0,1.0);
+    float u=uvMesh.x,v=uvMesh.y;
+    vec3 end=linearize(unpackUnorm4x8(s.meta.z).bgr);
+    vec3 c=mix(mix(s.ink.rgb,s.endInk.rgb,u),mix(s.points.rgb,end,u),v*v);
+    if(s.meta.w!=0u){
+      float dx=(u-0.5)*2.0,k=(1.0-dx*dx)*v*v*v;
+      c=mix(c,linearize(unpackUnorm4x8(s.meta.w).bgr),k*k);
+    }
+    float n=fract(52.982*fract(dot(p,vec2(0.06711056,0.00583715))))-0.5;
+    ink=vec4(c+(c+0.02)*n*s.points.w,1.0);
+ }
  if((flags&6u)!=0u){
     vec2 axis=s.points.zw-s.points.xy;
     float t=clamp(dot(p-s.points.xy,axis)/max(dot(axis,axis),1e-8),0,1);

@@ -361,6 +361,7 @@ enum Identity {
 derive Clone, Copy, Eq for Identity;
 
 struct Decoration {
+    strokes: ?Box<Vec<silver_draw.BezierPrimitive>> = null,
     accessible_name: ?Box<String> = null,
     inks: InkSpans,
     identity: Identity,
@@ -417,6 +418,14 @@ impl UiNode {
         item.props.interaction.disabled = not command.enabled;
         item.props.interaction.checked = command.checked;
         item
+    }
+
+    -- Local logical coordinates. Strokes are clipped to the node and
+    -- painted between its background and children, with one hit target.
+    pub fn strokes(self, paths: Vec<silver_draw.BezierPrimitive>) -> &self &paths Self {
+        var node = self;
+        node.decorate().strokes.* = Box<Vec<silver_draw.BezierPrimitive>>.new(paths);
+        node
     }
 
     -- Filter earlier scene content before painting the tint and children.

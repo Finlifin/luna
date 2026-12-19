@@ -14,6 +14,7 @@ pub fn main() -> i32 {
     var backend: ?BackendKind = null;
     var page = 0usize;
     var trace = false;
+    var portrait = false;
     for i in 1usize..args.len() {
         let arg = args[i].as_str();
         if arg == "--cpu" {
@@ -26,24 +27,33 @@ pub fn main() -> i32 {
             page = 0usize;
         } else if arg == "--tree" {
             page = 1usize;
+        } else if arg == "--weekly" {
+            page = 3usize;
+        } else if arg == "--portrait" {
+            portrait = true;
         } else if arg == "--glass" {
             page = 2usize;
         } else {
             return 2i32;
         }
     }
-    var win = DesktopWindow.open("Silver Atelier", 1040u32, 760u32)! {
+    let width = if portrait { 608u32 } else { 1040u32 }
+    let height = if portrait { 692u32 } else { 760u32 }
+    if portrait {
+        page = 3usize;
+    }
+    var win = DesktopWindow.open("Silver Atelier", width, height)! {
         _ => return 3i32,
     }
     win.accept_text(true);
-    let cfg = window_config { title: "Silver Atelier", width: 1040u32, height: 760u32, target_hz: 120u32 }
+    let cfg = window_config { title: "Silver Atelier", width: width, height: height, target_hz: 120u32 }
     var app = SilverApp.new_wgpu_fallback(cfg, demo_controls.theme().with_colors(demo_controls.scheme(.accent = .custom(0xAECEB7u32))))! {
         _ => return 4i32,
     }
     let icons = Icons.load(app.ref)! {
         _ => return 5i32,
     }
-    let model = MountedState<Lab, usize, u32>.new(Lab.new(icons, page));
+    let model = MountedState<Lab, usize, u32>.new(Lab.new(icons, page, portrait));
     var session = DesktopSession<MountedState<Lab, usize, u32>>.new(win, app, model);
     if backend is selected? do {
         session.use_renderer(selected);

@@ -151,6 +151,7 @@ pub use runtime.{
 pub use theme.{Theme, theme_ctx}
 
 -- Convenient top-level re-exports from independent Silver packages
+pub use silver_draw.BezierPrimitive;
 pub use silver_draw.{BackendKind, DualRenderBackend, FrameSubmission, PresentationState, SpringProperty, SpringTrack}
 pub use silver_i18n.{Direction, LocaleCtx, LocaleTag, MessageCatalog, locale_ctx}
 pub use silver_layout.{
@@ -168,7 +169,7 @@ pub use silver_layout.{
     Vec2,
     layout_style,
 }
-pub use silver_raster.{BackdropFilter, FillStyle, OklchColor}
+pub use silver_raster.{BackdropFilter, FillStyle, MeshGradient, OklchColor}
 pub use silver_text.{GlyphAtlas, TextRope, TextShaper, TextStyle}
 pub use silver_window.{KeyCode, KeyModifiers, PlatformKind, PointerButton, WindowConfig, WindowEvent, WindowId, WindowManager, window_config}
 

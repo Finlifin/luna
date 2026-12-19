@@ -202,6 +202,13 @@ pure fn vec2_eq(a: Vec2, b: Vec2) -> bool {
 
 pure fn fill_eq(a: FillStyle, b: FillStyle) -> bool {
     a match {
+        .mesh(
+            m,
+        ) =>
+            b match {
+                .mesh(n) => m == n,
+                _ => false,
+            },
         .solid(
             ac,
         ) =>
@@ -305,7 +312,28 @@ struct Feedback {
 derive Clone, Copy for VisualTween;
 derive Clone, Copy for Feedback;
 
+typealias Paths = Box<Vec<silver_draw.BezierPrimitive>>;
+
+fn same_paths(a: *?Paths, b: *?Paths) -> bool {
+    let left? = a else { return b matches null; }
+    let right? = b else { return false; }
+    let xs = left.as_ptr();
+    let ys = right.as_ptr();
+    return false while xs.len() != ys.len();
+    for i in 0usize..xs.len() {
+        let x = xs[i].*;
+        let y = ys[i].*;
+        return false while not vec2_eq(x.a, y.a)
+            or not vec2_eq(x.b, y.b)
+            or not vec2_eq(x.c, y.c)
+            or x.stroke_width != y.stroke_width
+            or not color_eq(x.color, y.color);
+    }
+    true
+}
+
 struct MountedNodeMeta {
+    strokes: ?Paths = null,
     highlight: f32 = 0.0f32,
     accessible_name: ?Box<String> = null,
     inks: InkSpans,
@@ -1897,6 +1925,7 @@ impl SilverApp {
         self.mounted[id.index()].accessible_name.* = null;
         self.mounted[id.index()].text.* = String.new();
         self.mounted[id.index()].inks.* = InkSpans.new();
+        self.mounted[id.index()].strokes.* = null;
         self.mounted[id.index()].kind.* = UiNodeKind.spacer;
         self.mounted[id.index()].props.* = UiProps.default();
         self.free_nodes.push(id);
@@ -1976,12 +2005,16 @@ impl SilverApp {
         var needs_layout = kind_changed;
         var needs_paint = kind_changed;
         let old_props = self.mounted[idx].props.*;
-        let (animation, inks, accessible): Tuple<?silver_draw.Motion, InkSpans, ?Box<String>> = node.decoration match {
+        let (animation, inks, accessible, paths): Tuple<?silver_draw.Motion, InkSpans, ?Box<String>, ?Paths> = node.decoration match {
             config? => {
                 let fields = config.into_inner();
-                (fields.animation, fields.inks, fields.accessible_name)
+                (fields.animation, fields.inks, fields.accessible_name, fields.strokes)
             },
-            null => (null, InkSpans.new(), null),
+            null => (null, InkSpans.new(), null, null),
+        }
+        if not same_paths(self.mounted[idx].strokes, paths.ref) {
+            self.mounted[idx].strokes.* = paths;
+            needs_paint = true;
         }
         if not self.mounted[idx].inks.same(inks.ref) {
             self.mounted[idx].inks.* = inks;
@@ -2236,17 +2269,18 @@ impl SilverApp {
             let _ = self.bindings.insert(name.as(u64), nid);
         }
         let identity = node.identity();
-        let (animation, inks, accessible): Tuple<?silver_draw.Motion, InkSpans, ?Box<String>> = node.decoration match {
+        let (animation, inks, accessible, paths): Tuple<?silver_draw.Motion, InkSpans, ?Box<String>, ?Paths> = node.decoration match {
             config? => {
                 let fields = config.into_inner();
-                (fields.animation, fields.inks, fields.accessible_name)
+                (fields.animation, fields.inks, fields.accessible_name, fields.strokes)
             },
-            null => (null, InkSpans.new(), null),
+            null => (null, InkSpans.new(), null, null),
         }
         if node.projection is token? do {
             let _ = self.bindings.insert(token, nid);
         }
         let meta_node = MountedNodeMeta {
+            strokes: paths,
             accessible_name: accessible,
             inks: inks,
             scroll_x: 0.0f32,
@@ -2675,6 +2709,26 @@ impl SilverApp {
             };
         }
 
+        if self.mounted[idx].strokes is paths? do {
+            let segments = paths.as_ptr();
+            let start = Vec2.new(rect.x, rect.y);
+            self.stream.emit_push_clip(rect);
+            for i in 0usize..segments.len() {
+                let path = segments[i].*;
+                self
+                    .stream
+                    .emit_bezier(
+                        silver_draw.BezierPrimitive {
+                            a: start.add(path.a.scale(scale)),
+                            b: start.add(path.b.scale(scale)),
+                            c: start.add(path.c.scale(scale)),
+                            stroke_width: path.stroke_width * scale,
+                            color: path.color,
+                        },
+                    );
+            }
+            self.stream.emit_pop_clip();
+        }
         let intensity = self.mounted[idx].highlight.*;
         if intensity > 0.0f32 {
             var flags = LayerFlags.standard();

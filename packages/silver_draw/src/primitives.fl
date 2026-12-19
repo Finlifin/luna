@@ -64,11 +64,11 @@ pub struct ShadowPrimitive {
 derive Clone, Copy, Debug for ShadowPrimitive;
 
 pub struct BezierPrimitive {
-    a: Vec2,
-    b: Vec2,
-    c: Vec2,
-    stroke_width: f32,
-    color: LinearColor,
+    pub a: Vec2,
+    pub b: Vec2,
+    pub c: Vec2,
+    pub stroke_width: f32,
+    pub color: LinearColor,
 }
 
 derive Clone, Copy, Debug for BezierPrimitive;

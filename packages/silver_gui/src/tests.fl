@@ -2669,3 +2669,58 @@ test svg_buttons_share_color_pages_and_follow_display_scale {
         check(app.atlas.entry_count() == 1usize and app.atlas.entry_at(0usize).unwrap().width == 20u32 * factor);
     }
 }
+
+test retained_mesh_strokes_repaint_and_clip_at_device_scale {
+    let cfg = window_config { title: "Plot", width: 120u32, height: 60u32 }
+    var app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_dark())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let paint =
+        silver_raster
+            .FillStyle
+            .mesh(
+                silver_raster.MeshGradient {
+                    top_left: 0x300000u32,
+                    top_right: 0x300000u32,
+                    bottom_left: 0x000030u32,
+                    bottom_right: 0x000030u32,
+                    glow: 0x00FF00u32,
+                },
+            );
+    for factor in [1u32, 2u32] {
+        app.fit_surface(120u32 * factor, 60u32 * factor)! {
+            _ => builtin.control.runtime_abort(),
+        }
+        for y in [12u32, 32u32, 32u32] {
+            var strokes = Vec<silver_draw.BezierPrimitive>.new();
+            strokes
+                .push(
+                    silver_draw.BezierPrimitive {
+                        a: Vec2.new(-30.0f32, y.as(f32)),
+                        b: Vec2.new(25.0f32, y.as(f32)),
+                        c: Vec2.new(110.0f32, y.as(f32)),
+                        stroke_width: 3.0f32,
+                        color: style.linear_rgb(0xFFFFFFu32),
+                    },
+                );
+            let tree = hbox {
+                width: 120px,
+                height: 60px,
+                bg: style.linear_rgb(0x000000u32),
+                hbox { width: 20px },
+                hbox { width: 80px, height: 60px, tag: 24u32, bg: paint }.strokes(strokes),
+            }
+            let _ = app.render_tree(tree, null)! {
+                _ => builtin.control.runtime_abort(),
+            }
+            let middle = app.backend.pixel_srgb(52u32 * factor, y * factor);
+            let clip = app.backend.pixel_srgb(12u32 * factor, y * factor);
+            let glow = app.backend.pixel_srgb(60u32 * factor, 58u32 * factor);
+            check(middle[0usize].* == 255u8 and clip[0usize].* == 0u8);
+            check(glow[1usize].* > 200u8);
+            if y == 32u32 {
+                check(app.backend.pixel_srgb(52u32 * factor, 12u32 * factor)[0usize].* < 80u8);
+            }
+        }
+    }
+}
