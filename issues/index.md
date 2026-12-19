@@ -1784,3 +1784,36 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - `cargo test -p fcu_verify`（16 个 memory/soundness 测试目标）：全部通过。
 - `cargo test -p luna --test fcu_verify_round4_soundness_e2e -- issue_03 --test-threads=1`：4/4 通过；`cargo test -p luna --test soundness_wave8_e2e -- --test-threads=1`：2/2 通过。
 - 使用刷新后的 `./target/release/luna` 实测 `issues/0390/repro.fl`、`issues/0391/repro.fl`、`issues/0392/repro.fl` 在冷缓存、热缓存与 `--no-cache` 下全部退出 0，`issues/0389/same.fl` 三种模式全部退出 1（`E7302`）。
+
+### 2026-12-19 · @Astra · #0393–#0410 Stage-0 修复与 release 分发
+
+`dev` 已提交以下 5 个修复提交（`6a91a7ac3`、`b270c6f88`、`635224dda`、`86b685a1f`、`a75a204db`），并已刷新 `./target/release/luna`（`29,135,032` bytes，SHA-256 `3a9f2f6bf128353b24e38375e84baafa593524896f7a0be1de19cadcc9377787`），可直接继续自举构建与测试（注意本次同步更新了 `FLIMG_COMPILER_ABI_HASH = "FCU_FLJ4"`，首次运行会自动重建缓存）。
+
+根因与变更：
+- **内存验证与闭包健全性（`6a91a7ac3`：#0393、#0394、#0399、#0406、#0407、#0408）**：
+  - **#0393**：`ExprView::WritePtr` 覆写嵌套 `Drop` 向量元素时改用深度/投影感知的 `bump_interior_generation_at`，不再对已有堆缓冲深度的元素视图误触发 `rebind_generation`。
+  - **#0394**：在统一常规参数 + `quote` 运行时依赖参数槽位上提取、导入并验证 `requires separated(a, b)`，拒绝同源实参并放行独立实参。
+  - **#0399**：`collect_allowed_outcomes` 展开返回 `MemoryEffect` 的 `spec fn`（含具体 trait impl 覆写），不再对关联 spec 效应误报 `E7301`。
+  - **#0406**：`eval_call` 快照调用前内部有效性并记录逐节点击杀参数槽位，允许从调用前有效且仅被该参数槽位更新的源缓冲区派生的返回视图重锚定，同时继续对陈旧/别名视图报 `E7302`。
+  - **#0407**：完善 `CanonReq` / `canonicalize_req_expr`，对 `ResolvedDef`、已解析 `Path`、`ResolvedClauseParam`、`Ref`、`Index` 与 `NFApplication` 规范化，等价前置条件不再误报 `E7102`。
+  - **#0408**：编码 `requires repeatable(f)` 为 `SignatureGuarantee::Repeatable(u32)`，将其与 `nonescaping_args` 从运行时前置条件过滤，公开接口跨调用边界仅对 `Repeatable` 参数开放多次调用，并跨结构体/字段/调用传递一次性闭包追踪（`E7401` / `E7402`）。
+- **Trait `Self`、关联函数、派生位宽与 `Type.predicates`（`b270c6f88`：#0395、#0396、#0397、#0398、#0405）**：
+  - **#0395**：用穷尽的 `semantic_pool::runtime_env::map_term_children` 替代 `replace_term_in_pool` / `replace_rigid_term` 中的局部匹配，彻底替换元组与复合类型中的 trait `Self`。
+  - **#0396**：在 `DeclKind::Trait` 默认方法中优先使用 `current_type_scope` 里已特化的 `Self` 绑定，并在 `elaborate_open_instance` 中镜像前置 `Self`。
+  - **#0397 / `a75a204db`**：扩展 `eval_assoc_type_closure_app`，优先对具名/偏应用 `pure comptime fn` 关联项执行具体 `resolve_decl_as_type_with_raw_args` 求值，再回退符号 β-规约。
+  - **#0398**：新增 `BitSelectionPlan::SymbolicComptime`，在泛型与 `derive fn` 模板检查期保留符号编译期 `BitVec` 切片宽度并在特化期静态求值。
+  - **#0405**：打通 `ClauseItem::TypePred`（tag `8`）跨 `fcu` / `fcu_tyres` / `fcu_elab` / `flimg` / `luna` 的编码、求值与约束检查，支持 `Type.predicates.is_function(F)` 等内置类型谓词。
+- **转换降码与变参收集器（`635224dda`：#0400、#0403、#0404）**：
+  - **#0400**：值级 `.as(Trait<Args>).method()` 保留 `SelectedImpl::subst_args`，支持在调用方 `TypeEvalScope` 解析 impl 关联类型，并在 `fcu_iir` 的 `project_associated_type_exact` 支持 blanket impl（`Into` / `TryInto`）。
+  - **#0403**：运行期调用方调用 `comptime_variadic_collect` / `comptime_try_variadic_collect` / `comptime_extended_variadic_collect` 时按 `QueryPhase::Comptime` 查询收集器，支持 `Code<...>` 变参收集。
+  - **#0404**：`eval_assoc_type_closure_app` 改用 `match_impl_subject_pattern_sigs` 匹配重排类型参数，`normalize_error_result_with_self` 传递 impl `Self`，规约 `AssociatedTypeCall` 并在 `fcu_iir` 校验层拒绝未规约的 `AssocTypeNominal`。
+- **编译期模式枚举、格式化、`type_name` 反射与值细化 `itself`（`86b685a1f`：#0401、#0402、#0409、#0410）**：
+  - **#0401**：在 `comptime_vm` Tier-0 与 Tier-1 补齐 `try_eval_nominal_unary_conv` 与 `unpack_bits_lsb_to_term`，支持整数/`BitVec` 与模式枚举（`ValNominal`）的编译期双向转换。
+  - **#0402**：在 `fmt` 中通过 `Doc::first_char` / `last_two_chars` / `ends_with_spaced_or_pipe_gt` 保护 `DelimStyle::Angles` 与 `SpliceExpr` 的尖括号边界空格（如 `Code< Code<u32> >`），同时保持 `List<List<u32>>` 不变。
+  - **#0409**：将 `.type_name'builtin` 路由至 `reflection::eval_reflect_unary(TypeName)`，正确格式化原始类型与泛型具名类型实参。
+  - **#0410**：端到端打通值细化关键字 `itself`（`NodeKind::ItselfLower`、`ExprKind::RefinementValueSubject`、`OwnedExprKind::RefinementValueSubject` tag `103`），将值细化谓词降为函数前置/后置条件并接入验证。
+- **回归测试**：在 `compiler/luna/tests/fcu_verify_round4_soundness_e2e.rs` 新增 4 组端到端健全性测试（覆盖 `#0393`–`#0410` 正反例），并在 `compiler/fmt/tests/stage2_formatting.rs` 新增嵌套 `Code<...>` 与 `itself` 幂等格式化测试。
+
+验证：
+- `cargo test -p fcu_verify -- --skip formal_osl_`：全部 16 个非 Lean4 目标通过；`cargo test -p fcu_tyres`：14/14 通过；`cargo test -p fcu_elab --test soundness_wave7_elab`：9/9 通过；`cargo test -p fmt`：40/40 通过；`cargo test -p luna --test fcu_verify_round4_soundness_e2e`：新增 4 组 E2E 全部通过。
+- 使用刷新后的 `./target/release/luna` 实测 `#0393`–`#0410` 全部 18 个 issue（含冷缓存、热缓存、`--no-cache`、`build` 原生执行、`test`、`fmt --check` 以及 `#0389/same.fl` 负例）：**77 / 77 通过，0 失败**。
