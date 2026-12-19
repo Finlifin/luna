@@ -105,6 +105,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
     c: Type.vars.Closure,
+    requires repeatable(eq_at),
 {
     var prefix: usize = 0;
     while prefix < n and prefix < m and eq_at(prefix, prefix) {

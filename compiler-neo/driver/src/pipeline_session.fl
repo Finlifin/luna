@@ -403,6 +403,7 @@ pub fn prepare_pipeline_session(
 ) -> !DriverErr MetaSession
 where
     c: Type.vars.Closure,
+    requires repeatable(describe),
     outcomes
         modify(fc)
             and read(unit, .heap, .external)

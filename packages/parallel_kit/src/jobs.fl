@@ -101,12 +101,20 @@ where
         group
     }
 
-    pub fn try_generate(start: usize, end: usize, make: %c fn(usize) -> T) -> ![AllocErr, PoolErr] Self where c: Type.vars.Closure {
+    pub fn try_generate(start: usize, end: usize, make: %c fn(usize) -> T) -> ![AllocErr, PoolErr] Self
+    where
+        c: Type.vars.Closure,
+        requires repeatable(make),
+    {
         return error PoolErr.InvalidRange while end < start;
         Self.build_range(start, end, make)
     }
 
-    pub fn generate(start: usize, end: usize, make: %c fn(usize) -> T) -> !DecideAllocErr(alloc) !PoolErr Self where c: Type.vars.Closure {
+    pub fn generate(start: usize, end: usize, make: %c fn(usize) -> T) -> !DecideAllocErr(alloc) !PoolErr Self
+    where
+        c: Type.vars.Closure,
+        requires repeatable(make),
+    {
         return error PoolErr.InvalidRange while end < start;
         deliver_alloc<alloc>(Self.build_range(start, end, make))
     }

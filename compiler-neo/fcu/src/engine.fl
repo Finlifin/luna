@@ -185,18 +185,15 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
     ) -> !QueryErr UnitResult where c: Type.vars.Closure {
         return error QueryErr.InvalidUnit while unit.kind >= 24u16 or self.tid.* >= 128u8;
         let slot = fcu.units.at(unit);
-        while true {
+
+        -- Retry only acquisition. The winning worker may consume an
+        -- affine callback even after waiting on another generation.
+        var claimed: ?u64 = null;
+        while claimed.is_none() {
             let observed = slot.load();
             decode(observed) match {
                 .unstarted => {
-                    let fresh? = slot.claim(observed, self.tid.*) else { continue; }
-                    let guard = InFlightGuard<fcu>.claimed(unit, slot, fresh);
-                    let mark = self.observed.len();
-                    self.stack.push(unit);
-                    self.active_unit.* = unit;
-
-                    let result = compute(self, unit);
-                    return self.finish(unit, mark, guard, result);
+                    claimed = slot.claim(observed, self.tid.*);
                 },
 
                 .done if fcu.deps.maybe_dirty(unit) => {
@@ -225,6 +222,14 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
                 _ => return slot.result(observed),
             }
         }
+
+        let guard = InFlightGuard<fcu>.claimed(unit, slot, claimed.unwrap());
+        let mark = self.observed.len();
+        self.stack.push(unit);
+        self.active_unit.* = unit;
+
+        let result = compute(self, unit);
+        self.finish(unit, mark, guard, result)
     }
 
     pub fn ensure_unit(

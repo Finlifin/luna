@@ -98,17 +98,20 @@ where
         result
     }
 
-    pub fn try_parallel_for(*self, start: usize, end: usize, make: %c fn(usize) -> T) -> ![AllocErr, PoolErr] GroupStats where c: Type.vars.Closure {
+    pub fn try_parallel_for(*self, start: usize, end: usize, make: %c fn(usize) -> T) -> ![AllocErr, PoolErr] GroupStats
+    where
+        c: Type.vars.Closure,
+        requires repeatable(make),
+    {
         let group = TaskGroup<T, .A = A, .allocator = alloc>.try_generate(start, end, make)!;
         self.run(group)
     }
 
-    pub fn parallel_for(
-        *self,
-        start: usize,
-        end: usize,
-        make: %c fn(usize) -> T,
-    ) -> !DecideAllocErr(alloc) !PoolErr GroupStats where c: Type.vars.Closure {
+    pub fn parallel_for(*self, start: usize, end: usize, make: %c fn(usize) -> T) -> !DecideAllocErr(alloc) !PoolErr GroupStats
+    where
+        c: Type.vars.Closure,
+        requires repeatable(make),
+    {
         inline if is_default_allocator(alloc) {
             self.try_parallel_for(start, end, make)! {
                 AllocErr.OutOfMemory or AllocErr.InvalidLayout => builtin.control.runtime_abort(),

@@ -70,6 +70,9 @@ where
         s: Type.vars.Closure,
         j: Type.vars.Closure,
         f: Type.vars.Closure,
+        requires repeatable(seed),
+        requires repeatable(join),
+        requires repeatable(transfer),
         outcomes
             modify(self, seed'cell, join'cell, transfer'cell)
                 and builtin.read(graph, .external)

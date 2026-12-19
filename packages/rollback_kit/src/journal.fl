@@ -128,6 +128,7 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
     pub fn rollback(*self, undo: %c fn(T)) -> !CheckpointErr void
     where
         c: Type.vars.Closure,
+        requires repeatable(undo),
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and builtin.read(.external)
