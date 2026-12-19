@@ -54,15 +54,16 @@ impl SliderTrack {
     }
 }
 
-pure fn adjust(value: f32, key: DesktopKey, direction: Direction) -> ?f32 {
-    let right = if direction == Direction.rtl { -0.01f32 } else { 0.01f32 }
+pure fn adjust(value: f32, key: DesktopKey, direction: Direction, .key_step: f32 = 0.01f32) -> ?f32 {
+    let step = if key_step > 0.0f32 and key_step <= 1.0f32 { key_step } else { 0.01f32 }
+    let right = if direction == Direction.rtl { -step } else { step }
     let next = key match {
         .home => 0.0f32,
         .end => 1.0f32,
         .left => value - right,
         .right => value + right,
-        .up => value + 0.01f32,
-        .down => value - 0.01f32,
+        .up => value + step,
+        .down => value - step,
         .page_up => value + 0.1f32,
         .page_down => value - 0.1f32,
         _ => return null,

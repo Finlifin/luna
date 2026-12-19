@@ -1,6 +1,5 @@
 -- Copyright (c) 2026 Finlifin
 -- SPDX-License-Identifier: MPL-2.0
-
 use silver_desktop.DesktopWindow;
 use silver_gui.{
     Animator,
@@ -21,6 +20,7 @@ use silver_widgets.{Date, Edit, EditBuffer, FieldKind, Mark, Month, Palette, Vie
 use std.prelude.*;
 
 mod model;
+mod mobile;
 
 use model.{Gallery, Mounted}
 
@@ -30,12 +30,15 @@ pub fn main() -> i32 {
     }
     var backend: ?BackendKind = null;
     var trace = false;
+    var compact = false;
     for i in 1usize..args.len() {
         let arg = args[i].as_str();
         if arg == "--bench" {
             return model.bench();
         }
-        if arg == "--wgpu" {
+        if arg == "--mobile" {
+            compact = true;
+        } else if arg == "--wgpu" {
             backend = BackendKind.wgpu_native;
         } else if arg == "--cpu" {
             backend = BackendKind.wgpu_fallback;
@@ -46,6 +49,9 @@ pub fn main() -> i32 {
         } else {
             return 2i32;
         }
+    }
+    if compact {
+        return mobile.run(backend, trace);
     }
     var win = DesktopWindow.open("Silver Gallery", 1200u32, 800u32)! {
         _ => return 3i32,

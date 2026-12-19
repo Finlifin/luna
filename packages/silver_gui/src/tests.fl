@@ -2598,7 +2598,7 @@ test wide_track_shares_capture_and_value_semantics {
                 0.375f32,
                 tag: 20u32,
                 width: 300px,
-                track: dsl.WideTrack { ticks: 10u8 },
+                track: dsl.WideTrack { ticks: 10u8, key_step: 0.0625f32 },
                 label { "Weight", width: 120px, height: 24px }#,
             }#,
             dsl.wide_progress { 1.25f32, width: 300px, tag: 21u32 }#,
@@ -2617,6 +2617,7 @@ test wide_track_shares_capture_and_value_semantics {
     check(rect.height == 56.0f32);
     check(app.slider_at(20u32, Vec2.new(0.0f32, 4.0f32)).unwrap_or(-1.0f32) == 0.0f32);
     check(app.slider_at(20u32, Vec2.new(310.0f32, 40.0f32)).unwrap_or(-1.0f32) == 1.0f32);
+    check(app.slider_key(20u32, .right).unwrap() == 0.4375f32);
     check(app.slider_key(20u32, .end).unwrap_or(-1.0f32) == 1.0f32);
     app.set_direction(.rtl);
     check(app.slider_at(20u32, Vec2.new(0.0f32, 42.0f32)).unwrap_or(-1.0f32) == 1.0f32);

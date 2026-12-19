@@ -496,7 +496,9 @@ where
                         }
                         samples.push_sample(PointerSample { pos: raw, timestamp_ns: win.motion_ns(), pressure: 1.0f32 });
                         let (pos, velocity)? = samples.predict(clock.target(win.now_ns()), clock.interval_ns()) else { continue; }
-                        let tag = app.surface_hit(pos);
+                        -- Predicted motion can cross a narrow edge after the pointer
+                        -- has stopped. Only use it for continuous drag samples.
+                        let tag = app.surface_hit(raw);
                         hover = tag;
                         if capture is down? do {
                             if self.keyboard_navigation.* {

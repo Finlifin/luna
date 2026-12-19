@@ -5,10 +5,13 @@ Selection 页的 Intensity、Progress 和右侧细滑条共享同一数值。
 `wide_progress` 只读。两者接受普通子节点，可直接放置标签和绑定数值。
 `WideTrack` 可选背景色、透明度、刻度分段数和滑条手柄，刻度不限制连续输入。
 
+--mobile 在桌面上打开 416 × 822 的竖屏交互样例。点击卡片切换展开项，拖动目标条或用方向键微调。右上角可重置目标与切换冷暖色，底部卡片切换目标预设。图表与活动记录为示例数据，可与 --cpu、--vulkan 或 --wgpu 组合。
+
 在仓库根目录执行以下命令之一。脚本优先使用 `LUNA` 环境变量指定的编译器，其次查找本工作树和主工作树的 `target/release/luna`。需要
 [silver_window](../../../packages/silver_window/) 所列的 Linux Wayland 开发环境。
 
 ```sh
+tmp/demos/gallery/run.sh --mobile
 tmp/demos/gallery/run.sh --vulkan
 tmp/demos/gallery/run.sh --wgpu
 tmp/demos/gallery/run.sh --cpu

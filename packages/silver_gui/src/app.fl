@@ -2734,7 +2734,12 @@ impl SilverApp {
 
     fn slider_key(*self, tag: u32, key: silver_window.native.DesktopKey) -> ?f32 {
         let id? = self.focused_slider(tag) else { return null; }
-        controls.adjust(self.mounted[id.index()].props.progress_value.*, key, self.direction.*)
+        let props = self.mounted[id.index()].props.*;
+        let step = props.track match {
+            t? => t.key_step,
+            null => 0.01f32,
+        }
+        controls.adjust(props.progress_value, key, self.direction.*, .key_step = step)
     }
 
     -- During capture the pointer can leave the control. Unproject the whole
