@@ -62,7 +62,7 @@ result      : Comp(ε,B)
 
 分支位于当前边界外；恢复主体时重新安装当前 handler。ε 可以含 a，不要求 Lacks(ε,a)。所选的一层被处理后，外层同名层仍然存在。
 
-恢复权单次使用，不可复制；每次重新挂起产生新的 continuation。能否逃逸由实际可达依赖决定，可以越过原安装位置，但所需栈与环境必须保持有效。恢复重新安装内部处理关系，并从恢复点供应外层效应入口；已保存的普通局部值和固定对象身份保持不变。
+恢复权单次使用，不可复制；每次重新挂起产生新的 continuation。能否逃逸由实际可达依赖决定，可以越过原安装位置，但所需栈与环境必须保持有效。通过 `.use(pool)` 绑定显式栈池时（DR-0018），`std.runtime.StackPool` 为 `pub unsafe trait`，且 `acquire_stack(*self, min_bytes: usize) -> &self !StackPoolErr StackSlot` 携带 `&self` 可达性依赖，静态阻止逃逸 continuation 活过来源栈池（栈溢出保护与 `BoundedStackPool` / `GuardedStackPool` 契约见 [效应 ABI](../algebraic-effect-and-delimited-continuation/effect-abi.md#stackpool-安全与栈界契约dr-0018-选项-1)）。恢复重新安装内部处理关系，并从恢复点供应外层效应入口；已保存的普通局部值和固定对象身份保持不变。
 
 放弃通过隐藏中止通道执行尚存责任的清理，该通道独立于用户错误结果 ABI。resume 保证尾恢复；显式非尾恢复保留等待 B 的后继。builtin.Continuation 不带公开类型参数，原始显式操作履行其 unsafe 契约，不能据统一类型名推导任意载荷都可恢复。完整行为见[限定 continuation](../algebraic-effect-and-delimited-continuation/multi-prompt-delimited-continuation.md)。
 

@@ -60,6 +60,8 @@ PTC 支持 comptime predicate。它与运行时程序验证的 predicate 是不�
 
 `requires`、`ensures` 中的命题必须符合 PTC 的良定义要求。ordinary 中要求完成的证明不能以“求解结果未知”冒充成功；无法满足相应要求时为编译错误。`inline` 条件可以是任意 comptime bool 表达式，其命题提取规则见[inline 控制流](./inlining-comptime-code.md)。
 
+对于特化中的关联类型归一化（DR-0013 B1）：在 `ordinary` 归一化阶段，只要某份通配或低精度 `impl` 仍存在被更高精度实现覆盖的可能，其未标注 `final` 的 `assoc` 类型必须保持为抽象符号 `T.as(Tr).Assoc`，不得提前归约为通配体中的定义，直到具体实例化完成最终实现选择。
+
 ### assumes
 
 PTC 中的 `assumes` 使相应命题可用于后续检查。在 instantiation 中，编译器执行该语句，检验具体输入是否满足命题；不满足时为编译错误。

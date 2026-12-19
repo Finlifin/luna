@@ -12,7 +12,7 @@
 let_decl -> let pattern (: expr)? = expr (else block)?
 var_decl -> var pattern (: expr)? = expr (else block)?
 const_decl -> const id (: expr)? = expr
-static_def -> static id : expr (= expr)?
+static_def -> static var? id : expr (= expr)?
 assignment -> expr = expr
 ~~~
 
@@ -27,7 +27,8 @@ assignment -> expr = expr
 | let | 不允许直接以该绑定名称作整值赋值目标 |
 | var | 允许直接以名称作整值赋值目标 |
 | const | 建立编译时值，按编译时求值规则解释 |
-| static | 建立具有静态生存期的全局存储绑定；须显式标注类型，初始化表达式可省略 |
+| static | 建立具有静态生存期的不可变全局存储绑定；须显式标注类型与初始化，且要求 `T :- Sync` |
+| static var | 建立具有静态生存期的可变全局存储绑定；须显式标注类型，初始化可省略，读写须在 `unsafe` 中进行 |
 
 let 不保证对象内容不变。这一设计有意将"绑定不可重赋值"与"对象内容只读"区分开来：let 限制的是整值替换操作，而字段写入、经指针写入乃至经合法指针替换整个本体，均由对象契约检查。因此不能从 let 单独推出只读存储或并发只读资格。
 
@@ -37,12 +38,14 @@ let 和 var 声明都必须带初始化表达式，类型标注不能替代初�
 
 同一顺序块中的新绑定在初始化完成后才遮蔽同名旧绑定；因此初始化表达式仍在旧环境中解析。名称层面的完整规则见[作用域与遮蔽](../code-organization/scope-and-paths.md)。
 
-### static 全局存储
+### static 全局存储（DR-0016）
 
-`static id : expr (= expr)?` 声明具有静态生存期的全局存储位置（不同于 `const` 的编译时值替换，每次读取或对 `static` 取 `.ref` 均指向同一静态存储实体）。
+`static id : expr = expr` 与 `static var id : expr (= expr)?` 声明具有静态生存期的全局存储位置（不同于 `const` 的编译时值替换，每次读取或取 `.ref` 均指向同一静态存储实体），但严格区分只读与可变语义：
 
-- **类型与初始化**：`static` 必须显式给出类型标注。提供 `= init_expr` 时，初始化表达式按编译时常量求值并在程序启动前静态布局完成，不依赖不确定的运行期全局构造次序；省略 `= init_expr` 时表示该静态存储初始处于未初始化状态，运行期在证明已初始化之前直接读取属于未初始化访问错误（需经写入初始化或按 `unsafe` 契约访问）。
-- **阶段、纯度与并发边界**：`static` 属于运行时存储，**不能在 `comptime` 求值中读写或取地址**。对可变或进程共享 `static` 的读写带有外部状态效应，不满足运行时 `pure`（P4）要求，且跨线程共享访问须受同步协议或 `unsafe` 边界约束；不会在作用域退出时自动执行 `Drop`。
+- **默认不可变 `static`**：`static id : T = init` 默认为不可变静态存储（纯数据可布局于 `.rodata`），**要求 `T :- Sync`**，禁止直接赋值 `id = ...` 与安全区可变写入（经 `id.ref` 得到的视图带有 `.read_only` 权限，无法在安全区写入）。对不含内部可变性的纯数据只读 `static`（例如 `static LUT: Array<u8, 256> = [...]`），允许运行时 `pure fn`（P4）安全读取。
+- **并发安全的可变全局状态**：需要安全跨线程共享可变状态时，应使用不可变 `static` 持有满足 `Sync` 的内部可变同步原语（如 `Atomic*`、`Mutex<T>`、`RwLock<T>`、`OnceLock<T>`），由同步原语承担并发安全与 P0/非 P4 效应边界。
+- **显式可变 `static var`**：`static var id : T (= init)?` 声明裸可变全局存储（省略 `= init` 时初始处于未初始化状态，在证明已初始化前直接读取属于未初始化访问错误）。由于全局符号可不经闭包捕获被任意线程直接访问，**对 `static var` 的读写与取可变引用均须位于 `unsafe` 块内**，带有外部可变状态效应且不满足 `pure fn`（P4）。
+- **阶段与生命周期**：`static` 与 `static var` 均属于运行时存储，**不能在 `comptime` 求值中读写或取地址**；其初始化表达式按编译时常量求值并在程序启动前静态布局完成，不会在作用域退出时自动执行 `Drop`。
 
 ### 覆盖赋值
 

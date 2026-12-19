@@ -11,10 +11,10 @@
 ## 语法
 
 ~~~text
-impl_trait_def -> comptime? impl (':' id)? expr for expr clauses? { (assoc_decl | definition | statement)* }
+impl_trait_def -> comptime? unsafe? final? impl (':' id)? not? expr for expr clauses? { (assoc_decl | definition | statement)* }
 impl_def -> comptime? impl (':' id)? expr clauses? { (definition | statement)* }
 impl_use_def -> impl use use_path ';'?
-newtype_def -> newtype id(<parameter*>)? = expr
+newtype_def -> newtype id(<parameter*>)? = pub? expr
 typealias_def -> typealias id(<parameter*>)? = expr
 ~~~
 
@@ -48,6 +48,8 @@ Inherent implementation 属于主体名义类型的定义包。Trait implementat
 合法依赖图和静态作用域共同决定实现世界。普通 use 控制名称访问，不隐藏世界中已存在的冲突；选择方法时不能靠导入顺序改变 implementation 优先级。
 
 同一主体和完整接口实例的同精度实现，必须证明共同适用范围为空。无法证明互斥时，不能以“尚未找到反例”接受最终实现世界。不同精度按[实现选择](implementation-resolution.md)处理。两个 phase 参与共同的一致性关系，具体规则见[两相](../comptime/the-comptime-phases-of-traits.md)。
+
+显式负实现（`impl not C for T where ...`，DR-0013 A1）遵守与正向 `impl` 完全相同的定义归属与有序本地身份规则，且参与一致性重叠检查：同一主体与接口实例上，负实现与任何正向实现（不限于同精度）均不得存在共同适用实例。借此，标准库对 `*T`、`Rc<T>`、`MutexGuard<T>`、`Continuation`、`Slice<T>` 等类型声明的 `impl not Send` / `impl not Sync`（DR-0014）能够静态封锁下游包通过本地类型参数为外部非线程安全包装（如 `Rc<Local>`、`*Local`、`MutexGuard<Local>`）注入正向 `Send` / `Sync` 实现。当且仅当当前包同时拥有 `T` 与 `C` 的定义归属权（本地闭合对）时，局部不存在正向实现才可作为开放世界稳定的否定依据；其余跨包开放对必须依赖显式负实现或内建排除规则。
 
 派生产物执行同样的归属和冲突检查。默认方法属于同一份实现，不作为第二份实现参与竞争。
 

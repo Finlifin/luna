@@ -37,6 +37,9 @@ pure 不改变执行阶段；普通运行时表达式无需标记也可接受纯
 
 **P4 不保证终止。** runtime pure fn 承诺 P4，其实现须兑现行为约束。comptime pure 的核验政策另见[编译时纯性](../comptime/purity-and-normal-form.md)。
 
+- **静态存储与 P4（DR-0016）**：不含内部可变性的默认不可变只读 `static`（`static id: T = init`，`T :- Sync`，如只读查找表 `static Array<u8, 256>`）属于不可变常量存储，允许 `pure fn`（P4）安全读取；显式可变 `static var`（读写须 `unsafe`）以及含 `Sync` 内部可变性的静态对象（如 `Atomic*`、`Mutex`、`RwLock`、`OnceLock`）属于可变外部状态，不属于 P4，禁止在 `pure fn` 中读取或修改。
+- **易失访问与 P0（DR-0015）**：直接读写 `^attrs.mem.volatile` 字段或解引用／写入 `*VolatileNewtype` / `*VolatileStruct` 均归入 P0（不得出现在 `pure fn` 中，且后端不得对其生成 `nosync`/`readonly`/`memory(argmem: read)`）；安全代码亦禁止从 `^attrs.mem.volatile` 字段或结构体投影出逃逸的普通 `*T` 指针以绕过 `volatile` 与 P0 检查。
+
 已静态证明的程序检查不因仍保留 `assumes` 语法而破坏 P4。纯度分析可以在
 私有函数实例上复用程序验证层的证明，保留条件求值，仅排除已证明不会发生的
 拒绝行为；原 `BodyIr` 不因此被改写。每个到达检查的分析上下文都必须支持同一结论。

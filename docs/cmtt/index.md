@@ -1151,7 +1151,7 @@ fn inverted(value: bool) -> bool {
 }
 ~~~
 
-`choose` 内的 return 只完成这次应用，因此 `inverted(true)` 仍返回 false。每份 quote／quote fn 主体独立检查单洞：一个显式 splice 与一个 quote fn 应用不能同时出现；普通 fn 的主体可以包含多次应用。生成器可以返回含 quote fn 应用的表达式代码。递归展开消耗预算，失败不退回 runtime 调用。作为 runtime 函数指针逃逸会拒绝。
+`choose` 内的 return 只完成这次应用，因此 `inverted(true)` 仍返回 false；同理，普通表达式 quote `'(...)` 亦建立封闭控制边界，不允许未在 quote 内部闭合的 `return`/`break`/`continue`/`resume` 劫持外层调用者（DR-0019）。每份 quote／quote fn 主体独立检查单洞：一个显式 splice 与一个 quote fn 应用不能同时出现；普通 fn 的主体可以包含多次应用。生成器可以返回含 quote fn 应用的表达式代码。递归展开消耗预算，失败不退回 runtime 调用。作为 runtime 函数指针逃逸会拒绝。
 
 默认参数复用普通调用路由：先按源码顺序求值所有显式实参，再在定义的形参环境中依次补齐缺省项。默认表达式读取的是已取得的绑定，不重新求值实参，也不会被调用者的同名局部捕获。对前序资源对象直接读取 Copy 字段，不要求整个对象是 Copy；对象可用性仍由移动检查保证，带构造或调用的取字段表达式不会因结果是 Copy 就自动取得稳定性证据。
 
@@ -1449,7 +1449,7 @@ pure comptime fn checked_state(input: State) -> <|- bool>
 ## 语法
 
 ~~~text
-contextual_expr_type -> < runtime_binding* |- expr >
+contextual_expr_type -> unsafe? < runtime_binding* |- expr >
 contextual_pattern_type -> < expr -| runtime_binding* >
 quote_expr -> '(expr) | '[ substitution* ] (expr)
 quote_pattern -> '<pattern> | '[ substitution* ] <pattern>
@@ -1732,7 +1732,7 @@ runtime 只执行接入后的程序。普通调用、分支、对象访问和清
 
 ## 编译器实现引导
 
-编译器分别保存阶段环境、runtime 绑定上下文、代码类别、结果契约和控制接口。quote 构造这些信息；splice 恢复接口、建立合法替换、新鲜化内部绑定，并接回目标程序。
+编译器分别保存阶段环境、runtime 绑定上下文、代码类别、安全级别（含 `unsafe < Ψ |- R >` 传播）、结果契约和控制接口。quote 构造这些信息并强制普通 `'(...)` / `'<...>` 的封闭控制边界（拒绝未闭合 `return`/`break`/`continue`/`resume`，错误行 `!E` 与效应行 `#Eff` 留存于结果类型 `R`）；splice 恢复接口、检查 `unsafe` 代码类型所需的接入点安全上下文、建立合法替换、新鲜化内部绑定，并接回目标程序。
 
 表达式代码接口由 `SemanticPool` / FCU 的 `ExpressionCodeInterface` 保存；完整生成器签名使用 `CodeFunctionSignature`，其中 `CodeInput` 显式区分 comptime 数据参数和代码参数。生成器实例化通过统一入口替换所有参数和输出，不能把代码参数的 runtime 结果类型当成该参数自身的类型。结果类型和上下文中的类型一起替换，绑定身份、开放端口及默认连接保持不变；替换失败不发布半完成接口。复制预算同时覆盖类型结构、端口名称和连接表。方法契约的 `MethodSignature` 显式区分普通 callable 和生成器签名，并保留这一类别进行泛型替换。普通函数摘要、协议入口、解释执行和 IIR 调用必须取得普通 callable 签名；生成器类别不能通过这些入口抹去代码上下文。trait 兼容性流程已增加代码签名分支：先比较数据／代码类别、上下文对应、固定依赖和默认连接，再检查其中的类型等价。上下文身份与连接关系不交给 PTC；类型比较保留 normal-form 头。源码中的静态／值接收者生成器方法声明、实现签名检查和默认正文检查均支持引用 `Self` 和父级类型参数。生成阶段成员保留在 elaboration 的接口世界中，普通执行产物移除这些成员，同一 trait 的普通方法和 comptime 方法仍可使用。固有静态生成器方法接入实现选择、证据校验和普通生成器参数流程；父级 Type 参数使用 invocation 局部环境，不改写共享生成器声明。签名替换与正文／默认值环境一起传递，调用结束或失败时恢复旧环境。静态 trait 分派先建立公开接口的输入帧和前置契约，再映射到实现帧；实现结果重映射回公开接口后检查公开后置契约。值接收者通过相同的编译期数据准备流程成为首个输入；预检只取类型证据，接收者本身先于其他实参求值一次。方法值子句的域保存于共享代码签名，实例化保留 Type／comptime value 的类别；trait 父级值参数在定义期保留抽象数据绑定，在调用时按声明域物化；只有 Type 捕获加入类型相等假设。泛型 impl 中从 nominal subject 推导出的父级值参数可传入生成器环境；comptime 生成器方法的 `self` 遵循 comptime 值引用语义（`ComptimeSlots`），不使用 `*self` 或 `self.*`，接收者表达式只求值一次，方法内对 `self` 字段的写回直接更新调用方持有的值。
 

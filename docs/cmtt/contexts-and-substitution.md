@@ -9,7 +9,7 @@
 ## 语法
 
 ~~~text
-contextual_expr_type -> < runtime_binding* |- expr >
+contextual_expr_type -> unsafe? < runtime_binding* |- expr >
 contextual_pattern_type -> < expr -| runtime_binding* >
 quote_expr -> '(expr) | '[ substitution* ] (expr)
 quote_pattern -> '<pattern> | '[ substitution* ] <pattern>
@@ -53,6 +53,8 @@ pattern splice 引入新绑定，不对同名旧变量赋值。表达式的两�
 ### 控制与资源
 
 替换同时作用于上下文、主体、结果类型和相关控制接口。return、break、continue 的目标不能因接入处恰好有一个同名边界而被重解释。普通表达式 quote（`'(...)`）与模式 quote（`'<...>`）建立封闭控制边界：禁止在 quote 中使用未在 quote 内部闭合的 `return`、`break`、`continue`、`resume` 或指向外层函数的错误／可选传播；quote 内部自行声明的函数、闭包与循环保留各自的控制目标，而未处理的错误行 `!E` 与代数效应行 `#Eff` 必须完整体现在代码结果类型 `R` 中并由接入处检查。
+
+**Quote 内的 `unsafe` 边界（DR-0019）**：若 quote 主体内部包含 `unsafe { ... }` 或其他需要不安全上下文的操作，其 `unsafe` 能力必须传播至代码类型（记作 `unsafe < Ψ |- R >`），且在接入点（`~<code_expr>`）必须处于 `unsafe` 函数或 `unsafe { ... }` 块内；普通安全 `comptime fn` 不得借 quote 将 `unsafe` 操作静默注入安全 runtime 函数。
 
 复制代码值不复制其运行时资源。接入后的别名、移动、读写及清理检查仍以实际绑定为准。默认接入的方便程度不降低这些要求。
 

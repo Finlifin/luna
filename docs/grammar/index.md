@@ -74,6 +74,12 @@ const SomeType: Type = some_val'type;
 
 限定主体包含函数结果箭头，但不吸收外层比较、trait bound 或布尔命题。例如 `#Effects fn() -> T == Other` 比较整个效应限定类型与 Other；`#Effects T :- TraitExpr` 对限定类型施加 trait 约束。`!`、`&`、`%` 的限定主体采用相同边界，括号可以显式指定更内层的组合范围。
 
+在声明表面上，安全边界与封装控制同样保持显式：
+- `unsafe trait` / `unsafe impl` 与显式负实现 `impl not C for T`（含 `Send`/`Sync`、`Allocator`、`StackPool` 等协议，见[接口声明与契约](../traits/declarations.md)与[包归属与实现一致性](../traits/coherence.md)）；特化不可覆盖项可标注 `final`。
+- `static id: T = init` 默认为不可变且要求 `T :- Sync` 的全局存储，可变裸全局存储须写作 `static var id: T (= init)?` 并在 `unsafe` 中访问（见[绑定与赋值](../resource-management/bindings.md)）。
+- `newtype Name = Underlying` 的底层表示默认模块内私有，公开透明转换须显式写作 `newtype Name = pub Underlying`（见[newtype 与 typealias](../type/user-defined-types/newtype-and-typealias.md)）。
+- CMTT 代码类型若在 quote 内部包含 `unsafe { ... }`，其代码类型携带 `unsafe` 能力前缀 `unsafe < Ψ |- R >`，并在接入点要求 `unsafe` 上下文（见[上下文与替换](../cmtt/contexts-and-substitution.md)）。
+
 ---
 
 ## 注释

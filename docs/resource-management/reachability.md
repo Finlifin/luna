@@ -95,6 +95,9 @@ where requires:roots reach_subset(p, owner) and reach_static(owner)
 
 结果、写入外部对象的值和捕获环境，都必须在作用域退出清理（含逆序 `Drop`）之后仍满足依赖。把局部地址装进堆容器不会延长局部对象的生命；擦除类型也不会删除这项要求。
 
+- **运行时依赖分配器的可达性返回（DR-0012 C1）**：携带 `quote .allocator: lift *A` 的容器若向外部移交由该分配器管理的裸指针（如 `Box.leak(self) -> &alloc *T`、`Box.into_raw(self) -> &alloc *T`），其返回类型必须声明 `&alloc` 可达性依赖。当 `alloc` 为全局静态 `DefaultAllocator.default` 时，返回指针归属 `.global` / `.immortal` 且可写，允许自由跨函数返回；当 `alloc` 指向局部 `ArenaAllocator`、`ScratchAllocator` 等局部分配器时，逃逸出 `alloc` 作用域在编译期以 `E7306` 拒绝。
+- **分离句柄与共享堆存储容器（DR-0011）**：对于按值分裂、通过共享堆控制块通信的句柄与容器（如 `MpscSender`/`MpscReceiver`、`Oneshot*`、`Rc<Mutex<T>>`、`Arc<Mutex<T>>`），其载荷的局部视图逃逸与共享存储存活边界纳入 HO-DOSL 统一治理（见 [HO-DOSL NIR 验证方案](../proposal/0012-ho-dosl-nir-verification.md)），通过 `reach_static`（`sub_view(x'reach, .immortal)`）与共享写入口的外部逃逸契约阻止按值传入的分离句柄将短生命周期局部视图偷渡至兄弟句柄。
+
 来源根 `.constant`、`.global`、`.immortal`、`.heap`、`.local`、`.tls`、`.external` 表示粗粒度来源类别上界（其中 `.constant ⊆ .immortal` 且 `.global ⊆ .immortal`），不证明具体堆/局部对象永远有效。不同调用的局部存储不能合并成一个全程序的 `.local` 对象。
 
 ## 常见示例

@@ -9,7 +9,7 @@
 ## 语法
 
 ~~~text
-contextual_expr_type -> < runtime_binding* |- expr >
+contextual_expr_type -> unsafe? < runtime_binding* |- expr >
 quote_expr -> '(expr) | '[ substitution* ] (expr)
 splice_expr -> ~<expr> | ~[ substitution* ] <expr>
 quote_function -> quote fn id(parameter*) (-> result)? clauses? (block | (= expr))?
@@ -22,6 +22,8 @@ quote_function -> quote fn id(parameter*) (-> result)? clauses? (block | (= expr
 < Ψ |- T > 表示一份表达式代码：当 Ψ 中的绑定得到合法供应时，该表达式按 T 交付 runtime 结果。Ψ 为空只表示没有这些局部绑定需求，不保证代码纯、无全局访问或无效应。
 
 quote 固定代码中已经解析的声明来源和绑定关系。它可以保留尚待实例化的参数与义务，但接入目标前必须兑现本次需要的检查。
+
+普通表达式 quote（`'(...)`）遵循封闭控制边界（DR-0019 选项 1）：禁止在 quote 中引用未在内部闭合的 `return`、`break`、`continue` 或 `resume`，仅保留 quote 内部自建函数、闭包与循环的局部控制目标；未处理的错误传播 `!E` 与代数效应 `#Eff` 完整体现在结果类型 `T`（`< Ψ |- !E #Eff T >`）中，由接入点正常检查。若 quote 内部使用了 `unsafe { ... }` 等不安全操作，代码类型自动携带 `unsafe` 标记（`unsafe < Ψ |- T >`），并要求对应 splice 接入点位于 `unsafe` 上下文中。
 
 ### 两阶段
 

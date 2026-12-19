@@ -78,7 +78,11 @@ pub spec fn modify(...views: MemoryView) -> MemoryEffect { read(views) and write
 调用点按实参值的来源传播这些边，形参槽位的地址仍局限于本次调用。
 例如，向外部队列发送纯整数不会引入栈依赖。若发送的结构体含有指向调用者局部变量的指针，
 检查器仍须拒绝将该地址发布到 `.external`。这条规则仅适用于 `connect` 的来源，
-`read(p'cell)` 和 `write(p'cell)` 仍描述形参槽位自身。
+`read(p'cell)` 和 `write(p'cell)` 仍描述形参槽位自身。对于按值分裂、共享堆存储的句柄与容器（如 `Mpsc*`、`Oneshot*`、`Rc<Mutex<T>>`、`Arc<Mutex<T>>`，DR-0011），其共享写入口的外部逃逸契约与非局部视图约束纳入 HO-DOSL 统一治理（见 [HO-DOSL NIR 验证方案](../proposal/0012-ho-dosl-nir-verification.md)）。
+
+### 分配器批量复位与 `quote .allocator` 隐式视图依赖（DR-0012 B1）
+
+携带运行时依赖参数 `quote .allocator: lift *A` 的分配型容器（如 `Box`、`Vec`、`String`、`HashMap`）在其堆资源节点上隐式依赖对应分配器的状态视图 `allocator.alloc_state_view()`。在 HO-DOSL 目标语义下，`ArenaAllocator`、`PoolAllocator`、`FixedBufferAllocator`、`ScratchAllocator` 与 `CursorAllocator` 的批量复位方法（`reset`、`reset_retain`、`rewind`）声明 `outcomes kill(self.alloc_state_view())`：在仍有依赖该分配器的活跃容器或待运行 `Drop` 时调用批量复位会被静态拒绝，而在全部相关容器已退出作用域或完成清理后调用则安全放行。在 `fcu_verify` 与 `library/std/mem/` 完成该 HO-DOSL 分配器视图契约接线之前，批量 `reset` / `reset_retain` / `rewind` 作为过渡安全门禁保持为 `unsafe fn`。
 
 用后缀 take-view `value'reach`（类型为 `verification.MemoryView`）描述传入值已携带的外部依赖的并集。
 它不包含存放这个值的参数槽位，也不凭空建立对值自身存储的借用。已证不含外部依赖的标量/纯值化简为空视图 `empty_view()`；来源未知的不透明泛型、指针或回调保持抽象 `Reach(value)`，绝不静默当空集。

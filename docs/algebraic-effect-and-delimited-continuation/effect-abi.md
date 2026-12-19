@@ -193,6 +193,15 @@ pool_outer 与 pool_inner 可以指向同一栈池，也可以是两个兼容实
 
 栈槽耗尽或溢出必须走后端已经声明的失败路径，不能覆盖相邻槽。保留虚拟地址、按需提交物理页和批量回收是可选存储策略，不是用户程序需要依赖的固定页数。
 
+### `StackPool` 安全与栈界契约（DR-0018 选项 1）
+
+为同时保证显式栈池 `.use(pool)` 的零额外运行期开销与内存安全，栈池协议遵循四项强制契约：
+
+1. **`pub unsafe trait StackPool`**：`StackPool` 是 `unsafe trait`（与 `Allocator`、`Send`/`Sync` 一致），实现者须在 `unsafe impl StackPool` 处承诺交付的 `StackSlot` 独占、对齐、在归还前保持有效，并满足溢出保护或契约栈界。
+2. **`&self` 存活可达性**：`acquire_stack(*self, min_bytes: usize) -> &self !StackPoolErr StackSlot` 必须声明 `&self` 可达性依赖，由验证器静态阻止 `.use(pool)` 产生的栈槽或逃逸 continuation 活过其来源池（若需脱离当前作用域存活，须使用 `'static` 或共享所有权池句柄）。
+3. **`BoundedStackPool<slot_bytes>` 栈界证明与过渡门禁**：无硬件保护页的密集堆 Slab 栈池仅在后端可给出机器级保守栈帧上界证明（计入寄存器溢出、ABI 保存区与对齐裕量，并排除无界递归与未绑定间接调用）且 `.use(pool)` 核验 `machine_stack_bound(comp) <= slot_bytes` 时方可在安全区构造；在后端机器级栈界证明落地前，无保护页 `BoundedStackPool` 构造函数保持为 `unsafe fn`。
+4. **`GuardedStackPool` 保护页硬保证**：`GuardedStackPool` 必须通过操作系统页映射建立 `PROT_NONE` 硬件保护页；在目标平台或自定义 `Allocator` 无法建立真实保护页时，必须返回 `StackPoolErr.GuardPageSetupFailed`，绝不静默降级为无保护页堆分配。
+
 ## 编译器实现引导
 
 1. 保存操作类别、属性和完整 ABI 描述，不在类型擦除时丢失。
