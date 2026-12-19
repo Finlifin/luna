@@ -1215,3 +1215,31 @@ test reachability_diagnostic_keeps_fields_from_other_files {
     std.panic.assert_eq(issue.code.number.*, 7304u16);
     std.panic.assert(issue.message.as_str().contains("x.inner.value.*"));
 }
+
+test private_inherent_methods_infer_reach_without_changing_dispatch_contracts {
+    let private_ok =
+        "struct Slot { data:*u32, } impl Slot { fn peek(*self) -> *u32 { self.data.* } } "
+        "pub fn borrow(slot:*Slot) -> &slot *u32 { slot.peek() }";
+    let missing =
+        "struct Slot { data:*u32, } impl Slot { fn peek(*self) -> *u32 { self.data.* } } "
+        "pub fn borrow(slot:*Slot) -> *u32 { slot.peek() }";
+    let public_method =
+        "struct Slot { data:*u32, } impl Slot { pub fn peek(*self) -> *u32 { self.data.* } }";
+    let dispatched =
+        "struct Slot { data:*u32, } trait View { fn peek(*self) -> *u32; } "
+        "impl View for Slot { fn peek(*self) -> *u32 { self.data.* } }";
+    repair(7304u16, missing, private_ok);
+    repair(7304u16, public_method, private_ok);
+    repair(7304u16, dispatched, private_ok);
+}
+
+test private_method_forwards_quoted_static_reads_to_the_public_contract {
+    let defs =
+        "static base:u32=6u32; struct Slot where quote a:lift *u32 { value:u8, } "
+        "impl Slot<a> where quote a:lift *u32 { fn load(self) -> u32 { a.* } } ";
+    let call = "{ let x=Slot<base.ref> { value:1u8 } x.load() }";
+    let missing = std.fmt.format("{}pub fn run() -> u32 {}", defs, call);
+    let valid =
+        std.fmt.format("{}pub fn run() -> u32 where outcomes read(base'cell) and system() {}", defs, call);
+    repair(7301u16, missing.as_str(), valid.as_str());
+}

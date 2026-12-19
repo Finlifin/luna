@@ -14,9 +14,11 @@ pub fn boundary(fc: *Fcu<>, decl: DeclId) -> bool {
     let meta? = fc.decls.metadata(decl) else { return true; }
     return true while meta.exported;
     let source? = fc.decls.source(decl) else { return false; }
-    source.owner.lexical_parent.is_some()
-        or source.owner.item_tag == .case_def
-        or source.owner.modifiers.is_open
+    let owner = source.owner;
+    return true while owner.visibility == luna_base.Visibility.public
+        or owner.item_tag == .case_def
+        or owner.modifiers.is_open;
+    owner.lexical_parent.is_some() and not meta.inherent_member
 }
 
 fn extra_expr(body: *BodyIr<>, range: ExtraSlice, i: usize) -> !VerifyErr ExprId {

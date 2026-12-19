@@ -173,6 +173,21 @@ impl DeclColumns {
                     },
                 );
         }
+
+        -- HIR declaration identities are resolver keys, not row offsets.
+        -- Only direct members of an inherent impl have ordinary method
+        -- visibility. Trait implementations remain dispatch boundaries.
+        let base = (start - self.base.*).as(usize);
+        for i in 0usize..owners.len() {
+            let owner = owners[i].*;
+            continue while owner.item_tag != .impl_def;
+            for j in 0usize..hir.node(owner.node).unwrap().children.len_usize() {
+                let child = hir.child(owner.node, j).unwrap();
+                let .item(item) = hir.element(child).unwrap() else { continue; }
+                continue while owners[item.index()].lexical_parent.* != owner.decl_id;
+                self.meta[base + item.index()].inherent_member.* = true;
+            }
+        }
         ExtraSlice.new(start, owners.len().as(u32)).unwrap()
     }
 

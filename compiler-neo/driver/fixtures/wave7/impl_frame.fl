@@ -4,17 +4,20 @@ struct Pair where T, quote a: lift *u32, quote b: lift *u32 {
     field: T,
 }
 
-fn read() -> u32 where quote source: lift *u32 {
+fn read_source() -> u32 where quote source: lift *u32 {
     source.*
 }
 
 impl Pair<T, a, b> where T, quote a: lift *u32, quote b: lift *u32 {
     fn sum(self, item: U) -> u32 where U {
-        read<a>() + read<b>()
+        read_source<a>() + read_source<b>()
     }
 }
 
-pub fn main() -> u32 {
+pub fn main() -> u32
+where
+    outcomes read(base'cell) and system(),
+{
     var x = 3u32;
     var y = 12u32;
     let distinct = Pair<u8, x.ref, y.ref> { field: 1u8 }

@@ -142,7 +142,7 @@ fn params(body: *BodyIr<>, facts: Slice<Fact>, unknown_escape: bool) -> Vec<u32>
 fn contract_kind(fc: *Fcu<>, id: DeclId) -> u8 {
     if fc.decls.source(id) is source? do {
         return 2u8 while source.owner.item_tag == .case_def;
-        return 3u8 while source.owner.lexical_parent.is_some();
+        return 3u8 while source.owner.lexical_parent.is_some() and boundary(fc, id);
     }
     boundary(fc, id).select(1u8, 0u8)
 }
