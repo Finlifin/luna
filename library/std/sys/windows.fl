@@ -58,7 +58,10 @@ unsafe fn ReadFile(
 where outcomes builtin.write(.external) and builtin.write(lpNumberOfBytesRead) and system();
 
 ^attrs.abi(.system)
-unsafe fn CreateFileA(
+unsafe fn MultiByteToWideChar(page: u32, flags: u32, src: usize, len: i32, dst: usize, cap: i32) -> i32;
+
+^attrs.abi(.system)
+unsafe fn CreateFileW(
     lpFileName: usize,
     dwDesiredAccess: u32,
     dwShareMode: u32,
@@ -87,16 +90,16 @@ where outcomes builtin.write(lpNewFilePointer) and system();
 unsafe fn SetEndOfFile(hFile: usize) -> i32;
 
 ^attrs.abi(.system)
-unsafe fn DeleteFileA(lpFileName: usize) -> i32;
+unsafe fn DeleteFileW(lpFileName: usize) -> i32;
 
 ^attrs.abi(.system)
-unsafe fn CreateDirectoryA(lpPathName: usize, lpSecurityAttributes: usize) -> i32;
+unsafe fn CreateDirectoryW(lpPathName: usize, lpSecurityAttributes: usize) -> i32;
 
 ^attrs.abi(.system)
-unsafe fn RemoveDirectoryA(lpPathName: usize) -> i32;
+unsafe fn RemoveDirectoryW(lpPathName: usize) -> i32;
 
 ^attrs.abi(.system)
-unsafe fn MoveFileExA(lpExistingFileName: usize, lpNewFileName: usize, dwFlags: u32) -> i32;
+unsafe fn MoveFileExW(lpExistingFileName: usize, lpNewFileName: usize, dwFlags: u32) -> i32;
 
 ^attrs.abi(.system)
 unsafe fn VirtualAlloc(lpAddress: usize, dwSize: usize, flAllocationType: u32, flProtect: u32) -> usize;
@@ -138,10 +141,10 @@ unsafe fn GetSystemTimeAsFileTime(lpSystemTimeAsFileTime: *u64)
 where outcomes builtin.write(lpSystemTimeAsFileTime) and system();
 
 ^attrs.abi(.system)
-unsafe fn GetCurrentDirectoryA(nBufferLength: u32, lpBuffer: usize) -> u32;
+unsafe fn GetCurrentDirectoryW(nBufferLength: u32, lpBuffer: usize) -> u32;
 
 ^attrs.abi(.system)
-unsafe fn SetCurrentDirectoryA(lpPathName: usize) -> i32;
+unsafe fn SetCurrentDirectoryW(lpPathName: usize) -> i32;
 
 ^attrs.abi(.system)
 unsafe fn GetEnvironmentVariableA(lpName: usize, lpBuffer: usize, nSize: u32) -> u32;
@@ -231,10 +234,28 @@ pub unsafe fn read_raw(handle: i64, addr: usize, count: usize) -> !IoErr usize {
     got.as(usize)
 }
 
+-- The caller provides aligned storage for 4096 UTF-16 units. Preserve the
+-- checked NUL boundary before passing a path to any Win32 filesystem call.
+fn fill_path(text: str, dest: usize) -> !IoErr void {
+    let len = builtin.compiler.str_byte_length(text).as(usize);
+    return error IoErr.Os(206) while len > 16380usize;
+    let src = unsafe { str_data_addr(text) }
+    for i in 0usize..len {
+        let b = unsafe { builtin.mem.raw_read(u8, src +% i) }
+        return error IoErr.Os(87) while b == 0u8;
+    }
+    var used = 0i32;
+    if len != 0usize {
+        used = unsafe { MultiByteToWideChar(65001u32, 8u32, src, len.as(i32), dest, 4095i32) }
+        return error last_os_err() while used == 0i32;
+    }
+    unsafe { builtin.mem.raw_write(dest +% (used.as(usize) * 2usize), 0u16) }
+}
+
 pub fn open_file(path: str, read: bool, write: bool, create: bool, truncate: bool, append: bool) -> !IoErr i64 {
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u16, 4096>>.uninit() }
     let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-    let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
+    fill_path(path, buf_addr)!;
 
     var access: u32 = 0u32;
     if read {
@@ -255,7 +276,7 @@ pub fn open_file(path: str, read: bool, write: bool, create: bool, truncate: boo
         OPEN_EXISTING
     }
 
-    let h = unsafe { CreateFileA(buf_addr, access, FILE_SHARE_ALL, 0usize, disposition, FILE_ATTRIBUTE_NORMAL, 0usize) }
+    let h = unsafe { CreateFileW(buf_addr, access, FILE_SHARE_ALL, 0usize, disposition, FILE_ATTRIBUTE_NORMAL, 0usize) }
     if h == invalid_handle_value() or h == 0usize {
         return error last_os_err();
     }
@@ -318,40 +339,40 @@ pub fn set_file_len(handle: i64, size: u64) -> !IoErr void {
 }
 
 pub fn unlink_file(path: str) -> !IoErr void {
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u16, 4096>>.uninit() }
     let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-    let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
-    if unsafe { DeleteFileA(buf_addr) } == 0 {
+    fill_path(path, buf_addr)!;
+    if unsafe { DeleteFileW(buf_addr) } == 0 {
         return error last_os_err();
     }
 }
 
 pub fn create_dir(path: str) -> !IoErr void {
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u16, 4096>>.uninit() }
     let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-    let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
-    if unsafe { CreateDirectoryA(buf_addr, 0usize) } == 0 {
+    fill_path(path, buf_addr)!;
+    if unsafe { CreateDirectoryW(buf_addr, 0usize) } == 0 {
         return error last_os_err();
     }
 }
 
 pub fn remove_dir(path: str) -> !IoErr void {
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u16, 4096>>.uninit() }
     let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-    let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
-    if unsafe { RemoveDirectoryA(buf_addr) } == 0 {
+    fill_path(path, buf_addr)!;
+    if unsafe { RemoveDirectoryW(buf_addr) } == 0 {
         return error last_os_err();
     }
 }
 
 pub fn rename_path(from: str, to: str) -> !IoErr void {
-    var src_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
-    var dst_buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+    var src_buf = unsafe { builtin.mem.MaybeUninit<Array<u16, 4096>>.uninit() }
+    var dst_buf = unsafe { builtin.mem.MaybeUninit<Array<u16, 4096>>.uninit() }
     let src_addr = unsafe { builtin.mem.ptr_addr(src_buf.as_mut_ptr()) }
     let dst_addr = unsafe { builtin.mem.ptr_addr(dst_buf.as_mut_ptr()) }
-    let _ = fill_cstr_buf(from, src_addr, 4096usize)!;
-    let _ = fill_cstr_buf(to, dst_addr, 4096usize)!;
-    if unsafe { MoveFileExA(src_addr, dst_addr, MOVEFILE_REPLACE_EXISTING) } == 0 {
+    fill_path(from, src_addr)!;
+    fill_path(to, dst_addr)!;
+    if unsafe { MoveFileExW(src_addr, dst_addr, MOVEFILE_REPLACE_EXISTING) } == 0 {
         return error last_os_err();
     }
 }
@@ -479,19 +500,21 @@ pub unsafe fn getcwd(buf_addr: usize, cap: usize) -> !IoErr usize {
     if cap == 0usize {
         return error IoErr.Os(87);
     }
-    let cap_u32: u32 = if cap > 65536usize { 65536u32 } else { cap.as(u32) }
-    let n = GetCurrentDirectoryA(cap_u32, buf_addr);
-    if n == 0u32 or n >= cap_u32 {
-        return error last_os_err();
-    }
-    n.as(usize)
+    var wide = builtin.mem.MaybeUninit<Array<u16, 4096>>.uninit();
+    let addr = builtin.mem.ptr_addr(wide.as_mut_ptr());
+    let n = GetCurrentDirectoryW(4096u32, addr);
+    return error last_os_err() while n == 0u32;
+    return error IoErr.Os(206) while n >= 4096u32;
+    let used = WideCharToMultiByte(65001u32, 128u32, addr, -1i32, buf_addr, cap.min(65536usize).as(i32), 0usize, 0usize);
+    return error last_os_err() while used <= 0i32;
+    used.as(usize) - 1usize
 }
 
 pub fn chdir(path: str) -> !IoErr void {
-    var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
+    var buf = unsafe { builtin.mem.MaybeUninit<Array<u16, 4096>>.uninit() }
     let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
-    let _ = fill_cstr_buf(path, buf_addr, 4096usize)!;
-    if unsafe { SetCurrentDirectoryA(buf_addr) } == 0 {
+    fill_path(path, buf_addr)!;
+    if unsafe { SetCurrentDirectoryW(buf_addr) } == 0 {
         return error last_os_err();
     }
 }
