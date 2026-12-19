@@ -3916,27 +3916,54 @@ impl<'a> UnitLowerer<'a> {
                 }
             }
             PatView::OptionalPresent(inner) => {
-                let inner_core = match self.fcu.pool.view(scrut_ty.core) {
-                    TermData::Optional(it) => it,
+                let (core, indirect) = match self.fcu.pool.view(scrut_ty.core) {
+                    TermData::Pointer(p) => (p, true),
+                    _ => (scrut_ty.core, false),
+                };
+                let inner_core = match self.fcu.pool.view(core) {
+                    TermData::Optional(it) => {
+                        if indirect {
+                            self.fcu.pool.intern_term(
+                                semantic_pool::ThreadId::MAIN,
+                                &semantic_pool::TermKey::Pointer(it),
+                            )
+                        } else {
+                            it
+                        }
+                    }
                     _ => scrut_ty.core,
                 };
                 let inner_tr = self.compact_projected_type_ref(inner_core, scrut_ty.env);
                 self.propagate_pattern_env(inner, inner_tr);
             }
             PatView::ErrorResult { label, inner } => {
-                let inner_core = match self.fcu.pool.view(scrut_ty.core) {
-                    TermData::ErrorResult { errors, result } => match label.get() {
-                        None => result,
-                        Some(err_t) if err_t == TermId::ANY_TYPE => {
-                            let mut ev: SmallVec<[TermId; 4]> = errors.into_iter().collect();
-                            if ev.len() == 1 {
-                                ev.remove(0)
-                            } else {
-                                scrut_ty.core
+                let (core, indirect) = match self.fcu.pool.view(scrut_ty.core) {
+                    TermData::Pointer(p) => (p, true),
+                    _ => (scrut_ty.core, false),
+                };
+                let inner_core = match self.fcu.pool.view(core) {
+                    TermData::ErrorResult { errors, result } => {
+                        let base = match label.get() {
+                            None => result,
+                            Some(err_t) if err_t == TermId::ANY_TYPE => {
+                                let mut ev: SmallVec<[TermId; 4]> = errors.into_iter().collect();
+                                if ev.len() == 1 {
+                                    ev.remove(0)
+                                } else {
+                                    core
+                                }
                             }
+                            Some(err_t) => err_t,
+                        };
+                        if indirect {
+                            self.fcu.pool.intern_term(
+                                semantic_pool::ThreadId::MAIN,
+                                &semantic_pool::TermKey::Pointer(base),
+                            )
+                        } else {
+                            base
                         }
-                        Some(err_t) => err_t,
-                    },
+                    }
                     _ => scrut_ty.core,
                 };
                 let inner_tr = self.compact_projected_type_ref(inner_core, scrut_ty.env);

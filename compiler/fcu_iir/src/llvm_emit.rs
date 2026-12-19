@@ -5671,12 +5671,38 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
     }
 
-    fn emit_error_tag_is_ok(
+    fn emit_error_tag_load(
         &mut self,
         tag_repr: semantic_pool::ErrorTagRepr,
+        err_term: TermId,
         scrut_val: LlvmValId,
+        is_ptr: bool,
     ) -> LlvmValId {
-        let tag = self.sink.build_extract_value(scrut_val, 0, "err_tag");
+        if !is_ptr {
+            return self.sink.build_extract_value(scrut_val, 0, "err_tag");
+        }
+        let err_llvm = self.lower_type(err_term);
+        let tag_ptr = self
+            .sink
+            .build_struct_gep(err_llvm, scrut_val, 0, "err_tag_ptr");
+        let tag_llvm = match tag_repr {
+            semantic_pool::ErrorTagRepr::LocalCompact { bits } => {
+                self.sink.define_type(LlvmTypeDesc::Int(bits))
+            }
+            semantic_pool::ErrorTagRepr::OpenTypeId128Align8 => {
+                let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+                self.sink
+                    .define_type(LlvmTypeDesc::Array { elem: i64_ty, len: 2 })
+            }
+        };
+        self.sink.build_load(tag_llvm, tag_ptr, "err_tag")
+    }
+
+    fn emit_error_tag_is_ok_from_tag(
+        &mut self,
+        tag_repr: semantic_pool::ErrorTagRepr,
+        tag: LlvmValId,
+    ) -> LlvmValId {
         match tag_repr {
             semantic_pool::ErrorTagRepr::LocalCompact { bits } => {
                 let tag_ty = self.sink.define_type(LlvmTypeDesc::Int(bits));
@@ -5694,12 +5720,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
     }
 
-    fn emit_error_tag_is_err(
+    fn emit_error_tag_is_ok(
         &mut self,
         tag_repr: semantic_pool::ErrorTagRepr,
         scrut_val: LlvmValId,
     ) -> LlvmValId {
         let tag = self.sink.build_extract_value(scrut_val, 0, "err_tag");
+        self.emit_error_tag_is_ok_from_tag(tag_repr, tag)
+    }
+
+    fn emit_error_tag_is_err_from_tag(
+        &mut self,
+        tag_repr: semantic_pool::ErrorTagRepr,
+        tag: LlvmValId,
+    ) -> LlvmValId {
         match tag_repr {
             semantic_pool::ErrorTagRepr::LocalCompact { bits } => {
                 let tag_ty = self.sink.define_type(LlvmTypeDesc::Int(bits));
@@ -5717,14 +5751,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
     }
 
-    fn emit_error_tag_matches(
+    fn emit_error_tag_matches_from_tag(
         &mut self,
         tag_repr: semantic_pool::ErrorTagRepr,
-        scrut_val: LlvmValId,
+        tag: LlvmValId,
         local_idx: u64,
         err_term: TermId,
     ) -> LlvmValId {
-        let tag = self.sink.build_extract_value(scrut_val, 0, "err_tag");
         match tag_repr {
             semantic_pool::ErrorTagRepr::LocalCompact { bits } => {
                 let tag_ty = self.sink.define_type(LlvmTypeDesc::Int(bits));
@@ -5745,6 +5778,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 self.sink.build_and(eq_lo, eq_hi, "is_err_k")
             }
         }
+    }
+
+    fn emit_error_tag_matches(
+        &mut self,
+        tag_repr: semantic_pool::ErrorTagRepr,
+        scrut_val: LlvmValId,
+        local_idx: u64,
+        err_term: TermId,
+    ) -> LlvmValId {
+        let tag = self.sink.build_extract_value(scrut_val, 0, "err_tag");
+        self.emit_error_tag_matches_from_tag(tag_repr, tag, local_idx, err_term)
     }
 
     fn emit_error_coerce(
@@ -13306,12 +13350,31 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 while let TermData::Computation { result, .. } = self.fcu.pool.view(eff_scrut_ty) {
                     eff_scrut_ty = result;
                 }
-                match self.fcu.pool.view(eff_scrut_ty) {
+                let (is_ptr_err, err_term) = match self.fcu.pool.view(eff_scrut_ty) {
+                    TermData::Pointer(pointee) => {
+                        let mut p = pointee;
+                        while let TermData::Computation { result, .. } = self.fcu.pool.view(p) {
+                            p = result;
+                        }
+                        if matches!(
+                            self.fcu.pool.view(p),
+                            TermData::ErrorResult { errors, .. } if !errors.is_empty()
+                        ) {
+                            (true, p)
+                        } else {
+                            (false, eff_scrut_ty)
+                        }
+                    }
+                    _ => (false, eff_scrut_ty),
+                };
+                match self.fcu.pool.view(err_term) {
                     TermData::ErrorResult { errors, result } if !errors.is_empty() => {
                         let tag_repr = self.error_tag_repr(&errors)?;
                         let canon_errs = self.canonical_error_order(errors)?;
+                        let tag_val =
+                            self.emit_error_tag_load(tag_repr, err_term, scrut_val, is_ptr_err);
                         let (cond, payload_term) = match label.get() {
-                            None => (self.emit_error_tag_is_ok(tag_repr, scrut_val), result),
+                            None => (self.emit_error_tag_is_ok_from_tag(tag_repr, tag_val), result),
                             Some(err_t)
                                 if err_t == TermId::ANY_TYPE
                                     || matches!(
@@ -13327,12 +13390,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 } else {
                                     canon_errs.first().copied().unwrap_or(TermId::ANY_TYPE)
                                 };
-                                (self.emit_error_tag_is_err(tag_repr, scrut_val), payload_t)
+                                (
+                                    self.emit_error_tag_is_err_from_tag(tag_repr, tag_val),
+                                    payload_t,
+                                )
                             }
                             Some(err_t) => {
                                 let tag = Self::error_member_tag(&canon_errs, err_t)?;
                                 (
-                                    self.emit_error_tag_matches(tag_repr, scrut_val, tag, err_t),
+                                    self.emit_error_tag_matches_from_tag(
+                                        tag_repr, tag_val, tag, err_t,
+                                    ),
                                     err_t,
                                 )
                             }
@@ -13347,45 +13415,77 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             && (!matches!(ctx.unit.patterns.view(inner), PatView::Wild)
                                 || ctx.active_wild_drops.slots.contains_key(&inner))
                         {
-                            let inner_err_union_term = match ctx.unit.patterns.view(inner) {
-                                PatView::Binding { local, .. } if canon_errs.len() > 1 => {
-                                    let lt = ctx.unit.locals[local.index()].ty.core;
-                                    matches!(self.fcu.pool.view(lt), TermData::ErrorResult { .. })
-                                        .then_some(lt)
-                                }
-                                _ => None,
-                            };
-                            if let Some(target_term) = inner_err_union_term {
-                                let bound_val =
-                                    self.emit_error_coerce(scrut_val, scrut_ty_term, target_term)?;
+                            if is_ptr_err {
+                                let err_llvm = self.lower_type(err_term);
+                                let pay_ptr = self.sink.build_struct_gep(
+                                    err_llvm,
+                                    scrut_val,
+                                    1,
+                                    "err_pptr",
+                                );
+                                let ptr_payload_term = self.fcu.pool.intern_term(
+                                    semantic_pool::ThreadId::MAIN,
+                                    &semantic_pool::TermKey::Pointer(payload_term),
+                                );
                                 self.emit_pattern_match(
                                     ctx,
                                     inner,
-                                    bound_val,
-                                    target_term,
+                                    pay_ptr,
+                                    ptr_payload_term,
                                     fail_bb,
                                     used_fail,
                                 )?;
                             } else {
-                                let scrut_ty = self.lower_type(scrut_ty_term);
-                                let pay_ty = self.lower_type(payload_term);
-                                let pay_val = if self.is_void_term(payload_term) {
-                                    self.sink.const_null(pay_ty)
-                                } else {
-                                    let slot = self.sink.build_alloca(scrut_ty, "err_unp");
-                                    self.sink.build_store(scrut_val, slot);
-                                    let pptr =
-                                        self.sink.build_struct_gep(scrut_ty, slot, 1, "err_pptr");
-                                    self.sink.build_load(pay_ty, pptr, "err_pay")
+                                let inner_err_union_term = match ctx.unit.patterns.view(inner) {
+                                    PatView::Binding { local, .. } if canon_errs.len() > 1 => {
+                                        let lt = ctx.unit.locals[local.index()].ty.core;
+                                        matches!(
+                                            self.fcu.pool.view(lt),
+                                            TermData::ErrorResult { .. }
+                                        )
+                                        .then_some(lt)
+                                    }
+                                    _ => None,
                                 };
-                                self.emit_pattern_match(
-                                    ctx,
-                                    inner,
-                                    pay_val,
-                                    payload_term,
-                                    fail_bb,
-                                    used_fail,
-                                )?;
+                                if let Some(target_term) = inner_err_union_term {
+                                    let bound_val = self.emit_error_coerce(
+                                        scrut_val,
+                                        scrut_ty_term,
+                                        target_term,
+                                    )?;
+                                    self.emit_pattern_match(
+                                        ctx,
+                                        inner,
+                                        bound_val,
+                                        target_term,
+                                        fail_bb,
+                                        used_fail,
+                                    )?;
+                                } else {
+                                    let scrut_ty = self.lower_type(scrut_ty_term);
+                                    let pay_ty = self.lower_type(payload_term);
+                                    let pay_val = if self.is_void_term(payload_term) {
+                                        self.sink.const_null(pay_ty)
+                                    } else {
+                                        let slot = self.sink.build_alloca(scrut_ty, "err_unp");
+                                        self.sink.build_store(scrut_val, slot);
+                                        let pptr = self.sink.build_struct_gep(
+                                            scrut_ty,
+                                            slot,
+                                            1,
+                                            "err_pptr",
+                                        );
+                                        self.sink.build_load(pay_ty, pptr, "err_pay")
+                                    };
+                                    self.emit_pattern_match(
+                                        ctx,
+                                        inner,
+                                        pay_val,
+                                        payload_term,
+                                        fail_bb,
+                                        used_fail,
+                                    )?;
+                                }
                             }
                         }
                         Ok(())

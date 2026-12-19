@@ -756,11 +756,13 @@ pub fn elaborate_pattern(
             })
         }
         OwnedPatternKind::ErrorOk(inner_id) => {
-            let ok_ty = match elab.pool().view(scrutinee_ty.core) {
+            let (core, indirect) = match elab.pool().view(scrutinee_ty.core) {
+                TermData::Pointer(inner) => (inner, true),
+                _ => (scrutinee_ty.core, false),
+            };
+            let payload = match elab.pool().view(core) {
                 TermData::ErrorResult { result, .. }
-                | TermData::DeferredErrorResult { result, .. } => {
-                    TypeRef::new(result, scrutinee_ty.env)
-                }
+                | TermData::DeferredErrorResult { result, .. } => result,
                 _ => {
                     let diag = elab.emit_error(
                         pat.span,
@@ -770,6 +772,13 @@ pub fn elaborate_pattern(
                     return Err(ElabError::Failed(diag));
                 }
             };
+            let ok_core = if indirect {
+                elab.pool()
+                    .intern_term(elab.tid(), &semantic_pool::TermKey::Pointer(payload))
+            } else {
+                payload
+            };
+            let ok_ty = TypeRef::new(ok_core, scrutinee_ty.env);
             let inner = with_place_step(elab, PaPlaceStep::ErrorOkInner, |elab| {
                 elaborate_pattern(exec, elab, file, *inner_id, ok_ty, mutable)
             })?;
@@ -778,15 +787,19 @@ pub fn elaborate_pattern(
                     .body
                     .pat_error_result(OptTermId::NONE, inner.pat_id, span),
                 pa_pat: PaPattern::ErrorOk(Box::new(inner.pa_pat)),
-                structural_exact: inner.structural_exact,
+                structural_exact: !indirect && inner.structural_exact,
             })
         }
         OwnedPatternKind::ErrorErr(inner_id) => {
+            let (core, indirect) = match elab.pool().view(scrutinee_ty.core) {
+                TermData::Pointer(inner) => (inner, true),
+                _ => (scrutinee_ty.core, false),
+            };
             let is_catch_all_err = matches!(
                 file.pat(*inner_id).kind,
                 OwnedPatternKind::Wild | OwnedPatternKind::Binding { sub: None, .. }
             );
-            let err_list: SmallVec<[TermId; 4]> = match elab.pool().view(scrutinee_ty.core) {
+            let err_list: SmallVec<[TermId; 4]> = match elab.pool().view(core) {
                 TermData::ErrorResult { errors, .. } => errors.into_iter().collect(),
                 TermData::DeferredErrorResult { .. } if is_catch_all_err => SmallVec::new(),
                 _ => {
@@ -816,6 +829,14 @@ pub fn elaborate_pattern(
                 err_list.first().copied()
             };
             let inner_ty = if is_catch_all_err && err_list.len() > 1 {
+                if indirect && !matches!(file.pat(*inner_id).kind, OwnedPatternKind::Wild) {
+                    let diag = elab.emit_error(
+                        pat.span,
+                        Some(2236),
+                        "cannot borrow a multi-error catch-all union in place; match specific error types or dereference the scrutinee",
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
                 let err_union = elab.pool().intern_term(
                     elab.tid(),
                     &semantic_pool::TermKey::ErrorResult {
@@ -826,7 +847,15 @@ pub fn elaborate_pattern(
                 TypeRef::new(err_union, scrutinee_ty.env)
             } else {
                 matched_err
-                    .map(|e| TypeRef::new(e, scrutinee_ty.env))
+                    .map(|e| {
+                        let e_core = if indirect {
+                            elab.pool()
+                                .intern_term(elab.tid(), &semantic_pool::TermKey::Pointer(e))
+                        } else {
+                            e
+                        };
+                        TypeRef::new(e_core, scrutinee_ty.env)
+                    })
                     .unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE))
             };
             let inner = with_place_step(elab, PaPlaceStep::ErrorErrInner, |elab| {
@@ -853,7 +882,8 @@ pub fn elaborate_pattern(
                     tag,
                     inner: Box::new(inner.pa_pat),
                 },
-                structural_exact: !err_list.is_empty()
+                structural_exact: !indirect
+                    && !err_list.is_empty()
                     && inner.structural_exact
                     && (is_catch_all_err || matched_err.is_some()),
             })
@@ -4548,6 +4578,11 @@ fn term_to_type_desc_inner(
         TermData::Primitive(Primitive::BitVec(w)) => TypeDesc::BitVec(w),
         TermData::Pointer(inner) => {
             if matches!(
+                elab.pool().view(inner),
+                TermData::Optional(_)
+                    | TermData::ErrorResult { .. }
+                    | TermData::DeferredErrorResult { .. }
+            ) || matches!(
                 elab.pool().view(inner),
                 TermData::Nominal { decl, .. }
                     if elab.pt.fcu.decls.meta(decl).is_some_and(|m| matches!(

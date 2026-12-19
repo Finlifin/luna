@@ -4229,3 +4229,212 @@ pub fn main() -> i32 {
         );
     }
 }
+
+#[test]
+fn issue_0419_borrow_error_result_in_place_and_clone_provenance() {
+    // 1. Negative: returning borrowed Ok pointer under an unrelated projection must be rejected.
+    assert_check_rejects(
+        "issue_0419_wrong_ok_projection_rejected",
+        r#"
+enum SmallErr { Bad }
+fn bad_ok(value: *!SmallErr i32, other: *i32) -> &other *i32 {
+    value match {
+        x! => x,
+        error _ => other,
+    }
+}
+fn main() -> i32 { 0i32 }
+"#,
+        &["E7304", "value"],
+    );
+
+    // 2. Negative: returning borrowed Err pointer under an unrelated projection must be rejected.
+    assert_check_rejects(
+        "issue_0419_wrong_err_projection_rejected",
+        r#"
+enum SmallErr { Bad }
+fn bad_err(value: *!SmallErr i32, other: *SmallErr) -> &other *SmallErr {
+    value match {
+        _! => other,
+        error err => err,
+    }
+}
+fn main() -> i32 { 0i32 }
+"#,
+        &["E7304", "value"],
+    );
+
+    // 3. Negative: overwriting the error-result storage while a borrowed payload pointer is live
+    //    must be rejected (`E7303` layout invalidation).
+    assert_check_rejects(
+        "issue_0419_overwrite_invalidates_borrowed_payload",
+        r#"
+enum SmallErr { Bad }
+fn main() -> i32 {
+    var r: !SmallErr i32 = 10i32;
+    let p: ?*i32 = r.ref match {
+        x! => x,
+        error _ => null,
+    };
+    r = error SmallErr.Bad;
+    p match {
+        q? => q.*,
+        null => 0i32,
+    }
+}
+"#,
+        &["E7303"],
+    );
+
+    // 4. Negative: multi-error catch-all binding cannot borrow `*![E1, E2] T` in place.
+    assert_check_rejects(
+        "issue_0419_multi_error_catchall_borrow_rejected",
+        r#"
+enum E1Err { A }
+enum E2Err { B }
+fn inspect(v: *![E1Err, E2Err] i32) -> i32 {
+    v match {
+        x! => x.*,
+        error e => 0i32,
+    }
+}
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2236"],
+    );
+
+    // 5. Positive runtime O0/O2 matrix:
+    //    - exact `issues/0419-borrow-error-result/repro.fl` behavior
+    //    - in-place mutation through borrowed Ok `*i32` and Err `*ErrBox` proves no temp copy
+    //    - returning `&value ?*T` / `&value ?*E` preserves provenance
+    //    - `Clone for !E T` (from `library.patch`) works in place on both Ok and Err branches
+    //      for non-Copy types and preserves exact original storage address
+    let positive = r#"
+enum SmallErr { Bad }
+derive Clone, Copy for SmallErr;
+
+struct PayloadErr { code: i32 }
+derive Clone, Copy for PayloadErr;
+
+struct NonCopyVal { v: i32 }
+impl Clone for NonCopyVal {
+    fn clone(*self) -> Self {
+        NonCopyVal { v: self.v.* }
+    }
+}
+
+struct BorrowedSlot {
+    tag: i32,
+    origin: ?*i32,
+}
+impl Clone for BorrowedSlot {
+    spec fn clone_view(*self) -> MemoryView {
+        self'cell
+    }
+
+    fn clone(*self) -> Self {
+        BorrowedSlot { tag: self.tag.*, origin: self.tag }
+    }
+}
+
+fn inspect(value: *!SmallErr i32) -> i32 {
+    value match {
+        x! => x.*,
+        error err => 1i32,
+    }
+}
+
+fn borrow_ok(value: *!PayloadErr i32) -> &value ?*i32
+where outcomes read(value'cell)
+{
+    value match {
+        x! => x,
+        error _ => null,
+    }
+}
+
+fn borrow_err(value: *!PayloadErr i32) -> &value ?*PayloadErr
+where outcomes read(value'cell)
+{
+    value match {
+        _! => null,
+        error err => err,
+    }
+}
+
+pub fn main() -> i32 {
+    var fails = 0i32;
+
+    -- 1. Exact repro.fl check
+    var r0: !SmallErr i32 = 42i32;
+    if inspect(r0.ref) != 42i32 { fails = fails + 1i32; }
+
+    -- 2. In-place mutation of Ok payload via borrowed `*i32` + `&value` return view
+    var r1: !PayloadErr i32 = 10i32;
+    r1.ref match {
+        p! => { p.* = 25i32; },
+        error _ => { fails = fails + 2i32; },
+    };
+    let v1 = borrow_ok(r1.ref) match {
+        p? => p.*,
+        null => 0i32,
+    };
+    if v1 != 25i32 { fails = fails + 4i32; }
+
+    -- 3. In-place mutation of Err payload via borrowed `*PayloadErr` + `&value` return view
+    var r2: !PayloadErr i32 = error PayloadErr { code: 7i32 };
+    r2.ref match {
+        _! => { fails = fails + 8i32; },
+        error ep => { ep.code.* = 99i32; },
+    };
+    let c2 = borrow_err(r2.ref) match {
+        ep? => ep.code.*,
+        null => 0i32,
+    };
+    if c2 != 99i32 { fails = fails + 16i32; }
+
+    -- 4. `Clone for !E T` on non-Copy `NonCopyVal` (both Ok and Err paths)
+    var ok_val: !PayloadErr NonCopyVal = NonCopyVal { v: 77i32 };
+    let ok_cloned: !PayloadErr NonCopyVal = ok_val.as(Clone).clone();
+    let ok_match = ok_cloned.ref match {
+        s! => s.v.* == 77i32,
+        error _ => false,
+    };
+    if not ok_match { fails = fails + 32i32; }
+
+    var err_val: !PayloadErr NonCopyVal = error PayloadErr { code: 55i32 };
+    let err_cloned: !PayloadErr NonCopyVal = err_val.as(Clone).clone();
+    let err_match = err_cloned.ref match {
+        _! => false,
+        error e => e.code.* == 55i32,
+    };
+    if not err_match { fails = fails + 64i32; }
+
+    -- 5. `Clone for !E T` borrows in place so `clone()` observes the original storage address!
+    var slot_res: !PayloadErr BorrowedSlot = BorrowedSlot { tag: 88i32, origin: null };
+    let slot_cloned: !PayloadErr BorrowedSlot = slot_res.as(Clone).clone();
+    let cloned_addr: ?*i32 = slot_cloned.ref match {
+        b! => b.origin.*,
+        error _ => null,
+    };
+    let orig_addr: ?*i32 = slot_res.ref match {
+        b! => b.tag,
+        error _ => null,
+    };
+    let same_addr = (orig_addr, cloned_addr) match {
+        (p1?, p2?) => (p1 == p2) and (p2.* == 88i32),
+        _ => false,
+    };
+    if not same_addr { fails = fails + 128i32; }
+
+    if fails == 0i32 { return 42i32; }
+    fails
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_opt("issue_0419_borrow_error_result", positive, opt),
+            42
+        );
+    }
+}

@@ -4513,6 +4513,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 _ => false,
             },
             PatView::ErrorResult { label, inner } => {
+                if matches!(fcu.pool.view(scrut_ty), semantic_pool::TermData::Pointer(_)) {
+                    return false;
+                }
                 if let Some(err_ty) = label.get() {
                     if err_ty == TermId::ANY_TYPE {
                         match fcu.pool.view(scrut_ty) {
@@ -6443,6 +6446,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 }
             }
             PatView::ErrorResult { label, inner } => {
+                if matches!(
+                    self.pt.fcu.pool.view(scrut_ty),
+                    semantic_pool::TermData::Pointer(_)
+                ) {
+                    return;
+                }
                 if let Some(err_ty) = label.get() {
                     if err_ty == TermId::ANY_TYPE {
                         if let semantic_pool::TermData::ErrorResult { errors, .. } =
@@ -6704,6 +6713,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 }
             }
             PatView::ErrorResult { label, inner } => {
+                if matches!(fcu.pool.view(scrut_ty), semantic_pool::TermData::Pointer(_)) {
+                    return;
+                }
                 if let Some(err_ty) = label.get() {
                     if err_ty == TermId::ANY_TYPE {
                         if let semantic_pool::TermData::ErrorResult { errors, .. } =

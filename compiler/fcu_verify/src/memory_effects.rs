@@ -13833,8 +13833,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             }
                         }
                         union_deps(&mut slot_layout_deps, &deps);
-                    }
-                    if let Some(&(nid, ref path)) = scrutinee_node
+                    } else if let Some(&(nid, ref path)) = scrutinee_node
                         && let Some(node) = state.nodes.get(nid.0 as usize)
                     {
                         let layout_dep = ViewDep {
@@ -13855,10 +13854,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             abstract_view: None,
                             explicit_handle: false,
                         };
-                        insert_dep(&mut slot_layout_deps, layout_dep.clone());
-                        if scrutinee_is_ptr {
-                            insert_dep(&mut deps, layout_dep);
-                        }
+                        insert_dep(&mut slot_layout_deps, layout_dep);
                     }
                 }
                 if let Some(slot) = state.local_deps.get_mut(local.index()) {
@@ -13928,7 +13924,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         || is_opaque_type_param(self.pt.fcu, ok_ty);
                     (ok_ty, carries)
                 };
-                if branch_may_carry_dep {
+                if scrutinee_is_ptr || branch_may_carry_dep {
                     self.bind_pattern_deps(
                         state,
                         inner,
