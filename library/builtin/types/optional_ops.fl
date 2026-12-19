@@ -18,57 +18,103 @@ pub trait OptionalOps where T {
     where
         c: Type.vars.Closure,
         outcomes
-            modify(self'reach, pred'reach, .heap, .external)
-                and connect(self'reach, .external)
-                and system();
+            self match {
+                value? => pred(value)'call_outcomes,
+                null => empty_effect(),
+            };
     fn is_none_or(self, pred: %c fn(T) -> bool) -> bool
     where
         c: Type.vars.Closure,
         outcomes
-            modify(self'reach, pred'reach, .heap, .external)
-                and connect(self'reach, .external)
-                and system();
+            self match {
+                value? => pred(value)'call_outcomes,
+                null => empty_effect(),
+            };
     fn contains(self, expected: T) -> bool
     where
         requires T :- Eq;
 
     fn unwrap_or(self, fallback: T) -> T;
-    fn unwrap_or_else(self, fallback: %c fn() -> T) -> T where c: Type.vars.Closure;
+    fn unwrap_or_else(self, fallback: %c fn() -> T) -> &(self'reach, fallback()'call_view) T
+    where
+        c: Type.vars.Closure,
+        outcomes
+            self match {
+                _? => empty_effect(),
+                null => fallback()'call_outcomes,
+            };
     fn unwrap_or_default(self) -> T
     where
         requires T :- Default;
 
-    fn map(self, f: %c fn(T) -> U) -> &(self'reach, f'reach) ?U
+    fn map(
+        self,
+        f: %c fn(T) -> U,
+    ) -> &(self match {
+        value? => f(value)'call_view,
+        null => empty_view(),
+    }) ?U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(self'reach, f'reach, .heap, .external)
-                and connect(self'reach, .external)
-                and system();
-    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> &(self'reach, default_val'reach, f'reach) U
+            self match {
+                value? => f(value)'call_outcomes,
+                null => empty_effect(),
+            };
+    fn map_or(
+        self,
+        default_val: U,
+        f: %c fn(T) -> U,
+    ) -> &(self match {
+        value? => f(value)'call_view,
+        null => default_val'reach,
+    }) U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(self'reach, default_val'reach, f'reach, .heap, .external)
-                and connect(self'reach, .external)
-                and system();
-    fn map_or_else(self, default_fn: %c1 fn() -> U, f: %c2 fn(T) -> U) -> &(self'reach, default_fn'reach, f'reach) U
+            self match {
+                value? => f(value)'call_outcomes,
+                null => empty_effect(),
+            };
+    fn map_or_else(
+        self,
+        default_fn: %c1 fn() -> U,
+        f: %c2 fn(T) -> U,
+    ) -> &(self match {
+        value? => f(value)'call_view,
+        null => default_fn()'call_view,
+    }) U
     where
         U, c1: Type.vars.Closure, c2: Type.vars.Closure,
         outcomes
-            modify(self'reach, default_fn'reach, f'reach, .heap, .external)
-                and connect(self'reach, .external)
-                and system();
+            self match {
+                value? => f(value)'call_outcomes,
+                null => default_fn()'call_outcomes,
+            };
 
-    fn and_then(self, f: %c fn(T) -> ?U) -> &(self'reach, f'reach) ?U
+    fn and_then(
+        self,
+        f: %c fn(T) -> ?U,
+    ) -> &(self match {
+        value? => f(value)'call_view,
+        null => empty_view(),
+    }) ?U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(self'reach, f'reach, .heap, .external)
-                and connect(self'reach, .external)
-                and system();
+            self match {
+                value? => f(value)'call_outcomes,
+                null => empty_effect(),
+            };
     fn or_opt(self, fallback: ?T) -> ?T;
-    fn or_else(self, fallback: %c fn() -> ?T) -> ?T where c: Type.vars.Closure;
+    fn or_else(self, fallback: %c fn() -> ?T) -> &(self'reach, fallback()'call_view) ?T
+    where
+        c: Type.vars.Closure,
+        outcomes
+            self match {
+                _? => empty_effect(),
+                null => fallback()'call_outcomes,
+            };
     fn xor(self, other: ?T) -> ?T;
     fn filter(self, pred: %c fn(*T) -> bool) -> ?T
     where c: Type.vars.Closure, requires nonescaping_args(pred);
@@ -76,14 +122,29 @@ pub trait OptionalOps where T {
     where c: Type.vars.Closure, requires nonescaping_args(observer);
 
     fn zip(self, other: ?U) -> ?Tuple<T, U> where U;
-    fn zip_with(self, other: ?U, combine: %c fn(T, U) -> V) -> &(self'reach, other'reach, combine'reach) ?V
+    fn zip_with(
+        self,
+        other: ?U,
+        combine: %c fn(T, U) -> V,
+    ) -> &(self match {
+        left? =>
+            other match {
+                right? => combine(left, right)'call_view,
+                null => empty_view(),
+            },
+        null => empty_view(),
+    }) ?V
     where
         U, V, c: Type.vars.Closure,
         outcomes
-            modify(self'reach, other'reach, combine'reach, .heap, .external)
-                and connect(self'reach, .external)
-                and connect(other'reach, .external)
-                and system();
+            self match {
+                left? =>
+                    other match {
+                        right? => combine(left, right)'call_outcomes,
+                        null => empty_effect(),
+                    },
+                null => empty_effect(),
+            };
     fn unzip(self) -> Tuple<?A, ?B>
     where
         A,
@@ -116,7 +177,14 @@ pub trait OptionalOps where T {
         outcomes modify(self, value'reach) and read(.heap) and write(.heap) and kill(self.*'cell) and kill(.heap) and system();
 
     fn ok_or(self, err: E) -> !E T where E;
-    fn ok_or_else(self, err: %c fn() -> E) -> !E T where E, c: Type.vars.Closure;
+    fn ok_or_else(self, err: %c fn() -> E) -> &(self'reach, err()'call_view) !E T
+    where
+        E, c: Type.vars.Closure,
+        outcomes
+            self match {
+                _? => empty_effect(),
+                null => err()'call_outcomes,
+            };
     fn copied(self) -> ?Inner
     where
         Inner,
@@ -153,9 +221,10 @@ impl OptionalOps<T> for ?T where T {
     where
         c: Type.vars.Closure,
         outcomes
-            modify(self'reach, pred'reach, .heap, .external)
-                and connect(self'reach, .external)
-                and system(),
+            self match {
+                value? => pred(value)'call_outcomes,
+                null => empty_effect(),
+            },
     =
         self match {
             value? => pred(value),
@@ -166,9 +235,10 @@ impl OptionalOps<T> for ?T where T {
     where
         c: Type.vars.Closure,
         outcomes
-            modify(self'reach, pred'reach, .heap, .external)
-                and connect(self'reach, .external)
-                and system(),
+            self match {
+                value? => pred(value)'call_outcomes,
+                null => empty_effect(),
+            },
     =
         self match {
             value? => pred(value),
@@ -190,7 +260,15 @@ impl OptionalOps<T> for ?T where T {
         }
 
     -- Construct a fallback only when this layer is absent.
-    fn unwrap_or_else(self, fallback: %c fn() -> T) -> T where c: Type.vars.Closure =
+    fn unwrap_or_else(self, fallback: %c fn() -> T) -> &(self'reach, fallback()'call_view) T
+    where
+        c: Type.vars.Closure,
+        outcomes
+            self match {
+                _? => empty_effect(),
+                null => fallback()'call_outcomes,
+            },
+    =
         self match {
             value? => value,
             null => fallback(),
@@ -204,39 +282,62 @@ impl OptionalOps<T> for ?T where T {
             null => T.as(Default).default(),
         }
 
-    fn map(self, f: %c fn(T) -> U) -> &(self'reach, f'reach) ?U
+    fn map(
+        self,
+        f: %c fn(T) -> U,
+    ) -> &(self match {
+        value? => f(value)'call_view,
+        null => empty_view(),
+    }) ?U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(self'reach, f'reach, .heap, .external)
-                and connect(self'reach, .external)
-                and system(),
+            self match {
+                value? => f(value)'call_outcomes,
+                null => empty_effect(),
+            },
     =
         self match {
             value? => f(value),
             null => null,
         }
 
-    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> &(self'reach, default_val'reach, f'reach) U
+    fn map_or(
+        self,
+        default_val: U,
+        f: %c fn(T) -> U,
+    ) -> &(self match {
+        value? => f(value)'call_view,
+        null => default_val'reach,
+    }) U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(self'reach, default_val'reach, f'reach, .heap, .external)
-                and connect(self'reach, .external)
-                and system(),
+            self match {
+                value? => f(value)'call_outcomes,
+                null => empty_effect(),
+            },
     =
         self match {
             value? => f(value),
             null => default_val,
         }
 
-    fn map_or_else(self, default_fn: %c1 fn() -> U, f: %c2 fn(T) -> U) -> &(self'reach, default_fn'reach, f'reach) U
+    fn map_or_else(
+        self,
+        default_fn: %c1 fn() -> U,
+        f: %c2 fn(T) -> U,
+    ) -> &(self match {
+        value? => f(value)'call_view,
+        null => default_fn()'call_view,
+    }) U
     where
         U, c1: Type.vars.Closure, c2: Type.vars.Closure,
         outcomes
-            modify(self'reach, default_fn'reach, f'reach, .heap, .external)
-                and connect(self'reach, .external)
-                and system(),
+            self match {
+                value? => f(value)'call_outcomes,
+                null => default_fn()'call_outcomes,
+            },
     {
         self match {
             value? => f(value),
@@ -244,13 +345,20 @@ impl OptionalOps<T> for ?T where T {
         }
     }
 
-    fn and_then(self, f: %c fn(T) -> ?U) -> &(self'reach, f'reach) ?U
+    fn and_then(
+        self,
+        f: %c fn(T) -> ?U,
+    ) -> &(self match {
+        value? => f(value)'call_view,
+        null => empty_view(),
+    }) ?U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(self'reach, f'reach, .heap, .external)
-                and connect(self'reach, .external)
-                and system(),
+            self match {
+                value? => f(value)'call_outcomes,
+                null => empty_effect(),
+            },
     =
         self match {
             value? => f(value),
@@ -264,7 +372,15 @@ impl OptionalOps<T> for ?T where T {
         }
 
     -- Invoke the alternative only when this outer optional layer is absent.
-    fn or_else(self, fallback: %c fn() -> ?T) -> ?T where c: Type.vars.Closure =
+    fn or_else(self, fallback: %c fn() -> ?T) -> &(self'reach, fallback()'call_view) ?T
+    where
+        c: Type.vars.Closure,
+        outcomes
+            self match {
+                _? => empty_effect(),
+                null => fallback()'call_outcomes,
+            },
+    =
         self match {
             value? => value,
             null => fallback(),
@@ -312,14 +428,29 @@ impl OptionalOps<T> for ?T where T {
 
     {- Both inputs are ordinary, eagerly evaluated arguments. Only combination
        is conditional; an unmatched payload still has its normal cleanup. -}
-    fn zip_with(self, other: ?U, combine: %c fn(T, U) -> V) -> &(self'reach, other'reach, combine'reach) ?V
+    fn zip_with(
+        self,
+        other: ?U,
+        combine: %c fn(T, U) -> V,
+    ) -> &(self match {
+        left? =>
+            other match {
+                right? => combine(left, right)'call_view,
+                null => empty_view(),
+            },
+        null => empty_view(),
+    }) ?V
     where
         U, V, c: Type.vars.Closure,
         outcomes
-            modify(self'reach, other'reach, combine'reach, .heap, .external)
-                and connect(self'reach, .external)
-                and connect(other'reach, .external)
-                and system(),
+            self match {
+                left? =>
+                    other match {
+                        right? => combine(left, right)'call_outcomes,
+                        null => empty_effect(),
+                    },
+                null => empty_effect(),
+            },
     {
         self match {
             left? =>
@@ -409,7 +540,15 @@ impl OptionalOps<T> for ?T where T {
             null => error err,
         }
 
-    fn ok_or_else(self, err: %c fn() -> E) -> !E T where E, c: Type.vars.Closure =
+    fn ok_or_else(self, err: %c fn() -> E) -> &(self'reach, err()'call_view) !E T
+    where
+        E, c: Type.vars.Closure,
+        outcomes
+            self match {
+                _? => empty_effect(),
+                null => err()'call_outcomes,
+            },
+    =
         self match {
             value? => value,
             null => error err(),
