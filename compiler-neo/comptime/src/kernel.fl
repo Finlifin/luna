@@ -62,6 +62,7 @@ struct Vm {
     impl use @discrete_vm.encoded;
     impl use @intrinsics.target_ops;
     impl use @meta_ops.session_ops;
+    impl use @host_calls.invocations;
     impl use @objects.object_ops;
 }
 

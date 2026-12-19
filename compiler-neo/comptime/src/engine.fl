@@ -149,6 +149,7 @@ pub enum ComptimeSideEffect {
     stage_synth_struct { owner_unit_id: u32, site_seq: u32, canonical_hash: Digest128 },
     read_build_input(SymId),
     emit_artifact(meta_session.PipelineArtifact),
+    invoke_host { request: meta_session.RuntimeInvocation, result: TermId },
 }
 
 derive Clone, Copy, Eq, Debug for ComptimeSideEffect;

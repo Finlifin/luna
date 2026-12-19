@@ -264,3 +264,24 @@ impl MetaSession {
         (step, id)
     }
 }
+
+-- Frozen requests cross the host boundary without VM arena indices.
+-- The host chooses a provider independently of the source-level policy.
+pub struct ProcessRequest {
+    pub program: SymId,
+    pub arguments: TermId,
+    pub environment: bool,
+    pub output_limit: u64,
+    pub timeout_ms: u64,
+    pub stdin: ?SymId,
+}
+
+derive Clone, Copy, Eq, Debug for ProcessRequest;
+
+pub enum RuntimeInvocation {
+    process(ProcessRequest),
+    function { target: TermId, input: TermId, input_type: TermId, output_type: TermId, fuel: u64 },
+    pipeline { target: TermId, body: SymId, fuel: u64 },
+}
+
+derive Clone, Copy, Eq, Debug for RuntimeInvocation;

@@ -222,6 +222,10 @@ impl:target_ops Vm {
             return error ComptimeErr.InvalidBody while tail.len() != op.arity();
 
             let args = self.arguments(f, tail)!;
+            if op.invokes_host() {
+                let domain = self.resolve_operand(f, i.ty, 0u32)#!;
+                return self.invoke_host(op, domain, args.as_slice())#;
+            }
             if op matches .flat_encode or .flat_decode or .flat_cache_key {
                 -- Ordinary comptime parameters can determine the optional payload
                 -- even when this frame has no generic instance.

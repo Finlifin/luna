@@ -236,3 +236,85 @@ test pattern_constant_checks_session_shape_and_integer_range {
         }
     }
 }
+
+fn command_body(serial: u64, allowed: bool, args: TermId) -> BodyIr<> {
+    var b = builder();
+    let handle = b.push_expr(RawOp.lit_u64, serial, ty(TermId.ty_usize));
+    let name = b.push_expr(RawOp.lit_str, 7u64, ty(TermId.ty_str));
+    let argv = b.push_expr(RawOp.comptime_value, args.raw_u32().as(u64), ty(TermId.ty_object));
+    let process = b.push_expr(RawOp.lit_bool, allowed.select(1u64, 0u64), ty(TermId.ty_bool));
+    let env = b.push_expr(RawOp.lit_bool, 0u64, ty(TermId.ty_bool));
+    let limit = b.push_expr(RawOp.lit_u64, 100u64, ty(TermId.ty_integer));
+    let timeout = b.push_expr(RawOp.lit_u64, 55u64, ty(TermId.ty_integer));
+    let fields = [handle, name, argv, process, env, limit, timeout];
+    let out = call(b.ref, .invoke_pipeline_tool, fields.as_slice(), TermId.ty_object);
+    b.finish(out).unwrap()
+}
+
+fn grant(op: engine.ComptimeSideEffect, reply: TermId) -> !ComptimeErr ComptimeVal {
+    let .invoke_host { request: invocation, result: domain } = op else {
+        return error ComptimeErr.HostFailed;
+    }
+    let .process(command) = invocation else { return error ComptimeErr.HostFailed; }
+    return error ComptimeErr.HostFailed while domain != TermId.ty_object
+        or command.program.raw_u32() != 7u32
+        or command.stdin != SymId.new(4u32)
+        or command.environment
+        or command.timeout_ms != 55u64
+        or command.output_limit != 100u64;
+    ComptimeVal.from_term_id(reply)
+}
+
+fn run_host(
+    pool: *SemanticPool<>,
+    session: *MetaSession,
+    body: *BodyIr<>,
+    tier: usize,
+    reply: TermId,
+) -> !ComptimeErr TermId {
+    let args = Slice<TermId>.empty();
+    var budget = VmBudget.default_budget();
+    if tier == 0usize {
+        return eval_tier0(pool, body, args, budget.ref, .session = session)# {
+            comptime_host_observe(_, _) => error ComptimeErr.HostFailed,
+            comptime_side_effect(op) => grant(op, reply),
+        }
+    }
+    let bc = compile_body_to_bc(body)!;
+    eval_bytecode(pool, bc.ref, args, budget.ref, .session = session)# {
+        comptime_host_observe(_, _) => error ComptimeErr.HostFailed,
+        comptime_side_effect(op) => grant(op, reply),
+    }
+}
+
+test tool_access_requires_both_current_snapshot_and_permission {
+    var pool = SemanticPool<>.new();
+    var active = snapshot(pool.ref);
+    var other = snapshot(pool.ref);
+    let header = TermId.ty_object.raw_u32();
+    let argv = pool.intern(RawTermTag.val_nominal, 0u32, [header, u32.MAX, 0u32].as_slice());
+    let text = pool.alloc_term(RawTermTag.val_str, 5u32);
+    let code = pool.alloc_term(RawTermTag.val_int, 42u32);
+    let output =
+        [header, u32.MAX, 4u32, TermId.val_int_0.raw_u32(), code.raw_u32(), text.raw_u32(), text.raw_u32()];
+    let result = pool.intern(RawTermTag.val_nominal, 0u32, output.as_slice());
+    let allowed = command_body(active.id(), true, argv);
+    let denied = command_body(active.id(), false, argv);
+    for tier in 0usize..2usize {
+        let passed = run_host(pool.ref, active.ref, allowed.ref, tier, result).unwrap();
+        std.panic.assert_eq(passed, result);
+        let stale = run_host(pool.ref, other.ref, allowed.ref, tier, text).unwrap();
+        let blocked = run_host(pool.ref, active.ref, denied.ref, tier, text).unwrap();
+        let no_provider = evaluate(pool.ref, allowed.ref, active.ref, tier != 0usize).unwrap();
+        std.panic.assert_eq(blocked, stale);
+        std.panic.assert_eq(no_provider, stale);
+        let status = TermId.from_raw(pool.extra_word(stale, 3usize).unwrap()).unwrap();
+        std.panic.assert_eq(pool.data_of(status), 1u32);
+        std
+            .panic
+            .assert(
+                run_host(pool.ref, active.ref, allowed.ref, tier, text)
+                    matches error ComptimeErr.HostFailed,
+            );
+    }
+}

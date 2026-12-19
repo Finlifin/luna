@@ -1,0 +1,174 @@
+{-
+    Runtime bridges are effectful even for a deterministic target. Only
+    frozen inputs reach the host. A provider replies with a frozen product
+    of the declared type, or false when it does not grant the capability.
+-}
+use arena.ArenaObjKind;
+use engine.{ComptimeErr, comptime_side_effect}
+use kernel.Vm;
+use luna_base.SymId;
+use luna_body_ir.IntrinsicOperation;
+use luna_pool.{RawTermTag, TermId}
+use meta_session.{ProcessRequest, RuntimeInvocation}
+use std.prelude.*;
+use val.ComptimeVal;
+
+impl:invocations Vm {
+    fn invocation_failure(*self, domain: TermId, status: i64) -> !ComptimeErr ComptimeVal {
+        let empty = self.string_id(SymId.empty)!;
+        let fields =
+            [
+                self.arena.signed(status, TermId.ty_i32)!,
+                self.arena.signed(0i64, TermId.ty_isize)!,
+                empty,
+                empty,
+            ];
+        self.arena.aggregate(ArenaObjKind.TUPLE, domain, u32.MAX, fields.as_slice())
+    }
+
+    fn pipeline_input(*self, handle: ComptimeVal) -> !ComptimeErr ?SymId {
+        let id = self.identity(handle)!;
+        let session? = self.session.* else { return null; }
+        return null while session.id() != id;
+        let fun? = session.function else { return null; }
+        fun.body_sexpr.*
+    }
+
+    fn invocation_target(*self, value: ComptimeVal) -> !ComptimeErr TermId {
+        let pool = self.pool.*;
+        let target = self.arena.freeze_to_term(pool, value, TermId.ty_any)!;
+        return error ComptimeErr.InvalidValue while not (pool.tag_of(target)
+            matches .val_fn or .val_fn_nullary);
+        target
+    }
+
+    fn invocation_type(*self, value: ComptimeVal) -> !ComptimeErr TermId {
+        let t = value.as_term_id().ok_or(ComptimeErr.InvalidValue)!;
+        return error ComptimeErr.InvalidValue while not self.pool.*.contains(t)
+            or self.pool.*.sort(t) != .ty;
+        t
+    }
+
+    fn host_number(*self, value: ComptimeVal, domain: TermId) -> !ComptimeErr i128 {
+        let pool = self.pool.*;
+        let term = value.as_term_id().ok_or(ComptimeErr.HostFailed)!;
+        return error ComptimeErr.HostFailed while not (pool.tag_of(term) matches .val_int or .val_int_big);
+        let number = self.arena.thaw_from_term(pool, term, domain)!;
+        self.arena.int_value(number).ok_or(ComptimeErr.HostFailed)
+    }
+
+    fn host_list(*self, term: TermId, bytes: bool) -> !ComptimeErr void {
+        let pool = self.pool.*;
+        return error ComptimeErr.HostFailed while not (pool.tag_of(term)
+            matches .val_nominal or .val_list_concat);
+        let v = self.arena.materialize(pool, term)!;
+        let row = self.arena.row(v)!;
+        return error ComptimeErr.HostFailed while row.kind != ArenaObjKind.LIST
+            and row.kind != ArenaObjKind.STRUCT;
+        for i in 0usize..row.count {
+            let item = self.arena.field(v, i)!;
+            if bytes {
+                let n = self.host_number(item, TermId.ty_u8)!;
+                return error ComptimeErr.HostFailed while n < 0i128 or n > 255i128;
+            } else {
+                let _ = self.name_id(item, false)!;
+            }
+        }
+    }
+
+    fn invocation_reply(
+        *self,
+        domain: TermId,
+        reply: ComptimeVal,
+        backend: bool,
+    ) -> !ComptimeErr ComptimeVal {
+        if reply == ComptimeVal.FALSE {
+            -- The function bridge has no process status ABI. A missing
+            -- execution engine must fail the invocation before decoding.
+            return error ComptimeErr.HostFailed while backend;
+            return self.invocation_failure(domain, 1i64);
+        }
+        let pool = self.pool.*;
+        let term = reply.as_term_id().ok_or(ComptimeErr.HostFailed)!;
+        let size = backend.select(3usize, 4usize);
+        return error ComptimeErr.HostFailed while not pool.contains(term)
+            or pool.tag_of(term) != RawTermTag.val_nominal
+            or pool.extra_word(term, 0usize) != domain.raw_u32()
+            or pool.extra_word(term, 1usize) != u32.MAX
+            or pool.extra_word(term, 2usize) != size.as(u32)
+            or pool.extra_slice(term).len_usize() != size + 3usize;
+        let _ = self.arena.thaw_from_term(pool, term, domain)!;
+        let result = self.arena.materialize(pool, term)!;
+        let status = self.host_number(self.arena.field(result, 0usize)!, TermId.ty_i32)!;
+        return error ComptimeErr.HostFailed while status < 0i128 or status > 6i128;
+        let payload = self.arena.field(result, 1usize)!;
+        if backend {
+            let bytes = payload.as_term_id().ok_or(ComptimeErr.HostFailed)!;
+            self.host_list(bytes, true)!;
+        } else {
+            let _ = self.host_number(payload, TermId.ty_isize)!;
+            let _ = self.name_id(self.arena.field(result, 3usize)!, false)!;
+        }
+        let _ = self.name_id(self.arena.field(result, 2usize)!, false)!;
+        result
+    }
+
+    fn invoke_host(
+        *self,
+        op: IntrinsicOperation,
+        domain: TermId,
+        args: Slice<ComptimeVal>,
+    ) -> #comptime_side_effect !ComptimeErr ComptimeVal {
+        return error ComptimeErr.InvalidBody while args.len() != op.arity() or not op.invokes_host();
+        let pool = self.pool.*;
+        let request: RuntimeInvocation = op match {
+            .invoke_command or .invoke_pipeline_tool => {
+                let tool = op == .invoke_pipeline_tool;
+                let start = tool.select(1usize, 0usize);
+                var input: ?SymId = null;
+                if tool {
+                    input = self.pipeline_input(args[0usize].*)!;
+                    return self.invocation_failure(domain, 1i64) while input.is_none();
+                }
+                let allowed = args[start + 2usize].*.as_bool().ok_or(ComptimeErr.InvalidValue)!;
+                return self.invocation_failure(domain, 1i64) while not allowed;
+                let name = self.name_id(args[start].*, false)!;
+                return self.invocation_failure(domain, 2i64) while name == SymId.empty;
+                let arguments = self.arena.freeze_to_term(pool, args[start + 1usize].*, TermId.ty_any)!;
+                self.host_list(arguments, false)!;
+                .process(
+                    ProcessRequest {
+                        program: name,
+                        arguments: arguments,
+                        stdin: input,
+                        environment: args[start + 3usize].*.as_bool().ok_or(ComptimeErr.InvalidValue)!,
+                        output_limit: self.identity(args[start + 4usize].*)!,
+                        timeout_ms: self.identity(args[start + 5usize].*)!,
+                    },
+                )
+            },
+            .invoke_fn => {
+                let t = self.invocation_type(args[3usize].*)!;
+                .function {
+                    target: self.invocation_target(args[0usize].*)!,
+                    input: self.arena.freeze_to_term(pool, args[1usize].*, t)!,
+                    input_type: t,
+                    output_type: self.invocation_type(args[4usize].*)!,
+                    fuel: self.identity(args[2usize].*)!,
+                }
+            },
+            .invoke_pipeline => {
+                let input = self.pipeline_input(args[1usize].*)!;
+                return self.invocation_failure(domain, 1i64) while input.is_none();
+                .pipeline {
+                    target: self.invocation_target(args[0usize].*)!,
+                    body: input.unwrap(),
+                    fuel: self.identity(args[2usize].*)!,
+                }
+            },
+            _ => return error ComptimeErr.InvalidBody,
+        }
+        let reply = comptime_side_effect(.invoke_host { request: request, result: domain })#!;
+        self.invocation_reply(domain, reply, op == .invoke_fn)
+    }
+}

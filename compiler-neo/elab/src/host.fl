@@ -449,6 +449,9 @@ where
         -- Authorization only. The VM journals the artifact transactionally
         -- and drops it if a later instruction or the final freeze fails.
         .emit_artifact(_) => return ComptimeVal.TRUE,
+        -- Source policy cannot grant host authority. This elaboration
+        -- session has no registered runtime or process provider.
+        .invoke_host { request: _, result: _ } => return ComptimeVal.FALSE,
         -- Build inputs require a tracked provider. No ambient file reads.
         .read_build_input(_) => return error ComptimeErr.HostFailed,
     }

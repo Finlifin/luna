@@ -36,6 +36,8 @@ pub use meta_session.{
     PatternConstant,
     PipelineArtifact,
     Preparation,
+    ProcessRequest,
+    RuntimeInvocation,
 }
 use meta_tests;
 use object_tests;
