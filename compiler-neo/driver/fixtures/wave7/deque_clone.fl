@@ -1,9 +1,9 @@
 use std.collections.VecDeque;
 
-pub fn main() -> u32 {
+pub fn main() -> i32 {
     var deque = VecDeque<u32>.with_capacity(4usize);
     var empty = deque.clone();
-    return 1u32 while empty.pop_front().is_some();
+    return 1i32 while empty.pop_front().is_some();
 
     for i in 0u32..4u32 {
         deque.push_back(i);
@@ -14,12 +14,12 @@ pub fn main() -> u32 {
     deque.push_back(4u32);
 
     var copy = deque.clone();
-    return 2u32 while copy.len() != 4usize;
-    return 3u32 while deque.pop_back() != 4u32;
+    return 2i32 while copy.len() != 4usize;
+    return 3i32 while deque.pop_back() != 4u32;
     for expected in 1u32..5u32 {
-        let actual? = copy.pop_front() else { return 4u32; }
-        return 5u32 while actual != expected;
+        let actual? = copy.pop_front() else { return 4i32; }
+        return 5i32 while actual != expected;
     }
-    return 6u32 while copy.pop_back().is_some() or deque.len() != 3usize;
-    0u32
+    return 6i32 while copy.pop_back().is_some() or deque.len() != 3usize;
+    0i32
 }
