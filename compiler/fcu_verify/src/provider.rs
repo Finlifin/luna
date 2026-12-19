@@ -1000,6 +1000,275 @@ fn type_has_interior_mutability_env(
     }
 }
 
+/// Issue #0413 & #0423: returns `true` iff values of type `ty` are statically proven to carry
+/// zero external memory/storage dependencies (`value'reach == empty_view()`).
+///
+/// Covers concrete non-borrowing scalars, plain function pointers, tuples/records/arrays/optionals/
+/// error-results/non-capturing closures over non-carrying types, and concrete `struct`/`enum`/`union`/
+/// `newtype` nominals (with no `quote` runtime parameters) whose fields and variant payloads are
+/// all recursively non-carrying. Fails closed (`false`) on pointers, `str`, `MemoryView`, opaque or
+/// recursive nominals, nominals with `quote` runtime parameters, trait objects, abstract type/closure
+/// variables, and unknown normal forms.
+pub(crate) fn type_is_proven_noncarrying(fcu: &Fcu, ty: semantic_pool::TypeRef) -> bool {
+    if !ty.env.is_empty() {
+        return false;
+    }
+    let mut visiting = SmallVec::<[DeclId; 8]>::new();
+    type_is_proven_noncarrying_env(fcu, ty.core, None, &mut visiting, 0)
+}
+
+fn error_row_term_is_proven_noncarrying_env(
+    fcu: &Fcu,
+    errors: TermId,
+    env: Option<&BoundEnv<'_>>,
+    visiting: &mut SmallVec<[DeclId; 8]>,
+    depth: u32,
+) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let (errors, env) = resolve_bound_in_env(fcu, errors, env);
+    match fcu.pool.view(errors) {
+        TermData::ValTuple(elems) | TermData::Tuple(elems) => elems
+            .iter()
+            .all(|&e| type_is_proven_noncarrying_env(fcu, e, env, visiting, depth + 1)),
+        TermData::ValListConcat { parts, .. } => parts
+            .iter()
+            .all(|&p| error_row_term_is_proven_noncarrying_env(fcu, p, env, visiting, depth + 1)),
+        TermData::ValNominal {
+            variant: None,
+            fields,
+            ..
+        } => fields
+            .iter()
+            .all(|&e| type_is_proven_noncarrying_env(fcu, e, env, visiting, depth + 1)),
+        _ => false,
+    }
+}
+
+fn type_is_proven_noncarrying_env(
+    fcu: &Fcu,
+    ty: TermId,
+    env: Option<&BoundEnv<'_>>,
+    visiting: &mut SmallVec<[DeclId; 8]>,
+    depth: u32,
+) -> bool {
+    if depth > 16 || ty == TermId::ANY_TYPE {
+        return false;
+    }
+    let (ty, env) = resolve_bound_in_env(fcu, ty, env);
+    match fcu.pool.view(ty) {
+        TermData::Primitive(p) => matches!(
+            p,
+            Primitive::Bool
+                | Primitive::Char
+                | Primitive::Integer
+                | Primitive::Float
+                | Primitive::Unit
+                | Primitive::Void
+                | Primitive::Never
+                | Primitive::Symbol
+                | Primitive::I8
+                | Primitive::I16
+                | Primitive::I32
+                | Primitive::I64
+                | Primitive::I128
+                | Primitive::Isize
+                | Primitive::U8
+                | Primitive::U16
+                | Primitive::U32
+                | Primitive::U64
+                | Primitive::U128
+                | Primitive::Usize
+                | Primitive::F16
+                | Primitive::Bf16
+                | Primitive::F32
+                | Primitive::F64
+                | Primitive::BitVec(_)
+                | Primitive::SizedInt { .. }
+        ),
+        TermData::Function { .. }
+        | TermData::PureFunction(_)
+        | TermData::UnsafeFunction(_)
+        | TermData::ComptimeFunction(_)
+        | TermData::AbiFunction { .. }
+        | TermData::NormalFormFunction { .. } => true,
+        TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::RefinedCallback { base: inner, .. } => {
+            type_is_proven_noncarrying_env(fcu, inner, env, visiting, depth + 1)
+        }
+        TermData::TypeCore { holes, body } => {
+            holes.is_empty() && type_is_proven_noncarrying_env(fcu, body, env, visiting, depth + 1)
+        }
+        TermData::Tuple(elems) | TermData::ClosureContextValue(elems) => elems
+            .iter()
+            .all(|&e| type_is_proven_noncarrying_env(fcu, e, env, visiting, depth + 1)),
+        TermData::Record(fields) => fields
+            .iter()
+            .all(|&(_, fty)| type_is_proven_noncarrying_env(fcu, fty, env, visiting, depth + 1)),
+        TermData::ErrorResult { errors, result } => {
+            type_is_proven_noncarrying_env(fcu, result, env, visiting, depth + 1)
+                && errors
+                    .iter()
+                    .all(|&e| type_is_proven_noncarrying_env(fcu, e, env, visiting, depth + 1))
+        }
+        TermData::DeferredErrorResult { errors, result } => {
+            type_is_proven_noncarrying_env(fcu, result, env, visiting, depth + 1)
+                && error_row_term_is_proven_noncarrying_env(fcu, errors, env, visiting, depth + 1)
+        }
+        TermData::Closure { environment, .. } => environment
+            .iter()
+            .all(|&e| type_is_proven_noncarrying_env(fcu, e, env, visiting, depth + 1)),
+        TermData::ContextualClosure { signature, context } => {
+            let (sig_res, _) = resolve_bound_in_env(fcu, signature, env);
+            let is_fn_sig = matches!(
+                fcu.pool.view(sig_res),
+                TermData::Function { .. }
+                    | TermData::PureFunction(_)
+                    | TermData::UnsafeFunction(_)
+                    | TermData::ComptimeFunction(_)
+                    | TermData::AbiFunction { .. }
+                    | TermData::NormalFormFunction { .. }
+                    | TermData::RefinedCallback { .. }
+            );
+            if !is_fn_sig {
+                return false;
+            }
+            let (ctx_res, ctx_env) = resolve_bound_in_env(fcu, context, env);
+            match fcu.pool.view(ctx_res) {
+                TermData::Primitive(Primitive::Unit) => true,
+                TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => elems
+                    .iter()
+                    .all(|&e| type_is_proven_noncarrying_env(fcu, e, ctx_env, visiting, depth + 1)),
+                _ => false,
+            }
+        }
+        TermData::NormalForm { head, args, .. } => {
+            if fcu.protocols.array_nf_decl == Some(head) {
+                let &[elem, count] = args.as_slice() else {
+                    return false;
+                };
+                let (count, _) = resolve_bound_in_env(fcu, count, env);
+                if matches!(
+                    semantic_pool::layout::extract_array_nf(&fcu.pool, &[elem, count]),
+                    Some((_, 0))
+                ) {
+                    return true;
+                }
+                type_is_proven_noncarrying_env(fcu, elem, env, visiting, depth + 1)
+            } else if fcu.protocols.tuple_nf_decl == Some(head) {
+                let resolved;
+                let (targs, tenv) = if let &[arg] = args.as_slice() {
+                    let (arg, outer) = resolve_bound_in_env(fcu, arg, env);
+                    resolved = [arg];
+                    (resolved.as_slice(), outer)
+                } else {
+                    (args.as_slice(), env)
+                };
+                if let &[arg] = targs
+                    && let TermData::ValTuple(items) = fcu.pool.view(arg)
+                {
+                    return items.iter().all(|&e| {
+                        type_is_proven_noncarrying_env(fcu, e, tenv, visiting, depth + 1)
+                    });
+                }
+                let Some(fields) = semantic_pool::layout::tuple_storage_fields(
+                    &mut PublishedLayoutWorld(fcu),
+                    targs,
+                ) else {
+                    return false;
+                };
+                fields
+                    .iter()
+                    .all(|&e| type_is_proven_noncarrying_env(fcu, e, tenv, visiting, depth + 1))
+            } else {
+                false
+            }
+        }
+        TermData::Nominal { decl, args } => {
+            if visiting.contains(&decl) {
+                return false;
+            }
+            let Some(nh) = fcu.decls.nominals.get(decl.0) else {
+                return false;
+            };
+            if fcu_tyres::decode_param_decls(&fcu.pool, nh.type_params)
+                .iter()
+                .any(|p| p.sort == fcu::Sort::Runtime)
+            {
+                return false;
+            }
+            let child_env = if args.is_empty() {
+                None
+            } else {
+                Some(BoundEnv {
+                    args: &args,
+                    parent: env,
+                })
+            };
+            visiting.push(decl);
+            let ok = match nh.kind {
+                DeclKind::Struct
+                | DeclKind::SyntheticStruct
+                | DeclKind::Newtype
+                | DeclKind::Union => {
+                    let words = fcu.pool.extra_slice(nh.fields);
+                    words.len() % 2 == 0
+                        && words.chunks_exact(2).all(|pair| {
+                            type_is_proven_noncarrying_env(
+                                fcu,
+                                TermId(pair[1]),
+                                child_env.as_ref(),
+                                visiting,
+                                depth + 1,
+                            )
+                        })
+                }
+                DeclKind::Enum | DeclKind::SyntheticEnum => {
+                    let words = fcu.pool.extra_slice(nh.variants);
+                    let mut all_ok = !words.is_empty();
+                    if all_ok {
+                        let count = words[0] as usize;
+                        let mut cursor = 1usize;
+                        'variants: for _ in 0..count {
+                            if cursor + 3 > words.len() {
+                                all_ok = false;
+                                break;
+                            }
+                            let field_count = words[cursor + 2] as usize;
+                            cursor += 3;
+                            for _ in 0..field_count {
+                                if cursor + 2 > words.len() {
+                                    all_ok = false;
+                                    break 'variants;
+                                }
+                                let fty = TermId(words[cursor + 1]);
+                                cursor += 2;
+                                if !type_is_proven_noncarrying_env(
+                                    fcu,
+                                    fty,
+                                    child_env.as_ref(),
+                                    visiting,
+                                    depth + 1,
+                                ) {
+                                    all_ok = false;
+                                    break 'variants;
+                                }
+                            }
+                        }
+                    }
+                    all_ok
+                }
+                _ => false,
+            };
+            visiting.pop();
+            ok
+        }
+        _ => false,
+    }
+}
+
 /// Extract the unwrapped value return type from a function signature `TermId`.
 pub(crate) fn inspect_fn_signature_return_ty(fcu: &Fcu, mut sig: TermId) -> Option<TermId> {
     loop {

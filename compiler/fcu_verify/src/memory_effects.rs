@@ -6505,10 +6505,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
             // ── Spec-layer Memory Operations & Disjointness ─────────────────
             ExprView::MemSpecUnary { op, operand } => match op {
-                MemSpecUnaryOp::CellView
-                | MemSpecUnaryOp::StrView
-                | MemSpecUnaryOp::AddrPtr
-                | MemSpecUnaryOp::ReachView => self.eval_expr(state, operand),
+                MemSpecUnaryOp::CellView | MemSpecUnaryOp::StrView | MemSpecUnaryOp::AddrPtr => {
+                    self.eval_expr(state, operand)
+                }
+                MemSpecUnaryOp::ReachView => {
+                    let deps = self.eval_expr(state, operand);
+                    if self.is_proven_empty_carried_operand(expr, true) {
+                        DepSet::new()
+                    } else {
+                        deps
+                    }
+                }
                 MemSpecUnaryOp::CallOutcomes | MemSpecUnaryOp::CallView => DepSet::new(),
             },
 
@@ -13384,26 +13391,28 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             )
         });
 
+        // Issue 0178, #0413 & #0423: if either operand of `separated(a, b)` is a `value'reach` /
+        // `carried_view(value)` whose value is statically proven to carry zero external storage
+        // dependencies (e.g. scalars, plain records/enums without pointers or runtime envs,
+        // non-capturing functions/closures), its carried view is `empty_view()` and is disjoint
+        // from every view regardless of where the by-value argument was copied from.
+        let left_empty_carried = arg_pair.is_some_and(|(ae, _)| {
+            self.is_proven_empty_carried_operand(ae, call_ctx.is_some_and(|c| c.carried_a))
+        });
+        let right_empty_carried = arg_pair.is_some_and(|(_, be)| {
+            self.is_proven_empty_carried_operand(be, call_ctx.is_some_and(|c| c.carried_b))
+        });
+        if left_empty_carried || right_empty_carried {
+            return;
+        }
+
         let left = self.address_origins(state, left, arg_pair.map(|(l, _)| l));
         let right = self.address_origins(state, right, arg_pair.map(|(_, r)| r));
         let (left, right) = (left.as_slice(), right.as_slice());
 
-        // Issue 0178 & #0413: `requires separated(a, b)` is a positive must-prove obligation
-        // (relied upon for LLVM `noalias`). Empty provenance cannot prove disjointness UNLESS
-        // the empty operand is a `carried_view(...)` whose actual value has a provably
-        // non-carrying scalar type (empty carried dependencies).
+        // Issue 0178: `requires separated(a, b)` is a positive must-prove obligation (relied upon
+        // for LLVM `noalias`). Unknown/empty provenance for a non-empty-carried operand fails closed.
         if left.is_empty() || right.is_empty() {
-            let left_empty_carried = left.is_empty()
-                && arg_pair.is_some_and(|(ae, _)| {
-                    self.is_proven_empty_carried_operand(ae, call_ctx.is_some_and(|c| c.carried_a))
-                });
-            let right_empty_carried = right.is_empty()
-                && arg_pair.is_some_and(|(_, be)| {
-                    self.is_proven_empty_carried_operand(be, call_ctx.is_some_and(|c| c.carried_b))
-                });
-            if left_empty_carried || right_empty_carried {
-                return;
-            }
             if self.try_mark_reported(diag_code::SEPARATED_UNPROVEN, expr, u32::MAX) {
                 let msg = if let Some((ref cname, ref ca, ref cb)) = callee_info {
                     format!(
@@ -15937,7 +15946,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         if expr.is_none() || expr.index() >= self.body.node_count() {
             return false;
         }
-        let target = match self.body.expr_view(expr) {
+        let mut target = match self.body.expr_view(expr) {
             ExprView::MemSpecUnary {
                 op: MemSpecUnaryOp::ReachView,
                 operand,
@@ -15955,11 +15964,42 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             _ if is_carried_formal => expr,
             _ => return false,
         };
+        for _ in 0..16 {
+            if target.is_none() || target.index() >= self.body.node_count() {
+                return false;
+            }
+            match self.body.expr_view(target) {
+                ExprView::UnsafeScope(inner) => target = inner,
+                ExprView::Block { statements, result }
+                    if statements.is_empty() && result.is_some() =>
+                {
+                    target = result;
+                }
+                _ => break,
+            }
+        }
         if target.is_none() || target.index() >= self.body.node_count() {
             return false;
         }
         let ty = self.body.ty(target);
-        is_proven_noncarrying_scalar_type(self.pt.fcu, ty)
+        if crate::provider::type_is_proven_noncarrying(self.pt.fcu, ty) {
+            return true;
+        }
+        if let ExprView::Closure { captures, .. } = self.body.expr_view(target) {
+            return captures.iter().all(|cap| {
+                let Some(binding_meta) = self.body.locals.get(cap.binding.index()) else {
+                    return false;
+                };
+                crate::provider::type_is_proven_noncarrying(self.pt.fcu, binding_meta.ty)
+                    && cap.initializer.is_some()
+                    && cap.initializer.index() < self.body.node_count()
+                    && crate::provider::type_is_proven_noncarrying(
+                        self.pt.fcu,
+                        self.body.ty(cap.initializer),
+                    )
+            });
+        }
+        false
     }
 
     // Issue #0414: enforce inherited trait `&Self.as(Trait).view(self)` return contracts across
@@ -20702,55 +20742,4 @@ fn format_type_short_inner(fcu: &fcu::Fcu, ty: TermId, depth: u32) -> String {
             .unwrap_or_else(|| "T".to_string()),
         _ => "_".to_string(),
     }
-}
-
-/// Issue #0413: returns `true` iff `ty` is statically proven to carry zero external
-/// memory dependencies (concrete scalar primitive, bitvec, or optional/lifted wrapper
-/// thereof, with an empty runtime environment). Abstract type variables, callbacks,
-/// pointers, `str`, `MemoryView`, continuations, and opaque nominal types return `false`.
-fn is_proven_noncarrying_scalar_type(fcu: &fcu::Fcu, ty: semantic_pool::TypeRef) -> bool {
-    if !ty.env.is_empty() {
-        return false;
-    }
-    let mut cur = ty.core;
-    for _ in 0..32 {
-        match fcu.pool.view(cur) {
-            semantic_pool::TermData::Optional(inner) | semantic_pool::TermData::Lift(inner) => {
-                cur = inner;
-            }
-            semantic_pool::TermData::Primitive(p) => {
-                use semantic_pool::Primitive;
-                return matches!(
-                    p,
-                    Primitive::Bool
-                        | Primitive::Char
-                        | Primitive::Integer
-                        | Primitive::Float
-                        | Primitive::Unit
-                        | Primitive::Void
-                        | Primitive::Never
-                        | Primitive::Symbol
-                        | Primitive::I8
-                        | Primitive::I16
-                        | Primitive::I32
-                        | Primitive::I64
-                        | Primitive::I128
-                        | Primitive::U8
-                        | Primitive::U16
-                        | Primitive::U32
-                        | Primitive::U64
-                        | Primitive::U128
-                        | Primitive::Isize
-                        | Primitive::Usize
-                        | Primitive::F16
-                        | Primitive::Bf16
-                        | Primitive::F32
-                        | Primitive::F64
-                        | Primitive::BitVec(_)
-                );
-            }
-            _ => return false,
-        }
-    }
-    false
 }

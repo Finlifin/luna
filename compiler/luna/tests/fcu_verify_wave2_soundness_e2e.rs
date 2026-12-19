@@ -1876,3 +1876,192 @@ fn main() -> i32 {
         "DR-0016: mutating through pointer returned by LUT[i] must still fail E7305, got errs={errs}:\n{diags}"
     );
 }
+
+#[test]
+fn issue_0423_empty_carried_record_and_noncapturing_closure_separation() {
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let dir = TempDir::new("luna_issue_0423_empty_carried");
+
+    // Positive 1 (repro.fl + parameter forwarding + nested enum/phantom/array/tuple):
+    let good_records = r#"
+use std.collections.Vec;
+
+struct Item {
+    index: u32,
+}
+
+struct Idx where Tag {
+    raw: u32,
+}
+
+struct DefTag {}
+
+struct Meta {
+    bits: u8,
+    range: Tuple<u32, u32>,
+}
+
+enum Definition {
+    empty,
+    coded(Idx<DefTag>, ?Meta, Array<u8, 2>),
+}
+
+fn accept_item(p: *Vec<Item>, value: Item)
+where
+    requires separated(p.buffer(), value'reach),
+{}
+
+fn accept_def(p: *Vec<Definition>, value: Definition)
+where
+    requires separated(p.buffer(), value'reach),
+{}
+
+pub fn store_local(p: *Vec<Item>, n: u32) {
+    let value = Item { index: n };
+    accept_item(p, value);
+}
+
+pub fn store_param(p: *Vec<Item>, value: Item) {
+    accept_item(p, value);
+}
+
+pub fn store_def(p: *Vec<Definition>, def: Definition) {
+    accept_def(p, def);
+}
+
+fn main() -> i32 { 0 }
+"#;
+    let (errs, diags) = check_case(&dir, "good_records", good_records);
+    assert_eq!(
+        errs, 0,
+        "Issue 0423: non-carrying struct/enum/phantom/tuple/array records must satisfy separated(..., value'reach), got:\n{diags}"
+    );
+
+    // Positive 2 (closure.fl + plain fn item + let-bound non-capturing closure):
+    let good_closure = r#"
+fn accept(p: *i32, f: %c fn(i32) -> i32)
+where
+    c: Type.vars.Closure,
+    requires separated(p, f'reach),
+{}
+
+fn inc(n: i32) -> i32 { n + 1i32 }
+
+pub fn store(p: *i32) {
+    accept(p, |n: i32| n + 1i32);
+    let cb = |n: i32| n + 2i32;
+    accept(p, cb);
+    accept(p, inc);
+}
+
+fn main() -> i32 { 0 }
+"#;
+    let (errs, diags) = check_case(&dir, "good_closure", good_closure);
+    assert_eq!(
+        errs, 0,
+        "Issue 0423: non-capturing closure and plain fn must satisfy separated(p, f'reach), got:\n{diags}"
+    );
+
+    // Positive 3 (stm.fl O0 & O2 runtime -> exit 42):
+    let good_stm = r#"
+use std.sync.stm.{StmErr, TVar, Tx, atomically};
+
+pub fn main() -> i32 {
+    var cell = TVar<i32>.new(20i32);
+    let p = cell.ref;
+    atomically(
+        |tx: *Tx| -> !StmErr i32 {
+            p.modify(tx, |n: i32| n + 1i32)!;
+            tx.modify(p, |n: i32| n * 2i32)!;
+            p.read(tx)!
+        },
+    )
+}
+"#;
+    let (errs, diags) = check_case(&dir, "good_stm", good_stm);
+    assert_eq!(
+        errs, 0,
+        "Issue 0423 (stm.fl): TVar/Tx modify with non-capturing closure must pass, got:\n{diags}"
+    );
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let rc = build_and_run_case(&dir, "good_stm", good_stm, opt);
+        assert_eq!(
+            rc, 42,
+            "Issue 0423 (stm.fl) runtime ({opt:?}) expected exit 42, got {rc}"
+        );
+    }
+
+    // Negative 1 (alias.fl): closure capturing `p` MUST fail E7307.
+    let bad_alias_closure = r#"
+fn accept(p: *i32, f: %c fn(i32) -> i32)
+where
+    c: Type.vars.Closure,
+    requires separated(p, f'reach),
+{}
+
+pub fn store(p: *i32) {
+    accept(p, |n: i32| n + p.*);
+}
+
+fn main() -> i32 { 0 }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_alias_closure", bad_alias_closure);
+    assert!(
+        errs > 0 && diags.contains("E7307"),
+        "Issue 0423 (alias.fl): capturing closure aliasing `p` must fail E7307, got errs={errs}:\n{diags}"
+    );
+
+    // Negative 2: struct carrying a pointer field MUST still fail E7307.
+    let bad_ptr_record = r#"
+use std.collections.Vec;
+
+struct Carrying {
+    ptr: *i32,
+}
+
+fn accept(p: *Vec<Carrying>, value: Carrying)
+where
+    requires separated(p.buffer(), value'reach),
+{}
+
+pub fn store(p: *Vec<Carrying>, value: Carrying) {
+    accept(p, value);
+}
+
+fn main() -> i32 { 0 }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_ptr_record", bad_ptr_record);
+    assert!(
+        errs > 0 && diags.contains("E7307"),
+        "Issue 0423: struct carrying pointer field must fail closed with E7307, got errs={errs}:\n{diags}"
+    );
+
+    // Negative 3: generic `T` and opaque closure parameter `%c fn(i32) -> i32` MUST still fail E7307.
+    let bad_opaque_generic = r#"
+fn accept(p: *i32, f: %c fn(i32) -> i32)
+where
+    c: Type.vars.Closure,
+    requires separated(p, f'reach),
+{}
+
+pub fn forward(p: *i32, f: %c fn(i32) -> i32)
+where
+    c: Type.vars.Closure,
+{
+    accept(p, f);
+}
+
+fn main() -> i32 { 0 }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_opaque_generic", bad_opaque_generic);
+    assert!(
+        errs > 0 && diags.contains("E7307"),
+        "Issue 0423: opaque closure parameter must fail closed with E7307, got errs={errs}:\n{diags}"
+    );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
