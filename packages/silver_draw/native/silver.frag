@@ -148,9 +148,12 @@ void main(){
  float d;
  if(kind==4u){
    vec2 a=s.points.xy,b=s.radii.xy,c=s.points.zw,prev=a;
-   // A round point has one distance evaluation, regardless of its radius.
-   if(all(equal(a,b)) && all(equal(a,c))){
-     d=length(p-a);
+   // A midpoint control gives an exact straight segment, including dots.
+   if(all(equal(b,(a+c)*0.5)) ||
+      (a.x==c.x && b.x==a.x && b.y>=min(a.y,c.y) && b.y<=max(a.y,c.y)) ||
+      (a.y==c.y && b.y==a.y && b.x>=min(a.x,c.x) && b.x<=max(a.x,c.x))){
+     vec2 v=c-a;
+     d=length(p-a-v*clamp(dot(p-a,v)/max(dot(v,v),1e-8),0,1));
    }else{
      d=1e30;
      for(int i=1;i<=24;i++){

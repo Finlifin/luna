@@ -146,6 +146,11 @@ impl Framebuffer {
         self.scissor.* = rect;
     }
 
+    pub fn full_scissor(*self) -> bool {
+        let sc = self.scissor.*;
+        sc.x <= 0i32 and sc.y <= 0i32 and sc.right() >= self.width.*.as(i64) and sc.bottom() >= self.height.*.as(i64)
+    }
+
     pub fn reset_scissor(*self) {
         self.scissor.* = ScissorRect { x: 0i32, y: 0i32, width: self.width.*, height: self.height.* }
     }

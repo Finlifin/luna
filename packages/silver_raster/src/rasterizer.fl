@@ -69,7 +69,20 @@ impl RasterFlags {
     }
 }
 
+-- Local coordinates make a translated material reusable. Only restore
+-- fully opaque spans; the anti-aliased corners depend on the destination.
+struct MeshTile {
+    gradient: color.MeshGradient,
+    width: u32,
+    height: u32,
+    radius: f32,
+    hdr: bool,
+    pixels: Vec<u8>,
+}
+
 pub struct RasterCanvas {
+    tiles: Vec<MeshTile>,
+    victim: usize = 0usize,
     fb: Framebuffer,
     width: u32,
     height: u32,
@@ -119,6 +132,7 @@ impl RasterCanvas {
             height: height,
             flags: RasterFlags.high_quality(),
             tone_mapping: ToneMapping.aces_filmic,
+            tiles: Vec<MeshTile>.new(),
             image_rect: Rect.zero(),
             image_bytes: Vec<u8>.new(),
             clip_stack: Vec<Rect>.new(),
@@ -311,15 +325,10 @@ impl RasterCanvas {
         }
     }
 
-    pub fn fill_rounded_rect(
-        *self,
-        rect: Rect,
-        radii: CornerRadii,
-        fill: FillStyle,
-        border_width: f32,
-        border_color: LinearColor,
-        use_squircle: bool,
-    ) {
+    pub fn fill_rounded_rect(*self, rect: Rect, radii: CornerRadii, fill: FillStyle, border_width: f32, border_color: LinearColor, use_squircle: bool)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and kill(self.tiles.buffer()) and system(),
+    {
         let expanded = Rect.new(rect.x - 1.0f32, rect.y - 1.0f32, rect.width + 2.0f32, rect.height + 2.0f32);
         let (x0, y0, x1, y1)? = self.pixel_bounds(expanded) else { return; }
 
@@ -367,15 +376,78 @@ impl RasterCanvas {
                 return;
             }
         }
+
+        -- Up to four 4 MiB surfaces per canvas. Ignore fractional positions
+        -- and unequal radii as they require different coverage at each edge.
+        var hit: ?usize = null;
+        var save: ?color.MeshGradient = null;
+        if fill is .mesh(m) do {
+            if
+                not squircle
+                    and border_width == 0.0f32
+                    and rect.width >= 16.0f32
+                    and rect.height >= 16.0f32
+                    and rect.width * rect.height <= 1048576.0f32
+                    and rect.x >= 0.0f32
+                    and rect.y >= 0.0f32
+                    and rect.x == rect.x.floor()
+                    and rect.y == rect.y.floor()
+                    and rect.width == rect.width.floor()
+                    and rect.height == rect.height.floor()
+                    and clamped_r.top_left == radius
+                    and clamped_r.top_right == radius
+                    and clamped_r.bottom_left == radius
+                    and clamped_r.bottom_right == radius
+            {
+                for i in 0usize..self.tiles.len() {
+                    let entry = self.tiles[i];
+                    if
+                        entry.gradient.* == m
+                            and entry.radius.* == radius
+                            and entry.hdr.* == f.hdr_tone_map
+                            and entry.width.* == rect.width.as(u32)
+                            and entry.height.* == rect.height.as(u32)
+                    {
+                        hit = i;
+                        break;
+                    }
+                }
+                if
+                    (hit matches null)
+                        and self.fb.full_scissor()
+                        and x0.as(f32) <= rect.x
+                        and y0.as(f32) <= rect.y
+                        and x1.as(f32) >= rect.right()
+                        and y1.as(f32) >= rect.bottom()
+                {
+                    save = m;
+                }
+            }
+        }
         let inset = f32_max(0.0f32, border_width) + 1.0f32;
         for py in y0..y1 {
             let fy = py.as(f32) + 0.5f32;
             let room = hy - f32_abs(fy - cy);
-            let margin = if room > radius + inset { inset } else { radius + inset }
+            var margin = if room > radius + inset { inset } else { radius + inset }
+            if hit is _? do {
+                if radius > inset and room >= inset and room < radius + inset {
+                    let dy = (radius - room).max(0.0f32);
+                    let inner = radius - inset;
+                    margin = radius - builtin.math.sqrt((inner * inner - dy * dy).max(0.0f32));
+                }
+            }
             let start = f32_clamp((cx - hx + margin).ceil(), x0.as(f32), x1.as(f32)).as(u32);
             let stop = f32_clamp((cx + hx - margin).floor(), x0.as(f32), x1.as(f32)).as(u32);
             var skip = false;
             if stop > start {
+                if hit is index? do {
+                    if room >= inset {
+                        let offset = ((py - rect.y.as(u32)) * rect.width.as(u32) + (start - rect.x.as(u32))).as(usize) * 4usize;
+                        let end = offset + (stop - start).as(usize) * 4usize;
+                        self.fb.write_rgba_span(start, py, self.tiles[index].pixels.as_slice().slice(offset, end).unwrap());
+                        skip = true;
+                    }
+                }
                 if solid is c? do {
                     if room >= inset {
                         if c.a == 1.0f32 {
@@ -467,6 +539,24 @@ impl RasterCanvas {
                 }
             }
         }
+        if save is m? do {
+            let width = rect.width.as(u32);
+            let height = rect.height.as(u32);
+            let byte_count = width.as(usize) * height.as(usize) * 4usize;
+            var pixels = Vec<u8>.with_capacity(byte_count);
+            let source = self.fb.rgba_bytes();
+            for y in rect.y.as(u32)..rect.bottom().as(u32) {
+                let offset = (y.as(usize) * self.width.*.as(usize) + rect.x.as(usize)) * 4usize;
+                pixels.extend_from_slice(source.slice(offset, offset + width.as(usize) * 4usize).unwrap());
+            }
+            let tile = MeshTile { gradient: m, width: width, height: height, radius: radius, hdr: f.hdr_tone_map, pixels: pixels }
+            if self.tiles.len() < 4usize {
+                self.tiles.push(tile);
+            } else {
+                self.tiles[self.victim.*].* = tile;
+                self.victim.* = (self.victim.* + 1usize) % 4usize;
+            }
+        }
     }
 
     pub fn stroke_capsule(*self, a: Vec2, b: Vec2, radius: f32, color: LinearColor) {
@@ -480,7 +570,25 @@ impl RasterCanvas {
 
         for py in y0..y1 {
             let fy = py.as(f32) + 0.5f32;
+
+            -- Fill fully covered spans of thick vertical strokes in bulk.
+            -- Keep the original SDF on both sides for fractional coverage.
+            var start = x0;
+            var stop = x0;
+            if a.x == b.x and radius >= 3.0f32 {
+                let dy = (a.y.min(b.y) - fy).max(fy - a.y.max(b.y)).max(0.0f32);
+                let inner = radius - 0.5f32;
+                if dy < inner {
+                    let reach = builtin.math.sqrt(inner * inner - dy * dy);
+                    start = f32_clamp((a.x - reach).ceil(), x0.as(f32), x1.as(f32)).as(u32);
+                    stop = f32_clamp((a.x + reach).floor(), x0.as(f32), x1.as(f32)).as(u32);
+                    if stop > start {
+                        self.fb.blend_span(start, stop, py, c);
+                    }
+                }
+            }
             for px in x0..x1 {
+                continue while px >= start and px < stop;
                 let fx = px.as(f32) + 0.5f32;
                 let d = sd_capsule(fx, fy, a.x, a.y, b.x, b.y, radius);
                 let cov = f32_clamp(0.5f32 - d, 0.0f32, 1.0f32);
@@ -493,8 +601,16 @@ impl RasterCanvas {
 
     pub fn stroke_quad_bezier(*self, a: Vec2, b: Vec2, c_pt: Vec2, stroke_width: f32, color: LinearColor) {
         let half = f32_max(0.5f32, stroke_width * 0.5f32);
-        if a.x == b.x and b.x == c_pt.x and a.y == b.y and b.y == c_pt.y {
-            self.stroke_capsule(a, a, half, color);
+
+        -- An axis-aligned control may move off the exact midpoint after
+        -- translation and scaling. The locus remains the whole segment
+        -- provided the control stays between the two endpoints.
+        if
+            (b.x == (a.x + c_pt.x) * 0.5f32 and b.y == (a.y + c_pt.y) * 0.5f32)
+                or (a.x == c_pt.x and b.x == a.x and b.y >= a.y.min(c_pt.y) and b.y <= a.y.max(c_pt.y))
+                or (a.y == c_pt.y and b.y == a.y and b.x >= a.x.min(c_pt.x) and b.x <= a.x.max(c_pt.x))
+        {
+            self.stroke_capsule(a, c_pt, half, color);
             return;
         }
         let pad = half + 2.0f32;
@@ -570,13 +686,31 @@ impl RasterCanvas {
         let dr = (b'bitvec[16..24].as(u8).as(f32) - r0) / 255.0f32;
         let dg = (b'bitvec[8..16].as(u8).as(f32) - g0) / 255.0f32;
         let db = (b'bitvec[0..8].as(u8).as(f32) - b0) / 255.0f32;
+
+        -- Within this conservative inset the rounded box is opaque and
+        -- the refraction weight is zero, even when the panel moves.
+        let falloff = (hx.min(hy) * 0.25f32).max(1.0f32);
+        let inset = corners.top_left.max(if paint.bend == 0.0f32 { 0.5f32 } else { falloff });
         for y in y0..y1 {
             let dy = y.as(f32) + 0.5f32 - rect.y - hy;
+            let straight = dy.abs() <= hy - inset;
+            let row_v = paint.y + paint.h * (0.5f32 + dy / rect.height);
+            let row = level.row(row_v);
+            let other = next.row(row_v);
             for x in x0..x1 {
                 let dx = x.as(f32) + 0.5f32 - rect.x - hx;
+                if straight and dx.abs() <= hx - inset {
+                    let u = paint.x + paint.w * (0.5f32 + dx / rect.width);
+                    var l = row.sample(bytes, u);
+                    if paint.blend > 0.0f32 {
+                        l += (other.sample(bytes, u) - l) * paint.blend;
+                    }
+                    self.fb.write_srgb(x, y, (r0 + dr * l + 0.5f32).as(u8), (g0 + dg * l + 0.5f32).as(u8), (b0 + db * l + 0.5f32).as(u8));
+                    continue;
+                }
                 let d = if radius > 0.0f32 { sd_rounded_box(dx, dy, hx, hy, corners) } else { (dx.abs() - hx).max(dy.abs() - hy) }
                 continue while d >= 0.5f32;
-                let edge = (1.0f32 + d / (hx.min(hy) * 0.25f32).max(1.0f32)).max(0.0f32).min(1.0f32);
+                let edge = (1.0f32 + d / falloff).max(0.0f32).min(1.0f32);
                 let shift = paint.bend * edge * edge;
                 let u = paint.x + paint.w * (0.5f32 + dx * (1.0f32 - shift / hx) / rect.width);
                 let v = paint.y + paint.h * (0.5f32 + dy * (1.0f32 - shift / hy) / rect.height);
@@ -599,6 +733,7 @@ impl RasterCanvas {
         -- replace the cache with stale pixels outside its damage rectangle.
         if
             flat
+                and self.fb.full_scissor()
                 and rect.width * rect.height <= 8388608.0f32
                 and x0.as(f32) == rect.x
                 and y0.as(f32) == rect.y
