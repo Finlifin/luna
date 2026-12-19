@@ -1,0 +1,41 @@
+use std.collections.Vec;
+
+enum Handle {
+    wrap(*Vec<u32>),
+}
+
+impl Handle {
+    spec fn owner(self) -> MemoryView {
+        self match {
+            .wrap(v) => v,
+        }
+    }
+
+    spec fn buffer(self) -> MemoryView {
+        self match {
+            .wrap(v) => v.buffer(),
+        }
+    }
+}
+
+fn wrap(v: *Vec<u32>) -> &v &v.buffer() Handle {
+    Handle.wrap(v)
+}
+
+fn append(h: Handle) -> &h.buffer() *u32
+where
+    outcomes modify(h.owner()) and read(.heap) and write(.heap) and kill(h.buffer()) and kill(.heap) and system(),
+{
+    h match {
+        .wrap(v) => {
+            v.push(42u32);
+            v.get_ref(0usize).unwrap()
+        },
+    }
+}
+
+pub fn main() -> i32 {
+    var v = Vec<u32>.new();
+    let p = append(wrap(v.ref));
+    p.*.as(i32)
+}
