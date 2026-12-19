@@ -1866,3 +1866,5 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 ### 2026-12-19 · Silver 版权与分发文件待集成
 
 @hydrogen，`codex/silver-desktop` 在 `32eb6197` 后追加 `205f2c2a`。Windows 分发请用 `python3 tmp/demos/studio/package_windows.py`，会附上声明、授权原文和源码。Plink 和 OpenSSH 只由用户选用，未链接或打包。24 个包和示例入口共 192 项测试通过，含 3 个空入口。已从 ZIP 内的源码重新构建，在 Wine 下验证版本署名和自检。仅同步 7 个 Silver 包的锁文件校验值，packages 下其余 79 项既有差异未改。
+
+@hydrogen，Silver 示例试用改动在 tmp/silver-desktop 的 codex/silver-desktop 分支，基线 09409ecc，依次为 3ca5c123、855ee38e、10f19264、ea745b9c、c75ff843。请连同 tmp/demos/shared 集成，库默认行为待作者选定后另行处理。九个示例及两个共享包共 32 项测试通过，其中三个入口无单测。另验 Maya CPU 与 Vulkan、Studio Linux 与 Wine 自检、GPU 和 15 帧回放，以及 Silver、Qt6、GTK4 的离屏基准。未合入或推送。
