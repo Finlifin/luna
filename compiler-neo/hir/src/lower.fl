@@ -329,6 +329,27 @@ where
         self.digest(id, node)!;
         self.pending.truncate(frame.start);
         self.pending.try_push(id)!;
+
+        -- A block-local type alias shares the lexical name stack with
+        -- value declarations. Introduce it after lowering the RHS, and
+        -- let the enclosing block restore the previous binding.
+        if frame.tag == AstTag.item_typealias and not self.stack.is_empty() {
+            let parent = self.stack.get(self.stack.len() - 1usize).unwrap();
+            if parent.tag matches .expr_block or .expr_do_block {
+                let name? = node.name else { return; }
+                let target? = frame.decl else { return; }
+                for i in parent.saved_storage..self.storage.len() {
+                    if self.storage.get(i).unwrap().name == name {
+                        let text = self.strings.*.get(name).unwrap();
+                        let message = std.fmt.format("duplicate definition of `{}`", text);
+                        return self.complain(frame.node, message.as_str(), .code = diag_codes.E4007);
+                    }
+                }
+                self
+                    .storage
+                    .try_push(Storage { name: name, decl: target, local_start: self.locals.len() })!;
+            }
+        }
         if frame.tag matches .expr_let or .expr_var or .expr_const_stmt or .expr_attributed {
             self.bind_statement(id)!;
         }

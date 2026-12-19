@@ -368,6 +368,15 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         for i in 0usize..n.children.len_usize() {
             let id = self.child(n, i)!;
+            if self.node(id).element is .item(item) do {
+                let alias = self.input.hir.*.owner(item).ok_or(ElabErr.InvalidDeclaration)!;
+                if alias.item_tag == .typealias_def {
+                    -- Force the declaration even if the body never uses it.
+                    let decl = self.input.*.decl(item.index()).ok_or(ElabErr.InvalidDeclaration)!;
+                    let _ = self.signature(decl)!;
+                    continue;
+                }
+            }
             continue while self.local_implementation(id)!;
 
             let tail = i + 1usize == n.children.len_usize() and n.flags == 0u16;

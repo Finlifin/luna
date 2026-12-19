@@ -2634,3 +2634,18 @@ test entry_guards_follow_pointer_writes_along_cfg_paths {
     let after = assemble(header, "if not b { b.ref.* = true; signal(); }", " }");
     repair(7301u16, back.as_str(), after.as_str());
 }
+
+test block_aliases_are_lexically_scoped_and_resolve_to_their_target {
+    let head =
+        "fn check_alias()->u32 { typealias Selected = bool; "
+        "if true { typealias Selected = u32; typealias Inner = Selected; let x:Inner = 1u32; } "
+        "let b:Selected = ";
+    let bad = assemble(head, "0u32", "; 42u32 }");
+    let good = assemble(head, "true", "; 42u32 }");
+    repair(2202u16, bad.as_str(), good.as_str());
+    repair(
+        4007u16,
+        "fn use_alias() { typealias Name = u32; typealias Name = bool; }",
+        "fn use_alias() { typealias Name = u32; typealias Other = bool; }",
+    );
+}
