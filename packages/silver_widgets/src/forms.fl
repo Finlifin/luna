@@ -452,11 +452,50 @@ impl EditBuffer {
         out
     }
 
+    -- Keep whole paragraphs so soft wrapping and BiDi start at the same
+    -- boundary as the document. Line breaks always occupy at least one row.
+    fn paragraph_window(*self, lo: usize, hi: usize, rows: usize) -> Tuple<usize, usize> {
+        var start = self.line_edge(lo, false);
+        var end = self.line_edge(hi, true);
+        for _ in 0usize..rows {
+            if start > 0usize {
+                start = self.line_edge(start - 1usize, false);
+            }
+            if end < self.now.text.len() {
+                end = self.line_edge(end + 1usize, true);
+            }
+            break while start == 0usize and end == self.now.text.len();
+        }
+        (start, end)
+    }
+
     pub fn field(*self, p: Palette, placeholder: str, focused: bool, width: f32, .height: f32 = 42.0f32) -> #[theme_ctx] UiNode {
-        var value = self.display(focused);
+        var value = String.new();
         var cursor = self.display_offset(self.now.cursor.*);
         var anchor = self.display_offset(self.now.anchor.*);
-        if focused and not self.preedit.is_empty() and self.kind.* != .password {
+        var offset = 0usize;
+        let composing = focused and not self.preedit.is_empty() and self.kind.* != .password;
+        if self.kind.* == .multiline {
+            let margin = (height.max(0.0f32) * 2.0f32 / p.metrics.font.as(f32).max(1.0f32)).as(usize) + 4usize;
+            let lo = if composing { cursor.min(anchor) } else { cursor }
+            let hi = if composing { cursor.max(anchor) } else { cursor }
+            let (start, end) = self.paragraph_window(lo, hi, margin);
+            offset = start;
+            if composing {
+                value.push_str(self.text().slice(start.as(u64), lo.as(u64)).unwrap());
+                value.push_str(self.preedit.as_str());
+                value.push_str(self.text().slice(hi.as(u64), end.as(u64)).unwrap());
+                anchor = lo - start;
+                cursor = anchor + self.composing_cursor.*;
+            } else {
+                value.push_str(self.text().slice(start.as(u64), end.as(u64)).unwrap());
+                anchor = anchor.min(end).saturating_sub(start);
+                cursor = cursor - start;
+            }
+        } else {
+            value = self.display(focused);
+        }
+        if composing and self.kind.* != .multiline {
             let lo = cursor.min(anchor);
             let hi = cursor.max(anchor);
             let mut_value = value.as_str();
@@ -482,7 +521,9 @@ impl EditBuffer {
                 single_line: true,
                 font_px: p.metrics.font,
             }#;
-        node.editable(cursor, anchor, focused, .placeholder = empty, .multiline = self.kind.* == .multiline).named(placeholder)
+        node
+            .editable(cursor, anchor, focused, .placeholder = empty, .multiline = self.kind.* == .multiline, .source_offset = offset)
+            .named(placeholder)
     }
 }
 
@@ -548,4 +589,25 @@ test multiline_transactions_and_preedit {
         theme_ctx() => silver_gui.Theme.silver_light(),
     }
     assert(hidden.text() == "Secret");
+}
+
+test multiline_layout_limits_visible_text_and_preserves_document_ranges {
+    var source = String.new();
+    for _ in 0usize..10000usize {
+        source.push_str("段落 abc\n");
+    }
+    var editor = EditBuffer.new(.multiline);
+    assert(editor.paste(source.as_str()));
+    assert(editor.select(0usize, source.len() - 1usize));
+    let node = editor.field(Palette.dark(), "Text", true, 320.0f32, .height = 128.0f32)# {
+        theme_ctx() => silver_gui.Theme.silver_dark(),
+    }
+    assert(node.text().len() < 1024usize and node.text().starts_with("段落 abc"));
+    assert(editor.anchor() == 0usize and editor.cursor() == source.len() - 1usize);
+    editor.set_preedit("新", 3i32);
+    let preview = editor.field(Palette.dark(), "Text", true, 320.0f32, .height = 128.0f32)# {
+        theme_ctx() => silver_gui.Theme.silver_dark(),
+    }
+    assert(preview.text() == "新\n");
+    assert(editor.text() == source.as_str());
 }

@@ -287,6 +287,33 @@ fn open_handle(api: *Native, title: str, width: u32, height: u32, decoration: Wi
     }
 }
 
+-- Bound both the UTF-8 copy and the offset conversion before entering C.
+fn ime_window(value: str, cursor: usize) -> Tuple<usize, usize> {
+    let n = value.byte_length().as(usize);
+    let caret = cursor.min(n);
+    var start = caret.saturating_sub(2000usize);
+    while start < caret and not value.is_char_boundary(start.as(u64)) {
+        start += 1usize;
+    }
+    var end = start + (n - start).min(4000usize);
+    while end > start and not value.is_char_boundary(end.as(u64)) {
+        end -= 1usize;
+    }
+    (start, end)
+}
+
+test ime_window_is_bounded_at_character_boundaries {
+    var text = String.new();
+    for _ in 0usize..2000usize {
+        text.push_str("字");
+    }
+    let (start, end) = ime_window(text.as_str(), 3000usize);
+    assert(start == 1002usize and end == 5001usize);
+    assert(text.as_str().slice(start.as(u64), end.as(u64)) matches _?);
+    let (a, b) = ime_window(text.as_str(), 6000usize);
+    assert(a == 4002usize and b == 6000usize);
+}
+
 impl DesktopWindow {
     pub fn open(title: str, width: u32, height: u32, .decoration: WindowDecoration = .system) -> !DesktopErr Self {
         -- On Linux the dynamic loader resolves $ORIGIN against the executable.
@@ -497,19 +524,16 @@ impl DesktopWindow {
     pub fn surrounding(*self, value: str, cursor: usize, anchor: usize, .password: bool = false) {
         let api = self.lib;
         let h = self.handle.*;
+        let (lo, hi) = if password { (0usize, 0usize) } else { ime_window(value, cursor) }
+        let slice? = value.slice(lo.as(u64), hi.as(u64)) else { return; }
+        let pos = cursor.min(hi).saturating_sub(lo);
+        let other = if anchor >= lo and anchor <= hi { anchor - lo } else { pos }
         let _ =
             with_cstr(
-                if password { "" } else { value },
+                slice,
                 |p|
                     unsafe {
-                        api
-                            .sw_surrounding(
-                                h,
-                                p.addr(),
-                                password.select(0u32, cursor.as(u32)),
-                                password.select(0u32, anchor.as(u32)),
-                                password.select(1i32, 0i32),
-                            );
+                        api.sw_surrounding(h, p.addr(), pos.as(u32), other.as(u32), password.select(1i32, 0i32));
                     },
             );
     }

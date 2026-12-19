@@ -150,6 +150,7 @@ pub trait Animator {
 
 -- Indices refer to byte boundaries in the displayed string, including masked text.
 struct Editing {
+    source_offset: usize = 0usize,
     cursor: usize,
     anchor: usize,
     focused: bool,
@@ -412,10 +413,27 @@ impl UiNode {
         self.decorate().inks.push(start, end, rgb)
     }
 
-    pub fn editable(self, cursor: usize, anchor: usize, focused: bool, .placeholder: bool = false, .multiline: bool = false) -> &self Self {
+    pub fn editable(
+        self,
+        cursor: usize,
+        anchor: usize,
+        focused: bool,
+        .placeholder: bool = false,
+        .multiline: bool = false,
+        .source_offset: usize = 0usize,
+    ) -> &self Self {
         var node = self;
         node.props.single_line = not multiline;
-        node.props.editing = Editing { cursor: cursor, anchor: anchor, focused: focused, placeholder: placeholder, multiline: multiline }
+        node
+            .props
+            .editing = Editing {
+            source_offset: source_offset,
+            cursor: cursor,
+            anchor: anchor,
+            focused: focused,
+            placeholder: placeholder,
+            multiline: multiline,
+        }
         node
     }
 

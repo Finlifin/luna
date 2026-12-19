@@ -2094,7 +2094,7 @@ impl SilverApp {
         }
         let x = (point.x - rect.x - 12.0f32) * scale + self.mounted[id.index()].scroll_x.*;
         let y = if editing.multiline { (point.y - rect.y - 8.0f32) * scale + self.mounted[id.index()].scroll_y.* } else { 0.0f32 }
-        layout.hit_test_caret(x, y)
+        editing.source_offset + layout.hit_test_caret(x, y)
     }
 
     fn emit_editor(*self, id: NodeId, rect: Rect, props: UiProps, editing: dsl.Editing, slot: ?u32) -> !GuiErr void {
