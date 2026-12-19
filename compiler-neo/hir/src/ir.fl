@@ -361,6 +361,7 @@ where
     -- Source snapshots need not outlive HIR. Keep byte offsets in a
     -- cold column for line-sensitive call metadata, including CRLF.
     source_name: ?SymId = null,
+    generated_at: ?Tuple<SymId, u32> = null,
     line_starts: Vec<u32, .A = A, .allocator = allocator>,
 
     -- Candidate spellings are cold metadata for unresolved references.
@@ -439,7 +440,7 @@ where
     }
 
     pub fn source_position(*self, offset: u32) -> ?Tuple<SymId, u32> {
-        let name = self.source_name.*?;
+        let name? = self.source_name.* else { return self.generated_at.*; }
         var low = 0usize;
         var high = self.line_starts.len();
         while low < high {

@@ -228,6 +228,9 @@ impl Derivation {
             seed: combine(owner.header_hash, strategy_hash, self.ordinal),
         }
 
+        -- Synthetic spans are anchored at the derive application.
+        -- Keep one position instead of copying the file's line table.
+        instance.out.generated_at = site.source_position(origin.start);
         let key = instance.ref.fresh()!;
         var children = Vec<HirNodeId>.new();
         children.push(instance.ref.copy_node(site, self.trait_head, key, 0u32)!);
@@ -308,7 +311,7 @@ test derive_instantiation_relocates_owners_and_typed_edges {
         regression
             .build(
                 "trait Bits { fn read(value:u8) -> u8; } derive fn produce for Bits { fn "
-                "read(value:u8) -> u8 { let x = value; x'bitvec.as(u8) } } struct Key {} derive "
+                "read(value:u8) -> u8 { let x = value; x'bitvec.as(u8) } } struct Key {}\nderive "
                 "Bits.use(produce) for Key;",
                 strings.ref,
             );
@@ -342,6 +345,12 @@ test derive_instantiation_relocates_owners_and_typed_edges {
     std.panic.assert_eq(strategy_method.decl_id.raw_u32(), 101u32);
     std.panic.assert_eq(out.ref.child(instance.node, 2usize), strategy_method.node);
     std.panic.assert_eq(out.ref.diag_span(instance.node), file.ref.diag_span(selected.trait_head));
+    let generated = out.ref.diag_span(strategy_method.node).unwrap();
+    let (filename, line) = out.ref.source_position(generated.start).unwrap();
+    std.panic.assert_eq(line, 2u32);
+    let (source, number) = file.ref.source_position(generated.start).unwrap();
+    std.panic.assert_eq(filename, source);
+    std.panic.assert_eq(line, number);
     var views = 0usize;
     for i in 0usize..out.ref.node_count() {
         let node = out.ref.node(HirNodeId.new(i).unwrap()).unwrap();
