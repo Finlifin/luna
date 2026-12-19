@@ -57,7 +57,11 @@ fn projected(
             while at < step.path.len_usize() {
                 let part = body.projection(step.path, at).ok_or(VerifyErr.CfgMalformed)!;
                 return error VerifyErr.CfgMalformed while part.op == .then_op;
-                path = path.project(part.field, id)!;
+                path = if part.op == .variant_op {
+                    path.payload(part.tag, part.field, id)!
+                } else {
+                    path.project(part.field, id)!
+                }
                 at += part.width();
             }
             return error VerifyErr.MemoryBudgetExceeded(id) while entries.len() >= 65536usize;
@@ -436,6 +440,16 @@ test contract_match_relocates_payload_views_to_the_scrutinee {
     views(null, body.ref, root, places.ref, 0u32).unwrap();
     std.panic.assert_eq(places.len(), 2usize);
     let source = Place { root: .param, ordinal: 0u32 }
-    std.panic.assert_eq(places.get(0usize).unwrap(), source.project(0u32, root).unwrap());
-    std.panic.assert_eq(places.get(1usize).unwrap(), source.project(1u32, root).unwrap());
+    std
+        .panic
+        .assert_eq(
+            places.get(0usize).unwrap(),
+            source.project(0u32, root).unwrap().project(0u32, root).unwrap(),
+        );
+    std
+        .panic
+        .assert_eq(
+            places.get(1usize).unwrap(),
+            source.project(1u32, root).unwrap().project(1u32, root).unwrap(),
+        );
 }

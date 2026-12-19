@@ -11,6 +11,7 @@ struct Node {
     op: RawPatOp,
     local: ?LocalIdx = null,
     children: usize = 0usize,
+    variant: ?u32 = null,
     first: usize = 0usize,
     direct: ?u32 = null,
 }
@@ -40,6 +41,7 @@ impl Node {
             },
 
             op == RawPatOp.variant_op => {
+                node.variant = word(body, y)!;
                 node.children = word(body, y + 1usize)!.as(usize);
                 node.first += 2usize;
             },

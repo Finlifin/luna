@@ -117,6 +117,13 @@ impl Place {
         }
     }
 
+    -- Summary paths distinguish equal field numbers in different arms.
+    -- A layout owner remains the entire enclosing enum.
+    fn payload(self, tag: u32, field: u32, id: ExprId) -> !VerifyErr Self {
+        let arm = self.project(tag, id)!;
+        arm.project(field, id)
+    }
+
     fn pointee(self, id: ExprId) -> !VerifyErr Self {
         var target = self.project(0u32, id)!;
         target.indirect += 1u32;

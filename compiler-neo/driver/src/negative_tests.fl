@@ -1350,3 +1350,14 @@ test only_a_proved_associated_result_transports_generic_elements {
     let ok = std.fmt.format("{}{}{}", prefix, generic, method);
     repair(7304u16, bad.as_str(), ok.as_str());
 }
+
+test a_match_read_must_use_the_field_declared_for_the_active_variant {
+    let common =
+        "enum Choice { first(*u32,*u32), second(*u32,*u32), } "
+        "spec fn source(c:Choice) -> MemoryView { c match { "
+        ".first(a,b) => a'refcell, .second(a,b) => b'refcell, } } "
+        "pub fn get(c:Choice) -> u32 where outcomes read(source(c)) ";
+    let ok = std.fmt.format("{}{{ c match {{ .first(a,b) => a.*, .second(a,b) => b.*, }} }}", common);
+    let bad = std.fmt.format("{}{{ c match {{ .first(a,b) => b.*, .second(a,b) => b.*, }} }}", common);
+    repair(7301u16, bad.as_str(), ok.as_str());
+}
