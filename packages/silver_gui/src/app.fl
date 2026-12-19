@@ -274,6 +274,7 @@ pure fn props_visual_eq(a: UiProps, b: UiProps) -> bool {
         and a.elevated == b.elevated
         and same_visual(a.visual, b.visual)
         and opt_u32_eq(a.motion_slot, b.motion_slot)
+        and a.backdrop == b.backdrop
         and a.overlay == b.overlay
         and a.interaction == b.interaction
         and a.editing == b.editing
@@ -973,7 +974,18 @@ impl SilverApp {
         self.keyboard_focus.* = keyboard and (self.focused.* matches _?);
     }
 
-    fn submit_scene(*self, root_id: NodeId, damage: ?Rect) -> !GuiErr FrameSubmission {
+    -- A partial repaint cannot reconstruct pixels behind an existing
+    -- translucent filter. Rebuild the source before sampling it again.
+    fn repaint_area(*self, region: ?Rect) -> ?Rect {
+        return null while self.raster.gpu.* or region matches null;
+        for i in 0usize..self.mounted.len() {
+            return null while self.mounted[i].props.backdrop.* matches _?;
+        }
+        region
+    }
+
+    fn submit_scene(*self, root_id: NodeId, requested: ?Rect) -> !GuiErr FrameSubmission {
+        let damage = self.repaint_area(requested);
         self.record_scene(root_id, damage)!;
         if self.raster.enabled.* {
             self.raster.publish(damage);
@@ -1357,7 +1369,8 @@ impl SilverApp {
         requires T :- Animator,
     {
         let plan = self.sample_frame(animator, sample_motion)!;
-        if plan is .draw(root, region) do {
+        if plan is .draw(root, requested) do {
+            let region = self.repaint_area(requested);
             self.record_scene(root, region)!;
             if not self.raster.busy.* {
                 self.raster.publish(region);
@@ -2643,6 +2656,10 @@ impl SilverApp {
                             QuadPrimitive {
                                 bounds: rect,
                                 radii: radii,
+                                backdrop: props.backdrop match {
+                                    filter? => filter.scaled(scale),
+                                    null => null,
+                                },
                                 fill: props.visual.tint match {
                                     c? => FillStyle.solid(c),
                                     null => fill,

@@ -765,6 +765,9 @@ impl DualRenderBackend {
                     if not qf.occluded {
                         let pres = stream.presentation_for_slot(q.spring_slot, next_frame);
                         let moved = pres.transform_rect(q.bounds);
+                        if q.backdrop is filter? do {
+                            self.canvas.filter_backdrop(moved, q.radii, filter, qf.use_squircle);
+                        }
                         self
                             .canvas
                             .fill_rounded_rect(

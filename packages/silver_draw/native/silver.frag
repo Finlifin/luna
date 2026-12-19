@@ -42,6 +42,22 @@ vec3 sampleVideo(vec2 uv){
  return clamp(yuv.x+rgb,0,1);
 }
 #endif
+#ifdef SILVER_GLASS
+layout(binding=6) uniform sampler2D scene;
+vec3 frosted(vec2 uv, float radius) {
+  if(radius<=0.0) return textureLod(scene,uv,0.0).rgb;
+  vec3 sum=vec3(0);
+  // Stratify a Gaussian in polar coordinates with a golden angle spiral.
+  float a=6.2831853*fract(52.982*fract(dot(gl_FragCoord.xy,vec2(0.06711056,0.00583715))));
+  vec2 dir=vec2(cos(a),sin(a));
+  for(int i=0;i<64;i++){
+    float r=sqrt(-0.5*log(1.0-(float(i)+0.5)/64.0));
+    sum+=textureLod(scene,uv+dir*r*radius/pc.surface,0.0).rgb;
+    dir=mat2(-0.73736888,0.67549029,-0.67549029,-0.73736888)*dir;
+  }
+  return sum/64.0;
+}
+#endif
 layout(location=0) flat in uint index;
 layout(location=1) in vec2 local;
 layout(location=0) out vec4 pixel;
@@ -141,5 +157,12 @@ void main(){
     ink=(flags&4u)!=0u?oklch(s.ink,s.endInk,t):mix(s.ink,s.endInk,t);
  }
  if((flags&1u)!=0u)ink=mix(s.border,ink,clamp(0.5-d-s.params.x,0,1)/alpha);
+#ifdef SILVER_GLASS
+ vec2 halfSize=max(s.box.zw*0.5,vec2(0.5));
+ float edge=clamp(1.0+d/max(min(halfSize.x,halfSize.y)*0.25,1.0),0.0,1.0);
+ vec2 shift=(p-s.box.xy-halfSize)/halfSize*(edge*edge*s.params.z);
+ vec3 bg=frosted((gl_FragCoord.xy-shift)/pc.surface,s.params.y);
+ ink=vec4(mix(bg,ink.rgb,ink.a),1.0);
+#endif
  pixel=vec4(ink.rgb,ink.a*alpha*opacity);
 }

@@ -12,6 +12,39 @@ use std.mem.AllocErr;
 use std.prelude.*;
 use wgpu_kit.{Framebuffer, LinearColor}
 
+-- Radius and edge displacement in physical pixels on the draw stream.
+pub struct BackdropFilter {
+    pub blur: f32 = 0.0f32,
+    pub refraction: f32 = 0.0f32,
+}
+
+derive Clone, Copy, Eq, Debug for BackdropFilter;
+
+impl BackdropFilter {
+    pub fn scaled(self, scale: f32) -> Self {
+        BackdropFilter { blur: (self.blur * scale).max(0.0f32).min(128.0f32), refraction: (self.refraction * scale).max(-128.0f32).min(128.0f32) }
+    }
+}
+
+fn mix_sample(a: LinearColor, b: LinearColor, t: f32) -> LinearColor {
+    LinearColor.new(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, 1.0f32)
+}
+
+-- Two separable tent passes on a reduced linear-light snapshot. Work per
+-- pixel stays bounded even for large radii. Never sample the output in place.
+fn soften(src: *Vec<LinearColor>, w: usize, h: usize, vertical: bool) -> Vec<LinearColor> {
+    var dst = Vec<LinearColor>.with_capacity(w * h);
+    for y in 0usize..h {
+        for x in 0usize..w {
+            let i = y * w + x;
+            let a = if vertical { y.saturating_sub(1usize) * w + x } else { y * w + x.saturating_sub(1usize) }
+            let b = if vertical { (y + 1usize).min(h - 1usize) * w + x } else { y * w + (x + 1usize).min(w - 1usize) }
+            dst.push(mix_sample(src[i].*, mix_sample(src[a].*, src[b].*, 0.5f32), 0.5f32));
+        }
+    }
+    dst
+}
+
 pub enum RasterErr {
     InvalidDimensions,
     OutOfMemory,
@@ -211,6 +244,62 @@ impl RasterCanvas {
                 if a > 0.002f32 {
                     self.fb.blend_pixel(px.as(i32), py.as(i32), LinearColor.new(c.r, c.g, c.b, a));
                 }
+            }
+        }
+    }
+
+    pub fn filter_backdrop(*self, rect: Rect, radii: CornerRadii, filter: BackdropFilter, squircle: bool) {
+        let (left, top, right, bottom)? = self.pixel_bounds(rect) else { return; }
+        let fx = filter.scaled(1.0f32);
+        let step = (fx.blur * 0.42f32).round().max(1.0f32);
+        let margin = fx.refraction.abs() + step * 4.0f32;
+        let x0 = ((left.as(f32) - margin) / step).floor() * step;
+        let y0 = ((top.as(f32) - margin) / step).floor() * step;
+        let w = ((right.as(f32) + margin - x0) / step).ceil().as(usize) + 2usize;
+        let h = ((bottom.as(f32) + margin - y0) / step).ceil().as(usize) + 2usize;
+        let xmax = self.width() - 1u32;
+        let ymax = self.height() - 1u32;
+        var grid = Vec<LinearColor>.with_capacity(w * h);
+        let taps = step.min(4.0f32).as(usize);
+        for y in 0usize..h {
+            for x in 0usize..w {
+                var c = LinearColor.transparent();
+                for j in 0usize..taps {
+                    for i in 0usize..taps {
+                        let dx = (i.as(f32) + 0.5f32) / taps.as(f32) - 0.5f32;
+                        let dy = (j.as(f32) + 0.5f32) / taps.as(f32) - 0.5f32;
+                        let px = (x0 + (x.as(f32) + dx) * step).round().max(0.0f32).min(xmax.as(f32)).as(u32);
+                        let py = (y0 + (y.as(f32) + dy) * step).round().max(0.0f32).min(ymax.as(f32)).as(u32);
+                        let (r, g, b, a) = self.fb.pixel_rgba(px, py);
+                        c = mix_sample(c, LinearColor.from_srgb_u8(r, g, b, a), 1.0f32 / (j * taps + i + 1usize).as(f32));
+                    }
+                }
+                grid.push(c);
+            }
+        }
+        if fx.blur > 0.0f32 {
+            for _ in 0usize..2usize {
+                let pass = soften(grid.ref, w, h, false);
+                grid = soften(pass.ref, w, h, true);
+            }
+        }
+        let hx = rect.width * 0.5f32;
+        let hy = rect.height * 0.5f32;
+        let corners = radii.clamped_to(rect.width, rect.height);
+        for y in top..bottom {
+            for x in left..right {
+                let dx = x.as(f32) + 0.5f32 - rect.x - hx;
+                let dy = y.as(f32) + 0.5f32 - rect.y - hy;
+                let d = if squircle { sd_squircle(dx, dy, hx, hy, corners.top_left, 4.0f32) } else { sd_rounded_box(dx, dy, hx, hy, corners) }
+                continue while d >= 0.5f32;
+                let edge = (1.0f32 + d / (hx.min(hy) * 0.25f32).max(1.0f32)).max(0.0f32).min(1.0f32);
+                let shift = edge * edge * fx.refraction;
+                let u = ((x.as(f32) - x0 - shift * dx / hx.max(0.5f32)) / step).max(0.0f32).min((w - 2usize).as(f32));
+                let v = ((y.as(f32) - y0 - shift * dy / hy.max(0.5f32)) / step).max(0.0f32).min((h - 2usize).as(f32));
+                let i = v.as(usize) * w + u.as(usize);
+                let a = mix_sample(grid[i].*, grid[i + 1usize].*, u - u.floor());
+                let b = mix_sample(grid[i + w].*, grid[i + w + 1usize].*, u - u.floor());
+                self.fb.blend_pixel(x.as(i32), y.as(i32), mix_sample(a, b, v - v.floor()).with_alpha((0.5f32 - d).min(1.0f32)));
             }
         }
     }

@@ -8,6 +8,7 @@ for stage in vert frag; do
   glslc --target-env=vulkan1.3 --target-spv=spv1.5 -O -mfmt=c "../../silver_draw/native/silver.$stage" -o "$out/silver.$stage.inc"
 done
 glslc --target-env=vulkan1.3 --target-spv=spv1.5 -O -mfmt=c -DSILVER_VIDEO ../../silver_draw/native/silver.frag -o "$out/silver.video.inc"
+glslc --target-env=vulkan1.3 --target-spv=spv1.5 -O -mfmt=c -DSILVER_GLASS ../../silver_draw/native/silver.frag -o "$out/silver.glass.inc"
 protocols=$(pkg-config --variable=pkgdatadir wayland-protocols)
 set --
 for path in unstable/xdg-foreign/xdg-foreign-unstable-v2 staging/xdg-dialog/xdg-dialog-v1 \

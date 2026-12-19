@@ -50,6 +50,7 @@ pub const SDF_FLAG_LINEAR_GRADIENT: u32 = 2u32;
 pub const SDF_FLAG_OKLCH_GRADIENT: u32 = 4u32;
 pub const SDF_FLAG_HDR_BLOOM: u32 = 8u32;
 pub const SDF_FLAG_TRACK1_SPRING: u32 = 16u32;
+pub const SDF_FLAG_BACKDROP: u32 = 64u32;
 pub const SDF_FLAG_COLOR_GLYPH: u32 = 32u32;
 
 {-
@@ -456,6 +457,10 @@ impl SdfInstanceBatch {
                                 SDF_KIND_QUAD
                             }
                             var flags: u32 = 0u32;
+                            let filter = q.backdrop.unwrap_or(silver_raster.BackdropFilter {}).scaled(1.0f32);
+                            if (q.backdrop matches _?) and not qf.dma_surface {
+                                flags = bit_or(flags, SDF_FLAG_BACKDROP);
+                            }
                             if qf.has_border {
                                 flags = bit_or(flags, SDF_FLAG_HAS_BORDER);
                             }
@@ -526,7 +531,7 @@ impl SdfInstanceBatch {
                                         border_color: color_to_vec4(q.border_color),
                                         clip_rect: clip,
                                         grad_pts: gp,
-                                        params: [if qf.has_border { q.border_width } else { 0.0f32 }, 0.0f32, 0.0f32, pres.opacity],
+                                        params: [if qf.has_border { q.border_width } else { 0.0f32 }, filter.blur, filter.refraction, pres.opacity],
                                         meta: [kind, flags, 0u32, 0u32],
                                     },
                                 );

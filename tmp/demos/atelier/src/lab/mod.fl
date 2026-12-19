@@ -1,0 +1,165 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use silver_gui.style.linear_rgb;
+use silver_gui.{
+    AlignItems,
+    BackdropFilter,
+    FillStyle,
+    LogicalInsets,
+    Rect,
+    Size,
+    UiChildren,
+    UiNode,
+    Vec2,
+    WideTrack,
+    button,
+    hbox,
+    label,
+    svg_button,
+    svg_image,
+    theme_ctx,
+    vbox,
+    wide_slider,
+}
+use silver_widgets.widgets.px;
+use std.prelude.*;
+
+use silver_desktop.DesktopWindow;
+use silver_gui.{Animator, BindingSet, MountableView, SilverApp, SvgIcon, Theme, Visual, WidgetEvent}
+
+mod glass;
+
+const BG: u32 = 0x151516u32;
+const PANEL: u32 = 0x212123u32;
+const INK: u32 = 0xF5F4F1u32;
+const DIM: u32 = 0xAEAEB4u32;
+const MINT: u32 = 0x97E8BAu32;
+const PEACH: u32 = 0xFFA894u32;
+
+pub struct Icons {
+    reset: SvgIcon,
+    next: SvgIcon,
+    logo: SvgIcon,
+}
+
+derive Clone, Copy for Icons;
+
+impl Icons {
+    fn load(app: *SilverApp) -> !silver_gui.GuiErr Self {
+        let reset =
+            app
+                .svg_icon(
+                    "<svg viewBox='0 0 24 24'><path d='M4 11a8 8 0 1 1 2 7M4 5v6h6' fill='none' stroke='#e1dfdb' stroke-linejoin='round' stroke-linecap='round' stroke-width='1.65'/></svg>",
+                )!;
+        let next =
+            app
+                .svg_icon(
+                    "<svg viewBox='0 0 24 24'><path d='M4 12h16m-7-7 7 7-7 7' fill='none' stroke='#ffffff' stroke-linejoin='round' stroke-linecap='round' stroke-width='1.6'/></svg>",
+                )!;
+        let logo =
+            app
+                .svg_icon(
+                    "<svg viewBox='0 0 30 30'><path d='M2 24 14 3h6L8 24Z' fill='#a6f5bf'/><path d='M12 24 22 7l4 6-7 11Z' fill='#7ac8ad'/><circle cx='25' cy='22' r='3' fill='#f8e3b2'/></svg>",
+                    .size = 30u16,
+                )!;
+        Icons { reset: reset, next: next, logo: logo }
+    }
+}
+
+fn txt(s: str, w: f32, h: f32, .size: u16 = 15u16, .color: u32 = INK, .align: f32 = 0.0f32) -> #[theme_ctx] UiNode {
+    label { s, width: px(w), height: px(h), single_line: true, font_px: size, color: linear_rgb(color), text_align: align }#
+}
+
+fn btn(tag: u32, s: str, w: f32, .h: f32 = 34.0f32, .bg: u32 = PANEL, .ink: u32 = INK, .size: u16 = 14u16) -> #[theme_ctx] UiNode {
+    button { s, tag: tag, width: px(w), height: px(h), font_px: size, padding: 0.0f32, radius: 10.0f32, color: linear_rgb(ink), bg: linear_rgb(bg) }#
+        .motion(demo_controls.press(.rail = true))
+}
+
+-- A zero-advance layer places a child in its vertical stack's coordinates.
+fn at(x: f32, y: f32, w: f32, h: f32, item: UiNode) -> &item UiNode {
+    vbox { width: px(w), height: px(h), flex_shrink: 0.0f32, margin: LogicalInsets.new(x, y, 0.0f32, -y - h), item }
+}
+
+typealias Scope = BindingSet<Lab, usize, u32>;
+
+pub struct Lab {
+    icons: Icons,
+    page: usize,
+    held: u32 = 0u32,
+    origin: Vec2,
+    sport: glass.Sport,
+}
+
+impl Lab {
+    pub fn new(icons: Icons, page: usize) -> Self {
+        Lab { icons: icons, page: page, origin: Vec2.new(0.0f32, 0.0f32), sport: glass.Sport {} }
+    }
+
+    fn bar(*self) -> #[theme_ctx] UiNode {
+        let names = ["Strike analysis"];
+        var tabs = UiChildren.new();
+        for i in 0usize..names.len() {
+            let on = self.page.* == i + 2usize;
+            tabs.push(btn(12u32 + i.as(u32), names[i].*, 124.0f32, .bg = if on { 0x313133u32 } else { BG }, .ink = if on { INK } else { DIM })#);
+        }
+        hbox {
+            width: 1040px,
+            height: 68px,
+            padding: LogicalInsets.symmetric(26.0f32, 0.0f32),
+            bg: linear_rgb(BG),
+            align_items: AlignItems.center,
+            svg_image(self.icons.logo.*),
+            hbox { width: 10px },
+            txt("Atelier", 210.0f32, 38.0f32, .size = 19u16)#,
+            hbox { width: 696px, height: 34px, gap: 6.0f32, tabs },
+            svg_button { self.icons.reset.*, "Reset this view", tag: 1u32, width: 42px, height: 38px, radius: 14.0f32, bg: linear_rgb(PANEL) }#
+                .motion(demo_controls.press()),
+        }
+    }
+
+    fn activate(*self, id: u32) {
+        if id == 1u32 {
+            self.sport.* = glass.Sport {}
+        } else if id >= 10u32 and id < 14u32 {
+            self.page.* = (id - 10u32).as(usize);
+        } else {
+            self.sport.action(id);
+        }
+    }
+}
+
+impl Animator for Lab {
+    fn sample(*self, slot: u32) -> Visual = Visual.offset(0.0f32, 0.0f32);
+}
+
+impl MountableView<usize, u32> for Lab {
+    fn compose(*self, scope: *Scope) -> #[theme_ctx] UiNode {
+        let body = self.sport.view(self.icons.*)#;
+        vbox { width: 1040px, height: 760px, bg: linear_rgb(BG), self.bar()#, body }
+    }
+
+    fn tick(*self, dt: f32) -> bool = false;
+
+    fn receive(*self, event: WidgetEvent, win: *DesktopWindow, s: *Scope) -> bool {
+        event match {
+            .press_tag(id) => self.held.* = id.unwrap_or(0u32),
+            .pointer_down(p) => self.origin.* = p,
+            .pointer_move(p) or .pointer_up(p) if self.held.* == 201u32 => {
+                self.sport.pan(p.sub(self.origin.*));
+                self.origin.* = p;
+                s.refresh();
+            },
+            .value_changed(id, v) => {
+                self.sport.adjust(id, v);
+                s.refresh();
+            },
+            .action(id) => {
+                self.activate(id);
+                s.refresh();
+            },
+            .desktop_key(.escape, _) => return false,
+            _ => {},
+        }
+        true
+    }
+}

@@ -168,7 +168,7 @@ pub use silver_layout.{
     Vec2,
     layout_style,
 }
-pub use silver_raster.{FillStyle, OklchColor}
+pub use silver_raster.{BackdropFilter, FillStyle, OklchColor}
 pub use silver_text.{GlyphAtlas, TextRope, TextShaper, TextStyle}
 pub use silver_window.{KeyCode, KeyModifiers, PlatformKind, PointerButton, WindowConfig, WindowEvent, WindowId, WindowManager, window_config}
 

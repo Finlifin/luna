@@ -1,0 +1,49 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+mod lab;
+
+use lab.{Icons, Lab}
+use silver_desktop.DesktopWindow;
+use silver_gui.{BackendKind, DesktopSession, MountedState, SilverApp, window_config}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let args = std.env.args()! {
+        _ => return 1i32,
+    }
+    var backend: ?BackendKind = null;
+    var page = 2usize;
+    var trace = false;
+    for i in 1usize..args.len() {
+        let arg = args[i].as_str();
+        if arg == "--cpu" {
+            backend = .wgpu_fallback;
+        } else if arg == "--vulkan" {
+            backend = .vulkan_native;
+        } else if arg == "--profile" {
+            trace = true;
+        } else if arg == "--glass" {
+            page = 2usize;
+        } else {
+            return 2i32;
+        }
+    }
+    let win = DesktopWindow.open("Silver Atelier", 1040u32, 760u32)! {
+        _ => return 3i32,
+    }
+    let cfg = window_config { title: "Silver Atelier", width: 1040u32, height: 760u32, target_hz: 120u32 }
+    var app = SilverApp.new_wgpu_fallback(cfg, demo_controls.theme().with_colors(demo_controls.scheme(.accent = .custom(0xAECEB7u32))))! {
+        _ => return 4i32,
+    }
+    let icons = Icons.load(app.ref)! {
+        _ => return 5i32,
+    }
+    let model = MountedState<Lab, usize, u32>.new(Lab.new(icons, page));
+    var session = DesktopSession<MountedState<Lab, usize, u32>>.new(win, app, model);
+    if backend is selected? do {
+        session.use_renderer(selected);
+    }
+    session.enable_navigation();
+    session.profile_renderer(trace);
+    session.run()
+}

@@ -172,6 +172,7 @@ pub struct WideTrack {
 derive Clone, Copy, Debug, Eq for WideTrack;
 
 pub struct UiProps {
+    backdrop: ?silver_raster.BackdropFilter = null,
     icon: ?app.SvgIcon = null,
     track: ?WideTrack = null,
     overlay: ?overlay.Policy = null,
@@ -415,6 +416,16 @@ impl UiNode {
         item.props.interaction.shortcut = command.shortcut;
         item.props.interaction.disabled = not command.enabled;
         item.props.interaction.checked = command.checked;
+        item
+    }
+
+    -- Filter earlier scene content before painting the tint and children.
+    pub fn glass(self, filter: silver_raster.BackdropFilter) -> &self Self {
+        var item = self;
+        item.props.backdrop = filter;
+        if item.props.fill matches null {
+            item.props.fill = FillStyle.solid(LinearColor.transparent());
+        }
         item
     }
 

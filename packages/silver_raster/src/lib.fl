@@ -17,5 +17,5 @@ pub mod sdf;
 mod tests;
 
 pub use color.{ColorGamut, FillStyle, OklchColor, ToneMapping, aces_filmic_channel, tone_map_linear}
-pub use rasterizer.{RasterCanvas, RasterErr, RasterFlags}
+pub use rasterizer.{BackdropFilter, RasterCanvas, RasterErr, RasterFlags}
 pub use sdf.{analytic_shadow_alpha, sd_capsule, sd_circle, sd_quad_bezier, sd_rounded_box, sd_squircle}
