@@ -2,6 +2,7 @@ use builtin.fmt.Debug;
 use mem.layout.Layout;
 use mem.slab;
 use sys;
+use verification.{read, write}
 
 {-
     Allocator errors, raw memory block metadata, Allocator protocol, and the
