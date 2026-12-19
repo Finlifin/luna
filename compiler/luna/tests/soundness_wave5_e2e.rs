@@ -506,7 +506,7 @@ pub fn main() -> i32 {
 use std.ffi.CString;
 fn make_dangling() -> *u8 {
     let cs = CString.new("hello")! { _ => builtin.control.runtime_abort() };
-    cs.as_ptr()
+    unsafe { cs.as_ptr() }
 }
 pub fn main() -> i32 {
     make_dangling().*.as(i32)

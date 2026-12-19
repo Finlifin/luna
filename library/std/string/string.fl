@@ -125,7 +125,7 @@ where
         if valid {
             return unsafe { Self.try_from_utf8_unchecked(bytes) }
         }
-        let base_ptr = bytes.as_ptr();
+        let base_ptr = unsafe { bytes.as_ptr() }
         let base_addr = bytes.as_addr();
         var out = Vec<u8, .A = A, .allocator = a>.try_with_capacity(len)!;
         var i: usize = 0usize;
@@ -479,13 +479,13 @@ where
         return 0usize while n_len == 0usize;
         let len = self.len();
         return null while n_len > len;
-        let n_ptr = needle.ptr();
+        let n_ptr = unsafe { needle.ptr() }
         let first = unsafe { n_ptr.* }
         let hay = self.bytes.as_slice();
         return find_byte(hay, first) while n_len == 1usize;
 
         let n_addr = unsafe { builtin.mem.ptr_addr(n_ptr) }
-        let base_ptr = hay.as_ptr();
+        let base_ptr = unsafe { hay.as_ptr() }
         let base_addr = hay.as_addr();
         let limit = len - n_len;
         var offset: usize = 0usize;
@@ -505,7 +505,7 @@ where
     pub fn hash_bytes(*self) -> u64 {
         let slice = self.bytes.as_slice();
         let len = slice.len();
-        let ptr = slice.as_ptr();
+        let ptr = unsafe { slice.as_ptr() }
         var state: u64 = 0xcbf29ce484222325u64;
         for i in 0usize..len {
             let byte = unsafe { ptr.read_padding(i, u8) }
@@ -525,7 +525,7 @@ where
         return self.write_to(output) while not opts.has_len and not opts.has_precision;
         let byte_len = self.len();
         let slice = self.bytes.as_slice();
-        let ptr = slice.as_ptr();
+        let ptr = unsafe { slice.as_ptr() }
         var chars: u32 = 0u32;
         var end_bytes: usize = byte_len;
         for index in 0usize..byte_len {

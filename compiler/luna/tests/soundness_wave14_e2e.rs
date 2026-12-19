@@ -438,7 +438,7 @@ fn main() -> i32 {
         error _ => true,
     };
     if not write_blocked { return 2; }
-    if r1.as_ptr().* != 42 { return 3; }
+    if r1.get() != 42 { return 3; }
 
     -- Repro 2 (w40_60): single arm local dropped exact once.
     DROPS.store(0u64, AtomicOrdering.seq_cst);

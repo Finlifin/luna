@@ -161,11 +161,11 @@ where
         self.raw_addr.*
     }
 
-    pub fn as_ptr(*self) -> &self.buffer() *T
+    pub unsafe fn as_ptr(*self) -> &self.buffer() *T
     where
         outcomes read(self),
     {
-        unsafe { builtin.mem.raw_ptr(T, self.as_addr()) }
+        builtin.mem.raw_ptr(T, self.as_addr())
     }
 
     pub fn as_slice(*self) -> &self.buffer() Slice<T>

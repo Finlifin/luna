@@ -949,7 +949,7 @@ fn main() -> i32 {
         error _ => true,
     };
     if not blocked2 { return 8; }
-    if r_main.as_ptr().* != 10 { return 9; }
+    if r_main.get() != 10 { return 9; }
 
     42
 }

@@ -378,8 +378,8 @@ impl Slice<T> where T {
         self.raw_len.*
     }
 
-    pub fn ptr(*self) -> &self.* *T {
-        unsafe { raw_ptr(T, self.as_addr()) }
+    pub unsafe fn ptr(*self) -> &self.* *T {
+        raw_ptr(T, self.as_addr())
     }
 
     pub fn is_empty(*self) -> bool {
@@ -442,14 +442,14 @@ impl Slice<T> where T {
         (left, right)
     }
 
-    pub fn as_ptr(*self) -> &self.* *T {
-        unsafe { raw_ptr(T, self.as_addr()) }
+    pub unsafe fn as_ptr(*self) -> &self.* *T {
+        raw_ptr(T, self.as_addr())
     }
 
-    pub fn as_ptr_range(*self) -> &self.* Tuple<*T, *T> {
+    pub unsafe fn as_ptr_range(*self) -> &self.* Tuple<*T, *T> {
         let base = self.as_addr();
-        let start = unsafe { raw_ptr(T, base) }
-        let end = unsafe { raw_ptr(T, slot_address(T, base, self.raw_len.*)) };
+        let start = raw_ptr(T, base);
+        let end = raw_ptr(T, slot_address(T, base, self.raw_len.*));
         (start, end)
     }
 

@@ -1602,3 +1602,127 @@ fn main() -> i32 {
         );
     });
 }
+
+/// Issues #0078, #0199, #0205: raw pointer accessors that can yield NULL,
+/// uninitialized, one-past-the-end, `.rodata`, or invariant-breaking writable
+/// pointers (`Vec.as_ptr`, `Slice.{ptr, as_ptr, as_ptr_range}`, `str.ptr`,
+/// `CowStr.ptr`, `CStr.as_ptr`, `CString.as_ptr`) must require `unsafe`.
+#[test]
+fn issue_0078_0199_0205_raw_ptr_accessors_require_unsafe() {
+    with_large_stack(|| {
+        let dir = TempCaseDir::new("raw_ptrs");
+
+        let cases: &[(&str, &str)] = &[
+            (
+                "vec_as_ptr",
+                r#"
+use std.collections.Vec;
+fn main() -> i32 { Vec<i32>.new().as_ptr().* }
+"#,
+            ),
+            (
+                "cowstr_ptr",
+                r#"
+use std.string.CowStr;
+fn main() -> i32 { CowStr.empty().ptr().*.as(i32) }
+"#,
+            ),
+            (
+                "slice_ptr",
+                r#"
+fn main() -> i32 { Slice<i32>.empty().ptr().* }
+"#,
+            ),
+            (
+                "slice_as_ptr",
+                r#"
+fn main() -> i32 { Slice<i32>.empty().as_ptr().* }
+"#,
+            ),
+            (
+                "slice_as_ptr_range",
+                r#"
+fn main() -> i32 {
+    var arr = [10i32, 20i32];
+    let (_, end_ptr) = arr.as_slice().as_ptr_range();
+    end_ptr.* = 999i32;
+    0
+}
+"#,
+            ),
+            (
+                "str_ptr",
+                r#"
+fn main() -> i32 {
+    let s: str = "hello";
+    s.ptr().* = 0xffu8;
+    0
+}
+"#,
+            ),
+            (
+                "cstring_as_ptr",
+                r#"
+use std.ffi.CString;
+fn main() -> i32 {
+    let c = CString.new("hello")! { _ => return 1, };
+    c.as_ptr().* = 0xffu8;
+    0
+}
+"#,
+            ),
+            (
+                "cstr_as_ptr",
+                r#"
+use std.ffi.CString;
+fn main() -> i32 {
+    let c = CString.new("hello")! { _ => return 1, };
+    let cs = c.as_c_str();
+    cs.as_ptr().* = 0u8;
+    0
+}
+"#,
+            ),
+        ];
+
+        for (name, src) in cases {
+            let (errs, diag) = check_case(dir.path(), name, src);
+            assert!(
+                errs > 0 && diag.contains("E2262"),
+                "case `{name}`: expected E2262, got errs={errs}:\n{diag}"
+            );
+        }
+
+        // Positive O0/O2: safe `get_ref`, `byte_at`, `str.byte`, plus explicit `unsafe` raw ptrs.
+        let ok_src = r#"
+use std.collections.Vec;
+use std.ffi.CString;
+
+fn main() -> i32 {
+    var v = Vec<i32>.new();
+    v.push(10);
+    v.push(20);
+    let first = v.get_ref(0usize) match { p? => p.*, null => 0 };
+    let s = "hello";
+    let b0 = s.byte(0u64).unwrap_or(0u8);
+    let c = CString.new("abc")! { _ => return 1, };
+    let cb = c.byte_at(1usize).unwrap_or(0u8);
+    let csb = c.as_c_str().byte_at(2usize).unwrap_or(0u8);
+    let raw_v = unsafe { v.as_ptr().* };
+    if first == 10 and raw_v == 10 and b0 == 104u8 and cb == 98u8 and csb == 99u8 {
+        0
+    } else {
+        2
+    }
+}
+"#;
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "ok_o0", ok_src, OptimizationLevel::O0),
+            "raw_ptrs ok O0",
+        );
+        assert_exit_zero(
+            &build_and_run_output(dir.path(), "ok_o2", ok_src, OptimizationLevel::O2),
+            "raw_ptrs ok O2",
+        );
+    });
+}
