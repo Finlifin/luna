@@ -2007,6 +2007,7 @@ impl<'a> UnitLowerer<'a> {
                     term
                 }
             }
+            TermData::RefinedCallback { base, .. } => self.normalize_field_types(base, depth + 1),
             TermData::ContextualClosure { context, signature } => {
                 let nc = self.normalize_field_types(context, depth + 1);
                 let ns = self.normalize_field_types(signature, depth + 1);
@@ -4554,6 +4555,7 @@ impl<'a> UnitLowerer<'a> {
                         .into_iter()
                         .any(|a| self.term_has_runtime_hole(a, depth + 1))
             }
+            TermData::RefinedCallback { base, .. } => self.term_has_runtime_hole(base, depth + 1),
             TermData::Record(fields) | TermData::ValRecord(fields) => fields
                 .into_iter()
                 .any(|(_, ft)| self.term_has_runtime_hole(ft, depth + 1)),
@@ -10514,6 +10516,9 @@ pub(crate) fn collect_runtime_hole_indices(
             for a in args {
                 collect_runtime_hole_indices(pool, a, out, depth + 1);
             }
+        }
+        TermData::RefinedCallback { base, .. } => {
+            collect_runtime_hole_indices(pool, base, out, depth + 1);
         }
         TermData::ValOptional { ty, value } => {
             collect_runtime_hole_indices(pool, ty, out, depth + 1);

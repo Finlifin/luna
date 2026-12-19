@@ -644,6 +644,20 @@ pub(crate) fn map_children(
                 )
             }
         }
+        TermData::RefinedCallback { base, guarantees } => {
+            let nb = f(base, 0);
+            if nb == base {
+                orig
+            } else {
+                pool.intern_term(
+                    tid,
+                    &TermKey::RefinedCallback {
+                        base: nb,
+                        guarantees,
+                    },
+                )
+            }
+        }
         TermData::NormalForm {
             head,
             sort,

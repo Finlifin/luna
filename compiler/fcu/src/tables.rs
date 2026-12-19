@@ -1453,6 +1453,7 @@ pub struct Protocols {
     pub index_trait: Option<DeclId>,
     pub union_view: Option<DeclId>,
     pub empty_view: Option<DeclId>,
+    pub carried_view: Option<DeclId>,
     pub as_cell_trait: Option<DeclId>,
     pub copy_trait: Option<DeclId>,
     pub clone_trait: Option<DeclId>,

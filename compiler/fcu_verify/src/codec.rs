@@ -730,6 +730,11 @@ bitflags! {
         const INDIRECT_KILL = 1 << 9;
         const INDIRECT = Self::INDIRECT_READ.bits() | Self::INDIRECT_WRITE.bits()
             | Self::INDIRECT_KILL.bits();
+        /// Callable parameter (`%c fn(...)` / `fn(...)`) whose arguments must not escape (`requires nonescaping_args(f)`).
+        const CALLABLE_NONESCAPING_ARGS = 1 << 10;
+        /// Parameter participates as `carried_view(param)` in a `requires separated(...)` clause
+        /// so a provably non-carrying scalar actual satisfies disjointness (Issue #0413).
+        const CARRIED_SEPARATED = 1 << 11;
     }
 }
 

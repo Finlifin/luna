@@ -589,7 +589,9 @@ fn can_coerce_payload_probe(
                 if src_depth < dst_depth {
                     let next_wrap = matches!(
                         elab.pool().view(inner),
-                        TermData::Optional(_) | TermData::ErrorResult { .. }
+                        TermData::Optional(_)
+                            | TermData::ErrorResult { .. }
+                            | TermData::RefinedCallback { .. }
                     );
                     if can_coerce_payload_probe(
                         elab,
@@ -600,6 +602,17 @@ fn can_coerce_payload_probe(
                     ) {
                         return true;
                     }
+                }
+            }
+            TermData::RefinedCallback { base, .. } => {
+                if can_coerce_payload_probe(
+                    elab,
+                    src,
+                    TypeRef::new(base, dst.env),
+                    false,
+                    depth + 1,
+                ) {
+                    return true;
                 }
             }
             TermData::ErrorResult { errors, result } if !errors.is_empty() => {
@@ -632,7 +645,10 @@ fn can_coerce_payload_probe(
                     }
                     TermData::DeferredErrorResult { .. } => {}
                     _ => {
-                        let next_wrap = matches!(elab.pool().view(result), TermData::Optional(_));
+                        let next_wrap = matches!(
+                            elab.pool().view(result),
+                            TermData::Optional(_) | TermData::RefinedCallback { .. }
+                        );
                         if can_coerce_payload_probe(
                             elab,
                             src,
@@ -696,7 +712,7 @@ fn has_optional_any_mismatch(fcu: &fcu::Fcu, found: TermId, expected: TermId, de
         return false;
     }
     match pool.view(expected) {
-        TermData::RefinedTrait { base, .. } => {
+        TermData::RefinedTrait { base, .. } | TermData::RefinedCallback { base, .. } => {
             return has_optional_any_mismatch(fcu, found, base, depth + 1);
         }
         TermData::Computation { result, .. } => {
@@ -852,6 +868,16 @@ pub(crate) fn coerce_to_expected_wrapper(
         return (expr, ty);
     }
     match elab.pool().view(exp.core) {
+        TermData::RefinedCallback { base, guarantees } => {
+            if can_coerce_payload(elab, ty, TypeRef::new(base, exp.env), false) {
+                if elab.pool().has_callback_guarantee(ty.core, guarantees) {
+                    return (expr, exp);
+                }
+                // Preserve a proof boundary in BodyIr without adding runtime ABI overhead.
+                let wrapped = elab.body.emit_block(&[], expr, exp, range);
+                return (wrapped, exp);
+            }
+        }
         TermData::Optional(inner) => {
             // Never wrap a concrete value into an unresolved `?Any` optional placeholder.
             if inner == TermId::ANY_TYPE {
@@ -865,7 +891,9 @@ pub(crate) fn coerce_to_expected_wrapper(
             let ty_depth = optional_nesting_depth(elab.pool(), ty.core);
             let allow_inner_wrap = matches!(
                 elab.pool().view(inner),
-                TermData::Optional(_) | TermData::ErrorResult { .. }
+                TermData::Optional(_)
+                    | TermData::ErrorResult { .. }
+                    | TermData::RefinedCallback { .. }
             );
             if ty_depth < exp_depth
                 && can_coerce_payload(elab, ty, TypeRef::new(inner, exp.env), allow_inner_wrap)
@@ -923,7 +951,10 @@ pub(crate) fn coerce_to_expected_wrapper(
                 TermData::DeferredErrorResult { .. } => {}
                 _ => {
                     let inner_wraps = result != ty.core
-                        && matches!(elab.pool().view(result), TermData::Optional(_));
+                        && matches!(
+                            elab.pool().view(result),
+                            TermData::Optional(_) | TermData::RefinedCallback { .. }
+                        );
                     if can_coerce_payload(elab, ty, TypeRef::new(result, exp.env), inner_wraps) {
                         let inner_e = if inner_wraps {
                             coerce_to_expected_wrapper(
@@ -980,7 +1011,18 @@ pub fn elaborate_expr(
     elab.expr_depth += 1;
     // Patterns in a guard or embedded expression have their own bindings.
     let enclosing_alternatives = elab.or_pat_bindings.take();
-    let res = elaborate_expr_guarded(exec, elab, file, expr_id, expected);
+    let inner_expected = expected.map(|exp| {
+        let unwrapped = unwrap_computation(elab.pool(), exp);
+        if matches!(
+            elab.pool().view(unwrapped.core),
+            TermData::RefinedCallback { .. }
+        ) {
+            TypeRef::new(elab.pool().callback_base(unwrapped.core), unwrapped.env)
+        } else {
+            exp
+        }
+    });
+    let res = elaborate_expr_guarded(exec, elab, file, expr_id, inner_expected);
     elab.or_pat_bindings = enclosing_alternatives;
     elab.expr_depth -= 1;
     // Specification expressions still owe AsCell at a view boundary.
@@ -7199,7 +7241,8 @@ fn extract_effect_op_sig(
             | TermData::UnsafeFunction(inner)
             | TermData::ComptimeFunction(inner)
             | TermData::AbiFunction { inner, .. }
-            | TermData::NormalFormFunction { inner, .. } => cur = inner,
+            | TermData::NormalFormFunction { inner, .. }
+            | TermData::RefinedCallback { base: inner, .. } => cur = inner,
             _ => break,
         }
     }
@@ -7275,7 +7318,8 @@ fn effect_op_abi(
             | TermData::UnsafeFunction(inner)
             | TermData::ComptimeFunction(inner)
             | TermData::AbiFunction { inner, .. }
-            | TermData::NormalFormFunction { inner, .. } => cur = inner,
+            | TermData::NormalFormFunction { inner, .. }
+            | TermData::RefinedCallback { base: inner, .. } => cur = inner,
             _ => break,
         }
     }
@@ -14108,15 +14152,15 @@ fn elaborate_call_expr(
 
     // 3. Indirect / closure / function-value call.
     let (callee_e, callee_ty) = elaborate_expr(exec, elab, file, callee_id, None)?;
-    let (callee_is_abi_variadic, callee_unwrapped_for_safety) =
-        match elab.pool().view(callee_ty.core) {
-            TermData::AbiFunction {
-                variadic, inner, ..
-            } => (variadic, inner),
-            _ => (false, callee_ty.core),
-        };
+    let callee_base = elab.pool().callback_base(callee_ty.core);
+    let (callee_is_abi_variadic, callee_unwrapped_for_safety) = match elab.pool().view(callee_base) {
+        TermData::AbiFunction {
+            variadic, inner, ..
+        } => (variadic, inner),
+        _ => (false, callee_base),
+    };
     if !elab.undo.in_speculative_probe() {
-        let callee_view = elab.pool().view(callee_ty.core);
+        let callee_view = elab.pool().view(callee_base);
         if matches!(
             elab.pool().view(callee_unwrapped_for_safety),
             TermData::UnsafeFunction(_)
@@ -14157,7 +14201,7 @@ fn elaborate_call_expr(
         }
     }
     let callee_is_explicit_fn = matches!(
-        elab.pool().view(callee_ty.core),
+        elab.pool().view(callee_base),
         TermData::Function { .. }
             | TermData::PureFunction(_)
             | TermData::UnsafeFunction(_)
@@ -14165,7 +14209,7 @@ fn elaborate_call_expr(
             | TermData::Closure { .. }
             | TermData::ContextualClosure { .. }
     );
-    let (param_tys, ret_ty) = extract_callable_sig(elab.pool(), callee_ty.core);
+    let (param_tys, ret_ty) = extract_callable_sig(elab.pool(), callee_base);
     let caller_is_runtime_indirect = !elab.modal.contains(UnitModalFlags::IN_COMPTIME)
         && !elab.modal.contains(UnitModalFlags::IN_SPEC)
         && !matches!(
@@ -15669,7 +15713,8 @@ fn finish_decl_call_with_positionals(
         // For callable parameters (closures), prioritize waiting on the closure's INPUT
         // parameter types (`T` in `fn(T) -> U`) rather than its return type `U` (which the
         // closure itself produces!).
-        let check_terms: SmallVec<[TermId; 4]> = match elab.pool().view(pt_dep) {
+        let check_terms: SmallVec<[TermId; 4]> =
+            match elab.pool().view(elab.pool().callback_base(pt_dep)) {
             TermData::ContextualClosure { signature, .. } | TermData::Closure { signature, .. } => {
                 let (fn_params, _) = extract_callable_sig(elab.pool(), signature);
                 if fn_params.is_empty() {
@@ -17701,6 +17746,9 @@ fn finish_decl_call_with_positionals(
                 }
                 TermData::ContextualClosure { signature, .. } => {
                     term_uses_bound_by_value(pool, signature, target_idx, depth + 1)
+                }
+                TermData::RefinedCallback { base, .. } => {
+                    term_uses_bound_by_value(pool, base, target_idx, depth + 1)
                 }
                 TermData::Tuple(elems) => elems
                     .iter()
@@ -20749,7 +20797,9 @@ fn elaborate_closure_expr(
     // Concrete closure contexts (`%{} fn(...)` / `%{a: i32} fn(...)`) must also match the
     // captured environment's arity and binding types!
     if let Some(exp_raw) = expected {
-        let exp_core = unwrap_computation(elab.pool(), exp_raw).core;
+        let exp_core = elab
+            .pool()
+            .callback_base(unwrap_computation(elab.pool(), exp_raw).core);
         match elab.pool().view(exp_core) {
             TermData::Function { .. } | TermData::PureFunction(_) | TermData::UnsafeFunction(_) => {
                 if !env_tys.is_empty() {
@@ -22962,6 +23012,7 @@ fn enforce_instantiated_capabilities(
                     | TermData::UnsafeFunction(_)
                     | TermData::Closure { .. }
                     | TermData::ContextualClosure { .. }
+                    | TermData::RefinedCallback { .. }
             )
     };
     let in_loose_or_deferred = elab.modal.contains(UnitModalFlags::IN_COMPTIME)
@@ -23055,6 +23106,9 @@ fn enforce_instantiated_capabilities(
                 is_rigid_checkable_term(pool, context, depth + 1)
                     && is_rigid_checkable_term(pool, signature, depth + 1)
             }
+            TermData::RefinedCallback { base, .. } => {
+                is_rigid_checkable_term(pool, base, depth + 1)
+            }
             _ => false,
         }
     }
@@ -23111,6 +23165,7 @@ fn enforce_instantiated_capabilities(
                 term_contains_rigid(pool, context, depth + 1)
                     || term_contains_rigid(pool, signature, depth + 1)
             }
+            TermData::RefinedCallback { base, .. } => term_contains_rigid(pool, base, depth + 1),
             _ => false,
         }
     }
@@ -23167,6 +23222,7 @@ fn enforce_instantiated_capabilities(
                 term_contains_bound(pool, context, depth + 1)
                     || term_contains_bound(pool, signature, depth + 1)
             }
+            TermData::RefinedCallback { base, .. } => term_contains_bound(pool, base, depth + 1),
             _ => false,
         }
     }
@@ -23189,6 +23245,7 @@ fn enforce_instantiated_capabilities(
                     | TermData::UnsafeFunction(_)
                     | TermData::Closure { .. }
                     | TermData::ContextualClosure { .. }
+                    | TermData::RefinedCallback { .. }
             )
     };
     let owner_rigids: SmallVec<[TermId; 8]> = elab.clause_scope.iter().map(|c| c.2).collect();
@@ -28843,6 +28900,41 @@ fn unify_expected_inner(
         elab.pool().view(found.core),
         elab.pool().view(expected.core),
     ) {
+        (
+            TermData::RefinedCallback {
+                base: b1,
+                guarantees: g1,
+            },
+            TermData::RefinedCallback {
+                base: b2,
+                guarantees: g2,
+            },
+        ) if (g1 & g2) == g2 => {
+            return unify_expected_inner(
+                elab,
+                TypeRef::new(b1, found.env),
+                TypeRef::new(b2, expected.env),
+                span,
+                allow_value_lifting,
+            );
+        }
+        (TermData::RefinedCallback { base, .. }, _)
+            if !matches!(
+                elab.pool().view(expected.core),
+                TermData::RefinedCallback { .. }
+                    | TermData::Optional(_)
+                    | TermData::ErrorResult { .. }
+                    | TermData::DeferredErrorResult { .. }
+            ) =>
+        {
+            return unify_expected_inner(
+                elab,
+                TypeRef::new(base, found.env),
+                expected,
+                span,
+                allow_value_lifting,
+            );
+        }
         (_, TermData::RefinedTrait { base, .. }) => {
             if base == TermId::ANY_TYPE {
                 return Ok(());
@@ -30310,6 +30402,9 @@ pub(crate) fn term_contains_hole(
             TermData::RefinedTrait { base, args, .. } => {
                 pending.push(base);
                 pending.extend(args);
+            }
+            TermData::RefinedCallback { base, .. } => {
+                pending.push(base);
             }
             TermData::Tuple(elems)
             | TermData::ClosureContextValue(elems)
@@ -32740,7 +32835,8 @@ fn try_extract_callable_sig(
             | TermData::UnsafeFunction(inner)
             | TermData::ComptimeFunction(inner)
             | TermData::AbiFunction { inner, .. }
-            | TermData::NormalFormFunction { inner, .. } => cur = inner,
+            | TermData::NormalFormFunction { inner, .. }
+            | TermData::RefinedCallback { base: inner, .. } => cur = inner,
             TermData::Closure { signature, .. } | TermData::ContextualClosure { signature, .. } => {
                 cur = signature
             }

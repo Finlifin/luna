@@ -983,7 +983,7 @@ impl Fcu {
     pub fn eval_builtin_type_predicate(&self, pred: &str, subject: TermId) -> Option<bool> {
         use crate::DeclKind;
         use semantic_pool::{Primitive, TermData};
-        let view = self.pool.view(subject);
+        let view = self.pool.view(self.pool.callback_base(subject));
         match view {
             TermData::Rigid { .. }
             | TermData::Bound { .. }
@@ -2315,7 +2315,7 @@ fn env_binding_eq(
 
 fn type_head_of_binding(pool: &SemanticPool, raw: EnvBinding<'_>) -> Option<TypeHeadKey> {
     let b = resolve_env_binding(pool, raw);
-    match pool.view(b.term()) {
+    match pool.view(pool.callback_base(b.term())) {
         semantic_pool::TermData::Nominal { decl, .. } => Some(TypeHeadKey::nominal(decl)),
         semantic_pool::TermData::NormalForm { head, .. } => Some(TypeHeadKey::normal_form(head)),
         semantic_pool::TermData::TraitObject { interface, .. } => {

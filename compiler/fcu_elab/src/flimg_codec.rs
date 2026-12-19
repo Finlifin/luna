@@ -44,7 +44,7 @@ use smallvec::SmallVec;
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
 /// Projected allocation reachability is part of the imported view contract.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4A34; // "FCU_FLJ4"
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4A35; // "FCU_FLJ5"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM8`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
@@ -208,6 +208,8 @@ const TTAG_SIZED_INT: u8 = 52;
 const TTAG_VAL_FLOAT16: u8 = 53;
 
 const TTAG_VAL_BFLOAT16: u8 = 54;
+
+const TTAG_REFINED_CALLBACK: u8 = 55;
 
 struct TermFlimgEncoder<'a> {
     fcu: &'a Fcu,
@@ -390,6 +392,13 @@ impl<'a> TermFlimgEncoder<'a> {
                     self.builder.term_extra.push(encoded_args.len() as u32);
                     self.builder.term_extra.extend_from_slice(&encoded_args);
                     self.push_node(TTAG_REFINED_TRAIT, off)
+                }
+                TermData::RefinedCallback { base, guarantees } => {
+                    let disk_base = self.encode_term(base, depth + 1);
+                    let off = self.builder.term_extra.len() as u32;
+                    self.builder.term_extra.push(disk_base);
+                    self.builder.term_extra.push(guarantees as u32);
+                    self.push_node(TTAG_REFINED_CALLBACK, off)
                 }
                 TermData::NormalForm { head, sort, args } => {
                     let disk_decl = self.encode_decl_ref(head);
@@ -947,6 +956,22 @@ fn decode_flimg_term_table(
                             interface,
                             args: &args,
                         },
+                    )
+                } else {
+                    TermId::ANY_TYPE
+                }
+            }
+            TTAG_REFINED_CALLBACK => {
+                let off = d as usize;
+                if off + 2 <= extra.len() {
+                    let base = decoded
+                        .get(extra[off] as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE);
+                    let guarantees = extra[off + 1] as u8;
+                    pool.intern_term(
+                        ThreadId::MAIN,
+                        &TermKey::RefinedCallback { base, guarantees },
                     )
                 } else {
                     TermId::ANY_TYPE

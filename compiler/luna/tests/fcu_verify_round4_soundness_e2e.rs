@@ -2280,3 +2280,593 @@ verified fn caller_bad() -> u32 {
         "Issue 0410 verified caller passing 0u32 must emit E7504, got:\n{diag}"
     );
 }
+
+#[test]
+fn issue_0411_returning_loop_callback_cfg_reachability() {
+    let dir = TempDir::new("luna_issue_0411");
+    let sysroot = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let fresh_cache = dir.join("cache");
+
+    // 1. Positive (exact repro): calling `f()` only inside `return f();` within a `while` loop
+    //    can never reach the loop header again, so one-shot consuming closures are valid.
+    let ok_return_in_loop = r#"struct Ticket {
+    value: i32,
+}
+
+fn consume(t: Ticket) -> i32 {
+    t.value
+}
+
+fn retry(limit: u32, f: %c fn() -> i32) -> i32 where c: Type.vars.Closure {
+    var left = limit;
+    while left > 0u32 {
+        left -= 1u32;
+        if left > 0u32 {
+            continue;
+        }
+        return f();
+    }
+    0i32
+}
+
+pub fn run(limit: u32, f: %c fn() -> i32) -> i32 where c: Type.vars.Closure {
+    retry(limit, f)
+}
+
+pub fn main() -> i32 {
+    let t = Ticket { value: 42i32 }
+    run(2u32, || consume(t))
+}
+"#;
+    let p_ok = dir.join("ok_0411_return.fl");
+    fs::write(&p_ok, ok_return_in_loop).unwrap();
+    let rep = check_path_fcu(&p_ok, &sysroot, &fresh_cache, 1).expect("0411 ok return");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0411 returning call inside while loop must pass, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    // 2. Positive: calling `f()` right before `break` also cannot reach the loop header again.
+    let ok_break_in_loop = r#"struct Ticket {
+    value: i32,
+}
+
+fn consume(t: Ticket) -> i32 {
+    t.value
+}
+
+pub fn run_break(limit: u32, f: %c fn() -> i32) -> i32 where c: Type.vars.Closure {
+    var left = limit;
+    var out = 0i32;
+    while left > 0u32 {
+        left -= 1u32;
+        if left > 0u32 {
+            continue;
+        }
+        out = f();
+        break;
+    }
+    out
+}
+
+pub fn main() -> i32 {
+    let t = Ticket { value: 42i32 }
+    run_break(2u32, || consume(t))
+}
+"#;
+    let p_break = dir.join("ok_0411_break.fl");
+    fs::write(&p_break, ok_break_in_loop).unwrap();
+    let rep = check_path_fcu(&p_break, &sysroot, &fresh_cache, 1).expect("0411 ok break");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0411 break immediately after call inside loop must pass, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    // 3. Negative: real looping call (fallthrough reaches loop header) MUST still emit E7401.
+    let bad_fallthrough = r#"struct Ticket {
+    value: i32,
+}
+
+fn consume(t: Ticket) -> i32 {
+    t.value
+}
+
+pub fn run_loop(limit: u32, f: %c fn() -> i32) -> i32 where c: Type.vars.Closure {
+    var left = limit;
+    var acc = 0i32;
+    while left > 0u32 {
+        left -= 1u32;
+        acc += f();
+    }
+    acc
+}
+
+pub fn main() -> i32 {
+    let t = Ticket { value: 42i32 }
+    run_loop(2u32, || consume(t))
+}
+"#;
+    let p_bad_fall = dir.join("bad_0411_fallthrough.fl");
+    fs::write(&p_bad_fall, bad_fallthrough).unwrap();
+    let rep = check_path_fcu(&p_bad_fall, &sysroot, &fresh_cache, 1).expect("0411 bad fallthrough");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && (diag.contains("E7401") || diag.contains("E7402")),
+        "Issue 0411 fallthrough looping call must emit E7401/E7402, got:\n{diag}"
+    );
+
+    // 4. Negative: explicit `continue` after calling `f()` reaches loop header -> E7401/E7402.
+    let bad_continue = r#"pub fn run_cont(limit: u32, f: %c fn() -> i32) -> i32 where c: Type.vars.Closure {
+    var left = limit;
+    var acc = 0i32;
+    while left > 0u32 {
+        left -= 1u32;
+        acc += f();
+        if left > 0u32 {
+            continue;
+        }
+        return acc;
+    }
+    acc
+}
+"#;
+    let p_bad_cont = dir.join("bad_0411_continue.fl");
+    fs::write(&p_bad_cont, bad_continue).unwrap();
+    let rep = check_path_fcu(&p_bad_cont, &sysroot, &fresh_cache, 1).expect("0411 bad continue");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && (diag.contains("E7401") || diag.contains("E7402")),
+        "Issue 0411 continue after call must emit E7401/E7402, got:\n{diag}"
+    );
+
+    // 5. Negative: nested loop where `break` only exits the inner loop -> outer loop can repeat!
+    let bad_nested = r#"pub fn run_nested(limit: u32, f: %c fn() -> i32) -> i32 where c: Type.vars.Closure {
+    var outer = limit;
+    var acc = 0i32;
+    while outer > 0u32 {
+        outer -= 1u32;
+        while true {
+            acc += f();
+            break;
+        }
+    }
+    acc
+}
+"#;
+    let p_bad_nested = dir.join("bad_0411_nested.fl");
+    fs::write(&p_bad_nested, bad_nested).unwrap();
+    let rep = check_path_fcu(&p_bad_nested, &sysroot, &fresh_cache, 1).expect("0411 bad nested");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && (diag.contains("E7401") || diag.contains("E7402")),
+        "Issue 0411 inner break inside outer loop must emit E7401/E7402, got:\n{diag}"
+    );
+}
+
+#[test]
+fn issue_0412_refined_callback_field_guarantees() {
+    let dir = TempDir::new("luna_issue_0412");
+    let sysroot = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let fresh_cache = dir.join("cache");
+
+    // 1. Negative (exact repro): constructing `Task` with `make: refines { repeatable(itself) }`
+    //    without `requires repeatable(f)` MUST reject with E7401.
+    let bad_repro = r#"struct Ticket {
+    value: i32,
+}
+
+pub struct Task where c: Type.vars.Closure {
+    make: refines { repeatable(itself) } (%c fn() -> i32),
+}
+
+fn consume(t: Ticket) -> i32 {
+    t.value
+}
+
+pub fn wrap(f: %c fn() -> i32) -> Task<c> where c: Type.vars.Closure {
+    Task<c> { make: f }
+}
+
+pub fn main() -> i32 {
+    let t = Ticket { value: 42i32 }
+    let task = wrap(|| consume(t));
+    task.make()
+}
+"#;
+    let p_bad = dir.join("bad_0412_repro.fl");
+    fs::write(&p_bad, bad_repro).unwrap();
+    let rep = check_path_fcu(&p_bad, &sysroot, &fresh_cache, 1).expect("0412 bad repro");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7401"),
+        "Issue 0412 unverified repeatable field construction must emit E7401, got:\n{diag}"
+    );
+
+    // 2. Negative control: adding `requires repeatable(f)` rejects `wrap(|| consume(t))` at call site.
+    let bad_caller = r#"struct Ticket {
+    value: i32,
+}
+
+pub struct Task where c: Type.vars.Closure {
+    make: refines { repeatable(itself) } (%c fn() -> i32),
+}
+
+fn consume(t: Ticket) -> i32 {
+    t.value
+}
+
+pub fn wrap(f: %c fn() -> i32) -> Task<c>
+where
+    c: Type.vars.Closure,
+    requires repeatable(f),
+{
+    Task<c> { make: f }
+}
+
+pub fn main() -> i32 {
+    let t = Ticket { value: 42i32 }
+    let task = wrap(|| consume(t));
+    task.make()
+}
+"#;
+    let p_bad_caller = dir.join("bad_0412_caller.fl");
+    fs::write(&p_bad_caller, bad_caller).unwrap();
+    let rep = check_path_fcu(&p_bad_caller, &sysroot, &fresh_cache, 1).expect("0412 bad caller");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7401"),
+        "Issue 0412 calling wrap with one-shot closure must emit E7401, got:\n{diag}"
+    );
+
+    // 3. Positive control: `requires repeatable(f)` + repeatable closure `|| 42i32` passes,
+    //    and calling `task.make()` twice through storage is accepted.
+    let ok_repeatable = r#"pub struct Task where c: Type.vars.Closure {
+    make: refines { repeatable(itself) } (%c fn() -> i32),
+}
+
+pub fn wrap(f: %c fn() -> i32) -> Task<c>
+where
+    c: Type.vars.Closure,
+    requires repeatable(f),
+{
+    Task<c> { make: f }
+}
+
+pub fn run_twice(task: Task<c>) -> i32 where c: Type.vars.Closure {
+    let a = task.make();
+    let b = task.make();
+    a + b
+}
+
+pub fn main() -> i32 {
+    let task = wrap(|| 21i32);
+    run_twice(task)
+}
+"#;
+    let p_ok = dir.join("ok_0412_repeatable.fl");
+    fs::write(&p_ok, ok_repeatable).unwrap();
+    let rep = check_path_fcu(&p_ok, &sysroot, &fresh_cache, 1).expect("0412 ok");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0412 verified repeatable callback field must pass, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    // 4. Negative: `nonescaping_args(itself)` on refined field must be proven on construction.
+    let bad_nonescaping = r#"pub struct Runner where c: Type.vars.Closure {
+    step: refines { repeatable(itself) and nonescaping_args(itself) } (%c fn(*u32) -> u32),
+}
+
+pub fn make_runner(f: %c fn(*u32) -> u32) -> Runner<c>
+where
+    c: Type.vars.Closure,
+    requires repeatable(f),
+{
+    Runner<c> { step: f }
+}
+"#;
+    let p_bad_ne = dir.join("bad_0412_nonescaping.fl");
+    fs::write(&p_bad_ne, bad_nonescaping).unwrap();
+    let rep = check_path_fcu(&p_bad_ne, &sysroot, &fresh_cache, 1).expect("0412 bad nonescaping");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7306"),
+        "Issue 0412 missing nonescaping_args proof on refined field must emit E7306, got:\n{diag}"
+    );
+
+    // 5. Positive: combined `repeatable(itself) and nonescaping_args(itself)` verified and used
+    //    with a short-lived local stack address inside a loop.
+    let ok_nonescaping = r#"pub struct Runner where c: Type.vars.Closure {
+    step: refines { repeatable(itself) and nonescaping_args(itself) } (%c fn(*u32) -> u32),
+}
+
+pub fn make_runner(f: %c fn(*u32) -> u32) -> Runner<c>
+where
+    c: Type.vars.Closure,
+    requires repeatable(f),
+    requires nonescaping_args(f),
+{
+    Runner<c> { step: f }
+}
+
+pub fn apply_local(r: Runner<c>) -> u32 where c: Type.vars.Closure {
+    var total = 0u32;
+    var i = 0u32;
+    while i < 2u32 {
+        let local = i + 20u32;
+        total += r.step(local.ref);
+        i += 1u32;
+    }
+    total
+}
+
+pub fn main() -> u32 {
+    let r = make_runner(|p: *u32| p.*);
+    apply_local(r)
+}
+"#;
+    let p_ok_ne = dir.join("ok_0412_nonescaping.fl");
+    fs::write(&p_ok_ne, ok_nonescaping).unwrap();
+    let rep = check_path_fcu(&p_ok_ne, &sysroot, &fresh_cache, 1).expect("0412 ok nonescaping");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0412 combined repeatable + nonescaping_args field must pass, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+}
+
+#[test]
+fn issue_0413_carried_view_separation_contracts() {
+    let dir = TempDir::new("luna_issue_0413");
+    let sysroot = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let fresh_cache = dir.join("cache");
+
+    // 1. Positive (exact repro): scalar `1u32` has provably empty carried external dependencies.
+    let ok_scalar = r#"pub fn pair(x: u32, p: *u32) -> u32
+where
+    requires separated(carried_view(x), p),
+{
+    x + p.*
+}
+
+pub fn main() -> u32 {
+    let y = 2u32;
+    pair(1u32, y.ref)
+}
+"#;
+    let p_ok = dir.join("ok_0413_scalar.fl");
+    fs::write(&p_ok, ok_scalar).unwrap();
+    let rep = check_path_fcu(&p_ok, &sysroot, &fresh_cache, 1).expect("0413 ok scalar");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0413 scalar carried_view separation must pass, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    // 2. Negative control: aliasing `*u32` actuals `pair(y.ref, y.ref)` MUST emit E7307.
+    let bad_alias = r#"pub fn pair(x: *u32, p: *u32) -> u32
+where
+    requires separated(carried_view(x), p),
+{
+    x.* + p.*
+}
+
+pub fn main() -> u32 {
+    let y = 2u32;
+    pair(y.ref, y.ref)
+}
+"#;
+    let p_bad_alias = dir.join("bad_0413_alias.fl");
+    fs::write(&p_bad_alias, bad_alias).unwrap();
+    let rep = check_path_fcu(&p_bad_alias, &sysroot, &fresh_cache, 1).expect("0413 bad alias");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7307"),
+        "Issue 0413 aliasing carried_view(y.ref) vs y.ref must emit E7307, got:\n{diag}"
+    );
+
+    // 3. Positive control: disjoint pointer actuals `pair(a.ref, b.ref)` pass.
+    let ok_disjoint = r#"pub fn pair(x: *u32, p: *u32) -> u32
+where
+    requires separated(carried_view(x), p),
+{
+    x.* + p.*
+}
+
+pub fn main() -> u32 {
+    let a = 1u32;
+    let b = 2u32;
+    pair(a.ref, b.ref)
+}
+"#;
+    let p_ok_disj = dir.join("ok_0413_disjoint.fl");
+    fs::write(&p_ok_disj, ok_disjoint).unwrap();
+    let rep = check_path_fcu(&p_ok_disj, &sysroot, &fresh_cache, 1).expect("0413 ok disjoint");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0413 disjoint carried_view(a.ref) vs b.ref must pass, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    // 4. Negative soundness control: unproven abstract generic `x: T` must NOT be assumed empty.
+    let bad_abstract = r#"pub fn pair(x: T, p: *u32) -> u32
+where
+    T,
+    requires separated(carried_view(x), p),
+{
+    p.*
+}
+
+pub fn caller(x: T, p: *u32) -> u32 where T {
+    pair(x, p)
+}
+"#;
+    let p_bad_abs = dir.join("bad_0413_abstract.fl");
+    fs::write(&p_bad_abs, bad_abstract).unwrap();
+    let rep = check_path_fcu(&p_bad_abs, &sysroot, &fresh_cache, 1).expect("0413 bad abstract");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7307"),
+        "Issue 0413 unproven generic T carried_view must emit E7307, got:\n{diag}"
+    );
+
+    // 5. Negative soundness control: opaque callback parameter `f: %c fn()` must NOT be assumed empty.
+    let bad_callback = r#"pub fn pair(f: %c fn() -> u32, p: *u32) -> u32
+where
+    c: Type.vars.Closure,
+    requires separated(carried_view(f), p),
+{
+    p.*
+}
+
+pub fn caller(f: %c fn() -> u32, p: *u32) -> u32 where c: Type.vars.Closure {
+    pair(f, p)
+}
+"#;
+    let p_bad_cb = dir.join("bad_0413_callback.fl");
+    fs::write(&p_bad_cb, bad_callback).unwrap();
+    let rep = check_path_fcu(&p_bad_cb, &sysroot, &fresh_cache, 1).expect("0413 bad callback");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7307"),
+        "Issue 0413 opaque callback carried_view must emit E7307, got:\n{diag}"
+    );
+}
+
+#[test]
+fn issue_0414_abstract_view_override_across_trait_bounds() {
+    let dir = TempDir::new("luna_issue_0414");
+    let sysroot = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let fresh_cache = dir.join("cache");
+
+    // 1. Negative (exact repro): `Wrapper.get` declares `T.as(Access).view(self.left)` (via local
+    //    binding `let selected = ...`) but returns `T.as(Access).alt(self.left)` (`other`).
+    let bad_repro = r#"pub trait Access {
+    spec fn view(*self) -> MemoryView {
+        empty_view()
+    }
+
+    spec fn other(*self) -> MemoryView {
+        empty_view()
+    }
+
+    fn get(*self) -> &Self.as(Access).view(self) ?*u32;
+
+    fn alt(*self) -> &Self.as(Access).other(self) ?*u32;
+}
+
+pub struct Wrapper where T :- Access {
+    left: T,
+    right: T,
+}
+
+impl Access for Wrapper<T> where T :- Access {
+    spec fn view(*self) -> MemoryView {
+        let selected = T.as(Access).view(self.left);
+        selected
+    }
+
+    spec fn other(*self) -> MemoryView {
+        T.as(Access).other(self.right)
+    }
+
+    fn get(*self) -> ?*u32 {
+        T.as(Access).alt(self.left)
+    }
+
+    fn alt(*self) -> ?*u32 {
+        T.as(Access).alt(self.right)
+    }
+}
+"#;
+    let p_bad = dir.join("bad_0414_repro.fl");
+    fs::write(&p_bad, bad_repro).unwrap();
+    let rep = check_path_fcu(&p_bad, &sysroot, &fresh_cache, 1).expect("0414 bad repro");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7304"),
+        "Issue 0414 returning alternate abstract view must emit E7304, got:\n{diag}"
+    );
+
+    // 2. Positive control: returning `T.as(Access).get(self.left)` matches `view(self.left)`.
+    let ok_repro = bad_repro.replace("T.as(Access).alt(self.left)", "T.as(Access).get(self.left)");
+    let p_ok = dir.join("ok_0414_control.fl");
+    fs::write(&p_ok, &ok_repro).unwrap();
+    let rep = check_path_fcu(&p_ok, &sysroot, &fresh_cache, 1).expect("0414 ok control");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0414 matching abstract trait view must pass, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    // 3. Negative control: sibling receiver field `self.right` instead of `self.left` MUST reject.
+    let bad_sibling =
+        bad_repro.replace("T.as(Access).alt(self.left)", "T.as(Access).get(self.right)");
+    let p_sib = dir.join("bad_0414_sibling.fl");
+    fs::write(&p_sib, &bad_sibling).unwrap();
+    let rep = check_path_fcu(&p_sib, &sysroot, &fresh_cache, 1).expect("0414 bad sibling");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7304"),
+        "Issue 0414 sibling receiver field must emit E7304, got:\n{diag}"
+    );
+
+    // 4. Negative control: overwritten local binding in `spec fn view` (`self.left` overwritten by
+    //    `self.right`) MUST NOT authorize returning `self.left`.
+    let bad_overwrite = r#"pub trait Access {
+    spec fn view(*self) -> MemoryView {
+        empty_view()
+    }
+
+    spec fn other(*self) -> MemoryView {
+        empty_view()
+    }
+
+    fn get(*self) -> &Self.as(Access).view(self) ?*u32;
+
+    fn alt(*self) -> &Self.as(Access).other(self) ?*u32;
+}
+
+pub struct Wrapper where T :- Access {
+    left: T,
+    right: T,
+}
+
+impl Access for Wrapper<T> where T :- Access {
+    spec fn view(*self) -> MemoryView {
+        var selected = T.as(Access).view(self.left);
+        selected = T.as(Access).view(self.right);
+        selected
+    }
+
+    spec fn other(*self) -> MemoryView {
+        T.as(Access).other(self.right)
+    }
+
+    fn get(*self) -> ?*u32 {
+        T.as(Access).get(self.left)
+    }
+
+    fn alt(*self) -> ?*u32 {
+        T.as(Access).alt(self.right)
+    }
+}
+"#;
+    let p_ow = dir.join("bad_0414_overwrite.fl");
+    fs::write(&p_ow, bad_overwrite).unwrap();
+    let rep = check_path_fcu(&p_ow, &sysroot, &fresh_cache, 1).expect("0414 bad overwrite");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7304"),
+        "Issue 0414 overwritten spec view binding must reject old receiver with E7304, got:\n{diag}"
+    );
+}

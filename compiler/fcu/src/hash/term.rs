@@ -439,6 +439,11 @@ fn expand_term(fcu: &Fcu, term: TermId, work: &mut Work) {
             work.push(Part::Word(args.len() as u32));
             work.extend(args.into_iter().map(Part::Term));
         }
+        TermData::RefinedCallback { base, guarantees } => {
+            work.push(Part::Byte(57));
+            work.push(Part::Term(base));
+            work.push(Part::Byte(guarantees));
+        }
         TermData::PureFunction(inner) => {
             work.push(Part::Byte(29));
             work.push(Part::Term(inner));

@@ -210,10 +210,22 @@ impl CalleeContractView {
             } else {
                 PointerParamAttrs::empty()
             };
-            let is_repeatable_param = SignatureGuarantee::decode(guarantees)
-                .any(|g| matches!(g, SignatureGuarantee::Repeatable(slot) if slot == i as u32));
+            let is_repeatable_param = fcu
+                .pool
+                .has_callback_guarantee(pty, semantic_pool::callback_guarantee::REPEATABLE)
+                || SignatureGuarantee::decode(guarantees)
+                    .any(|g| matches!(g, SignatureGuarantee::Repeatable(slot) if slot == i as u32));
             if is_repeatable_param {
                 ptr_attrs |= PointerParamAttrs::CALLABLE_MULTI;
+            }
+            let is_nonescaping_param = fcu
+                .pool
+                .has_callback_guarantee(pty, semantic_pool::callback_guarantee::NONESCAPING_ARGS)
+                || SignatureGuarantee::decode(guarantees).any(
+                    |g| matches!(g, SignatureGuarantee::NonescapingArgs(slot) if slot == i as u32),
+                );
+            if is_nonescaping_param {
+                ptr_attrs |= PointerParamAttrs::CALLABLE_NONESCAPING_ARGS;
             }
             param_contracts.push(ParamContractEntry {
                 param_index: i as u16,
@@ -255,6 +267,23 @@ impl CalleeContractView {
                         && !separated_pairs.contains(&pair)
                     {
                         separated_pairs.push(pair);
+                    }
+                }
+                SignatureGuarantee::SeparatedCarried(a, b, mask) => {
+                    if let Some(pair) = SeparatedPair::canonical(a as u16, b as u16)
+                        && !separated_pairs.contains(&pair)
+                    {
+                        separated_pairs.push(pair);
+                    }
+                    if (mask & 1) != 0
+                        && let Some(pc) = param_contracts.get_mut(a as usize)
+                    {
+                        pc.ptr_attrs |= PointerParamAttrs::CARRIED_SEPARATED;
+                    }
+                    if (mask & 2) != 0
+                        && let Some(pc) = param_contracts.get_mut(b as usize)
+                    {
+                        pc.ptr_attrs |= PointerParamAttrs::CARRIED_SEPARATED;
                     }
                 }
                 SignatureGuarantee::System => sig_declares_system = true,
@@ -469,6 +498,7 @@ fn term_contains_type_var(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
         | TermData::Lift(inner)
         | TermData::TypeCore { body: inner, .. }
         | TermData::RefinedTrait { base: inner, .. }
+        | TermData::RefinedCallback { base: inner, .. }
         | TermData::Computation { result: inner, .. } => {
             term_contains_type_var(fcu, inner, depth + 1)
         }
@@ -648,7 +678,8 @@ pub(crate) fn inspect_fn_signature_return_ty(fcu: &Fcu, mut sig: TermId) -> Opti
             | TermData::UnsafeFunction(inner)
             | TermData::ComptimeFunction(inner)
             | TermData::NormalFormFunction { inner, .. }
-            | TermData::AbiFunction { inner, .. } => sig = inner,
+            | TermData::AbiFunction { inner, .. }
+            | TermData::RefinedCallback { base: inner, .. } => sig = inner,
             TermData::Function { mut result, .. } => {
                 while let TermData::Computation { result: inner, .. } = fcu.pool.view(result) {
                     result = inner;
@@ -1058,6 +1089,7 @@ fn default_is_copy_rec(fcu: &Fcu, ty: TermId, env: Option<&BoundEnv<'_>>, depth:
     if depth > 32 {
         return false;
     }
+    let ty = fcu.pool.callback_base(ty);
     let (ty, env) = resolve_bound_in_env(fcu, ty, env);
     match fcu.pool.view(ty) {
         TermData::Primitive(Primitive::Continuation) => false,
@@ -1157,6 +1189,7 @@ fn default_is_copy_tid_rec(pt: &mut PerThread<'_>, ty: TermId, depth: u32) -> bo
         return false;
     }
     let fcu = pt.fcu;
+    let ty = fcu.pool.callback_base(ty);
     match fcu.pool.view(ty) {
         TermData::Primitive(Primitive::Continuation) => false,
         TermData::Primitive(_)
@@ -1532,6 +1565,9 @@ fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, env: Option<&BoundEnv<'_>>, dep
             // Any opaque/unelaborated non-Copy nominal defaults to requiring cleanup tracking.
             true
         }
+        TermData::RefinedCallback { base, .. } => {
+            default_needs_drop_rec(fcu, base, env, depth + 1)
+        }
         TermData::Closure { environment, .. } => environment
             .iter()
             .any(|&e| default_needs_drop_rec(fcu, e, env, depth + 1)),
@@ -1664,7 +1700,9 @@ pub(crate) fn cleanup_summary_types(pt: &PerThread<'_>, root: TermId) -> Option<
                 environment: items, ..
             } => items.into_iter().for_each(add),
             TermData::Record(fields) => fields.into_iter().for_each(|(_, ty)| add(ty)),
-            TermData::Optional(inner) | TermData::ContextualClosure { context: inner, .. } => {
+            TermData::Optional(inner)
+            | TermData::RefinedCallback { base: inner, .. }
+            | TermData::ContextualClosure { context: inner, .. } => {
                 add(inner)
             }
             TermData::ErrorResult { result, errors } => {
@@ -1736,6 +1774,7 @@ fn default_needs_drop_tid_rec(pt: &mut PerThread<'_>, ty: TermId, depth: u32) ->
                     .any(|ft| default_needs_drop_tid_rec(pt, ft, depth + 1))
             })
         }
+        TermData::RefinedCallback { base, .. } => default_needs_drop_tid_rec(pt, base, depth + 1),
         TermData::Closure { environment, .. } => {
             let env_es: SmallVec<[TermId; 8]> = environment.iter().copied().collect();
             env_es
@@ -1857,7 +1896,9 @@ pub fn inspect_fn_signature(
             TermData::ComptimeFunction(inner) => {
                 sig = inner;
             }
-            TermData::NormalFormFunction { inner, .. } | TermData::AbiFunction { inner, .. } => {
+            TermData::NormalFormFunction { inner, .. }
+            | TermData::AbiFunction { inner, .. }
+            | TermData::RefinedCallback { base: inner, .. } => {
                 sig = inner;
             }
             _ => break,

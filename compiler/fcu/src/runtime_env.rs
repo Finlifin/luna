@@ -136,6 +136,9 @@ pub fn collect_carried_runtime_holes(
                 pending.extend(args.into_iter().rev());
                 pending.push(base);
             }
+            TermData::RefinedCallback { base, .. } => {
+                pending.push(base);
+            }
             TermData::Function { params, result } => {
                 pending.push(result);
                 for p in params.into_iter().rev() {

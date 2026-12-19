@@ -1317,11 +1317,17 @@ fn elaborate_fn_sig_data(
     let mut outcome_words = Vec::new();
     let mut guarantee_words: Vec<u32> = Vec::new();
     let param_names: SmallVec<[&str; 8]> = fn_sig.params.iter().map(|p| p.name.as_str()).collect();
-    let trait_members = pt
+    let parent_trait = pt
         .fcu
         .decls
         .meta(decl)
         .and_then(|m| m.parent.get())
+        .filter(|&id| {
+            file.decl_to_item
+                .get(&id)
+                .is_some_and(|&idx| matches!(file.items[idx as usize].kind, OwnedItemKind::Trait(_)))
+        });
+    let trait_members = parent_trait
         .and_then(|id| file.decl_to_item.get(&id))
         .and_then(|&idx| match &file.items[idx as usize].kind {
             OwnedItemKind::Trait(def) => Some(def.items.as_slice()),
@@ -1339,6 +1345,7 @@ fn elaborate_fn_sig_data(
                 &param_domains,
                 &type_params,
                 trait_members,
+                parent_trait,
                 words,
             )
         {
@@ -1354,14 +1361,14 @@ fn elaborate_fn_sig_data(
             OwnedClauseConstraintKind::Requires(e) => {
                 pre_words.push(ci as u32);
                 collect_sig_separated_pairs(
-                    &pt.fcu.pool,
+                    pt,
                     file,
                     *e,
                     &param_names,
                     &type_params,
                     &mut guarantee_words,
                 );
-                collect_sig_repeatable_params(pt, file, *e, &param_names, &mut guarantee_words);
+                collect_sig_callback_guarantees(pt, file, *e, &param_names, &mut guarantee_words);
                 if let Err(bad) = collect_reach_requirements(
                     pt,
                     file,
@@ -1427,6 +1434,8 @@ fn elaborate_fn_sig_data(
             ret_e,
             &param_names,
             &param_domains,
+            trait_members,
+            parent_trait,
             &mut guarantee_words,
         );
     }
@@ -1451,7 +1460,9 @@ fn elaborate_fn_sig_data(
         let is_reach = |g: SignatureGuarantee| {
             matches!(
                 g,
-                SignatureGuarantee::Reach(..) | SignatureGuarantee::ReachDeref(..)
+                SignatureGuarantee::Reach(..)
+                    | SignatureGuarantee::ReachDeref(..)
+                    | SignatureGuarantee::ReachView(..)
             )
         };
         let has_own_reach = SignatureGuarantee::decode(&guarantee_words).any(is_reach);
@@ -2312,6 +2323,28 @@ pub fn eval_type_expr(
                         }
                     }
                     _ => break,
+                }
+            }
+            if let Some(guarantees) = parse_callback_refinement_guarantees(pt, file, req_id) {
+                let core = pool.callback_base(base_ty);
+                let is_callable = matches!(
+                    pool.view(core),
+                    TermData::Function { .. }
+                        | TermData::PureFunction(_)
+                        | TermData::UnsafeFunction(_)
+                        | TermData::ComptimeFunction(_)
+                        | TermData::AbiFunction { .. }
+                        | TermData::ContextualClosure { .. }
+                        | TermData::Closure { .. }
+                );
+                if is_callable {
+                    return Ok(pool.intern_term(
+                        tid,
+                        &TermKey::RefinedCallback {
+                            base: base_ty,
+                            guarantees,
+                        },
+                    ));
                 }
             }
             let mut sub_scope = scope.clone();
@@ -9989,6 +10022,113 @@ pub(crate) fn expr_mentions_value_refinement_subject(
     walk(file, expr_id, 0)
 }
 
+pub(crate) fn is_callback_value_refinement_expr(
+    file: &OwnedFileHir,
+    mut expr_id: OwnedExprId,
+) -> bool {
+    for _ in 0..4 {
+        if expr_id.is_none() {
+            return false;
+        }
+        match &file.expr(expr_id).kind {
+            OwnedExprKind::Block(blk) if blk.stmts.is_empty() => {
+                if let Some(tail) = blk.expr {
+                    expr_id = tail;
+                } else {
+                    return false;
+                }
+            }
+            _ => break,
+        }
+    }
+    match &file.expr(expr_id).kind {
+        OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
+            is_callback_value_refinement_expr(file, *l)
+                && is_callback_value_refinement_expr(file, *r)
+        }
+        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args)
+            if args.len() == 1 =>
+        {
+            let arg_expr = match &args[0] {
+                OwnedArg::Positional(e)
+                | OwnedArg::Named(_, e)
+                | OwnedArg::Property(_, e)
+                | OwnedArg::Implicit(e)
+                | OwnedArg::Expand(e)
+                | OwnedArg::PostLambda(e) => *e,
+            };
+            matches!(
+                file.expr(arg_expr).kind,
+                OwnedExprKind::RefinementValueSubject
+            ) && matches!(
+                sig_expr_head_name(file, *head),
+                Some("repeatable" | "nonescaping_args")
+            )
+        }
+        _ => false,
+    }
+}
+
+fn parse_callback_refinement_guarantees(
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    mut expr_id: OwnedExprId,
+) -> Option<u8> {
+    for _ in 0..4 {
+        if expr_id.is_none() {
+            return None;
+        }
+        match &file.expr(expr_id).kind {
+            OwnedExprKind::Block(blk) if blk.stmts.is_empty() => {
+                expr_id = blk.expr?;
+            }
+            _ => break,
+        }
+    }
+    match &file.expr(expr_id).kind {
+        OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
+            let lg = parse_callback_refinement_guarantees(pt, file, *l)?;
+            let rg = parse_callback_refinement_guarantees(pt, file, *r)?;
+            Some(lg | rg)
+        }
+        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args)
+            if args.len() == 1 =>
+        {
+            let arg_expr = match &args[0] {
+                OwnedArg::Positional(e)
+                | OwnedArg::Named(_, e)
+                | OwnedArg::Property(_, e)
+                | OwnedArg::Implicit(e)
+                | OwnedArg::Expand(e)
+                | OwnedArg::PostLambda(e) => *e,
+            };
+            if !matches!(
+                file.expr(arg_expr).kind,
+                OwnedExprKind::RefinementValueSubject
+            ) {
+                return None;
+            }
+            let pred_name = match resolve_expr_to_decl(pt, file, *head) {
+                Some(decl) if crate::ptc_bridge::is_builtin_package_decl(pt.fcu, decl) => pt
+                    .fcu
+                    .decls
+                    .meta(decl)
+                    .map(|m| pt.fcu.pool.sym_str(m.name)),
+                Some(_) => None,
+                None => sig_expr_head_name(file, *head),
+            };
+            match pred_name {
+                Some("repeatable") => Some(semantic_pool::callback_guarantee::REPEATABLE),
+                Some("nonescaping_args") => {
+                    Some(semantic_pool::callback_guarantee::NONESCAPING_ARGS)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 pub(crate) fn collect_type_value_refinements(
     file: &OwnedFileHir,
     ty_expr: OwnedExprId,
@@ -9999,7 +10139,9 @@ pub(crate) fn collect_type_value_refinements(
     }
     match &file.expr(ty_expr).kind {
         OwnedExprKind::RefinedType { requirement, base } => {
-            if expr_mentions_value_refinement_subject(file, *requirement) {
+            if expr_mentions_value_refinement_subject(file, *requirement)
+                && !is_callback_value_refinement_expr(file, *requirement)
+            {
                 out.push(*requirement);
             }
             collect_type_value_refinements(file, *base, out);
@@ -10177,7 +10319,51 @@ fn collect_reach_requirements(
     Ok(())
 }
 
-fn collect_sig_repeatable_params(
+fn sig_carried_view_operand(
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    expr: OwnedExprId,
+) -> Option<OwnedExprId> {
+    if expr.is_none() {
+        return None;
+    }
+    let (OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args)) =
+        &file.expr(expr).kind
+    else {
+        return None;
+    };
+    if args.len() != 1 {
+        return None;
+    }
+    let is_carried = match resolve_expr_to_decl(pt, file, *head) {
+        Some(decl) => {
+            pt.fcu.protocols.carried_view == Some(decl)
+                || (crate::ptc_bridge::is_builtin_package_decl(pt.fcu, decl)
+                    && pt
+                        .fcu
+                        .decls
+                        .meta(decl)
+                        .is_some_and(|m| pt.fcu.pool.sym_str(m.name) == "carried_view"))
+        }
+        None => {
+            pt.fcu.protocols.carried_view.is_none()
+                && sig_expr_head_name(file, *head) == Some("carried_view")
+        }
+    };
+    if !is_carried {
+        return None;
+    }
+    match &args[0] {
+        OwnedArg::Positional(e)
+        | OwnedArg::Named(_, e)
+        | OwnedArg::Property(_, e)
+        | OwnedArg::Implicit(e)
+        | OwnedArg::Expand(e)
+        | OwnedArg::PostLambda(e) => Some(*e),
+    }
+}
+
+fn collect_sig_callback_guarantees(
     pt: &mut PerThread<'_>,
     file: &OwnedFileHir,
     expr: OwnedExprId,
@@ -10189,24 +10375,25 @@ fn collect_sig_repeatable_params(
     }
     match &file.expr(expr).kind {
         OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
-            collect_sig_repeatable_params(pt, file, *l, params, out);
-            collect_sig_repeatable_params(pt, file, *r, params, out);
+            collect_sig_callback_guarantees(pt, file, *l, params, out);
+            collect_sig_callback_guarantees(pt, file, *r, params, out);
         }
         OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args)
             if args.len() == 1 =>
         {
-            let is_repeatable = resolve_expr_to_decl(pt, file, *head).map_or_else(
-                || sig_expr_head_name(file, *head) == Some("repeatable"),
-                |decl| {
-                    crate::ptc_bridge::is_builtin_package_decl(pt.fcu, decl)
-                        && pt
-                            .fcu
-                            .decls
-                            .meta(decl)
-                            .is_some_and(|m| pt.fcu.pool.sym_str(m.name) == "repeatable")
-                },
-            );
-            if !is_repeatable {
+            let pred_name = match resolve_expr_to_decl(pt, file, *head) {
+                Some(decl) if crate::ptc_bridge::is_builtin_package_decl(pt.fcu, decl) => pt
+                    .fcu
+                    .decls
+                    .meta(decl)
+                    .map(|m| pt.fcu.pool.sym_str(m.name)),
+                Some(_) => None,
+                None => sig_expr_head_name(file, *head),
+            };
+            let Some(pred_name) = pred_name else {
+                return;
+            };
+            if !matches!(pred_name, "repeatable" | "nonescaping_args") {
                 return;
             }
             let arg_expr = match &args[0] {
@@ -10218,7 +10405,11 @@ fn collect_sig_repeatable_params(
                 | crate::hir_repr::OwnedArg::PostLambda(e) => *e,
             };
             if let Some(slot) = sig_expr_root_param(file, arg_expr, params) {
-                SignatureGuarantee::Repeatable(slot).encode(out);
+                if pred_name == "repeatable" {
+                    SignatureGuarantee::Repeatable(slot).encode(out);
+                } else {
+                    SignatureGuarantee::NonescapingArgs(slot).encode(out);
+                }
             }
         }
         _ => {}
@@ -10226,7 +10417,7 @@ fn collect_sig_repeatable_params(
 }
 
 fn collect_sig_separated_pairs(
-    pool: &semantic_pool::SemanticPool,
+    pt: &mut PerThread<'_>,
     file: &OwnedFileHir,
     expr: OwnedExprId,
     params: &[&str],
@@ -10238,8 +10429,8 @@ fn collect_sig_separated_pairs(
     }
     match &file.expr(expr).kind {
         OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
-            collect_sig_separated_pairs(pool, file, *l, params, clauses, out);
-            collect_sig_separated_pairs(pool, file, *r, params, clauses, out);
+            collect_sig_separated_pairs(pt, file, *l, params, clauses, out);
+            collect_sig_separated_pairs(pt, file, *r, params, clauses, out);
         }
         OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args)
             if sig_expr_head_name(file, *head) == Some("separated") && args.len() == 2 =>
@@ -10252,18 +10443,27 @@ fn collect_sig_separated_pairs(
                 | crate::hir_repr::OwnedArg::Expand(e)
                 | crate::hir_repr::OwnedArg::PostLambda(e) => *e,
             };
+            let a_raw = arg_expr(&args[0]);
+            let b_raw = arg_expr(&args[1]);
+            let a_carried = sig_carried_view_operand(pt, file, a_raw);
+            let b_carried = sig_carried_view_operand(pt, file, b_raw);
+            let a_inner = a_carried.unwrap_or(a_raw);
+            let b_inner = b_carried.unwrap_or(b_raw);
             let resolve_slot = |e: OwnedExprId| {
                 sig_expr_root_param(file, e, params).or_else(|| {
-                    sig_env_view(pool, file, e, params, clauses)
+                    sig_env_view(&pt.fcu.pool, file, e, params, clauses)
                         .map(|env_idx| params.len() as u32 + env_idx)
                 })
             };
-            if let (Some(pa), Some(pb)) = (
-                resolve_slot(arg_expr(&args[0])),
-                resolve_slot(arg_expr(&args[1])),
-            ) {
+            if let (Some(pa), Some(pb)) = (resolve_slot(a_inner), resolve_slot(b_inner)) {
                 if pa != pb {
-                    SignatureGuarantee::Separated(pa, pb).encode(out);
+                    let mask = (u32::from(a_carried.is_some()))
+                        | (u32::from(b_carried.is_some()) << 1);
+                    if mask != 0 {
+                        SignatureGuarantee::SeparatedCarried(pa, pb, mask).encode(out);
+                    } else {
+                        SignatureGuarantee::Separated(pa, pb).encode(out);
+                    }
                 }
             }
         }
@@ -10471,7 +10671,13 @@ fn sig_param_path_inner(
             | OwnedExprKind::TakeRefCell { target: base, .. }
             | OwnedExprKind::Ref(base)
             | OwnedExprKind::Deref(base) => expr = *base,
-            OwnedExprKind::Application(..) | OwnedExprKind::ExtendedApplication(..) => return None,
+            OwnedExprKind::Application(..) | OwnedExprKind::ExtendedApplication(..) => {
+                if let Some(inner) = sig_carried_view_operand(pt, file, expr) {
+                    expr = inner;
+                } else {
+                    return None;
+                }
+            }
             _ => break,
         }
     }
@@ -10669,6 +10875,7 @@ fn trait_receiver_view(
     file: &OwnedFileHir,
     expr: OwnedExprId,
     members: &[DeclId],
+    parent_trait: Option<DeclId>,
     params: &[&str],
 ) -> Option<(u32, u32)> {
     if members.is_empty() || expr.is_none() {
@@ -10680,15 +10887,36 @@ fn trait_receiver_view(
     let OwnedExprKind::Projection(base, name) = &file.expr(*head).kind else {
         return None;
     };
-    let [OwnedArg::Positional(receiver)] = args.as_slice() else {
-        return None;
+    let receiver = match (&file.expr(*base).kind, args.as_slice()) {
+        // `Self.view(self)`
+        (OwnedExprKind::TySelf, [OwnedArg::Positional(receiver)])
+            if matches!(file.expr(*receiver).kind, OwnedExprKind::SelfValue) =>
+        {
+            *receiver
+        }
+        // `Self.as(Trait).view(self)`
+        (OwnedExprKind::Cast(subj, tr_expr), [OwnedArg::Positional(receiver)])
+            if matches!(file.expr(*subj).kind, OwnedExprKind::TySelf)
+                && matches!(file.expr(*receiver).kind, OwnedExprKind::SelfValue) =>
+        {
+            if let Some(pt_decl) = parent_trait {
+                let resolved_tr = resolve_expr_to_decl(pt, file, *tr_expr);
+                let name_matches = pt
+                    .fcu
+                    .decls
+                    .meta(pt_decl)
+                    .is_some_and(|m| sig_expr_head_name(file, *tr_expr) == Some(pt.fcu.pool.sym_str(m.name)));
+                if resolved_tr != Some(pt_decl) && !name_matches {
+                    return None;
+                }
+            }
+            *receiver
+        }
+        // `self.view()`
+        (OwnedExprKind::SelfValue, []) => *base,
+        _ => return None,
     };
-    if !matches!(file.expr(*base).kind, OwnedExprKind::TySelf)
-        || !matches!(file.expr(*receiver).kind, OwnedExprKind::SelfValue)
-    {
-        return None;
-    }
-    let slot = sig_expr_root_param(file, *receiver, params)?;
+    let slot = sig_expr_root_param(file, receiver, params)?;
     let index = members.iter().position(|&member| {
         pt.fcu.decls.meta(member).is_some_and(|m| {
             m.flags.contains(DeclFlags::IS_SPEC) && pt.fcu.pool.sym_str(m.name) == name.as_str()
@@ -10722,6 +10950,7 @@ fn collect_sig_accesses(
     domains: &[TermId],
     clauses: &[ParamDecl],
     members: &[DeclId],
+    parent_trait: Option<DeclId>,
     out: &mut Vec<u32>,
 ) -> bool {
     if expr.is_none() {
@@ -10729,8 +10958,29 @@ fn collect_sig_accesses(
     }
     match &file.expr(expr).kind {
         OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
-            collect_sig_accesses(exec, pt, file, *l, params, domains, clauses, members, out)
-                && collect_sig_accesses(exec, pt, file, *r, params, domains, clauses, members, out)
+            collect_sig_accesses(
+                exec,
+                pt,
+                file,
+                *l,
+                params,
+                domains,
+                clauses,
+                members,
+                parent_trait,
+                out,
+            ) && collect_sig_accesses(
+                exec,
+                pt,
+                file,
+                *r,
+                params,
+                domains,
+                clauses,
+                members,
+                parent_trait,
+                out,
+            )
         }
         OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
             if matches!(
@@ -10768,7 +11018,8 @@ fn collect_sig_accesses(
                     }
                     continue;
                 }
-                if let Some((slot, view)) = trait_receiver_view(exec, pt, file, ae, members, params)
+                if let Some((slot, view)) =
+                    trait_receiver_view(exec, pt, file, ae, members, parent_trait, params)
                 {
                     if read {
                         SignatureGuarantee::ReadView(slot, view).encode(out);
@@ -10986,21 +11237,37 @@ fn collect_sig_return_reachability(
     mut expr: OwnedExprId,
     params: &[&str],
     domains: &[TermId],
+    trait_members: &[DeclId],
+    parent_trait: Option<DeclId>,
     out: &mut Vec<u32>,
 ) {
     while !expr.is_none() {
         match &file.expr(expr).kind {
             OwnedExprKind::ReachabilityQualifiedType { targets, inner } => {
                 for &t in targets {
-                    if let Some(slot) = sig_expr_root_param(file, t, params) {
-                        let path = sig_param_path(exec, pt, file, t, params, domains)
+                    if let Some((slot, view)) = trait_receiver_view(
+                        exec,
+                        pt,
+                        file,
+                        t,
+                        trait_members,
+                        parent_trait,
+                        params,
+                    ) {
+                        SignatureGuarantee::ReachView(slot, view).encode(out);
+                        SignatureGuarantee::Reach(slot, &[]).encode(out);
+                        continue;
+                    }
+                    let eff_t = sig_carried_view_operand(pt, file, t).unwrap_or(t);
+                    if let Some(slot) = sig_expr_root_param(file, eff_t, params) {
+                        let path = sig_param_path(exec, pt, file, eff_t, params, domains)
                             .map(|(_, path)| path)
                             .unwrap_or_default();
-                        if matches!(file.expr(t).kind, OwnedExprKind::Deref(_)) {
+                        if matches!(file.expr(eff_t).kind, OwnedExprKind::Deref(_)) {
                             SignatureGuarantee::ReachDeref(slot, &path).encode(out);
                         } else {
                             let depth = if targets.len() == 1 {
-                                storage_depth(exec, pt, file, t, params, domains, &mut Vec::new())
+                                storage_depth(exec, pt, file, eff_t, params, domains, &mut Vec::new())
                             } else {
                                 None
                             };
@@ -11008,7 +11275,7 @@ fn collect_sig_return_reachability(
                             // path. A pointer field, index or additional input may
                             // instead lead back to a sibling allocation.
                             if depth == Some(StorageDepth::Direct)
-                                && let OwnedExprKind::Application(head, args) = &file.expr(t).kind
+                                && let OwnedExprKind::Application(head, args) = &file.expr(eff_t).kind
                                 && args.is_empty()
                                 && let OwnedExprKind::Projection(receiver, _) =
                                     file.expr(*head).kind

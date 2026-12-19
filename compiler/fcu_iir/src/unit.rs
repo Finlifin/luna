@@ -3818,6 +3818,7 @@ fn callable_signature(fcu: &Fcu, mut ty: TermId) -> Option<TermId> {
             | TermData::NormalFormFunction { inner, .. }
             | TermData::Lift(inner)
             | TermData::AbiFunction { inner, .. }
+            | TermData::RefinedCallback { base: inner, .. }
             | TermData::Closure {
                 signature: inner, ..
             }

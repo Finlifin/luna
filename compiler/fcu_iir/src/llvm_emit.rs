@@ -1631,6 +1631,7 @@ fn lower_layout<const HFA: bool>(
                 }
             }
         }
+        TermData::RefinedCallback { base, .. } => lower_layout::<HFA>(fcu, base, cur_env, depth + 1),
         TermData::ContextualClosure { context, signature } => {
             let resolved_sig = resolve_in_env(fcu, signature, cur_env);
             let is_trait_obj = fcu.pool.borrowed_dyn_target(resolved_sig.term).is_some()

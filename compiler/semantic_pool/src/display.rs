@@ -169,6 +169,13 @@ impl fmt::Display for TermDisplay<'_> {
                 write_term_list(f, pool, &args)?;
                 f.write_str("))")
             }
+            TermData::RefinedCallback { base, guarantees } => {
+                write!(
+                    f,
+                    "(refined-callback (guarantees {guarantees}) (base {}))",
+                    TermDisplay(pool, base)
+                )
+            }
             TermData::NormalForm { head, sort, args } => {
                 write!(
                     f,

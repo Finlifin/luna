@@ -703,6 +703,7 @@ fn hash_layout_dependencies(
                     worklist.push(e);
                 }
             }
+            TermData::RefinedCallback { base, .. } => worklist.push(base),
             TermData::ContextualClosure { context, .. } => worklist.push(context),
             _ => {}
         }

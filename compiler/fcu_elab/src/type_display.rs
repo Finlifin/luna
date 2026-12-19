@@ -390,6 +390,23 @@ fn write_term(
             out.push_str(" } ");
             write_term(fcu, clause_scope, base, depth + 1, out);
         }
+        TermData::RefinedCallback { base, guarantees } => {
+            out.push_str("refines { ");
+            let mut first = true;
+            if (guarantees & semantic_pool::callback_guarantee::REPEATABLE) != 0 {
+                out.push_str("repeatable(itself)");
+                first = false;
+            }
+            if (guarantees & semantic_pool::callback_guarantee::NONESCAPING_ARGS) != 0 {
+                if !first {
+                    out.push_str(" and ");
+                }
+                out.push_str("nonescaping_args(itself)");
+            }
+            out.push_str(" } (");
+            write_term(fcu, clause_scope, base, depth + 1, out);
+            out.push(')');
+        }
         TermData::NormalForm { head, args, .. } => {
             let head_name = short_decl_name(fcu, head);
             if head_name == "Tuple" && args.len() == 1 {

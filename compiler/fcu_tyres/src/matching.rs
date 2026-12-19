@@ -55,6 +55,7 @@ pub fn type_head_key_of_term(pool: &SemanticPool, term: TermId) -> TypeHeadKey {
         | TermData::PureFunction(_)
         | TermData::AbiFunction { .. }
         | TermData::NormalFormFunction { .. } => TypeHeadKey::new(TypeHeadKind::Function, 0),
+        TermData::RefinedCallback { base, .. } => type_head_key_of_term(pool, base),
         TermData::Closure { .. } | TermData::ContextualClosure { .. } => {
             TypeHeadKey::new(TypeHeadKind::Closure, 0)
         }
@@ -101,6 +102,7 @@ pub fn is_builtin_type_head(pool: &SemanticPool, term: TermId) -> bool {
             | TermData::NormalFormFunction { .. }
             | TermData::Closure { .. }
             | TermData::ContextualClosure { .. }
+            | TermData::RefinedCallback { .. }
             | TermData::CodeExpr { .. }
             | TermData::CodePattern { .. }
             | TermData::Lift(_)

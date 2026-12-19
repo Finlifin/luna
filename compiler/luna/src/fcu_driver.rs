@@ -3736,6 +3736,7 @@ fn max_runtime_hole_in_term(
             .chain(args)
             .filter_map(|a| max_runtime_hole_in_term(pool, a, depth + 1))
             .max(),
+        TermData::RefinedCallback { base, .. } => max_runtime_hole_in_term(pool, base, depth + 1),
         TermData::Record(fields) | TermData::ValRecord(fields) => fields
             .into_iter()
             .filter_map(|(_, ft)| max_runtime_hole_in_term(pool, ft, depth + 1))

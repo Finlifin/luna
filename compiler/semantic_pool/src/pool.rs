@@ -669,6 +669,7 @@ impl SemanticPool {
             | RawTag::TRAIT_OBJ_NULLARY
             | RawTag::TRAIT_OBJ
             | RawTag::REFINED_TRAIT
+            | RawTag::REFINED_CALLBACK
             | RawTag::NORMAL_FORM_TYPE
             | RawTag::FUNCTION
             | RawTag::ERROR_RESULT
@@ -879,6 +880,13 @@ impl SemanticPool {
                     base: rt(w[0]),
                     interface: rd(w[1]),
                     args: w[3..].iter().map(|&x| rt(x)).collect(),
+                }
+            }
+            RawTag::REFINED_CALLBACK => {
+                let w = self.read_term_extra_exact(id, data, 2);
+                TermData::RefinedCallback {
+                    base: rt(w[0]),
+                    guarantees: w[1] as u8,
                 }
             }
             RawTag::NORMAL_FORM_TYPE | RawTag::NORMAL_FORM_VALUE | RawTag::NORMAL_FORM_RUNTIME => {
@@ -1729,6 +1737,30 @@ impl SemanticPool {
                     return signature;
                 }
             }
+            TermKey::RefinedCallback {
+                mut base,
+                mut guarantees,
+            } => {
+                while let TermData::RefinedCallback {
+                    base: inner,
+                    guarantees: g,
+                } = self.view(base)
+                {
+                    base = inner;
+                    guarantees |= g;
+                }
+                if guarantees == 0 {
+                    return base;
+                }
+                let mut extra = SmallVec::<[u32; 16]>::new();
+                let mut h = StableHasher::new(domains::TERM);
+                let (tag, data) = self.encode_term_key(
+                    &TermKey::RefinedCallback { base, guarantees },
+                    &mut extra,
+                    &mut h,
+                );
+                return self.intern_encoded(tid, tag, data, &extra, h.finish());
+            }
             TermKey::FieldType { subject, field } => {
                 if self.raw_tag(subject) == RawTag::RECORD
                     && self.raw_tag(field) == RawTag::VAL_SYMBOL
@@ -1885,6 +1917,29 @@ impl SemanticPool {
                 result,
             },
         )
+    }
+
+    #[inline]
+    pub fn callback_base(&self, mut term: TermId) -> TermId {
+        while let TermData::RefinedCallback { base, .. } = self.view(term) {
+            term = base;
+        }
+        term
+    }
+
+    #[inline]
+    pub fn callback_guarantees(&self, mut term: TermId) -> u8 {
+        let mut bits = 0u8;
+        while let TermData::RefinedCallback { base, guarantees } = self.view(term) {
+            bits |= guarantees;
+            term = base;
+        }
+        bits
+    }
+
+    #[inline]
+    pub fn has_callback_guarantee(&self, term: TermId, required: u8) -> bool {
+        (self.callback_guarantees(term) & required) == required
     }
 
     /// Canonicalize an algebraic effect `Computation` row per `docs/type/rows.md` and
@@ -2121,6 +2176,14 @@ impl SemanticPool {
                     h.write_u64(self.stable_hash(a));
                 }
                 (RawTag::REFINED_TRAIT, 0)
+            }
+            TermKey::RefinedCallback { base, guarantees } => {
+                h.write_u8(RawTag::REFINED_CALLBACK.0);
+                h.write_u64(self.stable_hash(base));
+                h.write_u8(guarantees);
+                extra.push(base.0);
+                extra.push(guarantees as u32);
+                (RawTag::REFINED_CALLBACK, 0)
             }
             TermKey::NormalForm { head, sort, args } => {
                 let tag = match sort {
@@ -2934,6 +2997,14 @@ impl SemanticPool {
                 extra,
                 h,
             ),
+            TermData::RefinedCallback { base, guarantees } => self.encode_term_key(
+                &TermKey::RefinedCallback {
+                    base: *base,
+                    guarantees: *guarantees,
+                },
+                extra,
+                h,
+            ),
             TermData::NormalForm { head, sort, args } => self.encode_term_key(
                 &TermKey::NormalForm {
                     head: *head,
@@ -3329,6 +3400,13 @@ impl SemanticPool {
                     base: *base,
                     interface: *interface,
                     args,
+                },
+            ),
+            TermData::RefinedCallback { base, guarantees } => self.intern_term(
+                tid,
+                &TermKey::RefinedCallback {
+                    base: *base,
+                    guarantees: *guarantees,
                 },
             ),
             TermData::NormalForm { head, sort, args } => self.intern_term(

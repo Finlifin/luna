@@ -175,6 +175,9 @@ struct LocalTrack {
     holds_borrow: Option<BorrowTarget>,
     /// True if this local holds a one-shot (`FnOnce`-like) closure that consumes an affine capture.
     is_oneshot_closure: bool,
+    /// True if this local is statically proven to hold a repeatable callable (e.g. non-consuming closure literal,
+    /// plain function, `requires repeatable(p)`, or `refines { repeatable(itself) }`).
+    is_proven_repeatable_closure: bool,
     /// True if this local holds a closure that captures a `Linear` value (must be called once).
     is_linear_closure: bool,
     /// True iff this local is statically proven to hold an owned by-value `dyn Trait` constructed
@@ -183,6 +186,8 @@ struct LocalTrack {
     is_owned_dyn: bool,
     /// Saturated count of invocations on this local when called as a callable parameter (`>= 2` => multi-call).
     callable_invocations: u8,
+    /// Parameter slot that supplied this callable value (for tracking aliases like `let g = f`).
+    callable_origin_param: Option<u32>,
     extra: Option<Box<LocalTrackExtra>>,
 }
 
@@ -199,9 +204,11 @@ impl Default for LocalTrack {
             last_borrow_expr: ExprId::NONE,
             holds_borrow: None,
             is_oneshot_closure: false,
+            is_proven_repeatable_closure: false,
             is_linear_closure: false,
             is_owned_dyn: false,
             callable_invocations: 0,
+            callable_origin_param: None,
             extra: None,
         }
     }
@@ -443,6 +450,7 @@ struct AffineChecker<'a, 'fcu> {
     /// Nesting depth of `ExprView::UnsafeScope` (Issue 0040 Defect A).
     unsafe_depth: u32,
     last_expr_is_oneshot_closure: bool,
+    last_expr_is_proven_repeatable: bool,
     last_expr_is_linear_closure: bool,
     last_expr_is_owned_dyn: bool,
     has_drop_across_unwind_point: bool,
@@ -837,6 +845,23 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 } else {
                     None
                 };
+                // Issue #0412: verify `refines { repeatable(itself) }` proof boundaries emitted
+                // as empty-statements blocks wrapping a callable value.
+                if statements.is_empty()
+                    && !state.diverged
+                    && result.is_some()
+                    && expr.index() < self.body.node_count()
+                    && result.index() < self.body.node_count()
+                {
+                    let block_ty = self.body.ty(expr).core;
+                    let inner_ty = self.body.ty(result).core;
+                    let req = semantic_pool::callback_guarantee::REPEATABLE;
+                    if self.pt.fcu.pool.has_callback_guarantee(block_ty, req)
+                        && !self.pt.fcu.pool.has_callback_guarantee(inner_ty, req)
+                    {
+                        self.verify_repeatable_value(state, result, expr);
+                    }
+                }
                 self.exit_top_scope(state, expr);
                 res_borrow
             }
@@ -844,6 +869,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             // ── Let binding ─────────────────────────────────────────────────
             ExprView::Let { binding, value } => {
                 self.last_expr_is_oneshot_closure = false;
+                self.last_expr_is_proven_repeatable = false;
                 self.last_expr_is_linear_closure = false;
                 self.last_expr_is_owned_dyn = false;
                 let borrow = self.check_expr(state, value);
@@ -857,6 +883,22 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 .get(src.index())
                                 .is_some_and(|t| t.is_oneshot_closure)
                     );
+                let val_has_repeatable_ty = value.is_some()
+                    && value.index() < self.body.node_count()
+                    && self.pt.fcu.pool.has_callback_guarantee(
+                        self.body.ty(value).core,
+                        semantic_pool::callback_guarantee::REPEATABLE,
+                    );
+                let is_proven_rep = std::mem::take(&mut self.last_expr_is_proven_repeatable)
+                    || val_has_repeatable_ty
+                    || matches!(
+                        self.body.expr_view(value),
+                        ExprView::Local(src)
+                            if state
+                                .locals
+                                .get(src.index())
+                                .is_some_and(|t| t.is_proven_repeatable_closure)
+                    );
                 let is_lin_closure = std::mem::take(&mut self.last_expr_is_linear_closure)
                     || matches!(
                         self.body.expr_view(value),
@@ -866,6 +908,13 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 .get(src.index())
                                 .is_some_and(|t| t.is_linear_closure)
                     );
+                let origin_param = match self.body.expr_view(value) {
+                    ExprView::Local(src) => state
+                        .locals
+                        .get(src.index())
+                        .and_then(|t| t.callable_origin_param),
+                    _ => None,
+                };
                 if state.diverged {
                     return None;
                 }
@@ -881,8 +930,11 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     track.clear_pending_moves();
                     track.holds_borrow = borrow;
                     track.is_oneshot_closure = is_oneshot;
+                    track.is_proven_repeatable_closure = is_proven_rep;
                     track.is_linear_closure = is_lin_closure;
                     track.is_owned_dyn = is_owned_dyn;
+                    track.callable_invocations = 0;
+                    track.callable_origin_param = origin_param;
                 }
                 None
             }
@@ -1107,6 +1159,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             // ── Assignment to local (drops old live value, reinitializes!) ──
             ExprView::AssignLocal { root, value } => {
                 self.last_expr_is_oneshot_closure = false;
+                self.last_expr_is_proven_repeatable = false;
                 self.last_expr_is_linear_closure = false;
                 self.last_expr_is_owned_dyn = false;
                 let new_borrow = self.check_expr(state, value);
@@ -1120,6 +1173,22 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 .get(src.index())
                                 .is_some_and(|t| t.is_oneshot_closure)
                     );
+                let val_has_repeatable_ty = value.is_some()
+                    && value.index() < self.body.node_count()
+                    && self.pt.fcu.pool.has_callback_guarantee(
+                        self.body.ty(value).core,
+                        semantic_pool::callback_guarantee::REPEATABLE,
+                    );
+                let is_proven_rep = std::mem::take(&mut self.last_expr_is_proven_repeatable)
+                    || val_has_repeatable_ty
+                    || matches!(
+                        self.body.expr_view(value),
+                        ExprView::Local(src)
+                            if state
+                                .locals
+                                .get(src.index())
+                                .is_some_and(|t| t.is_proven_repeatable_closure)
+                    );
                 let is_lin_closure = std::mem::take(&mut self.last_expr_is_linear_closure)
                     || matches!(
                         self.body.expr_view(value),
@@ -1129,6 +1198,15 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 .get(src.index())
                                 .is_some_and(|t| t.is_linear_closure)
                     );
+                let origin_param = match self.body.expr_view(value) {
+                    ExprView::Local(src) => state
+                        .locals
+                        .get(src.index())
+                        .and_then(|t| t.callable_origin_param),
+                    _ => None,
+                };
+                let same_self_assign =
+                    matches!(self.body.expr_view(value), ExprView::Local(src) if src == root);
                 if state.diverged {
                     return None;
                 }
@@ -1230,8 +1308,13 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     track.clear_pending_moves();
                     track.holds_borrow = new_borrow;
                     track.is_oneshot_closure = is_oneshot;
+                    track.is_proven_repeatable_closure = is_proven_rep;
                     track.is_linear_closure = is_lin_closure;
                     track.is_owned_dyn = is_owned_dyn;
+                    if !same_self_assign {
+                        track.callable_invocations = 0;
+                        track.callable_origin_param = origin_param;
+                    }
                     if let Some(e) = track.extra.as_deref_mut() {
                         e.field_move_exprs.clear();
                     }
@@ -2180,15 +2263,15 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     self.check_local_readable(state, local, field, callee);
                     if field.is_none() {
                         if let Some(track) = state.locals.get_mut(local.index()) {
-                            track.callable_invocations = if !self.loop_stack.is_empty() {
-                                2
-                            } else {
-                                track.callable_invocations.saturating_add(1)
-                            };
-                            if track.callable_invocations >= 2
-                                && local.index() < self.param_callable_multi.len()
-                            {
-                                self.param_callable_multi[local.index()] = true;
+                            track.callable_invocations = track.callable_invocations.saturating_add(1);
+                            if track.callable_invocations >= 2 {
+                                let origin = track
+                                    .callable_origin_param
+                                    .map(|p| p as usize)
+                                    .unwrap_or(local.index());
+                                if origin < self.param_callable_multi.len() {
+                                    self.param_callable_multi[origin] = true;
+                                }
                             }
                             if track.is_oneshot_closure && matches!(track.state, InitState::Live) {
                                 track.state = InitState::Moved { move_expr: expr };
@@ -2251,10 +2334,16 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         true
                     };
                     if param_is_multi {
-                        if let Some((l, None)) = arg_local_root
-                            && l.index() < self.param_callable_multi.len()
-                        {
-                            self.param_callable_multi[l.index()] = true;
+                        if let Some((l, None)) = arg_local_root {
+                            let origin = state
+                                .locals
+                                .get(l.index())
+                                .and_then(|t| t.callable_origin_param)
+                                .map(|p| p as usize)
+                                .unwrap_or(l.index());
+                            if origin < self.param_callable_multi.len() {
+                                self.param_callable_multi[origin] = true;
+                            }
                         }
                         if arg_is_oneshot {
                             self.emit_error(
@@ -2272,7 +2361,6 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             );
                         }
                         if let Some((l, None)) = arg_local_root
-                            && l.index() < self.param_callable_multi.len()
                             && self
                                 .body
                                 .locals
@@ -2280,13 +2368,16 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 .is_some_and(|m| type_is_callable(self.pt.fcu, m.ty.core))
                             && let Some(track) = state.locals.get_mut(l.index())
                         {
-                            track.callable_invocations = if !self.loop_stack.is_empty() {
-                                2
-                            } else {
-                                track.callable_invocations.saturating_add(1)
-                            };
+                            track.callable_invocations =
+                                track.callable_invocations.saturating_add(1);
                             if track.callable_invocations >= 2 {
-                                self.param_callable_multi[l.index()] = true;
+                                let origin = track
+                                    .callable_origin_param
+                                    .map(|p| p as usize)
+                                    .unwrap_or(l.index());
+                                if origin < self.param_callable_multi.len() {
+                                    self.param_callable_multi[origin] = true;
+                                }
                             }
                         }
                     }
@@ -2341,15 +2432,15 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     self.check_local_readable(state, local, field, callee);
                     if field.is_none() {
                         if let Some(track) = state.locals.get_mut(local.index()) {
-                            track.callable_invocations = if !self.loop_stack.is_empty() {
-                                2
-                            } else {
-                                track.callable_invocations.saturating_add(1)
-                            };
-                            if track.callable_invocations >= 2
-                                && local.index() < self.param_callable_multi.len()
-                            {
-                                self.param_callable_multi[local.index()] = true;
+                            track.callable_invocations = track.callable_invocations.saturating_add(1);
+                            if track.callable_invocations >= 2 {
+                                let origin = track
+                                    .callable_origin_param
+                                    .map(|p| p as usize)
+                                    .unwrap_or(local.index());
+                                if origin < self.param_callable_multi.len() {
+                                    self.param_callable_multi[origin] = true;
+                                }
                             }
                             if track.is_oneshot_closure && matches!(track.state, InitState::Live) {
                                 track.state = InitState::Moved { move_expr: expr };
@@ -2412,10 +2503,16 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         true
                     };
                     if param_is_multi {
-                        if let Some((l, None)) = arg_local_root
-                            && l.index() < self.param_callable_multi.len()
-                        {
-                            self.param_callable_multi[l.index()] = true;
+                        if let Some((l, None)) = arg_local_root {
+                            let origin = state
+                                .locals
+                                .get(l.index())
+                                .and_then(|t| t.callable_origin_param)
+                                .map(|p| p as usize)
+                                .unwrap_or(l.index());
+                            if origin < self.param_callable_multi.len() {
+                                self.param_callable_multi[origin] = true;
+                            }
                         }
                         if arg_is_oneshot {
                             self.emit_error(
@@ -2433,7 +2530,6 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             );
                         }
                         if let Some((l, None)) = arg_local_root
-                            && l.index() < self.param_callable_multi.len()
                             && self
                                 .body
                                 .locals
@@ -2441,13 +2537,16 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 .is_some_and(|m| type_is_callable(self.pt.fcu, m.ty.core))
                             && let Some(track) = state.locals.get_mut(l.index())
                         {
-                            track.callable_invocations = if !self.loop_stack.is_empty() {
-                                2
-                            } else {
-                                track.callable_invocations.saturating_add(1)
-                            };
+                            track.callable_invocations =
+                                track.callable_invocations.saturating_add(1);
                             if track.callable_invocations >= 2 {
-                                self.param_callable_multi[l.index()] = true;
+                                let origin = track
+                                    .callable_origin_param
+                                    .map(|p| p as usize)
+                                    .unwrap_or(l.index());
+                                if origin < self.param_callable_multi.len() {
+                                    self.param_callable_multi[origin] = true;
+                                }
                             }
                         }
                     }
@@ -3236,6 +3335,37 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 self.exit_top_scope(&mut closure_state, body);
                 if consumes_affine_capture {
                     self.last_expr_is_oneshot_closure = true;
+                } else {
+                    let invokes_unproven_callable_cap = captures.iter().any(|cap| {
+                        let cidx = cap.binding.index();
+                        let cap_ty = self
+                            .body
+                            .locals
+                            .get(cidx)
+                            .map(|m| m.ty.core)
+                            .unwrap_or(TermId::VOID);
+                        let cap_is_closure = matches!(
+                            self.pt.fcu.pool.view(self.pt.fcu.pool.callback_base(cap_ty)),
+                            semantic_pool::TermData::ContextualClosure { .. }
+                                | semantic_pool::TermData::Closure { .. }
+                        );
+                        let cap_proven = self.pt.fcu.pool.has_callback_guarantee(
+                            cap_ty,
+                            semantic_pool::callback_guarantee::REPEATABLE,
+                        ) || state
+                            .locals
+                            .get(cidx)
+                            .is_some_and(|t| t.is_proven_repeatable_closure);
+                        cap_is_closure
+                            && !cap_proven
+                            && closure_state
+                                .locals
+                                .get(cidx)
+                                .is_some_and(|t| t.callable_invocations > 0)
+                    });
+                    if !invokes_unproven_callable_cap {
+                        self.last_expr_is_proven_repeatable = true;
+                    }
                 }
                 if captures_linear {
                     self.last_expr_is_linear_closure = true;
@@ -3979,7 +4109,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
     ) {
         use semantic_pool::TermData;
         let mut row = contract_row.unwrap_or_else(|| {
-            let mut sig = self.body.ty(callee).core;
+            let mut sig = self.pt.fcu.pool.callback_base(self.body.ty(callee).core);
             if let TermData::Closure { signature, .. }
             | TermData::ContextualClosure { signature, .. } = self.pt.fcu.pool.view(sig)
             {
@@ -4617,9 +4747,16 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             }
             acc.locals[i].live_across_unwind |= other.locals[i].live_across_unwind;
             acc.locals[i].is_owned_dyn &= other.locals[i].is_owned_dyn;
+            acc.locals[i].is_proven_repeatable_closure &=
+                other.locals[i].is_proven_repeatable_closure;
             acc.locals[i].callable_invocations = acc.locals[i]
                 .callable_invocations
                 .max(other.locals[i].callable_invocations);
+            if acc.locals[i].callable_origin_param != other.locals[i].callable_origin_param {
+                acc.locals[i].callable_origin_param = acc.locals[i]
+                    .callable_origin_param
+                    .or(other.locals[i].callable_origin_param);
+            }
         }
         // Join active `DirectPassing` slot consumption states across branches (Issue 0034).
         for (op_decl, a_st) in acc.dp_slots.iter_mut() {
@@ -4659,6 +4796,88 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         }
     }
 
+    fn verify_repeatable_value(&mut self, state: &FlowState, operand: ExprId, site: ExprId) {
+        let mut actual = operand;
+        for _ in 0..8 {
+            if actual.is_none() || actual.index() >= self.body.node_count() {
+                break;
+            }
+            let ty = self.body.ty(actual).core;
+            if self.pt.fcu.pool.has_callback_guarantee(
+                ty,
+                semantic_pool::callback_guarantee::REPEATABLE,
+            ) {
+                return;
+            }
+            if let ExprView::Block { statements, result } = self.body.expr_view(actual)
+                && statements.is_empty()
+                && result.is_some()
+                && result.0 < actual.0
+            {
+                actual = result;
+                continue;
+            }
+            break;
+        }
+        if actual.is_none() || actual.index() >= self.body.node_count() {
+            return;
+        }
+        let actual_ty = self.body.ty(actual).core;
+        let base_ty = self.pt.fcu.pool.callback_base(actual_ty);
+        if matches!(
+            self.pt.fcu.pool.view(base_ty),
+            semantic_pool::TermData::Function { .. }
+                | semantic_pool::TermData::PureFunction(_)
+                | semantic_pool::TermData::UnsafeFunction(_)
+                | semantic_pool::TermData::AbiFunction { .. }
+        ) {
+            return;
+        }
+        match self.body.expr_view(actual) {
+            ExprView::Function(_) | ExprView::FunctionInstance { .. } => return,
+            ExprView::Closure { .. } => {
+                if self.last_expr_is_proven_repeatable && !self.last_expr_is_oneshot_closure {
+                    return;
+                }
+                self.emit_error(
+                    site,
+                    diag_code::USE_AFTER_MOVE,
+                    "cannot store closure consuming an affine capture into `refines { repeatable(itself) }` callback",
+                );
+                return;
+            }
+            ExprView::Local(l) => {
+                if let Some(track) = state.locals.get(l.index()) {
+                    if track.is_oneshot_closure {
+                        self.emit_error(
+                            site,
+                            diag_code::USE_AFTER_MOVE,
+                            "cannot store one-shot closure into `refines { repeatable(itself) }` callback",
+                        );
+                        return;
+                    }
+                    if track.is_proven_repeatable_closure {
+                        return;
+                    }
+                    let origin = track
+                        .callable_origin_param
+                        .map(|p| p as usize)
+                        .unwrap_or(l.index());
+                    if origin < self.param_callable_multi.len() {
+                        self.param_callable_multi[origin] = true;
+                        return;
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.emit_error(
+            site,
+            diag_code::USE_AFTER_MOVE,
+            "cannot prove callback satisfies `repeatable(itself)` refinement",
+        );
+    }
+
     fn verify_loop_back_edge(
         &mut self,
         entry_locals: &[LocalTrack],
@@ -4668,6 +4887,19 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         loop_expr: ExprId,
     ) {
         for (i, (entry, back)) in entry_locals.iter().zip(back_locals.iter()).enumerate() {
+            // Issue #0411: a callable invoked on any path that can reach the loop header again
+            // (normal fallthrough or `continue`) may execute more than once across iterations.
+            // Calls that exit immediately (e.g. `return f();` or `break`) never reach this back-edge.
+            if back.callable_invocations > entry.callable_invocations {
+                let origin = entry
+                    .callable_origin_param
+                    .or(back.callable_origin_param)
+                    .map(|p| p as usize)
+                    .unwrap_or(i);
+                if origin < self.param_callable_multi.len() {
+                    self.param_callable_multi[origin] = true;
+                }
+            }
             if self.local_is_copy[i] && !entry.is_oneshot_closure {
                 continue;
             }
@@ -5828,6 +6060,9 @@ pub fn verify_affine_and_cleanup(
             state.declare_in_scope(l);
             state.locals[i].state = InitState::Live;
             state.locals[i].init_expr = Some(body.root);
+            if i < param_count {
+                state.locals[i].callable_origin_param = Some(i as u32);
+            }
         }
     }
 
@@ -5856,6 +6091,7 @@ pub fn verify_affine_and_cleanup(
         active_dp_handler_frames: Vec::new(),
         unsafe_depth: 0,
         last_expr_is_oneshot_closure: false,
+        last_expr_is_proven_repeatable: false,
         last_expr_is_linear_closure: false,
         last_expr_is_owned_dyn: false,
         has_drop_across_unwind_point: false,
@@ -5884,7 +6120,7 @@ pub fn verify_affine_and_cleanup(
     }
 
     // Enforce `requires repeatable(f)` at non-private contract boundaries for closure parameters
-    // invoked multiple times (Issue #0408 / `docs/functions/higher-order-functions.md`).
+    // invoked multiple times or stored into `refines { repeatable(itself) }` fields (Issues #0408, #0412).
     let (boundary, _, is_spec) = crate::provider::resolve_body_contract_header(
         body,
         checker.pt.fcu.decls.meta(body.header.decl).copied(),
@@ -5896,19 +6132,34 @@ pub fn verify_affine_and_cleanup(
             .get(body.header.decl.0)
             .copied(),
     );
+    let sig_guarantees = checker
+        .provider
+        .resolve_decl_sig(checker.pt, body.header.decl)
+        .map(|sig| {
+            checker
+                .pt
+                .fcu
+                .pool
+                .extra_slice(sig.result_guarantees)
+                .to_vec()
+        });
+    let sig_words = sig_guarantees.as_deref().unwrap_or_default();
+    let param_declared_repeatable = |idx: usize| -> bool {
+        let pty = body
+            .locals
+            .get(idx)
+            .map(|m| m.ty.core)
+            .unwrap_or(TermId::UNIT);
+        checker
+            .pt
+            .fcu
+            .pool
+            .has_callback_guarantee(pty, semantic_pool::callback_guarantee::REPEATABLE)
+            || fcu::decl_table::SignatureGuarantee::decode(sig_words).any(
+                |g| matches!(g, fcu::decl_table::SignatureGuarantee::Repeatable(slot) if slot == idx as u32),
+            )
+    };
     if !is_spec && boundary != fcu::ContractBoundary::Private {
-        let sig_guarantees = checker
-            .provider
-            .resolve_decl_sig(checker.pt, body.header.decl)
-            .map(|sig| {
-                checker
-                    .pt
-                    .fcu
-                    .pool
-                    .extra_slice(sig.result_guarantees)
-                    .to_vec()
-            });
-        let words = sig_guarantees.as_deref().unwrap_or_default();
         for i in 0..param_count {
             if !checker.param_callable_multi.get(i).copied().unwrap_or(false) {
                 continue;
@@ -5918,17 +6169,15 @@ pub fn verify_affine_and_cleanup(
                 .get(i)
                 .map(|m| m.ty.core)
                 .unwrap_or(TermId::UNIT);
+            let pbase = checker.pt.fcu.pool.callback_base(pty);
             if !matches!(
-                checker.pt.fcu.pool.view(pty),
+                checker.pt.fcu.pool.view(pbase),
                 semantic_pool::TermData::ContextualClosure { .. }
                     | semantic_pool::TermData::Closure { .. }
             ) {
                 continue;
             }
-            let declared_repeatable = fcu::decl_table::SignatureGuarantee::decode(words).any(
-                |g| matches!(g, fcu::decl_table::SignatureGuarantee::Repeatable(slot) if slot == i as u32),
-            );
-            if !declared_repeatable {
+            if !param_declared_repeatable(i) {
                 let pname = body
                     .locals
                     .get(i)
@@ -5939,7 +6188,7 @@ pub fn verify_affine_and_cleanup(
                     body.root,
                     diag_code::USE_AFTER_MOVE,
                     format!(
-                        "public/interface function invokes closure parameter `{pname}` more than once without `requires repeatable({pname})`"
+                        "public/interface function uses closure parameter `{pname}` as repeatable without `requires repeatable({pname})`"
                     ),
                 );
             }
@@ -5965,6 +6214,7 @@ pub fn verify_affine_and_cleanup(
                     .get(i)
                     .copied()
                     .unwrap_or(false)
+                    || param_declared_repeatable(i)
                 {
                     PointerParamAttrs::CALLABLE_MULTI
                 } else {
@@ -6655,7 +6905,7 @@ fn collect_copy_rigids_from_precondition(
 
 fn type_is_callable(fcu: &fcu::Fcu, ty: TermId) -> bool {
     matches!(
-        fcu.pool.view(ty),
+        fcu.pool.view(fcu.pool.callback_base(ty)),
         semantic_pool::TermData::ContextualClosure { .. }
             | semantic_pool::TermData::Closure { .. }
             | semantic_pool::TermData::Function { .. }
@@ -6669,7 +6919,7 @@ fn type_may_contain_closure(fcu: &fcu::Fcu, ty: TermId, depth: u8) -> bool {
     if depth > 4 {
         return false;
     }
-    match fcu.pool.view(ty) {
+    match fcu.pool.view(fcu.pool.callback_base(ty)) {
         semantic_pool::TermData::ContextualClosure { .. }
         | semantic_pool::TermData::Closure { .. }
         | semantic_pool::TermData::ClosureContextValue { .. } => true,

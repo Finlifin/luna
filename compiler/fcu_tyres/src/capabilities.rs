@@ -741,7 +741,7 @@ fn extract_concrete_closure_captures(
     pool: &semantic_pool::SemanticPool,
     subject: TermId,
 ) -> Option<SmallVec<[TermId; 4]>> {
-    match pool.view(subject) {
+    match pool.view(pool.callback_base(subject)) {
         TermData::Closure { environment, .. } => Some(environment),
         TermData::ContextualClosure { context, .. } => match pool.view(context) {
             TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => Some(elems),

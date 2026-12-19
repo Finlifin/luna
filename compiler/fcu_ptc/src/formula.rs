@@ -815,6 +815,9 @@ pub fn term_has_bound_or_hole(pool: &SemanticPool, root: TermId) -> bool {
                 stack.push(base);
                 stack.extend(args);
             }
+            TermData::RefinedCallback { base, .. } => {
+                stack.push(base);
+            }
             TermData::Function { params, result } => {
                 stack.push(result);
                 for p in params {

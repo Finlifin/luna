@@ -1094,6 +1094,7 @@ fn unwrap_callable_core(pool: &semantic_pool::SemanticPool, mut core: TermId) ->
             | TermData::UnsafeFunction(inner)
             | TermData::ComptimeFunction(inner)
             | TermData::AbiFunction { inner, .. }
+            | TermData::RefinedCallback { base: inner, .. }
             | TermData::Closure {
                 signature: inner, ..
             }

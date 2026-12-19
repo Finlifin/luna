@@ -1011,6 +1011,9 @@ fn layout_with_niche_at(
                 }),
             })
         }
+        TermData::RefinedCallback { base, .. } => {
+            layout_with_niche_at(world, base, depth + 1, visiting, fuel)
+        }
         TermData::ContextualClosure { context, signature } => {
             let ptr = pointer_layout(world, ty)?;
             let mut layouts = SmallVec::<[TypeLayout; 8]>::new();

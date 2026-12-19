@@ -103,6 +103,9 @@ impl<'a, H: ComptimeHost + ?Sized> HostLayoutWorld<'a, H> {
                     stack.push(base);
                     stack.extend(args);
                 }
+                TermData::RefinedCallback { base, .. } => {
+                    stack.push(base);
+                }
                 TermData::NormalForm { head, args, .. } => {
                     self.prime_decl(head);
                     stack.extend(args);

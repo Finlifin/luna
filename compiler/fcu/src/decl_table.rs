@@ -639,6 +639,12 @@ pub enum SignatureGuarantee<'a> {
     WriteView(u32, u32),
     /// Parameter slot requires a repeatable callable (`requires repeatable(f)`).
     Repeatable(u32),
+    /// Parameter slot requires a callback that does not escape its arguments (`requires nonescaping_args(f)`).
+    NonescapingArgs(u32),
+    /// Parameter slots `(a, b)` required separated with carried-view bitmask (bit 0 = `a`, bit 1 = `b`).
+    SeparatedCarried(u32, u32, u32),
+    /// Return reachability targeting a trait's abstract `spec fn` view (`(slot, member_ordinal)`).
+    ReachView(u32, u32),
 }
 
 impl<'a> SignatureGuarantee<'a> {
@@ -653,6 +659,9 @@ impl<'a> SignatureGuarantee<'a> {
             Self::ReadView(slot, view) => out.extend([25, slot, view]),
             Self::WriteView(slot, view) => out.extend([26, slot, view]),
             Self::Repeatable(slot) => out.extend([30, slot]),
+            Self::NonescapingArgs(slot) => out.extend([31, slot]),
+            Self::SeparatedCarried(a, b, mask) => out.extend([32, a, b, mask]),
+            Self::ReachView(slot, view) => out.extend([33, slot, view]),
             Self::System => out.push(2),
             Self::Kill(slot) => out.extend([3, slot]),
             Self::Reach(slot, []) => out.extend([4, slot]),
@@ -721,6 +730,13 @@ impl<'a> SignatureGuarantee<'a> {
                         25 => Self::ReadView(slot, *words.split_off_first()?),
                         26 => Self::WriteView(slot, *words.split_off_first()?),
                         30 => Self::Repeatable(slot),
+                        31 => Self::NonescapingArgs(slot),
+                        32 => {
+                            let b = *words.split_off_first()?;
+                            let mask = *words.split_off_first()?;
+                            Self::SeparatedCarried(slot, b, mask)
+                        }
+                        33 => Self::ReachView(slot, *words.split_off_first()?),
                         7 => Self::ReachDeref(slot, &[]),
                         12 => Self::Connect(slot, *words.split_off_first()?),
                         15 => Self::GhostWritable(slot),

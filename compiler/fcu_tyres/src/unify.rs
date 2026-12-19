@@ -1040,6 +1040,26 @@ fn unify_frozen(
         }),
 
         (
+            TermData::RefinedCallback {
+                base: b1,
+                guarantees: g1,
+            },
+            TermData::RefinedCallback {
+                base: b2,
+                guarantees: g2,
+            },
+        ) if g1 == g2 => unify_frozen(
+            pool,
+            tid,
+            TypeRef::new(*b1, tr1.env),
+            TypeRef::new(*b2, tr2.env),
+            depth + 1,
+            ptc,
+            opts,
+            budget,
+        ),
+
+        (
             TermData::ContextualClosure {
                 context: c1,
                 signature: s1,
@@ -1788,6 +1808,60 @@ fn unify_template_vs_frozen<'bump>(
                 budget,
             )
         }
+
+        (
+            TermData::RefinedCallback {
+                base: tb,
+                guarantees: tg,
+            },
+            TermData::RefinedCallback {
+                base: ab,
+                guarantees: ag,
+            },
+        ) if tg == ag => unify_template_vs_frozen(
+            arena,
+            pool,
+            tid,
+            *tb,
+            tmpl_env,
+            args,
+            TypeRef::new(*ab, actual.env),
+            nesting,
+            depth + 1,
+            ptc,
+            opts,
+            budget,
+        ),
+
+        (TermData::RefinedCallback { base: tb, .. }, _) if depth == 0 => unify_template_vs_frozen(
+            arena,
+            pool,
+            tid,
+            *tb,
+            tmpl_env,
+            args,
+            actual,
+            nesting,
+            depth + 1,
+            ptc,
+            opts,
+            budget,
+        ),
+
+        (_, TermData::RefinedCallback { base: ab, .. }) if depth == 0 => unify_template_vs_frozen(
+            arena,
+            pool,
+            tid,
+            template,
+            tmpl_env,
+            args,
+            TypeRef::new(*ab, actual.env),
+            nesting,
+            depth + 1,
+            ptc,
+            opts,
+            budget,
+        ),
 
         (
             TermData::ContextualClosure {
@@ -2713,6 +2787,9 @@ pub(crate) fn push_children(data: TermData, depth: u32, stack: &mut SmallVec<[(T
             for a in args {
                 stack.push((a, depth));
             }
+        }
+        TermData::RefinedCallback { base, .. } => {
+            stack.push((base, depth));
         }
 
         TermData::Function { params, result } => {

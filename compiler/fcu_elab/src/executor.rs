@@ -4339,7 +4339,9 @@ pub(crate) fn term_mentions_clause_indices(
                 })
                 || term_mentions_clause_indices(pool, value, target_depth, indices, rec_depth + 1)
         }
-        TermData::RuntimeField { base, .. } | TermData::RefinedTrait { base, .. } => {
+        TermData::RuntimeField { base, .. }
+        | TermData::RefinedTrait { base, .. }
+        | TermData::RefinedCallback { base, .. } => {
             term_mentions_clause_indices(pool, base, target_depth, indices, rec_depth + 1)
         }
         TermData::ErrorResult { errors, result } => {
@@ -4410,7 +4412,9 @@ fn term_contains_any_type(pool: &semantic_pool::SemanticPool, term: TermId, dept
         TermData::ValListConcat { parts, .. } => parts
             .into_iter()
             .any(|a| term_contains_any_type(pool, a, depth + 1)),
-        TermData::RefinedTrait { base, .. } => term_contains_any_type(pool, base, depth + 1),
+        TermData::RefinedTrait { base, .. } | TermData::RefinedCallback { base, .. } => {
+            term_contains_any_type(pool, base, depth + 1)
+        }
         _ => false,
     }
 }

@@ -589,6 +589,14 @@ impl<W: TypeIdWorld> MerkleEngine<'_, W> {
                 }
                 Ok(d.finish())
             }
+            TermData::RefinedCallback { base, guarantees } => {
+                let mut d = CanonicalDigest::new(b"refined-callback");
+                d.u32(target_bits);
+                let bd = self.arg_digest(base, depth + 1)?;
+                d.digest32(&bd);
+                d.u8(guarantees);
+                Ok(d.finish())
+            }
             TermData::NormalForm {
                 head,
                 sort: Sort::Type,

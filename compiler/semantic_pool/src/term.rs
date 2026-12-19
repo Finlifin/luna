@@ -480,6 +480,12 @@ impl AbiKind {
     }
 }
 
+/// Callback value-refinement guarantee bitflags carried on [`TermKey::RefinedCallback`].
+pub mod callback_guarantee {
+    pub const REPEATABLE: u8 = 1 << 0;
+    pub const NONESCAPING_ARGS: u8 = 1 << 1;
+}
+
 /// Borrowed input key for zero-allocation term interning into [`crate::SemanticPool`].
 #[derive(Clone, Debug)]
 pub enum TermKey<'a> {
@@ -512,6 +518,10 @@ pub enum TermKey<'a> {
         base: TermId,
         interface: DeclId,
         args: &'a [TermId],
+    },
+    RefinedCallback {
+        base: TermId,
+        guarantees: u8,
     },
     NormalForm {
         head: DeclId,
@@ -719,6 +729,10 @@ pub enum TermData {
         base: TermId,
         interface: DeclId,
         args: SmallVec<[TermId; 2]>,
+    },
+    RefinedCallback {
+        base: TermId,
+        guarantees: u8,
     },
     NormalForm {
         head: DeclId,

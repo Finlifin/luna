@@ -1789,17 +1789,23 @@ impl fmt::Display for MemoryRootKind {
     }
 }
 
-/// 3 unary memory-specification view operations (`0x92 MEM_SPEC_UNARY`).
+/// 4 unary memory-specification view operations (`0x92 MEM_SPEC_UNARY`).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MemSpecUnaryOp {
     CellView = 0,
     StrView = 1,
     AddrPtr = 2,
+    CarriedView = 3,
 }
 
 impl MemSpecUnaryOp {
-    pub const ALL: &'static [Self] = &[Self::CellView, Self::StrView, Self::AddrPtr];
+    pub const ALL: &'static [Self] = &[
+        Self::CellView,
+        Self::StrView,
+        Self::AddrPtr,
+        Self::CarriedView,
+    ];
 
     #[inline]
     pub const fn from_u8(raw: u8) -> Option<Self> {
@@ -1807,6 +1813,7 @@ impl MemSpecUnaryOp {
             0 => Some(Self::CellView),
             1 => Some(Self::StrView),
             2 => Some(Self::AddrPtr),
+            3 => Some(Self::CarriedView),
             _ => None,
         }
     }
@@ -1817,6 +1824,7 @@ impl MemSpecUnaryOp {
             Self::CellView => "mem-cell-view",
             Self::StrView => "mem-str-view",
             Self::AddrPtr => "mem-addr-ptr",
+            Self::CarriedView => "mem-carried-view",
         }
     }
 }

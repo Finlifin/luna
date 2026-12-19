@@ -59,7 +59,7 @@ pub use shard::{
 };
 pub use term::{
     AbiKind, BigIntData, BitVecData, DecimalData, DomainMarker, EffectOp, EffectOpRef, ParamSpec,
-    Primitive, TermData, TermKey,
+    Primitive, TermData, TermKey, callback_guarantee,
 };
 pub use type_id::{
     CanonicalDigest, ConcreteEnumInfoIds, ConcreteStructInfoIds, ConcreteVariantInfoIds,

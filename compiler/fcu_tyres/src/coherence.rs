@@ -343,6 +343,9 @@ fn find_local_identity(
                 }
                 stack.push(base);
             }
+            TermData::RefinedCallback { base, .. } => {
+                stack.push(base);
+            }
             TermData::NormalForm { head, sort, args } => {
                 if sort == semantic_pool::Sort::Type
                     && fcu.decls.meta(head).is_some_and(|m| m.pkg == impl_pkg)

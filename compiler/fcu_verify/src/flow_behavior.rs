@@ -1787,7 +1787,9 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                             matches!(
                                 g,
                                 SignatureGuarantee::Separated(..)
+                                    | SignatureGuarantee::SeparatedCarried(..)
                                     | SignatureGuarantee::Repeatable(..)
+                                    | SignatureGuarantee::NonescapingArgs(..)
                             )
                         })
                         .count()

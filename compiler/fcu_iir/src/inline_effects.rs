@@ -190,6 +190,7 @@ fn callee_type_may_perform(fcu: &Fcu, callee_ty: TermId, target: DeclId) -> bool
             | TermData::ComptimeFunction(inner)
             | TermData::AbiFunction { inner, .. }
             | TermData::NormalFormFunction { inner, .. } => cur = inner,
+            TermData::RefinedCallback { base, .. } => cur = base,
             TermData::Closure { signature, .. } | TermData::ContextualClosure { signature, .. } => {
                 cur = signature
             }

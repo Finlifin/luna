@@ -1497,6 +1497,7 @@ pub(crate) fn register_protocol_if_match(
         }
         ("builtin", "union_view", DeclKind::Function) => fcu.protocols.union_view = Some(decl),
         ("builtin", "empty_view", DeclKind::Function) => fcu.protocols.empty_view = Some(decl),
+        ("builtin", "carried_view", DeclKind::Function) => fcu.protocols.carried_view = Some(decl),
         ("builtin", "AsCell", DeclKind::Trait) => fcu.protocols.as_cell_trait = Some(decl),
         ("builtin", "Copy", DeclKind::Trait) => fcu.protocols.copy_trait = Some(decl),
         ("builtin", "Clone", DeclKind::Trait) => fcu.protocols.clone_trait = Some(decl),

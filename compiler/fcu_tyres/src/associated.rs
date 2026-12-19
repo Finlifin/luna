@@ -136,6 +136,7 @@ pub fn contains_symbolic_param(pool: &semantic_pool::SemanticPool, root: TermId)
             TermData::RefinedTrait { base, args, .. } => {
                 rec(pool, base, depth + 1) || args.into_iter().any(|a| rec(pool, a, depth + 1))
             }
+            TermData::RefinedCallback { base, .. } => rec(pool, base, depth + 1),
             TermData::Pointer(i)
             | TermData::Optional(i)
             | TermData::Lift(i)
