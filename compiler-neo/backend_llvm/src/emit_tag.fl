@@ -70,6 +70,26 @@ impl:tagged Writer {
         self.ir.number(k, sentinel)
     }
 
+    fn pattern_row(*self, t: TermId) -> !LlvmBackendErr TermId {
+        let pool = self.frame.module.*.pool.*;
+        return t while pool.tag_of(t) != RawTermTag.pointer;
+        TermId.from_raw(pool.data_of(t)).ok_or(LlvmBackendErr.VerificationFailed)
+    }
+
+    -- Match the tag before projecting. A borrowed result always refers to
+    -- the active payload in its own storage, including zero-sized payloads.
+    fn result_payload(*self, v: Operand, t: TermId, label: u32) -> !LlvmBackendErr Tuple<Operand, TermId> {
+        let row = self.pattern_row(t)!;
+        let child = self.pattern_error_payload(row, label)!;
+        if row == t {
+            return (self.unpack_error(v, row, child)!, child);
+        }
+        return error LlvmBackendErr.VerificationFailed while kind_of(v) != .pointer;
+        let m = self.frame.module.*;
+        let address = emit_fn.pointer(self.ir.at_offset(addr_of(v), m.layout(row)!.align));
+        (address, m.pool.*.alloc_term(RawTermTag.pointer, child.raw_u32()))
+    }
+
     fn pattern_error_payload(*self, row: TermId, raw: u32) -> !LlvmBackendErr TermId {
         let m = self.frame.module.*;
         return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(row)
@@ -142,6 +162,9 @@ impl:tagged Writer {
         if tag == RawTermTag.pointer {
             return error LlvmBackendErr.VerificationFailed while kind_of(input) != .pointer;
             let opt = TermId.from_raw(m.pool.*.data_of(core)).ok_or(LlvmBackendErr.VerificationFailed)!;
+            if m.pool.*.tag_of(opt) == RawTermTag.error_qualified {
+                return self.ir.load(.integer(self.frame.tag_width(opt)), addr_of(input));
+            }
             return error LlvmBackendErr.VerificationFailed while m.pool.*.tag_of(opt)
                 != RawTermTag.optional;
             let child = TermId.from_raw(m.pool.*.data_of(opt)).ok_or(LlvmBackendErr.VerificationFailed)!;
@@ -223,8 +246,8 @@ impl:tagged Writer {
                     continue;
                 }
                 if op == RawPatOp.error_result {
-                    let child = self.pattern_error_payload(t, tag)!;
-                    v = self.unpack_error(v, t, child)!;
+                    let (payload, child) = self.result_payload(v, t, tag)!;
+                    v = payload;
                     t = child;
                     continue;
                 }

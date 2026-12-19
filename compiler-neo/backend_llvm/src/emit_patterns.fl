@@ -58,15 +58,14 @@ impl:patterns Writer {
             },
 
             op == RawPatOp.error_result => {
-                let child = self.pattern_error_payload(t, hi)!;
-                let expected = self.pattern_error_tag(t, hi)!;
+                let expected = self.pattern_error_tag(self.pattern_row(t)!, hi)!;
                 let tag = self.tag_value(v, t, 0u32)!;
                 self
                     .test_pattern(
                         self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), expected.as(u64))),
                         fail,
                     );
-                let payload = self.unpack_error(v, t, child)!;
+                let (payload, child) = self.result_payload(v, t, hi)!;
                 self.pattern(self.child_pattern(lo, id)!, payload, child, fail, depth + 1u32)!;
             },
 

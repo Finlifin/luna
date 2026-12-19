@@ -103,8 +103,13 @@ impl:control Lower {
     fn error_case(*self, plan: CompactMatchPlan, domain: u32, raw: u32) -> !IirVerifyErr u32 {
         let label = self.error_label(raw)!;
         return label while domain == 0u32;
-        let row = self.specialize(plan.scrutinee_ty)!.core;
+        let subject = self.specialize(plan.scrutinee_ty)!.core;
         let pool = self.fc.*.pool;
+        let row = if pool.tag_of(subject) == RawTermTag.pointer {
+            TermId.from_raw(pool.data_of(subject)).ok_or(IirVerifyErr.InvalidControlTarget)!
+        } else {
+            subject
+        }
         return error IirVerifyErr.InvalidControlTarget while pool.tag_of(row) != RawTermTag.error_qualified;
         let n = pool.extra_slice(row).len_usize();
         return error IirVerifyErr.InvalidControlTarget while n != domain.as(usize) + 1usize;

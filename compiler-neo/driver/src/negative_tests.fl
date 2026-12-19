@@ -1839,3 +1839,35 @@ test entry_snapshots_do_not_survive_a_prior_write_or_opaque_call {
     repair(7301u16, call.as_str(), ok.as_str());
     repair(7301u16, reversed.as_str(), ok.as_str());
 }
+
+test borrowed_results_retain_the_owner_on_both_branches {
+    let prefix = "enum SmallErr { Bad, } pub fn take(p:*!SmallErr i32) -> ";
+    let success = "?*i32 { p match { x! => x, error err => null, } }";
+    let failure = "?*SmallErr { p match { x! => null, error err => err, } }";
+    let bad = assemble(prefix, "", success);
+    let good = assemble(prefix, "&p ", success);
+    repair(7304u16, bad.as_str(), good.as_str());
+    let bad_err = assemble(prefix, "", failure);
+    let good_err = assemble(prefix, "&p ", failure);
+    repair(7304u16, bad_err.as_str(), good_err.as_str());
+
+    let before = "i32 { p match { x! => { ";
+    let invalid = assemble(prefix, before, "p.* = error SmallErr.Bad; x.* }, error err => 0i32, } }");
+    let update = assemble(prefix, before, "x.* = 7i32; x.* }, error err => 0i32, } }");
+    repair(7303u16, invalid.as_str(), update.as_str());
+}
+
+test borrowed_results_reject_moves_and_extra_indirection {
+    let prefix = "enum SmallErr { Bad, } struct Resource { value:i32, } pub fn take(p:";
+    let body = "!SmallErr Resource) -> i32 { p match { x! => x.value.*, error err => 0i32, } }";
+    let valid = assemble(prefix, "*", body);
+    let nested = assemble(prefix, "**", body);
+    repair(2202u16, nested.as_str(), valid.as_str());
+    let moved =
+        assemble(
+            prefix,
+            "*!SmallErr Resource) -> Resource { ",
+            "p match { x! => x.*, error err => Resource { value:0i32 }, } }",
+        );
+    repair(2225u16, moved.as_str(), valid.as_str());
+}

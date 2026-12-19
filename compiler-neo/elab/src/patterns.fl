@@ -323,13 +323,17 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         success: bool,
         domains: *Vec<VariantDomain>,
     ) -> !ElabErr PatId {
-        let subject = self.value_operand(input_type).ok_or(ElabErr.InvalidType)!;
+        let borrowed = self.pointee(input_type);
+        return error self
+            .pointer_at_comptime() while borrowed.is_some() and self.phase() == .comptime_phase;
+        let subject = self.value_operand(borrowed.unwrap_or(input_type)).ok_or(ElabErr.InvalidType)!;
         return error ElabErr.InvalidPattern while fc.pool.tag_of(subject.core)
             != RawTermTag.error_qualified;
         let child = self.child(n, 0usize)!;
 
         if success {
-            let value = self.component(subject, self.signature_term(subject.core, 0usize)!);
+            let payload = self.component(subject, self.signature_term(subject.core, 0usize)!);
+            let value = if borrowed.is_some() { self.pointer_to(payload) } else { payload }
             let inner = self.pattern(child, value, domains)!;
 
             return self
@@ -351,7 +355,9 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             if not alternatives.is_empty() {
                 self.alternatives.* = Alternatives { start: start, end: end }
             }
-            let result = self.pattern(child, self.component(subject, label), domains, .selected = selected);
+            let payload = self.component(subject, label);
+            let value = if borrowed.is_some() { self.pointer_to(payload) } else { payload }
+            let result = self.pattern(child, value, domains, .selected = selected);
             self.alternatives.* = outer;
             let inner = result!;
             if alternatives.is_empty() {
@@ -1002,7 +1008,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         warn: bool,
     ) -> !ElabErr ExprId {
         let actual = self.value_type(value);
-        let t = self.value_operand(actual).ok_or(ElabErr.InvalidType)!;
+        let shape = self.pointee(actual).unwrap_or(actual);
+        let t = self.value_operand(shape).ok_or(ElabErr.InvalidType)!;
         var errors = Vec<TermId>.new();
         if fc.pool.tag_of(t.core) == RawTermTag.error_qualified {
             for i in 2usize..fc.pool.extra_slice(t.core).len_usize() {

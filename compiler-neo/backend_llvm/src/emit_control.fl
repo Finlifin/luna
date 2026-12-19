@@ -145,10 +145,10 @@ impl:control Writer {
                         let edge = unit.tag_target(targets, j).ok_or(LlvmBackendErr.VerificationFailed)!;
                         let label = if
                             domain == 0u32
-                                and self.frame.module.*.pool.*.tag_of(core)
+                                and self.frame.module.*.pool.*.tag_of(self.pattern_row(core)!)
                                     == luna_pool.RawTermTag.error_qualified
                         {
-                            self.pattern_error_tag(core, edge.tag)!
+                            self.pattern_error_tag(self.pattern_row(core)!, edge.tag)!
                         } else {
                             edge.tag
                         }

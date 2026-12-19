@@ -72,10 +72,10 @@ impl:origins Analysis {
         }
     }
 
-    -- A borrowed optional reads the selector at the owner. The interior
+    -- A borrowed sum reads the selector at the owner. The interior
     -- pointer remains valid through writes to T, but not replacement of
-    -- the owner (or any enclosing optional).
-    fn optional_origin(
+    -- the owner or an enclosing sum.
+    fn payload_origin(
         *self,
         graph: *DependencyGraph,
         source: ExprId,
@@ -125,7 +125,7 @@ impl:origins Analysis {
             subject = body.ty_of(source).ok_or(VerifyErr.CfgMalformed)!.core;
         }
         var layers = borrowed;
-        if node.op matches .optional_present or .optional_absent {
+        if node.op matches .optional_present or .optional_absent or .error_result {
             if subject is t? do {
                 var core = argument_carrier(pool, t)!;
                 let indirect = layers != 0usize or pool.tag_of(core) == RawTermTag.pointer;
@@ -134,11 +134,26 @@ impl:origins Analysis {
                         core = TermId.from_raw(pool.data_of(core)).ok_or(VerifyErr.CfgMalformed)!;
                         core = argument_carrier(pool, core)!;
                     }
-                    self.optional_origin(graph, source, layers, null)!;
+                    self.payload_origin(graph, source, layers, null)!;
                     layers += 1usize;
                 }
-                return error VerifyErr.CfgMalformed while pool.tag_of(core) != RawTermTag.optional;
-                subject = TermId.from_raw(pool.data_of(core)).ok_or(VerifyErr.CfgMalformed)!;
+                if node.op == .error_result {
+                    if pool.tag_of(core) == .error_qualified {
+                        let key = node.first.as(u32);
+                        let raw = if key == u32.MAX {
+                            pool.extra_word(core, 0usize).ok_or(VerifyErr.CfgMalformed)!
+                        } else {
+                            key
+                        }
+                        subject = TermId.from_raw(raw).ok_or(VerifyErr.CfgMalformed)!;
+                    } else {
+                        return error VerifyErr.CfgMalformed while indirect;
+                        subject = null;
+                    }
+                } else {
+                    return error VerifyErr.CfgMalformed while pool.tag_of(core) != RawTermTag.optional;
+                    subject = TermId.from_raw(pool.data_of(core)).ok_or(VerifyErr.CfgMalformed)!;
+                }
             }
         } else if not (node.op matches .observe or .binding or .guard or .or_op) {
             subject = null;
@@ -154,7 +169,7 @@ impl:origins Analysis {
             if carries_view(self.fc.*, t, 0u32) {
                 graph.reset(.local(local));
                 if layers != 0usize {
-                    self.optional_origin(graph, source, layers - 1usize, Slot.local(local))!;
+                    self.payload_origin(graph, source, layers - 1usize, Slot.local(local))!;
                 } else {
                     graph
                         .transfer(

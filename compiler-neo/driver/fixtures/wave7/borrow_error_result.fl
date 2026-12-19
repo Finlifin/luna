@@ -1,0 +1,27 @@
+enum SmallErr {
+    Bad,
+    Other,
+}
+
+fn modify(p: *!SmallErr i32) {
+    p match {
+        x! => {
+            x.* += 2i32;
+        },
+        error err => {
+            err.* = SmallErr.Other;
+        },
+    }
+}
+
+pub fn main() -> i32 {
+    var a: !SmallErr i32 = 40i32;
+    var b: !SmallErr i32 = error SmallErr.Bad;
+    modify(a.ref);
+    modify(b.ref);
+    let n! = a.ref else { return 1i32; }
+    b match {
+        error .Other => n.*,
+        _ => 2i32,
+    }
+}
