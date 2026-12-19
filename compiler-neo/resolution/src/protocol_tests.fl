@@ -953,3 +953,43 @@ test static_value_guards_reject_mixed_sorts_and_runtime_identity {
         std.panic.assert(not ptc.assume_guard(pool, mixed.as_slice()));
     }
 }
+
+test type_computation_evidence_requires_a_proven_constructor {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    var pt = PerThread<unit.ref>.new(0u8);
+    var world = ImplOverlay<>.new();
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    let linear = id(41u32);
+    world.register(.resource(.linear), linear);
+    let arg = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let args = [1u32, TermId.ty_type.raw_u32(), 0u32, 1u32, arg.raw_u32()];
+    let projected = pool.intern(RawTermTag.comptime_call, 0u32, args.as_slice());
+    world
+        .push_assumption(
+            overlay.CallerAssumption {
+                assumption_id: 0u32,
+                trait_decl: linear,
+                subject: ty(projected),
+                phase: .runtime_phase,
+            },
+        );
+
+    let words = [TermId.ty_memory_view.raw_u32(), 0u32];
+    let signature = ty(pool.intern(RawTermTag.function, 0u32, words.as_slice()));
+    let fn_props = classify_resource_traits(pt.ref, signature, world.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(not fn_props.is_linear);
+    let mark = ptc.checkpoint();
+    ptc.assume(.ty_eq(projected, TermId.ty_u32));
+    let value = ty(TermId.ty_u32);
+    std
+        .panic
+        .assert(classify_resource_traits(pt.ref, value, world.ref, inf.ref, ptc.ref).unwrap().is_linear);
+    ptc.rollback(mark);
+    std
+        .panic
+        .assert(
+            not classify_resource_traits(pt.ref, value, world.ref, inf.ref, ptc.ref).unwrap().is_linear,
+        );
+}

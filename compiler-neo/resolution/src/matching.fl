@@ -212,7 +212,11 @@ where
             -- assumption itself before considering the callable's
             -- signature, which can mention memory outside the PTC.
             let target = self.unit.*.pool.tag_of(q.subject.core);
-            if abstract_head(tag) and congruence.constructor(target) and not self.has_pending_fact() {
+
+            -- A suspended type computation has no constructor of its own.
+            -- It can match a concrete head only through a caller equation.
+            let open = abstract_head(tag) or tag == RawTermTag.comptime_call;
+            if open and congruence.constructor(target) and not self.has_pending_fact() {
                 let rep? = self.constructor_of(subject.core)! else { return error TrialErr.Rejected; }
                 return error TrialErr.Rejected while self.unit.*.pool.tag_of(rep) != target;
             }
