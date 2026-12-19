@@ -776,6 +776,26 @@ struct ViewDep {
 
 impl ViewDep {
     #[inline]
+    fn alive(node: ResourceNodeId, origin_expr: ExprId) -> Self {
+        Self {
+            node,
+            generation: 0,
+            interior_generation: None,
+            nested: false,
+            rebind_generation: None,
+            layout_epoch: 0,
+            field: Projection::Whole,
+            strength: DepStrength::Alive,
+            origin_expr,
+            indirect_deref: false,
+            from_connect: false,
+            loaded_ptr: false,
+            field_aliased: false,
+            buffer_depth: 0,
+        }
+    }
+
+    #[inline]
     fn effective_buffer_depth(&self) -> u8 {
         if self.nested {
             self.buffer_depth.max(2)
@@ -3171,6 +3191,21 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         if let Some(name) = self.local_name(LocalIdx::new(slot)) {
             return name.to_string();
         }
+        let param_count = self.body.header.param_count as u32;
+        if slot >= param_count
+            && let Some(sig) = self.pt.fcu.decls.sigs.get(self.body.header.decl.0)
+            && let Some(param) =
+                fcu_tyres::decode_param_decls(&self.pt.fcu.pool, sig.type_params)
+                    .into_iter()
+                    .filter(|p| p.sort == fcu::Sort::Runtime)
+                    .nth((slot - param_count) as usize)
+            && let Some(sym) = param.name.get()
+        {
+            let name = self.pt.fcu.pool.sym_str(sym);
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
         format!("param #{slot}")
     }
 
@@ -3199,18 +3234,32 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         // Ordinary signatures store one domain TermId per parameter, with
         // no names. A domain is never a symbol, even for long signatures.
         let fcu = self.pt.fcu;
-        if fcu
-            .decls
-            .meta(callee)
-            .is_some_and(|m| m.kind == fcu::DeclKind::CodeGenerator)
-            && let Some(sig) = fcu.decls.sigs.get(callee.0)
-            && let Some(sym) = fcu_tyres::decode_param_decls(&fcu.pool, sig.normal_params)
-                .get(usize::from(param_idx))
-                .and_then(|param| param.name.get())
-        {
-            let name = fcu.pool.sym_str(sym);
-            if !name.is_empty() {
-                return name.to_string();
+        if let Some(sig) = fcu.decls.sigs.get(callee.0) {
+            let normal_count = crate::provider::inspect_fn_signature(fcu, sig.sig).0.len();
+            if usize::from(param_idx) >= normal_count
+                && let Some(param) = fcu_tyres::decode_param_decls(&fcu.pool, sig.type_params)
+                    .into_iter()
+                    .filter(|p| p.sort == fcu::Sort::Runtime)
+                    .nth(usize::from(param_idx) - normal_count)
+                && let Some(sym) = param.name.get()
+            {
+                let name = fcu.pool.sym_str(sym);
+                if !name.is_empty() {
+                    return name.to_string();
+                }
+            }
+            if fcu
+                .decls
+                .meta(callee)
+                .is_some_and(|m| m.kind == fcu::DeclKind::CodeGenerator)
+                && let Some(sym) = fcu_tyres::decode_param_decls(&fcu.pool, sig.normal_params)
+                    .get(usize::from(param_idx))
+                    .and_then(|param| param.name.get())
+            {
+                let name = fcu.pool.sym_str(sym);
+                if !name.is_empty() {
+                    return name.to_string();
+                }
             }
         }
         format!("param #{}", param_idx)
@@ -5508,8 +5557,42 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 };
                                 write_kill_projs.push(fallback);
                             }
-                            state.bump_interior_generation(dep.node, expr);
-                            state.bump_rebind_generation(dep.node, expr);
+                            if dep.interior_generation.is_none() {
+                                if !dep.field_aliased
+                                    && !dep.from_connect
+                                    && !dep.loaded_ptr
+                                    && !matches!(dep.field, Projection::DerefPath(_))
+                                {
+                                    for write_kill_proj in &write_kill_projs {
+                                        state.bump_interior_generation_at(
+                                            dep.node,
+                                            &write_kill_proj.interior_prefix(),
+                                            1,
+                                            u8::MAX,
+                                            expr,
+                                        );
+                                    }
+                                } else {
+                                    state.bump_interior_generation(dep.node, expr);
+                                }
+                                state.bump_rebind_generation(dep.node, expr);
+                            } else if !dep.field_aliased
+                                && !dep.from_connect
+                                && !matches!(dep.field, Projection::DerefPath(_))
+                                && has_owned_storage(self.pt.fcu, ptr_pointee_ty, 0)
+                                && dep.buffer_depth >= 1
+                            {
+                                state.bump_interior_generation_at(
+                                    dep.node,
+                                    &dep.field,
+                                    dep.buffer_depth.saturating_add(1),
+                                    u8::MAX,
+                                    expr,
+                                );
+                            } else {
+                                state.bump_interior_generation(dep.node, expr);
+                                state.bump_rebind_generation(dep.node, expr);
+                            }
                             for write_kill_proj in write_kill_projs {
                                 self.record_access_for_dep_with_field(
                                     state,
@@ -5843,7 +5926,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     arg_deps.push(self.eval_expr(state, arg.value));
                 }
                 let mut env_deps: SmallVec<[DepSet; 4]> = SmallVec::new();
+                let mut env_arg_exprs: SmallVec<[ExprId; 4]> = SmallVec::new();
                 for e in env_arguments.iter() {
+                    env_arg_exprs.push(e);
                     let ed = self.eval_expr(state, e);
                     // Validate every runtime-dependent `quote` environment argument is still
                     // alive/layout-stable at the callsite (Issue 0023 Q23-A).
@@ -5852,8 +5937,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                     env_deps.push(ed);
                 }
-                let call_deps =
-                    self.eval_call(state, expr, callee, &arg_deps, &arg_exprs, &env_deps);
+                let call_deps = self.eval_call(
+                    state,
+                    expr,
+                    callee,
+                    &arg_deps,
+                    &arg_exprs,
+                    &env_deps,
+                    &env_arg_exprs,
+                );
                 self.mark_comp_may_suspend();
                 call_deps
             }
@@ -5865,7 +5957,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     arg_exprs.push(arg);
                     arg_deps.push(self.eval_expr(state, arg));
                 }
-                let call_deps = self.eval_call(state, expr, callee, &arg_deps, &arg_exprs, &[]);
+                let call_deps =
+                    self.eval_call(state, expr, callee, &arg_deps, &arg_exprs, &[], &[]);
                 self.mark_comp_may_suspend();
                 call_deps
             }
@@ -8451,6 +8544,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn eval_call(
         &mut self,
         state: &mut TwoGraphState,
@@ -8459,6 +8553,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         arg_deps: &[DepSet],
         arg_exprs: &[ExprId],
         env_deps: &[DepSet],
+        env_arg_exprs: &[ExprId],
     ) -> DepSet {
         if !self.effect_comp_borrowed.is_empty() {
             for deps in arg_deps {
@@ -9062,26 +9157,142 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
         self.verify_reach_requirements(state, call_expr, callee_decl, arg_deps, arg_exprs, None);
 
-        // Enforce callee `requires separated(a, b)` disjointness obligations at the call site (`E7307`).
-        for pair in &contract.separated_pairs {
-            if let (Some(la), Some(rb)) = (
-                arg_deps.get(pair.param_a as usize),
-                arg_deps.get(pair.param_b as usize),
-            ) {
+        // Enforce callee `requires separated(a, b)` disjointness obligations at the call site (`E7307`),
+        // covering both regular parameters (`0..callee_param_count`) and runtime-dependent `quote`
+        // parameters (`callee_param_count..`, Issue #0394).
+        if !contract.separated_pairs.is_empty() {
+            let callee_param_count = self
+                .pt
+                .fcu
+                .decls
+                .sigs
+                .get(callee_decl.0)
+                .map(|s| crate::provider::inspect_fn_signature(self.pt.fcu, s.sig).0.len())
+                .unwrap_or(arg_deps.len());
+            let resolved_pairs: SmallVec<[(u16, u16, DepSet, ExprId, DepSet, ExprId); 4]> = {
+                let resolve_sep_slot =
+                    |state: &mut TwoGraphState, slot: u16| -> Option<(DepSet, ExprId)> {
+                        let idx = usize::from(slot);
+                        if idx < callee_param_count {
+                            return Some((
+                                arg_deps.get(idx)?.clone(),
+                                arg_exprs.get(idx).copied().unwrap_or(ExprId::NONE),
+                            ));
+                        }
+                        let env_idx = idx - callee_param_count;
+                        let pool = &self.pt.fcu.pool;
+                        if let ExprView::FunctionInstance { arguments, .. } =
+                            self.body.expr_view(callee_expr)
+                            && let Some(sig) = self.pt.fcu.decls.sigs.get(callee_decl.0)
+                            && let Some((tp_index, _)) =
+                                fcu_tyres::decode_param_decls(pool, sig.type_params)
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(_, p)| p.sort == fcu::Sort::Runtime)
+                                    .nth(env_idx)
+                            && let Some(&term) = pool.term_slice(arguments).get(tp_index)
+                        {
+                            match pool.view(term) {
+                                semantic_pool::TermData::Rigid {
+                                    decl,
+                                    sort: fcu::Sort::Runtime,
+                                } => {
+                                    if let Some(caller_env) = self.rigid_env_slot(decl)
+                                        && let Some(&nid) =
+                                            state.env_param_nodes.get(caller_env as usize)
+                                    {
+                                        let mut ds = DepSet::new();
+                                        insert_dep(&mut ds, ViewDep::alive(nid, call_expr));
+                                        return Some((ds, ExprId::NONE));
+                                    }
+                                }
+                                semantic_pool::TermData::Hole {
+                                    index: hole,
+                                    sort: fcu::Sort::Runtime,
+                                } => {
+                                    if let Some(deps) = env_deps.get(hole as usize) {
+                                        return Some((
+                                            deps.clone(),
+                                            env_arg_exprs
+                                                .get(hole as usize)
+                                                .copied()
+                                                .unwrap_or(ExprId::NONE),
+                                        ));
+                                    }
+                                    if env_deps.is_empty() && self.body.env_params.is_empty() {
+                                        let formals = crate::provider::inspect_fn_signature(
+                                            self.pt.fcu,
+                                            sig.sig,
+                                        )
+                                        .0;
+                                        if let Some(caller_env) = formals
+                                            .iter()
+                                            .zip(arg_exprs)
+                                            .find_map(|(&formal, &arg)| {
+                                                self.carried_rigid_slot(
+                                                    self.body.header.decl,
+                                                    formal,
+                                                    self.body.ty(arg).core,
+                                                    tp_index,
+                                                )
+                                            })
+                                            && let Some(&nid) =
+                                                state.env_param_nodes.get(caller_env as usize)
+                                        {
+                                            let mut ds = DepSet::new();
+                                            insert_dep(&mut ds, ViewDep::alive(nid, call_expr));
+                                            return Some((ds, ExprId::NONE));
+                                        }
+                                    }
+                                }
+                                semantic_pool::TermData::RuntimeGlobal(gid) => {
+                                    let static_decl = match self.pt.fcu.runtime_origins.origin(gid)
+                                    {
+                                        Some(fcu::GlobalRuntimeOrigin::StaticAddr(decl)) => {
+                                            Some(decl)
+                                        }
+                                        Some(
+                                            fcu::GlobalRuntimeOrigin::DefaultAllocator
+                                            | fcu::GlobalRuntimeOrigin::ConstAddr { .. },
+                                        ) => None,
+                                        None => {
+                                            pool.global_runtime_info(gid).map(|info| info.owner)
+                                        }
+                                    };
+                                    if let Some(decl) = static_decl {
+                                        let nid = state.get_or_alloc_static(decl);
+                                        let mut ds = DepSet::new();
+                                        insert_dep(&mut ds, ViewDep::alive(nid, call_expr));
+                                        return Some((ds, ExprId::NONE));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        Some((
+                            env_deps.get(env_idx)?.clone(),
+                            env_arg_exprs.get(env_idx).copied().unwrap_or(ExprId::NONE),
+                        ))
+                    };
+                contract
+                    .separated_pairs
+                    .iter()
+                    .filter_map(|pair| {
+                        let (la, arg_a_expr) = resolve_sep_slot(state, pair.param_a)?;
+                        let (rb, arg_b_expr) = resolve_sep_slot(state, pair.param_b)?;
+                        Some((pair.param_a, pair.param_b, la, arg_a_expr, rb, arg_b_expr))
+                    })
+                    .collect()
+            };
+            for (param_a, param_b, la, arg_a_expr, rb, arg_b_expr) in resolved_pairs {
                 let ctx = SeparatedCallContext {
                     callee: callee_decl,
-                    param_a: pair.param_a,
-                    param_b: pair.param_b,
-                    arg_a_expr: arg_exprs
-                        .get(pair.param_a as usize)
-                        .copied()
-                        .unwrap_or(ExprId::NONE),
-                    arg_b_expr: arg_exprs
-                        .get(pair.param_b as usize)
-                        .copied()
-                        .unwrap_or(ExprId::NONE),
+                    param_a,
+                    param_b,
+                    arg_a_expr,
+                    arg_b_expr,
                 };
-                self.verify_separated(state, la, rb, call_expr, Some(ctx), None);
+                self.verify_separated(state, &la, &rb, call_expr, Some(ctx), None);
             }
         }
 
@@ -9127,6 +9338,32 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         // while `s` itself stays valid if it was already valid prior to the call!
         let mut carried_interior_reanchors: SmallVec<[(LocalIdx, ResourceNodeId, u32); 4]> =
             SmallVec::new();
+        // Issue #0406: snapshot pre-call interior validity of every argument dep and record which
+        // parameter slot(s) trigger an interior kill on each `ResourceNodeId` during this call.
+        let pre_call_interior_valid: SmallVec<[SmallVec<[bool; 4]>; 6]> = arg_deps
+            .iter()
+            .map(|deps| {
+                deps.iter()
+                    .map(|adep| {
+                        state
+                            .nodes
+                            .get(adep.node.0 as usize)
+                            .is_some_and(|n| n.interior_invalidation(adep).is_none())
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut node_kill_slots: FxHashMap<ResourceNodeId, SmallVec<[u32; 2]>> =
+            FxHashMap::default();
+        let record_node_kill_slot =
+            |map: &mut FxHashMap<ResourceNodeId, SmallVec<[u32; 2]>>,
+             nid: ResourceNodeId,
+             slot: u32| {
+                let entry = map.entry(nid).or_default();
+                if !entry.contains(&slot) {
+                    entry.push(slot);
+                }
+            };
         for fp in &contract.footprint {
             match fp.root_kind {
                 FootprintRootKind::Param => {
@@ -9586,6 +9823,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         kill_min_depth,
                                         kill_max_depth,
                                     );
+                                    record_node_kill_slot(&mut node_kill_slots, adep.node, fp.slot);
                                     // Issue 0163: when `kill(self.*)` runs on a non-owning view
                                     // carrier local (`*Slice<T>`, `*str`, `**T`), `s.ref` carries
                                     // `s_node` while `s`'s backing container (`v_node` / `arr_node`)
@@ -9622,6 +9860,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                 Projection::Whole,
                                                 1,
                                                 u8::MAX,
+                                            );
+                                            record_node_kill_slot(
+                                                &mut node_kill_slots,
+                                                cdep.node,
+                                                fp.slot,
                                             );
                                             if let Some(cnode) =
                                                 state.nodes.get(cdep.node.0 as usize)
@@ -9705,6 +9948,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                     Projection::Whole,
                                                     1,
                                                     u8::MAX,
+                                                );
+                                                record_node_kill_slot(
+                                                    &mut node_kill_slots,
+                                                    q_nid,
+                                                    u32::MAX,
                                                 );
                                             }
                                         }
@@ -9888,6 +10136,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 1,
                                 u8::MAX,
                             );
+                            record_node_kill_slot(&mut node_kill_slots, adep.node, u32::MAX);
                         }
                     }
                 }
@@ -10321,7 +10570,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     let is_deref_elem = edge.field_index.is_deref_value()
                         || edge.field_index == PARAMETRIC_ELEM_PROVENANCE_FIELD;
                     if let Some(actuals) = arg_deps.get(edge.param_slot as usize) {
-                        for adep in actuals {
+                        for (adep_idx, adep) in actuals.iter().enumerate() {
                             if is_deref_elem {
                                 if let Some(node) = state.nodes.get(adep.node.0 as usize) {
                                     if let ResourceOrigin::Local(loc) = node.origin {
@@ -10386,27 +10635,47 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 .map(|ae| self.body.ty(ae).core)
                                 .filter(|&ty| type_is_pointer(self.pt.fcu, ty));
                             let arg_is_ptr = ptr_ty.is_some();
-                            // Consuming a guard can revoke outstanding interior views and
-                            // return the owner with a fresh lease. Do not refresh sibling
-                            // aliases, connected payloads or views invalidated earlier.
+                            // Issue #0387 / #0406: when a call kills a parameter's own interior
+                            // buffer (e.g. `Condvar.wait_while` or `append(wrap(v.ref)) ->
+                            // &h.buffer() *u32`) and returns a view anchored in that same
+                            // parameter slot, re-anchor the returned view to the post-call
+                            // generation ONLY when:
+                            // 1. the input dep was valid before this call (no laundering stale views),
+                            // 2. this call actually bumped the node's interior generation,
+                            // 3. `edge.param_slot` is the SOLE slot that killed this node during
+                            //    this call (so aliased sibling arguments cannot be refreshed), and
+                            // 4. the callee declared an interior/allocation kill on `edge.param_slot`.
+                            let input_was_valid = pre_call_interior_valid
+                                .get(edge.param_slot as usize)
+                                .and_then(|v| v.get(adep_idx))
+                                .copied()
+                                .unwrap_or(false);
+                            let sole_killing_slot = node_kill_slots
+                                .get(&adep.node)
+                                .is_some_and(|slots| slots.as_slice() == [edge.param_slot]);
+                            let slot_declared_kill = SignatureGuarantee::decode(guarantees).any(|g| {
+                                matches!(
+                                    g,
+                                    SignatureGuarantee::KillInterior(slot)
+                                        | SignatureGuarantee::KillAllocation(slot)
+                                        | SignatureGuarantee::KillInteriorPath(slot, _)
+                                        | SignatureGuarantee::KillAllocationPath(slot, _)
+                                        if slot == edge.param_slot
+                                )
+                            }) || contract.footprint.iter().any(|fp| {
+                                fp.kind == FootprintKind::Kill
+                                    && fp.root_kind == FootprintRootKind::Param
+                                    && fp.slot == edge.param_slot
+                                    && fp.field_or_target.is_interior()
+                            });
                             if !arg_is_ptr
                                 && !adep.from_connect
                                 && adep.interior_generation.is_some()
-                                && edge.field_index == Projection::Whole
-                                && let Some(actual) = actual
-                                && self.body.ty(actual).core == call_ret_ty
-                                && !self.provider.is_copy_type(self.pt, call_ret_ty)
-                                && has_owned_storage(self.pt.fcu, call_ret_ty, 0)
+                                && input_was_valid
+                                && sole_killing_slot
+                                && slot_declared_kill
                                 && let Some(node) = state.nodes.get(adep.node.0 as usize)
                                 && node.interior_gen_bump_expr == call_expr
-                                && SignatureGuarantee::decode(guarantees).any(|g| {
-                                    matches!(
-                                        g,
-                                        SignatureGuarantee::KillInterior(slot)
-                                            | SignatureGuarantee::KillInteriorPath(slot, _)
-                                            if slot == edge.param_slot
-                                    )
-                                })
                             {
                                 propagated.interior_generation = Some(node.view_generation(adep));
                             }
@@ -11043,18 +11312,38 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         || matches!(l_orig, Some(ResourceOrigin::Local(_)))
                             && !ld.indirect_deref
                             && !ld.loaded_ptr
-                            && matches!(r_orig, Some(ResourceOrigin::Param(_)))
+                            && matches!(
+                                r_orig,
+                                Some(ResourceOrigin::Param(_) | ResourceOrigin::EnvParam(_))
+                            )
                         || matches!(r_orig, Some(ResourceOrigin::Local(_)))
                             && !rd.indirect_deref
                             && !rd.loaded_ptr
-                            && matches!(l_orig, Some(ResourceOrigin::Param(_))) =>
+                            && matches!(
+                                l_orig,
+                                Some(ResourceOrigin::Param(_) | ResourceOrigin::EnvParam(_))
+                            ) =>
                     {
                         // A caller cannot initially point into a fresh stack local.
                         // Publishing its address through a parameter is itself an
                         // escape error. This also covers loads from caller storage,
                         // but never a pointer loaded from the local itself.
                     }
-                    (Some(ResourceOrigin::Param(a)), Some(ResourceOrigin::Param(b))) => {
+                    (
+                        Some(ResourceOrigin::Param(_) | ResourceOrigin::EnvParam(_)),
+                        Some(ResourceOrigin::Param(_) | ResourceOrigin::EnvParam(_)),
+                    ) => {
+                        let pcount = self.body.header.param_count as u32;
+                        let a = match l_orig.unwrap() {
+                            ResourceOrigin::Param(i) => i,
+                            ResourceOrigin::EnvParam(e) => pcount + e,
+                            _ => unreachable!(),
+                        };
+                        let b = match r_orig.unwrap() {
+                            ResourceOrigin::Param(i) => i,
+                            ResourceOrigin::EnvParam(e) => pcount + e,
+                            _ => unreachable!(),
+                        };
                         if a == b {
                             // Same parameter: disjoint ONLY for direct sub-field addresses on
                             // distinct fields (`p.x` vs `p.y`), NEVER loaded pointer fields (`pr.a` vs `pr.b`)!
@@ -11674,20 +11963,33 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         if expr.is_none() || expr.index() >= self.body.node_count() {
             return None;
         }
+        let param_count = self.body.header.param_count as u32;
+        let total_params = param_count + self.body.header.env_param_count as u32;
         match self.body.expr_view(expr) {
             ExprView::Local(l) => {
-                let param_count = self.body.header.param_count as u32;
-                if l.0 < param_count {
+                if l.0 < total_params {
                     Some(l.0)
                 } else {
                     state.local_deps.get(l.index()).and_then(|deps| {
                         deps.iter().find_map(|d| {
                             match state.nodes.get(d.node.0 as usize).map(|n| n.origin) {
                                 Some(ResourceOrigin::Param(idx)) => Some(idx),
+                                Some(ResourceOrigin::EnvParam(idx)) => Some(param_count + idx),
                                 _ => None,
                             }
                         })
                     })
+                }
+            }
+            ExprView::ComptimeValue(v) => {
+                if let semantic_pool::TermData::Rigid {
+                    decl,
+                    sort: fcu::Sort::Runtime,
+                } = self.pt.fcu.pool.view(v.core)
+                {
+                    self.rigid_env_slot(decl).map(|e| param_count + e)
+                } else {
+                    None
                 }
             }
             ExprView::MemSpecUnary { operand, .. } => self.resolve_param_slot(state, operand),
@@ -11759,8 +12061,26 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 &mut views,
                             );
                         }
-                        self.push_named_outcome_effect(name, &views, all_subview, out);
+                        if !self.push_named_outcome_effect(name, &views, all_subview, out)
+                            && self.body.ty(expr).core == TermId::MEMORY_EFFECT
+                        {
+                            let caller_args: SmallVec<[ExprId; 4]> =
+                                arguments.iter().map(|a| a.value).collect();
+                            let mut visited = FxHashSet::default();
+                            self.expand_spec_effect_call(
+                                state,
+                                callee,
+                                &caller_args,
+                                out,
+                                &mut visited,
+                            );
+                        }
                     }
+                } else if self.body.ty(expr).core == TermId::MEMORY_EFFECT {
+                    let caller_args: SmallVec<[ExprId; 4]> =
+                        arguments.iter().map(|a| a.value).collect();
+                    let mut visited = FxHashSet::default();
+                    self.expand_spec_effect_call(state, callee, &caller_args, out, &mut visited);
                 }
             }
             ExprView::CallSimple { callee, arguments } => {
@@ -11798,8 +12118,24 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             }
                             self.collect_spec_view_roots_inner(state, a, is_kill_call, &mut views);
                         }
-                        self.push_named_outcome_effect(name, &views, all_subview, out);
+                        if !self.push_named_outcome_effect(name, &views, all_subview, out)
+                            && self.body.ty(expr).core == TermId::MEMORY_EFFECT
+                        {
+                            let caller_args: SmallVec<[ExprId; 4]> = arguments.iter().collect();
+                            let mut visited = FxHashSet::default();
+                            self.expand_spec_effect_call(
+                                state,
+                                callee,
+                                &caller_args,
+                                out,
+                                &mut visited,
+                            );
+                        }
                     }
+                } else if self.body.ty(expr).core == TermId::MEMORY_EFFECT {
+                    let caller_args: SmallVec<[ExprId; 4]> = arguments.iter().collect();
+                    let mut visited = FxHashSet::default();
+                    self.expand_spec_effect_call(state, callee, &caller_args, out, &mut visited);
                 }
             }
             ExprView::MemEffectAtomic { kind, view, target } => match kind {
@@ -11860,13 +12196,352 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    fn resolve_spec_effect_callee(&self, body: BodyIrRef<'_>, callee: ExprId) -> Option<DeclId> {
+        if callee.is_none() || callee.index() >= body.node_count() {
+            return None;
+        }
+        match body.expr_view(callee) {
+            ExprView::Function(d) | ExprView::FunctionInstance { declaration: d, .. } => Some(d),
+            ExprView::TraitMethod {
+                member,
+                subject,
+                ..
+            } => {
+                let fcu = self.pt.fcu;
+                let trait_decl = fcu.decls.meta(member)?.parent.get()?;
+                let subj = subject.core;
+                if matches!(
+                    fcu.pool.view(subj),
+                    semantic_pool::TermData::Rigid { .. }
+                        | semantic_pool::TermData::Bound { .. }
+                        | semantic_pool::TermData::DomainMarker(_)
+                ) {
+                    return None;
+                }
+                let member_name = fcu.decls.meta(member)?.name;
+                // First check the enclosing impl if this method belongs to an impl of `trait_decl`.
+                let mut impl_decl = fcu
+                    .decls
+                    .meta(self.body.header.decl)
+                    .and_then(|m| m.parent.get())
+                    .filter(|&p| {
+                        fcu.decls
+                            .impls
+                            .get(p.0)
+                            .is_some_and(|imp| imp.trait_decl == trait_decl)
+                    });
+                if impl_decl.is_none() {
+                    impl_decl = fcu.find_matching_trait_impl(trait_decl, subj, &[], &[]);
+                }
+                if let Some(imp_id) = impl_decl
+                    && let Some(imp) = fcu.decls.impls.get(imp_id.0)
+                {
+                    if let Some(override_decl) = fcu
+                        .pool
+                        .extra_slice(imp.methods)
+                        .iter()
+                        .copied()
+                        .map(DeclId)
+                        .find(|&m| fcu.decls.meta(m).is_some_and(|meta| meta.name == member_name))
+                    {
+                        return Some(override_decl);
+                    }
+                }
+                Some(member)
+            }
+            _ => None,
+        }
+    }
+
+    fn expand_spec_effect_call(
+        &mut self,
+        state: &TwoGraphState,
+        callee: ExprId,
+        caller_args: &[ExprId],
+        out: &mut Vec<FootprintEntry>,
+        visited: &mut FxHashSet<DeclId>,
+    ) {
+        let Some(target_decl) = self.resolve_spec_effect_callee(self.body, callee) else {
+            return;
+        };
+        self.expand_spec_effect_decl(state, target_decl, caller_args, out, visited);
+    }
+
+    fn expand_spec_effect_decl(
+        &mut self,
+        state: &TwoGraphState,
+        target_decl: DeclId,
+        caller_args: &[ExprId],
+        out: &mut Vec<FootprintEntry>,
+        visited: &mut FxHashSet<DeclId>,
+    ) {
+        let Some(meta) = self.pt.fcu.decls.meta(target_decl) else {
+            return;
+        };
+        if !meta.flags.contains(DeclFlags::IS_SPEC) || !visited.insert(target_decl) {
+            return;
+        }
+        let Ok(Some(spec_handle)) = self.provider.body_for(self.pt, VerifyKey::Decl(target_decl))
+        else {
+            return;
+        };
+        let spec_body = spec_handle.as_ref().as_ref();
+        self.collect_spec_body_outcomes(state, spec_body, spec_body.root, caller_args, out, visited);
+    }
+
+    fn collect_spec_body_view_roots(
+        &mut self,
+        state: &TwoGraphState,
+        spec_body: BodyIrRef<'_>,
+        spec_expr: ExprId,
+        caller_args: &[ExprId],
+        is_kill: bool,
+        out: &mut Vec<(FootprintRootKind, u32, Projection)>,
+    ) {
+        if spec_expr.is_none() || spec_expr.index() >= spec_body.node_count() {
+            return;
+        }
+        match spec_body.expr_view(spec_expr) {
+            ExprView::Local(l) => {
+                if let Some(&caller_arg) = caller_args.get(l.index()) {
+                    self.collect_spec_view_roots_inner(state, caller_arg, is_kill, out);
+                }
+            }
+            ExprView::MemoryViewRoot(r) => {
+                out.push((
+                    FootprintRootKind::RootRegion,
+                    r as u32,
+                    FootprintEntry::WHOLE_SLOT,
+                ));
+            }
+            ExprView::LitSym(sym) => {
+                if let Some(root) = MemoryRootKind::from_symbol(self.pt.fcu.pool.sym_str(sym)) {
+                    out.push((
+                        FootprintRootKind::RootRegion,
+                        root as u32,
+                        Projection::Whole,
+                    ));
+                }
+            }
+            ExprView::MemViewUnion(items) | ExprView::Tuple(items) => {
+                for it in items.iter() {
+                    self.collect_spec_body_view_roots(state, spec_body, it, caller_args, is_kill, out);
+                }
+            }
+            ExprView::Field { value, index, .. } | ExprView::AnonField { value, index, .. } => {
+                let mut base = Vec::new();
+                self.collect_spec_body_view_roots(
+                    state,
+                    spec_body,
+                    value,
+                    caller_args,
+                    is_kill,
+                    &mut base,
+                );
+                for (rk, slot, proj) in base {
+                    out.push((rk, slot, proj.project(&Projection::Field(index))));
+                }
+            }
+            ExprView::ReadPtr(inner) | ExprView::AddressOf(inner) => {
+                self.collect_spec_body_view_roots(
+                    state,
+                    spec_body,
+                    inner,
+                    caller_args,
+                    is_kill,
+                    out,
+                );
+            }
+            ExprView::MemSpecUnary { operand, .. } => {
+                let mut base = Vec::new();
+                self.collect_spec_body_view_roots(
+                    state,
+                    spec_body,
+                    operand,
+                    caller_args,
+                    is_kill,
+                    &mut base,
+                );
+                for (rk, slot, proj) in base {
+                    out.push((
+                        rk,
+                        slot,
+                        if is_kill && rk == FootprintRootKind::Param {
+                            proj.with_interior()
+                        } else {
+                            proj
+                        },
+                    ));
+                }
+            }
+            _ => {
+                if let Some((slot, proj)) =
+                    self.input_projection(spec_body, spec_expr, &mut FxHashMap::default())
+                    && let Some(&caller_arg) = caller_args.get(slot as usize)
+                {
+                    let mut base = Vec::new();
+                    self.collect_spec_view_roots_inner(state, caller_arg, is_kill, &mut base);
+                    for (rk, cslot, cproj) in base {
+                        out.push((rk, cslot, cproj.project(&proj)));
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_spec_body_outcomes(
+        &mut self,
+        state: &TwoGraphState,
+        spec_body: BodyIrRef<'_>,
+        expr: ExprId,
+        caller_args: &[ExprId],
+        out: &mut Vec<FootprintEntry>,
+        visited: &mut FxHashSet<DeclId>,
+    ) {
+        if expr.is_none() || expr.index() >= spec_body.node_count() {
+            return;
+        }
+        match spec_body.expr_view(expr) {
+            ExprView::Block { statements, result } if statements.is_empty() => {
+                self.collect_spec_body_outcomes(state, spec_body, result, caller_args, out, visited);
+            }
+            ExprView::Return(val) => {
+                self.collect_spec_body_outcomes(state, spec_body, val, caller_args, out, visited);
+            }
+            ExprView::MemEffectJoin(l, r) | ExprView::And(l, r) => {
+                self.collect_spec_body_outcomes(state, spec_body, l, caller_args, out, visited);
+                self.collect_spec_body_outcomes(state, spec_body, r, caller_args, out, visited);
+            }
+            ExprView::MemEffectAtomic { kind, view, target } => match kind {
+                AtomicMemoryEffectKind::Empty => {}
+                AtomicMemoryEffectKind::System => {
+                    out.push(FootprintEntry {
+                        kind: FootprintKind::System,
+                        root_kind: FootprintRootKind::RootRegion,
+                        slot: MemoryRootKind::External as u32,
+                        field_or_target: FootprintEntry::WHOLE_SLOT,
+                    });
+                }
+                _ => {
+                    let fk = match kind {
+                        AtomicMemoryEffectKind::Read => FootprintKind::Read,
+                        AtomicMemoryEffectKind::Write => FootprintKind::Write,
+                        AtomicMemoryEffectKind::Kill => FootprintKind::Kill,
+                        AtomicMemoryEffectKind::Move => FootprintKind::Move,
+                        AtomicMemoryEffectKind::Connect => FootprintKind::Connect,
+                        AtomicMemoryEffectKind::System => FootprintKind::System,
+                        AtomicMemoryEffectKind::Empty => return,
+                    };
+                    let mut views = Vec::new();
+                    self.collect_spec_body_view_roots(
+                        state,
+                        spec_body,
+                        view,
+                        caller_args,
+                        fk == FootprintKind::Kill,
+                        &mut views,
+                    );
+                    let is_subview = !matches!(spec_body.expr_view(view), ExprView::Local(_));
+                    let target_slot = if target.is_some()
+                        && let ExprView::Local(tl) = spec_body.expr_view(target)
+                        && let Some(&ca) = caller_args.get(tl.index())
+                    {
+                        self.resolve_param_slot(state, ca)
+                            .map(Projection::ConnectTarget)
+                            .unwrap_or(FootprintEntry::WHOLE_SLOT)
+                    } else {
+                        FootprintEntry::WHOLE_SLOT
+                    };
+                    for (rk, slot, field_idx) in views {
+                        out.push(FootprintEntry {
+                            kind: fk,
+                            root_kind: rk,
+                            slot,
+                            field_or_target: if fk == FootprintKind::Connect {
+                                target_slot.clone()
+                            } else if fk == FootprintKind::Kill
+                                && rk == FootprintRootKind::Param
+                                && is_subview
+                            {
+                                field_idx.with_interior()
+                            } else {
+                                field_idx
+                            },
+                        });
+                    }
+                }
+            },
+            ExprView::Call {
+                callee, arguments, ..
+            } => {
+                let args: SmallVec<[ExprId; 4]> = arguments.iter().map(|a| a.value).collect();
+                self.collect_spec_body_call(state, spec_body, callee, &args, caller_args, out, visited);
+            }
+            ExprView::CallSimple { callee, arguments } => {
+                let args: SmallVec<[ExprId; 4]> = arguments.iter().collect();
+                self.collect_spec_body_call(state, spec_body, callee, &args, caller_args, out, visited);
+            }
+            _ => {}
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_spec_body_call(
+        &mut self,
+        state: &TwoGraphState,
+        spec_body: BodyIrRef<'_>,
+        callee: ExprId,
+        args: &[ExprId],
+        caller_args: &[ExprId],
+        out: &mut Vec<FootprintEntry>,
+        visited: &mut FxHashSet<DeclId>,
+    ) {
+        if let Some(callee_decl) = extract_direct_callee_decl(spec_body, callee)
+            && let Some(meta) = self.pt.fcu.decls.meta(callee_decl)
+        {
+            let name = self.pt.fcu.pool.sym_str(meta.name);
+            let mut views = Vec::new();
+            let mut all_subview = true;
+            let is_kill_call = matches!(name, "kill" | "mem_kill_eff");
+            for &a in args {
+                if matches!(spec_body.expr_view(a), ExprView::Local(_)) {
+                    all_subview = false;
+                }
+                self.collect_spec_body_view_roots(
+                    state,
+                    spec_body,
+                    a,
+                    caller_args,
+                    is_kill_call,
+                    &mut views,
+                );
+            }
+            if self.push_named_outcome_effect(name, &views, all_subview, out) {
+                return;
+            }
+        }
+        if let Some(target_decl) = self.resolve_spec_effect_callee(spec_body, callee) {
+            let mut mapped_args: SmallVec<[ExprId; 4]> = SmallVec::new();
+            for &a in args {
+                if let ExprView::Local(l) = spec_body.expr_view(a)
+                    && let Some(&ca) = caller_args.get(l.index())
+                {
+                    mapped_args.push(ca);
+                } else {
+                    mapped_args.push(ExprId::NONE);
+                }
+            }
+            self.expand_spec_effect_decl(state, target_decl, &mapped_args, out, visited);
+        }
+    }
+
     fn push_named_outcome_effect(
         &self,
         name: &str,
         views: &[(FootprintRootKind, u32, Projection)],
         kill_is_subview: bool,
         out: &mut Vec<FootprintEntry>,
-    ) {
+    ) -> bool {
         match name {
             "system" | "mem_system_eff" => {
                 out.push(FootprintEntry {
@@ -11875,6 +12550,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     slot: MemoryRootKind::External as u32,
                     field_or_target: FootprintEntry::WHOLE_SLOT,
                 });
+                true
             }
             "read" | "mem_read_eff" => {
                 for &(rk, slot, ref field_idx) in views {
@@ -11885,6 +12561,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         field_or_target: field_idx.clone(),
                     });
                 }
+                true
             }
             "write" | "mem_write_eff" => {
                 for &(rk, slot, ref field_idx) in views {
@@ -11895,6 +12572,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         field_or_target: field_idx.clone(),
                     });
                 }
+                true
             }
             "modify" | "mem_modify_eff" => {
                 for &(rk, slot, ref field_idx) in views {
@@ -11911,6 +12589,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         field_or_target: field_idx.clone(),
                     });
                 }
+                true
             }
             "kill" | "mem_kill_eff" => {
                 for &(rk, slot, ref field_idx) in views {
@@ -11925,6 +12604,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         },
                     });
                 }
+                true
             }
             "alloc" | "mem_alloc_eff" => {
                 out.push(FootprintEntry {
@@ -11933,8 +12613,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     slot: MemoryRootKind::Heap as u32,
                     field_or_target: FootprintEntry::WHOLE_SLOT,
                 });
+                true
             }
-            _ => {}
+            _ => false,
         }
     }
 
@@ -13572,6 +14253,21 @@ pub fn verify_memory_effects(
         });
     let words = sig_guarantees.as_deref().unwrap_or_default();
     let param_count = body.header.param_count as usize;
+    let sig_runtime_clause_count = verifier
+        .pt
+        .fcu
+        .decls
+        .sigs
+        .get(body.header.decl.0)
+        .map(|sig| {
+            fcu_tyres::decode_param_decls(&verifier.pt.fcu.pool, sig.type_params)
+                .into_iter()
+                .filter(|p| p.sort == fcu::Sort::Runtime)
+                .count()
+        })
+        .unwrap_or(0);
+    let total_slot_count =
+        param_count + (body.header.env_param_count as usize).max(sig_runtime_clause_count);
     for g in SignatureGuarantee::decode(words) {
         match g {
             SignatureGuarantee::GhostWritable(a) => {
@@ -13599,7 +14295,7 @@ pub fn verify_memory_effects(
                 });
             }
             SignatureGuarantee::Separated(a, b)
-                if (a as usize) < param_count && (b as usize) < param_count =>
+                if (a as usize) < total_slot_count && (b as usize) < total_slot_count =>
             {
                 if let Some(pair) = SeparatedPair::canonical(a as u16, b as u16) {
                     verifier.assumed_separated.insert(pair);

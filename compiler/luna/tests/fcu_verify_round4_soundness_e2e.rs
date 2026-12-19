@@ -1629,3 +1629,298 @@ impl Store {
         "Issue 0392 slice across guarded append must still emit E7302, got:\n{diag}"
     );
 }
+
+#[test]
+fn issue_0393_0394_0399_0406_0407_0408_verify_and_closure_soundness() {
+    let dir = TempDir::new("luna_issue_0393_0408");
+    let sysroot = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let fresh_cache = dir.join("cache");
+
+    // 1. Issue 0393 positive: replacing inner Vec through outer Vec element MutexGuard must pass.
+    let ok_0393 = r#"use std.prelude.*;
+use std.sync.Mutex;
+
+struct Queue {
+    lanes: Vec<Mutex<Vec<u32>>>,
+}
+
+impl Queue {
+    fn replace(*self, i: usize, value: Vec<u32>) {
+        let guard = self.lanes[i].lock();
+        guard.as_ptr().* = value;
+    }
+}
+"#;
+    let p_0393 = dir.join("ok_0393.fl");
+    fs::write(&p_0393, ok_0393).unwrap();
+    let rep = check_path_fcu(&p_0393, &sysroot, &fresh_cache, 1).expect("0393 ok");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0393 inner vector replacement must pass, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    // 2. Issue 0393 negative: inner slice taken before `guard.as_ptr().* = value` MUST fail E7302.
+    let bad_0393 = r#"use std.prelude.*;
+use std.sync.Mutex;
+
+struct Queue {
+    lanes: Vec<Mutex<Vec<u32>>>,
+}
+
+impl Queue {
+    fn bad_replace(*self, i: usize, value: Vec<u32>) -> usize {
+        let guard = self.lanes[i].lock();
+        let s = guard.as_ptr().as_slice();
+        guard.as_ptr().* = value;
+        s.len()
+    }
+}
+"#;
+    let p_bad_0393 = dir.join("bad_0393.fl");
+    fs::write(&p_bad_0393, bad_0393).unwrap();
+    let rep = check_path_fcu(&p_bad_0393, &sysroot, &fresh_cache, 1).expect("0393 bad");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7302"),
+        "Issue 0393 inner slice across replacement must emit E7302, got:\n{diag}"
+    );
+
+    // 3. Issue 0394: quote pointer separation must reject aliasing (`E7307`) and accept disjoint local.
+    let bad_0394 = r#"fn consume(x: *u32)
+where
+    quote p: lift *u32,
+    requires separated(x, p),
+{}
+
+pub fn relay(x: *u32) {
+    consume<x>(x);
+}
+"#;
+    let p_bad_0394 = dir.join("bad_0394.fl");
+    fs::write(&p_bad_0394, bad_0394).unwrap();
+    let rep = check_path_fcu(&p_bad_0394, &sysroot, &fresh_cache, 1).expect("0394 bad");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7307"),
+        "Issue 0394 aliased quote pointer must emit E7307, got:\n{diag}"
+    );
+
+    let ok_0394 = r#"fn consume(x: *u32)
+where
+    quote p: lift *u32,
+    requires separated(x, p),
+{}
+
+pub fn relay(x: *u32) {
+    var local = 0u32;
+    consume<local.ref>(x);
+}
+"#;
+    let p_ok_0394 = dir.join("ok_0394.fl");
+    fs::write(&p_ok_0394, ok_0394).unwrap();
+    let rep = check_path_fcu(&p_ok_0394, &sysroot, &fresh_cache, 1).expect("0394 ok");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0394 disjoint quote pointer must pass, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    // 4. Issue 0399: associated `spec fn -> MemoryEffect` override must allow `modify` and reject write under `read`.
+    let ok_0399 = r#"struct Holder { value: u32 }
+trait Sink {
+    spec fn bound(*self) -> MemoryEffect { read(self) }
+    fn mutate(*self) where outcomes Self.as(Sink).bound(self);
+}
+impl Sink for Holder {
+    spec fn bound(*self) -> MemoryEffect { modify(self) }
+    fn mutate(*self) where outcomes Self.as(Sink).bound(self) {
+        self.value.* = 9u32;
+    }
+}
+"#;
+    let p_ok_0399 = dir.join("ok_0399.fl");
+    fs::write(&p_ok_0399, ok_0399).unwrap();
+    let rep = check_path_fcu(&p_ok_0399, &sysroot, &fresh_cache, 1).expect("0399 ok");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0399 associated spec fn override modify must pass, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    let bad_0399 = r#"struct Holder { value: u32 }
+trait Sink {
+    spec fn bound(*self) -> MemoryEffect { read(self) }
+    fn mutate(*self) where outcomes Self.as(Sink).bound(self);
+}
+impl Sink for Holder {
+    spec fn bound(*self) -> MemoryEffect { read(self) }
+    fn mutate(*self) where outcomes Self.as(Sink).bound(self) {
+        self.value.* = 9u32;
+    }
+}
+"#;
+    let p_bad_0399 = dir.join("bad_0399.fl");
+    fs::write(&p_bad_0399, bad_0399).unwrap();
+    let rep = check_path_fcu(&p_bad_0399, &sysroot, &fresh_cache, 1).expect("0399 bad");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7301"),
+        "Issue 0399 read-only associated spec fn must reject write with E7301, got:\n{diag}"
+    );
+
+    // 5. Issue 0406: returned `&h.buffer() *u32` after `append(wrap(v.ref))` must pass,
+    //    while pre-call pointer `old` MUST still fail `E7302`.
+    let ok_0406 = r#"use std.collections.Vec;
+enum Handle { wrap(*Vec<u32>) }
+impl Handle {
+    spec fn owner(self) -> MemoryView { self match { .wrap(v) => v } }
+    spec fn buffer(self) -> MemoryView { self match { .wrap(v) => v.buffer() } }
+}
+fn wrap(v: *Vec<u32>) -> &v &v.buffer() Handle { Handle.wrap(v) }
+fn append(h: Handle) -> &h.buffer() *u32
+where
+    outcomes modify(h.owner()) and read(.heap) and write(.heap) and kill(h.buffer()) and kill(.heap) and system(),
+{
+    h match {
+        .wrap(v) => {
+            v.push(42u32);
+            v.get_ref(0usize).unwrap()
+        },
+    }
+}
+pub fn main() -> i32 {
+    var v = Vec<u32>.new();
+    let p = append(wrap(v.ref));
+    p.*.as(i32)
+}
+"#;
+    let p_ok_0406 = dir.join("ok_0406.fl");
+    fs::write(&p_ok_0406, ok_0406).unwrap();
+    let rep = check_path_fcu(&p_ok_0406, &sysroot, &fresh_cache, 1).expect("0406 ok");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0406 returned buffer after enum handle push must pass, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    let bad_0406 = format!(
+        "{}\n{}",
+        ok_0406.split("pub fn main()").next().unwrap(),
+        r#"pub fn main() -> i32 {
+    var v = Vec<u32>.new();
+    v.push(1u32);
+    let old = v.get_ref(0usize).unwrap();
+    let _ = append(wrap(v.ref));
+    old.*.as(i32)
+}
+"#
+    );
+    let p_bad_0406 = dir.join("bad_0406.fl");
+    fs::write(&p_bad_0406, bad_0406).unwrap();
+    let rep = check_path_fcu(&p_bad_0406, &sysroot, &fresh_cache, 1).expect("0406 bad");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7302"),
+        "Issue 0406 pre-call element pointer must still emit E7302, got:\n{diag}"
+    );
+
+    // 6. Issue 0407: identical `spec fn` precondition in trait & impl must pass; impl-only must fail E2202.
+    let ok_0407 = r#"spec fn permitted(f: bool) -> bool { f }
+trait Apply {
+    fn apply(self, f: bool) -> bool where requires permitted(f);
+}
+struct Holder {}
+impl Apply for Holder {
+    fn apply(self, f: bool) -> bool where requires permitted(f) { f }
+}
+"#;
+    let p_ok_0407 = dir.join("ok_0407.fl");
+    fs::write(&p_ok_0407, ok_0407).unwrap();
+    let rep = check_path_fcu(&p_ok_0407, &sysroot, &fresh_cache, 1).expect("0407 ok");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0407 identical spec fn precondition must pass, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    let bad_0407 = r#"spec fn permitted(f: bool) -> bool { f }
+trait Apply {
+    fn apply(self, f: bool) -> bool;
+}
+struct Holder {}
+impl Apply for Holder {
+    fn apply(self, f: bool) -> bool where requires permitted(f) { f }
+}
+"#;
+    let p_bad_0407 = dir.join("bad_0407.fl");
+    fs::write(&p_bad_0407, bad_0407).unwrap();
+    let rep = check_path_fcu(&p_bad_0407, &sysroot, &fresh_cache, 1).expect("0407 bad");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E2202"),
+        "Issue 0407 strengthened impl precondition must still emit E2202, got:\n{diag}"
+    );
+
+    // 7. Issue 0408: `pub fn wrap` transferring one-shot closure must pass once,
+    //    reject double call (`make() + make()`), and reject `pub fn twice` without `requires repeatable(f)`.
+    let ok_0408 = r#"struct Ticket { number: i32 }
+fn consume(t: Ticket) -> i32 { t.number }
+struct Task where c: Type.vars.Closure { make: %c fn() -> i32 }
+pub fn wrap(f: %c fn() -> i32) -> Task<c> where c: Type.vars.Closure { Task<c> { make: f } }
+pub fn main() -> i32 {
+    let t = Ticket { number: 42i32 }
+    let task = wrap(|| consume(t));
+    let make = task.make;
+    make()
+}
+"#;
+    let p_ok_0408 = dir.join("ok_0408.fl");
+    fs::write(&p_ok_0408, ok_0408).unwrap();
+    let rep = check_path_fcu(&p_ok_0408, &sysroot, &fresh_cache, 1).expect("0408 ok");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0408 pub closure transfer called once must pass, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    let bad_0408_double = r#"struct Ticket { number: i32 }
+fn consume(t: Ticket) -> i32 { t.number }
+struct Task where c: Type.vars.Closure { make: %c fn() -> i32 }
+pub fn wrap(f: %c fn() -> i32) -> Task<c> where c: Type.vars.Closure { Task<c> { make: f } }
+pub fn main() -> i32 {
+    let t = Ticket { number: 42i32 }
+    let task = wrap(|| consume(t));
+    let make = task.make;
+    make() + make()
+}
+"#;
+    let p_bad_0408_double = dir.join("bad_0408_double.fl");
+    fs::write(&p_bad_0408_double, bad_0408_double).unwrap();
+    let rep = check_path_fcu(&p_bad_0408_double, &sysroot, &fresh_cache, 1).expect("0408 double");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && (diag.contains("E7401") || diag.contains("E7402")),
+        "Issue 0408 calling transferred one-shot closure twice must emit E7401/E7402, got:\n{diag}"
+    );
+
+    let bad_0408_pub_multi = r#"pub fn twice(f: %c fn() -> i32) -> i32 where c: Type.vars.Closure {
+    f() + f()
+}
+"#;
+    let p_bad_0408_pub_multi = dir.join("bad_0408_pub_multi.fl");
+    fs::write(&p_bad_0408_pub_multi, bad_0408_pub_multi).unwrap();
+    let rep =
+        check_path_fcu(&p_bad_0408_pub_multi, &sysroot, &fresh_cache, 1).expect("0408 pub multi");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7401"),
+        "Issue 0408 pub fn calling closure twice without requires repeatable must emit E7401, got:\n{diag}"
+    );
+}

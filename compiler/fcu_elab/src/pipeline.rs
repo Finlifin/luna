@@ -2284,12 +2284,17 @@ impl CanonCmpOp {
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum CanonReq {
     Param(usize),
+    ClauseParam(usize),
+    Def(u32),
+    DefKey(u32, u32),
     Int(i128),
     Bool(bool),
     Null,
     Ident(String),
     Deref(Box<CanonReq>),
+    Ref(Box<CanonReq>),
     Proj(Box<CanonReq>, String),
+    Index(Box<CanonReq>, Vec<CanonReq>),
     Not(Box<CanonReq>),
     Neg(Box<CanonReq>),
     Cmp(CanonCmpOp, Box<CanonReq>, Box<CanonReq>),
@@ -2503,12 +2508,53 @@ fn canonicalize_req_expr(
             .iter()
             .position(|&p| p == n.as_str())
             .map_or_else(|| CanonReq::Ident(n.clone()), CanonReq::Param),
-        OwnedExprKind::Path { segments, .. } if segments.len() == 1 => {
-            let n = &segments[0].name;
-            param_names
+        OwnedExprKind::ResolvedClauseParam(_, (_, idx)) => CanonReq::ClauseParam(*idx as usize),
+        OwnedExprKind::ResolvedDef { def_id, .. } => file
+            .def_to_decl
+            .get(def_id)
+            .map_or(CanonReq::DefKey(def_id.0, def_id.1), |d| CanonReq::Def(d.0)),
+        OwnedExprKind::Path { segments, res } => {
+            if let Some(def_id) = res
+                && segments.iter().all(|s| s.args.is_empty())
+            {
+                file.def_to_decl
+                    .get(def_id)
+                    .map_or(CanonReq::DefKey(def_id.0, def_id.1), |d| CanonReq::Def(d.0))
+            } else if segments.len() == 1 && segments[0].args.is_empty() {
+                let n = &segments[0].name;
+                param_names
+                    .iter()
+                    .position(|&p| p == n.as_str())
+                    .map_or_else(|| CanonReq::Ident(n.clone()), CanonReq::Param)
+            } else {
+                CanonReq::Opaque(expr_id.0)
+            }
+        }
+        OwnedExprKind::Ref(inner) => CanonReq::Ref(Box::new(canonicalize_req_expr(
+            file,
+            *inner,
+            param_names,
+            depth + 1,
+        ))),
+        OwnedExprKind::Index(base, args) => {
+            let cargs = args
                 .iter()
-                .position(|&p| p == n.as_str())
-                .map_or_else(|| CanonReq::Ident(n.clone()), CanonReq::Param)
+                .map(|a| {
+                    let e = match a {
+                        OwnedArg::Positional(e)
+                        | OwnedArg::Named(_, e)
+                        | OwnedArg::Property(_, e)
+                        | OwnedArg::Expand(e)
+                        | OwnedArg::Implicit(e)
+                        | OwnedArg::PostLambda(e) => *e,
+                    };
+                    canonicalize_req_expr(file, e, param_names, depth + 1)
+                })
+                .collect();
+            CanonReq::Index(
+                Box::new(canonicalize_req_expr(file, *base, param_names, depth + 1)),
+                cargs,
+            )
         }
         OwnedExprKind::Lit(OwnedLit::Integer(s)) => {
             parse_req_int_lit(s).map_or_else(|| CanonReq::Opaque(expr_id.0), CanonReq::Int)
@@ -2596,7 +2642,9 @@ fn canonicalize_req_expr(
                 }
             }
         }
-        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
+        OwnedExprKind::Application(head, args)
+        | OwnedExprKind::ExtendedApplication(head, args)
+        | OwnedExprKind::NFApplication(head, args) => {
             let ch = canonicalize_req_expr(file, *head, param_names, depth + 1);
             let cargs = args
                 .iter()

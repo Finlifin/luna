@@ -1352,7 +1352,15 @@ fn elaborate_fn_sig_data(
         match &c.kind {
             OwnedClauseConstraintKind::Requires(e) => {
                 pre_words.push(ci as u32);
-                collect_sig_separated_pairs(file, *e, &param_names, &mut guarantee_words);
+                collect_sig_separated_pairs(
+                    &pt.fcu.pool,
+                    file,
+                    *e,
+                    &param_names,
+                    &type_params,
+                    &mut guarantee_words,
+                );
+                collect_sig_repeatable_params(pt, file, *e, &param_names, &mut guarantee_words);
                 if let Err(bad) = collect_reach_requirements(
                     pt,
                     file,
@@ -9548,6 +9556,14 @@ pub(crate) fn runtime_preconditions(
                 out.truncate(start);
             }
             OwnedExprKind::Binary(_, l, _) if ghost_projection(file, l).is_some() => return true,
+            OwnedExprKind::Application(head, _) | OwnedExprKind::ExtendedApplication(head, _)
+                if matches!(
+                    sig_expr_head_name(file, head),
+                    Some("repeatable" | "nonescaping_args")
+                ) =>
+            {
+                return true;
+            }
             _ => {}
         }
         out.push(id);
@@ -9670,7 +9686,8 @@ fn collect_reach_requirements(
     Ok(())
 }
 
-fn collect_sig_separated_pairs(
+fn collect_sig_repeatable_params(
+    pt: &mut PerThread<'_>,
     file: &OwnedFileHir,
     expr: OwnedExprId,
     params: &[&str],
@@ -9681,8 +9698,57 @@ fn collect_sig_separated_pairs(
     }
     match &file.expr(expr).kind {
         OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
-            collect_sig_separated_pairs(file, *l, params, out);
-            collect_sig_separated_pairs(file, *r, params, out);
+            collect_sig_repeatable_params(pt, file, *l, params, out);
+            collect_sig_repeatable_params(pt, file, *r, params, out);
+        }
+        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args)
+            if args.len() == 1 =>
+        {
+            let is_repeatable = resolve_expr_to_decl(pt, file, *head).map_or_else(
+                || sig_expr_head_name(file, *head) == Some("repeatable"),
+                |decl| {
+                    crate::ptc_bridge::is_builtin_package_decl(pt.fcu, decl)
+                        && pt
+                            .fcu
+                            .decls
+                            .meta(decl)
+                            .is_some_and(|m| pt.fcu.pool.sym_str(m.name) == "repeatable")
+                },
+            );
+            if !is_repeatable {
+                return;
+            }
+            let arg_expr = match &args[0] {
+                crate::hir_repr::OwnedArg::Positional(e)
+                | crate::hir_repr::OwnedArg::Named(_, e)
+                | crate::hir_repr::OwnedArg::Property(_, e)
+                | crate::hir_repr::OwnedArg::Implicit(e)
+                | crate::hir_repr::OwnedArg::Expand(e)
+                | crate::hir_repr::OwnedArg::PostLambda(e) => *e,
+            };
+            if let Some(slot) = sig_expr_root_param(file, arg_expr, params) {
+                SignatureGuarantee::Repeatable(slot).encode(out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_sig_separated_pairs(
+    pool: &semantic_pool::SemanticPool,
+    file: &OwnedFileHir,
+    expr: OwnedExprId,
+    params: &[&str],
+    clauses: &[ParamDecl],
+    out: &mut Vec<u32>,
+) {
+    if expr.is_none() {
+        return;
+    }
+    match &file.expr(expr).kind {
+        OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
+            collect_sig_separated_pairs(pool, file, *l, params, clauses, out);
+            collect_sig_separated_pairs(pool, file, *r, params, clauses, out);
         }
         OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args)
             if sig_expr_head_name(file, *head) == Some("separated") && args.len() == 2 =>
@@ -9695,9 +9761,15 @@ fn collect_sig_separated_pairs(
                 | crate::hir_repr::OwnedArg::Expand(e)
                 | crate::hir_repr::OwnedArg::PostLambda(e) => *e,
             };
+            let resolve_slot = |e: OwnedExprId| {
+                sig_expr_root_param(file, e, params).or_else(|| {
+                    sig_env_view(pool, file, e, params, clauses)
+                        .map(|env_idx| params.len() as u32 + env_idx)
+                })
+            };
             if let (Some(pa), Some(pb)) = (
-                sig_expr_root_param(file, arg_expr(&args[0]), params),
-                sig_expr_root_param(file, arg_expr(&args[1]), params),
+                resolve_slot(arg_expr(&args[0])),
+                resolve_slot(arg_expr(&args[1])),
             ) {
                 if pa != pb {
                     SignatureGuarantee::Separated(pa, pb).encode(out);

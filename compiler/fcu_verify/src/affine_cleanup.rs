@@ -778,6 +778,14 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     .locals
                     .get(local.index())
                     .is_some_and(|t| t.is_owned_dyn);
+                self.last_expr_is_oneshot_closure = state
+                    .locals
+                    .get(local.index())
+                    .is_some_and(|t| t.is_oneshot_closure);
+                self.last_expr_is_linear_closure = state
+                    .locals
+                    .get(local.index())
+                    .is_some_and(|t| t.is_linear_closure);
                 self.use_local_value(state, local, expr)
             }
 
@@ -2009,13 +2017,19 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 }
                 let (root_expr, steps) = self.resolve_field_chain(expr);
                 let leaf_ty = self.body.ty(expr).core;
-                let leaf_is_copy = is_copy_with_proven_rigids(
-                    self.pt,
-                    leaf_ty,
-                    self.provider,
-                    &self.proven_copy_rigids,
-                    0,
-                );
+                let root_carries_oneshot = matches!(self.body.expr_view(root_expr), ExprView::Local(local) if state
+                    .locals
+                    .get(local.index())
+                    .is_some_and(|t| t.is_oneshot_closure))
+                    && type_may_contain_closure(self.pt.fcu, leaf_ty, 0);
+                let leaf_is_copy = !root_carries_oneshot
+                    && is_copy_with_proven_rigids(
+                        self.pt,
+                        leaf_ty,
+                        self.provider,
+                        &self.proven_copy_rigids,
+                        0,
+                    );
                 if let ExprView::Local(local) = self.body.expr_view(root_expr) {
                     let first_field = steps.first().copied().flatten();
                     if leaf_is_copy {
@@ -2032,6 +2046,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     if steps.len() == 1 {
                         if let Some(fidx) = first_field {
                             self.use_local_field(state, local, fidx, false, expr);
+                            if root_carries_oneshot {
+                                self.last_expr_is_oneshot_closure = true;
+                            }
                             return None;
                         }
                     } else if let Some(fidx) = first_field {
@@ -2197,6 +2214,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     None
                 };
                 let mut temp_borrows: SmallVec<[BorrowTarget; 4]> = SmallVec::new();
+                let mut any_arg_oneshot = false;
                 for (arg_idx, arg) in arguments.iter().enumerate() {
                     let arg_local_root = self.resolve_root_local(arg.value);
                     let arg_local_is_oneshot = arg_local_root.is_some_and(|(l, f)| {
@@ -2219,6 +2237,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         temp_borrows.push(bt);
                     }
                     let arg_is_oneshot = arg_local_is_oneshot || self.last_expr_is_oneshot_closure;
+                    if arg_is_oneshot {
+                        any_arg_oneshot = true;
+                    }
                     let arg_is_linear = arg_local_is_linear || self.last_expr_is_linear_closure;
                     let param_is_multi = if is_async_spawn {
                         false
@@ -2275,6 +2296,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         temp_borrows.push(bt);
                     }
                 }
+                self.last_expr_is_oneshot_closure = any_arg_oneshot
+                    && type_may_contain_closure(self.pt.fcu, self.body.ty(expr).core, 0);
                 self.check_call_effects(
                     state,
                     expr,
@@ -2352,6 +2375,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     None
                 };
                 let mut temp_borrows: SmallVec<[BorrowTarget; 4]> = SmallVec::new();
+                let mut any_arg_oneshot = false;
                 for (arg_idx, arg) in arguments.iter().enumerate() {
                     let arg_local_root = self.resolve_root_local(arg);
                     let arg_local_is_oneshot = arg_local_root.is_some_and(|(l, f)| {
@@ -2374,6 +2398,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         temp_borrows.push(bt);
                     }
                     let arg_is_oneshot = arg_local_is_oneshot || self.last_expr_is_oneshot_closure;
+                    if arg_is_oneshot {
+                        any_arg_oneshot = true;
+                    }
                     let arg_is_linear = arg_local_is_linear || self.last_expr_is_linear_closure;
                     let param_is_multi = if is_async_spawn {
                         false
@@ -2425,6 +2452,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         }
                     }
                 }
+                self.last_expr_is_oneshot_closure = any_arg_oneshot
+                    && type_may_contain_closure(self.pt.fcu, self.body.ty(expr).core, 0);
                 self.check_call_effects(
                     state,
                     expr,
@@ -3107,16 +3136,32 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             | ExprView::Array(items)
             | ExprView::TypeList(items)
             | ExprView::AnonRecord(items) => {
+                let mut any_oneshot = false;
+                let mut any_linear = false;
                 for it in items.iter() {
+                    self.last_expr_is_oneshot_closure = false;
+                    self.last_expr_is_linear_closure = false;
                     self.check_expr(state, it);
+                    any_oneshot |= self.last_expr_is_oneshot_closure;
+                    any_linear |= self.last_expr_is_linear_closure;
                 }
+                self.last_expr_is_oneshot_closure = any_oneshot;
+                self.last_expr_is_linear_closure = any_linear;
                 None
             }
 
             ExprView::Record { fields, .. } | ExprView::Variant { fields, .. } => {
+                let mut any_oneshot = false;
+                let mut any_linear = false;
                 for f in fields.iter() {
+                    self.last_expr_is_oneshot_closure = false;
+                    self.last_expr_is_linear_closure = false;
                     self.check_expr(state, f);
+                    any_oneshot |= self.last_expr_is_oneshot_closure;
+                    any_linear |= self.last_expr_is_linear_closure;
                 }
+                self.last_expr_is_oneshot_closure = any_oneshot;
+                self.last_expr_is_linear_closure = any_linear;
                 None
             }
 
@@ -5838,6 +5883,69 @@ pub fn verify_affine_and_cleanup(
         checker.exit_top_scope(&mut state, body.root);
     }
 
+    // Enforce `requires repeatable(f)` at non-private contract boundaries for closure parameters
+    // invoked multiple times (Issue #0408 / `docs/functions/higher-order-functions.md`).
+    let (boundary, _, is_spec) = crate::provider::resolve_body_contract_header(
+        body,
+        checker.pt.fcu.decls.meta(body.header.decl).copied(),
+        checker
+            .pt
+            .fcu
+            .decls
+            .contracts
+            .get(body.header.decl.0)
+            .copied(),
+    );
+    if !is_spec && boundary != fcu::ContractBoundary::Private {
+        let sig_guarantees = checker
+            .provider
+            .resolve_decl_sig(checker.pt, body.header.decl)
+            .map(|sig| {
+                checker
+                    .pt
+                    .fcu
+                    .pool
+                    .extra_slice(sig.result_guarantees)
+                    .to_vec()
+            });
+        let words = sig_guarantees.as_deref().unwrap_or_default();
+        for i in 0..param_count {
+            if !checker.param_callable_multi.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let pty = body
+                .locals
+                .get(i)
+                .map(|m| m.ty.core)
+                .unwrap_or(TermId::UNIT);
+            if !matches!(
+                checker.pt.fcu.pool.view(pty),
+                semantic_pool::TermData::ContextualClosure { .. }
+                    | semantic_pool::TermData::Closure { .. }
+            ) {
+                continue;
+            }
+            let declared_repeatable = fcu::decl_table::SignatureGuarantee::decode(words).any(
+                |g| matches!(g, fcu::decl_table::SignatureGuarantee::Repeatable(slot) if slot == i as u32),
+            );
+            if !declared_repeatable {
+                let pname = body
+                    .locals
+                    .get(i)
+                    .and_then(|m| m.name.get())
+                    .map(|s| checker.pt.fcu.pool.sym_str(s).to_string())
+                    .unwrap_or_else(|| format!("param #{i}"));
+                checker.emit_error(
+                    body.root,
+                    diag_code::USE_AFTER_MOVE,
+                    format!(
+                        "public/interface function invokes closure parameter `{pname}` more than once without `requires repeatable({pname})`"
+                    ),
+                );
+            }
+        }
+    }
+
     // Resolve `DropGlue(TermId)` summaries for all required drop roots and fold their effects.
     let mut out = AffineCleanupOutput {
         proven_copy_rigids: checker.proven_copy_rigids,
@@ -6555,4 +6663,49 @@ fn type_is_callable(fcu: &fcu::Fcu, ty: TermId) -> bool {
             | semantic_pool::TermData::UnsafeFunction(_)
             | semantic_pool::TermData::AbiFunction { .. }
     )
+}
+
+fn type_may_contain_closure(fcu: &fcu::Fcu, ty: TermId, depth: u8) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    match fcu.pool.view(ty) {
+        semantic_pool::TermData::ContextualClosure { .. }
+        | semantic_pool::TermData::Closure { .. }
+        | semantic_pool::TermData::ClosureContextValue { .. } => true,
+        semantic_pool::TermData::Optional(inner) => {
+            type_may_contain_closure(fcu, inner, depth + 1)
+        }
+        semantic_pool::TermData::ErrorResult { result, errors } => {
+            type_may_contain_closure(fcu, result, depth + 1)
+                || errors
+                    .iter()
+                    .any(|&e| type_may_contain_closure(fcu, e, depth + 1))
+        }
+        semantic_pool::TermData::Tuple(items) => items
+            .iter()
+            .any(|&t| type_may_contain_closure(fcu, t, depth + 1)),
+        semantic_pool::TermData::Record(fields) => fields
+            .iter()
+            .any(|&(_, t)| type_may_contain_closure(fcu, t, depth + 1)),
+        semantic_pool::TermData::Nominal { decl, args } => {
+            if args
+                .iter()
+                .any(|&a| type_may_contain_closure(fcu, a, depth + 1))
+            {
+                return true;
+            }
+            if let Some(nh) = fcu.decls.nominals.get(decl.0) {
+                let fw = fcu.pool.extra_slice(nh.fields);
+                for i in 0..(fw.len() / 2) {
+                    let ft = TermId(fw[i * 2 + 1]);
+                    if type_may_contain_closure(fcu, ft, depth + 1) {
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }

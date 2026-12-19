@@ -637,6 +637,8 @@ pub enum SignatureGuarantee<'a> {
     /// Parameter slot and view member ordinal within the declaring trait.
     ReadView(u32, u32),
     WriteView(u32, u32),
+    /// Parameter slot requires a repeatable callable (`requires repeatable(f)`).
+    Repeatable(u32),
 }
 
 impl<'a> SignatureGuarantee<'a> {
@@ -650,6 +652,7 @@ impl<'a> SignatureGuarantee<'a> {
             Self::WriteEnv(slot) => out.extend([22, slot]),
             Self::ReadView(slot, view) => out.extend([25, slot, view]),
             Self::WriteView(slot, view) => out.extend([26, slot, view]),
+            Self::Repeatable(slot) => out.extend([30, slot]),
             Self::System => out.push(2),
             Self::Kill(slot) => out.extend([3, slot]),
             Self::Reach(slot, []) => out.extend([4, slot]),
@@ -717,6 +720,7 @@ impl<'a> SignatureGuarantee<'a> {
                         24 => Self::ReachNested(slot),
                         25 => Self::ReadView(slot, *words.split_off_first()?),
                         26 => Self::WriteView(slot, *words.split_off_first()?),
+                        30 => Self::Repeatable(slot),
                         7 => Self::ReachDeref(slot, &[]),
                         12 => Self::Connect(slot, *words.split_off_first()?),
                         15 => Self::GhostWritable(slot),

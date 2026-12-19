@@ -3520,6 +3520,13 @@ fn div_05_03_public_callee_is_deterministic_regardless_of_published_summary() {
             ContractBoundary::Public,
             DeclFlags::IS_PUBLIC,
         );
+        // Interface explicitly declares `requires repeatable(cb)` while the body calls `cb`
+        // zero times (so the published body summary has `!CALLABLE_MULTI`). A cross-boundary
+        // caller must observe the declared `Repeatable(0)` contract deterministically whether
+        // or not the callee summary was already published (`DIV-05-03`).
+        let mut gwords = Vec::new();
+        fcu::decl_table::SignatureGuarantee::Repeatable(0).encode(&mut gwords);
+        let result_guarantees = fcu.pool.alloc_extra(ThreadId::MAIN, &gwords);
         fcu.decls.sigs.publish(
             callee_decl.0,
             DeclSigData {
@@ -3529,7 +3536,7 @@ fn div_05_03_public_callee_is_deterministic_regardless_of_published_summary() {
                 param_domains: ExtraSlice::EMPTY,
                 capabilities: ExtraSlice::EMPTY,
                 requirements: ExtraSlice::EMPTY,
-                result_guarantees: ExtraSlice::EMPTY,
+                result_guarantees,
                 defaults: ExtraSlice::EMPTY,
                 lexical_plan_id: 0,
                 safety_level: SafetyLevel::Safe,

@@ -1214,7 +1214,7 @@ fn flatten_and_conjuncts(body: BodyIrRef<'_>, expr: ExprId, out: &mut Vec<ExprId
     }
 }
 
-fn is_non_runtime_precondition(body: BodyIrRef<'_>, expr: ExprId) -> bool {
+fn is_non_runtime_precondition(fcu: &fcu::Fcu, body: BodyIrRef<'_>, expr: ExprId) -> bool {
     if expr.is_none() || expr.index() >= body.node_count() {
         return false;
     }
@@ -1225,14 +1225,24 @@ fn is_non_runtime_precondition(body: BodyIrRef<'_>, expr: ExprId) -> bool {
         | ExprView::TypeHasField { .. }
         | ExprView::TypeKind { .. }
         | ExprView::TypeQualified { .. } => true,
-        ExprView::Not(inner) => is_non_runtime_precondition(body, inner),
+        ExprView::Not(inner) => is_non_runtime_precondition(fcu, body, inner),
         ExprView::And(l, r) | ExprView::Or(l, r) => {
-            is_non_runtime_precondition(body, l) && is_non_runtime_precondition(body, r)
+            is_non_runtime_precondition(fcu, body, l) && is_non_runtime_precondition(fcu, body, r)
         }
         ExprView::Block { statements, result } | ExprView::CallPrep { statements, result }
             if statements.is_empty() && result.is_some() =>
         {
-            is_non_runtime_precondition(body, result)
+            is_non_runtime_precondition(fcu, body, result)
+        }
+        ExprView::Call { callee, .. } | ExprView::CallSimple { callee, .. } => {
+            crate::provider::extract_direct_callee_decl(body, callee).is_some_and(|decl| {
+                fcu.decls.meta(decl).is_some_and(|m| {
+                    matches!(
+                        fcu.pool.sym_str(m.name),
+                        "repeatable" | "nonescaping_args"
+                    )
+                })
+            })
         }
         _ => false,
     }
@@ -1766,18 +1776,24 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
                 let pre_count = contract
                     .map(|c| self.pt.fcu.pool.extra_slice(c.preconditions).len())
                     .unwrap_or(0);
-                let sep_count = self
+                let non_runtime_count = self
                     .provider
                     .resolve_decl_sig(self.pt, callee_decl)
                     .map(|s| {
                         SignatureGuarantee::decode(
                             self.pt.fcu.pool.extra_slice(s.result_guarantees),
                         )
-                        .filter(|g| matches!(g, SignatureGuarantee::Separated(..)))
+                        .filter(|g| {
+                            matches!(
+                                g,
+                                SignatureGuarantee::Separated(..)
+                                    | SignatureGuarantee::Repeatable(..)
+                            )
+                        })
                         .count()
                     })
                     .unwrap_or(0);
-                if pre_count > sep_count {
+                if pre_count > non_runtime_count {
                     self.clears_no_trap = true;
                     if self.safety_level == SafetyLevel::Verified {
                         let callee_name = self
@@ -1819,7 +1835,7 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         {
             flatten_and_conjuncts(callee_body, pre, &mut conjuncts);
         }
-        conjuncts.retain(|&c| !is_non_runtime_precondition(callee_body, c));
+        conjuncts.retain(|&c| !is_non_runtime_precondition(self.pt.fcu, callee_body, c));
         if conjuncts.is_empty() {
             return;
         }

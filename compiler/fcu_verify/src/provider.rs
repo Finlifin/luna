@@ -210,16 +210,9 @@ impl CalleeContractView {
             } else {
                 PointerParamAttrs::empty()
             };
-            let is_callable_param = matches!(
-                fcu.pool.view(pty),
-                TermData::ContextualClosure { .. }
-                    | TermData::Closure { .. }
-                    | TermData::Function { .. }
-                    | TermData::PureFunction(_)
-                    | TermData::UnsafeFunction(_)
-                    | TermData::AbiFunction { .. }
-            );
-            if is_callable_param {
+            let is_repeatable_param = SignatureGuarantee::decode(guarantees)
+                .any(|g| matches!(g, SignatureGuarantee::Repeatable(slot) if slot == i as u32));
+            if is_repeatable_param {
                 ptr_attrs |= PointerParamAttrs::CALLABLE_MULTI;
             }
             param_contracts.push(ParamContractEntry {
