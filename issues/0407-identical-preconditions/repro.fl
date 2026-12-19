@@ -1,0 +1,20 @@
+spec fn permitted(f: bool) -> bool {
+    f
+}
+
+trait Apply {
+    fn apply(self, f: bool) -> bool
+    where
+        requires permitted(f);
+}
+
+struct Holder {}
+
+impl Apply for Holder {
+    fn apply(self, f: bool) -> bool
+    where
+        requires permitted(f),
+    {
+        f
+    }
+}
