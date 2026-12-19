@@ -342,12 +342,23 @@ impl DependencyGraph {
         }
     }
 
-    fn origins(*self, source: Slot, id: ExprId) -> !VerifyErr Vec<Place> {
+    fn origins(*self, source: Slot, id: ExprId, .component: ?Place = null) -> !VerifyErr Vec<Place> {
         var list = Vec<Place>.new();
         for i in 0usize..self.edges.len() {
             let link = self.edges.get(i).unwrap();
             continue while link.slot != source;
             link.validate(id)!;
+
+            -- A field path selects a component of an intact input.
+            -- Repacked values already carry the union of their sources.
+            -- Projecting onto those independent sources would fabricate
+            -- fields of the element on every pack/unpack iteration.
+            if link.structural {
+                if component is path? do {
+                    list.push(path.rebase(link.place, id)!);
+                    continue;
+                }
+            }
             list.push(link.place);
         }
         list

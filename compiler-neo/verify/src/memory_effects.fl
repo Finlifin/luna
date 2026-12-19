@@ -666,7 +666,18 @@ impl Analysis {
         .elements: bool = false,
     ) -> !VerifyErr void {
         return while f.action == .empty;
-        let from = self.origins(graph, site, id, f.place)!;
+        let from = if
+            elements
+                and f.action == .returned
+                and f.place.root == .param
+                and f.place.indirect == 0u32
+                and f.place.depth != 0u32
+        {
+            let input = site.argument(self.body.*, f.place.ordinal.as(usize))!;
+            graph.origins(.register(input), id, .component = f.place)!
+        } else {
+            self.origins(graph, site, id, f.place)!
+        }
         let to = self.origins(graph, site, id, f.target)!;
 
         -- A recursive return may still lack its draft origins. Once the

@@ -1470,3 +1470,17 @@ test forwarding_keeps_callback_obligations_independent {
     repair(7306u16, no_escape_proof.as_str(), ok.as_str());
     repair(7402u16, no_reuse_proof.as_str(), ok.as_str());
 }
+
+test transporting_an_element_does_not_project_a_wrapper_onto_its_source {
+    let api =
+        "struct Wrapped where T { item:T, } "
+        "pub fn pack(v:T) -> Wrapped<T> where T { Wrapped<T> { item:v } } "
+        "pub fn take(w:Wrapped<T>) -> T where T { w.item } ";
+    let repeated =
+        "pub fn cycle(v:T, stop:bool) -> T where T { var value = v; "
+        "while not stop { value = take(pack(value)); } value }";
+    let leak = "pub fn entry() -> *u32 { var x = 42u32; take(pack(x.ref)) }";
+    let ok = std.fmt.format("{}{}", api, repeated);
+    let bad = std.fmt.format("{}{}", api, leak);
+    repair(7306u16, bad.as_str(), ok.as_str());
+}
