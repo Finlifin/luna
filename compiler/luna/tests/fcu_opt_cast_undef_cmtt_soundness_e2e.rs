@@ -1545,9 +1545,9 @@ fn main() -> i32 {
 #[test]
 fn issue_0325_selected_defaults_run_in_declaration_order() {
     let src = r#"
-static LOG: i32 = 0;
+static var LOG: i32 = 0;
 fn mark(n: i32) -> i32 {
-    LOG = LOG * 10 + n;
+    unsafe { LOG = LOG * 10 + n; }
     n
 }
 struct Item {
@@ -1558,7 +1558,7 @@ struct Item {
 fn main() -> i32 {
     let a = Item { last: mark(5), first: mark(4) };
     let b = Item {};
-    if LOG != 425123 { return 0; };
+    if unsafe { LOG } != 425123 { return 0; };
     a.first + a.second + a.last + b.first + b.second + b.last
 }
 "#;
@@ -1618,12 +1618,15 @@ pub const PACKAGE = {
     fs::write(
         dir.join("tickets.fl"),
         r#"
-static CREATED: i32 = 0;
+static var CREATED: i32 = 0;
 pub struct Ticket { pub id: i32, }
 impl Linear for Ticket {}
 fn create() -> Ticket {
-    CREATED = CREATED + 1;
-    Ticket { id: CREATED }
+    let next = unsafe {
+        CREATED = CREATED + 1;
+        CREATED
+    };
+    Ticket { id: next }
 }
 pub struct Holder { pub ticket: Ticket = create(), }
 pub fn consume(holder: Holder) -> i32 {

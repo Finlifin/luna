@@ -69,14 +69,14 @@ fn build_and_run_opt(name: &str, src: &str, opt: OptimizationLevel) -> i32 {
 #[test]
 fn issue_0312_inline_effects_never_drops_uninitialized_later_locals() {
     let common_defs = r#"
-static SUM: i32 = 0;
+static var SUM: i32 = 0;
 
 struct SafeRefDrop {
     p: *i32,
 }
 impl Drop for SafeRefDrop {
     fn drop(*self) {
-        SUM = SUM + self.p.*.*;
+        unsafe { SUM = SUM + self.p.*.*; }
     }
 }
 
@@ -110,9 +110,10 @@ fn run_uninit_return(before_val: *i32, after_val: *i32) -> i32 {
 pub fn main() -> i32 {
     let one: i32 = 1;
     let bad: i32 = 100;
-    SUM = 0;
+    unsafe { SUM = 0; }
     let r1 = run_uninit_return(one.ref, bad.ref);
-    if r1 != 7 or SUM != 2 { return 10 + SUM; }
+    let s1 = unsafe { SUM };
+    if r1 != 7 or s1 != 2 { return 10 + s1; }
     0
 }
 "#
@@ -139,9 +140,10 @@ fn run_arm_resume_uninit(before_val: *i32, after_val: *i32) -> i32 {
 pub fn main() -> i32 {
     let one: i32 = 1;
     let bad: i32 = 100;
-    SUM = 0;
+    unsafe { SUM = 0; }
     let r2 = run_arm_resume_uninit(one.ref, bad.ref);
-    if r2 != 16 or SUM != 1 { return 20 + SUM; }
+    let s2 = unsafe { SUM };
+    if r2 != 16 or s2 != 1 { return 20 + s2; }
     0
 }
 "#
@@ -174,9 +176,10 @@ fn run_uninit_break(before_val: *i32, after_val: *i32) -> i32 {
 pub fn main() -> i32 {
     let one: i32 = 1;
     let bad: i32 = 100;
-    SUM = 0;
+    unsafe { SUM = 0; }
     let r3 = run_uninit_break(one.ref, bad.ref);
-    if r3 != 3 or SUM != 1 { return 30 + SUM; }
+    let s3 = unsafe { SUM };
+    if r3 != 3 or s3 != 1 { return 30 + s3; }
     0
 }
 "#

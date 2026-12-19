@@ -1235,13 +1235,15 @@ fn preserve_left(counters: *Counters) -> i32 {
     left.*
 }
 
-static total: i32 = 10i32;
+static var total: i32 = 10i32;
 
 pub fn bump_total() -> i32
 where outcomes read(total'cell) and write(total'cell)
 {
-    total += 5i32;
-    total
+    unsafe {
+        total += 5i32;
+        total
+    }
 }
 
 pub fn set_if_zero(target: *i32, value: i32)
