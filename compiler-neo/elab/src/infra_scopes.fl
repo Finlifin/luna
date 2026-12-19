@@ -115,11 +115,42 @@ impl:scopes Binder {
         null
     }
 
+    -- A projection retains its receiver in HIR. Its own node is not
+    -- a resolved_def, so bare lexical lookup would lose the owner.
+    fn global_member(*self, node: HirNodeId) -> !ElabErr DeclId {
+        let fc = self.fc.*;
+        let file = self.input.*;
+
+        -- A qualified type can itself be projected through a module.
+        -- Resolve the receiver as a type, never as a runtime field.
+        let root = self.child(node, 0usize)!;
+        let .expr(e) = file.hir.element(root).unwrap() else { return error ElabErr.InvalidType; }
+        let kind = file.hir.expr_tag(e).ok_or(ElabErr.InvalidType)!;
+
+        -- The initializer edge strips type arguments for scheduling.
+        -- Validate a generic receiver before taking its member's address.
+        if kind != .nf_call {
+            if sigs.initializer_reference(fc, file, node) is decl? do {
+                return decl;
+            }
+        }
+        return error ElabErr.InvalidType while not (kind
+            matches .projection or .resolved_def or .path or .nf_call);
+        let base = self.resolve(root)!;
+        let head = infra_reflect.head(fc, base).ok_or(ElabErr.InvalidType)!;
+        let name = file.hir.node(node).unwrap().name.ok_or(ElabErr.InvalidType)!;
+        self.member(head, name).ok_or(ElabErr.UnknownName)
+    }
+
     fn address(*self, node: HirNodeId) -> !ElabErr TermId {
         let file = self.input.*;
         let fc = self.fc.*;
         let sym? = file.hir.node(node).unwrap().name else { return error ElabErr.InvalidType; }
+        let .expr(e) = file.hir.element(node).unwrap() else { return error ElabErr.InvalidType; }
         var source = file.resolved(node);
+        if file.hir.expr_tag(e) == .projection {
+            source = self.global_member(node)!;
+        }
         if source.is_none() {
             if self.parent() is parent? do {
                 source = self.member(parent, sym);

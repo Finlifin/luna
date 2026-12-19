@@ -179,8 +179,6 @@ impl:types Binder {
                 }
                 return error ElabErr.InvalidType while not (kind
                     matches .resolved_def or .path or .projection);
-                return error ElabErr.InvalidType while kind == .projection
-                    and input.resolved(base).is_none();
                 self.address(base)
             },
 

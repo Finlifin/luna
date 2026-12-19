@@ -151,7 +151,11 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 n
             }
 
-            if owner.name is key? do {
+            -- For Owner.item.ref, item names a member of Owner. A local
+            -- named item is unrelated to the receiver of this address.
+            let selected = form == .refer and self.kind(self.child(n, 0usize)!) == .projection;
+            let local_name: ?SymId = if selected { null } else { owner.name }
+            if local_name is key? do {
                 if self.local(key) is local? do {
                     let info = self.unit.*.body.body.locals_slice()[local.index()].*;
                     return error ElabErr.InvalidCall while info.is_comptime
@@ -249,21 +253,15 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let actual = if hir.expr_tag(e) == .refer {
                 let base = self.signature(storage)!;
                 fc.pool.alloc_term(RawTermTag.pointer, base.raw_u32())
-            } else if sigs.initializer_reference(fc, scope, source) is declaration? do {
-                -- Folding a named address retains the identity of its storage,
-                -- but the carrier has the type of the referenced constant.
-                self.signature(declaration)!
             } else if hir.expr_tag(e) == .projection {
-                -- A qualified owner can itself be a projection through a module.
                 let owner = if defaulted { decl } else { self.source_owner() }
                 var binder = sigs.Binder.open(fc, scope, owner)!;
-                let root = hir.child(source, 0usize).ok_or(ElabErr.InvalidType)!;
-                let base = if defaulted { binder.resolve(root)! } else { self.type_at(root)! }
-                let head = infra_reflect.head(fc, base).ok_or(ElabErr.UnknownName)!;
-                let name = hir.node(source).unwrap().name.ok_or(ElabErr.InvalidType)!;
-                self.signature(binder.member(head, name).ok_or(ElabErr.UnknownName)!)!
+                self.signature(binder.global_member(source)!)!
             } else {
-                self.signature(storage)!
+                -- Folding a named address retains the identity of its storage,
+                -- but the carrier has the type of the referenced constant.
+                let declaration = sigs.initializer_reference(fc, scope, source).unwrap_or(storage);
+                self.signature(declaration)!
             }
             self.check_carrier(inner, ty(actual), clauses, previous)!;
         }
@@ -790,4 +788,43 @@ test closure_inputs_share_the_global_quote_default_of_the_call {
     var code = 0u16;
     let body = expr_tests.program(source, code.ref).unwrap();
     std.panic.assert(body.deliveries_slice().is_empty());
+}
+
+test projected_addresses_do_not_capture_a_local_with_the_member_name {
+    let src =
+        "const slot:u32=1u32; "
+        "struct Origin { pub const slot:Origin=Origin {} } "
+        "typealias Alias=Origin; "
+        "fn select() where quote .key:lift *Origin=Alias.slot.ref {} "
+        "fn run(slot:u16) { select(); select<.key=Origin.slot.ref>(); }";
+    var code = 0u16;
+    let body = expr_tests.program(src, code.ref).unwrap();
+    std.panic.assert(body.deliveries_slice().is_empty());
+}
+
+test global_member_addresses_preserve_storage_identity {
+    let header =
+        "struct Origin { pub const slot:Origin=Origin {} pub const other:Origin=Origin {} "
+        "pub const handle:*Origin=slot.ref; } "
+        "struct Cell where quote .key:lift *Origin=Origin.slot.ref {} ";
+    let same = "fn run(x:Cell<.key=Origin.handle>) -> Cell { x }";
+    let different = "fn run(x:Cell<.key=Origin.other.ref>) -> Cell { x }";
+    var code = 0u16;
+    let body = expr_tests.program(std.fmt.format("{}{}", header, same).as_str(), code.ref).unwrap();
+    std.panic.assert(body.deliveries_slice().is_empty());
+    let bad = expr_tests.program(std.fmt.format("{}{}", header, different).as_str(), code.ref);
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
+}
+
+test member_addresses_validate_the_receiver_type_arguments {
+    let header =
+        "struct Origin where T { pub const seed:u32=0u32; } "
+        "fn take() where quote .key:lift *u32=Origin<u32>.seed.ref {} ";
+    let same = "fn run() { take(); }";
+    let extra = "fn run() { take<.key=Origin<u32, u8>.seed.ref>(); }";
+    var code = 0u16;
+    let body = expr_tests.program(std.fmt.format("{}{}", header, same).as_str(), code.ref).unwrap();
+    std.panic.assert(body.deliveries_slice().is_empty());
+    let bad = expr_tests.program(std.fmt.format("{}{}", header, extra).as_str(), code.ref);
+    std.panic.assert(bad matches error ElabErr.InvalidCall);
 }
