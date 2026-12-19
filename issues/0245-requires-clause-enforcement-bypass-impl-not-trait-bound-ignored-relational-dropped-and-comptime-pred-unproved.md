@@ -1,7 +1,7 @@
 # Issue 0245 · `requires` clause enforcement bypass: `NotTraitBound` ignored in `capabilities.rs:409`, relational/disjunctive `requires` (`>`, `<`, `or`) silently dropped in `sigs.rs`, and unreduced `ComptimePred` silently accepted in generic context
 
 - **Severity**: **Sev-0** (Type-system soundness breach — second-order bypass of Issue `0123`: negated trait bounds on `impl` are completely unenforced, relational/disjunctive `requires` predicates on `fn` compile and execute with violated comptime arguments, and unproved `ComptimePred` trait impls pass `luna check` in unconstrained generics)
-- **Status**: `Open` (reproduced on `luna-s1-wave18` / `dev@ba924ba9` with `--sysroot library-s1-wave18`)
+- **Status**: Resolved (`swarm/fix-elab`: implemented `ClauseItem::NotTraitBound` and strict PTC-proved `ClauseItem::ComptimePred` in `fcu_tyres::discharge_clauses` + `PtcOracle::{prove_not_trait_bound,prove_comptime_pred}` + `executor.rs` `ComptimePred` PTC seeding + negated `DEFERRED_PREDICATE` conjuncts)
 - **Affected Subsystem**:
   - `compiler/fcu_tyres/src/capabilities.rs:409` (`discharge_clauses` ignores `ClauseItem::NotTraitBound { .. } => {}`)
   - `compiler/fcu_tyres/src/capabilities.rs:531-543` (`discharge_clauses` silently accepts `ClauseItem::ComptimePred` whenever normalization does not yield `ValBool`)

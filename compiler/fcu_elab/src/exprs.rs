@@ -18079,9 +18079,12 @@ fn finish_decl_call_with_positionals(
                     continue;
                 };
                 for expr in crate::sigs::requires_conjuncts(&source, root) {
-                    if matches!(source.expr(expr).kind, OwnedExprKind::Binary(..))
-                        && crate::sigs::eval_type_expr(exec, elab.pt, &source, expr, &scope)?
-                            == TermId::VAL_FALSE
+                    if matches!(
+                        source.expr(expr).kind,
+                        OwnedExprKind::Binary(..)
+                            | OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Not, _)
+                    ) && crate::sigs::eval_type_expr(exec, elab.pt, &source, expr, &scope)?
+                        == TermId::VAL_FALSE
                     {
                         return Err(ElabError::Failed(
                         elab.emit_error(
@@ -21243,13 +21246,21 @@ fn elaborate_closure_expr(
             }
         }
     };
-    let sig_core = elab.pool().intern_term(
+    let raw_sig_core = elab.pool().intern_term(
         elab.tid(),
         &TermKey::Function {
             params: &param_specs,
             result: sig_result,
         },
     );
+    let sig_core = if !matches!(elab.pool().view(sig_result), TermData::Computation { .. })
+        && is_closure_body_provably_pure(elab, body_e, outer_cutoff)
+    {
+        elab.pool()
+            .intern_term(elab.tid(), &TermKey::PureFunction(raw_sig_core))
+    } else {
+        raw_sig_core
+    };
     let clos_core = elab.pool().intern_term(
         elab.tid(),
         &TermKey::Closure {
@@ -26506,15 +26517,38 @@ fn try_eval_comptime_bool(
         OwnedExprKind::TraitBound(subj_expr, trait_expr) => {
             let scope = current_type_scope(elab);
             let subj_ty = eval_type_in_elab(exec, elab, file, *subj_expr, &scope)?;
+            let trait_decl = resolve_expr_to_decl(elab.pt, file, *trait_expr)?;
             if !is_closed_concrete_term_rec(elab.pool(), subj_ty, 0, true)
                 && !matches!(
                     elab.pool().view(subj_ty),
                     TermData::Pointer(_) | TermData::Optional(_) | TermData::Tuple(_)
                 )
             {
+                let mut world = FcuPtcWorld::new(elab.pt.fcu);
+                let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
+                let mut budget = TyBudget::default();
+                if fcu_tyres::PtcOracle::prove_trait_bound(
+                    &mut ptc_adapter,
+                    subj_ty,
+                    trait_decl,
+                    &[],
+                    &mut budget,
+                ) == fcu_tyres::PtcDecision::Valid
+                {
+                    return Some(true);
+                }
+                if fcu_tyres::PtcOracle::prove_not_trait_bound(
+                    &mut ptc_adapter,
+                    subj_ty,
+                    trait_decl,
+                    &[],
+                    &mut budget,
+                ) == fcu_tyres::PtcDecision::Valid
+                {
+                    return Some(false);
+                }
                 return None;
             }
-            let trait_decl = resolve_expr_to_decl(elab.pt, file, *trait_expr)?;
             let phase = if elab.modal.contains(UnitModalFlags::IN_COMPTIME) {
                 QueryPhase::Comptime
             } else {
@@ -29878,7 +29912,10 @@ fn unify_expected_inner(
             let fnd_is_unsafe = matches!(elab.pool().view(signature), TermData::UnsafeFunction(_));
             let exp_is_unsafe =
                 matches!(elab.pool().view(expected.core), TermData::UnsafeFunction(_));
-            if !fnd_is_unsafe || exp_is_unsafe {
+            let fnd_is_pure = matches!(elab.pool().view(signature), TermData::PureFunction(_));
+            let exp_is_pure =
+                matches!(elab.pool().view(expected.core), TermData::PureFunction(_));
+            if (!fnd_is_unsafe || exp_is_unsafe) && (!exp_is_pure || fnd_is_pure) {
                 let exp_sig = match elab.pool().view(expected.core) {
                     TermData::PureFunction(inner) | TermData::UnsafeFunction(inner) => inner,
                     _ => expected.core,
@@ -29976,7 +30013,9 @@ fn unify_expected_inner(
             }
             let fnd_is_unsafe = matches!(elab.pool().view(fnd_sig), TermData::UnsafeFunction(_));
             let exp_is_unsafe = matches!(elab.pool().view(exp_sig), TermData::UnsafeFunction(_));
-            if !fnd_is_unsafe || exp_is_unsafe {
+            let fnd_is_pure = matches!(elab.pool().view(fnd_sig), TermData::PureFunction(_));
+            let exp_is_pure = matches!(elab.pool().view(exp_sig), TermData::PureFunction(_));
+            if (!fnd_is_unsafe || exp_is_unsafe) && (!exp_is_pure || fnd_is_pure) {
                 let exp_inner = match elab.pool().view(exp_sig) {
                     TermData::PureFunction(inner) | TermData::UnsafeFunction(inner) => inner,
                     _ => exp_sig,
@@ -35705,6 +35744,235 @@ fn is_concrete_non_pointer_term(pool: &semantic_pool::SemanticPool, term: TermId
         }
         _ => term != TermId::ANY_TYPE,
     }
+}
+
+/// Conservative P4 runtime-purity check for closure literals (`docs/resource-management/runtime-purity.md`,
+/// Issue `#0254`): a closure's signature is promoted to `TermData::PureFunction` only when its body
+/// contains no loops (which may diverge), no `static` accesses, no pointer/outer-capture mutations,
+/// no `unsafe` blocks, no algebraic effects, no raw intrinsics, no non-`pure` calls, and no
+/// potentially-impure implicit `Drop` locals.
+fn is_closure_body_provably_pure(
+    elab: &UnitElab<'_, '_, '_>,
+    root: ExprId,
+    outer_cutoff: usize,
+) -> bool {
+    use body_ir::ExprView;
+    for idx in outer_cutoff..elab.locals.len() {
+        let Some(slot) = elab.locals.get(LocalIdx(idx as u32)) else {
+            continue;
+        };
+        if !slot.flags.contains(LocalSlotFlags::COMPTIME)
+            && type_may_have_implicit_drop(elab, slot.ty.core)
+        {
+            return false;
+        }
+    }
+    let body = &elab.body;
+    let pool = elab.pool();
+    let fcu = elab.pt.fcu;
+    let callee_is_pure = |callee_e: ExprId| -> bool {
+        match body.expr_view(callee_e) {
+            ExprView::Function(declaration) | ExprView::FunctionInstance { declaration, .. } => {
+                fcu.decls.meta(declaration).is_some_and(|m| {
+                    m.flags.contains(DeclFlags::IS_PURE) || m.flags.contains(DeclFlags::IS_COMPTIME)
+                }) || matches!(pool.view(body.expr_ty(callee_e).core), TermData::PureFunction(_))
+            }
+            ExprView::TraitMethod { member, .. } => fcu
+                .decls
+                .meta(member)
+                .is_some_and(|m| m.flags.contains(DeclFlags::IS_PURE)),
+            _ => match pool.view(pool.callback_base(body.expr_ty(callee_e).core)) {
+                TermData::PureFunction(_) | TermData::ComptimeFunction(_) => true,
+                TermData::Closure { signature, .. }
+                | TermData::ContextualClosure { signature, .. } => {
+                    matches!(pool.view(signature), TermData::PureFunction(_))
+                }
+                _ => false,
+            },
+        }
+    };
+    let mut stack: SmallVec<[ExprId; 16]> = SmallVec::new();
+    let mut visited: SmallVec<[ExprId; 32]> = SmallVec::new();
+    stack.push(root);
+    while let Some(e) = stack.pop() {
+        if e.is_none() || visited.contains(&e) {
+            continue;
+        }
+        visited.push(e);
+        match body.expr_view(e) {
+            ExprView::Loop { .. }
+            | ExprView::StaticAddress(_)
+            | ExprView::WritePtr { .. }
+            | ExprView::BitWritePtr { .. }
+            | ExprView::UnsafeScope(_)
+            | ExprView::EffectRequest { .. }
+            | ExprView::EffectRun { .. }
+            | ExprView::EffectResume(_)
+            | ExprView::Intrinsic { .. } => return false,
+            ExprView::AssignLocal { root, value } => {
+                if root.index() < outer_cutoff {
+                    return false;
+                }
+                stack.push(value);
+            }
+            ExprView::AssignPlace { place, value }
+            | ExprView::BitAssign { place, value, .. }
+            | ExprView::BitUpdate { place, value, .. } => {
+                if place.root.index() < outer_cutoff {
+                    return false;
+                }
+                stack.push(value);
+            }
+            ExprView::Call {
+                callee,
+                arguments,
+                env_arguments,
+                ..
+            } => {
+                if !callee_is_pure(callee) {
+                    return false;
+                }
+                stack.push(callee);
+                for a in arguments.iter() {
+                    stack.push(a.value);
+                }
+                for ev in env_arguments.iter() {
+                    stack.push(ev);
+                }
+            }
+            ExprView::CallSimple { callee, arguments } => {
+                if !callee_is_pure(callee) {
+                    return false;
+                }
+                stack.push(callee);
+                for a in arguments.iter() {
+                    stack.push(a);
+                }
+            }
+            ExprView::DynCall {
+                receiver,
+                member,
+                arguments,
+                ..
+            } => {
+                if !fcu
+                    .decls
+                    .meta(member)
+                    .is_some_and(|m| m.flags.contains(DeclFlags::IS_PURE))
+                {
+                    return false;
+                }
+                stack.push(receiver);
+                for a in arguments.iter() {
+                    stack.push(a.value);
+                }
+            }
+            ExprView::Closure { captures, .. } => {
+                for c in captures.iter() {
+                    stack.push(c.initializer);
+                }
+            }
+            ExprView::Block { statements, result } | ExprView::CallPrep { statements, result } => {
+                for s in statements.iter() {
+                    stack.push(s);
+                }
+                stack.push(result);
+            }
+            ExprView::Let { value, .. }
+            | ExprView::Return(value)
+            | ExprView::Discard(value)
+            | ExprView::AddressOf(value)
+            | ExprView::ConstAddress { value, .. }
+            | ExprView::ReadPtr(value)
+            | ExprView::PtrField { pointer: value, .. }
+            | ExprView::PtrAnonField { pointer: value, .. }
+            | ExprView::Field { value, .. }
+            | ExprView::AnonField { value, .. }
+            | ExprView::NamedField { value, .. }
+            | ExprView::OptionalPresent(value)
+            | ExprView::ErrorConvert { value, .. }
+            | ExprView::AssertReachability { value, .. }
+            | ExprView::IntNeg(value)
+            | ExprView::FloatNeg(value)
+            | ExprView::Not(value)
+            | ExprView::UnaryConv { operand: value, .. } => {
+                stack.push(value);
+            }
+            ExprView::DynCast {
+                value,
+                env_arguments,
+                ..
+            } => {
+                stack.push(value);
+                for ev in env_arguments.iter() {
+                    stack.push(ev);
+                }
+            }
+            ExprView::LetPattern {
+                pattern,
+                value,
+                guard,
+                otherwise,
+                ..
+            } => {
+                push_pattern_exprs_for_effects(|p| body.pat_view(p), pattern, &mut stack);
+                stack.push(value);
+                stack.push(guard);
+                stack.push(otherwise);
+            }
+            ExprView::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                stack.push(condition);
+                stack.push(then_branch);
+                stack.push(else_branch);
+            }
+            ExprView::Match {
+                value, arms_raw, ..
+            } => {
+                stack.push(value);
+                for arm in ExprView::match_arms(arms_raw) {
+                    push_pattern_exprs_for_effects(|p| body.pat_view(p), arm.pattern, &mut stack);
+                    stack.push(arm.guard);
+                    stack.push(arm.body);
+                }
+            }
+            ExprView::And(l, r)
+            | ExprView::Or(l, r)
+            | ExprView::IntBinary {
+                left: l, right: r, ..
+            }
+            | ExprView::FloatBinary {
+                left: l, right: r, ..
+            }
+            | ExprView::ScalarEq(l, r)
+            | ExprView::TemplateEq(l, r)
+            | ExprView::ScalarLe(l, r)
+            | ExprView::ScalarLt(l, r)
+            | ExprView::ScalarGt(l, r)
+            | ExprView::ScalarGe(l, r)
+            | ExprView::BitEq(l, r)
+            | ExprView::BitConcat(l, r)
+            | ExprView::BitIndex(l, r) => {
+                stack.push(l);
+                stack.push(r);
+            }
+            ExprView::Record { fields, .. }
+            | ExprView::Variant { fields, .. }
+            | ExprView::Tuple(fields)
+            | ExprView::Array(fields)
+            | ExprView::AnonRecord(fields) => {
+                for f in fields.iter() {
+                    stack.push(f);
+                }
+            }
+            ExprView::EffectHandle { .. } | ExprView::EffectComputation { .. } => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 /// Fast, non-driving conservative check for whether dropping a runtime value of type `ty`

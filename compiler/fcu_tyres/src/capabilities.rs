@@ -557,7 +557,118 @@ pub fn discharge_clauses<E: UnitExecutor>(
     let mut witnesses = Vec::new();
     for clause in clauses {
         match clause {
-            ClauseItem::TraitArg(_) | ClauseItem::NotTraitBound { .. } => {}
+            ClauseItem::TraitArg(_) => {}
+            ClauseItem::NotTraitBound {
+                subject,
+                trait_id,
+                trait_args,
+            } => {
+                let raw_subj = if core_args.is_empty() {
+                    *subject
+                } else {
+                    subst_term(&pt.fcu.pool, pt.tid, *subject, 0, &core_args)
+                };
+                let inst_subj = normalize(pt, raw_subj);
+                let mut inst_args: SmallVec<[TermId; 4]> =
+                    SmallVec::with_capacity(trait_args.len());
+                for &a in trait_args {
+                    let raw_a = if core_args.is_empty() {
+                        a
+                    } else {
+                        subst_term(&pt.fcu.pool, pt.tid, a, 0, &core_args)
+                    };
+                    inst_args.push(normalize(pt, raw_a));
+                }
+                let sub_goal = TraitGoal {
+                    subject: TypeRef::new(inst_subj, default_env),
+                    trait_id: *trait_id,
+                    trait_args: inst_args.clone(),
+                    phase,
+                };
+                match discharge_trait_goal_inner(
+                    pt,
+                    exec,
+                    qctx,
+                    caps,
+                    &sub_goal,
+                    active_goals,
+                    ptc,
+                    budget,
+                ) {
+                    CapabilityOutcome::Satisfied(_)
+                    | CapabilityOutcome::Ambiguous { .. }
+                    | CapabilityOutcome::Cycle => {
+                        return Err(CapabilityOutcome::Unsatisfied);
+                    }
+                    CapabilityOutcome::Pending(metas) => {
+                        return Err(CapabilityOutcome::Pending(metas));
+                    }
+                    CapabilityOutcome::BudgetExhausted => {
+                        return Err(CapabilityOutcome::BudgetExhausted);
+                    }
+                    CapabilityOutcome::Unsatisfied => {
+                        let is_symbolic = crate::contains_symbolic_param(&pt.fcu.pool, inst_subj)
+                            || inst_args
+                                .iter()
+                                .any(|&a| crate::contains_symbolic_param(&pt.fcu.pool, a));
+                        if !is_symbolic {
+                            witnesses.push(CapabilityWitness::PtcProved);
+                        } else {
+                            match ptc.prove_not_trait_bound(inst_subj, *trait_id, &inst_args, budget)
+                            {
+                                PtcDecision::Valid => {
+                                    witnesses.push(CapabilityWitness::PtcProved);
+                                }
+                                PtcDecision::BudgetExhausted => {
+                                    return Err(CapabilityOutcome::BudgetExhausted);
+                                }
+                                PtcDecision::Refuted | PtcDecision::Unknown => {
+                                    let expanded = caps.expand_super_traits(pt);
+                                    let exact = CapabilityEnv::exact_inputs(pt, &expanded);
+                                    let is_subj_exact =
+                                        pt.fcu.requires_exact_use(inst_subj, &exact);
+                                    let copy_trait = pt.fcu.protocols.copy_trait;
+                                    let clone_trait = pt.fcu.protocols.clone_trait;
+                                    let once_trait = pt.fcu.protocols.once_trait;
+                                    let drop_trait = pt.fcu.protocols.drop_trait;
+                                    let is_subj_copy = copy_trait.is_some_and(|ct| {
+                                        let cg = TraitGoal::new(
+                                            TypeRef::new(inst_subj, default_env),
+                                            ct,
+                                            SmallVec::new(),
+                                            phase,
+                                        );
+                                        matches!(
+                                            discharge_trait_goal_inner(
+                                                pt,
+                                                exec,
+                                                qctx,
+                                                caps,
+                                                &cg,
+                                                active_goals,
+                                                ptc,
+                                                budget,
+                                            ),
+                                            CapabilityOutcome::Satisfied(_)
+                                        )
+                                    });
+                                    let mutually_excluded = (is_subj_exact
+                                        && (copy_trait == Some(*trait_id)
+                                            || clone_trait == Some(*trait_id)
+                                            || once_trait == Some(*trait_id)
+                                            || drop_trait == Some(*trait_id)))
+                                        || (is_subj_copy && drop_trait == Some(*trait_id));
+                                    if mutually_excluded {
+                                        witnesses.push(CapabilityWitness::PtcProved);
+                                    } else {
+                                        return Err(CapabilityOutcome::Unsatisfied);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             ClauseItem::TraitBound {
                 subject,
                 trait_id,
@@ -689,6 +800,17 @@ pub fn discharge_clauses<E: UnitExecutor>(
                 if let semantic_pool::TermData::ValBool(actual) = pt.fcu.pool.view(e) {
                     if actual != *expected {
                         return Err(CapabilityOutcome::Unsatisfied);
+                    }
+                    witnesses.push(CapabilityWitness::PtcProved);
+                } else {
+                    match ptc.prove_comptime_pred(e, *expected, budget) {
+                        PtcDecision::Valid => witnesses.push(CapabilityWitness::PtcProved),
+                        PtcDecision::BudgetExhausted => {
+                            return Err(CapabilityOutcome::BudgetExhausted);
+                        }
+                        PtcDecision::Refuted | PtcDecision::Unknown => {
+                            return Err(CapabilityOutcome::Unsatisfied);
+                        }
                     }
                 }
             }

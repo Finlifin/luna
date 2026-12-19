@@ -2655,3 +2655,202 @@ fn main() -> i32 {
         assert_eq!(build_and_run_opt("issue_0223_positive_drop_on_early_exit", positive, opt), 42);
     }
 }
+
+#[test]
+fn issue_0245_impl_not_trait_bound_relational_requires_and_symbolic_comptime_pred() {
+    // 1. Defect A (concrete): `BadType :- Forbidden` must NOT satisfy `SafeOnly` via `requires not(T :- Forbidden)`.
+    assert_check_rejects(
+        "issue_0245_impl_not_trait_bound_concrete",
+        r#"
+trait Forbidden {}
+struct BadType { x: i32 }
+impl Forbidden for BadType {}
+trait SafeOnly {}
+impl SafeOnly for T where T, requires not(T :- Forbidden) {}
+fn only_safe(x: *T) -> i32 where T, requires T :- SafeOnly { let _ = x; 42i32 }
+fn main() -> i32 {
+    let b = BadType { x: 1i32 };
+    only_safe(b.ref)
+}
+"#,
+        &["E2237"],
+    );
+
+    // 2. Defect A (open generic): unconstrained `U` must NOT satisfy `SafeOnly` without `requires not(U :- Forbidden)`.
+    assert_check_rejects(
+        "issue_0245_impl_not_trait_bound_open_generic",
+        r#"
+trait Forbidden {}
+trait SafeOnly {}
+impl SafeOnly for T where T, requires not(T :- Forbidden) {}
+fn only_safe(x: *T) -> i32 where T, requires T :- SafeOnly { let _ = x; 42i32 }
+fn bad_generic(x: *U) -> i32 where U { only_safe(x) }
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2237"],
+    );
+
+    // 3. Defect B: violated relational/disjunctive/negated `requires` predicates must reject with `E2237`.
+    assert_check_rejects(
+        "issue_0245_requires_gt",
+        r#"
+fn require_gt() -> i32 where N: usize, requires N > 0 { N.as(i32) }
+fn main() -> i32 { require_gt<.N = 0>() }
+"#,
+        &["E2237"],
+    );
+    assert_check_rejects(
+        "issue_0245_requires_lt",
+        r#"
+fn require_lt() -> i32 where N: usize, requires N < 5 { N.as(i32) }
+fn main() -> i32 { require_lt<.N = 100>() }
+"#,
+        &["E2237"],
+    );
+    assert_check_rejects(
+        "issue_0245_requires_or",
+        r#"
+fn require_or() -> i32 where N: usize, requires N == 1 or N == 2 { N.as(i32) }
+fn main() -> i32 { require_or<.N = 7>() }
+"#,
+        &["E2237"],
+    );
+    assert_check_rejects(
+        "issue_0245_requires_not_gt",
+        r#"
+fn require_not_gt() -> i32 where N: usize, requires not (N > 5) { N.as(i32) }
+fn main() -> i32 { require_not_gt<.N = 9>() }
+"#,
+        &["E2237"],
+    );
+
+    // 4. Defect C: unconstrained generic `where N: usize` calling `ComptimePred`-guarded impl must fail `luna check`.
+    assert_check_rejects(
+        "issue_0245_unproved_comptime_pred_generic",
+        r#"
+pure comptime fn is_positive(n: usize) -> bool { n > 0 }
+trait PositiveOnly {}
+struct Wrapper where N: usize { x: i32 }
+impl PositiveOnly for Wrapper<N> where N: usize, requires is_positive(N) {}
+fn require_pos() -> i32 where N: usize, requires Wrapper<N> :- PositiveOnly { N.as(i32) }
+fn generic_bypass() -> i32 where N: usize { require_pos<.N = N>() }
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2237"],
+    );
+
+    // 5. Positive controls: concrete non-`Forbidden` type, generic with `requires not(U :- Forbidden)`,
+    //    satisfied relational/disjunctive `requires`, and generic with `requires is_positive(N)`.
+    let positive = r#"
+trait Forbidden {}
+struct GoodType { x: i32 }
+trait SafeOnly {}
+impl SafeOnly for T where T, requires not(T :- Forbidden) {}
+fn only_safe(x: *T) -> i32 where T, requires T :- SafeOnly { let _ = x; 10i32 }
+fn good_generic(x: *U) -> i32 where U, requires not(U :- Forbidden) { only_safe(x) }
+
+fn require_gt() -> i32 where N: usize, requires N > 0 { N.as(i32) }
+fn require_or() -> i32 where N: usize, requires N == 1 or N == 2 { N.as(i32) }
+
+pure comptime fn is_positive(n: usize) -> bool { n > 0 }
+trait PositiveOnly {}
+struct Wrapper where N: usize { x: i32 }
+impl PositiveOnly for Wrapper<N> where N: usize, requires is_positive(N) {}
+fn require_pos() -> i32 where N: usize, requires Wrapper<N> :- PositiveOnly { N.as(i32) }
+fn good_pos_generic() -> i32 where N: usize, requires is_positive(N) { require_pos<.N = N>() }
+
+fn main() -> i32 {
+    let g = GoodType { x: 1i32 };
+    only_safe(g.ref) + good_generic(g.ref) + require_gt<.N = 10>() + require_or<.N = 2>() + good_pos_generic<.N = 10>()
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("issue_0245_positive_requires", positive, opt), 42);
+    }
+}
+
+#[test]
+fn issue_0254_impure_and_nonterminating_lambdas_rejected_for_pure_fn_targets() {
+    // 1. Impure lambda mutating global `AtomicU64` must be rejected for `%c pure fn` (`E2202`).
+    assert_check_rejects(
+        "issue_0254_impure_atomic_contextual_pure_fn",
+        r#"
+use std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};
+static COUNTER: AtomicU64 = static_atomic_u64(0u64);
+pure fn call_pure_closure(f: %c pure fn(u64) -> u64, x: u64) -> u64
+where c: Type.vars.Closure
+{
+    f(x)
+}
+fn main() -> i32 {
+    let _ = call_pure_closure(|x: u64| -> u64 {
+        let cur = COUNTER.load(AtomicOrdering.relaxed);
+        COUNTER.store(cur + x, AtomicOrdering.relaxed);
+        x + 1u64
+    }, 21u64);
+    0i32
+}
+"#,
+        &["E2202"],
+    );
+
+    // 2. Non-terminating `while` lambda must be rejected for both `%c pure fn` and plain `pure fn` (`E2202`).
+    assert_check_rejects(
+        "issue_0254_nonterm_while_contextual_pure_fn",
+        r#"
+pure fn call_pure_closure(f: %c pure fn(u64) -> u64, x: u64) -> u64
+where c: Type.vars.Closure
+{
+    f(x)
+}
+fn main() -> i32 {
+    let _ = call_pure_closure(|x: u64| -> u64 {
+        var i = x;
+        while i > 0u64 {}
+        x
+    }, 1u64);
+    0i32
+}
+"#,
+        &["E2202"],
+    );
+    assert_check_rejects(
+        "issue_0254_nonterm_while_plain_pure_fn",
+        r#"
+pure fn call_plain_pure(f: pure fn(u64) -> u64, x: u64) -> u64 {
+    f(x)
+}
+fn main() -> i32 {
+    let _ = call_plain_pure(|x: u64| -> u64 {
+        var i = x;
+        while i > 0u64 {}
+        x
+    }, 1u64);
+    0i32
+}
+"#,
+        &["E2202"],
+    );
+
+    // 3. Positive controls: genuinely pure lambdas (non-capturing & capturing) satisfy both
+    //    plain `pure fn(...)` and `%c pure fn(...)`.
+    let positive = r#"
+pure fn call_plain_pure(f: pure fn(u64) -> u64, x: u64) -> u64 {
+    f(x)
+}
+pure fn call_pure_closure(f: %c pure fn(u64) -> u64, x: u64) -> u64
+where c: Type.vars.Closure
+{
+    f(x)
+}
+fn main() -> i32 {
+    let a = call_plain_pure(|x: u64| -> u64 { x + 10u64 }, 10u64);
+    let bias: u64 = 12u64;
+    let b = call_pure_closure(|x: u64| -> u64 { x + bias }, 10u64);
+    (a + b).as(i32)
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("issue_0254_positive_pure_lambdas", positive, opt), 42);
+    }
+}

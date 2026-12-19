@@ -641,6 +641,58 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                     ptc_stack.assume_type_neq(ty(*left), ty(*right))
                 }
                 ClauseItem::Subtype { sub, sup } => ptc_stack.assume_subtype(ty(*sub), ty(*sup)),
+                ClauseItem::NotTraitBound {
+                    subject,
+                    trait_id,
+                    trait_args,
+                } => {
+                    let s = instantiate(*subject);
+                    let raw_targs: smallvec::SmallVec<[u32; 4]> = trait_args
+                        .iter()
+                        .copied()
+                        .map(|a| instantiate(a).0)
+                        .collect();
+                    let args_slice = if raw_targs.is_empty() {
+                        fcu::ExtraSlice::EMPTY
+                    } else {
+                        fcu.pool.alloc_extra(pt.tid, &raw_targs)
+                    };
+                    ptc_stack.assume(fcu_ptc::Formula::Not(Box::new(
+                        fcu_ptc::Formula::has_trait(s, *trait_id, args_slice),
+                    )));
+                }
+                ClauseItem::ComptimePred { expr, expected } => {
+                    let e = instantiate(*expr);
+                    let rhs = if *expected {
+                        TermId::VAL_TRUE
+                    } else {
+                        TermId::VAL_FALSE
+                    };
+                    ptc_stack.assume(fcu_ptc::Formula::term_eq(e, rhs));
+                }
+                ClauseItem::TypePred {
+                    pred,
+                    subject,
+                    expected,
+                } => {
+                    let s = instantiate(*subject);
+                    let pname = fcu.pool.sym_str(*pred);
+                    if let Some(kind) = crate::ptc_bridge::predicate_name_to_type_kind(pname) {
+                        let base = fcu_ptc::Formula::has_kind(s, kind);
+                        ptc_stack.assume(if *expected {
+                            base
+                        } else {
+                            fcu_ptc::Formula::Not(Box::new(base))
+                        });
+                    } else if pname == "is_not_sized" {
+                        let base = fcu_ptc::Formula::not_sized(s);
+                        ptc_stack.assume(if *expected {
+                            base
+                        } else {
+                            fcu_ptc::Formula::Not(Box::new(base))
+                        });
+                    }
+                }
                 _ => {}
             }
         }

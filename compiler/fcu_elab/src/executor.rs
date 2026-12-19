@@ -1762,6 +1762,25 @@ impl FcuElabExecutor {
                             });
                         }
                     }
+                    fcu_tyres::ClauseItem::ComptimePred { expr, expected } => {
+                        let e = if cap_rigids.is_empty() {
+                            expr
+                        } else {
+                            semantic_pool::subst_term(
+                                elab.pool(),
+                                elab.tid(),
+                                expr,
+                                0,
+                                &cap_rigids,
+                            )
+                        };
+                        let rhs = if expected {
+                            TermId::VAL_TRUE
+                        } else {
+                            TermId::VAL_FALSE
+                        };
+                        elab.ptc.assume(fcu_ptc::Formula::term_eq(e, rhs));
+                    }
                     _ => {}
                 }
             }
@@ -2157,6 +2176,25 @@ impl FcuElabExecutor {
                                     fcu_ptc::Formula::Not(Box::new(base))
                                 });
                             }
+                        }
+                        fcu_tyres::ClauseItem::ComptimePred { expr, expected } => {
+                            let e = if rigid_terms.is_empty() {
+                                expr
+                            } else {
+                                semantic_pool::subst_term(
+                                    elab.pool(),
+                                    elab.tid(),
+                                    expr,
+                                    0,
+                                    &rigid_terms,
+                                )
+                            };
+                            let rhs = if expected {
+                                TermId::VAL_TRUE
+                            } else {
+                                TermId::VAL_FALSE
+                            };
+                            elab.ptc.assume(fcu_ptc::Formula::term_eq(e, rhs));
                         }
                         _ => {}
                     }

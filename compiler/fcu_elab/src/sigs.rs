@@ -1137,7 +1137,11 @@ fn elaborate_fn_sig_data(
                         &mut capabilities,
                     )?;
                     if capabilities.len() == before
-                        && matches!(file.expr(expr_id).kind, OwnedExprKind::Binary(..))
+                        && matches!(
+                            file.expr(expr_id).kind,
+                            OwnedExprKind::Binary(..)
+                                | OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Not, _)
+                        )
                     {
                         attrs |= DeclAttrBits::DEFERRED_PREDICATE;
                     }
@@ -10200,6 +10204,12 @@ pub(crate) fn runtime_preconditions(
                 out.truncate(start);
             }
             OwnedExprKind::Binary(_, l, _) if ghost_projection(file, l).is_some() => return true,
+            OwnedExprKind::TraitBound(..) => return true,
+            OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Not, inner)
+                if matches!(file.expr(inner).kind, OwnedExprKind::TraitBound(..)) =>
+            {
+                return true;
+            }
             OwnedExprKind::Application(head, _) | OwnedExprKind::ExtendedApplication(head, _)
                 if matches!(
                     sig_expr_head_name(file, head),
