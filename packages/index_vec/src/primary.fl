@@ -103,7 +103,13 @@ impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, 
     }
 
     pub fn is_empty(*self) -> bool = self.values.is_empty();
-    pub fn next_id(*self) -> ?Idx<Tag> = Idx<Tag>.new(self.len());
+
+    pub fn next_id(*self) -> ?Idx<Tag>
+    where
+        outcomes read(self),
+    {
+        Idx<Tag>.new(self.len())
+    }
 
     pub fn try_reserve(*self, additional: usize) -> !AllocErr void
     where
