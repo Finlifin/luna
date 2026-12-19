@@ -150,7 +150,7 @@ impl Worker for PureWorker {
     }
 }
 
-fn call_dyn(w: dyn Worker, v: i32) -> #get_bias i32 {
+fn call_dyn(w: *dyn Worker, v: i32) -> #get_bias i32 {
     w.work(v)#
 }
 
@@ -222,7 +222,7 @@ impl Worker for Doubler {
     }
 }
 
-fn call_dyn(w: dyn Worker, v: i32) -> #add_bias i32 {
+fn call_dyn(w: *dyn Worker, v: i32) -> #add_bias i32 {
     w.work(v)#
 }
 
@@ -291,13 +291,13 @@ where quote cal: lift *Cal
     }
 }
 
-fn call_ctx_dp(w: %c dyn CtxWorker, v: i32) -> #dp_bias i32
+fn call_ctx_dp(w: %c *dyn CtxWorker, v: i32) -> #dp_bias i32
 where c: Type.vars.Closure
 {
     w.run_dp(v)#
 }
 
-fn call_ctx_osdc(w: %c dyn CtxWorker, v: i32) -> #osdc_bias i32
+fn call_ctx_osdc(w: %c *dyn CtxWorker, v: i32) -> #osdc_bias i32
 where c: Type.vars.Closure
 {
     w.run_osdc(v)#

@@ -2022,7 +2022,9 @@ impl<'a> UnitLowerer<'a> {
             TermData::ContextualClosure { context, signature } => {
                 let nc = self.normalize_field_types(context, depth + 1);
                 let ns = self.normalize_field_types(signature, depth + 1);
-                if matches!(pool.view(ns), TermData::TraitObject { .. }) {
+                if matches!(pool.view(ns), TermData::TraitObject { .. })
+                    || pool.borrowed_dyn_target(ns).is_some()
+                {
                     if nc != context || ns != signature {
                         pool.intern_term(
                             self.tid,
@@ -8134,6 +8136,17 @@ impl<'a> UnitLowerer<'a> {
                     },
                     TermData::TraitObject { .. },
                 ) => {
+                    let empty_ctx = pool.intern_term(tid, &TermKey::ClosureContextValue(&[]));
+                    match_template(fcu, tid, t_ctx, empty_ctx, limit, clause_names, out);
+                    match_template(fcu, tid, t_sig, concrete, limit, clause_names, out);
+                }
+                (
+                    TermData::ContextualClosure {
+                        context: t_ctx,
+                        signature: t_sig,
+                    },
+                    TermData::Pointer(_),
+                ) if pool.borrowed_dyn_target(concrete).is_some() => {
                     let empty_ctx = pool.intern_term(tid, &TermKey::ClosureContextValue(&[]));
                     match_template(fcu, tid, t_ctx, empty_ctx, limit, clause_names, out);
                     match_template(fcu, tid, t_sig, concrete, limit, clause_names, out);
