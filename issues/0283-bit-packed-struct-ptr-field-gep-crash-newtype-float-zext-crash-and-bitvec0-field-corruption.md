@@ -1,7 +1,7 @@
 # Issue 0283: `^attrs.packed.bit` Structs Crash LLVM on `*S` Field Deref & `newtype` Float Fields, and Silently Corrupt Adjacent Fields on `BitVec<0>` Writes
 
 - **Severity**: Sev-0 (Silent memory/field corruption at both `-O0` and `-O2` when writing a `BitVec<0>` field inside `^attrs.packed.bit`, plus pre-opt LLVM module verifier crashes on valid `*BitPacked` pointer field reads and `newtype`-over-float fields)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: `Resolved` (fixed on `swarm/fix-backend`: zero-width `BitVec<0>` fields are skipped/zero-returned across bit-packed struct init, field extraction, `ReadPtr`/`WritePtr`, `emit_const_term_val`, `emit_const_term_for_phys`, and pattern matching; `is_float_term` unwraps `DeclKind::Newtype` transitively; `*BitPacked` `PtrField` read/write verified at O0/O2 in `fcu_backend_codegen_soundness_e2e`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/llvm_emit.rs:5683, 7357` (`bit_w.max(1)` clamps zero-width `BitVec<0>` fields to 1-bit updates, corrupting bit 0 of the adjacent field)
   - `compiler/fcu_iir/src/llvm_emit.rs:5666, 7341, 7587` (`is_float_term` misses `DeclKind::Newtype` wrapping `f16`/`bf16`/`f32`/`f64`, emitting invalid `zext float`)

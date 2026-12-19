@@ -1,7 +1,7 @@
 # Issue 0202: Cross-Allocator `lower.rs` Env-Param `tail` Fallback Mis-Maps Receiver Allocator to Static Method Allocator, Leaving `alloc` Local Uninitialized (`O0=139` `SIGSEGV`, `O2=99` UB)
 
 - **Severity**: Sev-0 (Live hardware `SIGSEGV` at `-O0` and UB miscompilation at `-O2` on any cross-allocator method whose receiver carries a custom runtime allocator and whose method signature declares an unused/static `quote` allocator parameter, e.g. `std.sync.stm.Tx.write`)
-- **Status**: `Open` (reproduced on `luna-s1-wave18` / `dev@ba924ba9`)
+- **Status**: `Resolved` (already fixed in `lower.rs` on `dev@08802892` via `ep_name` matching without `tail` fallback; regression-tested at O0/O2 in `fcu_backend_codegen_soundness_e2e`)
 - **Affected Subsystem**: `compiler/fcu_iir/src/lower.rs` (`build_env_delivery_plan` lines 1041–1087 and 1115–1167)
 
 ## Authoritative `docs/` Citations

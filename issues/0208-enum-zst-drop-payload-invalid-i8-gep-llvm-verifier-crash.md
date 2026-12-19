@@ -1,7 +1,7 @@
 # Issue 0208: Enum With ZST `Drop` Payloads Triggers Invalid `getelementptr i8` LLVM Verifier Crash
 
 - **Severity**: Sev-1 (100%-valid safe Flurry enum & `std.sync.{mpsc_channel, mpmc_channel}<ZstDrop>()` crash `luna build` with LLVM verifier failure)
-- **Status**: Open on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: `Resolved` (fixed on `swarm/fix-backend`: `IirInstView::PtrField`/`PtrAnonField` returns `ptr` directly for `ZeroSized`, `UnitTag`, `PatternEnum`, and non-struct `SingleVariantPayload` enum representations instead of emitting invalid 2-index GEPs on scalar integers; regression-tested in `fcu_backend_codegen_soundness_e2e`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/llvm_emit.rs:8408-8429` (`IirInstView::PtrField` / `IirInstView::PtrAnonField`)
 

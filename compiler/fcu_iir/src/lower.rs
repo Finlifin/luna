@@ -10051,6 +10051,49 @@ impl<'a> UnitLowerer<'a> {
         ty: TypeRef,
         span: SourceRange,
     ) -> Result<IirId, DiagId> {
+        // Issue 0292: Lower constant `ErrorResult` values (both explicit `ValError` and bare
+        // success constants) via `IirOp::ErrorWrap` so the exact target error row & tag layout
+        // are always preserved.
+        if let TermData::ErrorResult { errors, result } = self.fcu.pool.view(ty.core)
+            && !errors.is_empty()
+        {
+            match self.fcu.pool.view(concrete) {
+                TermData::ValError {
+                    label: None, value, ..
+                } => {
+                    let iv = self.lower_const_term_value(value, TypeRef::new(result, ty.env), span)?;
+                    return Ok(self.unit.push_inst(
+                        IirOp::ErrorWrap,
+                        pack_sub(body_ir::ErrorConversion::Success as u8, iv.0),
+                        ty,
+                        span,
+                    ));
+                }
+                TermData::ValError {
+                    label: Some(err_ty),
+                    value,
+                    ..
+                } => {
+                    let iv = self.lower_const_term_value(value, TypeRef::new(err_ty, ty.env), span)?;
+                    return Ok(self.unit.push_inst(
+                        IirOp::ErrorWrap,
+                        pack_sub(body_ir::ErrorConversion::Failure as u8, iv.0),
+                        ty,
+                        span,
+                    ));
+                }
+                _ => {
+                    let iv =
+                        self.lower_const_term_value(concrete, TypeRef::new(result, ty.env), span)?;
+                    return Ok(self.unit.push_inst(
+                        IirOp::ErrorWrap,
+                        pack_sub(body_ir::ErrorConversion::Success as u8, iv.0),
+                        ty,
+                        span,
+                    ));
+                }
+            }
+        }
         match self.fcu.pool.view(concrete) {
             TermData::ValUnit => Ok(self.unit.push_inst(IirOp::Unit, 0, ty, span)),
             TermData::ValBool(b) => Ok(self.unit.push_inst(IirOp::LitBool, b as u64, ty, span)),

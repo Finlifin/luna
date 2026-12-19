@@ -1,7 +1,7 @@
 # Issue 0292: `emit_const_term_val` Silently Zeroes `const` Payload Enums, `const` `Array`s, and `const` `ErrorResult`s — 100%-Safe `SIGSEGV` (`O0=139`, `O2=232`) and Universal Constant Corruption
 
 - **Severity**: **Sev-0** (100%-safe `const` enum type confusion & NULL-pointer dereference `SIGSEGV` at `-O0` / UB trap `232` at `-O2`, plus silent all-zero corruption of every `const` payload enum, `const` `Array`, and `const` `ErrorResult`)
-- **Status**: `Open` (reproduced on `luna-s1-astra2` / `dev@f5b1ca64`, `--sysroot library-s1-astra2`)
+- **Status**: `Resolved` (fixed on `swarm/fix-backend`: `emit_const_term_val` encodes payload `ValNominal` enums across `SingleVariantPayload`/`TaggedUnion`/`UnitTag`/`ZeroSized`, `ValError` across `LocalCompact`/`OpenTypeId128Align8`, `ValRecord`, and `ValTuple`/`ValListConcat` arrays; regression-tested in `fcu_backend_codegen_soundness_e2e`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/llvm_emit.rs:10186-10270` (`emit_const_term_val`)
   - `compiler/fcu_iir/src/lower.rs:9624-9745` (`lower_const_term_value`)

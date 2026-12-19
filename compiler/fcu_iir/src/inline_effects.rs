@@ -3946,7 +3946,7 @@ fn collect_pat_ids(store: &PatternStore, pat: PatId, out: &mut SmallVec<[PatId; 
     }
 }
 
-fn visit_pat_expr_insts(unit: &IirUnit, pat: PatId, f: &mut impl FnMut(IirId)) {
+pub(crate) fn visit_pat_expr_insts(unit: &IirUnit, pat: PatId, f: &mut impl FnMut(IirId)) {
     if pat == PatId::NONE || unit.pat_exprs.is_empty() {
         return;
     }
