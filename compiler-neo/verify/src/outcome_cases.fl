@@ -44,11 +44,97 @@ fn projection(body: *BodyIr<>, id: ExprId) -> ?Place {
     path
 }
 
--- Stop at any join, branch or potentially effectful instruction.
-fn snapshots(body: *BodyIr<>, graph: *Cfg) -> Vec<?ExprId> {
-    var list = Vec<?ExprId>.new();
+-- A let prevents reassignment by name, not a store through a pointer.
+-- Keep the original field initializer and mark only those reads reachable
+-- after both exposing the slot and encountering a possible writer.
+struct Snapshots {
+    fields: Vec<?ExprId> = Vec<?ExprId>.new(),
+    changed: Vec<bool> = Vec<bool>.new(),
+}
+
+fn observing(body: *BodyIr<>, id: ExprId, fc: ?*Fcu<>) -> bool {
+    return true while body.op_of(id) == RawOp.address_of;
+    return false while not memory_effects.preserves_entry(body, id);
+    let resolved = calls.Call.read(body, id)! {
+        _ => return false,
+    }
+    let call? = resolved else { return true; }
+    return false while call.dynamic or call.witness.is_some();
+    let target? = call.callee else { return false; }
+    let context? = fc else { return false; }
+    let draft = oracle.Draft.from_declaration(context, target)! {
+        _ => return false,
+    }
+    memory_effects.read_only_contract(draft.ref)
+}
+
+fn changed_reads(body: *BodyIr<>, graph: *Cfg, fc: ?*Fcu<>) -> Vec<bool> {
+    var changed = Vec<bool>.new();
+    return changed while not body.ops_slice().contains(RawOp.address_of.ref);
+    var seen = Vec<u64>.new();
+    var clean = Vec<ExprId>.new();
+    var dirty = Vec<ExprId>.new();
+    var barriers = Vec<bool>.new();
+    for _ in 0usize..body.expr_count() {
+        changed.push(false);
+        seen.push(0u64);
+        barriers.push(false);
+    }
+    var fuel = 64usize * body.expr_count() + 1024usize;
+    for i in 0usize..body.expr_count() {
+        let address = ExprId.new(i.as(u32)).unwrap();
+        continue while body.op_of(address) != RawOp.address_of or not graph.reachable(address);
+        let node = BodyExprView<.body = body> { id: address }
+        let .memory(.unary { value, ... }) = node else { continue; }
+        let base = BodyExprView<.body = body> { id: value }
+        let .local_read(slot) = base else { continue; }
+
+        -- Drain the clean frontier first. The dirty traversal may
+        -- revisit those nodes, including reads on loop backedges.
+        clean.push(address);
+        for phase in 0u64..2u64 {
+            let mark = 2u64 * i.as(u64) + phase + 1u64;
+            let current = if phase == 0u64 { clean.ref } else { dirty.ref }
+            while current.pop() is id? do {
+                if fuel == 0usize {
+                    for j in 0usize..changed.len() {
+                        changed.set(j, true);
+                    }
+                    return changed;
+                }
+                fuel -= 1usize;
+                let previous = seen.get(id.index()).unwrap();
+                continue while previous == mark;
+                if previous == 0u64 {
+                    barriers.set(id.index(), not observing(body, id, fc));
+                }
+                seen.set(id.index(), mark);
+                if phase == 0u64 and barriers.get(id.index()).unwrap() {
+                    dirty.push(id);
+                    continue;
+                }
+                if phase != 0u64 and body.op_of(id) == RawOp.local {
+                    let view = BodyExprView<.body = body> { id: id }
+                    if view is .local_read(local) do {
+                        if local == slot {
+                            changed.set(id.index(), true);
+                        }
+                    }
+                }
+                let edges = graph.outgoing(id);
+                for j in 0usize..edges.len() {
+                    current.push(edges[j].to.*);
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn snapshots(body: *BodyIr<>, graph: *Cfg, fc: ?*Fcu<>) -> Snapshots {
+    var saved = Snapshots { changed: changed_reads(body, graph, fc) }
     for _ in 0usize..body.locals_slice().len() {
-        list.push(null);
+        saved.fields.push(null);
     }
     var incoming = Vec<usize>.new();
     for _ in 0usize..body.expr_count() {
@@ -61,8 +147,10 @@ fn snapshots(body: *BodyIr<>, graph: *Cfg) -> Vec<?ExprId> {
             incoming.set(k, incoming.get(k).unwrap() + 1usize);
         }
     }
+
+    -- Stop collecting initializers at a join, branch or possible effect.
     var id = graph.entry.*;
-    return list while incoming.get(id.index()).unwrap() != 0usize;
+    return saved while incoming.get(id.index()).unwrap() != 0usize;
     for _ in 0usize..body.expr_count() {
         let view = BodyExprView<.body = body> { id: id }
         view match {
@@ -73,8 +161,8 @@ fn snapshots(body: *BodyIr<>, graph: *Cfg) -> Vec<?ExprId> {
             or .memory(.field { op: .ptr_field, ... })
             or .memory(.unary { op: .read_ptr, ... }) => {},
             .local_write(.bind { local, value }) => {
-                if local.index() < list.len() {
-                    list.set(local.index(), value);
+                if local.index() < saved.fields.len() {
+                    saved.fields.set(local.index(), value);
                 }
             },
             _ => break,
@@ -84,7 +172,7 @@ fn snapshots(body: *BodyIr<>, graph: *Cfg) -> Vec<?ExprId> {
         id = next[0usize].to.*;
         break while incoming.get(id.index()).unwrap() != 1usize;
     }
-    list
+    saved
 }
 
 enum Operand {
@@ -129,13 +217,7 @@ fn observed(body: *BodyIr<>, id: ExprId, encoding: *Encoding) -> ?Place {
     path
 }
 
-fn operand(
-    body: *BodyIr<>,
-    id: ExprId,
-    saved: ?Slice<?ExprId>,
-    depth: u32,
-    encoding: ?*Encoding,
-) -> ?Operand {
+fn operand(body: *BodyIr<>, id: ExprId, saved: ?*Snapshots, depth: u32, encoding: ?*Encoding) -> ?Operand {
     let v = BodyExprView<.body = body> { id: id }
     return null while depth >= 4u32;
     v match {
@@ -192,10 +274,13 @@ fn operand(
         },
         .local_read(slot) => {
             return null while slot.index() >= body.locals_slice().len();
+            if saved is entry? do {
+                return null while entry.changed.get(id.index()).unwrap_or(false);
+            }
             let row = body.locals_slice()[slot.index()].*;
             return null while row.is_mutable;
             return .param(slot) while row.is_param;
-            let items = saved?;
+            let items = saved?.fields.as_slice();
             return null while slot.index() >= items.len();
             .field(projection(body, items[slot.index()].*?)?)
         },
@@ -244,7 +329,7 @@ fn relation(
     body: *BodyIr<>,
     id: ExprId,
     depth: u32,
-    .saved: ?Slice<?ExprId> = null,
+    .saved: ?*Snapshots = null,
     .encoding: ?*Encoding = null,
 ) -> ?Predicate {
     return null while depth >= 64u32 or body.ty_of(id)?.core != TermId.ty_bool;
@@ -282,7 +367,7 @@ fn assume(
     yes: bool,
     facts: *Vec<Predicate>,
     depth: u32,
-    .saved: ?Slice<?ExprId> = null,
+    .saved: ?*Snapshots = null,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 64u32 or facts.len() >= 65536usize;
     let v = BodyExprView<.body = body> { id: id }
@@ -340,7 +425,7 @@ fn excluded(selected: Slice<Place>, base: Place, arm: ?u32) -> bool {
 struct Entry {
     bindings: Vec<contracts.Binding> = Vec<contracts.Binding>.new(),
     choices: Vec<Place> = Vec<Place>.new(),
-    saved: Vec<?ExprId> = Vec<?ExprId>.new(),
+    saved: Snapshots = Snapshots {},
     pool: ?*luna_pool.SemanticPool<> = null,
     facts: Vec<Predicate> = Vec<Predicate>.new(),
 }
@@ -371,7 +456,7 @@ impl Entry {
         let node = BodyExprView<.body = body> { id: source }
         let .local_read(local) = node else { return; }
         let meta = body.locals_slice()[local.index()].*;
-        return while meta.is_mutable;
+        return while meta.is_mutable or self.saved.changed.get(source.index()).unwrap_or(false);
         var base: ?Place = null;
         if meta.is_param {
             base = Place.local(body, local)!;
@@ -416,7 +501,7 @@ impl Entry {
                 no_exits = body.ty_of(other).ok_or(VerifyErr.CfgMalformed)!.core == TermId.ty_noreturn;
             }
             continue while yes_exits == no_exits;
-            assume(body, condition, no_exits, self.facts, 0u32, .saved = self.saved.as_slice())!;
+            assume(body, condition, no_exits, self.facts, 0u32, .saved = self.saved)!;
         }
     }
 
@@ -434,14 +519,7 @@ impl Entry {
             }
             if v is .control_flow(.branch { condition, yes, no }) do {
                 if child == yes or no == child {
-                    assume(
-                        body,
-                        condition,
-                        child == yes,
-                        self.facts,
-                        0u32,
-                        .saved = self.saved.as_slice(),
-                    )!;
+                    assume(body, condition, child == yes, self.facts, 0u32, .saved = self.saved)!;
                 }
             }
             child = parent;
@@ -1016,6 +1094,23 @@ impl Recipe {
     }
 }
 
+-- Calls and stores invalidate observations of memory, including
+-- spec projections on otherwise immutable pointers. Only value
+-- parameters whose slots were never exposed can still be compared.
+fn stable_condition(body: *BodyIr<>, id: ExprId, depth: u32) -> bool {
+    return false while depth >= 64u32;
+    let v = BodyExprView<.body = body> { id: id }
+    if v is .arithmetic(.binary { op, left, right }) do {
+        if op matches .and_op or .or_op {
+            return stable_condition(body, left, depth + 1u32)
+                and stable_condition(body, right, depth + 1u32);
+        }
+    }
+    let fact? = relation(body, id, depth) else { return false; }
+    (fact.left matches .param(_) or .literal(_) or .layout(_, _))
+        and (fact.right matches .param(_) or .literal(_) or .layout(_, _))
+}
+
 -- Compare only explicit conditions under an exact projection of the
 -- immutable formals used by the condition. A computed actual cannot
 -- prove any field or scalar equality but may be unused by the guard.
@@ -1024,11 +1119,17 @@ fn forwarding(
     body: *BodyIr<>,
     site: calls.Call,
     facts: Slice<Predicate>,
+    at_entry: bool,
 ) -> !VerifyErr ?Forward {
     return null while site.dynamic or site.witness.is_some();
     let outer? = split(body) else { return null; }
     let decl? = site.callee else { return null; }
     let words? = fc.decls.conditional_effects(decl) else { return null; }
+    if not at_entry {
+        return null while not stable_condition(body, outer.condition, 0u32);
+        let ops = body.ops_slice();
+        return null while ops.contains(RawOp.address_of.ref) or ops.contains(RawOp.closure.ref);
+    }
     var inputs = Vec<Place>.new();
     for i in 0usize..site.count() {
         let arg = site.argument(body, i)!;
@@ -1100,6 +1201,7 @@ impl Bounds {
         body: *BodyIr<>,
         graph: *Cfg,
         declared: Slice<Fact>,
+        .fc: ?*Fcu<> = null,
         .pool: ?*luna_pool.SemanticPool<> = null,
     ) -> !VerifyErr void {
         let list = body.contracts.outcomes_exprs.*;
@@ -1108,7 +1210,7 @@ impl Bounds {
             let op = body.op_of(id);
             continue while op != RawOp.if_op and op != RawOp.match_op;
             self.entry.* = Entry.new(body, .pool = pool)!;
-            self.entry.saved.* = snapshots(body, graph);
+            self.entry.saved.* = snapshots(body, graph, fc);
             self.original.extend_from_slice(declared);
             self.active.* = true;
             break;

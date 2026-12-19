@@ -2534,3 +2534,103 @@ test guarded_difference_preserves_the_subtrahend_and_layout_argument {
     repair(7301u16, wrong_type.as_str(), good.as_str());
     repair(7301u16, wrong_base.as_str(), good.as_str());
 }
+
+test private_guard_refines_the_inferred_field_only_at_the_matching_call {
+    let header =
+        "struct Pair { value:u32, other:u32, } impl Pair { "
+        "fn worker(*self,b:bool) where outcomes case b => read(self), case else => modify(self), "
+        "{ if not b { self.value.* = 1u32; } } "
+        "pub fn dispatch(*self,b:bool) where outcomes case b => read(self), case else => modify(self), "
+        "{ self.worker(";
+    let wrong = assemble(header, "not b", ") } }");
+    let good = assemble(header, "b", ") } }");
+    repair(7301u16, wrong.as_str(), good.as_str());
+}
+
+test private_guard_keeps_inferred_returns_and_the_selected_write {
+    let helper =
+        "pub fn signal() where outcomes system(), {} fn worker(p:*u32,b:bool) -> *u32 "
+        "where outcomes case b => empty_effect(), case else => system(), { if not b { signal(); } p } "
+        "pub fn dispatch(p:*u32,b:bool) -> ";
+    let tail = " where outcomes case b => empty_effect(), case else => system(), { worker(p,b) }";
+    let undeclared = assemble(helper, "*u32", tail);
+    let declared = assemble(helper, "&p *u32", tail);
+    repair(7304u16, undeclared.as_str(), declared.as_str());
+
+    let writer =
+        "pub fn signal() where outcomes system(), {} fn worker(p:*u32,b:bool) "
+        "where outcomes case b => write(p), case else => system(), "
+        "{ if b { p.* = 2u32; } else { signal(); } } "
+        "pub fn dispatch(p:*u32,b:bool) where outcomes case b => ";
+    let done = ", case else => system(), { worker(p,b) }";
+    let wrong = assemble(writer, "empty_effect()", done);
+    let good = assemble(writer, "write(p)", done);
+    repair(7301u16, wrong.as_str(), good.as_str());
+}
+
+test private_recursive_guard_survives_a_call_only_on_an_unexposed_slot {
+    let header =
+        "pub fn signal() where outcomes system(), {} "
+        "fn left(b:bool,n:usize) where outcomes case b => empty_effect(), case else => system(), "
+        "{ if n != 0usize { right(b,n - 1usize); } } "
+        "fn right(b:bool,n:usize) where outcomes case b => empty_effect(), case else => system(), "
+        "{ if not b { signal(); } if n != 0usize { left(b,n - 1usize); } } "
+        "pub fn dispatch(b:bool,n:usize) where outcomes case b => empty_effect(), case else => system(), { ";
+    let wrong = assemble(header, "b.ref.* = not b; ", "left(b,n) }");
+    let good = assemble(header, "", "left(b,n) }");
+    repair(7301u16, wrong.as_str(), good.as_str());
+}
+
+test private_call_guard_never_reuses_a_changed_spec_projection {
+    let header =
+        "pub fn signal() where outcomes system(), {} struct State { check:bool, } "
+        "impl State { pub spec fn flag(*self)->bool = self.check.*; "
+        "fn worker(*self) where outcomes case self.flag() => read(self), case else => read(self) and system(), "
+        "{ let b = self.check.*; if not b { signal(); } } "
+        "pub fn dispatch(*self) "
+        "where outcomes case self.flag() => modify(self), case else => modify(self) and system(), { ";
+    let wrong = assemble(header, "self.check.* = false; ", "self.worker(); } }");
+    let good = assemble(header, "", "self.worker(); } }");
+    repair(7301u16, wrong.as_str(), good.as_str());
+}
+
+test guards_require_unexposed_entry_parameters_and_snapshots {
+    let param =
+        "pub fn signal() where outcomes system(), {} pub fn worker(b:bool) "
+        "where outcomes case b => empty_effect(), case else => system(), { ";
+    let tail = "if not b { signal(); } }";
+    let changed = assemble(param, "b.ref.* = not b; ", tail);
+    let intact = assemble(param, "", tail);
+    repair(7301u16, changed.as_str(), intact.as_str());
+
+    let field =
+        "pub fn signal() where outcomes system(), {} struct Pair { used:usize, room:usize, } "
+        "impl Pair { pub spec fn size(*self)->usize = self.used.*; "
+        "pub spec fn cap(*self)->usize = self.room.*; pub fn worker(*self) "
+        "where outcomes case self.size() < self.cap() => read(self), case else => read(self) and system(), "
+        "{ let n = self.used.*; let cap = self.room.*; ";
+    let done = "if n >= cap { signal(); } } }";
+    let altered = assemble(field, "let ptr = n.ref; ptr.* = cap; ", done);
+    let saved = assemble(field, "", done);
+    repair(7301u16, altered.as_str(), saved.as_str());
+}
+
+test entry_guards_follow_pointer_writes_along_cfg_paths {
+    let header =
+        "pub fn observe(v:*bool) where outcomes read(v), {} "
+        "pub fn change(v:*bool) where outcomes write(v), { v.* = false; } "
+        "pub fn signal() where outcomes system(), {} pub fn worker(b:bool,c:bool) "
+        "where outcomes case b => empty_effect(), case else => system(), { ";
+    let tail = "if not b { signal(); } }";
+    let changed = assemble(header, "change(b.ref); ", tail);
+    let observed = assemble(header, "observe(b.ref); ", tail);
+    repair(7301u16, changed.as_str(), observed.as_str());
+
+    let joined = assemble(header, "if c { b.ref.* = false; } ", tail);
+    let separate = assemble(header, "if c { b.ref.* = true; } else { if not b { signal(); } }", " }");
+    repair(7301u16, joined.as_str(), separate.as_str());
+
+    let back = assemble(header, "while c { if not b { signal(); } b.ref.* = false; }", " }");
+    let after = assemble(header, "if not b { b.ref.* = true; signal(); }", " }");
+    repair(7301u16, back.as_str(), after.as_str());
+}

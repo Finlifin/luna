@@ -865,8 +865,14 @@ impl Analysis {
 
         let at_entry = graph.entry_preserved.*;
         graph.entry_preserved.* = at_entry and read_only_contract(d.ref);
-        if at_entry and d.declared_bound and not d.default_bound {
-            if outcome_cases.forwarding(fc, body, site, self.guard_facts.as_slice())! is branches? do {
+
+        -- A private draft keeps its inferred behavior and obligations.
+        -- Only an independently registered, matching case contract can
+        -- refine that draft. An opaque default is never evidence.
+        if not d.default_bound and cfg.reachable(id) {
+            let forwarded =
+                outcome_cases.forwarding(fc, body, site, self.guard_facts.as_slice(), at_entry)!;
+            if forwarded is branches? do {
                 var other = graph.copy();
                 let alternate = self.oracle.*.resolve(fc, body.owner.*, site.callee.unwrap())!;
                 self.apply_case(graph, id, site, d, branches.ref.yes, branches.ref.no)!;
@@ -963,8 +969,31 @@ impl Analysis {
         var keep = 0usize;
         for i in 0usize..d.facts.len() {
             let f = d.facts.get(i).unwrap();
-            continue while excluded.effects.as_slice().contains(f.ref)
-                and not selected.effects.as_slice().contains(f.ref);
+            if d.declared_bound {
+                continue while excluded.effects.as_slice().contains(f.ref)
+                    and not selected.effects.as_slice().contains(f.ref);
+            } else if
+                (f.action matches .read or .write or .move or .kill or .system_event)
+                    and f.permits(excluded.effects.as_slice())
+            {
+                -- SCC inference may preserve a more specific field, or
+                -- coalesce several observations into an enclosing place.
+                -- Never erase the latter if any selected effect overlaps
+                -- it. A pending callback or drop can also contribute it.
+                var possible = false;
+                for j in 0usize..selected.effects.len() {
+                    let other = selected.effects.get(j).unwrap();
+                    if
+                        (other.action matches .call_outcomes or .drop_outcomes)
+                            or other.covers(f)
+                            or f.covers(other)
+                    {
+                        possible = true;
+                        break;
+                    }
+                }
+                continue while not possible;
+            }
             d.facts.set(keep, f);
             keep += 1usize;
         }
@@ -1301,7 +1330,9 @@ fn run_region(
     var bounds = outcome_cases.Bounds {}
 
     if region.closure.is_none() {
-        bounds.ref.prepare(body, cfg, ctx.output.resources.obligations.as_slice(), .pool = fc.pool)!;
+        bounds
+            .ref
+            .prepare(body, cfg, ctx.output.resources.obligations.as_slice(), .pool = fc.pool, .fc = fc)!;
     }
 
     let entry = region.entry.index();
