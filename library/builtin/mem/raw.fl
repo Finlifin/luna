@@ -492,7 +492,10 @@ impl *T where T: Type {
     }
 
     ^attrs.compilation.inline_always
-    pub unsafe fn byte_diff(self, start: *T) -> usize {
+    pub unsafe fn byte_diff(self, start: *T) -> usize
+    where
+        outcomes empty_effect(),
+    {
         math_ext.wrapping_sub(target.Memory.ptr_addr'intrinsic(self).as(usize), target.Memory.ptr_addr'intrinsic(start).as(usize))
     }
 
@@ -515,17 +518,26 @@ impl *T where T: Type {
     }
 
     ^attrs.compilation.inline_always
-    pub unsafe fn padding_sub(self, byte_offset: usize) -> &self *T {
+    pub unsafe fn padding_sub(self, byte_offset: usize) -> &self *T
+    where
+        outcomes empty_effect(),
+    {
         raw_ptr(T, math_ext.wrapping_sub(target.Memory.ptr_addr'intrinsic(self).as(usize), byte_offset))
     }
 
     ^attrs.compilation.inline_always
-    pub unsafe fn padding_offset(self, byte_offset: isize) -> &self *T {
+    pub unsafe fn padding_offset(self, byte_offset: isize) -> &self *T
+    where
+        outcomes empty_effect(),
+    {
         raw_ptr(T, math_ext.wrapping_add(target.Memory.ptr_addr'intrinsic(self).as(usize), byte_offset.as(usize)))
     }
 
     ^attrs.compilation.inline_always
-    pub unsafe fn read_ptr(self, comptime .aligned: bool = true) -> T {
+    pub unsafe fn read_ptr(self, comptime .aligned: bool = true) -> T
+    where
+        outcomes mem_read_eff(self'refcell),
+    {
         inline if aligned {
             target.Memory.ptr_read'intrinsic(self).as(T)
         } else {

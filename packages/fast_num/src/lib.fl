@@ -316,7 +316,10 @@ pub fn parse_number(comptime T: Type, text: str) -> !NumParseErr T {
 
 -- The readable range [start, end) must remain valid for this call.
 -- Return the byte count with the scalar so neither borrows the cursor.
-pub unsafe fn parse_int_prefix(comptime T: Type, start: *u8, end: *u8) -> !NumParseErr Tuple<T, usize> {
+pub unsafe fn parse_int_prefix(comptime T: Type, start: *u8, end: *u8) -> !NumParseErr Tuple<T, usize>
+where
+    outcomes read(start, end, .global) and system(),
+{
     inline if T is do {
         'u8 => parse_prefix_as(u8, start, end),
         'u16 => parse_prefix_as(u16, start, end),
@@ -1250,7 +1253,10 @@ unsafe fn parse_int64_core(comptime signed: bool, pos: *u8, end: *u8) -> !NumPar
     (out_bits, p)
 }
 
-pub unsafe fn parse_int_ptr(comptime T: Type, pos: *u8, end: *u8) -> &pos !NumParseErr Tuple<T, *u8> {
+pub unsafe fn parse_int_ptr(comptime T: Type, pos: *u8, end: *u8) -> &pos !NumParseErr Tuple<T, *u8>
+where
+    outcomes read(pos, end),
+{
     inline if T is do {
         'u64 => parse_int64_core(false, pos, end),
         'i64 => {
@@ -1790,7 +1796,10 @@ unsafe fn parse_f64_general(pos: *u8, end: *u8) -> !NumParseErr Tuple<f64, *u8> 
     parse_f64_slow(pos, end)
 }
 
-pub unsafe fn parse_f64_ptr(pos: *u8, end: *u8) -> &pos !NumParseErr Tuple<f64, *u8> {
+pub unsafe fn parse_f64_ptr(pos: *u8, end: *u8) -> &pos !NumParseErr Tuple<f64, *u8>
+where
+    outcomes read(pos, end, .global) and system(),
+{
     var bits: u64 = 0u64;
     let np = try_parse_decimal_pext_bits(pos, end, bits.ref);
     np match {
@@ -2027,7 +2036,10 @@ pub unsafe fn parse_f64_fast_inline(pos: *u8, end: *u8, out: *f64) -> &pos ?*u8 
     end_p
 }
 
-pub unsafe fn parse_f32_ptr(pos: *u8, end: *u8) -> &pos !NumParseErr Tuple<f32, *u8> {
+pub unsafe fn parse_f32_ptr(pos: *u8, end: *u8) -> &pos !NumParseErr Tuple<f32, *u8>
+where
+    outcomes read(pos, end, .global) and system(),
+{
     let (_, p) = parse_f64_slow(pos, end)!;
     let raw_slice = Slice<u8>.from_raw_parts(pos.addr(), p.byte_diff(pos));
     var s_copy = raw_slice;

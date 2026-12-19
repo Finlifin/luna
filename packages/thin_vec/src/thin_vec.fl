@@ -495,6 +495,7 @@ where
     pub fn for_each_ref(*self, f: %c fn(*T))
     where
         c: Type.vars.Closure,
+        requires repeatable(f),
         outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         let len = read_header(self.header.*).len;
@@ -509,6 +510,7 @@ where
     where
         E,
         c: Type.vars.Closure,
+        requires repeatable(f),
         outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
     {
         let len = read_header(self.header.*).len;
