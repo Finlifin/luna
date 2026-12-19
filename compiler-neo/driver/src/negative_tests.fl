@@ -2768,3 +2768,16 @@ test function_quote_uses_the_selected_implementation_for_a_global {
     let good = assemble(head, "empty_view()", tail);
     repair(7301u16, bad.as_str(), good.as_str(), .detail = "INSTANCE", .sysroot = root);
 }
+
+test parametric_results_require_closed_element_storage_to_discharge_a_borrow {
+    let prefix =
+        "struct Point { x:u32, y:u32, } struct Borrow { x:*u32, } "
+        "struct Pair where V { x:V, y:V, } enum Tagged { first(Point), second(Borrow), } "
+        "struct Boxed where T { item:T, } pub fn take(x:*Boxed<T>) -> ?T where T { null } ";
+    let body = " { take(x) }";
+    let good = assemble(prefix, "pub fn read(x:*Boxed<Pair<Point>>) -> ?Pair<Point>", body);
+    let field = assemble(prefix, "pub fn read(x:*Boxed<Pair<Borrow>>) -> ?Pair<Borrow>", body);
+    let variant = assemble(prefix, "pub fn read(x:*Boxed<Tagged>) -> ?Tagged", body);
+    repair(7304u16, field.as_str(), good.as_str());
+    repair(7304u16, variant.as_str(), good.as_str());
+}

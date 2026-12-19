@@ -36,7 +36,7 @@ fn scalar(pool: *SemanticPool<>, result: TermId) -> bool {
 -- Prove emptiness from the closed representation. Never infer it from
 -- missing graph edges or an unresolved normal form. Visit each kind of
 -- array element once and bound the work for recursive or shared layouts.
-fn dependency_free(fc: *Fcu<>, ty: TypeRef) -> bool {
+fn dependency_free(fc: *Fcu<>, ty: TypeRef, .transported: bool = false) -> bool {
     return false while not ty.env.is_empty();
     return true while scalar(fc.pool, ty.core);
 
@@ -69,6 +69,21 @@ fn dependency_free(fc: *Fcu<>, ty: TypeRef) -> bool {
             or .contextual_closure
             or .closure_qualified
             or .closure_context_value);
+
+        -- A generic result can be an owning descriptor with no pointer
+        -- fields. Its elements may still be stored out of line, as in
+        -- carries_element. Keep their evidence until they too are closed.
+        if transported and tag == .nominal {
+            let n = fc.pool.extra_slice(core).len_usize();
+            for i in 2usize..n.max(2usize) {
+                let item = term(fc.pool, core, i)! {
+                    _ => return false,
+                }
+                continue while fc.pool.sort(item) != .ty;
+                return false while pending.len() >= remaining;
+                pending.push(TypeRef.pure_core(item));
+            }
+        }
         let all = luna_resolution
             .resource_fields(fc, TypeRef.pure_core(core), .all_layouts = true, .require_resolved = true)! {
             _ => return false,

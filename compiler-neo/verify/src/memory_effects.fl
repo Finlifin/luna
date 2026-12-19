@@ -1136,15 +1136,16 @@ impl Analysis {
             }
             results.push(result);
         }
-        let scalar =
-            d.transports_elements and element_origins.scalar(fc.pool, body.ty_of(id).unwrap().core);
+        let empty_elements =
+            d.transports_elements
+                and element_origins.dependency_free(fc, body.ty_of(id).unwrap(), .transported = true);
         for i in 0usize..d.facts.len() {
             let fact = d.facts.get(i).unwrap();
             if fact.action == .drop_outcomes {
                 self.instantiate_drop(graph, id, site, fact.place)!;
                 continue;
             }
-            continue while scalar and fact.action == .returned;
+            continue while empty_elements and fact.action == .returned;
             if not results.is_empty() and d.renewed_results.as_slice().contains(fact.place.ref) {
                 continue while fact.action == .returned;
                 if fact.action == .kill {
