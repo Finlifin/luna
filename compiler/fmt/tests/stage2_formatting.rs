@@ -889,3 +889,26 @@ fn run_with_timeout() -> bool {
     assert!(once.contains("async Mod.other_op(a, b)"), "{once}");
     assert!(!once.contains("async <"), "{once}");
 }
+
+#[test]
+fn formats_nested_code_types_and_value_refinement_itself_idempotently() {
+    let src = "\
+pure comptime fn measure(items: meta.List< < |- u32 > >) -> Integer {
+    items.len()
+}
+
+pub fn identity(value: refines { itself != 0u32 } u32) -> u32 {
+    value
+}
+
+fn plain_nested(x: List<List<u32>>) -> List<List<u32>> {
+    x
+}
+";
+    let once = fmt_ok(src);
+    let twice = fmt_ok(&once);
+    assert_eq!(once, twice, "formatting must be idempotent:\n{once}");
+    assert!(once.contains("meta.List< < |- u32 > >"), "{once}");
+    assert!(once.contains("refines { itself != 0u32 } u32"), "{once}");
+    assert!(once.contains("List<List<u32>>"), "{once}");
+}

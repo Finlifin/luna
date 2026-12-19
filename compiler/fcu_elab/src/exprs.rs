@@ -1619,6 +1619,19 @@ fn elaborate_expr_guarded(
                 .emit_type_value(ty_val, TypeRef::from_closed(TermId::TYPE), range);
             Ok((e, TypeRef::from_closed(TermId::TYPE)))
         }
+        OwnedExprKind::RefinementValueSubject => {
+            if let Some(&(local, ty)) = elab.refinement_value_subjects.last() {
+                let e = elab.body.emit_local(local, ty, range);
+                Ok((e, ty))
+            } else {
+                let diag = elab.emit_error(
+                    span,
+                    Some(2268),
+                    "`itself` can only be used inside a value refinement predicate (`refines { ... } T`)",
+                );
+                Err(ElabError::Failed(diag))
+            }
+        }
         OwnedExprKind::SelfValue => {
             let sym = elab.intern_sym("self");
             if let Some(local) = elab.locals.lookup_name(sym) {
@@ -19119,6 +19132,7 @@ fn eval_type_refinement_pred(
     itself_ty: TermId,
 ) -> Option<bool> {
     if itself_ty == TermId::ANY_TYPE
+        || crate::sigs::expr_mentions_value_refinement_subject(file, expr_id)
         || crate::sigs::term_contains_any_marker(elab.pool(), itself_ty, 0)
         || matches!(
             elab.pool().view(itself_ty),

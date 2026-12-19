@@ -442,6 +442,11 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 kind: ExprKind::TySelf,
                 span,
             },
+            NodeKind::ItselfLower => Expr {
+                hir_id: self.next_hir_id(),
+                kind: ExprKind::RefinementValueSubject,
+                span,
+            },
             NodeKind::TakeView => {
                 let view_kind = self.node_to_symbol(children[1]);
                 match view_kind.as_str() {

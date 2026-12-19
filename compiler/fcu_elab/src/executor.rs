@@ -1125,6 +1125,14 @@ impl FcuElabExecutor {
                             | OwnedClauseConstraintKind::Ensures(_)
                             | OwnedClauseConstraintKind::Decreases(_)
                     )
+                }) || fn_sig.params.iter().any(|p| {
+                    let mut vr = Vec::new();
+                    crate::sigs::collect_param_value_refinements(&file, p, &mut vr);
+                    !vr.is_empty()
+                }) || fn_sig.return_ty.is_some_and(|rt| {
+                    let mut vr = Vec::new();
+                    crate::sigs::collect_type_value_refinements(&file, rt, &mut vr);
+                    !vr.is_empty()
                 });
                 if fn_sig.modifiers.is_spec || !has_contract_pred {
                     return Ok(BodyIrHandle::NONE.0);
@@ -1141,6 +1149,14 @@ impl FcuElabExecutor {
                     | OwnedClauseConstraintKind::Ensures(_)
                     | OwnedClauseConstraintKind::Decreases(_)
             )
+        }) || fn_sig.params.iter().any(|p| {
+            let mut vr = Vec::new();
+            crate::sigs::collect_param_value_refinements(&file, p, &mut vr);
+            !vr.is_empty()
+        }) || fn_sig.return_ty.is_some_and(|rt| {
+            let mut vr = Vec::new();
+            crate::sigs::collect_type_value_refinements(&file, rt, &mut vr);
+            !vr.is_empty()
         });
         if body_id.is_none() && (fn_sig.modifiers.is_spec || !has_contract_pred) {
             return Ok(BodyIrHandle::NONE.0);
@@ -3644,6 +3660,34 @@ impl FcuElabExecutor {
         let mut post_exprs = Vec::new();
         let mut dec_exprs = Vec::new();
         let mut raw_ensures_exprs = Vec::new();
+        // Issue #0410: elaborate parameter value refinements (`refines { itself != 0u32 } u32`)
+        // in each parameter's value scope as function preconditions.
+        for (pi, p) in fn_sig.params.iter().enumerate() {
+            let mut val_refs = Vec::new();
+            crate::sigs::collect_param_value_refinements(file, p, &mut val_refs);
+            if val_refs.is_empty() {
+                continue;
+            }
+            let param_local = body_ir::LocalIdx::new(pi as u32);
+            let param_ty = elab.locals.slots.get(pi).map_or(
+                TypeRef::from_closed(TermId::ANY_TYPE),
+                |s| s.ty,
+            );
+            elab.refinement_value_subjects.push((param_local, param_ty));
+            for req in val_refs {
+                match elaborate_predicate(self, elab, file, req) {
+                    Ok(ir) => pre_exprs.push(ir),
+                    Err(err) => {
+                        first_error.get_or_insert(err);
+                    }
+                }
+            }
+            elab.refinement_value_subjects.pop();
+        }
+        let mut ret_val_refs = Vec::new();
+        if let Some(ret_expr) = fn_sig.return_ty {
+            crate::sigs::collect_type_value_refinements(file, ret_expr, &mut ret_val_refs);
+        }
         for c in &fn_sig.clause_constraints {
             match &c.kind {
                 OwnedClauseConstraintKind::Requires(e) => {
@@ -3706,21 +3750,34 @@ impl FcuElabExecutor {
                 }
             }
         }
-        if !raw_ensures_exprs.is_empty() {
+        if !raw_ensures_exprs.is_empty() || !ret_val_refs.is_empty() {
             // Bind the named return value (`-> result: T`) once for all `ensures` clauses and
             // persist its `LocalIdx` in `BodyHeader::result_local` so `comptime_vm` and `fcu_verify`
             // bind the concrete return value directly without name-matching heuristics (Issue 0172).
             elab.locals.push_scope();
-            if let Some(ref ret_name) = fn_sig.return_bind {
+            let ret_loc = if let Some(ref ret_name) = fn_sig.return_bind {
                 let rsym = elab.intern_sym(ret_name);
-                let ret_loc = elab.alloc_local(
+                let loc = elab.alloc_local(
                     ret_ty,
                     crate::locals::LocalSlotFlags::IMMUTABLE,
                     fn_sig.return_binding_local.unwrap_or(u32::MAX),
                     OptSymId::some(rsym),
                 );
-                elab.body.header.result_local = ret_loc;
-            }
+                elab.body.header.result_local = loc;
+                Some(loc)
+            } else if !ret_val_refs.is_empty() {
+                let rsym = elab.intern_sym("itself");
+                let loc = elab.alloc_local(
+                    ret_ty,
+                    crate::locals::LocalSlotFlags::IMMUTABLE,
+                    u32::MAX,
+                    OptSymId::some(rsym),
+                );
+                elab.body.header.result_local = loc;
+                Some(loc)
+            } else {
+                None
+            };
             elab.modal.insert(crate::undo::UnitModalFlags::IN_ENSURES);
             elab.modal.set(
                 crate::undo::UnitModalFlags::HAS_ENTRY_BODY,
@@ -3733,6 +3790,20 @@ impl FcuElabExecutor {
                         first_error.get_or_insert(err);
                     }
                 }
+            }
+            if let Some(rloc) = ret_loc
+                && !ret_val_refs.is_empty()
+            {
+                elab.refinement_value_subjects.push((rloc, ret_ty));
+                for req in ret_val_refs {
+                    match elaborate_predicate(self, elab, file, req) {
+                        Ok(ir) => post_exprs.push(ir),
+                        Err(err) => {
+                            first_error.get_or_insert(err);
+                        }
+                    }
+                }
+                elab.refinement_value_subjects.pop();
             }
             elab.locals.pop_scope();
         }

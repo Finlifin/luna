@@ -2677,14 +2677,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     EvalFlow::Value(v) => self.materialize_val(v)?,
                     flow => return Ok(flow),
                 };
-                if matches!(
-                    op,
-                    body_ir::UnaryConvOp::TakeBits | body_ir::UnaryConvOp::BitConvert
-                ) && let TermData::Primitive(Primitive::BitVec(width)) =
-                    self.host.pool().view(ty)
-                    && let Some(packed_term) = self.try_pack_val_to_bitvec(v, width)?
-                {
-                    return Ok(EvalFlow::Value(ComptimeVal::term(packed_term)));
+                if let Some(conv_val) = self.try_eval_nominal_unary_conv(op, v, ty)? {
+                    return Ok(EvalFlow::Value(conv_val));
                 }
                 let target = self.host.target_data();
                 let res = eval_unary_conv_val(
@@ -8504,12 +8498,16 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 self.eval_meta_runtime_invoke_pipeline_tool(args)
             }
             "type_name" => {
-                let s = args
-                    .first()
-                    .map(|&t| format!("{:?}", self.pool().view(t)))
-                    .unwrap_or_default();
-                let sym = self.pool().intern_sym(tid, &s);
-                Ok(self.pool().intern_term(tid, &TermKey::ValString(sym)))
+                let subj = args.first().copied().unwrap_or(TermId::ANY_TYPE);
+                crate::reflection::eval_reflect_unary(
+                    self.host,
+                    self.staged_synth,
+                    &mut self.budget,
+                    &mut self.target_sensitive,
+                    body_ir::ReflectUnaryOp::TypeName,
+                    subj,
+                    _result_ty,
+                )
             }
             _ => Err(VmError::InvalidOperation(format!(
                 "unknown named builtin intrinsic .{bname}'builtin"
@@ -8952,6 +8950,305 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     bit_off += fw;
                 }
                 Ok(Some((bit_off, acc)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn try_eval_nominal_unary_conv(
+        &mut self,
+        op: body_ir::UnaryConvOp,
+        val: ComptimeVal,
+        target_ty: TermId,
+    ) -> VmResult<Option<ComptimeVal>> {
+        if !matches!(
+            op,
+            body_ir::UnaryConvOp::PrimitiveConvert
+                | body_ir::UnaryConvOp::BitConvert
+                | body_ir::UnaryConvOp::TakeBits
+        ) {
+            return Ok(None);
+        }
+        let target_view = self.host.pool().view(target_ty);
+        // 1. Nominal -> BitVec / integer (`c.as(u8)`, `c'bitvec`, `c.as(BitVec<8>)`).
+        if let TermData::Primitive(p) = target_view {
+            if let Primitive::BitVec(width) = p {
+                if let Some(packed_term) = self.try_pack_val_to_bitvec(val, width)? {
+                    return Ok(Some(ComptimeVal::term(packed_term)));
+                }
+            } else if matches!(
+                p,
+                Primitive::I8
+                    | Primitive::I16
+                    | Primitive::I32
+                    | Primitive::I64
+                    | Primitive::I128
+                    | Primitive::Isize
+                    | Primitive::U8
+                    | Primitive::U16
+                    | Primitive::U32
+                    | Primitive::U64
+                    | Primitive::U128
+                    | Primitive::Usize
+                    | Primitive::Integer
+            ) {
+                let term = self.freeze_to_term(val, FreezeMode::MaterializeClosed)?;
+                if matches!(self.host.pool().view(term), TermData::ValNominal { .. })
+                    && let Some((w, bits)) =
+                        self.pack_val_bits_lsb(ComptimeVal::term(term), TermId::ANY_TYPE)?
+                    && let Some(unpacked) = self.unpack_bits_lsb_to_term(bits, w, target_ty)?
+                {
+                    return Ok(Some(ComptimeVal::term(unpacked)));
+                }
+            }
+            return Ok(None);
+        }
+        // 2. Integer / BitVec -> PatternEnum / bit-packed struct / newtype (`170u8.as(Color)`).
+        if matches!(target_view, TermData::Nominal { .. })
+            && matches!(
+                op,
+                body_ir::UnaryConvOp::PrimitiveConvert | body_ir::UnaryConvOp::BitConvert
+            )
+        {
+            let term = self.freeze_to_term(val, FreezeMode::MaterializeClosed)?;
+            let raw_bits_opt = match self.host.pool().view(term) {
+                TermData::ValInt(iv) => {
+                    let mut mag = 0u128;
+                    for (i, &limb) in iv.limbs.iter().take(4).enumerate() {
+                        mag |= (limb as u128) << (i * 32);
+                    }
+                    let bits = if iv.negative {
+                        mag.wrapping_neg()
+                    } else {
+                        mag
+                    };
+                    Some((128u32, bits))
+                }
+                TermData::ValBitVec(bv) => {
+                    let mut acc = 0u128;
+                    for (i, &w) in bv.words.iter().take(4).enumerate() {
+                        acc |= (w as u128) << (i * 32);
+                    }
+                    Some((bv.width, acc))
+                }
+                _ => None,
+            };
+            if let Some((src_w, raw_bits)) = raw_bits_opt
+                && let Some(unpacked) =
+                    self.unpack_bits_lsb_to_term(raw_bits, src_w, target_ty)?
+            {
+                return Ok(Some(ComptimeVal::term(unpacked)));
+            }
+        }
+        Ok(None)
+    }
+
+    fn unpack_bits_lsb_to_term(
+        &mut self,
+        raw_bits: u128,
+        src_width: u32,
+        ty: TermId,
+    ) -> VmResult<Option<TermId>> {
+        let tid = self.host.tid();
+        let target_ptr_bits = self.host.target_data().pointer_bits() as u32;
+        match self.host.pool().view(ty) {
+            TermData::Primitive(Primitive::BitVec(w)) => {
+                let mask = if w >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << w) - 1
+                };
+                let masked = raw_bits & mask;
+                let word_count = (w as usize).div_ceil(32).max(1);
+                let mut words = SmallVec::<[u32; 4]>::new();
+                let mut rem = masked;
+                for _ in 0..word_count {
+                    words.push((rem & 0xFFFF_FFFF) as u32);
+                    rem >>= 32;
+                }
+                Ok(Some(self.host.pool().intern_term(
+                    tid,
+                    &TermKey::ValBitVec {
+                        width: w,
+                        words: &words,
+                    },
+                )))
+            }
+            TermData::Primitive(Primitive::Bool) => {
+                let b = (raw_bits & 1) != 0;
+                Ok(Some(if b {
+                    TermId::VAL_TRUE
+                } else {
+                    TermId::VAL_FALSE
+                }))
+            }
+            TermData::Primitive(Primitive::Char) => {
+                let c = char::from_u32(raw_bits as u32).unwrap_or('\0');
+                Ok(Some(self.host.pool().intern_term(tid, &TermKey::ValChar(c))))
+            }
+            TermData::Primitive(p)
+                if matches!(
+                    p,
+                    Primitive::I8
+                        | Primitive::I16
+                        | Primitive::I32
+                        | Primitive::I64
+                        | Primitive::I128
+                        | Primitive::Isize
+                        | Primitive::U8
+                        | Primitive::U16
+                        | Primitive::U32
+                        | Primitive::U64
+                        | Primitive::U128
+                        | Primitive::Usize
+                        | Primitive::Integer
+                ) =>
+            {
+                let (w, signed) = match p {
+                    Primitive::I8 => (8u32, true),
+                    Primitive::I16 => (16, true),
+                    Primitive::I32 => (32, true),
+                    Primitive::I64 => (64, true),
+                    Primitive::I128 => (128, true),
+                    Primitive::Isize => (target_ptr_bits, true),
+                    Primitive::U8 => (8, false),
+                    Primitive::U16 => (16, false),
+                    Primitive::U32 => (32, false),
+                    Primitive::U64 => (64, false),
+                    Primitive::U128 => (128, false),
+                    Primitive::Usize => (target_ptr_bits, false),
+                    Primitive::Integer => (src_width.min(128), false),
+                    _ => unreachable!(),
+                };
+                let mask = if w >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << w) - 1
+                };
+                let masked = raw_bits & mask;
+                let signed_val = if signed && w > 0 && w < 128 && ((masked >> (w - 1)) & 1) != 0 {
+                    (masked | !mask) as i128
+                } else if signed && w >= 128 {
+                    masked as i128
+                } else {
+                    masked as i128
+                };
+                if !signed && masked > i128::MAX as u128 {
+                    let big = semantic_pool::BigIntData::from_u128(masked);
+                    Ok(Some(self.host.pool().intern_term(
+                        tid,
+                        &TermKey::ValIntBig {
+                            negative: false,
+                            limbs: &big.limbs,
+                        },
+                    )))
+                } else if let Ok(i32_v) = i32::try_from(signed_val) {
+                    Ok(Some(
+                        self.host.pool().intern_term(tid, &TermKey::ValIntI32(i32_v)),
+                    ))
+                } else {
+                    let neg = signed_val < 0;
+                    let big = semantic_pool::BigIntData::from_u128(signed_val.unsigned_abs());
+                    Ok(Some(self.host.pool().intern_term(
+                        tid,
+                        &TermKey::ValIntBig {
+                            negative: neg,
+                            limbs: &big.limbs,
+                        },
+                    )))
+                }
+            }
+            TermData::Nominal { decl, args } => {
+                let arg_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+                if let Some(pe) = self
+                    .host
+                    .fcu()
+                    .and_then(|f| f.pattern_enums.read().get(&decl).cloned())
+                    && !pe.is_dst
+                {
+                    let mask = if pe.bit_width >= 128 {
+                        u128::MAX
+                    } else {
+                        (1u128 << pe.bit_width) - 1
+                    };
+                    let masked = raw_bits & mask;
+                    for (vidx, vspec) in pe.variants.iter().enumerate() {
+                        if vspec.matches_bits(masked) {
+                            let mut field_terms: SmallVec<[TermId; 8]> =
+                                SmallVec::with_capacity(vspec.fields.len());
+                            for fspec in &vspec.fields {
+                                let fmask = if fspec.bit_width >= 128 {
+                                    u128::MAX
+                                } else {
+                                    (1u128 << fspec.bit_width) - 1
+                                };
+                                let fbits = if fspec.bit_start < 128 {
+                                    (masked >> fspec.bit_start) & fmask
+                                } else {
+                                    0
+                                };
+                                let fty = if arg_vec.is_empty() {
+                                    fspec.ty
+                                } else {
+                                    semantic_pool::subst_term(
+                                        self.host.pool(),
+                                        tid,
+                                        fspec.ty,
+                                        0,
+                                        &arg_vec,
+                                    )
+                                };
+                                let Some(fval) =
+                                    self.unpack_bits_lsb_to_term(fbits, fspec.bit_width, fty)?
+                                else {
+                                    return Ok(None);
+                                };
+                                field_terms.push(fval);
+                            }
+                            return Ok(Some(self.host.pool().intern_term(
+                                tid,
+                                &TermKey::ValNominal {
+                                    ty,
+                                    variant: Some(vidx as u32),
+                                    fields: &field_terms,
+                                },
+                            )));
+                        }
+                    }
+                    return Ok(None);
+                }
+                let Ok(hdr) = self.host.ensure_nominal_header(decl) else {
+                    return Ok(None);
+                };
+                if hdr.kind == DeclKind::Newtype {
+                    let decl_fields = crate::decode_nominal_fields(self.host.pool(), hdr.fields);
+                    if let Some(df) = decl_fields.first() {
+                        let fty = if arg_vec.is_empty() {
+                            df.ty
+                        } else {
+                            semantic_pool::subst_term(
+                                self.host.pool(),
+                                tid,
+                                df.ty,
+                                0,
+                                &arg_vec,
+                            )
+                        };
+                        if let Some(inner) =
+                            self.unpack_bits_lsb_to_term(raw_bits, src_width, fty)?
+                        {
+                            return Ok(Some(self.host.pool().intern_term(
+                                tid,
+                                &TermKey::ValNominal {
+                                    ty,
+                                    variant: None,
+                                    fields: &[inner],
+                                },
+                            )));
+                        }
+                    }
+                }
+                Ok(None)
             }
             _ => Ok(None),
         }

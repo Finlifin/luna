@@ -1726,6 +1726,7 @@ impl<'a> HashCtx<'a> {
                 self.hash_expr(base);
             }
             ExprKind::RefinementSubject => self.tag(b"e:refinement-subj"),
+            ExprKind::RefinementValueSubject => self.tag(b"e:refinement-val-subj"),
             ExprKind::Return(e) => {
                 self.tag(b"e:return");
                 self.opt(*e, HashCtx::hash_expr);

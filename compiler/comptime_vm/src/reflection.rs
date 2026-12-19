@@ -2473,9 +2473,40 @@ fn format_type_name<H: ComptimeHost + ?Sized>(
 ) -> String {
     match host.pool().view(ty) {
         TermData::Primitive(Primitive::BitVec(w)) => format!("BitVec<{w}>"),
+        TermData::Primitive(Primitive::Type) => "Type".to_string(),
+        TermData::Primitive(Primitive::Integer) => "Integer".to_string(),
+        TermData::Primitive(Primitive::Float) => "Float".to_string(),
+        TermData::Primitive(Primitive::Symbol) => "Symbol".to_string(),
+        TermData::Primitive(Primitive::Object) => "Object".to_string(),
+        TermData::Primitive(Primitive::Unit) => "()".to_string(),
+        TermData::Primitive(Primitive::Never) => "!".to_string(),
         TermData::Primitive(p) => p.sexpr_name().to_string(),
-        TermData::Nominal { decl, .. } => decl_display_name(host, staged, decl),
-        TermData::NormalForm { head, .. } => decl_display_name(host, staged, head),
+        TermData::Nominal { decl, args } => {
+            let base = decl_display_name(host, staged, decl);
+            let args_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+            if args_vec.is_empty() {
+                base
+            } else {
+                let parts: Vec<String> = args_vec
+                    .into_iter()
+                    .map(|a| format_type_name(host, staged, a))
+                    .collect();
+                format!("{base}<{}>", parts.join(", "))
+            }
+        }
+        TermData::NormalForm { head, args, .. } => {
+            let base = decl_display_name(host, staged, head);
+            let args_vec: SmallVec<[TermId; 4]> = args.into_iter().collect();
+            if args_vec.is_empty() {
+                base
+            } else {
+                let parts: Vec<String> = args_vec
+                    .into_iter()
+                    .map(|a| format_type_name(host, staged, a))
+                    .collect();
+                format!("{base}<{}>", parts.join(", "))
+            }
+        }
         TermData::Optional(inner) => format!("?{}", format_type_name(host, staged, inner)),
         TermData::Pointer(inner) => format!("*{}", format_type_name(host, staged, inner)),
         TermData::Tuple(items) => {
@@ -2484,6 +2515,18 @@ fn format_type_name<H: ComptimeHost + ?Sized>(
                 .map(|t| format_type_name(host, staged, t))
                 .collect();
             format!("({})", parts.join(", "))
+        }
+        TermData::ErrorResult { errors, result } => {
+            let errs: Vec<String> = errors
+                .into_iter()
+                .map(|e| format_type_name(host, staged, e))
+                .collect();
+            let res = format_type_name(host, staged, result);
+            if errs.len() == 1 {
+                format!("!{} {res}", errs[0])
+            } else {
+                format!("![{}] {res}", errs.join(", "))
+            }
         }
         _ => format!("{}", TermDisplay(host.pool(), ty)),
     }

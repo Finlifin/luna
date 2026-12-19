@@ -996,6 +996,7 @@ fn elaborate_fn_sig_data(
             _ => None,
         } && let OwnedExprKind::RefinedType { requirement, .. } = &file.expr(ty_expr).kind
             && !matches!(pt.fcu.pool.view(pty), TermData::RefinedTrait { .. })
+            && !expr_mentions_value_refinement_subject(file, *requirement)
         {
             pt.fcu
                 .param_refinements
@@ -1514,6 +1515,21 @@ fn elaborate_fn_sig_data(
         .decls
         .meta(decl)
         .map_or(ContractBoundary::Private, |m| m.boundary);
+
+    for (pi, p) in fn_sig.params.iter().enumerate() {
+        let mut val_refs = Vec::new();
+        collect_param_value_refinements(file, p, &mut val_refs);
+        if !val_refs.is_empty() {
+            pre_words.push(u32::MAX - pi as u32);
+        }
+    }
+    if let Some(ret_e) = fn_sig.return_ty {
+        let mut ret_refs = Vec::new();
+        collect_type_value_refinements(file, ret_e, &mut ret_refs);
+        if !ret_refs.is_empty() {
+            post_words.push(u32::MAX);
+        }
+    }
 
     let contract_data = if !pre_words.is_empty()
         || !post_words.is_empty()
@@ -9895,6 +9911,104 @@ fn ghost_projection(file: &OwnedFileHir, expr: OwnedExprId) -> Option<(OwnedExpr
         return None;
     };
     (ghost == "ghost").then_some((*owner, field.as_str()))
+}
+
+pub(crate) fn expr_mentions_value_refinement_subject(
+    file: &OwnedFileHir,
+    expr_id: OwnedExprId,
+) -> bool {
+    fn walk(file: &OwnedFileHir, id: OwnedExprId, depth: u32) -> bool {
+        if id.is_none() || depth > 64 {
+            return false;
+        }
+        let d = depth + 1;
+        match &file.expr(id).kind {
+            OwnedExprKind::RefinementValueSubject => true,
+            OwnedExprKind::Binary(_, l, r) => walk(file, *l, d) || walk(file, *r, d),
+            OwnedExprKind::Unary(_, e)
+            | OwnedExprKind::Deref(e)
+            | OwnedExprKind::Ref(e)
+            | OwnedExprKind::Projection(e, _)
+            | OwnedExprKind::OptionPropagate(e)
+            | OwnedExprKind::ErrorPropagate(e)
+            | OwnedExprKind::TakeOld(e) => walk(file, *e, d),
+            OwnedExprKind::LiteralConversion { literal, .. } => walk(file, *literal, d),
+            OwnedExprKind::Application(head, args)
+            | OwnedExprKind::ExtendedApplication(head, args)
+            | OwnedExprKind::NFApplication(head, args)
+            | OwnedExprKind::Index(head, args) => {
+                walk(file, *head, d)
+                    || args.iter().any(|a| {
+                        let e = match a {
+                            OwnedArg::Positional(e)
+                            | OwnedArg::Named(_, e)
+                            | OwnedArg::Property(_, e)
+                            | OwnedArg::Expand(e)
+                            | OwnedArg::Implicit(e)
+                            | OwnedArg::PostLambda(e) => *e,
+                        };
+                        walk(file, e, d)
+                    })
+            }
+            OwnedExprKind::Block(blk) => {
+                blk.expr.is_some_and(|e| walk(file, e, d))
+                    || blk.stmts.iter().any(|&s| walk(file, s, d))
+            }
+            OwnedExprKind::If(c, tb, eb) => {
+                walk(file, *c, d)
+                    || tb.expr.is_some_and(|e| walk(file, e, d))
+                    || tb.stmts.iter().any(|&s| walk(file, s, d))
+                    || eb.is_some_and(|e| walk(file, e, d))
+            }
+            OwnedExprKind::Tuple(items) | OwnedExprKind::List(items) => {
+                items.iter().any(|&e| walk(file, e, d))
+            }
+            OwnedExprKind::Range { start, end, .. } => {
+                start.is_some_and(|e| walk(file, e, d)) || end.is_some_and(|e| walk(file, e, d))
+            }
+            _ => false,
+        }
+    }
+    walk(file, expr_id, 0)
+}
+
+pub(crate) fn collect_type_value_refinements(
+    file: &OwnedFileHir,
+    ty_expr: OwnedExprId,
+    out: &mut Vec<OwnedExprId>,
+) {
+    if ty_expr.is_none() {
+        return;
+    }
+    match &file.expr(ty_expr).kind {
+        OwnedExprKind::RefinedType { requirement, base } => {
+            if expr_mentions_value_refinement_subject(file, *requirement) {
+                out.push(*requirement);
+            }
+            collect_type_value_refinements(file, *base, out);
+        }
+        OwnedExprKind::ReachabilityQualifiedType { inner: base, .. }
+        | OwnedExprKind::EffectQualifiedType(_, base)
+        | OwnedExprKind::ErrorQualifiedType(_, base) => {
+            collect_type_value_refinements(file, *base, out);
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn collect_param_value_refinements(
+    file: &OwnedFileHir,
+    param: &crate::hir_repr::OwnedFnParam,
+    out: &mut Vec<OwnedExprId>,
+) {
+    if let Some(ty_expr) = match &param.ty.kind {
+        OwnedTyParamKind::Positional(e)
+        | OwnedTyParamKind::PositionalDependencyCatched(_, e)
+        | OwnedTyParamKind::Optional(_, e, _) => Some(*e),
+        _ => None,
+    } {
+        collect_type_value_refinements(file, ty_expr, out);
+    }
 }
 
 /// The signature collector validates and encodes every ghost conjunct.

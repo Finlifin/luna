@@ -691,7 +691,7 @@ fn token_buffer_disallowed_after_word(word: Option<&str>) -> bool {
 fn word_can_end_expr(word: &str) -> bool {
     matches!(
         word,
-        "true" | "false" | "null" | "undefined" | "self" | "Self" | "Itself" | "_"
+        "true" | "false" | "null" | "undefined" | "self" | "Self" | "itself" | "Itself" | "_"
     ) || lex::Token::keyword(word).is_none()
 }
 

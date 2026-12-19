@@ -129,6 +129,61 @@ impl Doc {
         Self::if_break(Doc::str(","), Doc::Nil)
     }
 
+    /// Return the first character that would be emitted by this `Doc` in flat mode.
+    pub fn first_char(&self) -> Option<char> {
+        match self {
+            Doc::Nil | Doc::SoftLine | Doc::EnsureLeadingWs | Doc::EnsureTrailingWs => None,
+            Doc::Line | Doc::PadToCol(_) => Some(' '),
+            Doc::HardLine | Doc::BlankLine => Some('\n'),
+            Doc::Text(s) | Doc::Verbatim(s) => s.chars().next(),
+            Doc::Indent(_, inner)
+            | Doc::DedentToZero(inner)
+            | Doc::WithMaxWidth(_, inner)
+            | Doc::Group { body: inner, .. } => inner.first_char(),
+            Doc::IfBreak { flat, .. } => flat.first_char(),
+            Doc::Concat(items) => items.iter().find_map(Doc::first_char),
+        }
+    }
+
+    /// Return the last two characters emitted by this `Doc` in flat mode, used to detect
+    /// `" >"` or `"-|>"` closures that would fuse into `>>` inside outer `< ... >` delimiters.
+    pub fn last_two_chars(&self) -> (Option<char>, Option<char>) {
+        fn push(acc: &mut (Option<char>, Option<char>), c: char) {
+            acc.0 = acc.1;
+            acc.1 = Some(c);
+        }
+        fn walk(doc: &Doc, acc: &mut (Option<char>, Option<char>)) {
+            match doc {
+                Doc::Nil | Doc::SoftLine | Doc::EnsureLeadingWs | Doc::EnsureTrailingWs => {}
+                Doc::Line | Doc::PadToCol(_) => push(acc, ' '),
+                Doc::HardLine | Doc::BlankLine => push(acc, '\n'),
+                Doc::Text(s) | Doc::Verbatim(s) => {
+                    for c in s.chars() {
+                        push(acc, c);
+                    }
+                }
+                Doc::Indent(_, inner)
+                | Doc::DedentToZero(inner)
+                | Doc::WithMaxWidth(_, inner)
+                | Doc::Group { body: inner, .. } => walk(inner, acc),
+                Doc::IfBreak { flat, .. } => walk(flat, acc),
+                Doc::Concat(items) => {
+                    for it in items {
+                        walk(it, acc);
+                    }
+                }
+            }
+        }
+        let mut acc = (None, None);
+        walk(self, &mut acc);
+        acc
+    }
+
+    /// `true` iff this `Doc` ends with `" >"` or `"|>"` in flat mode (e.g. `< |- u32 >`, `< S -|>`).
+    pub fn ends_with_spaced_or_pipe_gt(&self) -> bool {
+        matches!(self.last_two_chars(), (Some(' ' | '\n' | '|'), Some('>')))
+    }
+
     pub fn concat(items: impl IntoIterator<Item = Doc>) -> Self {
         let mut flat = Vec::new();
         for item in items {

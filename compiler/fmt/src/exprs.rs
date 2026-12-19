@@ -304,6 +304,7 @@ impl<'a> Formatter<'a> {
             NodeKind::Undefined => (Doc::str("undefined"), false),
             NodeKind::SelfLower => (Doc::str("self"), false),
             NodeKind::SelfCap => (Doc::str("Self"), false),
+            NodeKind::ItselfLower => (Doc::str("itself"), false),
             NodeKind::Wildcard => (Doc::str("_"), false),
             NodeKind::Int
             | NodeKind::Real
@@ -733,12 +734,26 @@ impl<'a> Formatter<'a> {
                     slot.last.saturating_sub(1).max(after_subst),
                 );
                 let expr_doc = self.format_expr(operand, inner_slot);
+                let open_sp = if expr_doc.first_char() == Some('<') {
+                    Doc::space()
+                } else {
+                    Doc::Nil
+                };
+                let close_sp = if expr_doc.first_char() == Some('<')
+                    || expr_doc.ends_with_spaced_or_pipe_gt()
+                {
+                    Doc::space()
+                } else {
+                    Doc::Nil
+                };
                 (
                     Doc::concat([
                         Doc::str("~"),
                         subst_doc,
                         Doc::str("<"),
+                        open_sp,
                         expr_doc,
+                        close_sp,
                         Doc::str(">"),
                     ]),
                     false,

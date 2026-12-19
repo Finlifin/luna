@@ -2417,6 +2417,7 @@ impl<'a> IndexBuilder<'a> {
             | ExprKind::UnresolvedIdent(_)
             | ExprKind::TacticParameter(_)
             | ExprKind::RefinementSubject
+            | ExprKind::RefinementValueSubject
             | ExprKind::Break(_)
             | ExprKind::Continue(_)
             | ExprKind::Item(_)

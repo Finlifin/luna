@@ -2155,3 +2155,128 @@ pub fn main() -> i32 {
         rep.diagnostics.join("\n")
     );
 }
+
+#[test]
+fn issue_0401_0409_0410_comptime_enum_type_name_and_refinement() {
+    let dir = TempDir::new("luna_issue_0401_0410");
+    let sysroot = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let fresh_cache = dir.join("cache");
+
+    // 1. Issue 0401: comptime match on exhaustive discrete-tag bit-pattern enum from u8 & BitVec<8>.
+    let src_0401 = r#"^attrs.layout.base_type(u8)
+^attrs.layout.discrete_tag
+pub enum Color {
+    green: 0b0 (x: BitVec<7>),
+    red: 0b1 (x: BitVec<7>),
+}
+
+pure comptime fn word_u8() -> u8 {
+    let c = 170u8.as(Color);
+    c match {
+        .green { x } => 1u8,
+        .red { x } => x.as(u8),
+    }
+}
+
+pure comptime fn word_bv() -> u8 {
+    let c = (170u8'bitvec).as(Color);
+    c match {
+        .green { x } => 1u8,
+        .red { x } => x.as(u8),
+    }
+}
+
+pub fn main() -> i32 {
+    const a: u8 = word_u8();
+    const b: u8 = word_bv();
+    inline if a == 42u8 and b == 42u8 { 42i32 } else { 1i32 }
+}
+"#;
+    let p_0401 = dir.join("ok_0401.fl");
+    fs::write(&p_0401, src_0401).unwrap();
+    let rep = check_path_fcu(&p_0401, &sysroot, &fresh_cache, 1).expect("0401");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0401 comptime discrete-tag pattern enum match must pass, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    // 2. Issue 0409: `meta.type_short_name(Sample)` returns `"Sample"` at comptime.
+    let src_0409 = r#"struct Sample {}
+
+pure comptime fn short_of(T: Type) -> str {
+    meta.type_short_name(T)
+}
+
+pub fn main() -> i32 {
+    const s1: str = meta.type_short_name(Sample);
+    const s2: str = short_of(Sample);
+    inline if s1 == "Sample" and s2 == "Sample" { 0i32 } else { 1i32 }
+}
+"#;
+    let p_0409 = dir.join("ok_0409.fl");
+    fs::write(&p_0409, src_0409).unwrap();
+    let rep = check_path_fcu(&p_0409, &sysroot, &fresh_cache, 1).expect("0409");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0409 meta.type_short_name(Sample) must equal Sample, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    // 3. Issue 0410: `refines { itself != 0u32 } u32` parses, elaborates, and enforces precondition
+    //    on `verified fn` callers, while unbound `itself` outside refinement is rejected.
+    let ok_0410 = r#"pub fn identity(value: refines { itself != 0u32 } u32) -> u32 {
+    value
+}
+
+verified fn caller_ok(x: u32) -> u32 {
+    if x != 0u32 {
+        identity(x)
+    } else {
+        1u32
+    }
+}
+"#;
+    let p_ok_0410 = dir.join("ok_0410.fl");
+    fs::write(&p_ok_0410, ok_0410).unwrap();
+    let rep = check_path_fcu(&p_ok_0410, &sysroot, &fresh_cache, 1).expect("0410 ok");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0410 value refinement must check cleanly, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    let bad_0410_unbound = r#"pub fn bad() -> u32 {
+    itself
+}
+"#;
+    let p_bad_0410_unbound = dir.join("bad_0410_unbound.fl");
+    fs::write(&p_bad_0410_unbound, bad_0410_unbound).unwrap();
+    let rep = check_path_fcu(&p_bad_0410_unbound, &sysroot, &fresh_cache, 1)
+        .expect("0410 unbound");
+    assert!(
+        rep.error_count > 0,
+        "Issue 0410 unbound `itself` outside refinement must fail, got 0 errors"
+    );
+
+    let bad_0410_verified = r#"pub fn identity(value: refines { itself != 0u32 } u32) -> u32 {
+    value
+}
+
+verified fn caller_bad() -> u32 {
+    identity(0u32)
+}
+"#;
+    let p_bad_0410_verified = dir.join("bad_0410_verified.fl");
+    fs::write(&p_bad_0410_verified, bad_0410_verified).unwrap();
+    let rep = check_path_fcu(&p_bad_0410_verified, &sysroot, &fresh_cache, 1)
+        .expect("0410 verified");
+    let diag = rep.diagnostics.join("\n");
+    assert!(
+        rep.error_count > 0 && diag.contains("E7504"),
+        "Issue 0410 verified caller passing 0u32 must emit E7504, got:\n{diag}"
+    );
+}

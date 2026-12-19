@@ -986,6 +986,7 @@ impl Display for ExprKind<'_> {
                 form!(f, "refined-type", "requirement" => requirement, "base" => base)
             }
             Self::RefinementSubject => write!(f, "(refinement-subject)"),
+            Self::RefinementValueSubject => write!(f, "(refinement-value-subject)"),
             Self::Return(value) => form!(f, "return", "value" => Maybe(*value)),
             Self::Resume(value) => form!(f, "resume", "value" => Maybe(*value)),
             Self::BreakTo(target) => form!(f, "break-to", "target" => Id(*target)),

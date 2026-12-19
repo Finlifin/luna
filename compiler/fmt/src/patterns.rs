@@ -223,16 +223,29 @@ impl<'a> Formatter<'a> {
         }
         self.indent_spaces = saved_indent;
 
-        let angles_no_close_break =
-            style == DelimStyle::Angles && !has_tail_comments && !last_has_trailing;
-        let open_break = if style == DelimStyle::SpacedBraces {
+        // Issue #0402: avoid fusing outer `<` with a leading `<` (e.g. `meta.List< < |- u32 > >`
+        // becoming `<<`) or fusing a code type's trailing ` >` / `-|>` with outer `>` into `>>`.
+        let angle_needs_open_space = style == DelimStyle::Angles
+            && item_docs
+                .first()
+                .is_some_and(|d| d.first_char() == Some('<'));
+        let angle_needs_close_space = style == DelimStyle::Angles
+            && (angle_needs_open_space
+                || item_docs
+                    .last()
+                    .is_some_and(Doc::ends_with_spaced_or_pipe_gt));
+        let angles_no_close_break = style == DelimStyle::Angles
+            && !has_tail_comments
+            && !last_has_trailing
+            && !angle_needs_close_space;
+        let open_break = if style == DelimStyle::SpacedBraces || angle_needs_open_space {
             Doc::Line
         } else {
             Doc::SoftLine
         };
         let close_break = if angles_no_close_break {
             Doc::Nil
-        } else if style == DelimStyle::SpacedBraces {
+        } else if style == DelimStyle::SpacedBraces || angle_needs_close_space {
             Doc::Line
         } else {
             Doc::SoftLine
@@ -404,6 +417,7 @@ impl<'a> Formatter<'a> {
             | NodeKind::Undefined
             | NodeKind::SelfLower
             | NodeKind::SelfCap
+            | NodeKind::ItselfLower
             | NodeKind::Wildcard => Doc::text(self.literal_slice(node, slot.first)),
             NodeKind::StringConcat => self.format_string_concat(node, slot),
             NodeKind::Unit => Doc::str("()"),

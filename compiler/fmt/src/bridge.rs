@@ -228,6 +228,7 @@ impl ParsedSource {
                 | NodeKind::Undefined
                 | NodeKind::SelfLower
                 | NodeKind::SelfCap
+                | NodeKind::ItselfLower
                 | NodeKind::Wildcard
                 | NodeKind::SelfParam
                 | NodeKind::ItselfParam => {

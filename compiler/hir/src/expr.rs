@@ -134,6 +134,7 @@ pub enum ExprKind<'hir> {
         base: &'hir Expr<'hir>,
     },
     RefinementSubject,
+    RefinementValueSubject,
     Return(Option<&'hir Expr<'hir>>),
     OptionPropagate(&'hir Expr<'hir>),
     Resume(Option<&'hir Expr<'hir>>),

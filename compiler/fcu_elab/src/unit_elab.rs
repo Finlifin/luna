@@ -185,6 +185,9 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
     /// `emit_local_place_ptr`). Pointer writes, runtime calls, and effects conservatively bump
     /// their `write_version` so stale occurrence-typing refinements are invalidated.
     pub address_taken_locals: smallvec::SmallVec<[LocalIdx; 8]>,
+    /// Lexical stack of `(local, ty)` subjects bound to `itself` inside value refinements
+    /// (`refines { itself != 0u32 } u32`, Issue #0410 / `docs/type/self-reference.md`).
+    pub refinement_value_subjects: Vec<(LocalIdx, TypeRef)>,
     /// Stack of outer locals mutated by handler arms of enclosing `# { ... }` effect handlers.
     /// Any effect request or runtime call inside the handled computation bumps their
     /// `write_version` so stale occurrence-typing refinements cannot survive handler mutations.
@@ -310,6 +313,7 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             occurrence_facts: Vec::new(),
             runtime_atoms: Vec::new(),
             address_taken_locals: smallvec::SmallVec::new(),
+            refinement_value_subjects: Vec::new(),
             active_effect_mutated_locals: Vec::new(),
             pending_static_reads: Vec::new(),
             code_store: CodeStore::new(),

@@ -2119,6 +2119,7 @@ impl<'a> Formatter<'a> {
             }
             NodeKind::SelfLower => (Doc::str("self"), false, "self".to_string()),
             NodeKind::SelfCap => (Doc::str("Self"), false, "Self".to_string()),
+            NodeKind::ItselfLower => (Doc::str("itself"), false, "itself".to_string()),
             NodeKind::SuperPath => {
                 let sub_slot = TokenSlot::new(slot.first + 1, slot.last);
                 let (sub_doc, eb, sub_key) = self.format_use_path(ch[0], sub_slot, reorder);

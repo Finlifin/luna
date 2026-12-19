@@ -803,6 +803,7 @@ pub enum OwnedExprKind {
         res: Option<(u32, u32)>,
     },
     SelfValue,
+    RefinementValueSubject,
     Projection(OwnedExprId, String),
     Application(OwnedExprId, Vec<OwnedArg>),
     ExtendedApplication(OwnedExprId, Vec<OwnedArg>),
@@ -2034,6 +2035,7 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
                 base: self.lower_expr(base),
             },
             hir::ExprKind::RefinementSubject => OwnedExprKind::TySelf,
+            hir::ExprKind::RefinementValueSubject => OwnedExprKind::RefinementValueSubject,
             _ => OwnedExprKind::Invalid,
         };
         let id = OwnedExprId(self.out.exprs.len() as u32);
@@ -2785,6 +2787,7 @@ fn hash_expr(h: &mut Sha256, file: &OwnedFileHir, id: OwnedExprId) -> u32 {
         OwnedExprKind::TyAny => h.update(&[33]),
         OwnedExprKind::TyType => h.update(&[34]),
         OwnedExprKind::TySelf => h.update(&[35]),
+        OwnedExprKind::RefinementValueSubject => h.update(&[36]),
         OwnedExprKind::TacticParameter(index) => {
             h.update(&[37]);
             h.update(&index.to_le_bytes());
@@ -4407,6 +4410,7 @@ fn enc_expr(e: &mut Enc, ex: &OwnedExpr) {
             e.opt_def(*res);
         }
         OwnedExprKind::SelfValue => e.u8(12),
+        OwnedExprKind::RefinementValueSubject => e.u8(103),
         OwnedExprKind::Projection(base, name) => {
             e.u8(13);
             e.u32(base.0);
@@ -4937,6 +4941,7 @@ fn dec_expr(d: &mut Dec<'_>) -> Result<OwnedExpr, String> {
             }
         }
         12 => OwnedExprKind::SelfValue,
+        103 => OwnedExprKind::RefinementValueSubject,
         13 => OwnedExprKind::Projection(OwnedExprId(d.u32()?), d.str()?),
         102 => OwnedExprKind::TacticParameter(d.u32()?),
         101 => OwnedExprKind::ExtendedApplication(OwnedExprId(d.u32()?), dec_args(d)?),

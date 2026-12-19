@@ -347,6 +347,7 @@ pub enum NodeKind {
 
     SelfLower,
     SelfCap,
+    ItselfLower,
     Null,
     Undefined,
 
@@ -902,6 +903,7 @@ impl NodeKind {
             ErrorNew,
             SelfLower,
             SelfCap,
+            ItselfLower,
             Null,
             Undefined,
             EffectQualifiedType,
@@ -1137,7 +1139,7 @@ impl NodeKind {
         match self {
             // No children
             Invalid | Id | Str | Int | Real | Char | Bool | Unit | Symbol | Wildcard
-            | SelfLower | SelfCap | Null | Undefined | SelfParam | SelfRefParam | ItselfParam
+            | SelfLower | SelfCap | ItselfLower | Null | Undefined | SelfParam | SelfRefParam | ItselfParam
             | ItselfRefParam | RangeFull | StructRestPattern | TokenBufferToken
             | TokenBufferDollar => NodeType::NoChild,
 

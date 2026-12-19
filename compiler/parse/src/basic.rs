@@ -124,6 +124,9 @@ impl Parser<'_> {
                 SelfLower => Ok(
                     NodeBuilder::new(NodeKind::SelfLower, p.next_token_span()).build(&mut p.ast)
                 ),
+                Itself => Ok(
+                    NodeBuilder::new(NodeKind::ItselfLower, p.next_token_span()).build(&mut p.ast)
+                ),
                 Null => Ok(NodeBuilder::new(NodeKind::Null, p.next_token_span()).build(&mut p.ast)),
                 Undefined => Ok(
                     NodeBuilder::new(NodeKind::Undefined, p.next_token_span()).build(&mut p.ast)

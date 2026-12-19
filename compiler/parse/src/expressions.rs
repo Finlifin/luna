@@ -456,6 +456,7 @@ impl Parser<'_> {
                 | TokenKind::True
                 | TokenKind::SelfCap
                 | TokenKind::SelfLower
+                | TokenKind::Itself
                 | TokenKind::Underscore
                 | TokenKind::Null
                 | TokenKind::Undefined => p.try_atomic(),
