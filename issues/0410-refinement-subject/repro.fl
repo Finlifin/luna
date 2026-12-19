@@ -1,0 +1,3 @@
+pub fn identity(value: refines { itself != 0u32 } u32) -> u32 {
+    value
+}
