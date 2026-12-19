@@ -1,0 +1,14 @@
+use std.mem.{ManuallyDrop, MaybeUninit}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    var x = 14i32;
+    let slot = MaybeUninit<*i32>.new(x.ref);
+    let copy = slot.clone();
+    let a = unsafe { copy.assume_init() }
+    let held = ManuallyDrop<*i32>.new(x.ref);
+    let b = ManuallyDrop<*i32>.into_inner(held.clone());
+    let bound: Bound<*i32> = .included(x.ref);
+    let .included(c) = bound.clone() else { return 1i32; }
+    a.* + b.* + c.*
+}

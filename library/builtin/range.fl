@@ -5,7 +5,7 @@ use primitives.{MemoryView, Type, bool, i128, i16, i32, i64, i8, isize, u128, u1
 use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
 use protocols.iterator.{Iterator, emit_item}
-use protocols.memory.union_view;
+use protocols.memory.{carried_view, union_view}
 use protocols.resources.{Clone, Copy}
 use types.tuple.Tuple;
 
@@ -18,6 +18,10 @@ pub enum Bound where T: Type {
 
 -- Clone-only enum payloads await borrowed pointer-match views.
 impl Clone for Bound<T> where T :- Copy {
+    spec fn clone_view(*self) -> MemoryView {
+        carried_view(self.*)
+    }
+
     fn clone(*self) -> Self {
         self.*
     }
