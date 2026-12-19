@@ -10513,6 +10513,12 @@ enum BitSelectionPlan {
         max_width: u32,
         inclusive: bool,
     },
+    /// Compile-time bounds depending on an uninstantiated generic/deriver parameter (Issue #0398).
+    /// Deferred during template checking and resolved statically during monomorphization.
+    SymbolicComptime {
+        start: ExprId,
+        end: ExprId,
+    },
 }
 
 impl BitSelectionPlan {
@@ -10524,6 +10530,21 @@ impl BitSelectionPlan {
     ) -> ElabResult<(body_ir::BitSelection, TypeRef)> {
         match self {
             Self::Fixed(sel, ty) => Ok((sel, ty)),
+            Self::SymbolicComptime { start, end } => {
+                if let Some(ty) = context
+                    && let TermData::Primitive(Primitive::BitVec(width)) = elab.pool().view(ty.core)
+                {
+                    return Ok((body_ir::BitSelection::Window { start, end, width }, ty));
+                }
+                Ok((
+                    body_ir::BitSelection::Window {
+                        start,
+                        end,
+                        width: 0,
+                    },
+                    TypeRef::from_closed(TermId::ANY_TYPE),
+                ))
+            }
             Self::ContextWindow {
                 start,
                 end,
@@ -10694,6 +10715,21 @@ fn elaborate_bit_selection(
             },
             bit_vector_type(elab, width),
         ));
+    }
+    // Issue #0398: distinguish symbolic compile-time bounds (e.g. `const width = Width(Self)`
+    // inside a generic or `derive fn` where `Type.size_of(Self)` is deferred until specialization)
+    // from genuinely runtime dynamic bounds.
+    let bounds_are_comptime = start.is_none_or(|s| !expr_uses_runtime_local(elab, file, s))
+        && end.is_none_or(|e| !expr_uses_runtime_local(elab, file, e));
+    let has_symbolic_template_params = elab.modal.contains(UnitModalFlags::ALLOW_OPEN_DEFER)
+        || elab.clause_scope.iter().any(|c| {
+            matches!(
+                elab.pool().view(c.2),
+                TermData::Rigid { .. } | TermData::Bound { .. }
+            )
+        });
+    if bounds_are_comptime && has_symbolic_template_params {
+        return Ok(BitSelectionPlan::SymbolicComptime { start: lo, end: hi });
     }
     Ok(BitSelectionPlan::ContextWindow {
         start: lo,
@@ -23546,6 +23582,80 @@ fn enforce_instantiated_capabilities(
                     }
                 }
             }
+            fcu_tyres::ClauseItem::TypePred {
+                pred,
+                subject,
+                expected,
+            } => {
+                let ss = subst(elab, subject);
+                let assoc_ns = crate::sigs::normalize_assoc_field_type(exec, elab.pt, ss);
+                let ns = crate::sigs::normalize_error_result_rec(exec, elab.pt, assoc_ns, 0);
+                let pred_name = elab.pool().sym_str(pred).to_string();
+                match elab.pt.fcu.eval_builtin_type_predicate(&pred_name, ns) {
+                    Some(actual) => {
+                        if actual != expected {
+                            let s_str = elab.format_term(ns);
+                            let diag = elab.emit_error(
+                                span,
+                                Some(2237),
+                                format!(
+                                    "requires clause violated: `Type.predicates.{pred_name}({s_str})` evaluated to `{actual}` (expected `{expected}`)"
+                                ),
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
+                    }
+                    None if !in_loose_or_deferred
+                        && ns != TermId::ANY_TYPE
+                        && !crate::sigs::term_contains_any_marker(elab.pool(), ns, 0)
+                        && !term_contains_bound(elab.pool(), ns, 0) =>
+                    {
+                        let mut satisfied = false;
+                        if let Some(kind) =
+                            crate::ptc_bridge::predicate_name_to_type_kind(&pred_name)
+                        {
+                            let base_f = fcu_ptc::Formula::has_kind(ns, kind);
+                            let goal_f = if expected {
+                                base_f
+                            } else {
+                                fcu_ptc::Formula::Not(Box::new(base_f))
+                            };
+                            let mut world = FcuPtcWorld::new(elab.pt.fcu);
+                            if elab.ptc.entails(&mut world, &goal_f, PtcBudget::default())
+                                == QueryOutcome::Valid
+                            {
+                                satisfied = true;
+                            }
+                        } else if pred_name == "is_not_sized" {
+                            let base_f = fcu_ptc::Formula::not_sized(ns);
+                            let goal_f = if expected {
+                                base_f
+                            } else {
+                                fcu_ptc::Formula::Not(Box::new(base_f))
+                            };
+                            let mut world = FcuPtcWorld::new(elab.pt.fcu);
+                            if elab.ptc.entails(&mut world, &goal_f, PtcBudget::default())
+                                == QueryOutcome::Valid
+                            {
+                                satisfied = true;
+                            }
+                        }
+                        if !satisfied && !(pred_name == "is_error" && !expected) {
+                            let s_str = elab.format_term(ns);
+                            let diag = elab.emit_error(
+                                span,
+                                Some(2237),
+                                format!(
+                                    "requires clause violated: cannot prove `{}Type.predicates.{pred_name}({s_str})`",
+                                    if expected { "" } else { "not " }
+                                ),
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
+                    }
+                    None => {}
+                }
+            }
             fcu_tyres::ClauseItem::ComptimePred { expr, expected } => {
                 let se = subst(elab, expr);
                 let ne = crate::sigs::normalize_assoc_field_type(exec, elab.pt, se);
@@ -24571,7 +24681,7 @@ fn bit_operator_inputs(
     let heads;
     let head = match plan {
         BitSelectionPlan::Fixed(_, ty) => fcu_tyres::type_head_key_of_term(elab.pool(), ty.core),
-        BitSelectionPlan::ContextWindow { .. } => {
+        BitSelectionPlan::ContextWindow { .. } | BitSelectionPlan::SymbolicComptime { .. } => {
             heads = elab
                 .pt
                 .fcu
@@ -32081,7 +32191,14 @@ pub(crate) fn current_type_scope(elab: &UnitElab<'_, '_, '_>) -> TypeEvalScope {
                         }
                     }
                     DeclKind::Trait => {
-                        if let Some(tr) = elab.pt.fcu.decls.traits.get(parent.0) {
+                        if let Some(spec_self) = elab
+                            .clause_scope
+                            .iter()
+                            .find(|c| elab.pool().sym_str(c.0) == "Self")
+                            .map(|c| c.2)
+                        {
+                            scope.self_ty = Some(spec_self);
+                        } else if let Some(tr) = elab.pt.fcu.decls.traits.get(parent.0) {
                             scope.self_ty = Some(tr.self_param);
                         }
                     }
@@ -32867,374 +32984,19 @@ fn replace_term_in_pool(
     if depth > 24 {
         return t;
     }
-    let d = depth + 1;
-    match pool.view(t) {
-        TermData::Optional(i) => {
-            let ni = replace_term_in_pool(pool, tid, i, from, to, d);
-            if ni == i {
-                t
-            } else {
-                pool.intern_term(tid, &TermKey::Optional(ni))
-            }
-        }
-        TermData::Pointer(i) => {
-            let ni = replace_term_in_pool(pool, tid, i, from, to, d);
-            if ni == i {
-                t
-            } else {
-                pool.intern_term(tid, &TermKey::Pointer(ni))
-            }
-        }
-        TermData::Lift(i) => {
-            let ni = replace_term_in_pool(pool, tid, i, from, to, d);
-            if ni == i {
-                t
-            } else {
-                pool.intern_term(tid, &TermKey::Lift(ni))
-            }
-        }
-        TermData::ComptimeFunction(i) => {
-            let ni = replace_term_in_pool(pool, tid, i, from, to, d);
-            if ni == i {
-                t
-            } else {
-                pool.intern_term(tid, &TermKey::ComptimeFunction(ni))
-            }
-        }
-        TermData::PureFunction(i) => {
-            let ni = replace_term_in_pool(pool, tid, i, from, to, d);
-            if ni == i {
-                t
-            } else {
-                pool.intern_term(tid, &TermKey::PureFunction(ni))
-            }
-        }
-        TermData::UnsafeFunction(i) => {
-            let ni = replace_term_in_pool(pool, tid, i, from, to, d);
-            if ni == i {
-                t
-            } else {
-                pool.intern_term(tid, &TermKey::UnsafeFunction(ni))
-            }
-        }
-        TermData::AbiFunction {
-            abi,
-            variadic,
-            inner,
-        } => {
-            let ni = replace_term_in_pool(pool, tid, inner, from, to, d);
-            if ni == inner {
-                t
-            } else {
-                pool.intern_term(
-                    tid,
-                    &TermKey::AbiFunction {
-                        abi,
-                        variadic,
-                        inner: ni,
-                    },
-                )
-            }
-        }
-        TermData::NormalFormFunction {
-            inner,
-            collector_index,
-        } => {
-            let ni = replace_term_in_pool(pool, tid, inner, from, to, d);
-            if ni == inner {
-                t
-            } else {
-                pool.intern_term(
-                    tid,
-                    &TermKey::NormalFormFunction {
-                        inner: ni,
-                        collector_index,
-                    },
-                )
-            }
-        }
-        TermData::Nominal { decl, args } => {
-            let mut changed = false;
-            let mut nargs: SmallVec<[TermId; 8]> = SmallVec::with_capacity(args.len());
-            for a in args {
-                let na = replace_term_in_pool(pool, tid, a, from, to, d);
-                if na != a {
-                    changed = true;
-                }
-                nargs.push(na);
-            }
-            if !changed {
-                t
-            } else {
-                pool.intern_term(tid, &TermKey::Nominal { decl, args: &nargs })
-            }
-        }
-        TermData::NormalForm { head, sort, args } => {
-            let mut changed = false;
-            let mut nargs: SmallVec<[TermId; 8]> = SmallVec::with_capacity(args.len());
-            for a in args {
-                let na = replace_term_in_pool(pool, tid, a, from, to, d);
-                if na != a {
-                    changed = true;
-                }
-                nargs.push(na);
-            }
-            if !changed {
-                t
-            } else {
-                pool.intern_term(
-                    tid,
-                    &TermKey::NormalForm {
-                        head,
-                        sort,
-                        args: &nargs,
-                    },
-                )
-            }
-        }
-        TermData::TraitObject { interface, args } => {
-            let mut changed = false;
-            let mut nargs: SmallVec<[TermId; 8]> = SmallVec::with_capacity(args.len());
-            for a in args {
-                let na = replace_term_in_pool(pool, tid, a, from, to, d);
-                if na != a {
-                    changed = true;
-                }
-                nargs.push(na);
-            }
-            if !changed {
-                t
-            } else {
-                pool.intern_term(
-                    tid,
-                    &TermKey::TraitObject {
-                        interface,
-                        args: &nargs,
-                    },
-                )
-            }
-        }
-        TermData::ErrorResult { errors, result } => {
-            let mut changed = false;
-            let mut nerrs: SmallVec<[TermId; 4]> = SmallVec::with_capacity(errors.len());
-            for e in errors {
-                let ne = replace_term_in_pool(pool, tid, e, from, to, d);
-                if ne != e {
-                    changed = true;
-                }
-                nerrs.push(ne);
-            }
-            let nr = replace_term_in_pool(pool, tid, result, from, to, d);
-            if nr != result {
-                changed = true;
-            }
-            if !changed {
-                t
-            } else {
-                pool.intern_term(
-                    tid,
-                    &TermKey::ErrorResult {
-                        errors: &nerrs,
-                        result: nr,
-                    },
-                )
-            }
-        }
-        TermData::DeferredErrorResult { errors, result } => {
-            let ne = replace_term_in_pool(pool, tid, errors, from, to, d);
-            let nr = replace_term_in_pool(pool, tid, result, from, to, d);
-            if ne == errors && nr == result {
-                t
-            } else {
-                pool.intern_term(
-                    tid,
-                    &TermKey::DeferredErrorResult {
-                        errors: ne,
-                        result: nr,
-                    },
-                )
-            }
-        }
-        TermData::Computation { effects, result } => {
-            let nr = replace_term_in_pool(pool, tid, result, from, to, d);
-            let mut changed = nr != result;
-            let mut op_args_storage: SmallVec<[SmallVec<[TermId; 2]>; 4]> = SmallVec::new();
-            let mut op_decls: SmallVec<[DeclId; 4]> = SmallVec::new();
-            for op in effects {
-                op_decls.push(op.decl);
-                let mut nargs: SmallVec<[TermId; 2]> = SmallVec::new();
-                for a in op.args {
-                    let na = replace_term_in_pool(pool, tid, a, from, to, d);
-                    if na != a {
-                        changed = true;
-                    }
-                    nargs.push(na);
-                }
-                op_args_storage.push(nargs);
-            }
-            if !changed {
-                t
-            } else {
-                let refs: SmallVec<[semantic_pool::EffectOpRef<'_>; 4]> = op_decls
-                    .iter()
-                    .zip(op_args_storage.iter())
-                    .map(|(&decl, args)| semantic_pool::EffectOpRef { decl, args })
-                    .collect();
-                pool.intern_term(
-                    tid,
-                    &TermKey::Computation {
-                        effects: &refs,
-                        result: nr,
-                    },
-                )
-            }
-        }
-        TermData::Tuple(elems) => {
-            let mut changed = false;
-            let mut ne: SmallVec<[TermId; 8]> = SmallVec::with_capacity(elems.len());
-            for e in elems {
-                let n = replace_term_in_pool(pool, tid, e, from, to, d);
-                if n != e {
-                    changed = true;
-                }
-                ne.push(n);
-            }
-            if !changed {
-                t
-            } else {
-                pool.intern_term(tid, &TermKey::Tuple(&ne))
-            }
-        }
-        TermData::FieldType { subject, field } => {
-            let ns = replace_term_in_pool(pool, tid, subject, from, to, d);
-            let nf = replace_term_in_pool(pool, tid, field, from, to, d);
-            if ns == subject && nf == field {
-                t
-            } else {
-                pool.intern_term(
-                    tid,
-                    &TermKey::FieldType {
-                        subject: ns,
-                        field: nf,
-                    },
-                )
-            }
-        }
-        TermData::AssociatedType {
-            interface,
-            member,
-            subject,
-            args,
-        } => {
-            let ns = replace_term_in_pool(pool, tid, subject, from, to, d);
-            let mut changed = ns != subject;
-            let mut nargs: SmallVec<[TermId; 4]> = SmallVec::with_capacity(args.len());
-            for a in args {
-                let na = replace_term_in_pool(pool, tid, a, from, to, d);
-                if na != a {
-                    changed = true;
-                }
-                nargs.push(na);
-            }
-            if !changed {
-                t
-            } else {
-                pool.intern_term(
-                    tid,
-                    &TermKey::AssociatedType {
-                        interface,
-                        member,
-                        subject: ns,
-                        args: &nargs,
-                    },
-                )
-            }
-        }
-        TermData::Function { params, result } => {
-            let mut changed = false;
-            let mut nparams: SmallVec<[semantic_pool::ParamSpec; 8]> =
-                SmallVec::with_capacity(params.len());
-            for p in params {
-                let nt = replace_term_in_pool(pool, tid, p.ty, from, to, d);
-                if nt != p.ty {
-                    changed = true;
-                }
-                nparams.push(semantic_pool::ParamSpec {
-                    ty: nt,
-                    sort: p.sort,
-                });
-            }
-            let nr = replace_term_in_pool(pool, tid, result, from, to, d);
-            if nr != result {
-                changed = true;
-            }
-            if !changed {
-                t
-            } else {
-                pool.intern_term(
-                    tid,
-                    &TermKey::Function {
-                        params: &nparams,
-                        result: nr,
-                    },
-                )
-            }
-        }
-        TermData::ContextualClosure { context, signature } => {
-            let nc = replace_term_in_pool(pool, tid, context, from, to, d);
-            let ns = replace_term_in_pool(pool, tid, signature, from, to, d);
-            if nc == context && ns == signature {
-                t
-            } else {
-                pool.intern_term(
-                    tid,
-                    &TermKey::ContextualClosure {
-                        context: nc,
-                        signature: ns,
-                    },
-                )
-            }
-        }
-        TermData::ComptimeCall {
-            decl,
-            ty,
-            type_args,
-            args,
-        } => {
-            let nty = replace_term_in_pool(pool, tid, ty, from, to, d);
-            let mut changed = nty != ty;
-            let mut nta: SmallVec<[TermId; 4]> = SmallVec::with_capacity(type_args.len());
-            for a in type_args {
-                let na = replace_term_in_pool(pool, tid, a, from, to, d);
-                if na != a {
-                    changed = true;
-                }
-                nta.push(na);
-            }
-            let mut na_vec: SmallVec<[TermId; 4]> = SmallVec::with_capacity(args.len());
-            for a in args {
-                let na = replace_term_in_pool(pool, tid, a, from, to, d);
-                if na != a {
-                    changed = true;
-                }
-                na_vec.push(na);
-            }
-            if !changed {
-                t
-            } else {
-                pool.intern_term(
-                    tid,
-                    &TermKey::ComptimeCall {
-                        decl,
-                        ty: nty,
-                        type_args: &nta,
-                        args: &na_vec,
-                    },
-                )
-            }
-        }
-        _ => t,
-    }
+    semantic_pool::runtime_env::map_term_children(pool, tid, t, |child, extra_binders| {
+        let shifted_from = if extra_binders > 0 {
+            semantic_pool::shift_bound(pool, tid, from, extra_binders as i32, 0)
+        } else {
+            from
+        };
+        let shifted_to = if extra_binders > 0 {
+            semantic_pool::shift_bound(pool, tid, to, extra_binders as i32, 0)
+        } else {
+            to
+        };
+        replace_term_in_pool(pool, tid, child, shifted_from, shifted_to, depth + 1)
+    })
 }
 
 pub(crate) fn split_numeric_suffix(s: &str) -> (&str, Option<Primitive>) {

@@ -4,7 +4,7 @@
 //! All layouts are compact, deterministic, little-endian `[u32]` sequences stored directly in
 //! `SemanticPool`'s lock-free `extra` pool with zero heap indirection per item.
 
-use fcu::{DeclId, ImplPhase, OptSymId, Sort, TermId, ThreadId};
+use fcu::{DeclId, ImplPhase, OptSymId, Sort, SymId, TermId, ThreadId};
 use semantic_pool::{ExtraSlice, SemanticPool};
 use smallvec::SmallVec;
 
@@ -114,6 +114,9 @@ pub mod clause_tag {
 
     /// `[7, expr_term_id, expected_bool]` — `requires <comptime_bool_expr>` (`expected_bool` 1 or 0).
     pub const COMPTIME_PRED: u32 = 7;
+
+    /// `[8, pred_sym_id, subject_term_id, expected_bool]` — `requires [not] Type.predicates.<pred>(subject)`.
+    pub const TYPE_PRED: u32 = 8;
 }
 
 /// Decoded clause entry from `ImplHeaderData::clauses` or `TraitHeaderData::super_capabilities`.
@@ -141,6 +144,12 @@ pub enum ClauseItem {
     Subtype { sub: TermId, sup: TermId },
     /// Comptime boolean predicate requirement `requires expr` (`expected = true`) or `requires not expr` (`expected = false`).
     ComptimePred { expr: TermId, expected: bool },
+    /// Builtin `Type.predicates.<pred>(subject)` requirement (`expected = true` or `false` for `not`).
+    TypePred {
+        pred: SymId,
+        subject: TermId,
+        expected: bool,
+    },
 }
 
 /// Structured decoded view of `ImplHeaderData::clauses`.
@@ -206,6 +215,16 @@ pub fn encode_clauses(pool: &SemanticPool, tid: ThreadId, items: &[ClauseItem]) 
             ClauseItem::ComptimePred { expr, expected } => {
                 words.push(clause_tag::COMPTIME_PRED);
                 words.push(expr.0);
+                words.push(u32::from(*expected));
+            }
+            ClauseItem::TypePred {
+                pred,
+                subject,
+                expected,
+            } => {
+                words.push(clause_tag::TYPE_PRED);
+                words.push(pred.0);
+                words.push(subject.0);
                 words.push(u32::from(*expected));
             }
         }
@@ -287,6 +306,14 @@ pub fn decode_clauses(pool: &SemanticPool, slice: ExtraSlice) -> SmallVec<[Claus
                     expected: words[i + 2] != 0,
                 });
                 i += 3;
+            }
+            clause_tag::TYPE_PRED if i + 3 < words.len() => {
+                out.push(ClauseItem::TypePred {
+                    pred: SymId(words[i + 1]),
+                    subject: TermId(words[i + 2]),
+                    expected: words[i + 3] != 0,
+                });
+                i += 4;
             }
             _ => break,
         }

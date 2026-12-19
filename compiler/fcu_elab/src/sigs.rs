@@ -1806,6 +1806,34 @@ fn extract_type_clauses(
                     }
                 }
                 _ => {
+                    if let OwnedExprKind::Application(callee, args) = &file.expr(*inner).kind
+                        && args.len() == 1
+                        && let Some(pred_name) =
+                            crate::ptc_bridge::resolve_type_predicate_callee_in_scope(
+                                exec, pt, file, scope, *callee,
+                            )
+                    {
+                        let arg_expr = match args[0] {
+                            OwnedArg::Positional(e)
+                            | OwnedArg::Named(_, e)
+                            | OwnedArg::Property(_, e)
+                            | OwnedArg::Implicit(e)
+                            | OwnedArg::Expand(e)
+                            | OwnedArg::PostLambda(e) => e,
+                        };
+                        let subj_term = eval_type_expr(exec, pt, file, arg_expr, scope)?;
+                        if subj_term != TermId::ANY_TYPE
+                            && !term_contains_any_marker(&pt.fcu.pool, subj_term, 0)
+                        {
+                            let pred_sym = pt.fcu.pool.intern_sym(pt.tid, pred_name);
+                            out.push(ClauseItem::TypePred {
+                                pred: pred_sym,
+                                subject: subj_term,
+                                expected: false,
+                            });
+                            return Ok(());
+                        }
+                    }
                     let pred = eval_type_expr(exec, pt, file, *inner, scope)?;
                     if !term_contains_any_marker(&pt.fcu.pool, pred, 0)
                         && matches!(
@@ -1824,13 +1852,13 @@ fn extract_type_clauses(
             }
         }
         _ => {
-            // Record `Type.predicates.is_tuple(T)` refinements directly from HIR so subsequent
-            // signatures in this scope can resolve inherent `comptime fn` methods (e.g. `Tup.ElementType(i)`).
+            // Recognize canonical `Type.predicates.<pred>(T)` in `requires` clauses (Issue #0405)
+            // and record `is_tuple(T)` head refinements directly from HIR.
             if let OwnedExprKind::Application(callee, args) = &file.expr(expr_id).kind
                 && args.len() == 1
-                && crate::ptc_bridge::resolve_type_predicate_callee_in_scope(
+                && let Some(pred_name) = crate::ptc_bridge::resolve_type_predicate_callee_in_scope(
                     exec, pt, file, scope, *callee,
-                ) == Some("is_tuple")
+                )
             {
                 let arg_expr = match args[0] {
                     OwnedArg::Positional(e)
@@ -1842,11 +1870,22 @@ fn extract_type_clauses(
                 };
                 if let Ok(subj_term) = eval_type_expr(exec, pt, file, arg_expr, scope)
                     && subj_term != TermId::ANY_TYPE
-                    && let Some(tuple_decl) = lookup_builtin_tuple_decl(pt.fcu, pt.tid)
+                    && !term_contains_any_marker(&pt.fcu.pool, subj_term, 0)
                 {
-                    scope
-                        .known_type_heads
-                        .push((subj_term, fcu::TypeHeadKey::normal_form(tuple_decl)));
+                    if pred_name == "is_tuple"
+                        && let Some(tuple_decl) = lookup_builtin_tuple_decl(pt.fcu, pt.tid)
+                    {
+                        scope
+                            .known_type_heads
+                            .push((subj_term, fcu::TypeHeadKey::normal_form(tuple_decl)));
+                    }
+                    let pred_sym = pt.fcu.pool.intern_sym(pt.tid, pred_name);
+                    out.push(ClauseItem::TypePred {
+                        pred: pred_sym,
+                        subject: subj_term,
+                        expected: true,
+                    });
+                    return Ok(());
                 }
             }
             let pred = eval_type_expr(exec, pt, file, expr_id, scope)?;
@@ -1933,81 +1972,22 @@ fn replace_rigid_term(
     if term == from_rigid {
         return to_term;
     }
-    if depth > 16 {
+    if depth > 24 {
         return term;
     }
-    match pool.view(term) {
-        TermData::Pointer(inner) => {
-            let n = replace_rigid_term(pool, tid, inner, from_rigid, to_term, depth + 1);
-            if n == inner {
-                term
-            } else {
-                pool.intern_term(tid, &TermKey::Pointer(n))
-            }
-        }
-        TermData::Optional(inner) => {
-            let n = replace_rigid_term(pool, tid, inner, from_rigid, to_term, depth + 1);
-            if n == inner {
-                term
-            } else {
-                pool.intern_term(tid, &TermKey::Optional(n))
-            }
-        }
-        TermData::Lift(inner) => {
-            let n = replace_rigid_term(pool, tid, inner, from_rigid, to_term, depth + 1);
-            if n == inner {
-                term
-            } else {
-                pool.intern_term(tid, &TermKey::Lift(n))
-            }
-        }
-        TermData::Nominal { decl, args } => {
-            let mut changed = false;
-            let mut new_args: SmallVec<[TermId; 4]> = SmallVec::new();
-            for a in args {
-                let na = replace_rigid_term(pool, tid, a, from_rigid, to_term, depth + 1);
-                if na != a {
-                    changed = true;
-                }
-                new_args.push(na);
-            }
-            if !changed {
-                term
-            } else {
-                pool.intern_term(
-                    tid,
-                    &TermKey::Nominal {
-                        decl,
-                        args: &new_args,
-                    },
-                )
-            }
-        }
-        TermData::NormalForm { head, args, sort } => {
-            let mut changed = false;
-            let mut new_args: SmallVec<[TermId; 4]> = SmallVec::new();
-            for a in args {
-                let na = replace_rigid_term(pool, tid, a, from_rigid, to_term, depth + 1);
-                if na != a {
-                    changed = true;
-                }
-                new_args.push(na);
-            }
-            if !changed {
-                term
-            } else {
-                pool.intern_term(
-                    tid,
-                    &TermKey::NormalForm {
-                        head,
-                        args: &new_args,
-                        sort,
-                    },
-                )
-            }
-        }
-        _ => term,
-    }
+    semantic_pool::runtime_env::map_term_children(pool, tid, term, |child, extra_binders| {
+        let shifted_from = if extra_binders > 0 {
+            semantic_pool::shift_bound(pool, tid, from_rigid, extra_binders as i32, 0)
+        } else {
+            from_rigid
+        };
+        let shifted_to = if extra_binders > 0 {
+            semantic_pool::shift_bound(pool, tid, to_term, extra_binders as i32, 0)
+        } else {
+            to_term
+        };
+        replace_rigid_term(pool, tid, child, shifted_from, shifted_to, depth + 1)
+    })
 }
 
 pub fn eval_trait_application(
@@ -4560,9 +4540,6 @@ pub(crate) fn eval_assoc_type_closure_app(
     let Some(def_e) = a.default else {
         return Ok(None);
     };
-    let OwnedExprKind::Closure { params, body, .. } = &file.expr(def_e).kind else {
-        return Ok(None);
-    };
     let mut scope = TypeEvalScope::new();
     scope.self_ty = self_ty;
     if let Ok(imp) = pt.ensure_impl_header(parent_decl, exec) {
@@ -4594,31 +4571,83 @@ pub(crate) fn eval_assoc_type_closure_app(
             }
         }
     }
-    for (idx, cp) in params.iter().enumerate() {
-        let Some(&arg_term) = args.get(idx) else {
-            continue;
-        };
-        let p_name = match &file.pat(cp.pat).kind {
-            crate::hir_repr::OwnedPatternKind::Binding { name, .. } => name.clone(),
-            _ => String::new(),
-        };
-        let sort = pt.fcu.pool.sort(arg_term);
-        let domain = if sort == Sort::Type {
-            TermId::TYPE
-        } else {
-            TermId::ANY_TYPE
-        };
-        scope.params.push((p_name, None, arg_term, domain, sort));
-    }
-    let raw_body_expr = file.body(*body).value;
-    let body_expr = match &file.expr(raw_body_expr).kind {
-        OwnedExprKind::Block(blk) if blk.stmts.is_empty() => match blk.expr {
-            Some(tail) => tail,
-            None => return Ok(Some(TermId::VOID)),
-        },
-        _ => raw_body_expr,
+    let res = match &file.expr(def_e).kind {
+        OwnedExprKind::Closure { params, body, .. } => {
+            for (idx, cp) in params.iter().enumerate() {
+                let Some(&arg_term) = args.get(idx) else {
+                    continue;
+                };
+                let p_name = match &file.pat(cp.pat).kind {
+                    crate::hir_repr::OwnedPatternKind::Binding { name, .. } => name.clone(),
+                    _ => String::new(),
+                };
+                let sort = pt.fcu.pool.sort(arg_term);
+                let domain = if sort == Sort::Type {
+                    TermId::TYPE
+                } else {
+                    TermId::ANY_TYPE
+                };
+                scope.params.push((p_name, None, arg_term, domain, sort));
+            }
+            let raw_body_expr = file.body(*body).value;
+            let body_expr = match &file.expr(raw_body_expr).kind {
+                OwnedExprKind::Block(blk) if blk.stmts.is_empty() => match blk.expr {
+                    Some(tail) => tail,
+                    None => return Ok(Some(TermId::VOID)),
+                },
+                _ => raw_body_expr,
+            };
+            eval_type_expr(exec, pt, &file, body_expr, &scope)?
+        }
+        _ => {
+            // Issue #0397: named or partially applied pure comptime function assigned to an
+            // associated item (`assoc Out: pure comptime fn(w: Integer) -> Type = Width;`).
+            let raw_fn = eval_type_expr(exec, pt, &file, def_e, &scope)?;
+            let norm_fn = normalize_deferred_error_result(exec, pt, raw_fn);
+            let span = file.expr(def_e).span;
+            match pt.fcu.pool.view(norm_fn) {
+                TermData::ValFunction {
+                    decl: fn_decl,
+                    args: bound_args,
+                } => {
+                    let bound: SmallVec<[RawTypeArg; 8]> = bound_args
+                        .into_iter()
+                        .map(|t| RawTypeArg::Positional(t, span))
+                        .collect();
+                    let raw_call_args: SmallVec<[RawTypeArg; 8]> = args
+                        .iter()
+                        .copied()
+                        .map(|t| RawTypeArg::Positional(t, span))
+                        .collect();
+                    if let Some(result) = eval_applied_comptime_fn(
+                        exec,
+                        pt,
+                        fn_decl,
+                        &bound,
+                        &raw_call_args,
+                        file.file_id,
+                        span,
+                    )? {
+                        result
+                    } else {
+                        let mut all = bound;
+                        all.extend_from_slice(&raw_call_args);
+                        resolve_decl_as_type_with_raw_args(
+                            exec,
+                            pt,
+                            fn_decl,
+                            &all,
+                            true,
+                            scope.self_ty,
+                            file.file_id,
+                            span,
+                        )?
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
     };
-    let res = eval_type_expr(exec, pt, &file, body_expr, &scope)?;
     if res != TermId::ANY_TYPE && !term_contains_symbolic(&pt.fcu.pool, res, 0) {
         Ok(Some(res))
     } else {
@@ -8048,6 +8077,35 @@ pub fn elaborate_impl_header(
                                     strat_span,
                                     format!(
                                         "derive strategy `requires` clause violated: predicate evaluated to `{actual}` (expected `{expected}`)"
+                                    ),
+                                ));
+                            }
+                        }
+                        ClauseItem::TypePred {
+                            pred,
+                            subject,
+                            expected,
+                        } => {
+                            let ss = semantic_pool::subst_term(
+                                &pt.fcu.pool,
+                                pt.tid,
+                                subject,
+                                0,
+                                &inst_args,
+                            );
+                            let assoc_ns = normalize_assoc_field_type(exec, pt, ss);
+                            let ns = normalize_error_result_rec(exec, pt, assoc_ns, 0);
+                            let pred_name = pt.fcu.pool.sym_str(pred);
+                            if let Some(actual) = pt.fcu.eval_builtin_type_predicate(pred_name, ns)
+                                && actual != expected
+                            {
+                                return Err(sig_error(
+                                    pt.fcu,
+                                    AnalUnit::impl_header(decl),
+                                    impl_file,
+                                    strat_span,
+                                    format!(
+                                        "derive strategy `requires` clause violated: `Type.predicates.{pred_name}` evaluated to `{actual}` (expected `{expected}`)"
                                     ),
                                 ));
                             }

@@ -977,6 +977,164 @@ impl Fcu {
         self.comptime_pred_epoch.fetch_add(1, Ordering::Release);
     }
 
+    /// Evaluate a compiler-builtin unary `Type.predicates.<pred>(subject)` predicate on a
+    /// concrete type term. Returns `None` when `subject` is still symbolic (`Rigid`, `Bound`,
+    /// `DomainMarker`, unreduced `AssociatedType`/`FieldType`/`ComptimeCall`, etc.).
+    pub fn eval_builtin_type_predicate(&self, pred: &str, subject: TermId) -> Option<bool> {
+        use crate::DeclKind;
+        use semantic_pool::{Primitive, TermData};
+        let view = self.pool.view(subject);
+        match view {
+            TermData::Rigid { .. }
+            | TermData::Bound { .. }
+            | TermData::DomainMarker(_)
+            | TermData::Hole { .. }
+            | TermData::FieldType { .. }
+            | TermData::AssociatedType { .. }
+            | TermData::AssociatedTypeCall { .. }
+            | TermData::ComptimeCall { .. } => return None,
+            _ => {}
+        }
+        let res = match pred {
+            "is_function" => matches!(
+                view,
+                TermData::Function { .. }
+                    | TermData::PureFunction(_)
+                    | TermData::UnsafeFunction(_)
+                    | TermData::AbiFunction { .. }
+                    | TermData::Closure { .. }
+                    | TermData::ContextualClosure { .. }
+            ),
+            "is_closure" => matches!(
+                view,
+                TermData::Closure { .. } | TermData::ContextualClosure { .. }
+            ),
+            "is_pointer" => matches!(view, TermData::Pointer(_)),
+            "is_optional" => matches!(view, TermData::Optional(_)),
+            "is_error" => matches!(view, TermData::ErrorResult { .. }),
+            "is_tuple" => match view {
+                TermData::Tuple(_) => true,
+                TermData::NormalForm { head, .. } => self
+                    .decls
+                    .meta(head)
+                    .is_some_and(|m| self.pool.sym_str(m.name) == "Tuple"),
+                _ => false,
+            },
+            "is_record" => matches!(view, TermData::Record(_)),
+            "is_struct" => matches!(view, TermData::Nominal { decl, .. } if self
+                .decls
+                .meta(decl)
+                .is_some_and(|m| matches!(m.kind, DeclKind::Struct | DeclKind::SyntheticStruct))),
+            "is_enum" => matches!(view, TermData::Nominal { decl, .. } if self
+                .decls
+                .meta(decl)
+                .is_some_and(|m| m.kind == DeclKind::Enum)),
+            "is_union" => matches!(view, TermData::Nominal { decl, .. } if self
+                .decls
+                .meta(decl)
+                .is_some_and(|m| m.kind == DeclKind::Union)),
+            "is_newtype" => matches!(view, TermData::Nominal { decl, .. } if self
+                .decls
+                .meta(decl)
+                .is_some_and(|m| m.kind == DeclKind::Newtype)),
+            "is_nominal" => matches!(view, TermData::Nominal { .. }),
+            "is_dyn" => matches!(view, TermData::TraitObject { .. }),
+            "is_trait" => matches!(view, TermData::Nominal { decl, .. } if self
+                .decls
+                .meta(decl)
+                .is_some_and(|m| m.kind == DeclKind::Trait)),
+            "is_primitive" => matches!(view, TermData::Primitive(_)),
+            "is_integer" => matches!(
+                view,
+                TermData::Primitive(
+                    Primitive::I8
+                        | Primitive::I16
+                        | Primitive::I32
+                        | Primitive::I64
+                        | Primitive::I128
+                        | Primitive::Isize
+                        | Primitive::U8
+                        | Primitive::U16
+                        | Primitive::U32
+                        | Primitive::U64
+                        | Primitive::U128
+                        | Primitive::Usize
+                        | Primitive::Integer
+                )
+            ),
+            "is_signed_integer" => matches!(
+                view,
+                TermData::Primitive(
+                    Primitive::I8
+                        | Primitive::I16
+                        | Primitive::I32
+                        | Primitive::I64
+                        | Primitive::I128
+                        | Primitive::Isize
+                )
+            ),
+            "is_unsigned_integer" => matches!(
+                view,
+                TermData::Primitive(
+                    Primitive::U8
+                        | Primitive::U16
+                        | Primitive::U32
+                        | Primitive::U64
+                        | Primitive::U128
+                        | Primitive::Usize
+                )
+            ),
+            "is_float" => matches!(
+                view,
+                TermData::Primitive(
+                    Primitive::F16
+                        | Primitive::Bf16
+                        | Primitive::F32
+                        | Primitive::F64
+                        | Primitive::Float
+                )
+            ),
+            "is_bool" => matches!(view, TermData::Primitive(Primitive::Bool)),
+            "is_char" => matches!(view, TermData::Primitive(Primitive::Char)),
+            "is_str" => matches!(view, TermData::Primitive(Primitive::Str)),
+            "is_bitvec" => matches!(view, TermData::Primitive(Primitive::BitVec(_))),
+            "is_void" => matches!(view, TermData::Primitive(Primitive::Void)),
+            "is_unit" => matches!(view, TermData::Primitive(Primitive::Unit)),
+            "is_never" => matches!(view, TermData::Primitive(Primitive::Never)),
+            "is_type" => matches!(view, TermData::Primitive(Primitive::Type)),
+            "is_code_expr" => matches!(view, TermData::CodeExpr { .. }),
+            "is_code_pattern" => matches!(view, TermData::CodePattern { .. }),
+            "is_array" => matches!(view, TermData::Nominal { decl, .. } if self
+                .decls
+                .meta(decl)
+                .is_some_and(|m| self.pool.sym_str(m.name) == "Array")),
+            "is_slice" => matches!(view, TermData::Nominal { decl, .. } if self
+                .decls
+                .meta(decl)
+                .is_some_and(|m| self.pool.sym_str(m.name) == "Slice")),
+            "is_not_sized" => match view {
+                TermData::Primitive(Primitive::Str) | TermData::TraitObject { .. } => true,
+                TermData::Nominal { decl, .. } => self
+                    .decls
+                    .nominals
+                    .get(decl.0)
+                    .is_some_and(|nh| !nh.is_sized),
+                _ => false,
+            },
+            "is_sized" => match view {
+                TermData::Primitive(Primitive::Str) | TermData::TraitObject { .. } => false,
+                TermData::Nominal { decl, .. } => self
+                    .decls
+                    .nominals
+                    .get(decl.0)
+                    .is_none_or(|nh| nh.is_sized),
+                _ => true,
+            },
+            _ => return None,
+        };
+        Some(res)
+    }
+
     /// Look up a cached `COMPTIME_PRED` evaluation for `(impl_decl, pred_expr, subst)`.
     pub fn lookup_comptime_pred(
         &self,
@@ -1769,6 +1927,26 @@ impl Fcu {
                             break;
                         }
                         wi += 3;
+                    }
+                    8 if wi + 3 < words.len() => {
+                        // TYPE_PRED: [8, pred_sym_id, subject_term_id, expected_bool]
+                        let pred_sym = semantic_pool::SymId(words[wi + 1]);
+                        let raw_subj = TermId(words[wi + 2]);
+                        let want = words[wi + 3] != 0;
+                        let subj_b = resolve_env_binding(
+                            &self.pool,
+                            EnvBinding::InEnv(raw_subj, &subst_slice),
+                        );
+                        let pred_name = self.pool.sym_str(pred_sym);
+                        let pred_ok = match self.eval_builtin_type_predicate(pred_name, subj_b.term()) {
+                            Some(actual) => actual == want,
+                            None => false,
+                        };
+                        if !pred_ok {
+                            constraints_ok = false;
+                            break;
+                        }
+                        wi += 4;
                     }
                     _ => {
                         constraints_ok = false;

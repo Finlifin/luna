@@ -854,6 +854,15 @@ fn remap_clause_item(
             expr: sub(*expr),
             expected: *expected,
         },
+        ClauseItem::TypePred {
+            pred,
+            subject,
+            expected,
+        } => ClauseItem::TypePred {
+            pred: *pred,
+            subject: sub(*subject),
+            expected: *expected,
+        },
     }
 }
 

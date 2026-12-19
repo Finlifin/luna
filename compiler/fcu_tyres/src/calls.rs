@@ -979,7 +979,9 @@ fn infer_call_inner<'bump, E: UnitExecutor>(
                         sup: u_inf,
                     });
                 }
-                ClauseItem::TypeNeq { .. } | ClauseItem::ComptimePred { .. } => {}
+                ClauseItem::TypeNeq { .. }
+                | ClauseItem::ComptimePred { .. }
+                | ClauseItem::TypePred { .. } => {}
             }
         }
 

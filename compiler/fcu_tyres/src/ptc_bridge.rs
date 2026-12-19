@@ -60,6 +60,17 @@ pub trait PtcOracle {
         args: &[TermId],
         budget: &mut Budget,
     ) -> PtcDecision;
+
+    /// Prove `[not] Type.predicates.<pred>(subject)` from PTC premises.
+    fn prove_type_pred(
+        &mut self,
+        _subject: TermId,
+        _pred: &str,
+        _expected: bool,
+        _budget: &mut Budget,
+    ) -> PtcDecision {
+        PtcDecision::Unknown
+    }
 }
 
 /// Zero-cost no-op PTC oracle for purely syntactic/structural queries (no lexical premises).
@@ -194,5 +205,54 @@ impl<W: PtcQueryWorld + ?Sized> PtcOracle for FcuPtcAdapter<'_, W> {
         self.stack
             .prove_trait_bound(self.world, subject, interface, args_slice, pb)
             .into()
+    }
+
+    fn prove_type_pred(
+        &mut self,
+        subject: TermId,
+        pred: &str,
+        expected: bool,
+        budget: &mut Budget,
+    ) -> PtcDecision {
+        if budget.charge(1).is_err() {
+            return PtcDecision::BudgetExhausted;
+        }
+        let pb = Self::to_ptc_budget(budget);
+        let atom = match pred {
+            "is_not_sized" => Some(Formula::not_sized(subject)),
+            _ => fcu::decl_table::type_kind_query(pred).map(|q| {
+                use body_ir::TypeKindQuery as Q;
+                use fcu_ptc::TypeKind;
+                use semantic_pool::NominalKind;
+                let tk = match q {
+                    Q::Boolean => TypeKind::Boolean,
+                    Q::Char => TypeKind::Char,
+                    Q::Symbol => TypeKind::Symbol,
+                    Q::Integer => TypeKind::Integer,
+                    Q::SignedInteger => TypeKind::SignedInteger,
+                    Q::UnsignedInteger => TypeKind::UnsignedInteger,
+                    Q::FloatingPoint => TypeKind::FloatingPoint,
+                    Q::Record => TypeKind::Record,
+                    Q::Module => TypeKind::Module,
+                    Q::Tuple => TypeKind::Tuple,
+                    Q::Pointer => TypeKind::Pointer,
+                    Q::Function => TypeKind::Function,
+                    Q::Union => TypeKind::Union,
+                    Q::NominalStruct => TypeKind::Nominal(NominalKind::Struct),
+                    Q::NominalEnum => TypeKind::Nominal(NominalKind::Enum),
+                    Q::NominalNewtype => TypeKind::Nominal(NominalKind::Newtype),
+                };
+                Formula::has_kind(subject, tk)
+            }),
+        };
+        let Some(atom) = atom else {
+            return PtcDecision::Unknown;
+        };
+        let goal = if expected {
+            atom
+        } else {
+            Formula::Not(Box::new(atom))
+        };
+        self.stack.entails(self.world, &goal, pb).into()
     }
 }

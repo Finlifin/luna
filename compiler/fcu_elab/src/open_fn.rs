@@ -282,8 +282,17 @@ pub fn elaborate_open_instance(
             .and_then(|m| m.parent.get())
             .and_then(|p| elab.pt.fcu.decls.meta(p))
             .is_some_and(|pm| pm.kind == fcu::DeclKind::CodeGenerator);
-    let self_offset = usize::from(parent_is_deriver);
-    if parent_is_deriver {
+    let parent_is_trait = parent_item
+        .is_some_and(|pi| matches!(pi.kind, OwnedItemKind::Trait(_)))
+        || meta
+            .and_then(|m| m.parent.get())
+            .and_then(|p| elab.pt.fcu.decls.meta(p))
+            .is_some_and(|pm| pm.kind == fcu::DeclKind::Trait);
+    let trait_has_prepended_self = parent_is_trait
+        && decl_inputs.len() > parent_clauses.len() + fn_sig.clause_params.len();
+    let has_prepended_self = parent_is_deriver || trait_has_prepended_self;
+    let self_offset = usize::from(has_prepended_self);
+    if has_prepended_self {
         let self_term = decl_inputs.first().copied().unwrap_or(TermId::ANY_TYPE);
         let self_sym = elab.intern_sym("Self");
         elab.clause_scope

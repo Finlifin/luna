@@ -1897,6 +1897,19 @@ fn format_clause_item(fcu: &Fcu, item: &ClauseItem) -> String {
                 format!("not ({})", format_term(fcu, *expr))
             }
         }
+        ClauseItem::TypePred {
+            pred,
+            subject,
+            expected,
+        } => {
+            let p = fcu.pool.sym_str(*pred);
+            let s = format_term(fcu, *subject);
+            if *expected {
+                format!("Type.predicates.{p}({s})")
+            } else {
+                format!("not Type.predicates.{p}({s})")
+            }
+        }
     }
 }
 

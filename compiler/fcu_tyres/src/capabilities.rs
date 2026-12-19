@@ -665,6 +665,41 @@ pub fn discharge_clauses<E: UnitExecutor>(
                     }
                 }
             }
+            ClauseItem::TypePred {
+                pred,
+                subject,
+                expected,
+            } => {
+                let raw_s = if core_args.is_empty() {
+                    *subject
+                } else {
+                    subst_term(&pt.fcu.pool, pt.tid, *subject, 0, &core_args)
+                };
+                let s = normalize(pt, raw_s);
+                let pred_name = pt.fcu.pool.sym_str(*pred);
+                match pt.fcu.eval_builtin_type_predicate(pred_name, s) {
+                    Some(actual) => {
+                        if actual != *expected {
+                            return Err(CapabilityOutcome::Unsatisfied);
+                        }
+                        witnesses.push(CapabilityWitness::PtcProved);
+                    }
+                    None => match ptc.prove_type_pred(s, pred_name, *expected, budget) {
+                        PtcDecision::Valid => witnesses.push(CapabilityWitness::PtcProved),
+                        PtcDecision::BudgetExhausted => {
+                            return Err(CapabilityOutcome::BudgetExhausted);
+                        }
+                        PtcDecision::Refuted => return Err(CapabilityOutcome::Unsatisfied),
+                        PtcDecision::Unknown => {
+                            // `not is_error(T)` on a canonical non-error payload type parameter
+                            // inside `impl Trait for !E T` can remain symbolic for generic `T`.
+                            if !(pred_name == "is_error" && !*expected) {
+                                return Err(CapabilityOutcome::Unsatisfied);
+                            }
+                        }
+                    },
+                }
+            }
         }
     }
     Ok(witnesses)

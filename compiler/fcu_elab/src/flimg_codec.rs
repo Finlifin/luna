@@ -44,7 +44,7 @@ use smallvec::SmallVec;
 use crate::ingest::{IngestReport, register_protocol_if_match};
 
 /// Projected allocation reachability is part of the imported view contract.
-pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4A32; // "FCU_FLJ2"
+pub const FLIMG_COMPILER_ABI_HASH: u64 = 0x4643_555F_464C_4A33; // "FCU_FLJ3"
 
 /// Reserved `local_decl` key inside `SectionId::BodyIndexAndIr` carrying the package's
 /// full semantic metadata table (`FSM8`), lazily BLAKE3-verified by `MappedFlimg::body_ir_bytes`.
@@ -1805,6 +1805,17 @@ impl BlobWriter {
                     self.put_u32(enc.encode_term(expr, 0));
                     self.put_u8(u8::from(expected));
                 }
+                ClauseItem::TypePred {
+                    pred,
+                    subject,
+                    expected,
+                } => {
+                    self.put_u8(8);
+                    let pred_str = enc.fcu.pool.sym_str(pred).to_string();
+                    self.put_u32(enc.builder.intern_string(&pred_str));
+                    self.put_u32(enc.encode_term(subject, 0));
+                    self.put_u8(u8::from(expected));
+                }
             }
         }
     }
@@ -1935,6 +1946,12 @@ impl<'a> BlobReader<'a> {
                     let expected = self.get_u8()? != 0;
                     out.push(RawClause::ComptimePred(expr, expected));
                 }
+                8 => {
+                    let pred_str_idx = self.get_u32()?;
+                    let subject = self.get_u32()?;
+                    let expected = self.get_u8()? != 0;
+                    out.push(RawClause::TypePred(pred_str_idx, subject, expected));
+                }
                 _ => return Err(FlimgError::CorruptSection("FSM1 invalid clause tag")),
             }
         }
@@ -1966,6 +1983,7 @@ enum RawClause {
         args: Vec<u32>,
     },
     ComptimePred(u32, bool),
+    TypePred(u32, u32, bool),
 }
 
 enum RawNormalParams {
@@ -2528,7 +2546,9 @@ fn materialize_params(
 fn materialize_clauses(
     raw: &[RawClause],
     flimg: &MappedFlimg,
+    str_pool: fcu::FlimgStringPool<'_>,
     pool: &SemanticPool,
+    sym_cache: &mut [OptSymId],
     terms: &[TermId],
 ) -> ExtraSlice {
     if raw.is_empty() {
@@ -2601,6 +2621,16 @@ fn materialize_clauses(
                     .unwrap_or(TermId::ANY_TYPE),
                 expected: *expected,
             }),
+            RawClause::TypePred(pred_str_idx, subject, expected) => {
+                items.push(ClauseItem::TypePred {
+                    pred: intern_flimg_str(str_pool, pool, sym_cache, *pred_str_idx),
+                    subject: terms
+                        .get(*subject as usize)
+                        .copied()
+                        .unwrap_or(TermId::ANY_TYPE),
+                    expected: *expected,
+                })
+            }
         }
     }
     encode_clauses(pool, ThreadId::MAIN, &items)
@@ -3419,12 +3449,25 @@ pub fn mount_upstream_flimg(
                         materialize_params(ps, str_pool, &fcu.pool, &term_table, &mut sym_cache)
                     }
                 };
-                let capabilities =
-                    materialize_clauses(&se.capabilities, &flimg, &fcu.pool, &term_table);
+                let capabilities = materialize_clauses(
+                    &se.capabilities,
+                    &flimg,
+                    str_pool,
+                    &fcu.pool,
+                    &mut sym_cache,
+                    &term_table,
+                );
                 let requirements = if se.requirements == se.capabilities {
                     capabilities
                 } else {
-                    materialize_clauses(&se.requirements, &flimg, &fcu.pool, &term_table)
+                    materialize_clauses(
+                        &se.requirements,
+                        &flimg,
+                        str_pool,
+                        &fcu.pool,
+                        &mut sym_cache,
+                        &term_table,
+                    )
                 };
                 DeclSigData {
                     sig: sig_term,
@@ -3752,7 +3795,9 @@ pub fn mount_upstream_flimg(
                         super_capabilities: materialize_clauses(
                             &tr.super_capabilities,
                             &flimg,
+                            str_pool,
                             &fcu.pool,
+                            &mut sym_cache,
                             &term_table,
                         ),
                     },
@@ -3803,7 +3848,14 @@ pub fn mount_upstream_flimg(
                         &term_table,
                         &mut sym_cache,
                     ),
-                    clauses: materialize_clauses(&imp.clauses, &flimg, &fcu.pool, &term_table),
+                    clauses: materialize_clauses(
+                        &imp.clauses,
+                        &flimg,
+                        str_pool,
+                        &fcu.pool,
+                        &mut sym_cache,
+                        &term_table,
+                    ),
                     phase,
                     named_impl,
                     assoc_recipes: encode_decl_slice(&fcu.pool, ThreadId::MAIN, &assoc_vec),

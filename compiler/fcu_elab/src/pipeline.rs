@@ -1417,6 +1417,15 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
                                         expected,
                                     })
                                 }
+                                fcu_tyres::ClauseItem::TypePred {
+                                    pred,
+                                    subject,
+                                    expected,
+                                } => Some(fcu_tyres::ClauseItem::TypePred {
+                                    pred,
+                                    subject: subst_t(subject),
+                                    expected,
+                                }),
                             })
                             .collect::<smallvec::SmallVec<[fcu_tyres::ClauseItem; 4]>>()
                     };

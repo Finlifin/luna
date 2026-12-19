@@ -1924,3 +1924,152 @@ pub fn main() -> i32 {
         "Issue 0408 pub fn calling closure twice without requires repeatable must emit E7401, got:\n{diag}"
     );
 }
+
+#[test]
+fn issue_0395_0396_0397_0398_0405_trait_self_assoc_derive_and_type_pred() {
+    let dir = TempDir::new("luna_issue_0395_0405");
+    let sysroot = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let fresh_cache = dir.join("cache");
+
+    // 1. Issue 0395: `Tuple<Self, Self>` in trait method return type substitutes `Self -> T`.
+    let src_0395 = r#"use builtin.Tuple;
+trait Split {
+    fn split(self) -> Tuple<Self, Self>;
+}
+fn pair(x: T) -> Tuple<T, T> where T :- Split {
+    x.as(Split).split()
+}
+"#;
+    let p_0395 = dir.join("ok_0395.fl");
+    fs::write(&p_0395, src_0395).unwrap();
+    let rep = check_path_fcu(&p_0395, &sysroot, &fresh_cache, 1).expect("0395");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0395 Tuple<Self, Self> must substitute Self, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    // 2. Issue 0396: default trait method `Wrapper<Self> { item: self }` specializes `Self -> Item`.
+    let src_0396 = r#"struct Wrapper where T { item: T }
+trait Wrap {
+    fn wrap(self) -> Wrapper<Self> {
+        Wrapper<Self> { item: self }
+    }
+}
+struct Item { id: i32 }
+impl Wrap for Item {}
+pub fn main() -> i32 {
+    let item = Item { id: 42i32 }
+    let wrapper = item.as(Wrap).wrap();
+    wrapper.item.id
+}
+"#;
+    let p_0396 = dir.join("ok_0396.fl");
+    fs::write(&p_0396, src_0396).unwrap();
+    let rep = check_path_fcu(&p_0396, &sysroot, &fresh_cache, 1).expect("0396");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0396 default trait method Self constructor must pass, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    // 3. Issue 0397: named pure comptime fn assigned to `assoc Out = Width;` reduces cleanly.
+    let src_0397 = r#"pure comptime fn Width(w: Integer) -> Type {
+    if w <= 8 { u8 } else { u16 }
+}
+trait Sized {
+    assoc Out: pure comptime fn(w: Integer) -> Type = Width;
+    fn make() -> Out(W) where W: Integer;
+}
+impl Sized for u32 {
+    assoc Out: pure comptime fn(w: Integer) -> Type = Width;
+    fn make() -> Out(W) where W: Integer {
+        inline when {
+            W <= 8 => 1u8,
+            else => 2u16,
+        }
+    }
+}
+fn small() -> u8 {
+    u32.as(Sized).make<6>()
+}
+"#;
+    let p_0397 = dir.join("ok_0397.fl");
+    fs::write(&p_0397, src_0397).unwrap();
+    let rep = check_path_fcu(&p_0397, &sysroot, &fresh_cache, 1).expect("0397");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0397 named assoc comptime fn must pass, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    // 4. Issue 0398: `derive fn` with `const width = Width(Self)` using `Type.size_of(T)` in bit slice.
+    let src_0398 = r#"pub pure comptime fn Width(T: Type) -> Integer {
+    if Type.size_of(T) == 1usize { 8 } else { 32 }
+}
+trait Narrow {
+    fn narrow(n: u32) -> Self;
+}
+^attrs.derivation.default
+pub derive fn narrow_by_width for Narrow {
+    fn narrow(n: u32) -> Self {
+        const width: Integer = Width(Self);
+        n'bitvec[0..width].as(Self)
+    }
+}
+derive Narrow for u8;
+pub fn check_call() -> u8 {
+    u8.as(Narrow).narrow(511u32)
+}
+"#;
+    let p_0398 = dir.join("ok_0398.fl");
+    fs::write(&p_0398, src_0398).unwrap();
+    let rep = check_path_fcu(&p_0398, &sysroot, &fresh_cache, 1).expect("0398");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0398 derived bitvec slice width must pass, got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+
+    // 5. Issue 0405: `requires Type.predicates.is_function(F)` rejects struct `Item` (cold & warm)
+    //    and accepts a real function value!
+    let bad_0405 = r#"trait Callable {}
+impl Callable for F where F, requires Type.predicates.is_function(F) {}
+struct Item { value: i32 }
+fn accept(x: T) where T :- Callable {}
+pub fn main() -> i32 {
+    accept(Item { value: 7i32 });
+    0i32
+}
+"#;
+    let p_bad_0405 = dir.join("bad_0405.fl");
+    fs::write(&p_bad_0405, bad_0405).unwrap();
+    let rep = check_path_fcu(&p_bad_0405, &sysroot, &fresh_cache, 1).expect("0405 bad");
+    assert!(
+        rep.error_count > 0,
+        "Issue 0405 must reject Item for Callable impl requiring is_function(F), got 0 errors"
+    );
+
+    let ok_0405 = r#"trait Callable {}
+impl Callable for F where F, requires Type.predicates.is_function(F) {}
+fn accept(x: T) where T :- Callable {}
+fn sample(v: i32) -> i32 { v }
+pub fn main() -> i32 {
+    accept(sample);
+    0i32
+}
+"#;
+    let p_ok_0405 = dir.join("ok_0405.fl");
+    fs::write(&p_ok_0405, ok_0405).unwrap();
+    let rep = check_path_fcu(&p_ok_0405, &sysroot, &fresh_cache, 1).expect("0405 ok");
+    assert_eq!(
+        rep.error_count,
+        0,
+        "Issue 0405 must accept real function for Callable impl requiring is_function(F), got:\n{}",
+        rep.diagnostics.join("\n")
+    );
+}

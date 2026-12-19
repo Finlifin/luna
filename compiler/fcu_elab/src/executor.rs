@@ -1677,6 +1677,39 @@ impl FcuElabExecutor {
                             fcu_ptc::Formula::has_trait(s, trait_id, args_slice),
                         )));
                     }
+                    fcu_tyres::ClauseItem::TypePred {
+                        pred,
+                        subject,
+                        expected,
+                    } => {
+                        let s = if cap_rigids.is_empty() {
+                            subject
+                        } else {
+                            semantic_pool::subst_term(
+                                elab.pool(),
+                                elab.tid(),
+                                subject,
+                                0,
+                                &cap_rigids,
+                            )
+                        };
+                        let pname = elab.pool().sym_str(pred);
+                        if let Some(kind) = crate::ptc_bridge::predicate_name_to_type_kind(pname) {
+                            let base = fcu_ptc::Formula::has_kind(s, kind);
+                            elab.ptc.assume(if expected {
+                                base
+                            } else {
+                                fcu_ptc::Formula::Not(Box::new(base))
+                            });
+                        } else if pname == "is_not_sized" {
+                            let base = fcu_ptc::Formula::not_sized(s);
+                            elab.ptc.assume(if expected {
+                                base
+                            } else {
+                                fcu_ptc::Formula::Not(Box::new(base))
+                            });
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -2037,6 +2070,41 @@ impl FcuElabExecutor {
                             elab.ptc.assume(fcu_ptc::Formula::Not(Box::new(
                                 fcu_ptc::Formula::has_trait(s, ct, args_slice),
                             )));
+                        }
+                        fcu_tyres::ClauseItem::TypePred {
+                            pred,
+                            subject,
+                            expected,
+                        } => {
+                            let s = if rigid_terms.is_empty() {
+                                subject
+                            } else {
+                                semantic_pool::subst_term(
+                                    elab.pool(),
+                                    elab.tid(),
+                                    subject,
+                                    0,
+                                    &rigid_terms,
+                                )
+                            };
+                            let pname = elab.pool().sym_str(pred);
+                            if let Some(kind) =
+                                crate::ptc_bridge::predicate_name_to_type_kind(pname)
+                            {
+                                let base = fcu_ptc::Formula::has_kind(s, kind);
+                                elab.ptc.assume(if expected {
+                                    base
+                                } else {
+                                    fcu_ptc::Formula::Not(Box::new(base))
+                                });
+                            } else if pname == "is_not_sized" {
+                                let base = fcu_ptc::Formula::not_sized(s);
+                                elab.ptc.assume(if expected {
+                                    base
+                                } else {
+                                    fcu_ptc::Formula::Not(Box::new(base))
+                                });
+                            }
                         }
                         _ => {}
                     }
