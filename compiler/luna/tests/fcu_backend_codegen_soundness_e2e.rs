@@ -551,6 +551,76 @@ pub fn main() -> i32 {
 }
 
 #[test]
+fn issue_0185_borrowed_field_null_comparison_drops_exactly_once() {
+    let src = r#"
+static DROPS: i32 = 0i32;
+
+struct Track { id: i32 }
+impl Drop for Track {
+    fn drop(*self) {
+        unsafe { DROPS = DROPS + 1i32; }
+    }
+}
+
+struct Holder {
+    opt: ?Track,
+}
+
+^attrs.compilation.inline_never
+fn check_holder_ptr() -> i32 {
+    let h = Holder { opt: Track { id: 1i32 } };
+    var during = -1i32;
+    unsafe {
+        let p = h.opt.ref;
+        if p.* == null {
+            return 99i32;
+        } else {
+            during = DROPS;
+        }
+    }
+    during
+}
+
+^attrs.compilation.inline_never
+fn check_holder_field() -> i32 {
+    let h = Holder { opt: Track { id: 2i32 } };
+    var during = -1i32;
+    if h.opt == null {
+        return 98i32;
+    } else {
+        during = unsafe { DROPS };
+    }
+    during
+}
+
+pub fn main() -> i32 {
+    let d1 = check_holder_ptr();
+    let a1 = unsafe { DROPS };
+    if d1 != 0i32 or a1 != 1i32 {
+        return d1 * 10i32 + a1 + 100i32;
+    }
+    unsafe { DROPS = 0i32; }
+    let d2 = check_holder_field();
+    let a2 = unsafe { DROPS };
+    if d2 == 0i32 and a2 <= 1i32 {
+        return 42i32;
+    }
+    d2 * 10i32 + a2
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run("issue_0185_borrowed_field_cmp", src, opt);
+        assert_eq!(
+            out.status.code(),
+            Some(42),
+            "issue_0185 borrowed field comparison drop failed at {opt:?}: status={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
 fn issue_0218_construct_struct_rejects_arity_and_field_type_mismatches() {
     let src_transmute = r#"
 struct PtrU64 { p: *u64 }
@@ -611,5 +681,32 @@ pub fn main() -> i32 {
     assert!(
         res2.is_err(),
         "construct_struct must reject wrong field arity ()"
+    );
+
+    let src_non_nominal = r#"
+pub fn main() -> i32 {
+    let bad: i32 = meta.structs.construct_struct(i32, (1i32,));
+    bad
+}
+"#;
+    let case3 = TempCase::new("issue_0218_non_nominal");
+    let entry3 = case3.write("main.fl", src_non_nominal);
+    let exe3 = case3.root.join("prog");
+    let res3 = build_path_fcu(
+        &entry3,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        &exe3,
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O0,
+            lto_mode: LtoMode::None,
+            jobs: 2,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        },
+    );
+    assert!(
+        res3.is_err(),
+        "construct_struct must reject non-nominal primitive target i32"
     );
 }

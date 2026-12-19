@@ -6311,6 +6311,11 @@ impl<'a> UnitLowerer<'a> {
                                     ty,
                                     span,
                                 ));
+                            } else {
+                                return Err(self.emit_lower_error(
+                                    span,
+                                    "construct_struct target must be a nominal struct type",
+                                ));
                             }
                         }
                     } else if bname == "construct_enum" {
@@ -6318,13 +6323,20 @@ impl<'a> UnitLowerer<'a> {
                         if let (Some(_e_e), Some(v_e), Some(fields_e)) =
                             (inp_it.next(), inp_it.next(), inp_it.next())
                         {
-                            let v_idx = self
+                            let Some(v_idx) = self
                                 .extract_comptime_arg_term(v_e)
                                 .and_then(|t| match self.fcu.pool.view(t) {
-                                    TermData::ValInt(bi) => bi.to_u64().map(|x| x as u32),
+                                    TermData::ValInt(bi) => {
+                                        bi.to_u64().and_then(|x| u32::try_from(x).ok())
+                                    }
                                     _ => None,
                                 })
-                                .unwrap_or(0);
+                            else {
+                                return Err(self.emit_lower_error(
+                                    span,
+                                    "construct_enum variant index must be a non-negative comptime integer",
+                                ));
+                            };
                             let fields_v = self.lower_expr(fields_e)?;
                             if let TermData::Nominal { decl, args } = self.fcu.pool.view(ty.core) {
                                 let Some(hdr) = self.fcu.decls.nominals.get(decl.0) else {
@@ -6389,6 +6401,11 @@ impl<'a> UnitLowerer<'a> {
                                     pack2(decl.0, extra_idx),
                                     ty,
                                     span,
+                                ));
+                            } else {
+                                return Err(self.emit_lower_error(
+                                    span,
+                                    "construct_enum target must be a nominal enum type",
                                 ));
                             }
                         }
@@ -10125,10 +10142,9 @@ impl<'a> UnitLowerer<'a> {
         val_iir: IirId,
         span: SourceRange,
     ) -> (IirId, Option<(LocalIdx, TypeRef, IirId)>) {
-        if matches!(
-            self.body.expr_view(expr_id),
-            ExprView::Local(_) | ExprView::OptionalAbsent
-        ) {
+        if !is_rvalue_temp_body_expr(self.body, expr_id)
+            || matches!(self.body.expr_view(expr_id), ExprView::OptionalAbsent)
+        {
             return (val_iir, None);
         }
         let v_ty = self.unit.tys[val_iir.index()];

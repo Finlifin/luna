@@ -3729,4 +3729,177 @@ mod capturing_tests {
             "verify_iir_unit must reject unhandled EffectRequest inside LetPattern PatView::Guard: {res2:?}"
         );
     }
+
+    #[test]
+    fn issue_0185_lower_cmp_hoists_only_rvalue_temps() {
+        use crate::unit::IirOp;
+        use fcu::{ExtraSlice, NominalHeaderData};
+        use semantic_pool::PackedMode;
+
+        let fcu = Fcu::new(1);
+        let tid = ThreadId::MAIN;
+        let cont_ty = fcu
+            .pool
+            .intern_term(tid, &TermKey::Primitive(Primitive::Continuation));
+        let opt_cont_ty = fcu.pool.intern_term(tid, &TermKey::Optional(cont_ty));
+        let ptr_opt_ty = fcu.pool.intern_term(tid, &TermKey::Pointer(opt_cont_ty));
+        let holder_decl = reg_decl(&fcu, "Holder", DeclKind::Struct);
+        let field_sym = fcu.pool.intern_sym(tid, "opt");
+        let fields_slice = fcu.pool.alloc_extra(tid, &[field_sym.0, opt_cont_ty.0]);
+        fcu.decls.nominals.publish(
+            holder_decl.0,
+            NominalHeaderData {
+                kind: DeclKind::Struct,
+                packed_mode: PackedMode::None as u8,
+                is_sized: true,
+                is_comptime_only: false,
+                align_override: 0,
+                type_params: ExtraSlice::EMPTY,
+                fields: fields_slice,
+                variants: ExtraSlice::EMPTY,
+                nf_result_ty: fcu::OptTermId::NONE,
+            },
+        );
+        let holder_ty = fcu.pool.intern_term(
+            tid,
+            &TermKey::Nominal {
+                decl: holder_decl,
+                args: &[],
+            },
+        );
+
+        let fn_decl = reg_decl(&fcu, "cmp_test", DeclKind::Function);
+        let sum = summary_with_flags(&fcu, VerifyFlags(VerifyFlags::AFFINE_ONCE_VERIFIED));
+        let mut pt = fcu.per_thread(tid);
+
+        // 1. Borrowed field projection `h.opt == null` must NOT hoist or emit CleanupScope.
+        {
+            let mut b = BodyIrBuilder::new(
+                AnalUnitId::ZERO,
+                fn_decl,
+                FunctionPhase::Runtime,
+                BodySafety::Safe,
+                BodyBoundary::Public,
+                sp(0, 10),
+            );
+            let h_loc = b.push_local(LocalMeta::new(
+                TypeRef::from_closed(holder_ty),
+                OptSymId::NONE,
+                LocalFlags::PARAM,
+                0,
+            ));
+            let h_e = b.emit_local(h_loc, TypeRef::from_closed(holder_ty), sp(0, 1));
+            let f_e = b.emit_field(
+                h_e,
+                OptDeclId::some(holder_decl),
+                0,
+                TypeRef::from_closed(opt_cont_ty),
+                sp(0, 2),
+            );
+            let null_e = b.emit_optional_absent(TypeRef::from_closed(opt_cont_ty), sp(3, 7));
+            let eq_e = b.emit_binary(
+                body_ir::RawOp::SCALAR_EQ,
+                f_e,
+                null_e,
+                TypeRef::from_closed(TermId::BOOL),
+                sp(0, 7),
+            );
+            let body_ir = b.finish(eq_e);
+            let unit =
+                lower_mono_unit(&mut pt, MonoKey::monomorphic(fn_decl), body_ir.as_ref(), &sum)
+                    .expect("lower borrowed field cmp");
+            let cleanup_count = unit
+                .ops
+                .iter()
+                .filter(|op| **op == IirOp::CleanupScope.raw())
+                .count();
+            assert_eq!(
+                cleanup_count, 0,
+                "borrowed field comparison h.opt == null must not emit synthetic CleanupScope"
+            );
+        }
+
+        // 2. Borrowed pointer read `p.* == null` must NOT hoist or emit CleanupScope.
+        {
+            let mut b = BodyIrBuilder::new(
+                AnalUnitId::ZERO,
+                fn_decl,
+                FunctionPhase::Runtime,
+                BodySafety::Unsafe,
+                BodyBoundary::Public,
+                sp(0, 10),
+            );
+            let p_loc = b.push_local(LocalMeta::new(
+                TypeRef::from_closed(ptr_opt_ty),
+                OptSymId::NONE,
+                LocalFlags::PARAM,
+                0,
+            ));
+            let p_e = b.emit_local(p_loc, TypeRef::from_closed(ptr_opt_ty), sp(0, 1));
+            let read_e = b.emit_read_ptr(p_e, TypeRef::from_closed(opt_cont_ty), sp(0, 3));
+            let null_e = b.emit_optional_absent(TypeRef::from_closed(opt_cont_ty), sp(4, 8));
+            let eq_e = b.emit_binary(
+                body_ir::RawOp::SCALAR_EQ,
+                read_e,
+                null_e,
+                TypeRef::from_closed(TermId::BOOL),
+                sp(0, 8),
+            );
+            let body_ir = b.finish(eq_e);
+            let unit =
+                lower_mono_unit(&mut pt, MonoKey::monomorphic(fn_decl), body_ir.as_ref(), &sum)
+                    .expect("lower ptr read cmp");
+            let cleanup_count = unit
+                .ops
+                .iter()
+                .filter(|op| **op == IirOp::CleanupScope.raw())
+                .count();
+            assert_eq!(
+                cleanup_count, 0,
+                "borrowed pointer read comparison p.* == null must not emit synthetic CleanupScope"
+            );
+        }
+
+        // 3. Owned rvalue temporary `OptionalPresent(c) == null` MUST emit 1 synthetic CleanupScope.
+        {
+            let mut b = BodyIrBuilder::new(
+                AnalUnitId::ZERO,
+                fn_decl,
+                FunctionPhase::Runtime,
+                BodySafety::Safe,
+                BodyBoundary::Public,
+                sp(0, 10),
+            );
+            let c_loc = b.push_local(LocalMeta::new(
+                TypeRef::from_closed(cont_ty),
+                OptSymId::NONE,
+                LocalFlags::PARAM,
+                0,
+            ));
+            let c_e = b.emit_local(c_loc, TypeRef::from_closed(cont_ty), sp(0, 1));
+            let opt_e =
+                b.emit_optional_present(c_e, TypeRef::from_closed(opt_cont_ty), sp(0, 2));
+            let null_e = b.emit_optional_absent(TypeRef::from_closed(opt_cont_ty), sp(3, 7));
+            let eq_e = b.emit_binary(
+                body_ir::RawOp::SCALAR_EQ,
+                opt_e,
+                null_e,
+                TypeRef::from_closed(TermId::BOOL),
+                sp(0, 7),
+            );
+            let body_ir = b.finish(eq_e);
+            let unit =
+                lower_mono_unit(&mut pt, MonoKey::monomorphic(fn_decl), body_ir.as_ref(), &sum)
+                    .expect("lower rvalue temp cmp");
+            let cleanup_count = unit
+                .ops
+                .iter()
+                .filter(|op| **op == IirOp::CleanupScope.raw())
+                .count();
+            assert_eq!(
+                cleanup_count, 1,
+                "owned rvalue temporary comparison must emit 1 synthetic CleanupScope"
+            );
+        }
+    }
 }
