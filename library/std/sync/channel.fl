@@ -1,3 +1,4 @@
+use builtin.CloneValue;
 use builtin.fmt.{ByteWriter, Debug}
 use builtin.mem.drop as retire_value;
 use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc}
@@ -1390,7 +1391,7 @@ where
 impl BroadcastReceiver<T, .A = A, .allocator = alloc>
 where
     T: Type,
-    requires T :- Send + Clone,
+    requires T :- Send + CloneValue,
     A: Type,
     requires A :- Allocator + Sync,
     quote alloc: lift *A,
@@ -1420,24 +1421,13 @@ where
             null => 0,
         }
         let slot_addr = slot_addr_at<BroadcastSlot<T>>(st.buf_addr.*, idx);
-        let slot = unsafe { builtin.mem.raw_read(BroadcastSlot<T>, slot_addr) }
+
+        -- Clone while the ring slot is protected by the guard. A value
+        -- delivered to the receiver must survive reuse of this slot.
+        let slot = unsafe { builtin.mem.raw_ptr(BroadcastSlot<T>, slot_addr) }
         let cloned_opt = slot.value match {
-            v? => {
-                let slot_val = v;
-                let copy = T.as(Clone).clone(slot_val.ref);
-                let restored = BroadcastSlot<T> { seq: slot.seq, value: slot_val }
-                unsafe {
-                    builtin.mem.raw_write(slot_addr, restored);
-                }
-                copy
-            },
-            null => {
-                let restored = BroadcastSlot<T> { seq: slot.seq, value: null }
-                unsafe {
-                    builtin.mem.raw_write(slot_addr, restored);
-                }
-                return error TryRecvErr.Empty;
-            },
+            value? => T.as(CloneValue).clone_value(value),
+            null => return error TryRecvErr.Empty,
         }
         if self.cursor.* < 18446744073709551615 {
             let cur_cursor = self.cursor.*;

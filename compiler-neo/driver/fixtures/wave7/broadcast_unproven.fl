@@ -1,0 +1,34 @@
+-- E2237 requires CloneValue when a receive outlives the ring slot.
+use std.sync.{Send, broadcast}
+
+struct Packet {
+    value: i32,
+}
+
+impl Send for Packet {}
+
+impl Clone for Packet {
+    fn clone(*self) -> Self {
+        Packet { value: self.value.* }
+    }
+}
+
+pub fn main() -> i32 {
+    let (tx, one) = broadcast.channel<Packet>(1usize);
+    let two = tx.subscribe();
+    let _ = tx.send(Packet { value: 19i32 });
+    let a = one.try_recv() match {
+        p! => p,
+        error _ => return 1i32,
+    }
+    let b = two.recv() match {
+        p! => p,
+        error _ => return 2i32,
+    }
+    let _ = tx.send(Packet { value: 4i32 });
+    let c = one.recv() match {
+        p! => p,
+        error _ => return 3i32,
+    }
+    a.value + b.value + c.value
+}
