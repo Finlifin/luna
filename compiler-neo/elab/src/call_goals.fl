@@ -202,7 +202,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         source: UnitInput,
         target: ?DeclId,
         args: *Vec<Argument>,
-        delayed: ?TypeRef,
+        delayed: ?calls.ResultHint,
     ) -> !ElabErr void {
         let u = self.unit.*;
         let schedule = u.scheduler;
@@ -224,9 +224,9 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         while true {
             if cursor == args.len() and delayed.is_some() {
-                let context = delayed.unwrap();
-                let result = self.signature_term(sig, 0usize)!;
-                if self.apply_type(result, metas, env).is_none() {
+                let context = delayed.unwrap().expected;
+                let result = delayed.unwrap().operand;
+                if self.apply_type(result.core, metas, result.env).is_none() {
                     -- An unrelated numeric argument must not strip the
                     -- wrapper from a result-only type parameter.
                     var hint = context;
@@ -235,12 +235,12 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         let formal = self.signature_term(sig, 2usize + arg.index)!;
                         let inner =
                             self.operand_type(TypeRef.with_env(formal, env)).ok_or(ElabErr.InvalidType)!;
-                        if inner.core == result {
+                        if inner.core == result.core {
                             hint = self.operand_type(context).ok_or(ElabErr.InvalidType)!;
                             break;
                         }
                     }
-                    self.infer_argument(result, hint, metas, env)!;
+                    self.infer_argument(result.core, hint, metas, result.env)!;
                 }
             }
             break while cursor == args.len() + numbers.len();
@@ -288,9 +288,10 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 if
                     delayed.is_some()
                         and self.kind(a.source) == .null_val
-                        and formal == (self.signature_term(sig, 0usize)!)
+                        and formal == delayed.unwrap().operand.core
                 {
-                    let optional = self.literal_context(delayed).ok_or(ElabErr.InvalidType)!;
+                    let optional =
+                        self.literal_context(delayed.unwrap().expected).ok_or(ElabErr.InvalidType)!;
                     self.infer_argument(formal, optional, metas, env)!;
                     expected = optional;
                 }
@@ -456,6 +457,8 @@ test result_injection_waits_for_argument_types {
             "enum ReadErr { Empty, } fn id(a:T) -> T where T { a } fn run(x:u8) -> !ReadErr u8 { id(x) }",
             "fn id(a:T) -> T where T { a } fn run() -> ?u8 { id(null) }",
             "fn make(a:S) -> T where S,T; fn run() -> ?u8 { make(1) }",
+            "fn id(a:T) -> &a T where T { a } fn run() -> ?u8 { id(null) }",
+            "fn id(a:T) -> &a T where T { a } fn run() -> ?u8 { id(42) }",
         ];
     for i in 0usize..cases.len() {
         var code = 0u16;
@@ -463,7 +466,7 @@ test result_injection_waits_for_argument_types {
             err => std.panic.panic("call {} failed {} {}", i, code, err'tag_name),
         }
         let wrapped = expr_tests.contains(body.ref, luna_body_ir.RawOp.optional_present);
-        std.panic.assert_eq(wrapped, i < 3usize);
+        std.panic.assert_eq(wrapped, i < 3usize or i == 8usize);
         std.panic.assert_eq(expr_tests.contains(body.ref, luna_body_ir.RawOp.error_convert), i == 4usize);
     }
     var code = 0u16;
@@ -484,4 +487,22 @@ test infer_pointer_arguments_through_a_borrowed_method_result {
         "self.value } } fn same(p:*T,q:*T) -> usize where T { 0usize } "
         "fn run(other:*bool) -> usize { var buf = Cell<u32> { value:1u32 }; same(buf.ptr(),other) }";
     std.panic.assert(expr_tests.program(bad, code.ref) matches error _);
+}
+
+test delayed_result_hints_do_not_unify_a_value_with_a_reach_path {
+    var code = 0u16;
+    let defs =
+        "enum OutputErr { Broken, } fn send(x:*u32) -> !OutputErr u32 { x.* } "
+        "fn pass(v:*u32, f:%c fn(*u32) -> R) -> &v R where R, c:Type.vars.Closure { f(v) } ";
+    let run = "fn run(x:*u32) -> !OutputErr u32 { pass(x, |arg| send(arg)) }";
+    let body = expr_tests.program(std.fmt.format("{}{}", defs, run).as_str(), code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, luna_body_ir.RawOp.closure));
+
+    let bad = "fn run(x:*u32) -> !OutputErr bool { pass(x, |arg| send(arg)) }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(std.fmt.format("{}{}", defs, bad).as_str(), code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
 }

@@ -21,6 +21,15 @@ struct TypeCall {
     term: TermId,
 }
 
+-- Numeric and closure goals constrain the carried value. Retain the
+-- original annotated result in the signature for the final call edge.
+struct ResultHint {
+    operand: TypeRef,
+    expected: TypeRef,
+}
+
+derive Clone, Copy for ResultHint;
+
 struct Argument {
     source: HirNodeId,
     index: usize,
@@ -1156,7 +1165,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         -- A MemoryView context requests AsCell adaptation. Its source
         -- type comes from the arguments and generic substitutions.
-        var delayed: ?TypeRef = null;
+        var delayed: ?ResultHint = null;
         let adapt = want == ty(TermId.ty_memory_view) and self.in_spec_context();
         if
             not adapt
@@ -1189,7 +1198,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 -- An argument may determine the payload before the caller
                 -- injects it, or it may already carry the entire wrapper.
                 if shape matches .bound or .bound_large {
-                    delayed = expected;
+                    delayed = ResultHint { operand: output, expected: expected }
                 } else if self.apply_type(output.core, metas, env).is_none() {
                     let payload = self.operand_type(expected).ok_or(ElabErr.InvalidType)!;
                     self.infer_argument(output.core, payload, metas, env)!;
