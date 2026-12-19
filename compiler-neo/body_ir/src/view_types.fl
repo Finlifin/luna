@@ -332,6 +332,7 @@ pub enum SpecExpr {
     binary { op: RawOp, left: ExprId, right: ExprId },
 
     -- Boolean observations, distinct from an assertion about its value.
+    repeatable(ExprId),
     reach_static(ExprId),
     reach_subset { value: ExprId, bound: ExprId },
     reachable { value: ExprId, targets: ExtraSlice },

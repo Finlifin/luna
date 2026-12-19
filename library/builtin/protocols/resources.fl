@@ -14,6 +14,11 @@ pub trait Once :- Linear {}
 
 impl Once for T where T {}
 
+-- A verifier predicate on the value of a callable parameter. Every
+-- normal or error return must preserve its next invocation. This says
+-- nothing about escaping arguments or duplicating the environment.
+pub spec fn repeatable(f: F) -> bool where F;
+
 pub trait Clone :- Once {
     spec fn clone_view(*self) -> MemoryView {
         empty_view()

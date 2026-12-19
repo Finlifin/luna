@@ -370,6 +370,7 @@ fn checked_tag(r: Reader) -> BodyExprViewTag {
         or .mem_effect_atomic
         or .mem_effect_join
         or .mem_separated
+        or .callback_repeatable
         or .mem_reach_static
         or .mem_reach_subset
         or .assert_reachability =>

@@ -500,6 +500,7 @@ impl Builder {
             -- A spec primitive constructs a value. Its operands still
             -- execute in this region and must pass purity verification.
             .spec_op(.unary { kind: _, operand: x })
+            or .spec_op(.repeatable(x))
             or .spec_op(.reach_static(x))
             or .spec_op(.reachable { value: x, targets: _ }) => self.append(x)!,
             .spec_op(.reach_subset { value: x, bound: y })

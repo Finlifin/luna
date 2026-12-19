@@ -806,6 +806,7 @@ fn check_locals(
         work: Worklist<>.new(n),
     }
 
+    m.plan.callback_evidence = callbacks.declared(body)!;
     for i in 0usize..n {
         m.states.push(State.unseen);
         m.detached.push(null);
@@ -931,7 +932,11 @@ fn check_locals(
 
             let tag = fc.pool.tag_of(meta.ty.core);
             let contextual = (tag matches .contextual_closure or .closure_qualified);
-            var reusable = not contextual or shape.nodes.len() > 1usize or not r.needs_drop;
+            var reusable =
+                not contextual
+                    or shape.nodes.len() > 1usize
+                    or not r.needs_drop
+                    or (meta.is_param and m.plan.callback_evidence.bindings.as_slice().contains(local.ref));
 
             if contextual {
                 for k in 1usize..shape.nodes.len() {

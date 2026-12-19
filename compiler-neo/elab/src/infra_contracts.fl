@@ -658,7 +658,23 @@ fn predicate_view(
     }
     return state.check(id, expected) while state.kind(id) != .call;
     let head = state.child(n, 0usize)!;
-    return state.check(id, expected) while memory_protocol(state, head) != "separated";
+    let protocol = memory_protocol(state, head);
+    if protocol == "repeatable" {
+        return error ElabErr.InvalidCall while n.children.len != 2u32;
+        let operand = state.synth(state.child(n, 1usize)!, null)!;
+        let body = state.unit.*.body.body;
+        let read = luna_body_ir.BodyExprView<.body = body> { id: operand }
+        let .local_read(slot) = read else { return error ElabErr.InvalidCall; }
+        let formal = body.locals_slice()[slot.index()].*;
+        let tag = fc.pool.tag_of(formal.ty.core);
+        return error ElabErr.InvalidCall while not formal.is_param
+            or formal.is_env_param
+            or formal.is_mutable
+            or formal.is_comptime
+            or not (tag matches .contextual_closure or .closure_qualified or .function);
+        return state.emit(n, RawOp.callback_repeatable, operand.raw_u32().as(u64), expected);
+    }
+    return state.check(id, expected) while protocol != "separated";
     return error ElabErr.InvalidCall while n.children.len != 3u32;
     let left = view(state, state.child(n, 1usize)!)!;
     let right = view(state, state.child(n, 2usize)!)!;

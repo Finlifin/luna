@@ -1361,3 +1361,53 @@ test a_match_read_must_use_the_field_declared_for_the_active_variant {
     let bad = std.fmt.format("{}{{ c match {{ .first(a,b) => b.*, .second(a,b) => b.*, }} }}", common);
     repair(7301u16, bad.as_str(), ok.as_str());
 }
+
+test repeatable_contracts_are_checked_even_without_a_second_call_in_the_body {
+    let common =
+        "struct Ticket { number:u32, } fn finish(t:Ticket) -> u32 { t.number } "
+        "pub fn run(f:%c fn() -> u32) -> u32 where c:Type.vars.Closure, requires repeatable(f) { f() } ";
+    let read = std.fmt.format("{}pub fn ok(t:Ticket) -> u32 {{ run(|| t.number) }}", common);
+    let consume = std.fmt.format("{}pub fn bad(t:Ticket) -> u32 {{ run(|| finish(t)) }}", common);
+    repair(7402u16, consume.as_str(), read.as_str());
+
+    let erase = std.fmt.format("{}pub fn bad() -> u32 {{ let g = run; 7u32 }}", common);
+    repair(7402u16, erase.as_str(), read.as_str());
+}
+
+test repeatable_authorizes_invocations_and_forwarding_only_on_the_declared_value {
+    let twice =
+        "pub fn twice(f:%c fn() -> u32) -> u32 where c:Type.vars.Closure, requires repeatable(f) { f() + f() } ";
+    let relay = "pub fn relay(g:%d fn() -> u32) -> u32 where d:Type.vars.Closure";
+    let annotated = std.fmt.format("{}{}, requires repeatable(g) {{ twice(g) }}", twice, relay);
+    let unproven = std.fmt.format("{}{} {{ twice(g) }}", twice, relay);
+    repair(7402u16, unproven.as_str(), annotated.as_str());
+}
+
+test repeatable_checks_error_exits_and_does_not_trust_shadowed_predicates {
+    let prefix =
+        "enum HaltErr { Stop, } struct Ticket { number:u32, } fn finish(t:Ticket) -> u32 { t.number } "
+        "pub fn invoke(f:%c fn() -> !HaltErr u32) -> !HaltErr u32 "
+        "where c:Type.vars.Closure, requires repeatable(f) { f() } "
+        "pub fn run(t:Ticket, bad:bool) -> !HaltErr u32 { invoke(|| -> !HaltErr u32 { if bad { let _ = ";
+    let suffix = "; return error HaltErr.Stop; } t.number }) }";
+    let ok = std.fmt.format("{}t.number{}", prefix, suffix);
+    let bad = std.fmt.format("{}finish(t){}", prefix, suffix);
+    repair(7402u16, bad.as_str(), ok.as_str());
+
+    let twice =
+        "pub fn twice(f:%c fn() -> u32) -> u32 where c:Type.vars.Closure, requires repeatable(f) { f() + f() }";
+    let shadow = "fn repeatable(f:%c fn() -> u32) -> bool where c:Type.vars.Closure { true } ";
+    let spoof = std.fmt.format("{}{}", shadow, twice);
+    repair(7402u16, spoof.as_str(), twice);
+}
+
+test repeatable_witness_checks_the_argument_and_forbids_stronger_requirements {
+    let head = "trait Mapper { fn run(self, f:%c fn() -> u32) -> u32 where c:Type.vars.Closure";
+    let implementation =
+        "; } struct S {} impl Mapper for S { fn run(self, f:%c fn() -> u32) -> u32 "
+        "where c:Type.vars.Closure, requires repeatable(f) { f() + f() } } ";
+    let entry = "pub fn main() -> u32 { let s = S {} s.as(Mapper).run(|| 21u32) }";
+    let ok = std.fmt.format("{}, requires repeatable(f){}{}", head, implementation, entry);
+    let stronger = std.fmt.format("{}{}", head, implementation);
+    repair(7402u16, stronger.as_str(), ok.as_str());
+}

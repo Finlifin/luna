@@ -475,6 +475,7 @@ pub enum RawOp {
     mem_reach_subset = 172,
     code_seq = 173,
     code_branch = 174,
+    callback_repeatable = 175,
 }
 
 ^attrs.layout.base_type(u8)
@@ -781,6 +782,7 @@ impl RawOp {
             .mem_reach_subset => "mem_reach_subset",
             .code_seq => "code_seq",
             .code_branch => "code_branch",
+            .callback_repeatable => "callback_repeatable",
         }
     }
 }

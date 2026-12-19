@@ -101,6 +101,11 @@ impl Draft {
 
             -- A MemoryView template describes the storage a spec denotes.
             -- It is not a runtime borrow of the spec result itself.
+            if fact.action == .repeatable {
+                return error VerifyErr.CfgMalformed while not spec_projection or fact.place.root != .param;
+                let _ = callbacks.add(self.required_callbacks, fact.place.ordinal);
+                continue;
+            }
             if fact.action == .element_source {
                 return error VerifyErr.CfgMalformed while not spec_projection;
                 continue;

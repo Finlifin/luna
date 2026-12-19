@@ -1038,13 +1038,14 @@ test checked_rawop_wire_codes {
     std.panic.assert_eq(RawOp.mem_reach_subset.code(), 172u8);
     std.panic.assert_eq(RawOp.code_seq.code(), 173u8);
     std.panic.assert_eq(RawOp.code_branch.code(), 174u8);
+    std.panic.assert_eq(RawOp.callback_repeatable.code(), 175u8);
     for i in 0usize..256usize {
         let code = i.as(u8);
         if RawOp.try_from(code) is op? do {
-            std.panic.assert(i < 175usize);
+            std.panic.assert(i < 176usize);
             std.panic.assert_eq(op.code(), code);
         } else {
-            std.panic.assert(i >= 175usize);
+            std.panic.assert(i >= 176usize);
         }
     }
 }
@@ -1165,4 +1166,32 @@ test composed_code_uses_expression_edges_and_rejects_cyclic_wire_operands {
         let cycle = malformed.finish(bad).unwrap();
         std.panic.assert(cycle.write_words(sink.ref) matches error BodyErr.InvalidWireData);
     }
+}
+
+test repeatable_requires_a_single_preceding_operand_on_the_wire {
+    let boolean = TypeRef.pure_core(TermId.ty_bool);
+    var b = BodyIrBuilder<>.new(owner());
+    let formal = LocalMeta {
+        name: SymId.empty,
+        ty: num(),
+        is_mutable: false,
+        is_comptime: false,
+        is_env_param: false,
+        is_param: true,
+    }
+    let local = b.push_local(formal).unwrap();
+    let arg = b.local_read(local).unwrap();
+    let id = b.push_expr(RawOp.callback_repeatable, arg.raw_u32().as(u64), boolean);
+    let body = b.finish(id).unwrap();
+    let view = BodyExprView<.body = body.ref> { id: id }
+    let .spec_op(.repeatable(x)) = view else { std.panic.panic("missing callback"); }
+    std.panic.assert_eq(x, arg);
+
+    var sink = Words { words: Vec<u32>.new() }
+    body.write_words(sink.ref).unwrap();
+    var malformed = BodyIrBuilder<>.new(owner());
+    let child = malformed.push_expr(RawOp.lit_i64, 2u64, num());
+    let bad = malformed.push_expr(RawOp.callback_repeatable, pack2(child.raw_u32(), 1u32), boolean);
+    let invalid = malformed.finish(bad).unwrap();
+    std.panic.assert(invalid.write_words(sink.ref) matches error BodyErr.InvalidWireData);
 }

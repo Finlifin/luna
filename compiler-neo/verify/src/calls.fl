@@ -84,6 +84,7 @@ impl Call {
                 let args = w.actuals().ok_or(VerifyErr.CfgMalformed)!;
                 Self {
                     callee: target(body, head),
+                    function: head,
                     witness: w.witness,
                     arguments: args,
                     indexed: w.indexed,

@@ -332,7 +332,12 @@ pub fn checked_public_contract(body: *BodyIr<>) -> #emit_diag !VerifyErr Vec<u32
 }
 
 pub fn public_contract(body: *BodyIr<>, .pool: ?*SemanticPool<> = null) -> !VerifyErr Vec<u32> {
-    let facts = declared(body, .pool = pool)!;
+    var facts = declared(body, .pool = pool)!;
+    let callbacks = callbacks.declared(body)!;
+    for i in 0usize..callbacks.parameters.len() {
+        let p = Place { root: .param, ordinal: callbacks.parameters.get(i).unwrap() }
+        facts.push(Fact { action: .repeatable, place: p });
+    }
     var words = Vec<u32>.new();
     for i in 0usize..facts.len() {
         facts.get(i).unwrap().encode(words.ref);

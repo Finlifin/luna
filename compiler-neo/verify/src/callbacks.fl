@@ -1,8 +1,8 @@
 {-
     A repeated invocation needs evidence about the exact callable value.
     The low four parameter bits encode ordinary memory access. This
-    additional precondition belongs to a private verification summary,
-    never to the closure's type or to the global resource solver.
+    additional precondition is declared at interface boundaries and can
+    be inferred in private verification groups. It is never a type fact.
 -}
 use calls.Call;
 use cfg.Cfg;
@@ -43,6 +43,53 @@ fn formal(fc: *Fcu<>, body: *BodyIr<>, local: LocalIdx) -> !VerifyErr ?u32 {
     path.ordinal
 }
 
+-- Only a positive conjunct of requires grants evidence. In particular,
+-- a use in a postcondition or under a negation cannot authorize a call.
+fn collect(body: *BodyIr<>, id: ExprId, out: *Evidence, depth: u32) -> !VerifyErr void {
+    return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
+    let view = BodyExprView<.body = body> { id: id }
+    view match {
+        .arithmetic(.binary { op, left, right }) if op == .and_op => {
+            collect(body, left, out, depth + 1u32)!;
+            collect(body, right, out, depth + 1u32)!;
+        },
+        .spec_op(.condition_check { role: _, condition }) => collect(body, condition, out, depth + 1u32)!,
+        .spec_op(.repeatable(value)) => {
+            let read = BodyExprView<.body = body> { id: value }
+            let .local_read(local) = read else { return error VerifyErr.CfgMalformed; }
+            let place = Place.local(body, local)!;
+            let slot = body.locals_slice()[local.index()].*;
+            return error VerifyErr.CfgMalformed while place.root != .param
+                or slot.is_mutable
+                or slot.is_comptime;
+            if add(out.parameters, place.ordinal) {
+                out.bindings.push(local);
+            }
+        },
+        _ => {},
+    }
+}
+
+fn declared(body: *BodyIr<>) -> !VerifyErr Evidence {
+    var out = Evidence {}
+    let pre = body.contracts.requires_exprs.*;
+    for i in 0usize..pre.len_usize() {
+        collect(body, contracts.extra_expr(body, pre, i)!, out.ref, 0u32)!;
+    }
+    out
+}
+
+fn interface(fc: *Fcu<>, target: DeclId) -> !VerifyErr Vec<u32> {
+    var draft = oracle.Draft.seed();
+    let encoded = fc.contract_words(target)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    if encoded is words? do {
+        draft.ref.decode(words.as_slice(), .spec_projection = true)!;
+    }
+    draft.required_callbacks
+}
+
 fn demands(fc: *Fcu<>, target: DeclId, oracle: *Oracle) -> !VerifyErr Vec<u32> {
     var out = Vec<u32>.new();
     if oracle.indices.get(target) is index? do {
@@ -52,7 +99,7 @@ fn demands(fc: *Fcu<>, target: DeclId, oracle: *Oracle) -> !VerifyErr Vec<u32> {
     }
 
     -- A public declaration only exposes its declared signature.
-    return out while contracts.boundary(fc, target);
+    return interface(fc, target) while contracts.boundary(fc, target);
     published(fc, target)
 }
 
@@ -65,7 +112,7 @@ fn published(fc: *Fcu<>, target: DeclId) -> !VerifyErr Vec<u32> {
         -- A declaration without an implementation has no inferred
         -- condition. Missing evidence for a body must not grant one.
         return error VerifyErr.CfgMalformed while defined(fc, target);
-        return out;
+        return interface(fc, target);
     }
     let words = value.summary.words(value.words.as_slice(), 2usize).ok_or(VerifyErr.CfgMalformed)!;
     for i in 0usize..words.len() {
@@ -214,6 +261,18 @@ fn check(
     out.extend_from_slice(evidence.parameters.as_slice());
     let owner = body.owner.*;
     let private_group = oracle.indices.get(owner).is_some();
+    if not out.is_empty() and not private_group {
+        if (conformance.requirement(fc, owner)!) is member? do {
+            let allowed = interface(fc, member)!;
+            for i in 0usize..out.len() {
+                let ordinal = out.get(i).unwrap();
+                return error unavailable(
+                    graph.entry.*,
+                    null,
+                ) while not allowed.as_slice().contains(ordinal.ref);
+            }
+        }
+    }
 
     for i in 0usize..body.expr_count() {
         let id = ExprId.new(i.as(u32)).unwrap();
@@ -241,14 +300,7 @@ fn check(
         for j in 0usize..needed.len() {
             let index = needed.get(j).unwrap().as(usize);
             let actual = call.argument(body, index)!;
-            require_value(
-                fc,
-                body,
-                actual,
-                evidence,
-                private_group and graph.reachable(id) and oracle.indices.get(target).is_some(),
-                out.ref,
-            )!;
+            require_value(fc, body, actual, evidence, private_group and graph.reachable(id), out.ref)!;
         }
     }
     out
