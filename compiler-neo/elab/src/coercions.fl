@@ -89,7 +89,25 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
 
         let args = [calls.Argument { source: self.site.*, index: 0usize, value: value }];
-        self.emit_call(n, invoke, args.as_slice(), Slice<ExprId>.empty(), out, luna_pool.RuntimeEnvId.empty)
+        let call =
+            self
+                .emit_call(
+                    n,
+                    invoke,
+                    args.as_slice(),
+                    Slice<ExprId>.empty(),
+                    out,
+                    luna_pool.RuntimeEnvId.empty,
+                )!;
+
+        -- Inside an expanded spec, match arms and forwarded results need
+        -- their selected projection too. Generic evidence stays symbolic.
+        return call while self.spec_depth.* == 0u32;
+        let slot? = invoke.witness else { return call; }
+        let selected = body.body.witness_of(slot).ok_or(ElabErr.InvalidCall)!;
+        return call while not (selected.kind
+            matches .frozen_impl(_) or .local_impl(_) or .mounted_named_impl(_));
+        spec_views.referent(self, n, call)
     }
 
     -- Reachability constrains the origin of a returned value. The
