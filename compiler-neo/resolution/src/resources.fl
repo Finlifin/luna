@@ -5,7 +5,7 @@
     Product and array roles come from the dense declarations, never names.
 -}
 use luna_base.{DeclId, StagePhase}
-use luna_fcu.{Fcu, PerThread}
+use luna_fcu.{Fcu, ImplRequirement, PerThread}
 use luna_pool.{InferenceArena, NominalKind, RawTermTag, SemanticPool, TermId, TypeRef}
 use overlay.ImplOverlay;
 use protocols.ResourceKind;
@@ -72,7 +72,7 @@ where
 {
     search: Search<OA, oa, IA, ia, PA, pa>,
     path: Vec<TypeRef>,
-    custom_drops: ?*Vec<TypeRef>,
+    custom_drops: Vec<TypeRef>,
     declared_linear: bool = false,
 }
 
@@ -115,6 +115,7 @@ where
             phase: .runtime_phase,
         }
 
+        self.search.open_qualifier.* = null;
         let result = self.search.choose(query, 0u32);
         result.outcome match {
             .selected(w) => {
@@ -226,6 +227,75 @@ where
         acc
     }
 
+    fn under_guard(
+        *self,
+        ty: TypeRef,
+        depth: u32,
+        guard: ImplRequirement,
+        reason: ResourceErr,
+    ) -> !ResourceErr ResourceTraits {
+        let ptc = self.search.ptc.*;
+        let mark = ptc.checkpoint();
+        let accepted = ptc.assume_guard(self.search.unit.*.pool, [guard].as_slice())! {
+            _ => {
+                ptc.rollback(mark);
+                return error reason;
+            },
+        }
+        if not accepted {
+            ptc.rollback(mark);
+            return error reason;
+        }
+        let result = self.universal(ty, depth);
+        ptc.rollback(mark);
+        result
+    }
+
+    -- A qualifier of an abstract type may be undecidable until instantiation.
+    -- Check the entire representation under both polarities, sharing fuel.
+    -- Neither a conditional witness nor a conditional cleanup can escape.
+    fn universal(*self, ty: TypeRef, depth: u32) -> !ResourceErr ResourceTraits {
+        self.path.clear();
+        self.custom_drops.clear();
+        self.declared_linear.* = false;
+        self.walk(ty)! {
+            reason => {
+                let .Unresolved(_, key, .unresolved_requirement(.unprovable)) = reason else {
+                    return error reason;
+                }
+                return error reason while not (key matches .copy or .clone or .send or .sync);
+                let gate? = self.search.open_qualifier.* else { return error reason; }
+                let .test_type(t, axis) = gate else { return error reason; }
+                return error ResourceErr.BudgetExceeded while depth >= 32u32;
+                let opposite = ImplRequirement.test_type(t, axis + 0x80000000u32);
+                let yes = self.under_guard(ty, depth + 1u32, gate, reason)!;
+                let linear = self.declared_linear.*;
+                var drops = Vec<TypeRef>.new();
+                drops.extend_from_slice(self.custom_drops.as_slice());
+                let no = self.under_guard(ty, depth + 1u32, opposite, reason)!;
+                return error reason while linear != self.declared_linear.*
+                    or yes.is_linear != no.is_linear
+                    or yes.is_once != no.is_once
+                    or yes.has_custom_drop != no.has_custom_drop
+                    or yes.needs_drop != no.needs_drop
+                    or drops.len() != self.custom_drops.len();
+                for i in 0usize..drops.len() {
+                    return error reason while drops.get(i) != self.custom_drops.get(i);
+                }
+                ResourceTraits {
+                    is_linear: yes.is_linear,
+                    is_once: yes.is_once,
+                    has_custom_drop: yes.has_custom_drop,
+                    needs_drop: yes.needs_drop,
+                    is_copy: yes.is_copy and no.is_copy,
+                    is_clone: yes.is_clone and no.is_clone,
+                    is_send: yes.is_send and no.is_send,
+                    is_sync: yes.is_sync and no.is_sync,
+                }
+            },
+        }
+    }
+
     fn walk(*self, annotated: TypeRef) -> !ResourceErr ResourceTraits {
         -- A reachability annotation constrains the origins of a value,
         -- not its ownership protocol. Project the underlying type only
@@ -263,9 +333,7 @@ where
         let linear = self.declared_linear.* or fields.must_consume;
         let custom = self.evidence(subject, .drop)!;
         if custom {
-            if self.custom_drops.* is out? do {
-                out.push(subject);
-            }
+            self.custom_drops.push(subject);
         }
 
         let copy = self.evidence(subject, .copy)!;
@@ -290,6 +358,12 @@ where
     }
 }
 
+pub struct ResourceReport {
+    pub traits: ResourceTraits,
+    pub declared_linear: bool,
+    pub custom_drops: Vec<TypeRef>,
+}
+
 pub fn classify_resource_traits(
     pt: *PerThread<fcu>,
     ty: TypeRef,
@@ -297,9 +371,28 @@ pub fn classify_resource_traits(
     inf: *InferenceArena<.A = IA, .allocator = ia>,
     ptc: *PtcSolver<.A = PA, .allocator = pa>,
     .fuel: u32 = 65536u32,
-    .custom_drops: ?*Vec<TypeRef> = null,
-    .declared_linear: ?*bool = null,
 ) -> !ResourceErr ResourceTraits
+where
+    quote fcu: *Fcu,
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+{
+    let report = resource_report(pt, ty, overlay, inf, ptc, .fuel = fuel)!;
+    report.traits
+}
+
+pub fn resource_report(
+    pt: *PerThread<fcu>,
+    ty: TypeRef,
+    overlay: *ImplOverlay<.A = OA, .allocator = oa>,
+    inf: *InferenceArena<.A = IA, .allocator = ia>,
+    ptc: *PtcSolver<.A = PA, .allocator = pa>,
+    .fuel: u32 = 65536u32,
+) -> !ResourceErr ResourceReport
 where
     quote fcu: *Fcu,
     OA :- Allocator,
@@ -322,12 +415,13 @@ where
         IA,
         ia,
         PA,
-        pa> { search: search, path: Vec<TypeRef>.new(), custom_drops: custom_drops }
-    let result = classifier.walk(ty)!;
-    if declared_linear is output? do {
-        output.* = classifier.declared_linear;
+        pa> { search: search, path: Vec<TypeRef>.new(), custom_drops: Vec<TypeRef>.new() }
+    let result = classifier.universal(ty, 0u32)!;
+    ResourceReport {
+        traits: result,
+        declared_linear: classifier.declared_linear,
+        custom_drops: classifier.custom_drops,
     }
-    result
 }
 
 test enum_resource_evidence_checks_payloads_without_inventing_record_obligations {
@@ -395,10 +489,9 @@ test enum_resource_evidence_checks_payloads_without_inventing_record_obligations
         );
     overlay.rollback(mark);
     protocol_tests.bind(overlay.ref, .resource(.drop), DeclId.new(44u32).unwrap(), resource);
-    var drops = Vec<TypeRef>.new();
-    let affine =
-        classify_resource_traits(pt.ref, wrapper, overlay.ref, inf.ref, ptc.ref, .custom_drops = drops.ref)
-            .unwrap();
+    let report = resource_report(pt.ref, wrapper, overlay.ref, inf.ref, ptc.ref).unwrap();
+    let affine = report.traits;
+    let drops = report.custom_drops;
     std
         .panic
         .assert(not affine.is_copy and not affine.is_send and not affine.is_sync and affine.needs_drop);

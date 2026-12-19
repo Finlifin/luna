@@ -5,7 +5,7 @@
 -}
 use luna_base.{DeclId, ExtraSlice, StagePhase}
 use luna_body_ir.{BodyErr, BodyIrBuilder, BodyWitnessRecord, RuntimeDelivery}
-use luna_fcu.{Fcu, FlimgErr, ImplEntry}
+use luna_fcu.{Fcu, FlimgErr, ImplEntry, ImplRequirement}
 use luna_pool.{InferenceArena, TypeRef}
 use overlay.{Candidate, ImplOverlay, WaitKey, abstract_head}
 use precision.Shape;
@@ -38,6 +38,9 @@ where
     inf: *InferenceArena<.A = IA, .allocator = ia>,
     ptc: *PtcSolver<.A = PA, .allocator = pa>,
     fuel: u32,
+
+    -- Counterexample candidate for resource case analysis, never evidence.
+    open_qualifier: ?ImplRequirement = null,
 
     impl use @matching.matching;
     impl use @pending.pending;

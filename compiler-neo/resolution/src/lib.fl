@@ -28,7 +28,7 @@ pub use protocols.{
     resolve_capability,
     resolve_pattern_view,
 }
-pub use resources.{ResourceErr, classify_resource_traits}
+pub use resources.{ResourceErr, ResourceReport, classify_resource_traits, resource_report}
 
 use obligations_tests;
 use protocol_tests;

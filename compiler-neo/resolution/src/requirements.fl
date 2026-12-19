@@ -112,6 +112,12 @@ where
                     },
                     .satisfies(_, _) or .applied(_, _) => return false,
                 }
+                if width == 1usize {
+                    if instantiated is .test_type(t, code) do {
+                        let opposite = ImplRequirement.test_type(t, code +% 0x80000000u32);
+                        return error TrialErr.Rejected while facts.get(base) == opposite;
+                    }
+                }
                 if facts.get(base + j) != instantiated {
                     matches_all = false;
                     break;
@@ -209,7 +215,8 @@ where
         let fact: PtcProp = clause match {
             .either(_, _) => return error TrialErr.InvalidImage(.InvalidRecord),
             .test_type(t, code) => {
-                let subject = pool.subst_term(t, inputs).core;
+                let value = pool.subst_term(t, inputs);
+                let subject = value.core;
                 let raw = if overlay.abstract_head(pool.tag_of(subject)) {
                     self.constructor_of(subject)!.unwrap_or(subject)
                 } else {
@@ -217,11 +224,19 @@ where
                 }
 
                 let tag = pool.tag_of(raw);
+                let axis = code % 0x80000000u32;
+                if
+                    raw == subject
+                        and not value.has_runtime_env()
+                        and (tag matches .bound or .bound_large or .rigid_type)
+                        and type_predicates.type_qualifier(tag, axis).is_some()
+                {
+                    self.open_qualifier.* = ImplRequirement.test_type(raw, axis);
+                }
                 return error TrialErr
                     .Failed(
                         .unresolved_requirement(.unprovable),
                     ) while overlay.abstract_head(tag) or tag == luna_pool.RawTermTag.comptime_call;
-                let axis = code % 0x80000000u32;
                 let verdict = if axis < 16u32 {
                     type_predicates.type_qualifier(tag, axis)
                 } else {

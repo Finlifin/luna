@@ -337,17 +337,8 @@ test resource_evidence_propagates_through_owned_fields {
     std.panic.assert(plain.is_once and not plain.is_copy and not plain.is_clone and not plain.needs_drop);
     let base = overlay.checkpoint();
     bind(overlay.ref, .resource(.drop), id(9u32), ty(file));
-    var drops = Vec<TypeRef>.new();
-    let _ =
-        classify_resource_traits(
-            pt.ref,
-            ty(wrapper),
-            overlay.ref,
-            inf.ref,
-            ptc.ref,
-            .custom_drops = drops.ref,
-        )
-            .unwrap();
+    let report = resources.resource_report(pt.ref, ty(wrapper), overlay.ref, inf.ref, ptc.ref).unwrap();
+    let drops = report.custom_drops;
     std.panic.assert_eq(drops.get(0usize), ty(file));
     std.panic.assert_eq(resource_fields(unit.ref, ty(tuple)).unwrap().get(0usize), ty(wrapper));
     let direct = classify_resource_traits(pt.ref, ty(file), overlay.ref, inf.ref, ptc.ref).unwrap();
@@ -615,17 +606,9 @@ test closure_fields_preserve_only_owned_environment_dependencies {
         std.panic.assert_eq(fields.get(0usize), one);
         std.panic.assert_eq(fields.get(1usize), two);
         std.panic.assert_eq(fields.get(2usize), one);
-        var selected = Vec<TypeRef>.new();
-        let traits =
-            classify_resource_traits(
-                pt.ref,
-                subject,
-                overlay.ref,
-                inf.ref,
-                ptc.ref,
-                .custom_drops = selected.ref,
-            )
-                .unwrap();
+        let report = resources.resource_report(pt.ref, subject, overlay.ref, inf.ref, ptc.ref).unwrap();
+        let traits = report.traits;
+        let selected = report.custom_drops;
         std.panic.assert(traits.is_send and traits.is_sync);
         std.panic.assert(traits.needs_drop and not traits.has_custom_drop);
         std.panic.assert_eq(selected.len(), 1usize);

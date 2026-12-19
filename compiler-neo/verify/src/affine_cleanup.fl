@@ -13,7 +13,7 @@ use luna_base.{DeclId, ExtraSlice}
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx, PatId, RawOp, RawPatOp, WitnessIdx}
 use luna_fcu.{Fcu, PerThread}
 use luna_pool.{InferenceArena, RawTermTag, TermId, TypeRef}
-use luna_resolution.{ImplOverlay, PtcSolver, ResourceTraits, classify_resource_traits}
+use luna_resolution.{ImplOverlay, PtcSolver, ResourceTraits, resource_report}
 use oracle.Draft;
 use passes.{CleanupKind, CleanupSite, MoveKind, OwnershipIssue, VerifyErr}
 use places.Place;
@@ -555,23 +555,13 @@ impl Evidence {
         if self.known.get(ty) is prior? do {
             return prior;
         }
-        var declared = false;
-        var custom = Vec<TypeRef>.new();
-        let traits = classify_resource_traits(
-            pt,
-            ty,
-            overlay,
-            self.inf,
-            self.ptc.*,
-            .declared_linear = declared.ref,
-            .custom_drops = custom.ref,
-        )! {
+        let report = resource_report(pt, ty, overlay, self.inf, self.ptc.*)! {
             _ => return error VerifyErr.MissingWitness,
         }
         let r = Classification {
-            traits: traits,
-            declared_linear: declared,
-            has_destructor: not custom.is_empty(),
+            traits: report.traits,
+            declared_linear: report.declared_linear,
+            has_destructor: not report.custom_drops.is_empty(),
         }
         let _ = self.known.insert(ty, r);
         r

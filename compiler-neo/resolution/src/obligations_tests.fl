@@ -577,3 +577,60 @@ test nested_resource_obligations_check_the_owner_without_proving_reach_in_ptc {
         );
     std.panic.assert_eq(witness(result), id(57u32));
 }
+
+test conditional_capabilities_require_proofs_for_both_qualifier_cases {
+    for count in 1u32..3u32 {
+        var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        let p = unit.ref.pool;
+        let rigid = p.alloc_term(RawTermTag.rigid_type, 1u32);
+        let target = p.alloc_term(RawTermTag.optional, rigid.raw_u32());
+        let iface = id(25u32);
+        var inf = InferenceArena<>.new();
+        var scope = ImplOverlay<>.new();
+        scope.ref.register(.resource(.clone), iface);
+        var ptc = PtcSolver<>.new();
+        let empty = Vec<TypeRef>.new();
+
+        var index = ImplIndexBuilder.new();
+        for i in 0u32..count {
+            let code = if i == 0u32 { 1u32 } else { 0x80000001u32 }
+            let rules = [ImplRequirement.test_type(rigid, code)];
+            let constraints = index.requirements(rules.as_slice());
+            let rule = ImplEntry {
+                impl_decl: id(51u32 + i),
+                trait_decl: iface,
+                subject: target,
+                phase: .runtime,
+                constraints: constraints,
+            }
+            std.panic.assert(index.add_for(p, rule));
+        }
+        unit.ref.impl_index.* = index.freeze();
+        var pt = PerThread<unit.ref>.new(0u8);
+        let selected =
+            select_trait_impl(
+                pt.ref,
+                ty(target),
+                iface,
+                empty.as_slice(),
+                .runtime_phase,
+                scope.ref,
+                inf.ref,
+                ptc.ref,
+            );
+        std.panic.assert_eq(selected, SelectOutcome.unresolved_requirement(.unprovable));
+        let flags =
+            resources.classify_resource_traits(pt.ref, ty(target), scope.ref, inf.ref, ptc.ref).unwrap();
+        std.panic.assert_eq(flags.is_clone, count == 2u32);
+        std.panic.assert(not flags.is_copy and flags.needs_drop);
+        let mark = ptc.checkpoint();
+        std.panic.assert_eq(mark.guard_len, 0usize);
+        ptc.rollback(mark);
+        std.panic.assert_eq(ptc.scope_depth(), 0u32);
+
+        var cleanup = ImplOverlay<>.new();
+        cleanup.ref.register(.resource(.drop), iface);
+        let result = resources.classify_resource_traits(pt.ref, ty(target), cleanup.ref, inf.ref, ptc.ref);
+        std.panic.assert(result matches error resources.ResourceErr.Unresolved(_, _, _));
+    }
+}

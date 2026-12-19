@@ -7,7 +7,7 @@ use luna_base.{GlobalRuntimeId, emit_diag}
 use luna_body_ir.{ExprId, RuntimeDelivery}
 use luna_fcu.{Fcu, PerThread}
 use luna_pool.{EnvDeliverySource, TypeRef}
-use luna_resolution.{ResourceErr, SelectOutcome, classify_resource_traits, select_trait_impl}
+use luna_resolution.{ResourceErr, SelectOutcome, resource_report, select_trait_impl}
 use std.collections.HashSet;
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
@@ -82,7 +82,7 @@ fn collect(pt: *PerThread<fc>, u: *UnitElab<>) -> !EvidenceErr void where quote 
 
         continue while seen.contains(t);
         let _ = seen.insert(t);
-        let _ = classify_resource_traits(pt, t, u.overlay, u.inf, u.ptc, .custom_drops = subjects.ref)! {
+        let report = resource_report(pt, t, u.overlay, u.inf, u.ptc)! {
             err => {
                 let cause = if err == ResourceErr.BudgetExceeded {
                     ElabErr.BudgetExhausted
@@ -96,6 +96,7 @@ fn collect(pt: *PerThread<fc>, u: *UnitElab<>) -> !EvidenceErr void where quote 
                 return error EvidenceErr.Missing(t, cause, "resource", resource_reason(err));
             },
         }
+        subjects.extend_from_slice(report.custom_drops.as_slice());
     }
 
     var installed = HashSet<TypeRef>.new();
