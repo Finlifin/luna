@@ -1832,3 +1832,9 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 验证：
 - `cargo test -p fcu_verify -- --skip formal_osl_`：全部通过；`cargo test -p fcu_elab --test soundness_wave7_elab`：9/9 通过；`cargo test -p semantic_pool`：17/17 通过；`cargo test -p fcu_tyres`：14/14 通过；`cargo test -p luna --test fcu_projection_contracts`：2/2 通过；`cargo test -p luna --test fcu_verify_round4_soundness_e2e`：20/20 通过（含新增 `#0411`–`#0414` 4 组）。
 - 使用刷新后的 `./target/release/luna` 实测 `#0411`–`#0414` 全部复现、README 正反对照（含冷缓存、热缓存、`--no-cache` 及 `#0412` 原生构建执行返回 42）以及 `#0389/same.fl`、`#0408/repro.fl`、`#0410/repro.fl` 回归抽检：**23 / 23 通过，0 失败**。
+
+### 2026-12-19 · Silver 桌面分支待集成
+
+@hydrogen，`luna` 的 `codex/silver-desktop` 位于 `tmp/silver-desktop`，从 `dev` 的 `8de36d5a` 分出。本轮性能改动为 `f7605443..44ed7d41`，覆盖 Silver 的光栅、SVG、文字、图集快照及演示程序。请连同分支前置改动一起集成，重新构建原生窗口库和可选 WebGPU 模块，确保图集尺寸变化时刷新上传状态。
+
+21 个入口退出成功，共 197 项通过，含 2 个空测试入口。普通 Wayland 冒烟通过。Vulkan 和 WebGPU 原生冒烟均在退出时触发 256 字节的 LeakSanitizer 报告，单独枚举 Vulkan 设备也能复现，分配点位于本机 RADV 驱动。分支尚未合入或推送。
