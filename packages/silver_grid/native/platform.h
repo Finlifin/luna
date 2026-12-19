@@ -122,6 +122,12 @@ static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
       p->high = 0;
     }
     return 0;
+  case WM_RBUTTONDOWN:
+    post(p, 5, GET_X_LPARAM(l), GET_Y_LPARAM(l), 3);
+    return 0;
+  case WM_RBUTTONUP:
+    post(p, 7, GET_X_LPARAM(l), GET_Y_LPARAM(l), 3);
+    return 0;
   case WM_LBUTTONDOWN:
     SetCapture(hwnd);
     post(p, 5, GET_X_LPARAM(l), GET_Y_LPARAM(l), 1);

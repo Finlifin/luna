@@ -1,0 +1,63 @@
+use std.prelude.*;
+use surface.{Cell, Surface}
+
+-- A transient menu is drawn after both views in the same cell buffer.
+-- The next normal paint restores every covered cell.
+pub struct GridMenu {
+    pub left: usize,
+    pub top: usize,
+    width: usize,
+    height: usize,
+    count: usize,
+    first: usize = 0usize,
+    pub hover: ?usize = null,
+}
+
+impl GridMenu {
+    pub fn place(x: usize, y: usize, cols: usize, rows: usize, count: usize) -> Self {
+        let width = 30usize.min(cols);
+        let height = count.min(rows.saturating_sub(1usize).max(1usize));
+        GridMenu { left: x.min(cols - width), top: y.min(rows.saturating_sub(height + 1usize)), width: width, height: height, count: count }
+    }
+
+    pub fn hit(*self, x: usize, y: usize) -> ?usize {
+        return null while x < self.left.* or x >= self.left.* + self.width.* or y < self.top.* or y >= self.top.* + self.height.*;
+        self.first.* + y - self.top.*
+    }
+
+    pub fn step(*self, forward: bool) {
+        let n = self.count.*;
+        return while n == 0usize;
+        let i = self.hover.* match {
+            null => if forward { 0usize } else { n - 1usize },
+            pos? => if forward { (pos + 1usize) % n } else { (pos + n - 1usize) % n },
+        }
+        self.hover.* = i;
+        self.first.* = self.first.*.min(i).max((i + 1usize).saturating_sub(self.height.*));
+    }
+
+    pub fn draw_item(*self, s: *Surface, index: usize, label: str, shortcut: str) {
+        return while index < self.first.* or index >= self.first.* + self.height.*;
+        let y = self.top.* + index - self.first.*;
+        let x = self.left.*;
+        let hot = self.hover.* == index;
+        let bg = if hot { 0x245058u32 } else { 0x273140u32 }
+        for col in 0usize..self.width.* {
+            s.put(x + col, y, Cell { code: 32u32, fg: 0u32, bg: bg });
+        }
+        s.label(x + 1usize, y, label, 0xe5edf8u32, bg);
+        if shortcut.len() + label.len() + 3usize <= self.width.* {
+            s.label(x + self.width.* - shortcut.len() - 1usize, y, shortcut, 0xa1c5d5u32, bg);
+        }
+    }
+}
+
+test menu_near_edge {
+    var menu = GridMenu.place(97usize, 14usize, 100usize, 15usize, 20usize);
+    assert(menu.left == 70usize and menu.top == 0usize);
+    assert(menu.hit(69usize, 1usize) == null and menu.hit(70usize, 1usize) == 1usize);
+    menu.step(false);
+    assert(menu.hover == 19usize and menu.hit(70usize, 13usize) == 19usize);
+    menu.step(true);
+    assert(menu.hover == 0usize and menu.hit(70usize, 0usize) == 0usize);
+}

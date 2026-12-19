@@ -67,6 +67,33 @@ struct App {
     tracking: bool = false,
     hover: ?CellPos = null,
     deferred: usize = 0usize,
+    menu: ?silver_grid.GridMenu = null,
+}
+
+fn menu_count(terminal: bool) -> usize = if terminal { 5usize } else { 10usize }
+
+fn menu_item(terminal: bool, index: usize) -> Tuple<str, str, u8> {
+    if terminal {
+        return index match {
+            0usize => ("Copy", "Ctrl+Shift+C", 99u8),
+            1usize => ("Paste", "Ctrl+Shift+V", 118u8),
+            2usize => ("Select visible text", "", 0u8),
+            3usize => ("Scroll to top", "", 1u8),
+            _ => ("Scroll to bottom", "", 2u8),
+        }
+    }
+    index match {
+        0usize => ("Undo", "Ctrl+Z", 122u8),
+        1usize => ("Redo", "Ctrl+Y", 121u8),
+        2usize => ("Cut", "Ctrl+X", 120u8),
+        3usize => ("Copy", "Ctrl+C", 99u8),
+        4usize => ("Paste", "Ctrl+V", 118u8),
+        5usize => ("Select all", "Ctrl+A", 97u8),
+        6usize => ("Duplicate line", "Ctrl+D", 100u8),
+        7usize => ("Toggle comment", "Ctrl+/", 47u8),
+        8usize => ("Find", "Ctrl+F", 102u8),
+        _ => ("Save", "Ctrl+S", 115u8),
+    }
 }
 
 fn letter(key: DesktopKey) -> u8 {
@@ -181,6 +208,7 @@ impl App {
     }
 
     fn resize(*self, s: *Surface) -> bool {
+        self.menu.* = null;
         s.resize()! {
             _ => return false,
         }
@@ -254,6 +282,12 @@ impl App {
         }
         if y + 1usize < s.rows() {
             s.band(y + 1usize, BAR);
+        }
+        if self.menu is menu? do {
+            for i in 0usize..menu_count(self.focused.*) {
+                let (label, shortcut, _) = menu_item(self.focused.*, i);
+                menu.draw_item(s, i, label, shortcut);
+            }
         }
         s.present()! {
             _ => return false,
@@ -511,7 +545,71 @@ impl App {
         }
     }
 
+    fn show_menu(*self, s: *Surface, px: i32, py: i32) {
+        let (x, y) = s.at(px, py);
+        let terminal = self.mode.* == Mode.terminal or (self.mode.* == Mode.both and y >= self.layout.term_top.* - 1usize);
+        self.focused.* = terminal;
+        self.search.* = false;
+        self.dragging.* = false;
+        self.status.* = "";
+        if not terminal and y > 0usize and y <= self.layout.editor_rows.* {
+            let pos = self.view.hit(self.doc, x, y - 1usize);
+            let sel = self.doc.selection();
+            if sel.empty() or pos < sel.start() or pos >= sel.end() {
+                let _ = self.doc.move_to(pos, false);
+            }
+        }
+        self.menu.* = silver_grid.GridMenu.place(x, y, s.cols(), s.rows(), menu_count(terminal));
+    }
+
+    fn choose(*self, s: *Surface, selected: ?usize) {
+        self.menu.* = null;
+        let i? = selected else { return; }
+        let (_, _, code) = menu_item(self.focused.*, i);
+        code match {
+            0u8 =>
+                self
+                    .terminal
+                    .selection
+                    .* = CellSelection {
+                    anchor: CellPos.new(0u16, 0u16),
+                    focus: CellPos.new(self.term.cols() - 1u16, self.term.rows() - 1u16),
+                    active: true,
+                },
+            1u8 => self.term.set_scroll_offset(self.term.history_len()),
+            2u8 => self.term.set_scroll_offset(0usize),
+            _ => self.key(s, .char(code), KeyMod.from_xkb(self.focused.*.select(3u16, 2u16))),
+        }
+    }
+
     fn event(*self, s: *Surface, event: DesktopEvent) -> bool {
+        if event is .mouse_down(px, py, 3u8) do {
+            self.show_menu(s, px, py);
+            return true;
+        }
+        if self.menu is menu? do {
+            event match {
+                .mouse_move(px, py) => {
+                    let (x, y) = s.at(px, py);
+                    menu.hover.* = menu.hit(x, y);
+                },
+                .mouse_down(px, py, 1u8) => {
+                    let (x, y) = s.at(px, py);
+                    let chosen = menu.hit(x, y);
+                    self.choose(s, chosen);
+                },
+                .key_down(.down, _) => menu.step(true),
+                .key_down(.up, _) => menu.step(false),
+                .mouse_wheel(dy) => menu.step(dy < 0i32),
+                .key_down(.enter, _) => {
+                    let chosen = menu.hover.*;
+                    self.choose(s, chosen);
+                },
+                .focus_lost or .key_down(.escape, _) => self.menu.* = null,
+                _ => {},
+            }
+            return true;
+        }
         event match {
             .key_down(key, mods) => {
                 self.closing.* = false;
@@ -650,6 +748,29 @@ fn run(mode: Mode, path: str, replay: bool, decorated: bool) -> i32 {
                     return 50i32 while not app.command.contents().equals_str("echo Silver OK");
                 }
                 app.key(s.ref, .enter, KeyMod.default());
+            }
+            if frames == 4usize {
+                let _ = app.event(s.ref, .mouse_down(24i32, 35i32, 3u8));
+                return 51i32 while app.focused or (app.menu.ref matches null);
+                for _ in 0usize..6usize {
+                    let _ = app.event(s.ref, .key_down(.down, KeyMod.default()));
+                }
+            }
+            if frames == 5usize {
+                let _ = app.event(s.ref, .key_down(.enter, KeyMod.default()));
+                return 52i32 while not app.doc.selected().equals_str(SAMPLE);
+                let _ = app.event(s.ref, .key_down(.char(47u8), KeyMod.from_xkb(2u16)));
+                return 53i32 while not app.doc.dirty();
+                let _ = app.event(s.ref, .key_down(.char(90u8), KeyMod.from_xkb(2u16)));
+                return 54i32 while app.doc.dirty() or not app.doc.selected().equals_str(SAMPLE);
+            }
+            if frames == 7usize {
+                let _ = app.event(s.ref, .mouse_down(240i32, s.pixel_y(app.layout.term_top), 3u8));
+                return 55i32 while not app.focused or (app.menu.ref matches null);
+            }
+            if frames == 8usize {
+                let _ = app.event(s.ref, .key_down(.escape, KeyMod.default()));
+                return 56i32 while not (app.menu.ref matches null);
             }
             dirty = true;
         }

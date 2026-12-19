@@ -1,4 +1,8 @@
 mod surface;
+mod menu;
+
+pub use menu.GridMenu;
+
 mod keyboard;
 
 pub use keyboard.terminal_key;
