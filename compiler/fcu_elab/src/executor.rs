@@ -491,7 +491,12 @@ impl UnitExecutor for FcuElabExecutor {
                 let out = elaborate_impl_bucket(self, pt, bucket_id)?;
                 // Verify coherence over the newly populated bucket via `fcu_tyres::check_bucket_coherence`.
                 if let Some(key) = pt.fcu.impl_index.bucket_key(bucket_id) {
-                    let impls = pt.fcu.impl_index.lookup_bucket(key.trait_id, key.head);
+                    let mut impls = pt.fcu.impl_index.lookup_bucket(key.trait_id, key.head);
+                    impls.extend(
+                        pt.fcu
+                            .impl_index
+                            .lookup_negative_bucket(key.trait_id, key.head),
+                    );
                     if impls.len() > 1 {
                         let ptc_stack = fcu_ptc::LocalPtcStack::new();
                         let mut world = FcuPtcWorld::new(pt.fcu);

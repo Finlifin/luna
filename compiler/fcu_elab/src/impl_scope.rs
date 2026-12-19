@@ -190,7 +190,14 @@ pub(crate) fn install(
         }
     } else {
         visible.extend(elab.pt.ensure_impl_bucket(trait_id, head, exec)?);
+        visible.extend(
+            elab.pt
+                .fcu
+                .impl_index
+                .lookup_negative_bucket(trait_id, head),
+        );
         visible.extend(elab.pt.fcu.impl_index.lookup_blankets(trait_id));
+        visible.extend(elab.pt.fcu.impl_index.lookup_negative_blankets(trait_id));
         visible.push(decl);
         visible.sort_unstable_by_key(|d| d.0);
         visible.dedup();

@@ -480,6 +480,8 @@ bitflags! {
         const IS_PRIVATE                 = 1 << 28;
         /// `newtype` whose underlying representation is explicitly public (`= pub T`, DR-0021).
         const NEWTYPE_PUB_REPR           = 1 << 29;
+        /// Explicit negative trait implementation (`impl not C for T where ...`, DR-0013 A1).
+        const IS_NEGATIVE_IMPL           = 1 << 30;
     }
 }
 
@@ -1067,6 +1069,13 @@ impl DenseDeclTable {
     #[inline]
     pub fn decl_count(&self) -> u32 {
         self.next_decl.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if `decl` is an explicit negative trait implementation (`impl not C for T`).
+    #[inline]
+    pub fn is_negative_impl(&self, decl: DeclId) -> bool {
+        self.meta(decl)
+            .is_some_and(|m| m.flags.contains(DeclFlags::IS_NEGATIVE_IMPL))
     }
 
     /// Returns `true` if `decl` is a `struct`/`newtype` marked `^attrs.mem.volatile`.

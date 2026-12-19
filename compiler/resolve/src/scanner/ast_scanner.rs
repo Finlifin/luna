@@ -144,7 +144,7 @@ impl<'a> AstScanner<'a> {
                     let name = self.extract_named_impl_symbol(inner)?;
                     self.scan_impl_def(parent_scope, inner, ImplKind::Inherent, Some(name), vis)?;
                 }
-                NodeKind::ImplTraitDef => {
+                NodeKind::ImplTraitDef | NodeKind::NegImplTraitDef => {
                     self.scan_impl_def(parent_scope, inner, ImplKind::TraitImpl, None, vis)?;
                 }
                 NodeKind::NamedImplTraitDef => {

@@ -3324,7 +3324,9 @@ fn main() -> i32 {
         &["E2202"],
     );
 
-    // 5. `#0219`: `field_ptr` (direct or via `derive Eq`) on misaligned `^attrs.packed.byte` field -> `E2211`.
+    // 5. `#0219`: direct safe `meta.structs.field_ptr` on misaligned `^attrs.packed.byte` field
+    //    must reject with `E2211`, while `derive Eq` on `PackedSimd` (using `read_unaligned` in
+    //    `library/meta/deriving/runtime/eq.fl`) compiles and runs safely at O0 & O2.
     assert_check_rejects(
         "issue_0219_field_ptr_packed_misaligned_rejected",
         r#"
@@ -3338,9 +3340,7 @@ fn main() -> i32 {
 "#,
         &["E2211"],
     );
-    assert_check_rejects(
-        "issue_0219_derive_eq_packed_misaligned_rejected",
-        r#"
+    let packed_derive_positive = r#"
 use std.simd.Simd;
 ^attrs.packed.byte
 struct PackedSimd {
@@ -3348,13 +3348,24 @@ struct PackedSimd {
     vec: Simd<f64, 4>,
 }
 derive Clone, Copy, Eq for PackedSimd;
-fn main() -> i32 {
-    let a = PackedSimd { tag: 1u8, vec: Simd<f64, 4>.splat(3.25f64) };
-    if a.ref.as(Eq).eq(a.ref) { 0i32 } else { 1i32 }
+^attrs.compilation.inline_never
+fn run_eq(a: *PackedSimd, b: *PackedSimd) -> i32 {
+    if a.as(Eq).eq(b) { 42i32 } else { 1i32 }
 }
-"#,
-        &["E2211"],
-    );
+fn main() -> i32 {
+    let arr: Array<PackedSimd, 2> = [
+        PackedSimd { tag: 1u8, vec: Simd<f64, 4>.splat(3.25f64) },
+        PackedSimd { tag: 1u8, vec: Simd<f64, 4>.splat(3.25f64) },
+    ];
+    run_eq(arr[0usize], arr[1usize])
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_opt("issue_0219_derive_eq_packed_simd_safe", packed_derive_positive, opt),
+            42
+        );
+    }
 
     // 6. Positive controls: visible local struct/enum with exact matching arity and types.
     let positive = r#"
@@ -3441,5 +3452,328 @@ fn main() -> i32 {
 "#;
     for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
         assert_eq!(build_and_run_opt("issue_0198_positive_field_align_reflection", positive, opt), 42);
+    }
+}
+
+#[test]
+fn dr_0013_a1_explicit_negative_impls_and_open_world_negative_bounds() {
+    // 1. Open-world NAF rejection: local trait + external builtin `i32` without explicit
+    //    `impl not Marker for i32 {}` MUST NOT discharge `requires not (T :- Marker)`!
+    assert_check_rejects(
+        "dr0013_a1_open_world_naf_local_trait_builtin_rejected",
+        r#"
+trait Marker {}
+fn only_not_marker(x: T) -> i32 where T, requires not (T :- Marker) {
+    let _ = x;
+    42i32
+}
+fn main() -> i32 {
+    only_not_marker(7i32)
+}
+"#,
+        &["E2237"],
+    );
+
+    // 2. Open-world NAF rejection: external trait `std.sync.Send` + local struct without
+    //    explicit `impl not Send for LocalNoSend {}` MUST NOT discharge `requires not (T :- Send)`!
+    assert_check_rejects(
+        "dr0013_a1_open_world_naf_ext_trait_local_struct_rejected",
+        r#"
+use std.sync.Send;
+struct LocalNoSend { x: i32 }
+fn only_not_send(x: T) -> i32 where T, requires not (T :- Send) {
+    let _ = x;
+    42i32
+}
+fn main() -> i32 {
+    only_not_send(LocalNoSend { x: 1i32 })
+}
+"#,
+        &["E2237"],
+    );
+
+    // 3. Explicit `impl not` must NOT satisfy a positive trait bound (`T :- Marker`).
+    assert_check_rejects(
+        "dr0013_a1_negative_impl_not_positive_witness",
+        r#"
+trait Marker {}
+impl not Marker for i32 {}
+fn need_marker(x: T) -> i32 where T :- Marker {
+    let _ = x;
+    1i32
+}
+fn main() -> i32 {
+    need_marker(7i32)
+}
+"#,
+        &["E2237"],
+    );
+
+    // 4. Same-precision negative vs positive overlap -> `E2601`.
+    assert_check_rejects(
+        "dr0013_a1_neg_pos_same_precision_overlap",
+        r#"
+trait Mark {}
+struct Item { x: i32 }
+impl not Mark for Item {}
+impl Mark for Item {}
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2601"],
+    );
+
+    // 5. Cross-precision negative vs positive overlap -> MUST STILL REJECT with `E2601`
+    //    (more specific positive `Holder<i32>` cannot override `impl not Mark for Holder<T>`!).
+    assert_check_rejects(
+        "dr0013_a1_neg_pos_cross_precision_overlap",
+        r#"
+trait Mark {}
+struct Holder where T { x: T }
+impl not Mark for Holder<T> where T {}
+impl Mark for Holder<i32> {}
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2601"],
+    );
+
+    // 6. Negative blanket vs concrete positive overlap -> `E2601`.
+    assert_check_rejects(
+        "dr0013_a1_neg_blanket_vs_concrete_pos_overlap",
+        r#"
+trait Mark {}
+struct Local { x: i32 }
+impl not Mark for T where T {}
+impl Mark for Local {}
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2601"],
+    );
+
+    // 7. Non-empty body on `impl not` is rejected.
+    assert_check_rejects(
+        "dr0013_a1_neg_impl_non_empty_body_rejected",
+        r#"
+trait Mark {
+    fn tag() -> i32;
+}
+struct Local { x: i32 }
+impl not Mark for Local {
+    fn tag() -> i32 { 1i32 }
+}
+fn main() -> i32 { 0i32 }
+"#,
+        &["negative trait implementation cannot declare methods"],
+    );
+
+    // 8. `unsafe impl not` is rejected (negative impls are safe).
+    assert_check_rejects(
+        "dr0013_a1_unsafe_neg_impl_rejected",
+        r#"
+use std.sync.Send;
+struct Local { x: i32 }
+unsafe impl not Send for Local {}
+fn main() -> i32 { 0i32 }
+"#,
+        &["negative trait implementation cannot be marked `unsafe`"],
+    );
+
+    // 9. Orphan violation on `impl not` for external trait + external type.
+    assert_check_rejects(
+        "dr0013_a1_neg_impl_orphan_rejected",
+        r#"
+use std.sync.Send;
+impl not Send for *i32 {}
+fn main() -> i32 { 0i32 }
+"#,
+        &["orphan trait impl"],
+    );
+
+    // 10. Positive controls (O0 & O2):
+    //     - Explicit `impl not Marker for i32 {}` (cross-package open pair)
+    //     - Explicit `impl not std.sync.Send for LocalNotSend {}` (external unsafe trait)
+    //     - Conditional `impl not Marker for Wrap<T> where T, requires not (T :- Marker) {}`
+    //     - Closed local orphan pair (`LocalOnly` + `LocalPlain`)
+    //     - Complementary disjoint clauses (`Wrap2<T> where T :- Copy` vs `not (T :- Copy)`)
+    let positive = r#"
+use std.sync.Send;
+
+trait Marker {}
+impl not Marker for i32 {}
+
+struct Wrap where T { inner: T }
+impl not Marker for Wrap<T> where T, requires not (T :- Marker) {}
+
+struct LocalNotSend { x: i32 }
+impl not Send for LocalNotSend {}
+
+trait LocalOnly {}
+struct LocalPlain { x: i32 }
+
+trait Disjoint {}
+struct Wrap2 where T { inner: T }
+impl Disjoint for Wrap2<T> where T :- Copy {}
+impl not Disjoint for Wrap2<T> where T, requires not (T :- Copy) {}
+
+fn only_not_marker(x: T) -> i32 where T, requires not (T :- Marker) {
+    let _ = x;
+    10i32
+}
+
+fn only_not_send(x: T) -> i32 where T, requires not (T :- Send) {
+    let _ = x;
+    11i32
+}
+
+fn only_not_local(x: T) -> i32 where T, requires not (T :- LocalOnly) {
+    let _ = x;
+    11i32
+}
+
+fn generic_wrap_not_marker(w: Wrap<U>) -> i32 where U, requires not (U :- Marker) {
+    only_not_marker(w)
+}
+
+fn main() -> i32 {
+    let a = only_not_marker(1i32);
+    let b = generic_wrap_not_marker(Wrap<i32> { inner: 2i32 });
+    let c = only_not_send(LocalNotSend { x: 3i32 });
+    let d = only_not_local(LocalPlain { x: 4i32 });
+    a + b + c + d
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("dr0013_a1_positive_negative_impls", positive, opt), 42);
+    }
+}
+
+#[test]
+fn dr_0014_structural_derive_send_sync_soundness() {
+    // 1. Safe `derive Send` on struct with raw pointer `*i32` MUST be rejected (`E2001`).
+    assert_check_rejects(
+        "dr0014_derive_send_raw_ptr_rejected",
+        r#"
+use std.sync.Send;
+struct BadPtr { p: *i32 }
+derive Send for BadPtr;
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2001", "cannot derive `Send`"],
+    );
+
+    // 2. Safe `derive Sync` on enum with raw pointer `*i32` MUST be rejected (`E2001`).
+    assert_check_rejects(
+        "dr0014_derive_sync_raw_ptr_enum_rejected",
+        r#"
+use std.sync.Sync;
+enum BadEnum { ok(i32), bad(*i32) }
+derive Sync for BadEnum;
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2001", "cannot derive `Sync`"],
+    );
+
+    // 3. Safe `derive Send` on struct with `Slice<i32>` (non-Send) MUST be rejected (`E2001`).
+    assert_check_rejects(
+        "dr0014_derive_send_slice_rejected",
+        r#"
+use std.sync.Send;
+struct BadSlice { s: Slice<i32> }
+derive Send for BadSlice;
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2001", "cannot derive `Send`"],
+    );
+
+    // 4. Safe `derive Send` on struct containing non-Send local struct MUST be rejected (`E2001`).
+    assert_check_rejects(
+        "dr0014_derive_send_nested_non_send_rejected",
+        r#"
+use std.sync.Send;
+struct NotSend { x: i32 }
+struct Outer { inner: NotSend }
+derive Send for Outer;
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2001", "cannot derive `Send`"],
+    );
+
+    // 5. Generic `derive Send for Pair<T> where T;` without `T :- Send` MUST be rejected (`E2001`).
+    assert_check_rejects(
+        "dr0014_derive_send_generic_missing_bound_rejected",
+        r#"
+use std.sync.Send;
+struct Pair where T { first: T, second: i32 }
+derive Send for Pair<T> where T;
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2001", "cannot derive `Send`"],
+    );
+
+    // 6. Hand-written safe `impl Send` STILL requires `unsafe impl`.
+    assert_check_rejects(
+        "dr0014_handwritten_safe_impl_send_still_rejected",
+        r#"
+use std.sync.Send;
+struct Plain { x: i32 }
+impl Send for Plain {}
+fn main() -> i32 { 0i32 }
+"#,
+        &["requires `unsafe impl`"],
+    );
+
+    // 7. Positive controls (O0 & O2):
+    //    - Safe structural `derive Send, Sync` on structs, enums, nested Send/Sync structs,
+    //      generic `Pair<T> where T :- Send` / `T :- Sync`
+    //    - Hand-written `unsafe impl Send` for raw-pointer wrapper still permitted
+    let positive = r#"
+use std.sync.{Send, Sync};
+
+struct Inner { a: i32, b: bool }
+derive Send for Inner;
+derive Sync for Inner;
+
+struct Outer {
+    inner: Inner,
+    opt: ?i64,
+    pair: Tuple<u8, i32>,
+}
+derive Send for Outer;
+derive Sync for Outer;
+
+enum Message {
+    ping(i32),
+    nested(Inner),
+}
+derive Send for Message;
+derive Sync for Message;
+
+struct GenericBox where T { value: T }
+derive Send for GenericBox<T> where T :- Send;
+derive Sync for GenericBox<T> where T :- Sync;
+
+struct LowLevelHandle { raw: *i32 }
+unsafe impl Send for LowLevelHandle {}
+
+fn require_send_sync(x: T) -> i32 where T :- Send + Sync {
+    let _ = x;
+    10i32
+}
+
+fn require_send(x: T) -> i32 where T :- Send {
+    let _ = x;
+    12i32
+}
+
+fn main() -> i32 {
+    var dummy: i32 = 1i32;
+    let o = Outer { inner: Inner { a: 1i32, b: true }, opt: 2i64, pair: (3u8, 4i32) };
+    let m = Message.nested(Inner { a: 5i32, b: false });
+    let g = GenericBox<Outer> { value: o };
+    let h = LowLevelHandle { raw: dummy.ref };
+    require_send_sync(m) + require_send_sync(g) + require_send_sync(Inner { a: 9i32, b: true }) + require_send(h)
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("dr0014_positive_derive_send_sync", positive, opt), 42);
     }
 }

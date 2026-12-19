@@ -639,6 +639,7 @@ impl<'a> ExtractCtx<'a> {
             NodeKind::ImplDef
                 | NodeKind::NamedImplDef
                 | NodeKind::ImplTraitDef
+                | NodeKind::NegImplTraitDef
                 | NodeKind::NamedImplTraitDef
                 | NodeKind::ExtendDef
                 | NodeKind::ExtendTraitDef
@@ -957,13 +958,14 @@ impl<'a> ExtractCtx<'a> {
             NodeKind::ImplDef
             | NodeKind::NamedImplDef
             | NodeKind::ImplTraitDef
+            | NodeKind::NegImplTraitDef
             | NodeKind::NamedImplTraitDef
             | NodeKind::ExtendDef
             | NodeKind::ExtendTraitDef => {
                 let (body_slot, is_trait_impl, item_kind) = match kind {
                     NodeKind::ImplDef => (2, false, "impl"),
                     NodeKind::NamedImplDef => (3, false, "impl"),
-                    NodeKind::ImplTraitDef => (3, true, "impl"),
+                    NodeKind::ImplTraitDef | NodeKind::NegImplTraitDef => (3, true, "impl"),
                     NodeKind::NamedImplTraitDef => (4, true, "impl"),
                     NodeKind::ExtendDef => (2, false, "extend"),
                     NodeKind::ExtendTraitDef => (3, true, "extend"),

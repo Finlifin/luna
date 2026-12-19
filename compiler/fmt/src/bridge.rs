@@ -524,6 +524,7 @@ fn token_can_start_node(node_kind: Option<NodeKind>, tok: TokenKind) -> bool {
             NodeKind::ImplDef
             | NodeKind::NamedImplDef
             | NodeKind::ImplTraitDef
+            | NodeKind::NegImplTraitDef
             | NodeKind::NamedImplTraitDef
             | NodeKind::ImplUse,
         ) => tok == TokenKind::Impl,

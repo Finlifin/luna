@@ -6479,6 +6479,9 @@ pub(crate) fn normalize_error_result_with_self(
                             }
                         }
                         for imp_decl in cands {
+                            if pt.fcu.decls.is_negative_impl(imp_decl) {
+                                continue;
+                            }
                             let Ok(hdr) = pt.ensure_impl_header(imp_decl, exec).copied() else {
                                 continue;
                             };
@@ -6804,6 +6807,9 @@ fn normalize_associated_type_term(
     // (`Wrap<u64>`) always win over generic ones (`Wrap<T>`) regardless of declaration order.
     let mut scored: SmallVec<[(DeclId, (u32, u32)); 8]> = SmallVec::with_capacity(candidates.len());
     for impl_decl in candidates {
+        if pt.fcu.decls.is_negative_impl(impl_decl) {
+            continue;
+        }
         if let Ok(hdr) = pt.ensure_impl_header(impl_decl, exec) {
             let score = fcu_tyres::term_specificity_score(&pt.fcu.pool, hdr.subject);
             scored.push((impl_decl, score));
@@ -6814,7 +6820,7 @@ fn normalize_associated_type_term(
     // Append blanket impls AFTER concrete head candidates so specialized impls always win first.
     if !fcu_tyres::contains_symbolic_param(&pt.fcu.pool, subj_inner) {
         for b in pt.fcu.impl_index.lookup_blankets(interface) {
-            if !candidates.contains(&b) {
+            if !pt.fcu.decls.is_negative_impl(b) && !candidates.contains(&b) {
                 candidates.push(b);
             }
         }
@@ -6950,6 +6956,9 @@ fn normalize_field_at_depth(
                 let mut scored: SmallVec<[(DeclId, (u32, u32)); 8]> =
                     SmallVec::with_capacity(candidates.len());
                 for impl_decl in candidates {
+                    if pt.fcu.decls.is_negative_impl(impl_decl) {
+                        continue;
+                    }
                     if let Ok(hdr) = pt.ensure_impl_header(impl_decl, exec) {
                         let score = fcu_tyres::term_specificity_score(&pt.fcu.pool, hdr.subject);
                         scored.push((impl_decl, score));
@@ -7864,6 +7873,7 @@ pub fn elaborate_impl_header(
     };
     let (
         is_comptime_phase,
+        is_negative,
         clause_params,
         clause_constraints,
         self_ty_expr,
@@ -7873,6 +7883,7 @@ pub fn elaborate_impl_header(
     ) = match &item.kind {
         OwnedItemKind::Impl(imp) => (
             imp.is_comptime_phase,
+            imp.is_negative,
             imp.clause_params.as_slice(),
             imp.clause_constraints.as_slice(),
             imp.self_ty,
@@ -7889,6 +7900,7 @@ pub fn elaborate_impl_header(
             clause_constraints,
         } => (
             *is_comptime,
+            false,
             clause_params.as_slice(),
             clause_constraints.as_slice(),
             *self_ty,
@@ -7898,6 +7910,28 @@ pub fn elaborate_impl_header(
         ),
         _ => return Err(ElabError::MissingData(AnalUnit::impl_header(decl))),
     };
+
+    if is_negative {
+        let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
+        if trait_ref_opt.is_none() {
+            return Err(sig_error(
+                pt.fcu,
+                AnalUnit::impl_header(decl),
+                impl_file,
+                item.span,
+                "negative implementation must specify a trait (`impl not Trait for Type`)",
+            ));
+        }
+        if !imp_items.is_empty() {
+            return Err(sig_error(
+                pt.fcu,
+                AnalUnit::impl_header(decl),
+                impl_file,
+                item.span,
+                "negative trait implementation cannot declare methods or associated items",
+            ));
+        }
+    }
 
     if !clause_params.is_empty()
         && let Some(meta) = pt.fcu.decls.meta(decl)
@@ -8009,29 +8043,48 @@ pub fn elaborate_impl_header(
                 let requires_unsafe = tr.flags.contains(DeclFlags::IS_UNSAFE);
                 let marked_unsafe = imp.flags.contains(DeclFlags::IS_UNSAFE);
                 let derived = matches!(item.kind, OwnedItemKind::Derive { .. });
-                if requires_unsafe && !marked_unsafe {
-                    let keyword = if derived {
-                        "unsafe derive"
-                    } else {
-                        "unsafe impl"
-                    };
-                    let name = pt.fcu.pool.sym_str(tr.name);
-                    return Err(sig_error(
-                        pt.fcu,
-                        AnalUnit::impl_header(decl),
-                        imp.file,
-                        item.span,
-                        format!("implementation of unsafe trait `{name}` requires `{keyword}`"),
-                    ));
-                }
-                if marked_unsafe && !requires_unsafe && !derived {
-                    return Err(sig_error(
-                        pt.fcu,
-                        AnalUnit::impl_header(decl),
-                        imp.file,
-                        item.span,
-                        "only an unsafe trait can have an `unsafe impl`",
-                    ));
+                // DR-0014 (`docs/traits/declarations.md:58`): default structural `derive Send` /
+                // `derive Sync` is compiler-verified and safe; hand-written `impl Send`/`Sync`
+                // and custom `.use(strategy)` derivations still require `unsafe`.
+                let is_structural_send_sync_derive = derived
+                    && derive_strategy_opt.is_none()
+                    && (pt.fcu.protocols.send_trait == Some(tid_decl)
+                        || pt.fcu.protocols.sync_trait == Some(tid_decl));
+                if is_negative {
+                    if marked_unsafe {
+                        return Err(sig_error(
+                            pt.fcu,
+                            AnalUnit::impl_header(decl),
+                            imp.file,
+                            item.span,
+                            "negative trait implementation cannot be marked `unsafe`",
+                        ));
+                    }
+                } else {
+                    if requires_unsafe && !marked_unsafe && !is_structural_send_sync_derive {
+                        let keyword = if derived {
+                            "unsafe derive"
+                        } else {
+                            "unsafe impl"
+                        };
+                        let name = pt.fcu.pool.sym_str(tr.name);
+                        return Err(sig_error(
+                            pt.fcu,
+                            AnalUnit::impl_header(decl),
+                            imp.file,
+                            item.span,
+                            format!("implementation of unsafe trait `{name}` requires `{keyword}`"),
+                        ));
+                    }
+                    if marked_unsafe && !requires_unsafe && !derived {
+                        return Err(sig_error(
+                            pt.fcu,
+                            AnalUnit::impl_header(decl),
+                            imp.file,
+                            item.span,
+                            "only an unsafe trait can have an `unsafe impl`",
+                        ));
+                    }
                 }
             }
             // `pure comptime trait` has only a comptime phase; ordinary `impl` / `derive`
@@ -8110,7 +8163,7 @@ pub fn elaborate_impl_header(
         }
     }
 
-    if named_impl.is_none() && resolved_subject {
+    if !is_negative && named_impl.is_none() && resolved_subject {
         let impl_file = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
         // Enforce `Copy`/`Drop` and `Linear` vs `Copy`/`Clone`/`Drop` mutual exclusion.
         if let TermData::Nominal {
@@ -8128,7 +8181,7 @@ pub fn elaborate_impl_header(
                 };
                 let bucket = pt.fcu.impl_index.lookup_bucket(tr, head);
                 for other_decl in bucket {
-                    if other_decl == decl {
+                    if other_decl == decl || pt.fcu.decls.is_negative_impl(other_decl) {
                         continue;
                     }
                     if pt.fcu.decls.impls.get(other_decl.0).is_none()
@@ -8392,7 +8445,10 @@ pub fn elaborate_impl_header(
                     defaults.push(cand);
                 }
             }
+            let is_compiler_verified_marker = pt.fcu.protocols.send_trait == Some(trait_decl)
+                || pt.fcu.protocols.sync_trait == Some(trait_decl);
             let message = match defaults.len() {
+                0 if is_compiler_verified_marker => None,
                 0 => Some("no default derivation strategy matches trait"),
                 1 => None,
                 _ => Some("ambiguous default derivation strategies for trait"),
@@ -8796,22 +8852,37 @@ pub fn elaborate_impl_bucket(
         return Ok(bucket_id.0);
     };
     let mut candidates = pt.fcu.impl_index.lookup_bucket(key.trait_id, key.head);
+    candidates.extend(
+        pt.fcu
+            .impl_index
+            .lookup_negative_bucket(key.trait_id, key.head),
+    );
     candidates.extend(pt.fcu.hir.syntactic_impl_candidates(key.trait_id, key.head));
     candidates.sort();
     candidates.dedup();
 
     // Ensure every candidate impl header in this bucket is elaborated & coherence-checked.
-    let mut valid_impls = Vec::with_capacity(candidates.len());
+    let mut valid_pos = Vec::with_capacity(candidates.len());
+    let mut valid_neg = Vec::new();
     for impl_decl in candidates {
         if let Ok(hdr) = pt.ensure_impl_header(impl_decl, exec) {
             if hdr.named_impl.is_none() && hdr.trait_decl == key.trait_id {
-                valid_impls.push(impl_decl);
+                if pt.fcu.decls.is_negative_impl(impl_decl) {
+                    valid_neg.push(impl_decl);
+                } else {
+                    valid_pos.push(impl_decl);
+                }
             }
         }
     }
     pt.fcu
         .impl_index
-        .publish_bucket(key.trait_id, key.head, valid_impls);
+        .publish_bucket(key.trait_id, key.head, valid_pos);
+    if !valid_neg.is_empty() {
+        pt.fcu
+            .impl_index
+            .publish_negative_bucket(key.trait_id, key.head, valid_neg);
+    }
     Ok(bucket_id.0)
 }
 

@@ -288,7 +288,7 @@ fn hash_item_split(
         }
 
         // Anonymous trait impl / extend: (trait_expr, type_expr, clauses_N, body)
-        NodeKind::ImplTraitDef | NodeKind::ExtendTraitDef => {
+        NodeKind::ImplTraitDef | NodeKind::NegImplTraitDef | NodeKind::ExtendTraitDef => {
             let trait_expr = children[0];
             let ty = children[1];
             let clauses_list = children[2];

@@ -1417,6 +1417,7 @@ fn item_definitions_include_fields_variants_nested_owners_and_import_styles() {
         (
             ItemKind::Impl(ImplDef {
                 is_unsafe: false,
+                is_negative: false,
                 generation_trait: None,
                 phase: hir::ImplementationPhase::Runtime,
                 self_ty: &ty,

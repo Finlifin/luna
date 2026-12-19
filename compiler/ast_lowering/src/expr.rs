@@ -1684,6 +1684,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                 | NodeKind::ImplDef
                 | NodeKind::NamedImplDef
                 | NodeKind::ImplTraitDef
+                | NodeKind::NegImplTraitDef
                 | NodeKind::NamedImplTraitDef
                 | NodeKind::TypealiasDef
                 | NodeKind::ModuleDef
@@ -1781,6 +1782,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                 | NodeKind::ImplDef
                                 | NodeKind::NamedImplDef
                                 | NodeKind::ImplTraitDef
+                                | NodeKind::NegImplTraitDef
                                 | NodeKind::NamedImplTraitDef
                                 | NodeKind::TypealiasDef
                                 | NodeKind::ModuleDef

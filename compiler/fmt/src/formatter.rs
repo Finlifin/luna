@@ -1104,6 +1104,7 @@ fn is_multiline_item_def(ast: &ast::Ast, node: NodeIndex) -> bool {
             | NodeKind::ImplDef
             | NodeKind::NamedImplDef
             | NodeKind::ImplTraitDef
+            | NodeKind::NegImplTraitDef
             | NodeKind::NamedImplTraitDef
             | NodeKind::ExtendDef
             | NodeKind::ExtendTraitDef

@@ -210,7 +210,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
             NodeKind::ImplDef | NodeKind::NamedImplDef => {
                 self.lower_impl_def(node, ImplementationPhase::Runtime)
             }
-            NodeKind::ImplTraitDef | NodeKind::NamedImplTraitDef => {
+            NodeKind::ImplTraitDef | NodeKind::NegImplTraitDef | NodeKind::NamedImplTraitDef => {
                 self.lower_impl_trait_def(node, ImplementationPhase::Runtime, false)
             }
             NodeKind::TypealiasDef | NodeKind::NewtypeDef => self.lower_named_type(node),
@@ -303,7 +303,11 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                             }
                             return self.lower_impl_def(cursor, phase);
                         }
-                        Some(NodeKind::ImplTraitDef | NodeKind::NamedImplTraitDef) => {
+                        Some(
+                            NodeKind::ImplTraitDef
+                            | NodeKind::NegImplTraitDef
+                            | NodeKind::NamedImplTraitDef,
+                        ) => {
                             return self.lower_impl_trait_def(cursor, phase, modifiers.is_unsafe);
                         }
                         Some(NodeKind::ImplUse) => {
@@ -1704,6 +1708,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     | NodeKind::ImplDef
                     | NodeKind::NamedImplDef
                     | NodeKind::ImplTraitDef
+                    | NodeKind::NegImplTraitDef
                     | NodeKind::NamedImplTraitDef
                     | NodeKind::DeriveDef
                     | NodeKind::NamedDeriveDef
@@ -1756,6 +1761,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                     | NodeKind::ImplDef
                                     | NodeKind::NamedImplDef
                                     | NodeKind::ImplTraitDef
+                                    | NodeKind::NegImplTraitDef
                                     | NodeKind::NamedImplTraitDef
                                     | NodeKind::DeriveDef
                                     | NodeKind::NamedDeriveDef
@@ -2495,6 +2501,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     | NodeKind::ImplDef
                     | NodeKind::NamedImplDef
                     | NodeKind::ImplTraitDef
+                    | NodeKind::NegImplTraitDef
                     | NodeKind::NamedImplTraitDef
                     | NodeKind::DeriveDef
                     | NodeKind::NamedDeriveDef
@@ -2602,6 +2609,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
 
         let impl_def = ImplDef {
             is_unsafe: false,
+            is_negative: false,
             generation_trait: None,
             phase,
             self_ty: self_ty_ref,
@@ -2639,8 +2647,13 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
         phase: ImplementationPhase,
         is_unsafe: bool,
     ) -> OwnerId {
-        let Some((kind @ (NodeKind::ImplTraitDef | NodeKind::NamedImplTraitDef), span, children)) =
-            self.ast.get_node(node)
+        let Some((
+            kind @ (NodeKind::ImplTraitDef
+            | NodeKind::NegImplTraitDef
+            | NodeKind::NamedImplTraitDef),
+            span,
+            children,
+        )) = self.ast.get_node(node)
         else {
             let fallback_span = self.ast.get_span(node).unwrap_or_default();
             self.emit_malformed(
@@ -2696,6 +2709,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
 
         let impl_def = ImplDef {
             is_unsafe,
+            is_negative: kind == NodeKind::NegImplTraitDef,
             generation_trait: None,
             phase,
             self_ty: self_ty_ref,

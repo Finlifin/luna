@@ -15,7 +15,7 @@ use symbol::DefId;
 /// Magic header for serialized per-file `OwnedFileHir` payloads inside `FileHirBacking::InMemory`.
 pub const OWNED_FILE_HIR_MAGIC: [u8; 4] = *b"FHIR";
 
-pub const OWNED_FILE_HIR_VERSION: u32 = 8;
+pub const OWNED_FILE_HIR_VERSION: u32 = 9;
 
 /// Dense expression index inside one [`OwnedFileHir`].
 #[repr(transparent)]
@@ -583,6 +583,7 @@ pub struct OwnedTraitDef {
 #[derive(Clone, Debug)]
 pub struct OwnedImplDef {
     pub is_comptime_phase: bool,
+    pub is_negative: bool,
     pub self_ty: OwnedExprId,
     pub trait_ref: Option<OwnedExprId>,
     pub clause_params: Vec<OwnedClauseParam>,
@@ -1299,6 +1300,7 @@ impl<'a, 'hir> FileHirLowerer<'a, 'hir> {
             }),
             hir::ItemKind::Impl(i) => OwnedItemKind::Impl(OwnedImplDef {
                 is_comptime_phase: matches!(i.phase, hir::ImplementationPhase::Comptime),
+                is_negative: i.is_negative,
                 self_ty: self.lower_expr(i.self_ty),
                 trait_ref: i.trait_ref.map(|e| self.lower_expr(e)),
                 clause_params: self.lower_clause_params(i.clause_params),
@@ -3499,6 +3501,7 @@ fn enc_item(e: &mut Enc, item: &OwnedItem) {
         OwnedItemKind::Impl(im) => {
             e.u8(11);
             e.bool(im.is_comptime_phase);
+            e.bool(im.is_negative);
             e.u32(im.self_ty.0);
             e.opt_expr(im.trait_ref);
             enc_clause_params(e, &im.clause_params);
@@ -3755,6 +3758,7 @@ fn dec_item(d: &mut Dec<'_>) -> Result<OwnedItem, String> {
         }
         11 => {
             let is_comptime_phase = d.bool()?;
+            let is_negative = d.bool()?;
             let self_ty = OwnedExprId(d.u32()?);
             let trait_ref = d.opt_expr()?;
             let clause_params = dec_clause_params(d)?;
@@ -3766,6 +3770,7 @@ fn dec_item(d: &mut Dec<'_>) -> Result<OwnedItem, String> {
             }
             OwnedItemKind::Impl(OwnedImplDef {
                 is_comptime_phase,
+                is_negative,
                 self_ty,
                 trait_ref,
                 clause_params,

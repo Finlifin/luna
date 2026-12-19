@@ -1726,7 +1726,8 @@ impl Fcu {
         }
 
         for impl_decl in candidates {
-            if visited.contains(&(trait_decl, impl_decl)) {
+            if visited.contains(&(trait_decl, impl_decl)) || self.decls.is_negative_impl(impl_decl)
+            {
                 continue;
             }
             let Some(hdr) = self.decls.impls.get(impl_decl.0) else {

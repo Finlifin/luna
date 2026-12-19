@@ -704,12 +704,27 @@ pub fn check_bucket_coherence(
                 }
             }
 
+            let neg_a = fcu.decls.is_negative_impl(decl_a);
+            let neg_b = fcu.decls.is_negative_impl(decl_b);
+            let neg_pos_disjoint = unified
+                && neg_a != neg_b
+                && QueryPhase::phases_overlap(hdr_a.phase, hdr_b.phase)
+                && clauses_mutually_contradictory(
+                    pool,
+                    tid,
+                    &mut arena,
+                    &metas_a,
+                    &clauses_a.requirements,
+                    &metas_b,
+                    &clauses_b.requirements,
+                );
             let witness = if unified {
                 freeze_type_ref(&arena, pool, tid, subj_a).ok()
             } else {
                 None
             };
             let complementary_same_relation = unified
+                && neg_a == neg_b
                 && prec_a == prec_b
                 && !QueryPhase::phases_overlap(hdr_a.phase, hdr_b.phase)
                 && complementary_heads_and_conditions_equivalent(
@@ -718,10 +733,33 @@ pub fn check_bucket_coherence(
                 );
             arena.rollback(cp);
 
-            if !unified {
+            if !unified || neg_pos_disjoint {
                 report
                     .assessments
                     .push((decl_a, decl_b, PairAssessment::Disjoint));
+            } else if neg_a != neg_b && QueryPhase::phases_overlap(hdr_a.phase, hdr_b.phase) {
+                // DR-0013 A1 (`docs/traits/coherence.md:52`): an explicit negative impl
+                // (`impl not C for T`) conflicts with ANY overlapping positive impl in the
+                // same phase regardless of structural precision (e.g. `impl not Send for Rc<T>`
+                // statically blocks `unsafe impl Send for Rc<Local>`).
+                report.assessments.push((
+                    decl_a,
+                    decl_b,
+                    PairAssessment::Overlap {
+                        impl_a: decl_a,
+                        impl_b: decl_b,
+                        precision: prec_a.max(prec_b),
+                        witness,
+                    },
+                ));
+                report.conflicts.push(CoherenceConflict::Overlap {
+                    code: COHERENCE_OVERLAP_CODE,
+                    trait_id: hdr_a.trait_decl,
+                    impl_a: decl_a,
+                    impl_b: decl_b,
+                    precision: prec_a.max(prec_b),
+                    witness,
+                });
             } else if prec_a > prec_b {
                 report.assessments.push((
                     decl_a,
@@ -778,6 +816,119 @@ pub fn check_bucket_coherence(
     }
 
     report
+}
+
+fn same_unified_clause_term(
+    pool: &SemanticPool,
+    tid: ThreadId,
+    arena: &mut InferenceArena<'_>,
+    ta: TermId,
+    metas_a: &[InferTermId],
+    tb: TermId,
+    metas_b: &[InferTermId],
+) -> bool {
+    let ia = if metas_a.is_empty() {
+        arena.frozen(TypeRef::from_closed(ta))
+    } else {
+        arena.instantiate(ta, RuntimeEnvId::EMPTY, metas_a)
+    };
+    let ib = if metas_b.is_empty() {
+        arena.frozen(TypeRef::from_closed(tb))
+    } else {
+        arena.instantiate(tb, RuntimeEnvId::EMPTY, metas_b)
+    };
+    if let (Some(ma), Some(mb)) = (
+        resolve_to_unbound_meta(pool, arena, ia),
+        resolve_to_unbound_meta(pool, arena, ib),
+    ) {
+        return ma == mb;
+    }
+    if let (Ok(fa), Ok(fb)) = (
+        freeze_type_ref(arena, pool, tid, ia),
+        freeze_type_ref(arena, pool, tid, ib),
+    ) {
+        return fa == fb;
+    }
+    false
+}
+
+fn clauses_mutually_contradictory(
+    pool: &SemanticPool,
+    tid: ThreadId,
+    arena: &mut InferenceArena<'_>,
+    metas_a: &[InferTermId],
+    reqs_a: &[ClauseItem],
+    metas_b: &[InferTermId],
+    reqs_b: &[ClauseItem],
+) -> bool {
+    for ca in reqs_a {
+        for cb in reqs_b {
+            match (ca, cb) {
+                (
+                    ClauseItem::TraitBound {
+                        subject: s_pos,
+                        trait_id: tr_pos,
+                        trait_args: a_pos,
+                    },
+                    ClauseItem::NotTraitBound {
+                        subject: s_neg,
+                        trait_id: tr_neg,
+                        trait_args: a_neg,
+                    },
+                ) => {
+                    if tr_pos == tr_neg
+                        && a_pos.len() == a_neg.len()
+                        && same_unified_clause_term(pool, tid, arena, *s_pos, metas_a, *s_neg, metas_b)
+                        && a_pos.iter().zip(a_neg.iter()).all(|(&pa, &pb)| {
+                            same_unified_clause_term(pool, tid, arena, pa, metas_a, pb, metas_b)
+                        })
+                    {
+                        return true;
+                    }
+                }
+                (
+                    ClauseItem::NotTraitBound {
+                        subject: s_neg,
+                        trait_id: tr_neg,
+                        trait_args: a_neg,
+                    },
+                    ClauseItem::TraitBound {
+                        subject: s_pos,
+                        trait_id: tr_pos,
+                        trait_args: a_pos,
+                    },
+                ) => {
+                    if tr_pos == tr_neg
+                        && a_pos.len() == a_neg.len()
+                        && same_unified_clause_term(pool, tid, arena, *s_neg, metas_a, *s_pos, metas_b)
+                        && a_neg.iter().zip(a_pos.iter()).all(|(&pa, &pb)| {
+                            same_unified_clause_term(pool, tid, arena, pa, metas_a, pb, metas_b)
+                        })
+                    {
+                        return true;
+                    }
+                }
+                (
+                    ClauseItem::TypeEq { left: la, right: ra },
+                    ClauseItem::TypeNeq { left: lb, right: rb },
+                )
+                | (
+                    ClauseItem::TypeNeq { left: la, right: ra },
+                    ClauseItem::TypeEq { left: lb, right: rb },
+                ) => {
+                    let direct = same_unified_clause_term(pool, tid, arena, *la, metas_a, *lb, metas_b)
+                        && same_unified_clause_term(pool, tid, arena, *ra, metas_a, *rb, metas_b);
+                    let swapped = same_unified_clause_term(pool, tid, arena, *la, metas_a, *rb, metas_b)
+                        && same_unified_clause_term(pool, tid, arena, *ra, metas_a, *lb, metas_b);
+                    if direct || swapped {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 fn resolve_to_unbound_meta(

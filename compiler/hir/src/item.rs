@@ -377,6 +377,7 @@ pub enum ImplementationPhase {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImplDef<'hir> {
     pub is_unsafe: bool,
+    pub is_negative: bool,
     /// Strategy applicability is checked against the full requested interface.
     pub generation_trait: Option<&'hir Expr<'hir>>,
     pub phase: ImplementationPhase,

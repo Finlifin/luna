@@ -47,8 +47,8 @@ pub use calls::{
     NoLambdaChecker, ParamRole, ResolvedCall, RoutedParamSource, infer_call, route_call_arguments,
 };
 pub use capabilities::{
-    CapabilityEnv, CapabilityOutcome, CapabilityWitness, TraitGoal, discharge_clauses,
-    discharge_trait_goal,
+    CapabilityEnv, CapabilityOutcome, CapabilityWitness, NegativeBoundOutcome, TraitGoal,
+    discharge_clauses, discharge_trait_goal, prove_negative_trait_bound,
 };
 pub use codec::{
     ClauseItem, DecodedImplClauses, ParamDecl, clause_tag, decode_clauses, decode_decl_slice,

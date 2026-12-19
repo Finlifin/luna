@@ -1154,6 +1154,7 @@ impl<'a> HashCtx<'a> {
 
     fn hash_impl_header(&mut self, def: &ImplDef<'_>) {
         self.bool(def.is_unsafe);
+        self.bool(def.is_negative);
         self.hash_impl_phase(def.phase);
         self.bool(def.is_unsafe);
         self.hash_clause_params(def.clause_params);

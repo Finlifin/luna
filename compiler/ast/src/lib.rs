@@ -566,6 +566,7 @@ pub enum NodeKind {
     NamedImplDef, // a, b, N, c (name, type, clauses, body)
     // impl expr for expr clauses? { (assoc_decl | definition | statement)* }
     ImplTraitDef, // a, b, N, c
+    NegImplTraitDef, // a, b, N, c (`impl not Trait for Type`)
     // impl:id expr for expr clauses? { (assoc_decl | definition | statement)* }
     NamedImplTraitDef, // a, b, c, N, d (name, trait, type, clauses, body)
     // extend expr clauses? { (definition | statement)* }
@@ -1056,6 +1057,7 @@ impl NodeKind {
             ImplDef,
             NamedImplDef,
             ImplTraitDef,
+            NegImplTraitDef,
             NamedImplTraitDef,
             ExtendDef,
             ExtendTraitDef,
@@ -1351,7 +1353,7 @@ impl NodeKind {
             StructDef | EnumDef | EffectEnumDef | UnionDef | ImplDef | ExtendDef
             | TestTemplateDef => NodeType::TypeDefChildren, // a, N, b
             TraitDef => NodeType::TraitDefChildren,                             // a, b, N, c
-            ImplTraitDef => NodeType::ImplTraitDefChildren,                     // a, b, N, c
+            ImplTraitDef | NegImplTraitDef => NodeType::ImplTraitDefChildren, // a, b, N, c
             NamedImplDef => NodeType::NamedImplDefChildren,                     // a, b, N, c
             NamedImplTraitDef => NodeType::NamedImplTraitDefChildren,           // a, b, c, N, d
             ExtendTraitDef => NodeType::ExtendTraitDefChildren,                 // a, b, N, c

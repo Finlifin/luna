@@ -1,7 +1,7 @@
 # Issue 0123: `enforce_instantiated_capabilities` Skips Definition-Site Trait/`requires` Bounds on Rigid Generics and Discharges `requires not (T :- Trait)` via Closed-World Negation-as-Failure
 
 - **Severity**: High / Critical (Spec Violation of Ordinary Definition-Site Checking + Open-World Negative-Bound Coherence Violation)
-- **Status**: Open (reproduced on `sound/fixes@24530a89` / `luna-s1-w34`)
+- **Status**: Resolved (ordinary definition-site checks for `TraitBound`/`NotTraitBound`/`TypeEq`/`TypeNeq`/`ComptimePred` enforced in `enforce_instantiated_capabilities`; closed-world NAF replaced by DR-0013 A1 open-world negative bound discharge with explicit `impl not C for T`, PTC hypotheses, built-in mutual exclusions, and closed local orphan pairs per `docs/traits/coherence.md:52`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:20810-20829` (`is_checkable_subj` returns `false` for `TermData::Rigid` and `TermData::Bound`)
   - `compiler/fcu_elab/src/exprs.rs:20973-20994` (`ClauseItem::TraitBound` skipped whenever `!is_checkable_subj(inst_subj)`)

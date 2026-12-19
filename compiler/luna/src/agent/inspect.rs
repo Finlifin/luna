@@ -2106,6 +2106,7 @@ fn extract_expanded_top_item(
         NodeKind::ImplDef
         | NodeKind::NamedImplDef
         | NodeKind::ImplTraitDef
+        | NodeKind::NegImplTraitDef
         | NodeKind::NamedImplTraitDef => "impl",
         NodeKind::TypealiasDef => "typealias",
         NodeKind::NewtypeDef => "newtype",

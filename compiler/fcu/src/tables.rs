@@ -757,8 +757,15 @@ pub struct FrozenImplIndex {
     frozen: RwLock<(FrozenSwissTable<ImplBucketKey, (u32, u32)>, Box<[DeclId]>)>,
     /// True whenever `publish_bucket` has inserted/updated a bucket since the last `freeze()`.
     has_post_freeze_dynamic: AtomicBool,
-    /// Per-trait blanket impl lists.
+    /// Per-trait blanket impl lists (positive impls only).
     blankets: RwLock<FxHashMap<DeclId, Box<[DeclId]>>>,
+    /// Explicit negative trait impls (`impl not C for T`, DR-0013 A1), kept strictly
+    /// disjoint from positive `lookup_bucket`/`lookup_blankets` so no positive solver
+    /// or oracle (`fcu_tyres`, `fcu_ptc`, `fcu_verify`, `fcu_iir`) can ever observe a
+    /// negative impl as a positive witness.
+    negative_buckets: RwLock<FxHashMap<ImplBucketKey, Box<[DeclId]>>>,
+    /// Per-trait negative blanket impl lists (`impl not C for T where T`).
+    negative_blankets: RwLock<FxHashMap<DeclId, Box<[DeclId]>>>,
     publish_count: AtomicU64,
 }
 
@@ -771,6 +778,8 @@ impl FrozenImplIndex {
             frozen: RwLock::new((FrozenSwissTable::empty(), Box::new([]))),
             has_post_freeze_dynamic: AtomicBool::new(false),
             blankets: RwLock::new(FxHashMap::default()),
+            negative_buckets: RwLock::new(FxHashMap::default()),
+            negative_blankets: RwLock::new(FxHashMap::default()),
             publish_count: AtomicU64::new(0),
         }
     }
@@ -814,6 +823,21 @@ impl FrozenImplIndex {
 
     pub fn publish_blankets(&self, trait_id: DeclId, impls: Vec<DeclId>) {
         self.blankets
+            .write()
+            .insert(trait_id, impls.into_boxed_slice());
+        self.publish_count.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn publish_negative_bucket(&self, trait_id: DeclId, head: TypeHeadKey, impls: Vec<DeclId>) {
+        let key = ImplBucketKey { trait_id, head };
+        self.negative_buckets
+            .write()
+            .insert(key, impls.into_boxed_slice());
+        self.publish_count.fetch_add(1, Ordering::Release);
+    }
+
+    pub fn publish_negative_blankets(&self, trait_id: DeclId, impls: Vec<DeclId>) {
+        self.negative_blankets
             .write()
             .insert(trait_id, impls.into_boxed_slice());
         self.publish_count.fetch_add(1, Ordering::Release);
@@ -907,6 +931,23 @@ impl FrozenImplIndex {
             .read()
             .get(&trait_id)
             .map(|s| SmallVec::from_slice(s))
+            .unwrap_or_default()
+    }
+
+    pub fn lookup_negative_bucket(&self, trait_id: DeclId, head: TypeHeadKey) -> Vec<DeclId> {
+        let key = ImplBucketKey { trait_id, head };
+        self.negative_buckets
+            .read()
+            .get(&key)
+            .map(|s| s.to_vec())
+            .unwrap_or_default()
+    }
+
+    pub fn lookup_negative_blankets(&self, trait_id: DeclId) -> Vec<DeclId> {
+        self.negative_blankets
+            .read()
+            .get(&trait_id)
+            .map(|s| s.to_vec())
             .unwrap_or_default()
     }
 }
@@ -1460,6 +1501,8 @@ pub struct Protocols {
     pub drop_trait: Option<DeclId>,
     pub once_trait: Option<DeclId>,
     pub linear_trait: Option<DeclId>,
+    pub send_trait: Option<DeclId>,
+    pub sync_trait: Option<DeclId>,
     pub option_case_trait: Option<DeclId>,
     pub variadic_collector_trait: Option<DeclId>,
     pub extended_variadic_collector_trait: Option<DeclId>,

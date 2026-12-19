@@ -318,7 +318,10 @@ impl<'a> Formatter<'a> {
                 self.format_impl_or_extend_inherent(inner_node, kind, inner_slot),
                 true,
             ),
-            NodeKind::ImplTraitDef | NodeKind::NamedImplTraitDef | NodeKind::ExtendTraitDef => (
+            NodeKind::ImplTraitDef
+            | NodeKind::NegImplTraitDef
+            | NodeKind::NamedImplTraitDef
+            | NodeKind::ExtendTraitDef => (
                 self.format_impl_or_extend_trait(inner_node, kind, inner_slot),
                 true,
             ),
@@ -1259,10 +1262,12 @@ impl<'a> Formatter<'a> {
                     slot.first + 3,
                 )
             } else {
-                let kw = if kind == NodeKind::ImplTraitDef {
-                    "impl "
+                let (kw, start_off) = if kind == NodeKind::ImplTraitDef {
+                    ("impl ", 1)
+                } else if kind == NodeKind::NegImplTraitDef {
+                    ("impl not ", 2)
                 } else {
-                    "extend "
+                    ("extend ", 1)
                 };
                 (
                     Doc::str(kw),
@@ -1270,7 +1275,7 @@ impl<'a> Formatter<'a> {
                     ch[1],
                     self.parsed.ast.get_multi_child_slice(ch[2]).unwrap_or(&[]),
                     ch[3],
-                    slot.first + 1,
+                    slot.first + start_off,
                 )
             };
 

@@ -1521,6 +1521,15 @@ impl Parser<'_> {
                 0
             };
 
+            let is_negative = p.eat_token(TokenKind::Not);
+            if is_negative && impl_name != 0 {
+                return Err(ParseError::invalid_syntax(
+                    "negative trait implementation cannot be named (`impl:name not ...` is forbidden)".to_string(),
+                    p.peek_next_token().kind,
+                    p.next_token_span(),
+                ));
+            }
+
             let expr = p.try_expr_without_extended_call()?;
             if expr == 0 {
                 return Err(ParseError::invalid_syntax(
@@ -1538,7 +1547,7 @@ impl Parser<'_> {
             }
 
             if p.eat_token(TokenKind::For) {
-                // impl(:id)? expr for expr clauses? { (assoc_decl | definition | statement)* }
+                // impl(:id)? not? expr for expr clauses? { (assoc_decl | definition | statement)* }
                 let ty = p.try_expr_without_extended_call()?;
                 if ty == 0 {
                     return Err(ParseError::invalid_syntax(
@@ -1556,21 +1565,29 @@ impl Parser<'_> {
                 }
                 let clauses = p.try_clauses()?;
 
-                if !p.peek(TokenKind::LBrace.as_ref()) {
-                    return Err(ParseError::invalid_syntax(
-                        "Expected a block after `impl ... for` declaration".to_string(),
-                        p.peek_next_token().kind,
-                        p.next_token_span(),
-                    ));
-                }
+                let block = if is_negative && !p.peek(TokenKind::LBrace.as_ref()) {
+                    // Allow `impl not Trait for Type where ...;` as well as `{}`.
+                    let _ = p.eat_token(TokenKind::Semi);
+                    NodeBuilder::new(NodeKind::Block, p.current_span())
+                        .add_multiple_children(Vec::new())
+                        .build(&mut p.ast)
+                } else {
+                    if !p.peek(TokenKind::LBrace.as_ref()) {
+                        return Err(ParseError::invalid_syntax(
+                            "Expected a block after `impl ... for` declaration".to_string(),
+                            p.peek_next_token().kind,
+                            p.next_token_span(),
+                        ));
+                    }
 
-                let block = p.try_block_with_rules(&[
-                    Rule::semicolon("associated declaration", |p| p.try_assoc_decl()),
-                    Rule::comma("property", |p| p.try_property()),
-                    Rule::semicolon("statement or definition", |p| {
-                        p.try_statement_or_definition()
-                    }),
-                ])?;
+                    p.try_block_with_rules(&[
+                        Rule::semicolon("associated declaration", |p| p.try_assoc_decl()),
+                        Rule::comma("property", |p| p.try_property()),
+                        Rule::semicolon("statement or definition", |p| {
+                            p.try_statement_or_definition()
+                        }),
+                    ])?
+                };
 
                 if impl_name != 0 {
                     Ok(
@@ -1583,7 +1600,12 @@ impl Parser<'_> {
                             .build(&mut p.ast),
                     )
                 } else {
-                    Ok(NodeBuilder::new(NodeKind::ImplTraitDef, p.current_span())
+                    let node_kind = if is_negative {
+                        NodeKind::NegImplTraitDef
+                    } else {
+                        NodeKind::ImplTraitDef
+                    };
+                    Ok(NodeBuilder::new(node_kind, p.current_span())
                         .add_single_child(expr)
                         .add_single_child(ty)
                         .add_multiple_children(clauses)
@@ -1591,6 +1613,13 @@ impl Parser<'_> {
                         .build(&mut p.ast))
                 }
             } else {
+                if is_negative {
+                    return Err(ParseError::invalid_syntax(
+                        "negative `impl not` requires a trait and `for <Type>`".to_string(),
+                        p.peek_next_token().kind,
+                        p.next_token_span(),
+                    ));
+                }
                 // impl(:id)? expr clauses? { (definition | statement)* }
                 let clauses = p.try_clauses()?;
                 if !p.peek(TokenKind::LBrace.as_ref()) {

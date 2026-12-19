@@ -859,6 +859,9 @@ impl<'fcu> PerThread<'fcu> {
         }
 
         for impl_decl in impls {
+            if self.fcu.decls.is_negative_impl(impl_decl) {
+                continue;
+            }
             if self.fcu.decls.impls.get(impl_decl.0).is_none()
                 && self.fcu.decls.meta(impl_decl).is_some()
             {

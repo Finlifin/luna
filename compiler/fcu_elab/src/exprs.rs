@@ -1294,6 +1294,9 @@ fn elaborate_expr_guarded(
                 cands.extend(elab.local_impl_overlay.candidates(tr_decl, head));
                 cands.extend(elab.pt.fcu.impl_index.lookup_blankets(tr_decl));
                 for impl_decl in cands {
+                    if elab.pt.fcu.decls.is_negative_impl(impl_decl) {
+                        continue;
+                    }
                     let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec) else {
                         continue;
                     };
@@ -11859,7 +11862,8 @@ fn elaborate_call_expr(
                         let qctx = ImplQueryContext::new(
                             &elab.local_impl_overlay,
                             &elab.mounted_named_impls,
-                        );
+                        )
+                        .with_caller_pkg(elab.pkg);
                         let mut world = FcuPtcWorld::new(elab.pt.fcu);
                         let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
                         let mut budget = TyBudget::default();
@@ -13070,7 +13074,8 @@ fn elaborate_call_expr(
                         let qctx = ImplQueryContext::new(
                             &elab.local_impl_overlay,
                             &elab.mounted_named_impls,
-                        );
+                        )
+                        .with_caller_pkg(elab.pkg);
                         let mut world = FcuPtcWorld::new(elab.pt.fcu);
                         let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
                         let mut budget = TyBudget::default();
@@ -13781,15 +13786,25 @@ fn elaborate_call_expr(
             ir_inputs.push(ir_a);
             ir_input_pairs.push((ir_a, ir_ty));
         }
-        check_meta_structural_builtin_call(
-            exec,
-            elab,
-            bname.as_str(),
-            &ir_input_pairs,
-            expected,
-            false,
-            span,
-        )?;
+        let is_meta_wrapper_forwarder = elab.pt.fcu.decls.meta(elab.owner_decl).is_some_and(|m| {
+            elab.pt
+                .fcu
+                .packages
+                .package_name(m.pkg)
+                .is_some_and(|s| elab.pool().sym_str(s) == "meta")
+                && elab.pool().sym_str(m.name) == bname.as_str()
+        });
+        if !is_meta_wrapper_forwarder {
+            check_meta_structural_builtin_call(
+                exec,
+                elab,
+                bname.as_str(),
+                &ir_input_pairs,
+                expected,
+                false,
+                span,
+            )?;
+        }
         let bsym = elab.intern_sym(bname);
         let res_ty = expected.unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE));
         let binding = body_ir::IntrinsicBinding {
@@ -19504,6 +19519,9 @@ fn resolve_and_eval_implicit_passing(
     let pass_sym = elab.intern_sym("pass");
     let mut matched_pass: Option<DeclId> = None;
     for impl_decl in candidates {
+        if elab.pt.fcu.decls.is_negative_impl(impl_decl) {
+            continue;
+        }
         let Ok(impl_hdr) = elab.pt.ensure_impl_header(impl_decl, exec).copied() else {
             continue;
         };
@@ -19998,7 +20016,8 @@ fn check_tuple_against_refined_expected(
                 };
                 if is_closed_concrete_term_rec(elab.pool(), check_ty, 0, true) {
                     let qctx =
-                        ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+                        ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
+                            .with_caller_pkg(elab.pkg);
                     let mut world = FcuPtcWorld::new(elab.pt.fcu);
                     let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
                     let mut budget = TyBudget::default();
@@ -24487,7 +24506,8 @@ fn enforce_instantiated_capabilities(
                            trait_id: DeclId,
                            inst_args: &SmallVec<[TermId; 4]>|
      -> bool {
-        let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+        let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
+                            .with_caller_pkg(elab.pkg);
         let mut world = FcuPtcWorld::new(elab.pt.fcu);
         let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
         let mut budget = TyBudget::default();
@@ -24699,89 +24719,66 @@ fn enforce_instantiated_capabilities(
                 let args_rigid_checkable = inst_args
                     .iter()
                     .all(|&a| is_rigid_checkable_term(elab.pool(), a, 0));
-                if is_checkable_subj(elab.pool(), inst_subj) && args_closed {
+                let checkable = (is_checkable_subj(elab.pool(), inst_subj) && args_closed)
+                    || (!in_loose_or_deferred
+                        && is_ordinary_checkable_subj(elab.pool(), inst_subj)
+                        && args_rigid_checkable);
+                if checkable {
                     let subj_env = env_for_subject(elab.pool(), subject);
-                    if check_trait_sat(exec, elab, inst_subj, subj_env, trait_id, &inst_args) {
-                        let subj_str = elab.format_term(inst_subj);
-                        let trait_name = elab
-                            .pt
+                    let qctx =
+                        ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
+                            .with_caller_pkg(elab.pkg);
+                    let mut world = FcuPtcWorld::new(elab.pt.fcu);
+                    let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
+                    let mut budget = TyBudget::default();
+                    let outcome = fcu_tyres::prove_negative_trait_bound(
+                        elab.pt,
+                        Some(exec),
+                        &qctx,
+                        &lex_caps,
+                        TypeRef::new(inst_subj, subj_env),
+                        trait_id,
+                        &inst_args,
+                        phase,
+                        &mut ptc_adapter,
+                        &mut budget,
+                    );
+                    let trait_name = || {
+                        elab.pt
                             .fcu
                             .decls
                             .meta(trait_id)
                             .map(|m| elab.pool().sym_str(m.name).to_string())
-                            .unwrap_or_else(|| format!("trait#{}", trait_id.0));
-                        let diag = elab.emit_error(
-                            span,
-                            Some(2237),
-                            format!(
-                                "negated trait bound violated: `{subj_str}` implements `{trait_name}`"
-                            ),
-                        );
-                        return Err(ElabError::Failed(diag));
-                    }
-                } else if !in_loose_or_deferred
-                    && is_ordinary_checkable_subj(elab.pool(), inst_subj)
-                    && args_rigid_checkable
-                {
-                    let subj_env = env_for_subject(elab.pool(), subject);
-                    let trait_name = elab
-                        .pt
-                        .fcu
-                        .decls
-                        .meta(trait_id)
-                        .map(|m| elab.pool().sym_str(m.name).to_string())
-                        .unwrap_or_else(|| format!("trait#{}", trait_id.0));
-                    if check_trait_sat(exec, elab, inst_subj, subj_env, trait_id, &inst_args) {
-                        let subj_str = elab.format_term(inst_subj);
-                        let diag = elab.emit_error(
-                            span,
-                            Some(2237),
-                            format!(
-                                "negated trait bound violated: `{subj_str}` implements `{trait_name}`"
-                            ),
-                        );
-                        return Err(ElabError::Failed(diag));
-                    }
-                    // For an open/rigid generic type parameter in ordinary normalization,
-                    // `requires not (U :- Trait)` MUST be backed by a negative proof in lexical
-                    // scope / PTC (or mutual exclusion such as `Linear` vs `Copy`/`Clone`/`Once`/`Drop`).
-                    let raw_args: SmallVec<[u32; 4]> = inst_args.iter().map(|t| t.0).collect();
-                    let args_slice = if raw_args.is_empty() {
-                        fcu::ExtraSlice::EMPTY
-                    } else {
-                        elab.pool().alloc_extra(elab.tid(), &raw_args)
+                            .unwrap_or_else(|| format!("trait#{}", trait_id.0))
                     };
-                    let neg_formula = fcu_ptc::Formula::Not(Box::new(fcu_ptc::Formula::has_trait(
-                        inst_subj, trait_id, args_slice,
-                    )));
-                    let mut world = FcuPtcWorld::new(elab.pt.fcu);
-                    let ptc_proved =
-                        elab.ptc
-                            .entails(&mut world, &neg_formula, PtcBudget::default())
-                            == QueryOutcome::Valid;
-                    let mutually_excluded = {
-                        let drop_trait = elab.pt.fcu.protocols.drop_trait;
-                        let is_subj_exact = elab.pt.fcu.requires_exact_use(inst_subj, &exact);
-                        let is_subj_copy = copy_trait.is_some_and(|ct| {
-                            check_trait_sat(exec, elab, inst_subj, subj_env, ct, &SmallVec::new())
-                        });
-                        (is_subj_exact
-                            && (copy_trait == Some(trait_id)
-                                || clone_trait == Some(trait_id)
-                                || once_trait == Some(trait_id)
-                                || drop_trait == Some(trait_id)))
-                            || (is_subj_copy && drop_trait == Some(trait_id))
-                    };
-                    if !ptc_proved && !mutually_excluded {
-                        let subj_str = elab.format_term(inst_subj);
-                        let diag = elab.emit_error(
-                            span,
-                            Some(2237),
-                            format!(
-                                "negated trait bound not satisfied: cannot prove `not ({subj_str} :- {trait_name})` in this generic context"
-                            ),
-                        );
-                        return Err(ElabError::Failed(diag));
+                    match outcome {
+                        fcu_tyres::NegativeBoundOutcome::Proved => {}
+                        fcu_tyres::NegativeBoundOutcome::Violated => {
+                            let subj_str = elab.format_term(inst_subj);
+                            let diag = elab.emit_error(
+                                span,
+                                Some(2237),
+                                format!(
+                                    "negated trait bound violated: `{subj_str}` implements `{}`",
+                                    trait_name()
+                                ),
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
+                        fcu_tyres::NegativeBoundOutcome::Unproved
+                        | fcu_tyres::NegativeBoundOutcome::Pending(_)
+                        | fcu_tyres::NegativeBoundOutcome::BudgetExhausted => {
+                            let subj_str = elab.format_term(inst_subj);
+                            let diag = elab.emit_error(
+                                span,
+                                Some(2237),
+                                format!(
+                                    "negated trait bound not satisfied: cannot prove `not ({subj_str} :- {})` (requires explicit `impl not`, lexical `requires not`, built-in exclusion, or closed local orphan pair)",
+                                    trait_name()
+                                ),
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
                     }
                 }
             }
@@ -26037,7 +26034,8 @@ fn bit_operator_inputs(
     } else {
         QueryPhase::Runtime
     };
-    let mut qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+    let mut qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
+                            .with_caller_pkg(elab.pkg);
     let heads;
     let head = match plan {
         BitSelectionPlan::Fixed(_, ty) => fcu_tyres::type_head_key_of_term(elab.pool(), ty.core),
@@ -26477,7 +26475,8 @@ fn elaborate_binary_expr(
                 let subj_inf = elab.inf.frozen(l_ty);
                 let sel = {
                     let qctx =
-                        ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+                        ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
+                            .with_caller_pkg(elab.pkg);
                     let mut world = FcuPtcWorld::new(elab.pt.fcu);
                     let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
                     let mut budget = TyBudget::default();
@@ -26836,7 +26835,8 @@ fn try_elaborate_binary_op_via_protocol(
     let method_sym = elab.intern_sym(method_name);
 
     let sel = {
-        let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+        let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
+                            .with_caller_pkg(elab.pkg);
         let mut world = FcuPtcWorld::new(elab.pt.fcu);
         let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
         let mut budget = TyBudget::default();
@@ -26897,7 +26897,8 @@ fn try_elaborate_binary_op_via_protocol(
     );
     if is_generic_or_dyn {
         let outcome = {
-            let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+            let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
+                            .with_caller_pkg(elab.pkg);
             let mut world = FcuPtcWorld::new(elab.pt.fcu);
             let mut adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
             let mut budget = TyBudget::default();
@@ -27232,7 +27233,8 @@ fn try_eval_comptime_bool(
                 QueryPhase::Runtime
             };
             let caps = build_lexical_capability_env(exec, elab, phase);
-            let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+            let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
+                            .with_caller_pkg(elab.pkg);
             let mut world = FcuPtcWorld::new(elab.pt.fcu);
             let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
             let mut budget = TyBudget::default();
@@ -27914,7 +27916,8 @@ fn discharge_copy_trait(
             return false;
         }
     }
-    let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+    let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
+                            .with_caller_pkg(elab.pkg);
     let mut world = FcuPtcWorld::new(elab.pt.fcu);
     let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
     let mut budget = TyBudget::default();
@@ -29221,7 +29224,8 @@ fn iteration_method(
     let caps = build_lexical_capability_env(exec, elab, phase);
     elab.pt
         .ensure_trait_impl_headers_for_term(trait_id, ty.core, exec);
-    let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+    let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
+                            .with_caller_pkg(elab.pkg);
     let mut world = FcuPtcWorld::new(elab.pt.fcu);
     let mut ptc = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
     let goal = TraitGoal::new(ty, trait_id, SmallVec::new(), phase);
@@ -30285,7 +30289,8 @@ fn check_view_argument(
     }
     if let Some(protocol) = elab.pt.fcu.protocols.as_cell_trait {
         let caps = build_lexical_capability_env(exec, elab, QueryPhase::Runtime);
-        let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+        let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
+                            .with_caller_pkg(elab.pkg);
         let mut world = FcuPtcWorld::new(elab.pt.fcu);
         let mut adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
         let goal = fcu_tyres::TraitGoal::new(ty, protocol, SmallVec::new(), QueryPhase::Runtime);
@@ -32498,7 +32503,8 @@ fn probe_trait_member(
         return None;
     };
     let tr_params = decode_param_decls(elab.pool(), tr_hdr.type_params);
-    let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+    let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
+                            .with_caller_pkg(elab.pkg);
     let mut world = FcuPtcWorld::new(elab.pt.fcu);
     let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
     let mut budget = TyBudget::default();
@@ -32527,7 +32533,8 @@ fn probe_trait_member(
             let m = elab.fresh_meta(pd.sort, false);
             query_trait_args.push(elab.inf.meta_term(m));
         }
-        let qctx2 = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+        let qctx2 = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
+                            .with_caller_pkg(elab.pkg);
         let mut world2 = FcuPtcWorld::new(elab.pt.fcu);
         let mut ptc_adapter2 = FcuPtcAdapter::new(&elab.ptc, &mut world2, elab.tid());
         let mut budget2 = TyBudget::default();
@@ -32562,6 +32569,9 @@ fn probe_trait_member(
             }
             let mut matched = None;
             for impl_decl in cands {
+                if elab.pt.fcu.decls.is_negative_impl(impl_decl) {
+                    continue;
+                }
                 let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec) else {
                     continue;
                 };
@@ -32672,7 +32682,8 @@ fn require_qualified_trait(
         return Ok(());
     }
     let caps = build_lexical_capability_env(exec, elab, phase);
-    let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+    let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
+                            .with_caller_pkg(elab.pkg);
     let mut world = FcuPtcWorld::new(elab.pt.fcu);
     let mut adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
     let goal = fcu_tyres::TraitGoal::new(subject, trait_decl, SmallVec::from_slice(args), phase);
@@ -32752,7 +32763,8 @@ pub(crate) fn find_specific_trait_method_for_receiver(
                 lex_goal_args.push(atr.core);
             }
         }
-        let qctx_lex = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+        let qctx_lex = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
+                            .with_caller_pkg(elab.pkg);
         let mut world_lex = FcuPtcWorld::new(elab.pt.fcu);
         let mut ptc_lex = FcuPtcAdapter::new(&elab.ptc, &mut world_lex, elab.tid());
         let mut budget_lex = TyBudget::default();
@@ -32773,7 +32785,8 @@ pub(crate) fn find_specific_trait_method_for_receiver(
         }
     }
 
-    let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+    let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
+                            .with_caller_pkg(elab.pkg);
     let mut world = FcuPtcWorld::new(elab.pt.fcu);
     let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
     let mut budget = TyBudget::default();
@@ -32802,7 +32815,8 @@ pub(crate) fn find_specific_trait_method_for_receiver(
             let m = elab.fresh_meta(pd.sort, false);
             query_trait_args.push(elab.inf.meta_term(m));
         }
-        let qctx2 = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+        let qctx2 = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
+                            .with_caller_pkg(elab.pkg);
         let mut world2 = FcuPtcWorld::new(elab.pt.fcu);
         let mut ptc_adapter2 = FcuPtcAdapter::new(&elab.ptc, &mut world2, elab.tid());
         let mut budget2 = TyBudget::default();
@@ -32832,6 +32846,9 @@ pub(crate) fn find_specific_trait_method_for_receiver(
             }
             let mut matched = None;
             for impl_decl in cands {
+                if elab.pt.fcu.decls.is_negative_impl(impl_decl) {
+                    continue;
+                }
                 let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec) else {
                     continue;
                 };
@@ -33205,7 +33222,8 @@ fn elaborate_dyn_cast_for_trait(
         } else {
             QueryPhase::Runtime
         };
-        let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls);
+        let qctx = ImplQueryContext::new(&elab.local_impl_overlay, &elab.mounted_named_impls)
+                            .with_caller_pkg(elab.pkg);
         let mut world = FcuPtcWorld::new(elab.pt.fcu);
         let mut adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, elab.tid());
         let mut budget = TyBudget::default();

@@ -141,6 +141,9 @@ pub struct ImplQueryContext<'a> {
     pub named_mounts: &'a MountedNamedImpls,
     /// Optional additional heads to probe when subject is `TypeHeadKind::Any` (unresolved meta).
     pub extra_candidate_heads: &'a [TypeHeadKey],
+    /// Calling package identity for open-world negative trait bound checks (DR-0013 A1:
+    /// closed local orphan pair requires both trait and subject to be owned by `caller_pkg`).
+    pub caller_pkg: Option<fcu::PackageId>,
 }
 
 impl<'a> ImplQueryContext<'a> {
@@ -150,7 +153,14 @@ impl<'a> ImplQueryContext<'a> {
             local_overlay,
             named_mounts,
             extra_candidate_heads: &[],
+            caller_pkg: None,
         }
+    }
+
+    #[inline]
+    pub fn with_caller_pkg(mut self, pkg: fcu::PackageId) -> Self {
+        self.caller_pkg = Some(pkg);
+        self
     }
 }
 
@@ -283,6 +293,9 @@ fn collect_candidates<E: UnitExecutor>(
     for decl in pt.fcu.impl_index.lookup_blankets(trait_id) {
         push_unique(decl, ImplSource::BlanketIndex);
     }
+
+    // Explicit negative trait impls (`impl not C for T`) never satisfy positive queries.
+    out.retain(|c| !pt.fcu.decls.is_negative_impl(c.decl));
 
     Ok(out)
 }

@@ -511,6 +511,23 @@ pub fn ok_neg_generic(x: U) -> i32 where U, requires not (U :- Marker) {
         errors.is_empty(),
         "generic with lexical `requires not (U :- Marker)` must succeed, got: {errors:#?}"
     );
+
+    let neg_not_pos = r#"
+pub trait Marker {}
+impl not Marker for i32 {}
+fn need_marker(x: T) -> i32 where T :- Marker {
+    let _ = x;
+    1i32
+}
+pub fn main() -> i32 {
+    need_marker(7i32)
+}
+"#;
+    let (_fcu_np, errors_np) = elaborate_source(neg_not_pos);
+    assert!(
+        errors_np.iter().any(|(c, _)| *c == Some(2237)),
+        "impl not Marker for i32 must NOT satisfy T :- Marker, got: {errors_np:#?}"
+    );
 }
 
 #[test]

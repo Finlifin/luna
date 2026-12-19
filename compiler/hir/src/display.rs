@@ -674,7 +674,7 @@ impl Display for ImplementationPhase {
 
 impl Display for ImplDef<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        form!(f, "impl-definition", "unsafe" => self.is_unsafe, "phase" => self.phase, "generation-trait" => Maybe(self.generation_trait), "self-type" => self.self_ty, "trait" => Maybe(self.trait_ref),
+        form!(f, "impl-definition", "unsafe" => self.is_unsafe, "negative" => self.is_negative, "phase" => self.phase, "generation-trait" => Maybe(self.generation_trait), "self-type" => self.self_ty, "trait" => Maybe(self.trait_ref),
             "clause-params" => List(self.clause_params), "constraints" => List(self.clause_constraints), "items" => Owners(&self.items))
     }
 }

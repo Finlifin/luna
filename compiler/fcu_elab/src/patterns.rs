@@ -5705,6 +5705,9 @@ fn find_protocol_impl(
     }
     let mut fallback: Option<(DeclId, fcu::ImplHeaderData, SmallVec<[TermId; 8]>, DeclId)> = None;
     for impl_decl in cands {
+        if elab.pt.fcu.decls.is_negative_impl(impl_decl) {
+            continue;
+        }
         let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec).copied() else {
             continue;
         };
@@ -5754,6 +5757,9 @@ fn has_marker_trait_impl(
     let mut cands = elab.pt.fcu.impl_index.lookup_bucket(tr, head);
     cands.extend(elab.pt.fcu.impl_index.lookup_blankets(tr));
     for impl_decl in cands {
+        if elab.pt.fcu.decls.is_negative_impl(impl_decl) {
+            continue;
+        }
         let Ok(hdr) = elab.pt.ensure_impl_header(impl_decl, exec).copied() else {
             continue;
         };

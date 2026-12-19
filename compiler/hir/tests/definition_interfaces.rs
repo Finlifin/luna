@@ -225,6 +225,7 @@ fn implementation_assembly_preserves_receiver_and_optional_trait_reference() {
                 };
                 Ok(ImplDef {
                     is_unsafe: false,
+                    is_negative: false,
                     generation_trait: None,
                     phase,
                     self_ty,

@@ -2913,6 +2913,7 @@ fn can_single_line_block_elem(
                 | NodeKind::ImplDef
                 | NodeKind::NamedImplDef
                 | NodeKind::ImplTraitDef
+                | NodeKind::NegImplTraitDef
                 | NodeKind::NamedImplTraitDef
                 | NodeKind::ExtendDef
                 | NodeKind::ExtendTraitDef

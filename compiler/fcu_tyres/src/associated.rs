@@ -301,7 +301,7 @@ fn check_impl_overridable_in_bucket(
 ) -> bool {
     let my_score = term_specificity_score(&fcu.pool, hdr.subject);
     for &other in bucket {
-        if other == impl_decl {
+        if other == impl_decl || fcu.decls.is_negative_impl(other) {
             continue;
         }
         if let Some(other_hdr) = fcu.decls.impls.get(other.0)

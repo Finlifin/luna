@@ -882,12 +882,22 @@ pub fn ingest_packages_into(
     fcu.hir = finalized_store;
 
     // Pre-populate `FrozenImplIndex` buckets + freeze `FrozenInherentIndex` SwissTable.
+    // Route negative impls (`impl not C for T`) into the dedicated negative index so positive
+    // queries across all crates can never observe a negative impl as positive evidence.
     let mut bucket_map: FxHashMap<(DeclId, TypeHeadKey), Vec<DeclId>> = FxHashMap::default();
+    let mut neg_bucket_map: FxHashMap<(DeclId, TypeHeadKey), Vec<DeclId>> = FxHashMap::default();
     for (trait_decl, head, impl_decl) in impl_heads {
-        bucket_map
-            .entry((trait_decl, head))
-            .or_default()
-            .push(impl_decl);
+        if fcu.decls.is_negative_impl(impl_decl) {
+            neg_bucket_map
+                .entry((trait_decl, head))
+                .or_default()
+                .push(impl_decl);
+        } else {
+            bucket_map
+                .entry((trait_decl, head))
+                .or_default()
+                .push(impl_decl);
+        }
     }
     for ((trait_decl, head), new_impls) in bucket_map {
         let mut impls = fcu.impl_index.lookup_bucket(trait_decl, head);
@@ -896,9 +906,25 @@ pub fn ingest_packages_into(
         impls.dedup();
         fcu.impl_index.publish_bucket(trait_decl, head, impls);
     }
+    for ((trait_decl, head), new_impls) in neg_bucket_map {
+        let mut impls = fcu.impl_index.lookup_negative_bucket(trait_decl, head);
+        impls.extend(new_impls);
+        impls.sort();
+        impls.dedup();
+        fcu.impl_index
+            .publish_negative_bucket(trait_decl, head, impls);
+    }
     let mut blanket_map: FxHashMap<DeclId, Vec<DeclId>> = FxHashMap::default();
+    let mut neg_blanket_map: FxHashMap<DeclId, Vec<DeclId>> = FxHashMap::default();
     for (trait_decl, impl_decl) in blanket_impls {
-        blanket_map.entry(trait_decl).or_default().push(impl_decl);
+        if fcu.decls.is_negative_impl(impl_decl) {
+            neg_blanket_map
+                .entry(trait_decl)
+                .or_default()
+                .push(impl_decl);
+        } else {
+            blanket_map.entry(trait_decl).or_default().push(impl_decl);
+        }
     }
     for (trait_decl, new_impls) in blanket_map {
         let mut impls = fcu.impl_index.lookup_blankets(trait_decl);
@@ -906,6 +932,13 @@ pub fn ingest_packages_into(
         impls.sort();
         impls.dedup();
         fcu.impl_index.publish_blankets(trait_decl, impls);
+    }
+    for (trait_decl, new_impls) in neg_blanket_map {
+        let mut impls = fcu.impl_index.lookup_negative_blankets(trait_decl);
+        impls.extend(new_impls);
+        impls.sort();
+        impls.dedup();
+        fcu.impl_index.publish_negative_blankets(trait_decl, impls);
     }
     fcu.impl_index.freeze();
     fcu.inherent_index.freeze();
@@ -1423,6 +1456,7 @@ fn classify_hir_item(
         }
         hir::ItemKind::Impl(i) => {
             flags.set(DeclFlags::IS_UNSAFE, i.is_unsafe);
+            flags.set(DeclFlags::IS_NEGATIVE_IMPL, i.is_negative);
             if matches!(i.phase, hir::ImplementationPhase::Comptime) {
                 flags |= DeclFlags::IS_COMPTIME;
             }
@@ -1521,6 +1555,8 @@ pub(crate) fn register_protocol_if_match(
         ("builtin", "Drop", DeclKind::Trait) => fcu.protocols.drop_trait = Some(decl),
         ("builtin", "Once", DeclKind::Trait) => fcu.protocols.once_trait = Some(decl),
         ("builtin", "Linear", DeclKind::Trait) => fcu.protocols.linear_trait = Some(decl),
+        ("std", "Send", DeclKind::Trait) => fcu.protocols.send_trait = Some(decl),
+        ("std", "Sync", DeclKind::Trait) => fcu.protocols.sync_trait = Some(decl),
         ("builtin", "OptionCase", DeclKind::Trait) => fcu.protocols.option_case_trait = Some(decl),
         ("builtin", "VariadicCollector", DeclKind::Trait) => {
             fcu.protocols.variadic_collector_trait = Some(decl);

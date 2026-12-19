@@ -1,7 +1,7 @@
 # Issue 0219: Built-in `derive Eq`, `Clone`, `Debug` (and `Hash`/`Ord`) on `^attrs.packed.byte` Structs Take Unaligned Field Pointers via `meta.structs.field_ptr` -> 100%-Safe `SIGSEGV`
 
 - **Severity**: Sev-0 (100%-safe `derive` on valid `^attrs.packed.byte` structs crashes with `SIGSEGV` at `-O0` and `-O2`, plus O0-vs-O2 divergence)
-- **Status**: Open on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: Resolved on `dev` (`fcu_elab` enforces `E2211` on safe `meta.structs.field_ptr` for misaligned packed fields, and `library/meta/deriving/runtime/` uses `read_unaligned` for packed struct derives)
 - **Affected Subsystem**:
   - `library/meta/deriving/runtime/{eq.fl:17-19, clone.fl:21,63, debug.fl:82, hash.fl, ord.fl}`: every built-in `derive` calls `structs.field_ptr(self, sym)` on every struct field, including fields of `^attrs.packed.byte` / `^attrs.packed.bit` structs!
   - `library/meta/bindings.fl:440-449` & `compiler/fcu_iir/src/lower.rs:5785-5816`: `.field_ptr'builtin` emits `IirOp::PtrField` for packed struct fields with ZERO `E2211` alignment check!

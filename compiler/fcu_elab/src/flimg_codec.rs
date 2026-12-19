@@ -4133,18 +4133,44 @@ pub fn mount_upstream_flimg(
 
     // Merge restored impl buckets and blankets into `fcu.impl_index` without overwriting earlier packages!
     for ((trait_decl, head), new_impls) in impl_buckets {
-        let mut combined = fcu.impl_index.lookup_bucket(trait_decl, head);
-        combined.extend(new_impls);
-        combined.sort();
-        combined.dedup();
-        fcu.impl_index.publish_bucket(trait_decl, head, combined);
+        let (neg_new, pos_new): (Vec<_>, Vec<_>) = new_impls
+            .into_iter()
+            .partition(|&d| fcu.decls.is_negative_impl(d));
+        if !pos_new.is_empty() {
+            let mut combined = fcu.impl_index.lookup_bucket(trait_decl, head);
+            combined.extend(pos_new);
+            combined.sort();
+            combined.dedup();
+            fcu.impl_index.publish_bucket(trait_decl, head, combined);
+        }
+        if !neg_new.is_empty() {
+            let mut combined = fcu.impl_index.lookup_negative_bucket(trait_decl, head);
+            combined.extend(neg_new);
+            combined.sort();
+            combined.dedup();
+            fcu.impl_index
+                .publish_negative_bucket(trait_decl, head, combined);
+        }
     }
     for (trait_decl, new_impls) in impl_blankets {
-        let mut combined = fcu.impl_index.lookup_blankets(trait_decl);
-        combined.extend(new_impls);
-        combined.sort();
-        combined.dedup();
-        fcu.impl_index.publish_blankets(trait_decl, combined);
+        let (neg_new, pos_new): (Vec<_>, Vec<_>) = new_impls
+            .into_iter()
+            .partition(|&d| fcu.decls.is_negative_impl(d));
+        if !pos_new.is_empty() {
+            let mut combined = fcu.impl_index.lookup_blankets(trait_decl);
+            combined.extend(pos_new);
+            combined.sort();
+            combined.dedup();
+            fcu.impl_index.publish_blankets(trait_decl, combined);
+        }
+        if !neg_new.is_empty() {
+            let mut combined = fcu.impl_index.lookup_negative_blankets(trait_decl);
+            combined.extend(neg_new);
+            combined.sort();
+            combined.dedup();
+            fcu.impl_index
+                .publish_negative_blankets(trait_decl, combined);
+        }
     }
     fcu.impl_index.freeze();
     fcu.inherent_index.freeze();
