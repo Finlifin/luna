@@ -1,0 +1,5 @@
+pub fn discard(value: T)
+where
+    T,
+    outcomes value'drop_outcomes,
+{}
