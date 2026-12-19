@@ -1,0 +1,31 @@
+use builtin.empty_view;
+
+trait Store {
+    spec fn region(*self) -> MemoryView {
+        empty_view()
+    }
+}
+
+struct Inert {
+    v: u32,
+}
+
+impl Store for Inert {
+    spec fn region(*self) -> MemoryView {
+        self
+    }
+}
+
+const inert: Inert = Inert { v: 3u32 }
+const ptr: *Inert = inert.ref;
+
+pub fn use_store()
+where
+    S :- Store,
+    quote p: lift *S,
+    outcomes modify(S.as(Store).region(p)),
+{}
+
+pub fn run() {
+    use_store<Inert, ptr>();
+}
