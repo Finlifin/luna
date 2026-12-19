@@ -6,7 +6,7 @@
 use motion.{Motion, Pose, Transition}
 use silver_layout.{CornerRadii, Rect, Vec2, f32_abs, f32_clamp}
 use silver_raster.FillStyle;
-use silver_text.TextLayout;
+use silver_text.{FontErr, GlyphAtlas, InkSpans, TextLayout, TextShaper, TextStyle}
 use std.collections.Vec;
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
@@ -324,7 +324,18 @@ impl PresentationState {
 }
 
 -- ── PrimitiveStream (Allocator-Parameterized Per-Frame Command List) ─────────
+struct ShapeKey {
+    atlas: u64,
+    generation: u32,
+    style: TextStyle,
+    wrap: f32,
+    scale: f32,
+}
+
+derive Clone, Copy, Eq for ShapeKey;
+
 struct PositionedRun {
+    shape: ?ShapeKey,
     text: String,
     font_px: u16,
     layout: TextLayout,
@@ -379,7 +390,7 @@ where
     {
         self.commands.clear();
 
-        -- Retain shaped single lines by command position. A miss replaces its
+        -- Retain visible layouts by command position. A miss replaces its
         -- slot, so the cache is bounded by the peak number of visible runs.
         self.quad_count.* = 0usize;
         self.shadow_count.* = 0usize;
@@ -389,6 +400,7 @@ where
     pub fn invalidate_text(*self) {
         for i in 0usize..self.text_runs.len() {
             self.text_runs[i].font_px.* = 0u16;
+            self.text_runs[i].shape.* = null;
         }
     }
 
@@ -405,7 +417,10 @@ where
                 and system(),
     {
         let i = self.text_count.*;
-        return false while i >= self.text_runs.len() or self.text_runs[i].font_px.* != px or not self.text_runs[i].text.equals_str(text);
+        return false while i >= self.text_runs.len()
+            or px == 0u16
+            or self.text_runs[i].font_px.* != px
+            or not self.text_runs[i].text.equals_str(text);
         let width = self.text_runs[i].layout.bounds().width;
         return false while width > rect.width;
         let x = rect.x + (rect.width - width) * f32_clamp(align, 0.0f32, 1.0f32);
@@ -615,6 +630,70 @@ where
         self.commands.push(DrawCmd.bezier(bezier))!;
     }
 
+    -- Only search unused slots. Earlier indices are referenced by live draw
+    -- commands. Bound the search even on unrelated pages with many runs.
+    fn find_shape(*self, key: ShapeKey, text: str, end: usize) -> ?usize {
+        for j in self.text_count.*..end {
+            let cached? = self.text_runs[j].shape.* else { continue; }
+            if cached == key and self.text_runs[j].text.equals_str(text) {
+                return j;
+            }
+        }
+        null
+    }
+
+    pub fn emit_shaped(
+        *self,
+        shaper: *TextShaper,
+        atlas: *GlyphAtlas,
+        text: str,
+        style: TextStyle,
+        wrap: f32,
+        inks: *InkSpans,
+        origin: Vec2,
+        color: LinearColor,
+        .raster_scale: f32 = 1.0f32,
+    ) -> !DecideAllocErr(alloc) !FontErr void
+    where
+        outcomes
+            modify(self, shaper, atlas)
+                and read(text, inks)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.text_runs)
+                and kill(self.commands.buffer())
+                and kill(shaper.advance_view())
+                and kill(atlas.entries_view())
+                and kill(atlas.buckets_view())
+                and kill(atlas.faces_view())
+                and kill(.heap)
+                and system(),
+    {
+        let key = ShapeKey { atlas: atlas.identity(), generation: atlas.generation(), style: style, wrap: wrap, scale: raster_scale }
+        let i = self.text_count.*;
+        let end = self.text_runs.len().min(i + 32usize);
+        if self.find_shape(key, text, end) is j? do {
+            self.text_runs[j].layout.set_inks(inks);
+            self.commands.push(DrawCmd.text_run(i, origin, color))!;
+            if i != j {
+                let _ = self.text_runs.swap(i, j);
+            }
+            self.text_count.* += 1usize;
+            return;
+        }
+
+        var layout = shaper.layout_text(atlas, text, style, wrap, .raster_scale = raster_scale)!;
+        layout.set_inks(inks);
+
+        -- When scrolling towards the beginning, retain the displaced first
+        -- run within the search window for subsequent commands.
+        if end > i + 1usize {
+            let _ = self.text_runs.swap(i, end - 1usize);
+        }
+        self.emit_text(layout, origin, color, .line = text)!;
+        self.text_runs[i].shape.* = key;
+    }
+
     pub fn emit_text(
         *self,
         layout: TextLayout,
@@ -635,7 +714,7 @@ where
                 and system(),
     {
         let run_idx = self.text_count.*;
-        let run = PositionedRun { text: String.from_str(line), font_px: px, layout: layout, offset_y: offset_y }
+        let run = PositionedRun { shape: null, text: String.from_str(line), font_px: px, layout: layout, offset_y: offset_y }
         if run_idx == self.text_runs.len() {
             self.text_runs.push(run);
         } else {

@@ -360,6 +360,10 @@ where
         self.rgba_packer.*.height
     }
 
+    pub spec fn entries_view(*self) -> MemoryView = self.entries.buffer();
+    pub spec fn buckets_view(*self) -> MemoryView = self.buckets.buffer();
+    pub spec fn faces_view(*self) -> MemoryView = self.fonts.faces.buffer();
+
     pub fn generation(*self) -> u32 = self.generation.*;
     pub fn mask_bytes(*self) -> &self.r8_pixels.buffer() Slice<u8> = self.r8_pixels.as_slice();
     pub fn color_bytes(*self) -> &self.rgba_pixels.buffer() Slice<u8> = self.rgba_pixels.as_slice();

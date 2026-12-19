@@ -45,7 +45,7 @@ pub struct TextStyle {
     flags: TextRunFlags,
 }
 
-derive Clone, Copy, Debug for TextStyle;
+derive Clone, Copy, Eq, Debug for TextStyle;
 
 impl TextStyle {
     pub pure fn new(font_px: u16) -> Self {
@@ -374,6 +374,8 @@ where
             cache_misses: 0u64,
         }
     }
+
+    pub spec fn advance_view(*self) -> MemoryView = self.advance_cache.buffer();
 
     pub fn cache_hits(*self) -> u64 {
         self.cache_hits.*
