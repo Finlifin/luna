@@ -1,0 +1,12 @@
+pub fn call(p: *i32, f: %c fn(i32) -> i32) -> i32
+where
+    c: Type.vars.Closure,
+    requires separated(p, carried_view(f)),
+{
+    f(p.*)
+}
+
+pub fn main() -> i32 {
+    var x = 21i32;
+    call(x.ref, |v: i32| -> i32 { v + v })
+}
