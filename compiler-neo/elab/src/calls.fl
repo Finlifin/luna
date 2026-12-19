@@ -1382,6 +1382,13 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 self.instance_callee(n, callee, decl, metas, clauses.env, positional.as_slice())!;
         }
 
+        if target_decl is d? do {
+            -- Default expressions use the declaration's names but not
+            -- its substitutions. A constraint needs both.
+            let file = clauses.input.for_decl(d).ok_or(ElabErr.InvalidDeclaration)!;
+            self.check_static_guards(file, d, selected.callee)!;
+        }
+
         let call =
             self.emit_call(n, selected, args.as_slice(), clauses.values.as_slice(), out, clauses.env)!;
         if self.phase() == .runtime_phase and target_decl.is_some() {
@@ -1670,4 +1677,126 @@ test generic_call_infers_success_before_error_row_embedding {
                 code.ref,
             );
     std.panic.assert(bad matches error ElabErr.TypeMismatch);
+}
+
+-- A concrete call already owns its evaluated comptime arguments. Only
+-- closed selectors can be discharged here. Runtime preconditions stay
+-- on the contract and type propositions stay in Requirements.
+fn selector_operand(file: UnitInput, owner: HirNodeId, id: HirNodeId, depth: u32) -> bool {
+    return false while depth >= 64u32;
+    let h = file.hir;
+    let node = h.node(id).unwrap();
+    let .expr(e) = node.element else { return false; }
+    let tag = h.expr_tag(e).unwrap();
+    if tag == .resolved_param {
+        for i in 0usize..h.node(owner).unwrap().children.len_usize() {
+            let param = h.node(h.child(owner, i).unwrap()).unwrap();
+            continue while not (param.element matches .clause(.parameter)) or param.name != node.name;
+            return has(param.flags, 2u16);
+        }
+        return false;
+    }
+    return true while tag matches .lit or .lit_conv or .resolved_clause_param;
+    return false while not (tag matches .projection or .call or .binary);
+    for i in 0usize..node.children.len_usize() {
+        return false while not selector_operand(file, owner, h.child(id, i).unwrap(), depth + 1u32);
+    }
+    true
+}
+
+impl:closed_guards Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
+    fn check_static_guards(*self, file: UnitInput, decl: DeclId, callee: ExprId) -> !ElabErr void {
+        return while self.checking_inline.* or self.checking_contract.* or self.phase() != .runtime_phase;
+        let item? = file.owner(decl) else { return; }
+        return while item.modifiers.is_comptime or not requirements.constrained(file, item.node);
+        let body = self.unit.*.body.body;
+        let head = BodyExprView<.body = body> { id: callee }
+        let .call(.function { arguments, ... }) = head else { return; }
+        let actual = expr_methods.type_arguments(body, arguments.types)!;
+        for arg in actual.as_slice() {
+            return while arg.has_runtime_env()
+                or not luna_pool.all_closed(fc.pool, [arg.core.*].as_slice());
+        }
+
+        let h = file.hir;
+        var goals = Vec<HirNodeId>.new();
+        var binder = sigs.Binder.open(fc, file, decl)!;
+        for i in 0usize..h.node(item.node).unwrap().children.len_usize() {
+            let clause = h.child(item.node, i).unwrap();
+            let node = h.node(clause).unwrap();
+            continue while not (node.element matches .clause(.requires_clause));
+            for j in 0usize..node.children.len_usize() {
+                let goal = h.child(clause, j).unwrap();
+                let parts = infra_contracts.conjuncts<fc>(file, goal)!;
+                for leaf in parts.as_slice() {
+                    let id = leaf.*;
+                    let .expr(e) = h.element(id).unwrap() else { continue; }
+                    let tag = h.expr_tag(e).unwrap();
+                    if tag == .call and h.node(id).unwrap().children.len == 2u32 {
+                        let name = h.child(id, 0usize).unwrap();
+                        let .test_type(axis)? = type_members.resolve(binder.ref, name)! else { continue; }
+                        let arg = h.child(id, 1usize).unwrap();
+                        let .expr(a) = h.element(arg).unwrap() else { continue; }
+                        continue while h.expr_tag(a) != .resolved_clause_param;
+                        binder.alias_args = actual.as_slice();
+                        let t = binder.ref.resolve(arg)!;
+                        let verdict = if axis < 16u32 {
+                            luna_resolution.type_qualifier(fc.pool.tag_of(t), axis)
+                        } else {
+                            luna_resolution.type_kind(fc, t, axis - 16u32)
+                        }
+                        let valid = verdict.ok_or(ElabErr.UnresolvedMandatoryObligation)!;
+                        return error ElabErr.TypeMismatch while not valid;
+                        continue;
+                    } else {
+                        continue while tag != .binary;
+                        let op = infra_contracts.op<fc>(file, id);
+                        continue while op != "<" and op != ">" and op != "<=" and op != ">=";
+                        continue while not selector_operand(file, item.node, id, 0u32);
+                    }
+                    goals.push(id);
+                }
+            }
+        }
+        return while goals.is_empty();
+        var checked = unit_elab.UnitElab<>.new(decl);
+        checked.normalized_instance = true;
+        checked.ref.subst.extend_from_slice(actual.as_slice());
+        sigs.bind_parameters<fc>(file, checked.ref)!;
+        var state = Expressions<fc, exprs.RuntimeOwner> {
+            pt: self.pt.*,
+            input: file,
+            unit: checked.ref,
+            returns: checked.result,
+            site: item.node,
+            checking_contract: false,
+            frames: Vec<closures.Frame>.new(),
+        }
+        for goal in goals.as_slice() {
+            let valid? = state.ref.inline_selector(goal.*)! else {
+                return error self
+                    .reject(
+                        .UnresolvedMandatoryObligation,
+                        luna_base.diag_codes.E2902,
+                        "closed guard still depends on unknown operands",
+                    );
+            }
+            return error ElabErr.TypeMismatch while not valid;
+        }
+    }
+}
+
+test closed_guards_see_the_selected_type_and_value_arguments {
+    var code = 0u16;
+    let valid =
+        "struct Shape {} impl Shape { pub pure comptime fn width()->usize { 2usize } } "
+        "fn limited(comptime i:usize) where T:Type, requires T == Shape, requires i < T.width() {} "
+        "fn run() { limited<Shape>(1usize); }";
+    let invalid =
+        "struct Shape {} impl Shape { pub pure comptime fn width()->usize { 2usize } } "
+        "fn limited(comptime i:usize) where T:Type, requires T == Shape, requires i < T.width() {} "
+        "fn run() { limited<Shape>(2usize); }";
+    let _ = expr_tests.program(valid, code.ref).unwrap();
+    let rejected = expr_tests.program(invalid, code.ref);
+    std.panic.assert(rejected matches error ElabErr.TypeMismatch);
 }
