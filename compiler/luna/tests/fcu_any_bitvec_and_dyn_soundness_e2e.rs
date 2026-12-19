@@ -2127,3 +2127,229 @@ fn main() -> i32 {
         assert_eq!(build_and_run_opt("issue_0238_positive_generic_and_tuple_null", positive, opt), 42);
     }
 }
+
+#[test]
+fn issue_0256_let_else_requires_diverging_else_branch() {
+    // Non-diverging `else` in `let pat = expr else { ... }` must be rejected with `E2202`.
+    assert_check_rejects(
+        "issue_0256_non_div_let_else_void",
+        r#"
+enum Two { a(u64), b(u64) }
+fn non_div(e: Two) -> i32 {
+    let Two.a(_x) = e else {
+        let _ = 1i32;
+    };
+    42i32
+}
+fn main() -> i32 { non_div(Two.b(1u64)) }
+"#,
+        &["E2202", "diverge"],
+    );
+    assert_check_rejects(
+        "issue_0256_non_div_let_else_value",
+        r#"
+enum Two { a(u64), b(u64) }
+fn non_div(e: Two) -> i32 {
+    let Two.a(_x) = e else { 99i32 };
+    42i32
+}
+fn main() -> i32 { non_div(Two.b(1u64)) }
+"#,
+        &["E2202", "diverge"],
+    );
+    assert_check_rejects(
+        "issue_0256_non_div_let_else_partial_if",
+        r#"
+enum Two { a(u64), b(u64) }
+fn non_div(e: Two, c: bool) -> i32 {
+    let Two.a(_x) = e else {
+        if c { return 0i32; }
+    };
+    42i32
+}
+fn main() -> i32 { non_div(Two.b(1u64), false) }
+"#,
+        &["E2202", "diverge"],
+    );
+
+    // Positive controls: diverging `else { return ...; }`, `else { break; }`, and `else { if c { return } else { return } }`.
+    let positive = r#"
+enum Two { a(i32), b(i32) }
+fn pick(e: Two) -> i32 {
+    let Two.a(x) = e else {
+        return 20i32;
+    };
+    x
+}
+fn loop_break(flag: bool) -> i32 {
+    var acc: i32 = 0i32;
+    var i: i32 = 0i32;
+    while i < 3i32 {
+        i = i + 1i32;
+        let cur = if flag { Two.b(9i32) } else { Two.a(1i32) };
+        let Two.a(x) = cur else {
+            break;
+        };
+        acc = acc + x;
+    }
+    acc
+}
+fn main() -> i32 {
+    pick(Two.b(1i32)) + pick(Two.a(22i32)) + loop_break(true)
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("issue_0256_div_let_else_positive", positive, opt), 42);
+    }
+}
+
+#[test]
+fn issue_0258_then_nested_guard_exhaustiveness_and_bare_refutable_let() {
+    // 1. `PatView::Then` with refutable second pattern must not claim full coverage (`E2301`).
+    assert_check_rejects(
+        "issue_0258_then_non_exhaustive",
+        r#"
+enum One { a(u64), b }
+fn f(e: One) -> i32 {
+    e match {
+        One.a(_) and false is true => 1i32,
+        One.b => 2i32,
+    }
+}
+fn main() -> i32 { f(One.a(7u64)) }
+"#,
+        &["E2301"],
+    );
+
+    // 2. Nested `PatView::Guard` inside variant payload must not claim full coverage (`E2301`).
+    assert_check_rejects(
+        "issue_0258_nested_guard_non_exhaustive",
+        r#"
+enum One { a(u64), b }
+fn f(e: One) -> i32 {
+    e match {
+        One.a(_ if false) => 1i32,
+        One.b => 2i32,
+    }
+}
+fn main() -> i32 { f(One.a(7u64)) }
+"#,
+        &["E2301"],
+    );
+
+    // 3. Bare refutable `let` without `else` must be rejected with `E2301`.
+    assert_check_rejects(
+        "issue_0258_bare_refutable_let_variant",
+        r#"
+enum One { a(u64), b }
+fn main() -> i32 {
+    let e = One.b;
+    let One.a(x) = e;
+    x.as(i32)
+}
+"#,
+        &["E2301", "else"],
+    );
+    assert_check_rejects(
+        "issue_0258_bare_refutable_let_then",
+        r#"
+fn main() -> i32 {
+    let _ and false is true = 1i32;
+    42i32
+}
+"#,
+        &["E2301", "else"],
+    );
+    assert_check_rejects(
+        "issue_0258_bare_refutable_let_guard",
+        r#"
+fn main() -> i32 {
+    let x if x > 0i32 = 1i32;
+    x
+}
+"#,
+        &["E2301", "else"],
+    );
+
+    // 4. Positive controls: adding `_ => ...` after `Then`/nested `Guard` compiles cleanly
+    //    (with NO false `W2302` unreachable-arm warning), and irrefutable `let` (struct, tuple,
+    //    irrefutable `Then`) succeeds without `else`.
+    let positive = r#"
+enum One { a(i32), b }
+struct Pair { x: i32, y: i32 }
+
+fn match_then_and_guard(e: One) -> i32 {
+    let r1 = e match {
+        One.a(v) and v > 10i32 is true => v,
+        One.b => 1i32,
+        _ => 20i32,
+    };
+    let r2 = e match {
+        One.a(v if v > 10i32) => v,
+        One.b => 2i32,
+        _ => 12i32,
+    };
+    r1 + r2
+}
+
+fn main() -> i32 {
+    let Pair { x, y } = Pair { x: 4i32, y: 6i32 };
+    let v and v + y is total = x;
+    match_then_and_guard(One.a(5i32)) + total
+}
+"#;
+    let (err_count, diags) = check_source("issue_0258_positive_no_w2302", positive);
+    assert!(
+        err_count == 0 && !diags.contains("W2302"),
+        "expected zero errors and zero W2302 warnings, got (errors={err_count}):\n{diags}"
+    );
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("issue_0258_positive_native", positive, opt), 42);
+    }
+}
+
+#[test]
+fn issue_0260_error_handle_exhaustiveness_checks_variant_and_record_payloads() {
+    assert_check_rejects(
+        "issue_0260_err_variant_payload_partial",
+        r#"
+enum SampleErr { Code(u64) }
+fn fail_enum(v: u64) -> !SampleErr i32 { error SampleErr.Code(v) }
+fn handle_partial(v: u64) -> i32 {
+    fail_enum(v) ! {
+        SampleErr.Code(1u64) => 10i32,
+    }
+}
+fn main() -> i32 { handle_partial(2u64) }
+"#,
+        &["E2244"],
+    );
+    assert_check_rejects(
+        "issue_0260_err_struct_payload_partial",
+        r#"
+struct CodeErr { code: u64 }
+fn fail_struct(v: u64) -> !CodeErr i32 { error CodeErr { code: v } }
+fn handle_partial(v: u64) -> i32 {
+    fail_struct(v) ! {
+        CodeErr { code: 1u64 } => 10i32,
+    }
+}
+fn main() -> i32 { handle_partial(2u64) }
+"#,
+        &["E2244"],
+    );
+
+    let positive = r#"
+enum SampleErr { Code(i32) }
+fn fail_enum(v: i32) -> !SampleErr i32 { error SampleErr.Code(v) }
+fn main() -> i32 {
+    fail_enum(42i32) ! {
+        SampleErr.Code(1i32) => 10i32,
+        SampleErr.Code(other) => other,
+    }
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("issue_0260_positive_err_payload", positive, opt), 42);
+    }
+}

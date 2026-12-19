@@ -2027,7 +2027,7 @@ fn elaborate_expr_guarded(
             match &pat.kind {
                 OwnedPatternKind::Binding {
                     name, sub: None, ..
-                } => {
+                } if decl.guard.is_none() && decl.otherwise.is_none() => {
                     let sym = elab.intern_sym(name);
                     let mut flags = LocalSlotFlags::empty();
                     if !decl.mutable {
@@ -2097,8 +2097,30 @@ fn elaborate_expr_guarded(
                     Ok((let_e, TypeRef::from_closed(TermId::VOID)))
                 }
                 _ => {
-                    let el_pat =
-                        elaborate_pattern(exec, elab, file, cur_pat_id, bind_ty, decl.mutable)?;
+                    let saved_collector = elab.match_view_collector.replace(Default::default());
+                    let el_pat_res =
+                        elaborate_pattern(exec, elab, file, cur_pat_id, bind_ty, decl.mutable);
+                    let view_collector = elab.match_view_collector.take().unwrap_or_default();
+                    elab.match_view_collector = saved_collector;
+                    let el_pat = el_pat_res?;
+                    if decl.otherwise.is_none() {
+                        if decl.guard.is_some() && !elab.undo.in_speculative_probe() {
+                            let diag = elab.emit_error(
+                                span,
+                                Some(2301),
+                                "refutable `let` pattern with `if` guard requires an `else` block",
+                            );
+                            return Err(ElabError::Failed(diag));
+                        }
+                        crate::patterns::check_let_pattern_irrefutable(
+                            exec,
+                            elab,
+                            bind_ty,
+                            &el_pat.pa_pat,
+                            Some(&view_collector),
+                            span,
+                        )?;
+                    }
                     let uninit_before_pat_extras = elab.uninit_locals.clone();
                     let guard_e = match decl.guard {
                         Some(g) => {
@@ -2134,7 +2156,27 @@ fn elaborate_expr_guarded(
                     // on the fall-through path!
                     elab.uninit_locals = uninit_before_pat_extras.clone();
                     let other_e = match decl.otherwise {
-                        Some(o) => elaborate_expr(exec, elab, file, o, None)?.0,
+                        Some(o) => {
+                            let (oe, oty) = elaborate_expr(exec, elab, file, o, None)?;
+                            let (oval_ty, _, _) =
+                                collect_computation_effects_and_result(elab.pool(), oty);
+                            if !elab.undo.in_speculative_probe()
+                                && oval_ty.core != TermId::NEVER
+                                && oval_ty.core != TermId::ANY_TYPE
+                                && !body_expr_diverges(&elab.body, oe, 0)
+                            {
+                                let oty_s = elab.format_type_ref(oval_ty);
+                                let diag = elab.emit_error(
+                                    file.expr(o).span,
+                                    Some(2202),
+                                    format!(
+                                        "`else` branch of `let` pattern must diverge (`!`), found `{oty_s}`"
+                                    ),
+                                );
+                                return Err(ElabError::Failed(diag));
+                            }
+                            oe
+                        }
                         None => ExprId::NONE,
                     };
                     elab.uninit_locals = uninit_before_pat_extras;
@@ -35569,6 +35611,45 @@ fn is_concrete_non_pointer_term(pool: &semantic_pool::SemanticPool, term: TermId
             !matches!(p, Primitive::Type | Primitive::Object | Primitive::Never)
         }
         _ => term != TermId::ANY_TYPE,
+    }
+}
+
+/// Returns `true` when `expr` unconditionally diverges (never falls through normally),
+/// such as `return`, `break`, `continue`, `loop` without `break`, a `!`-returning call,
+/// or a block containing a diverging statement.
+fn body_expr_diverges(body: &body_ir::BodyIrBuilder, expr: ExprId, depth: u32) -> bool {
+    if expr.is_none() || depth > 32 {
+        return false;
+    }
+    if body.expr_ty(expr).core == TermId::NEVER {
+        return true;
+    }
+    match body.expr_view(expr) {
+        body_ir::ExprView::Return(_)
+        | body_ir::ExprView::Break { .. }
+        | body_ir::ExprView::Continue { .. } => true,
+        body_ir::ExprView::Discard(inner)
+        | body_ir::ExprView::UnsafeScope(inner)
+        | body_ir::ExprView::EffectComputation { body: inner, .. }
+        | body_ir::ExprView::EffectRun {
+            computation: inner, ..
+        } => body_expr_diverges(body, inner, depth + 1),
+        body_ir::ExprView::Block { statements, result } => {
+            statements
+                .iter()
+                .any(|s| body_expr_diverges(body, s, depth + 1))
+                || body_expr_diverges(body, result, depth + 1)
+        }
+        body_ir::ExprView::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            else_branch.is_some()
+                && body_expr_diverges(body, then_branch, depth + 1)
+                && body_expr_diverges(body, else_branch, depth + 1)
+        }
+        _ => false,
     }
 }
 

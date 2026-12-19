@@ -1,7 +1,7 @@
 # Issue 0256: `LetPattern` (`let pat [if guard] = expr else { ... }`) Accepts Non-Diverging `else` (Uninit `Box` Drop `SIGSEGV`), Clones `otherwise_state` Before `guard` (Outer-Local UAF/Double-Free), and Unconditionally Leaks Unmatched Local Scrutinees
 
 - **Severity**: Sev-0 (100%-safe uninitialized stack drop `SIGSEGV` (`free(0x4141414141414141)`), 100%-safe outer-local `Vec` heap UAF + double-drop, and unconditional resource leak on every unmatched `let pat = local else { ... }`)
-- **Status**: Open on `luna-s1-astra1` (`dev@652734f3`)
+- **Status**: Resolved (`swarm/fix-elab` enforces diverging `else` branch in `OwnedExprKind::Let` with `E2202`; `fcu_verify` half landed in `dev@312013be` fixing `otherwise_state` scrutinee liveness, guard outer-move propagation, and pattern-binding move checks)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:1772-1807` (`OwnedExprKind::Let` omits divergence check on `decl.otherwise`)
   - `compiler/fcu_verify/src/affine_cleanup.rs:941-1015` (`ExprView::LetPattern`: consumes `value` before cloning `otherwise_state`, clones `otherwise_state` before checking `guard`, and omits `moved_pat_binding` check on `guard`)

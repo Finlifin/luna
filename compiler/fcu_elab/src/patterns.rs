@@ -2626,9 +2626,29 @@ pub fn elaborate_pattern(
                         file.expr(*expr_id).span,
                     )?;
                 }
-                let e2 = elaborate_pattern(exec, elab, file, *p2, val_ty, mutable)?;
+                let saved_collector = elab.match_view_collector.replace(Default::default());
+                let e2_res = elaborate_pattern(exec, elab, file, *p2, val_ty, mutable);
+                let e2_collector = elab.match_view_collector.take().unwrap_or_default();
+                elab.match_view_collector = saved_collector;
+                let e2 = e2_res?;
                 let pat_ir = elab.body.pat_then(e1.pat_id, ir_e, e2.pat_id, span);
-                Ok(ElabPattern::approx(pat_ir, e1.pa_pat))
+                let pa_pat = if is_pa_pattern_irrefutable(
+                    exec,
+                    elab,
+                    val_ty,
+                    &e2.pa_pat,
+                    Some(&e2_collector),
+                ) {
+                    e1.pa_pat
+                } else {
+                    PaPattern::Case {
+                        id: 0x5000_0000 | (pat_id.0 & 0x0FFF_FFFF),
+                        is_predicate: true,
+                        payload_ty: None,
+                        payload: Box::new(PaPattern::Wild),
+                    }
+                };
+                Ok(ElabPattern::approx(pat_ir, pa_pat))
             })();
             elab.pattern_whole_binding_depth = prev_whole;
             then_res
@@ -3027,9 +3047,17 @@ pub fn elaborate_pattern(
                     )?;
                 }
                 crate::exprs::unify_expected(elab, value_ty, boolean, file.expr(*guard_expr).span)?;
+                // A guarded sub-pattern may fail at runtime and must never be counted as
+                // covering its enclosing domain in exhaustiveness or irrefutability checks.
+                let pa_pat = PaPattern::Case {
+                    id: 0x6000_0000 | (pat_id.0 & 0x0FFF_FFFF),
+                    is_predicate: true,
+                    payload_ty: None,
+                    payload: Box::new(PaPattern::Wild),
+                };
                 Ok(ElabPattern::approx(
                     elab.body.pat_guard(inner.pat_id, g_expr, span),
-                    inner.pa_pat,
+                    pa_pat,
                 ))
             })();
             elab.pattern_whole_binding_depth = prev_whole;
@@ -3749,7 +3777,9 @@ fn negate_pa_pattern(inner: &PaPattern, pat_id_raw: u32) -> PaPattern {
 fn pa_pattern_has_synthetic_splice(p: &PaPattern) -> bool {
     match p {
         PaPattern::Case { id, payload, .. } => {
-            (*id & 0xC000_0000) == 0x4000_0000 || pa_pattern_has_synthetic_splice(payload)
+            (*id & 0xC000_0000) == 0x4000_0000
+                || matches!(*id & 0xF000_0000, 0xD000_0000 | 0xE000_0000)
+                || pa_pattern_has_synthetic_splice(payload)
         }
         PaPattern::Or(ps) | PaPattern::Tuple(ps) => ps.iter().any(pa_pattern_has_synthetic_splice),
         PaPattern::List { prefix, rest } => {
@@ -3770,6 +3800,138 @@ fn pa_pattern_has_synthetic_splice(p: &PaPattern) -> bool {
         },
         _ => false,
     }
+}
+
+fn is_trivially_irrefutable_pa_pat(pat: &PaPattern) -> bool {
+    match pat {
+        PaPattern::Wild => true,
+        PaPattern::Bind { subpattern, .. } => is_trivially_irrefutable_pa_pat(subpattern),
+        PaPattern::Tuple(elems) => elems.iter().all(is_trivially_irrefutable_pa_pat),
+        _ => false,
+    }
+}
+
+fn pa_pattern_contains_predicate_case(pat: &PaPattern) -> bool {
+    match pat {
+        PaPattern::Case {
+            is_predicate: true, ..
+        } => true,
+        PaPattern::Case { payload, .. } => pa_pattern_contains_predicate_case(payload),
+        PaPattern::Or(ps) | PaPattern::Tuple(ps) => ps.iter().any(pa_pattern_contains_predicate_case),
+        PaPattern::List { prefix, rest } => {
+            prefix.iter().any(pa_pattern_contains_predicate_case)
+                || rest
+                    .as_deref()
+                    .is_some_and(pa_pattern_contains_predicate_case)
+        }
+        PaPattern::Record(fs) => fs.values().any(pa_pattern_contains_predicate_case),
+        PaPattern::Bind { subpattern, .. }
+        | PaPattern::OptionalPresent(subpattern)
+        | PaPattern::ErrorOk(subpattern)
+        | PaPattern::ErrorErr {
+            inner: subpattern, ..
+        } => pa_pattern_contains_predicate_case(subpattern),
+        PaPattern::EnumVariant { payload, .. } => match payload {
+            VariantPayloadPattern::Unit => false,
+            VariantPayloadPattern::Tuple(ps) => ps.iter().any(pa_pattern_contains_predicate_case),
+            VariantPayloadPattern::Record(fs) => {
+                fs.values().any(pa_pattern_contains_predicate_case)
+            }
+        },
+        _ => false,
+    }
+}
+
+/// Returns `true` iff `pat` is provably irrefutable for `scrutinee_ty` using `pattern_automata`.
+pub(crate) fn is_pa_pattern_irrefutable(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    scrutinee_ty: TypeRef,
+    pat: &PaPattern,
+    collector: Option<&MatchViewCollector>,
+) -> bool {
+    if is_trivially_irrefutable_pa_pat(pat) {
+        return true;
+    }
+    if pa_pattern_contains_predicate_case(pat) {
+        return false;
+    }
+    let scrut_is_symbolic = scrutinee_ty.core == TermId::ANY_TYPE
+        || fcu_tyres::contains_symbolic_param(elab.pool(), scrutinee_ty.core)
+        || matches!(
+            elab.pool().view(scrutinee_ty.core),
+            TermData::AssociatedType { .. }
+                | TermData::FieldType { .. }
+                | TermData::ComptimeCall { .. }
+        );
+    if scrut_is_symbolic {
+        return false;
+    }
+    let Ok(arm) = PaMatchArm::new(0, pat.clone(), false) else {
+        return false;
+    };
+    let type_desc = term_to_type_desc_with_views(exec, elab, scrutinee_ty.core, collector);
+    matches!(
+        compile_arms(type_desc, vec![arm], CompileBudget::default()),
+        Ok(output) if output.is_exhaustive
+    )
+}
+
+/// Enforce irrefutability on a `let`/`var` pattern without an `else` branch, reusing the
+/// same `pattern_automata` coverage checker as `match` (`docs/control-flow/pattern-matching/index.md`).
+pub(crate) fn check_let_pattern_irrefutable(
+    exec: &FcuElabExecutor,
+    elab: &mut UnitElab<'_, '_, '_>,
+    scrutinee_ty: TypeRef,
+    pat: &PaPattern,
+    collector: Option<&MatchViewCollector>,
+    span: SourceSpan,
+) -> ElabResult<()> {
+    if elab.undo.in_speculative_probe()
+        || elab.in_symbolic_inline_fallback
+        || is_trivially_irrefutable_pa_pat(pat)
+    {
+        return Ok(());
+    }
+    if pa_pattern_contains_predicate_case(pat) {
+        let diag = elab.emit_error(
+            span,
+            Some(2301),
+            "refutable pattern in `let` binding requires an `else` block",
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    let scrut_is_symbolic = scrutinee_ty.core == TermId::ANY_TYPE
+        || fcu_tyres::contains_symbolic_param(elab.pool(), scrutinee_ty.core)
+        || matches!(
+            elab.pool().view(scrutinee_ty.core),
+            TermData::AssociatedType { .. }
+                | TermData::FieldType { .. }
+                | TermData::ComptimeCall { .. }
+        );
+    if scrut_is_symbolic {
+        return Ok(());
+    }
+    let Ok(arm) = PaMatchArm::new(0, pat.clone(), false) else {
+        return Ok(());
+    };
+    let type_desc = term_to_type_desc_with_views(exec, elab, scrutinee_ty.core, collector);
+    if let Ok(output) = compile_arms(type_desc, vec![arm], CompileBudget::default())
+        && !output.is_exhaustive
+    {
+        let missing = output
+            .missing_witnesses
+            .first()
+            .map(|w| w.to_string())
+            .unwrap_or_else(|| "_".to_string());
+        let diag = elab.emit_error(
+            span,
+            Some(2301),
+            format!("refutable pattern in `let` binding requires an `else` block: pattern `{missing}` not covered"),
+        );
+        return Err(ElabError::Failed(diag));
+    }
+    Ok(())
 }
 
 /// Open enums used for literal coverage cannot be dispatched as runtime

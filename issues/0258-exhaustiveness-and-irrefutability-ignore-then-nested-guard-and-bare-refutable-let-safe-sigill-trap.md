@@ -1,7 +1,7 @@
 # Issue 0258: Exhaustiveness & Irrefutability Checking Ignore `PatView::Then`, Nested `PatView::Guard`, and Bare Refutable `let` Without `else`, Causing 100%-Safe Runtime `SIGILL` Traps
 
 - **Severity**: Sev-0 (Type/exhaustiveness soundness hole causing 100%-safe `llvm.trap` / `SIGILL` crashes and false `W2302` unreachable-arm diagnostics on live fallback arms)
-- **Status**: Open on `luna-s1-astra1` (`dev@652734f3`)
+- **Status**: Resolved (`swarm/fix-elab`: `OwnedPatternKind::Then` only preserves `e1.pa_pat` when `e2` is provably irrefutable via `pattern_automata`; `OwnedPatternKind::Guard` emits an opaque predicate `PaPattern::Case`; bare `let`/`var` without `else` enforces pattern irrefutability and rejects `if` guards with `E2301`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/patterns.rs:2540-2546` (`OwnedPatternKind::Then` returns `e1.pa_pat`, discarding refutability of `p2`)
   - `compiler/fcu_elab/src/patterns.rs:2908-2921` (`OwnedPatternKind::Guard` returns `inner.pa_pat`, discarding `guard_expr`)
