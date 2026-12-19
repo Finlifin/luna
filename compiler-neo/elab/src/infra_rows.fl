@@ -155,7 +155,13 @@ impl:rows Binder {
         pool.error_result(term, known.as_slice())
     }
 
-    fn recipe(*self, id: HirNodeId, is_view: bool, .deferred: bool = false) -> !ElabErr TermId {
+    fn recipe(
+        *self,
+        id: HirNodeId,
+        is_view: bool,
+        .deferred: bool = false,
+        .view_binding: ?spec_views.ViewBinding = null,
+    ) -> !ElabErr TermId {
         let input = self.input.*;
         let fc = self.fc.*;
         let hir = input.hir;
@@ -192,7 +198,10 @@ impl:rows Binder {
                                 )!;
                         decl = self.member(iface, name).ok_or(ElabErr.UnknownName)!;
                     } else if recv_tag != .resolved_module {
-                        let (path, declared) = self.reach_path(base, 0u32)!;
+                        let (path, declared) = view_binding match {
+                            bound? if base == bound.argument => (bound.path, bound.ty),
+                            _ => self.reach_path(base, 0u32)!,
+                        }
 
                         if recv_tag == .self_value {
                             if self.parent() is parent? do {
@@ -267,6 +276,11 @@ impl:rows Binder {
 
         for i in 1usize..call.children.len_usize() {
             let child = self.child(id, i)!;
+            if view_binding is bound? do {
+                return error ElabErr.InvalidCall while not is_view or child != bound.argument;
+                args.push(bound.path);
+                continue;
+            }
             args.push(if is_view { self.reach(child)! } else { self.resolve(child)! });
         }
 

@@ -1,0 +1,11 @@
+pub fn main() -> i32 {
+    let a: ?i32 = 42i32;
+    let b: ?i32 = null;
+    let c: ?bool = true;
+    let d: ?str = "text";
+    let x = a.clone();
+    let y = b.clone();
+    let z = c.clone();
+    let w = d.clone();
+    if y.is_none() and z.unwrap() and w.unwrap() == "text" { x.unwrap() } else { 1i32 }
+}

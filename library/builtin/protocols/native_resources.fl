@@ -22,9 +22,9 @@ impl Clone for bf16 {
 impl Copy for bf16 {}
 
 {-
-    Native `?T` and `!E T` support cloning for arbitrary affine `Clone` payloads
-    without requiring `Copy`. Temporary ownership is moved out of `*self` and
-    restored before returning. `Copy` remains gated on payload `Copy`.
+    Borrow the optional payload in place. A clone may retain a view
+    described by its implementation, so it must see the original storage.
+    Error results currently move out and restore the active alternative.
 -}
 impl Clone for ?T where T :- Clone {
     spec fn clone_view(*self) -> MemoryView {
@@ -35,17 +35,9 @@ impl Clone for ?T where T :- Clone {
     }
 
     fn clone(*self) -> Self {
-        let current = unsafe { raw.read(self) }
-        current match {
-            value? => {
-                let cloned = T.as(Clone).clone(value.ref);
-                unsafe { raw.write(self, value) }
-                cloned
-            },
-            null => {
-                unsafe { raw.write(self, null) }
-                null
-            },
+        self match {
+            value? => T.as(Clone).clone(value),
+            null => null,
         }
     }
 }

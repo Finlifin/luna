@@ -1,0 +1,26 @@
+struct Borrow {
+    value: i32,
+    source: ?*i32,
+}
+
+impl Clone for Borrow {
+    spec fn clone_view(*self) -> MemoryView {
+        self.value
+    }
+
+    fn clone(*self) -> Self {
+        Borrow { value: self.value.*, source: self.value }
+    }
+}
+
+pub fn main() -> i32 {
+    var x: ?Borrow = Borrow { value: 1i32, source: null }
+    let copy = x.clone();
+    x.ref match {
+        payload? => {
+            let address = copy.unwrap().source.unwrap();
+            if address == payload.value { 42i32 } else { 1i32 }
+        },
+        null => 2i32,
+    }
+}

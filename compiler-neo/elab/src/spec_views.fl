@@ -139,15 +139,86 @@ pub fn direct_view_root(
     cell_view(pt, b.ref, actual, ty, 16u32)
 }
 
+struct ViewBinding {
+    argument: HirNodeId,
+    path: TermId,
+    ty: TermId,
+}
+
+derive Clone, Copy for ViewBinding;
+
+-- A borrowed optional gives its present arm a pointer to field zero.
+-- Export a projection only when the other arm is provably empty. Keep
+-- the selected method and the actual payload path together.
+fn optional_view(b: *sigs.Binder, id: HirNodeId) -> ?TermId {
+    let input = b.input.*;
+    let h = input.hir;
+    let fc = b.fc.*;
+    let pool = fc.pool;
+    return null while h.node(id)?.children.len != 3u32;
+    let (root, ty) = b.reach_path(h.child(id, 0usize)?, 0u32)! {
+        _ => return null,
+    }
+    return null while pool.tag_of(ty) != RawTermTag.pointer;
+    let opt = TermId.from_raw(pool.data_of(ty))?;
+    return null while pool.tag_of(opt) != RawTermTag.optional;
+    let pointer = pool.alloc_term(RawTermTag.pointer, pool.data_of(opt));
+    let words = [root.raw_u32(), 0u32];
+    let path = pool.intern(RawTermTag.runtime_field, 0u32, words.as_slice());
+    var seen_null = false;
+    var result: ?TermId = null;
+    for i in 1usize..3usize {
+        let arm = h.child(id, i)?;
+        return null while h.node(arm)?.children.len != 2u32;
+        let pat = h.child(arm, 0usize)?;
+        let .pattern(p)? = h.element(pat) else { return null; }
+        let value = single_expression(input, h.child(arm, 1usize)?)?;
+        if h.pat_tag(p) == .opt_null {
+            return null while seen_null or empty_projection(fc, input, value).is_none();
+            seen_null = true;
+            continue;
+        }
+        return null while h.pat_tag(p) != .opt_some or h.node(pat)?.children.len != 1u32;
+        let local = h.node(h.child(pat, 0usize)?)?;
+        let .pattern(q) = local.element else { return null; }
+        return null while h.pat_tag(q) != .binding or not local.children.is_empty();
+        let call = h.node(value)?;
+        let .expr(e) = call.element else { return null; }
+        return null while h.expr_tag(e) != .call or call.flags != 0u16;
+        let actual = call.children.len match {
+            1u32 => {
+                let head = h.child(value, 0usize)?;
+                let .expr(t)? = h.element(head) else { return null; }
+                return null while h.expr_tag(t) != .projection;
+                h.child(head, 0usize)?
+            },
+            2u32 => h.child(value, 1usize)?,
+            _ => return null,
+        }
+        let .expr(a)? = h.element(actual) else { return null; }
+        return null while h.expr_tag(a) != .resolved_local or h.node(actual)?.name != local.name?;
+        let binding = ViewBinding { argument: actual, path: path, ty: pointer }
+        result = projected_call(b, value, pointer, path, .binding = binding);
+    }
+    return null while not seen_null;
+    result
+}
+
 -- Keep a single selected interface projection symbolic when its
 -- receiver type is a parameter. The receiver must be the actual
 -- argument of this call, with no intervening reinterpretation.
-fn projected_call(b: *sigs.Binder, id: HirNodeId, ty: TermId, path: TermId) -> ?TermId {
+fn projected_call(
+    b: *sigs.Binder,
+    id: HirNodeId,
+    ty: TermId,
+    path: TermId,
+    .binding: ?ViewBinding = null,
+) -> ?TermId {
     let pool = b.fc.*.pool;
     return null while pool.tag_of(ty) != RawTermTag.pointer;
     let subject = TermId.from_raw(pool.data_of(ty))?;
     return null while not (pool.tag_of(subject) matches .bound or .bound_large);
-    let call = b.reach(id)! {
+    let call = b.recipe(id, true, .view_binding = binding)! {
         _ => return null,
     }
     return null while pool.tag_of(call) != RawTermTag.comptime_call
@@ -504,6 +575,7 @@ fn transparent_path(
                 return null while cell or row.view?.kind != .take_ref_cell;
                 cell = true;
             },
+            .match_expr if not cell => return optional_view(binder.ref, id),
             .call => return forwarded_view(pt, input, owner, binder.ref, id, cell, fuel - 1u32),
             .self_value or .resolved_param or .projection or .deref => {
                 let (path, ty) = binder.reach_path(id, 0u32)! {
@@ -1269,4 +1341,43 @@ test only_a_trusted_closed_empty_view_chain_proves_no_inputs {
     std.panic.assert_eq(fc.ref.pool.tag_of(proof), RawTermTag.comptime_call);
     std.panic.assert_eq(fc.ref.pool.extra_word(proof, 3usize).unwrap(), 0u32);
     std.panic.assert(transparent_view_roots(pt.ref, input, unknown).is_empty());
+}
+
+test optional_projection_requires_a_borrowed_payload_and_empty_alternative {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let source =
+        "pub const nothing = .mem_empty_view'builtin; "
+        "spec fn empty() -> MemoryView { nothing() } "
+        "spec fn unresolved_view() -> MemoryView; "
+        "trait Inspect { spec fn view(*self) -> MemoryView; } "
+        "spec fn present(x:*?T) -> MemoryView where T :- Inspect { "
+        "x match { v? => T.as(Inspect).view(v), null => empty(), } } "
+        "spec fn implicit_view(x:*?T) -> MemoryView where T :- Inspect { "
+        "x match { null => empty(), payload? => payload.view(), } } "
+        "spec fn incomplete(x:*?T) -> MemoryView where T :- Inspect { "
+        "x match { null => unresolved_view(), v? => T.as(Inspect).view(v), } } "
+        "spec fn other(x:*?T,y:*T) -> MemoryView where T :- Inspect { "
+        "x match { v? => T.as(Inspect).view(y), null => empty(), } }";
+    let file = expr_tests.frontend(source, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+    let present = infra_tests.find(fc.ref, input, "present");
+    let result = transparent_view_roots(pt.ref, input, present);
+    std.panic.assert_eq(result.len(), 1usize);
+    let path = result.get(0usize).unwrap();
+    let pool = fc.ref.pool;
+    std.panic.assert_eq(pool.tag_of(path), RawTermTag.comptime_call);
+    let payload = TermId.from_raw(pool.extra_word(path, 5usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.tag_of(payload), RawTermTag.runtime_field);
+    std.panic.assert_eq(pool.extra_word(payload, 1usize), 0u32);
+    let method = infra_tests.find(fc.ref, input, "implicit_view");
+    let through_method = transparent_view_roots(pt.ref, input, method);
+    std.panic.assert_eq(through_method.len(), 1usize);
+    std.panic.assert_eq(through_method.get(0usize), path);
+    let incomplete = infra_tests.find(fc.ref, input, "incomplete");
+    let other = infra_tests.find(fc.ref, input, "other");
+    std.panic.assert(transparent_view_roots(pt.ref, input, incomplete).is_empty());
+    std.panic.assert(transparent_view_roots(pt.ref, input, other).is_empty());
 }
