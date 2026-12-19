@@ -235,11 +235,44 @@ impl CleanupPlan {
 -- Retention is a property of a specific closure body. Two literals with
 -- equal context and signature can still leave different fields live.
 struct Captures {
+    bindings: HashMap<LocalIdx, ExprId> = HashMap<LocalIdx, ExprId>.new(),
     first: HashMap<ExprId, usize> = HashMap<ExprId, usize>.new(),
     slots: Vec<State> = Vec<State>.new(),
 }
 
 impl Captures {
+    -- BodyIr stores children and initializers before consumers. A reverse
+    -- traversal of the region queue also reverses siblings, losing the
+    -- identity of a previously bound closure captured by a later one.
+    fn order(body: *BodyIr<>, graph: *Cfg) -> !VerifyErr Vec<usize> {
+        var sequence = Vec<usize>.new();
+        if graph.regions.len() > 1usize {
+            var by_literal = HashMap<ExprId, usize>.new();
+            for i in 1usize..graph.regions.len() {
+                let id = graph.regions[i].closure.*.ok_or(VerifyErr.CfgMalformed)!;
+                let _ = by_literal.insert(id, i);
+            }
+            for i in 0usize..body.expr_count() {
+                let id = ExprId.new(i.as(u32)).ok_or(VerifyErr.CfgMalformed)!;
+                continue while body.op_of(id) != RawOp.closure;
+                if by_literal.get(id) is region? do {
+                    sequence.push(region);
+                }
+            }
+            return error VerifyErr.CfgMalformed while sequence.len() + 1usize != graph.regions.len();
+        }
+        sequence.push(0usize);
+        sequence
+    }
+
+    fn remember(*self, body: *BodyIr<>, graph: *Cfg, literal: ExprId) {
+        let parent? = graph.parent(literal) else { return; }
+        let node = BodyExprView<.body = body> { id: parent }
+        let .local_write(.bind { local, value }) = node else { return; }
+        return while value != literal or body.locals_slice()[local.index()].is_mutable.*;
+        let _ = self.bindings.insert(local, literal);
+    }
+
     fn begin(*self, program: *Program) -> usize {
         let first = self.slots.len();
         if program.region.closure.* is key? do {
@@ -819,11 +852,9 @@ fn check_locals(
     -- Process children before their lexical parents. Captured storage
     -- outlives one call; its owner performs the final cleanup.
     var ownership = Captures {}
-    var index = graph.regions.len();
-
-    while index != 0usize {
-        index -= 1usize;
-        let region = graph.regions[index].*;
+    let sequence = Captures.order(body, graph)!;
+    for position in 0usize..sequence.len() {
+        let region = graph.regions[sequence.get(position).unwrap()].*;
         let program = Program.new(fc, body, graph, region)!;
 
         -- Spec bodies observe values without acquiring runtime ownership.
@@ -911,8 +942,11 @@ fn check_locals(
             i -= 1usize;
 
             let meta = locals[i].*;
-            let life = program.locals.get(i).unwrap();
+            var life = program.locals.get(i).unwrap();
             continue while meta.is_comptime or meta.is_env_param or life.observed or not life.active;
+            if life.capture {
+                life.literal = ownership.bindings.get(LocalIdx.new(i.as(u32)).unwrap());
+            }
 
             if not meta.is_mutable {
                 if life.literal is id? do {
@@ -1056,6 +1090,7 @@ fn check_locals(
         }
 
         if region.closure is literal? do {
+            ownership.ref.remember(body, graph, literal);
             var intact = true;
             let end = context + program.captures.len_usize() / 4usize;
             for index in context..end {

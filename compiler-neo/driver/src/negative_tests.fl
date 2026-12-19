@@ -1458,15 +1458,23 @@ test callback_argument_proofs_cover_error_payloads_and_captured_slots {
     repair(7306u16, retain.as_str(), read.as_str());
 }
 
+fn assemble(prefix: str, clause: str, suffix: str) -> String<> {
+    var source = String<>.new();
+    source.push_str(prefix);
+    source.push_str(clause);
+    source.push_str(suffix);
+    source
+}
+
 test forwarding_keeps_callback_obligations_independent {
     let prefix =
         "pub fn inspect(f:%c fn(*u32) -> u32) -> u32 where c:Type.vars.Closure, "
         "requires nonescaping_args(f), requires repeatable(f) { var x = 21u32; f(x.ref) + f(x.ref) } "
         "pub fn relay(g:%d fn(*u32) -> u32) -> u32 where d:Type.vars.Closure, ";
     let suffix = " { inspect(g) }";
-    let ok = std.fmt.format("{}requires repeatable(g), requires nonescaping_args(g){}", prefix, suffix);
-    let no_escape_proof = std.fmt.format("{}requires repeatable(g){}", prefix, suffix);
-    let no_reuse_proof = std.fmt.format("{}requires nonescaping_args(g){}", prefix, suffix);
+    let ok = assemble(prefix, "requires repeatable(g), requires nonescaping_args(g)", suffix);
+    let no_escape_proof = assemble(prefix, "requires repeatable(g)", suffix);
+    let no_reuse_proof = assemble(prefix, "requires nonescaping_args(g)", suffix);
     repair(7306u16, no_escape_proof.as_str(), ok.as_str());
     repair(7402u16, no_reuse_proof.as_str(), ok.as_str());
 }
@@ -1480,7 +1488,49 @@ test transporting_an_element_does_not_project_a_wrapper_onto_its_source {
         "pub fn cycle(v:T, stop:bool) -> T where T { var value = v; "
         "while not stop { value = take(pack(value)); } value }";
     let leak = "pub fn entry() -> *u32 { var x = 42u32; take(pack(x.ref)) }";
-    let ok = std.fmt.format("{}{}", api, repeated);
-    let bad = std.fmt.format("{}{}", api, leak);
+    let ok = assemble(api, "", repeated);
+    let bad = assemble(api, "", leak);
     repair(7306u16, bad.as_str(), ok.as_str());
+}
+
+test immutable_callback_captures_retain_only_the_proven_obligations {
+    let prefix =
+        "pub fn inspect(f:%c fn(*u32) -> u32) -> u32 where c:Type.vars.Closure, "
+        "requires nonescaping_args(f), requires repeatable(f) { var x = 21u32; f(x.ref) + f(x.ref) } "
+        "pub fn relay(g:%d fn(*u32) -> u32) -> u32 where d:Type.vars.Closure, ";
+    let suffix = " { inspect(|p:*u32| -> u32 { g(p) }) }";
+    let ok = assemble(prefix, "requires repeatable(g), requires nonescaping_args(g)", suffix);
+    let escaping = assemble(prefix, "requires repeatable(g)", suffix);
+    let consuming = assemble(prefix, "requires nonescaping_args(g)", suffix);
+    repair(7306u16, escaping.as_str(), ok.as_str());
+    repair(7402u16, consuming.as_str(), ok.as_str());
+}
+
+test sibling_closures_cannot_share_proof_by_capture_index {
+    let api =
+        "pub fn inspect(f:%c fn(*u32) -> u32) -> u32 where c:Type.vars.Closure, "
+        "requires nonescaping_args(f), requires repeatable(f) { var x = 21u32; f(x.ref) + f(x.ref) } "
+        "pub fn relay(h:%e fn(*u32) -> u32, g:%d fn(*u32) -> u32) -> u32 "
+        "where e:Type.vars.Closure, d:Type.vars.Closure, requires repeatable(g), "
+        "requires nonescaping_args(g), requires repeatable(h)";
+    let calls =
+        " { let _ = inspect(|x:*u32| -> u32 { g(x) }); "
+        "inspect(|x:*u32| -> u32 { h(x) }) }";
+    let bad = assemble(api, "", calls);
+    let ok = assemble(api, ", requires nonescaping_args(h)", calls);
+    repair(7306u16, bad.as_str(), ok.as_str());
+}
+
+test repeated_wrapper_preserves_the_exact_immutable_closure_initializer {
+    let prefix =
+        "pub fn inspect(f:%c fn(*u32) -> u32) -> u32 where c:Type.vars.Closure, "
+        "requires nonescaping_args(f), requires repeatable(f) { var x = 21u32; f(x.ref) + f(x.ref) } "
+        "pub fn relay(g:%d fn(*u32) -> u32) -> u32 where d:Type.vars.Closure, "
+        "requires nonescaping_args(g)";
+    let calls =
+        " { let a = |q:*u32| -> u32 { g(q) }; "
+        "inspect(|x:*u32| -> u32 { a(x) }) }";
+    let bad = assemble(prefix, "", calls);
+    let ok = assemble(prefix, ", requires repeatable(g)", calls);
+    repair(7402u16, bad.as_str(), ok.as_str());
 }

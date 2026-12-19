@@ -295,7 +295,11 @@ impl Analysis {
                 graph.depend(reg, quote_origins.body_origin(body, self.fc.*.pool, term)!);
             },
             .local_read(l) => graph.transfer(.local(l), reg, id, .preserve = true)!,
-            .capture(.load(idx)) => graph.transfer(.local(self.capture(idx.raw_u32())!), reg, id)!,
+            .capture(.load(idx)) => {
+                let source = self.capture(idx.raw_u32())!;
+                self.output.scoped.capture(body, id, source);
+                graph.transfer(.local(source), reg, id)!;
+            },
             .capture(.store { capture, value }) => {
                 let cell = Slot.local(self.capture(capture.raw_u32())!);
                 let origins = graph.origins(.register(value), id)!;
@@ -1129,7 +1133,20 @@ fn analyze(
         let region = cfg.regions[i].*;
         run_region(ctx.ref, cfg, sites, paths, region, table.ref, work.ref)!;
         if not ctx.escaping_exit and not callbacks.retains(ctx.output.resources.facts.as_slice()) {
-            ctx.output.scoped.literals.push(region.closure.ok_or(VerifyErr.CfgMalformed)!);
+            let literal = region.closure.ok_or(VerifyErr.CfgMalformed)!;
+            ctx.output.scoped.literals.push(literal);
+
+            -- Closure bodies are checked before their enclosing region.
+            -- Publish a proven immutable let to later sibling captures
+            -- without waiting for the outer flow to visit the initializer.
+            if cfg.parent(literal) is parent? do {
+                let node = BodyExprView<.body = body> { id: parent }
+                if node is .local_write(.bind { local, value }) do {
+                    if value == literal {
+                        ctx.output.scoped.bind(body, local, value);
+                    }
+                }
+            }
         }
         ctx.output.resources = ResourceGraph {}
         ctx.output.calls = Behavior.identity();

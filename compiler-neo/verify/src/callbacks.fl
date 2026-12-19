@@ -12,6 +12,7 @@ use luna_pool.{RawTermTag, TermId}
 use oracle.Oracle;
 use passes.{OwnershipIssue, VerifyErr}
 use places.Place;
+use std.collections.HashMap;
 use std.prelude.*;
 
 enum Kind {
@@ -259,14 +260,29 @@ fn retains(facts: Slice<places.Fact>) -> bool {
 }
 
 struct ArgumentProofs {
+    captured: HashMap<ExprId, LocalIdx> = HashMap<ExprId, LocalIdx>.new(),
     literals: Vec<ExprId> = Vec<ExprId>.new(),
     bindings: Vec<LocalIdx> = Vec<LocalIdx>.new(),
 }
 
 impl ArgumentProofs {
-    fn contains(*self, body: *BodyIr<>, actual: ExprId) -> bool {
+    -- Capture indices are relative to their owning closure. Resolve each
+    -- load once in that region and retain only immutable binding identity.
+    fn capture(*self, body: *BodyIr<>, load: ExprId, source: LocalIdx) {
+        return while body.locals_slice()[source.index()].is_mutable.*;
+        let _ = self.captured.insert(load, source);
+    }
+
+    fn source(*self, body: *BodyIr<>, actual: ExprId) -> ?LocalIdx {
         let view = BodyExprView<.body = body> { id: actual }
         if view is .local_read(local) do {
+            return local;
+        }
+        self.captured.get(actual)
+    }
+
+    fn contains(*self, body: *BodyIr<>, actual: ExprId) -> bool {
+        if self.source(body, actual) is local? do {
             return self.bindings.as_slice().contains(local.ref);
         }
         self.literals.as_slice().contains(actual.ref)
@@ -296,10 +312,12 @@ fn proven(
         }
         return scoped.contains(body, actual);
     }
+    if scoped.source(body, actual) is local? do {
+        return evidence.bindings.as_slice().contains(local.ref);
+    }
     let view = BodyExprView<.body = body> { id: actual }
     view match {
         .constant(.function(_)) => true,
-        .local_read(local) => evidence.bindings.as_slice().contains(local.ref),
         _ => evidence.literals.as_slice().contains(actual.ref),
     }
 }
