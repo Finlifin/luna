@@ -510,10 +510,17 @@ test an_unproved_guard_grants_no_resource_permissions_or_cleanup_exemption {
         var scope = ImplOverlay<>.new();
         scope.ref.register(.resource(kinds[i].*), iface);
         let result = resources.classify_resource_traits(pt.ref, ty(target), scope.ref, inf.ref, ptc.ref);
+        let expected =
+            resources
+                .ResourceErr
+                .Unresolved(ty(target), kinds[i].*, SelectOutcome.unresolved_requirement(.unprovable));
         std
             .panic
             .assert(
-                result matches error resources.ResourceErr.Unresolved(.unresolved_requirement(.unprovable)),
+                result match {
+                    error actual => actual == expected,
+                    _ => false,
+                },
             );
     }
 }

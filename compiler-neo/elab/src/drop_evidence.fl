@@ -49,11 +49,22 @@ fn resource_reason(failure: ResourceErr) -> str =
         .RecursiveByValue => "an owned field contains its enclosing type by value",
         .MissingLayout => "the layout of an owned value is unavailable",
         .BudgetExceeded => "resource classification exceeded its search budget",
-        .Unresolved(choice) => selection_reason(choice),
+        .Unresolved(_, _, choice) => selection_reason(choice),
+    }
+
+fn capability(kind: luna_resolution.ResourceKind) -> str =
+    kind match {
+        .copy => "Copy",
+        .clone => "Clone",
+        .once => "Once",
+        .linear => "Linear",
+        .drop => "Drop",
+        .send => "Send",
+        .sync => "Sync",
     }
 
 enum EvidenceErr {
-    Missing(TypeRef, ElabErr, str),
+    Missing(TypeRef, ElabErr, str, str),
 }
 
 fn collect(pt: *PerThread<fc>, u: *UnitElab<>) -> !EvidenceErr void where quote fc: *Fcu {
@@ -78,7 +89,11 @@ fn collect(pt: *PerThread<fc>, u: *UnitElab<>) -> !EvidenceErr void where quote 
                 } else {
                     ElabErr.InvalidType
                 }
-                return error EvidenceErr.Missing(t, cause, resource_reason(err));
+                if err is .Unresolved(subject, key, choice) do {
+                    return error EvidenceErr
+                        .Missing(subject, cause, capability(key), selection_reason(choice));
+                }
+                return error EvidenceErr.Missing(t, cause, "resource", resource_reason(err));
             },
         }
     }
@@ -100,7 +115,7 @@ fn collect(pt: *PerThread<fc>, u: *UnitElab<>) -> !EvidenceErr void where quote 
         let plans = deliveries(fc, subject)! {
             err => {
                 return error EvidenceErr
-                    .Missing(subject, err, "a destructor argument has no runtime source");
+                    .Missing(subject, err, "Drop", "a destructor argument has no runtime source");
             },
         }
         let choice =
@@ -118,7 +133,7 @@ fn collect(pt: *PerThread<fc>, u: *UnitElab<>) -> !EvidenceErr void where quote 
             );
         let .selected(_) = choice else {
             return error EvidenceErr
-                .Missing(subject, ElabErr.UnresolvedMandatoryObligation, selection_reason(choice));
+                .Missing(subject, ElabErr.UnresolvedMandatoryObligation, "Drop", selection_reason(choice));
         }
         let _ = installed.insert(subject);
     }

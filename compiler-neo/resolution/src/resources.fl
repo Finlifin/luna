@@ -21,7 +21,7 @@ pub enum ResourceErr {
     RecursiveByValue,
     BudgetExceeded,
     MissingLayout,
-    Unresolved(SelectOutcome),
+    Unresolved(TypeRef, ResourceKind, SelectOutcome),
 }
 
 derive Clone, Copy, Eq, Debug for ResourceErr;
@@ -134,7 +134,7 @@ where
                     and (key matches .copy or .clone)
                     and copyable_scalar(self.search.unit.*.pool, subject.core),
             .budget_exceeded => error ResourceErr.BudgetExceeded,
-            _ => error ResourceErr.Unresolved(result.outcome),
+            _ => error ResourceErr.Unresolved(subject, key, result.outcome),
         }
     }
 

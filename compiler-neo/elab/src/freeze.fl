@@ -235,7 +235,7 @@ fn elaborate(
     let root = checked!;
     if not owner.modifiers.is_comptime {
         drop_evidence.collect(pt, unit.ref)! {
-            .Missing(subject, err, reason) => {
+            .Missing(subject, err, capability, reason) => {
                 let printer = type_display.TypePrinter {
                     fc: fc,
                     input: input,
@@ -246,7 +246,8 @@ fn elaborate(
                     std
                         .fmt
                         .format(
-                            "cannot establish implicit destruction evidence for `{}`: {}",
+                            "cannot establish {} evidence for `{}` during implicit cleanup: {}",
+                            capability,
                             printer.format(subject).as_str(),
                             reason,
                         );
