@@ -247,6 +247,22 @@ fn views(
             views(pool, body, x, out, depth + 1u32, .bindings = bindings, .slot = true)!;
         },
         .memory(.unary { op: .read_ptr, value: x }) => {
+            -- A receiver adjustment can introduce a temporary address.
+            -- Reading it immediately restores the original place, including
+            -- any payload binding. A real pointer load adds an indirection.
+            let pointer = BodyExprView<.body = body> { id: x }
+            if pointer is .memory(.unary { op: .address_of, value }) do {
+                return views(
+                    pool,
+                    body,
+                    value,
+                    out,
+                    depth + 1u32,
+                    .bindings = bindings,
+                    .slot = slot,
+                    .connecting = connecting,
+                )!;
+            }
             let first = out.len();
             views(pool, body, x, out, depth + 1u32, .bindings = bindings)!;
             for i in first..out.len() {
