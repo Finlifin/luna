@@ -1,0 +1,13 @@
+pub fn copy(p: ?*(*i32)) -> &p'reach ?*i32 {
+    p.copied()
+}
+
+pub fn main() -> i32 {
+    let n = 42i32;
+    let p = n.ref;
+    let item = copy(p.ref);
+    item match {
+        ptr? => ptr.*,
+        null => 0i32,
+    }
+}
