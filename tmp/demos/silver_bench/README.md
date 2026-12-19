@@ -3,7 +3,10 @@
 Run from the repository root with a built Luna, Qt6 Quick, GTK4, DejaVu Sans,
 YRDZST, ImageMagick, grim, Sway and a Vulkan capable Linux render node.
 The AMD graphics counter requires DRM fdinfo access. The reference executables
-are separate processes. No Qt, GTK, Pango or Cairo code is linked into Silver.
+are separate processes. Silver draws the benchmark scene using its own renderer.
+The Wayland window library uses PangoCairo for native menus and its default title
+bar. Right-click the GPU window to copy frame statistics or stop a run (exit 130).
+Leave the menu closed for timing comparisons.
 
 ```bash
 set -eu
