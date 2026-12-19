@@ -78,7 +78,7 @@ impl VtParser {
                     grid.put_ascii_run(data, i, end);
                     skip_until = end;
                 },
-                self.state.* == ParserState.ground and self.utf8_remaining.* == 0u8 and b == 10u8 => grid.linefeed(),
+                self.state.* == ParserState.ground and self.utf8_remaining.* == 0u8 and b == 10u8 => grid.newline_control(),
                 self.state.* == ParserState.ground and self.utf8_remaining.* == 0u8 and b == 13u8 => grid.carriage_return(),
                 else => self.advance(b, grid),
             }
@@ -194,9 +194,9 @@ impl VtParser {
         b match {
             14u8 or 15u8 => grid.shifted.* = b == 14u8,
             13u8 => grid.carriage_return(),
-            10u8 or 11u8 or 12u8 => grid.linefeed(),
+            10u8 or 11u8 or 12u8 => grid.newline_control(),
             8u8 => grid.backspace(),
-            9u8 => grid.tab(),
+            9u8 => grid.tab(1u16, true),
             7u8 => {
                 var m = grid.modes.*;
                 m.has_bell = true;
@@ -247,6 +247,8 @@ impl VtParser {
                         grid.carriage_return();
                         grid.linefeed();
                     },
+                    72u8 => grid.tabs[grid.cursor_col.*.as(usize)].* = true, -- HTS
+                    90u8 => grid.push_reply_str("\x{1b}[?1;2c"), -- DECID
                     77u8 => grid.reverse_index(), -- 'M'
                     99u8 => grid.full_reset(), -- 'c'
                     _ => {},
@@ -334,12 +336,23 @@ impl VtParser {
         let p1 = self.p_or(0usize, 1u16);
         fb match {
             104u8 or 108u8 => {
-                if p1 == 4u16 {
-                    var m = grid.modes.*;
-                    m.insert_mode = fb == 104u8;
-                    grid.modes.* = m;
+                for i in 0usize..self.params.len() {
+                    if self.params[i].* == 4u16 {
+                        var m = grid.modes.*;
+                        m.insert_mode = fb == 104u8;
+                        grid.modes.* = m;
+                    } else if self.params[i].* == 20u16 {
+                        grid.newline.* = fb == 104u8;
+                    }
                 }
             },
+            73u8 or 90u8 => grid.tab(p1, fb == 73u8), -- CHT / CBT
+            103u8 =>
+                self.p_raw(0usize, 0u16) match {
+                    0u16 => grid.tabs[grid.cursor_col.*.as(usize)].* = false,
+                    3u16 => grid.reset_tabs(false),
+                    _ => {},
+                },
             109u8 => self.dispatch_sgr(grid), -- 'm'
             65u8 => grid.move_cursor_rel(0i32 - p1.as(i32), 0i32), -- 'A'
             66u8 => grid.move_cursor_rel(p1.as(i32), 0i32), -- 'B'

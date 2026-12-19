@@ -59,6 +59,7 @@ impl Session {
                 and read(.heap)
                 and write(.heap)
                 and kill(grid.ring.buffer())
+                and kill(grid.tabs.buffer())
                 and kill(grid.alt_cells.buffer())
                 and kill(.heap)
                 and system(),

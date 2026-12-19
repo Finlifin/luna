@@ -250,6 +250,9 @@ pub struct TermGrid {
     shifted: bool = false,
     mouse_mode: u16 = 0u16,
     mouse_sgr: bool = false,
+    tabs: Vec<bool>,
+    default_tabs: bool = true,
+    newline: bool = false,
     sync_output: bool,
     app_cursor_keys: bool,
     last_char: u32,
@@ -263,6 +266,10 @@ impl TermGrid {
     pub fn new(cols: u16, rows: u16, max_scrollback: usize) -> !TermErr Self {
         return error TermErr.InvalidGeometry while not geometry(cols, rows, max_scrollback);
         let ring_rows = rows.as(usize) + max_scrollback;
+        var tabs = Vec<bool>.with_capacity(cols.as(usize));
+        for col in 0u16..cols {
+            tabs.push(col % 8u16 == 0u16);
+        }
         var title = String.new();
         title.push_str("silver-term");
         TermGrid {
@@ -288,6 +295,7 @@ impl TermGrid {
             cur_bg: TermColor.default_bg,
             cur_attrs: CellAttrs.default(),
             modes: TermModes.standard(),
+            tabs: tabs,
             sync_output: false,
             app_cursor_keys: false,
             last_char: 32u32,
@@ -513,7 +521,14 @@ impl TermGrid {
     pub fn resize(*self, new_cols: u16, new_rows: u16) -> !TermErr void
     where
         outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.ring.buffer()) and kill(self.alt_cells.buffer()) and kill(.heap) and system(),
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.ring.buffer())
+                and kill(self.tabs.buffer())
+                and kill(self.alt_cells.buffer())
+                and kill(.heap)
+                and system(),
     {
         return error TermErr.InvalidGeometry while not geometry(new_cols, new_rows, self.max_scrollback.*);
         return while (new_cols == self.cols.* and new_rows == self.rows.*);
@@ -559,6 +574,11 @@ impl TermGrid {
         self.saved_alt_col.* = min(self.saved_alt_col.*, new_cols - 1u16);
         self.saved_row.* = min(self.saved_row.*, new_rows - 1u16);
         self.saved_col.* = min(self.saved_col.*, new_cols - 1u16);
+
+        -- Hidden columns keep their stops across a temporary shrink.
+        for i in self.tabs.len()..new_cols.as(usize).max(self.tabs.len()) {
+            self.tabs.push(self.default_tabs.* and i % 8usize == 0usize);
+        }
         self.cols.* = new_cols;
         self.rows.* = new_rows;
         self.scroll_top.* = 0u16;
@@ -682,6 +702,8 @@ impl TermGrid {
     }
 
     fn full_reset(*self) {
+        self.newline.* = false;
+        self.reset_tabs(true);
         self.g0_line.* = false;
         self.g1_line.* = false;
         self.shifted.* = false;
@@ -838,9 +860,35 @@ impl TermGrid {
         }
     }
 
-    fn tab(*self) {
+    fn reset_tabs(*self, defaults: bool) {
+        self.default_tabs.* = defaults;
+        for i in 0usize..self.tabs.len() {
+            self.tabs[i].* = defaults and i % 8usize == 0usize;
+        }
+    }
+
+    fn tab(*self, count: u16, forward: bool) {
         self.pending_wrap.* = false;
-        self.cursor_col.* = min(((self.cursor_col.* / 8u16) + 1u16) * 8u16, self.cols.* - 1u16);
+        let edge = forward.select(self.cols.* - 1u16, 0u16);
+        var col = self.cursor_col.*;
+        var remaining = count;
+        while col != edge and remaining != 0u16 {
+            col = if forward { col + 1u16 } else { col - 1u16 }
+            if self.tabs[col.as(usize)].* {
+                remaining -= 1u16;
+            }
+        }
+        self.cursor_col.* = col;
+    }
+
+    pub fn enter(*self) -> str = if self.newline.* { "\r\n" } else { "\r" }
+
+    -- LNM changes LF, VT and FF. IND always preserves the column.
+    fn newline_control(*self) {
+        if self.newline.* {
+            self.carriage_return();
+        }
+        self.linefeed();
     }
 
     fn linefeed(*self) {

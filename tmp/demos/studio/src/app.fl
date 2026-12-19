@@ -281,8 +281,26 @@ impl App {
             return;
         }
         let code = key match {
-            .enter => "\r",
-            .tab => "\t",
+            .enter => self.term.enter(),
+            .tab => if mods.shift { "\x{1b}[Z" } else { "\t" },
+            .fn_key(
+                n,
+            ) =>
+                n match {
+                    1u8 => "\x{1b}OP",
+                    2u8 => "\x{1b}OQ",
+                    3u8 => "\x{1b}OR",
+                    4u8 => "\x{1b}OS",
+                    5u8 => "\x{1b}[15~",
+                    6u8 => "\x{1b}[17~",
+                    7u8 => "\x{1b}[18~",
+                    8u8 => "\x{1b}[19~",
+                    9u8 => "\x{1b}[20~",
+                    10u8 => "\x{1b}[21~",
+                    11u8 => "\x{1b}[23~",
+                    12u8 => "\x{1b}[24~",
+                    _ => return,
+                },
             .escape => "\x{1b}",
             .backspace => "\x{7f}",
             .delete => "\x{1b}[3~",

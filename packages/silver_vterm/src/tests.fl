@@ -85,3 +85,35 @@ test unicode_recovery {
     feed(g.ref, "\r水\x{1b}[1D!");
     assert(g.cell_at(0u16, 0u16).ch == 32u32 and g.cell_at(1u16, 0u16).ch == 33u32);
 }
+
+test programmable_tabs {
+    var g = grid_of(20u16, 4u16);
+    feed(g.ref, "\t\t");
+    assert(g.cursor().col == 16u16);
+    feed(g.ref, "\x{1b}[3g\rabc\x{1b}Hdef\x{1b}H\r\x{1b}[2I");
+    assert(g.cursor().col == 6u16);
+    feed(g.ref, "\x{1b}[Z\x{1b}[g\r\t");
+    assert(g.cursor().col == 6u16);
+    g.resize(4u16, 4u16)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    g.resize(24u16, 4u16)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    feed(g.ref, "\r\t");
+    assert(g.cursor().col == 6u16);
+    feed(g.ref, "\x{1b}[65535I");
+    assert(g.cursor().col == 23u16);
+    feed(g.ref, "\x{1b}c\t");
+    assert(g.cursor().col == 8u16);
+}
+
+test newline_and_index {
+    var g = grid_of(20u16, 4u16);
+    feed(g.ref, "\x{1b}[4;20hab\x{1b}D");
+    assert(g.modes().insert_mode and g.cursor().col == 2u16 and g.enter() == "\r\n");
+    feed(g.ref, "\n");
+    assert(g.cursor().col == 0u16 and g.cursor().row == 2u16);
+    feed(g.ref, "\x{1b}[20lxy\n");
+    assert(g.cursor().col == 2u16 and g.enter() == "\r");
+}
