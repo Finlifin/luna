@@ -51,7 +51,10 @@ if [[ ${SILVER_REBUILD:-0} == 1 || ! -x $out/atelier ]] ||
    ! cmp -s "$stage/luna.inputs" "$out/.luna.inputs"; then
   "$compiler" build "$demo" --sysroot library --release --cache-dir target/silver-demos -o "$stage/atelier"
 fi
-for file in "${libs[@]}" atelier; do
+if ! cmp -s "$demo/assets/court.r8" "$out/court.r8"; then
+  install -m644 "$demo/assets/court.r8" "$stage/court.r8"
+fi
+for file in "${libs[@]}" court.r8 atelier; do
   if [[ -f $stage/$file ]]; then mv -fT "$stage/$file" "$out/$file"; fi
 done
 mv -fT "$stage/native.inputs" "$out/.native.inputs"

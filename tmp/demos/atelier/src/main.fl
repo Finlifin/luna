@@ -52,7 +52,7 @@ pub fn main() -> i32 {
     var app = SilverApp.new_wgpu_fallback(cfg, demo_controls.theme().with_colors(demo_controls.scheme(.accent = .custom(0xAECEB7u32))))! {
         _ => return 4i32,
     }
-    let icons = Icons.load(app.ref)! {
+    let icons = Icons.load(app.ref, args[0usize].as_str(), portrait)! {
         _ => return 5i32,
     }
     let model = MountedState<Lab, usize, u32>.new(Lab.new(icons, page, portrait));

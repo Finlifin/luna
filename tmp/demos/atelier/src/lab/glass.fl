@@ -2,27 +2,13 @@
 -- SPDX-License-Identifier: MPL-2.0
 use lab.{DIM, INK, Icons, MINT, PEACH, at, btn, txt}
 use silver_gui.style.linear_rgb;
-use silver_gui.{
-    AlignItems,
-    BackdropFilter,
-    FillStyle,
-    LogicalInsets,
-    UiChildren,
-    UiNode,
-    Vec2,
-    WideTrack,
-    hbox,
-    svg_button,
-    theme_ctx,
-    vbox,
-    wide_slider,
-}
+use silver_gui.{AlignItems, LogicalInsets, Rect, UiChildren, UiNode, Vec2, WideTrack, hbox, svg_button, theme_ctx, vbox, wide_slider}
 use silver_widgets.widgets.px;
 use std.prelude.*;
 
 struct Sport {
-    x: f32 = 282.0f32,
-    y: f32 = 116.0f32,
+    x: f32 = 536.0f32,
+    y: f32 = 184.0f32,
     blur: f32 = 0.50f32,
     bend: f32 = 0.48f32,
     angle: f32 = 0.62f32,
@@ -30,67 +16,7 @@ struct Sport {
     clay: bool = false,
 }
 
-fn stripe(x: f32, y: f32, w: f32, h: f32, alpha: f32) -> UiNode {
-    at(x, y, w, h, hbox { width: px(w), height: px(h), bg: linear_rgb(0xFAF9F4u32).with_alpha(alpha) })
-}
-
-fn court(clay: bool, shot: usize) -> #[theme_ctx] UiNode {
-    let bright = if clay { 0xCA7751u32 } else { 0x559999u32 }
-    let deep = if clay { 0x371E2Fu32 } else { 0x101C36u32 }
-    let base = FillStyle.linear_gradient(linear_rgb(deep), linear_rgb(bright), Vec2.new(320.0f32, 102.0f32), Vec2.new(596.0f32, 710.0f32));
-    var marks = UiChildren.new();
-    for x in [64.0f32, 148.0f32, 890.0f32, 974.0f32] {
-        marks.push(stripe(x, 0.0f32, 3.0f32, 692.0f32, 0.76f32));
-    }
-    for y in [87.0f32, 560.0f32] {
-        marks.push(stripe(148.0f32, y, 744.0f32, 3.0f32, 0.78f32));
-    }
-    marks.push(stripe(518.0f32, 87.0f32, 4.0f32, 474.0f32, 0.8f32));
-    marks.push(at(0.0f32, 343.0f32, 1040.0f32, 46.0f32, hbox { width: 1040px, height: 46px, bg: linear_rgb(0x070C17u32).with_alpha(0.48f32) }));
-    for i in 0usize..104usize {
-        marks.push(stripe(10.0f32 * i.as(f32), 343.0f32, 1.0f32, 46.0f32, 0.25f32));
-    }
-    for i in 0usize..5usize {
-        marks.push(stripe(0.0f32, 346.0f32 + 10.0f32 * i.as(f32), 1040.0f32, 1.0f32, 0.2f32));
-    }
-    marks.push(stripe(0.0f32, 340.0f32, 1040.0f32, 5.0f32, 0.94f32));
-    let ball = [186.0f32, 793.0f32, 213.0f32];
-    let height = [412.0f32, 149.0f32, 207.0f32];
-    let x = ball[shot].*;
-    let y = height[shot].*;
-    marks
-        .push(
-            at(
-                x + 13.0f32,
-                y + 22.0f32,
-                55.0f32,
-                32.0f32,
-                hbox { width: 55px, height: 32px, radius: 16.0f32, bg: linear_rgb(0x080F1Eu32).with_alpha(0.36f32) },
-            ),
-        );
-    marks
-        .push(
-            at(
-                x,
-                y,
-                47.0f32,
-                47.0f32,
-                hbox {
-                    width: 47px,
-                    height: 47px,
-                    radius: 24.0f32,
-                    bg: FillStyle
-                        .linear_gradient(
-                            linear_rgb(0xFAFF92u32),
-                            linear_rgb(0x96B617u32),
-                            Vec2.new(x, y + 68.0f32),
-                            Vec2.new(x + 47.0f32, y + 115.0f32),
-                        ),
-                },
-            ),
-        );
-    vbox { width: 1040px, height: 692px, bg: base, marks }
-}
+derive Clone, Copy for Sport;
 
 fn metric(name: str, value: u32, unit: str, color: u32) -> #[theme_ctx] UiNode {
     let data = std.fmt.format("{} {}", value, unit);
@@ -116,6 +42,14 @@ fn stats(value: u32, goal: bool) -> #[theme_ctx] UiNode {
 }
 
 impl Sport {
+    -- Use the same image transform for the court and for the rounded crop
+    -- under the lens. Only the crop samples coarser levels and bends the edge.
+    fn crop(*self, x: f32, y: f32, width: f32, height: f32) -> Rect {
+        let zoom = [1.0f32, 0.88f32, 0.78f32];
+        let k = zoom[self.shot.*].*;
+        Rect.new(0.14f32 * (1.0f32 - k) + k * x / 1040.0f32, 0.27f32 * (1.0f32 - k) + k * y / 692.0f32, k * width / 1040.0f32, k * height / 692.0f32)
+    }
+
     fn action(*self, id: u32) {
         if id == 202u32 {
             self.shot.* = (self.shot.* + 1usize) % 3usize;
@@ -141,10 +75,22 @@ impl Sport {
 
     fn pan(*self, delta: Vec2) {
         self.x.* = (self.x.* + delta.x).max(8.0f32).min(556.0f32);
-        self.y.* = (self.y.* + delta.y).max(8.0f32).min(216.0f32);
+        self.y.* = (self.y.* + delta.y).max(8.0f32).min(202.0f32);
     }
 
     fn panel(*self, icons: Icons) -> #[theme_ctx] UiNode {
+        let source = self.crop(self.x.*, self.y.*, 476.0f32, 390.0f32);
+        let lens =
+            icons
+                .court
+                .unwrap()
+                .paint(
+                    source,
+                    .radius = self.blur.* * 86.0f32,
+                    .bend = self.bend.* * 41.0f32,
+                    .dark = if self.clay.* { 0x21191Au32 } else { 0x151619u32 },
+                    .light = if self.clay.* { 0x9A6C58u32 } else { 0xACAFB6u32 },
+                );
         let angle = (self.angle.* * 100.0f32).round().as(u32);
         let value = 43u32 + angle / 2u32;
         let angle_text = std.fmt.format("{}°", angle);
@@ -160,7 +106,6 @@ impl Sport {
             height: 390px,
             tag: 201u32,
             radius: 52.0f32,
-            bg: linear_rgb(0x080B12u32).with_alpha(0.78f32),
             padding: 34.0f32,
             hbox {
                 width: 408px,
@@ -175,7 +120,7 @@ impl Sport {
                     width: 68px,
                     height: 44px,
                     radius: 22.0f32,
-                    bg: linear_rgb(INK).with_alpha(0.12f32),
+                    bg: linear_rgb(INK).with_alpha(0.055f32),
                 }#
                     .motion(demo_controls.press()),
             },
@@ -190,13 +135,13 @@ impl Sport {
                 self.angle.*,
                 tag: 204u32,
                 width: 408px,
-                height: 20px,
-                radius: 10.0f32,
+                height: 14px,
+                radius: 7.0f32,
                 track: WideTrack { opacity: 0.16f32 },
-                bg: linear_rgb(MINT).with_alpha(0.67f32),
+                bg: linear_rgb(MINT).with_alpha(0.76f32),
             }#
                 .named("Contact angle"),
-            hbox { width: 408px, height: 26px, align_items: AlignItems.center, gap: 8.15f32, ticks },
+            hbox { width: 408px, height: 32px, align_items: AlignItems.center, gap: 8.15f32, ticks },
             hbox { height: 20px },
             hbox {
                 width: 408px,
@@ -206,11 +151,24 @@ impl Sport {
                 stats((value + 15u32).min(92u32), true)#,
             },
         }
-            .glass(BackdropFilter { blur: self.blur.* * 52.0f32, refraction: self.bend.* * 45.0f32 })
+            .monochrome(lens)
             .named("Move analysis card")
     }
 
-    fn view(*self, icons: Icons) -> #[theme_ctx] UiNode {
+    fn floating_panel(*self, icons: Icons) -> #[theme_ctx] UiNode {
+        at(self.x.*, self.y.*, 476.0f32, 390.0f32, self.panel(icons)#)
+    }
+
+    fn view(*self, icons: Icons, panel: UiNode) -> #[theme_ctx] &panel UiNode {
+        let photo =
+            icons
+                .court
+                .unwrap()
+                .paint(
+                    self.crop(0.0f32, 0.0f32, 1040.0f32, 692.0f32),
+                    .dark = if self.clay.* { 0x160E0Cu32 } else { 0x010204u32 },
+                    .light = if self.clay.* { 0xFFB286u32 } else { 0xFAFBFCu32 },
+                );
         let controls = hbox {
             width: 764px,
             height: 64px,
@@ -218,22 +176,15 @@ impl Sport {
             gap: 16.0f32,
             padding: LogicalInsets.symmetric(22.0f32, 0.0f32),
             radius: 26.0f32,
-            bg: linear_rgb(0x14161Bu32),
-            btn(203u32, if self.clay.* { "Clay  ↗" } else { "Hard court  ↗" }, 122.0f32, .bg = 0x303239u32)#,
+            bg: linear_rgb(0x191A1Cu32),
+            btn(203u32, if self.clay.* { "Clay tone  ↗" } else { "Mono  ↗" }, 122.0f32, .bg = 0x303239u32)#,
             txt("Blur", 38.0f32, 34.0f32, .size = 14u16)#,
             silver_gui.slider { self.blur.*, tag: 205u32, width: 128px, height: 30px, bg: linear_rgb(MINT) }#.named("Blur"),
             txt("Refraction", 78.0f32, 34.0f32, .size = 14u16)#,
             silver_gui.slider { self.bend.*, tag: 206u32, width: 128px, height: 30px, bg: linear_rgb(MINT) }#.named("Refraction"),
             txt("Drag the card", 136.0f32, 34.0f32, .size = 14u16, .color = DIM, .align = 1.0f32)#,
         }
-        vbox {
-            width: 1040px,
-            height: 692px,
-            clip: true,
-            at(0.0f32, 0.0f32, 1040.0f32, 692.0f32, court(self.clay.*, self.shot.*)#),
-            at(self.x.*, self.y.*, 476.0f32, 390.0f32, self.panel(icons)#),
-            at(138.0f32, 600.0f32, 764.0f32, 64.0f32, controls),
-        }
+        vbox { width: 1040px, height: 692px, clip: true, panel, at(138.0f32, 600.0f32, 764.0f32, 64.0f32, controls) }.monochrome(photo)
     }
 }
 
@@ -246,5 +197,5 @@ test shot_controls {
     panel.adjust(206u32, 1.0f32);
     assert(panel.angle == 0.93f32 and panel.blur == 0.0f32 and panel.bend == 1.0f32);
     panel.pan(Vec2.new(-1100.0f32, 1600.0f32));
-    assert(panel.x == 8.0f32 and panel.y == 216.0f32);
+    assert(panel.x == 8.0f32 and panel.y == 202.0f32);
 }

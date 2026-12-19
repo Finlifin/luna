@@ -22,6 +22,7 @@ const MINT: u32 = 0x97E8BAu32;
 const PEACH: u32 = 0xFFA894u32;
 
 pub struct Icons {
+    court: ?silver_gui.Monochrome,
     reset: SvgIcon,
     next: SvgIcon,
     logo: SvgIcon,
@@ -33,7 +34,16 @@ pub struct Icons {
 derive Clone, Copy for Icons;
 
 impl Icons {
-    fn load(app: *SilverApp) -> !silver_gui.GuiErr Self {
+    fn load(app: *SilverApp, exe: str, portrait: bool) -> !silver_gui.GuiErr Self {
+        var court: ?silver_gui.Monochrome = null;
+        if not portrait {
+            let dir = std.path.Path.new(exe).parent().unwrap_or(std.path.Path.new("."));
+            let path = dir.join("court.r8");
+            let bytes = std.fs.read(path.as_str())! {
+                _ => return error silver_gui.GuiErr.IconReadFailed,
+            }
+            court = app.monochrome(1536u32, 1024u32, bytes.as_slice())!;
+        }
         let reset =
             app
                 .svg_icon(
@@ -68,7 +78,7 @@ impl Icons {
                     "<svg viewBox='0 0 20 20'><path d='M1 4h7l2 2h8v10H1Z' fill='#c0b8b6'/><path d='M1 8h17' stroke='#5a5554'/></svg>",
                     .size = 19u16,
                 )!;
-        Icons { reset: reset, next: next, logo: logo, grip: grip, trash: trash, folder: folder }
+        Icons { court: court, reset: reset, next: next, logo: logo, grip: grip, trash: trash, folder: folder }
     }
 }
 
@@ -125,6 +135,10 @@ impl Lab {
             origin: Vec2.new(0.0f32, 0.0f32),
             sport: glass.Sport {},
         }
+    }
+
+    fn panel(*self, index: usize) -> #[theme_ctx] UiNode {
+        self.sport.floating_panel(self.icons.*)#
     }
 
     fn bar(*self) -> #[theme_ctx] UiNode {
@@ -188,14 +202,20 @@ impl MountableView<usize, u32> for Lab {
         if self.portrait.* {
             return self.week.view(true)#;
         }
+        if self.page.* == 2usize {
+            let bar = self.bar()#;
+            let icons = self.icons.*;
+            var sport = self.sport.*;
+            let panel = scope.bind(201usize, Lab.panel);
+            let view = sport.view(icons, panel)#;
+            return vbox { width: 1040px, height: 760px, bg: linear_rgb(BG), bar, view }
+        }
         let body = if self.page.* == 3usize {
             self.week.view(false)#
         } else if self.page.* == 0usize {
             self.rules.view(self.icons.*)#
-        } else if self.page.* == 1usize {
-            self.project.view(self.icons.*)#
         } else {
-            self.sport.view(self.icons.*)#
+            self.project.view(self.icons.*)#
         }
         let root = vbox { width: 1040px, height: 760px, bg: linear_rgb(BG), self.bar()#, body }
         if self.page.* == 0usize {
@@ -325,13 +345,20 @@ impl MountableView<usize, u32> for Lab {
             },
             .pointer_down(p) => self.origin.* = p,
             .pointer_move(p) or .pointer_up(p) if self.held.* == 201u32 => {
+                let before = Vec2.new(self.sport.x.*, self.sport.y.*);
                 self.sport.pan(p.sub(self.origin.*));
                 self.origin.* = p;
-                s.refresh();
+                if before.x != self.sport.x.* or before.y != self.sport.y.* {
+                    s.publish(201usize);
+                }
             },
             .value_changed(id, v) => {
                 self.sport.adjust(id, v);
-                s.refresh();
+                if id == 204u32 {
+                    s.publish(201usize);
+                } else {
+                    s.refresh();
+                }
             },
             .action(id) => {
                 s.refresh();
