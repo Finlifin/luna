@@ -1210,3 +1210,157 @@ fn main() -> i32 {
         assert_eq!(build_and_run_opt("borrowed_dyn_owner", src, opt), 1);
     }
 }
+
+#[test]
+fn issue_0321_raw_intrinsic_requires_unsafe_and_builtin_restricted() {
+    // 1. Safe user code cannot call raw `'intrinsic` (zeroed, raw_read, ptr_write).
+    assert_check_rejects(
+        "safe_user_intrinsic_zeroed",
+        r#"
+struct Ticket { id: i64 }
+impl Linear for Ticket {}
+fn forge() -> Ticket {
+    target.Memory.zeroed'intrinsic().as(Ticket)
+}
+fn main() -> i32 {
+    let t = forge();
+    let Ticket { id } = t;
+    id.as(i32)
+}
+"#,
+        &["E2263", "unsafe"],
+    );
+    assert_check_rejects(
+        "safe_user_intrinsic_ptr_write",
+        r#"
+fn mutate() -> i32 {
+    let x: i32 = 1i32;
+    let p: *i32 = x.ref;
+    target.Memory.ptr_write'intrinsic(p, 42i32);
+    x
+}
+fn main() -> i32 { mutate() }
+"#,
+        &["E2263", "unsafe"],
+    );
+    // 2. Intrinsic call without explicit `.as(T)` delivers `void`, not enclosing expected type.
+    assert_check_rejects(
+        "unsafe_intrinsic_missing_as",
+        r#"
+unsafe fn bad_read(addr: usize) -> i32 {
+    target.Memory.raw_read'intrinsic(addr)
+}
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2202", "expected `i32`", "found `void`"],
+    );
+    // 3. Direct `.op'builtin(...)` calls are forbidden in user packages.
+    assert_check_rejects(
+        "user_direct_builtin_call",
+        r#"
+fn main() -> i32 {
+    let x: i32 = .unknown_op'builtin(1i32, 2i32);
+    x
+}
+"#,
+        &["E2263", "builtin packages"],
+    );
+}
+
+#[test]
+fn issue_0324_dyn_as_and_dyn_casts_validate_generic_args_and_context() {
+    // 1. `.as(*dyn Producer<*i32>)` and `.as(dyn Producer<*i32>)` must reject mismatched generic args.
+    assert_check_rejects(
+        "dyn_as_generic_args_mismatch",
+        r#"
+trait Producer where T {
+    fn get(*self) -> T;
+}
+struct AddrSource { addr: u64 }
+impl Producer<u64> for AddrSource {
+    fn get(*self) -> u64 { self.*.addr }
+}
+fn main() -> i32 {
+    let src = AddrSource { addr: 0xDEAD_BEEFu64 };
+    let d_u64 = src.ref.dyn(Producer<u64>);
+    let d_ptr = d_u64.as(*dyn Producer<*i32>);
+    d_ptr.get().*
+}
+"#,
+        &["E2202", "expected `*i32`", "found `u64`"],
+    );
+    // 2. `.as(dyn Reading)` must not erase `%c` closure context.
+    assert_check_rejects(
+        "dyn_as_context_erasure",
+        r#"
+trait Reading { fn value(*self) -> i32; }
+fn erase_context(r: %c *dyn Reading) -> *dyn Reading
+where c: Type.vars.Closure
+{
+    r.as(*dyn Reading)
+}
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2237", "closure context"],
+    );
+    // 3. `.dyn(Producer<*i32>)` on `*dyn Producer<u64>` must check generic args.
+    assert_check_rejects(
+        "dyn_op_generic_args_mismatch",
+        r#"
+trait Producer where T {
+    fn get(*self) -> T;
+}
+struct AddrSource { addr: u64 }
+impl Producer<u64> for AddrSource {
+    fn get(*self) -> u64 { self.*.addr }
+}
+fn main() -> i32 {
+    let src = AddrSource { addr: 0xDEAD_BEEFu64 };
+    let d_u64 = src.ref.dyn(Producer<u64>);
+    let d_ptr = d_u64.dyn(Producer<*i32>);
+    d_ptr.get().*
+}
+"#,
+        &["E2237"],
+    );
+    // 4. Direct call on `*dyn Producer<u64>` must bind `T = u64` from the trait object,
+    //    rejecting an incompatible expected return type `*i32`.
+    assert_check_rejects(
+        "dyn_call_binds_trait_args",
+        r#"
+trait Producer where T {
+    fn get(*self) -> T;
+}
+struct AddrSource { addr: u64 }
+impl Producer<u64> for AddrSource {
+    fn get(*self) -> u64 { self.*.addr }
+}
+fn main() -> i32 {
+    let src = AddrSource { addr: 0xDEAD_BEEFu64 };
+    let d_u64: *dyn Producer<u64> = src.ref.dyn(Producer<u64>);
+    let forged: *i32 = d_u64.get();
+    forged.*
+}
+"#,
+        &["E2202", "expected `*i32`", "found `u64`"],
+    );
+    // 5. Positive control: matching generic args `.as(*dyn Producer<u64>)` succeeds.
+    let positive = r#"
+trait Producer where T {
+    fn get(*self) -> T;
+}
+struct ValSource { val: u64 }
+impl Producer<u64> for ValSource {
+    fn get(*self) -> u64 { self.*.val }
+}
+fn main() -> i32 {
+    let src = ValSource { val: 42u64 };
+    let d1 = src.ref.dyn(Producer<u64>);
+    let d2 = d1.as(*dyn Producer<u64>);
+    d2.get().as(i32)
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("dyn_as_same_generic_args", positive, opt), 42);
+    }
+}

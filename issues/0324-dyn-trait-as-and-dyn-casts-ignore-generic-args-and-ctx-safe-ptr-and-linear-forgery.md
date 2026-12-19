@@ -1,7 +1,7 @@
 # Issue 0324: `dyn Trait<...>` `.as(...)` and `.dyn(...)` Casts Ignore Generic Trait Arguments and `%c` Context Erasure (100%-Safe Arbitrary Pointer Forgery, `SIGSEGV`, and `Linear` Forgery)
 
 - **Severity**: Sev-0 (Critical Type-System & Memory-Safety Soundness Breach)
-- **Status**: Open on `dev@c0029b89` (`luna-s1-perf2`)
+- **Status**: Resolved on `swarm/fix-elab` (checked interface, generic trait arguments, and `%c` closure context preservation on `.as(...)` and `.dyn(...)` casts across `dyn Trait` / `*dyn Trait` / `%c *dyn Trait`, and removed unchecked `TraitObject` bypass in `validate_as_cast`)
 - **Affected Subsystem**: `compiler/fcu_elab/src/exprs.rs:3767-3778` (`OwnedExprKind::Cast` / `already_same_dyn`) and `compiler/fcu_elab/src/exprs.rs:30259-30262` (`elaborate_dyn_cast_for_trait`)
 
 ## Authoritative `docs/` Citations

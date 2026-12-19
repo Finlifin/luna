@@ -3954,7 +3954,11 @@ fn elaborate_expr_guarded(
                     )
             );
             let (v_e, v_ty) = if val_is_intrinsic_call {
-                elaborate_expr(exec, elab, file, *val, Some(target_ty))?
+                let prev_typed_intr = elab.in_typed_intrinsic_cast;
+                elab.in_typed_intrinsic_cast = true;
+                let res = elaborate_expr(exec, elab, file, *val, Some(target_ty));
+                elab.in_typed_intrinsic_cast = prev_typed_intr;
+                res?
             } else {
                 elaborate_expr(exec, elab, file, *val, None)?
             };
@@ -3985,41 +3989,155 @@ fn elaborate_expr_guarded(
                     return Ok((e, target_ty));
                 }
             }
-            // Route `.as(dyn Trait)` / `.as(%c dyn Trait)` through the authoritative `DynCast`
-            // path (Issue 0115) so fat pointers `{ data_ptr, vtable_ptr }` and `Linear` erasure
-            // checks are never bypassed by raw `PrimitiveConvert`!
-            let dyn_target = match elab.pool().view(target_ty.core) {
-                TermData::TraitObject { interface, args } => Some((
-                    interface,
-                    args.into_iter().collect::<SmallVec<[TermId; 2]>>(),
-                )),
-                TermData::ContextualClosure { signature, .. } => {
-                    if let TermData::TraitObject { interface, args } = elab.pool().view(signature) {
-                        Some((
-                            interface,
-                            args.into_iter().collect::<SmallVec<[TermId; 2]>>(),
-                        ))
-                    } else {
-                        None
+            // Route `.as(dyn Trait)` / `.as(*dyn Trait)` / `.as(%c dyn Trait)` / `.as(%c *dyn Trait)`
+            // through checked dyn conversion so generic trait args, `%c` closure context,
+            // and `Linear`/vtable checks are never bypassed!
+            let extract_dyn_shape = |ty: TermId| -> Option<(
+                Option<TermId>,
+                bool,
+                DeclId,
+                SmallVec<[TermId; 2]>,
+            )> {
+                match elab.pool().view(ty) {
+                    TermData::TraitObject { interface, args } => {
+                        Some((None, false, interface, args.into_iter().collect()))
                     }
+                    TermData::Pointer(inner) => match elab.pool().view(inner) {
+                        TermData::TraitObject { interface, args } => {
+                            Some((None, true, interface, args.into_iter().collect()))
+                        }
+                        _ => None,
+                    },
+                    TermData::ContextualClosure { context, signature } => {
+                        match elab.pool().view(signature) {
+                            TermData::TraitObject { interface, args } => {
+                                Some((Some(context), false, interface, args.into_iter().collect()))
+                            }
+                            TermData::Pointer(inner) => match elab.pool().view(inner) {
+                                TermData::TraitObject { interface, args } => {
+                                    Some((Some(context), true, interface, args.into_iter().collect()))
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        }
+                    }
+                    _ => None,
                 }
-                _ => None,
             };
-            if let Some((iface, trait_args)) = dyn_target {
-                let already_same_dyn = match elab.pool().view(v_ty.core) {
-                    TermData::TraitObject { interface, .. } => interface == iface,
-                    TermData::ContextualClosure { signature, .. } => matches!(
-                        elab.pool().view(signature),
-                        TermData::TraitObject { interface, .. } if interface == iface
-                    ),
-                    _ => false,
-                };
-                if already_same_dyn {
+            if let Some((dst_ctx, _dst_is_ptr, dst_iface, dst_args)) =
+                extract_dyn_shape(target_ty.core)
+            {
+                if let Some((src_ctx, _src_is_ptr, src_iface, src_args)) =
+                    extract_dyn_shape(v_ty.core)
+                {
+                    if src_iface != dst_iface || src_args.len() != dst_args.len() {
+                        if elab.undo.in_speculative_probe() {
+                            return Err(ElabError::TransitiveFail);
+                        }
+                        let src_str = elab.format_type_ref(v_ty);
+                        let dst_str = elab.format_type_ref(target_ty);
+                        let diag = elab.emit_error(
+                            span,
+                            Some(2237),
+                            format!(
+                                "cannot cast `{src_str}` to `{dst_str}`: incompatible trait object interface or type arguments"
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                    for (&sa, &da) in src_args.iter().zip(dst_args.iter()) {
+                        if sa != da {
+                            unify_expected(
+                                elab,
+                                TypeRef::from_closed(sa),
+                                TypeRef::from_closed(da),
+                                span,
+                            )?;
+                        }
+                    }
+                    match (src_ctx, dst_ctx) {
+                        (Some(sc), None) => {
+                            let src_empty = matches!(
+                                elab.pool().view(sc),
+                                TermData::ClosureContextValue(elems) if elems.is_empty()
+                            );
+                            if !src_empty {
+                                if elab.undo.in_speculative_probe() {
+                                    return Err(ElabError::TransitiveFail);
+                                }
+                                let src_str = elab.format_type_ref(v_ty);
+                                let dst_str = elab.format_type_ref(target_ty);
+                                let diag = elab.emit_error(
+                                    span,
+                                    Some(2237),
+                                    format!(
+                                        "cannot cast `{src_str}` to `{dst_str}`: cannot erase `%c` closure context"
+                                    ),
+                                );
+                                return Err(ElabError::Failed(diag));
+                            }
+                        }
+                        (Some(sc), Some(dc)) => {
+                            if sc != dc {
+                                unify_expected(
+                                    elab,
+                                    TypeRef::from_closed(sc),
+                                    TypeRef::from_closed(dc),
+                                    span,
+                                )?;
+                            }
+                        }
+                        (None, Some(dc)) => {
+                            if matches!(
+                                elab.pool().view(dc),
+                                TermData::ClosureContextValue(elems) if !elems.is_empty()
+                            ) {
+                                if elab.undo.in_speculative_probe() {
+                                    return Err(ElabError::TransitiveFail);
+                                }
+                                let src_str = elab.format_type_ref(v_ty);
+                                let dst_str = elab.format_type_ref(target_ty);
+                                let diag = elab.emit_error(
+                                    span,
+                                    Some(2237),
+                                    format!(
+                                        "cannot cast `{src_str}` to `{dst_str}`: incompatible closure context"
+                                    ),
+                                );
+                                return Err(ElabError::Failed(diag));
+                            }
+                        }
+                        (None, None) => {}
+                    }
                     return Ok((v_e, target_ty));
                 }
-                return elaborate_dyn_cast_for_trait(
-                    exec, elab, v_e, v_ty, iface, trait_args, span, range,
-                );
+                let (dyn_e, dyn_ty) = elaborate_dyn_cast_for_trait(
+                    exec, elab, v_e, v_ty, dst_iface, dst_args, span, range,
+                )?;
+                if dst_ctx.is_none()
+                    && let TermData::ContextualClosure { context, .. } =
+                        elab.pool().view(dyn_ty.core)
+                    && !matches!(
+                        elab.pool().view(context),
+                        TermData::ClosureContextValue(elems) if elems.is_empty()
+                    )
+                {
+                    if elab.undo.in_speculative_probe() {
+                        return Err(ElabError::TransitiveFail);
+                    }
+                    let src_str = elab.format_type_ref(dyn_ty);
+                    let dst_str = elab.format_type_ref(target_ty);
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2237),
+                        format!(
+                            "cannot cast `{src_str}` to `{dst_str}`: cannot erase `%c` closure context"
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+                return Ok((dyn_e, dyn_ty));
             }
             validate_as_cast(exec, elab, v_ty, target_ty, span)?;
             let e = elab.body.emit_unary_conv(
@@ -13379,6 +13497,21 @@ fn elaborate_call_expr(
     // 1.5. Target intrinsic or direct builtin op call:
     // `target.Scalar.bit_and'intrinsic(a, b)` or `.enum_variant_index'builtin(ptr)`.
     if let OwnedExprKind::TakeIntrinsic(intr_expr) = &file.expr(actual_callee).kind {
+        let canon_name = resolve_intrinsic_canonical_name(file, *intr_expr)
+            .unwrap_or_else(|| format!("expr_{}", intr_expr.0));
+        if !is_in_unsafe_or_exempt(elab) {
+            if elab.undo.in_speculative_probe() {
+                return Err(ElabError::TransitiveFail);
+            }
+            let diag = elab.emit_error(
+                span,
+                Some(2263),
+                format!(
+                    "calling intrinsic `{canon_name}'intrinsic` requires an `unsafe` block or function"
+                ),
+            );
+            return Err(ElabError::Failed(diag));
+        }
         let mut ir_inputs = SmallVec::<[ExprId; 4]>::new();
         for a in args {
             let ae = match a {
@@ -13392,8 +13525,6 @@ fn elaborate_call_expr(
             let (ir_a, _) = elaborate_expr(exec, elab, file, ae, None)?;
             ir_inputs.push(ir_a);
         }
-        let canon_name = resolve_intrinsic_canonical_name(file, *intr_expr)
-            .unwrap_or_else(|| format!("expr_{}", intr_expr.0));
         let intr_sym = elab.intern_sym(&canon_name);
         let res_ty = if canon_name.rsplit('.').next() == Some("representation_byte") {
             if !is_in_unsafe_or_exempt(elab)
@@ -13412,8 +13543,12 @@ fn elaborate_call_expr(
                 return Err(ElabError::Failed(diag));
             }
             TypeRef::from_closed(TermId::U8)
+        } else if elab.in_typed_intrinsic_cast {
+            expected.unwrap_or(TypeRef::from_closed(TermId::VOID))
         } else {
-            expected.unwrap_or(TypeRef::from_closed(TermId::ANY_TYPE))
+            // Per `docs/pipeline-projection/intrinsics.md`: an intrinsic call without an
+            // immediate `.as(T)` delivers `void`; enclosing expected types do not substitute.
+            TypeRef::from_closed(TermId::VOID)
         };
         let binding = body_ir::IntrinsicBinding {
             operation_id: intr_sym.0 & 0x00FF_FFFF,
@@ -13432,6 +13567,18 @@ fn elaborate_call_expr(
         return Ok((e, res_ty));
     }
     if let OwnedExprKind::Builtin(bname) = &file.expr(actual_callee).kind {
+        let builtin_pkgs = &elab.pt.fcu.protocols.builtin_implementation_packages;
+        if !builtin_pkgs.is_empty() && !builtin_pkgs.contains(&elab.pkg) {
+            if elab.undo.in_speculative_probe() {
+                return Err(ElabError::TransitiveFail);
+            }
+            let diag = elab.emit_error(
+                span,
+                Some(2263),
+                format!("direct `.{bname}'builtin` calls are restricted to builtin packages"),
+            );
+            return Err(ElabError::Failed(diag));
+        }
         let mut ir_inputs = SmallVec::<[ExprId; 4]>::new();
         for a in args {
             let ae = match a {
@@ -14928,6 +15075,36 @@ fn finish_decl_call_with_positionals(
                 UnifyOptions::default(),
                 &mut budget,
             );
+        }
+    }
+
+    // Bind generic trait arguments carried on a `dyn Trait<Args...>` receiver directly into
+    // `clause_metas` so dynamic calls (`d_u64.get()`) instantiate the trait's type parameters
+    // from the trait object itself instead of leaving them free to adopt an unrelated expected type!
+    if let Some((dyn_if, ref dyn_if_args)) = dyn_dispatch_target
+        && meta.and_then(|m| m.parent.get()) == Some(dyn_if)
+    {
+        for (ci, &darg) in dyn_if_args.iter().enumerate() {
+            if darg != TermId::ANY_TYPE
+                && let Some(&meta_id) = clause_metas.get(ci)
+            {
+                let arg_inf = elab.inf.frozen(TypeRef::from_closed(darg));
+                let pool = elab.pool();
+                let tid = elab.tid();
+                let mut world = FcuPtcWorld::new(elab.pt.fcu);
+                let mut ptc_adapter = FcuPtcAdapter::new(&elab.ptc, &mut world, tid);
+                let mut budget = TyBudget::default();
+                let _ = unify_with_ptc(
+                    &mut elab.inf,
+                    pool,
+                    tid,
+                    meta_id,
+                    arg_inf,
+                    &mut ptc_adapter,
+                    UnifyOptions::default(),
+                    &mut budget,
+                );
+            }
         }
     }
 
@@ -24200,9 +24377,6 @@ fn validate_as_cast(
             elab.body.header.phase(),
             Some(body_ir::FunctionPhase::Comptime | body_ir::FunctionPhase::NormalForm)
         );
-    if matches!(elab.pool().view(dst_ty.core), TermData::TraitObject { .. }) {
-        return Ok(());
-    }
     match classify_as_cast(
         elab.pt.fcu,
         elab.tid(),
@@ -31626,7 +31800,8 @@ fn elaborate_dyn_cast_for_trait(
         && subj_core != TermId::ANY_TYPE
         && !matches!(
             elab.pool().view(subj_core),
-            TermData::TraitObject { interface, .. } if interface == iface
+            TermData::TraitObject { interface, args }
+                if interface == iface && args.as_slice() == trait_args.as_slice()
         )
     {
         let phase = if elab.modal.contains(UnitModalFlags::IN_COMPTIME) {

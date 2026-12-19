@@ -226,6 +226,8 @@ pub struct UnitElab<'pt, 'fcu, 'bump> {
     /// whose condition/range is still parametric) where mutating a CMTT `code_handle` must not
     /// escape to enclosing scopes.
     pub in_symbolic_inline_fallback: bool,
+    /// True while elaborating the immediate callee of a typed intrinsic cast `expr'intrinsic(...).as(T)`.
+    pub in_typed_intrinsic_cast: bool,
     /// Shared binding map active while elaborating an `OwnedPatternKind::Or` pattern so all
     /// alternatives write identically-named bindings into the same `LocalIdx`.
     pub(crate) or_pat_bindings: Option<crate::patterns::AlternativeBindings>,
@@ -326,6 +328,7 @@ impl<'pt, 'fcu, 'bump> UnitElab<'pt, 'fcu, 'bump> {
             in_const_local_init: false,
             in_runtime_const_probe: false,
             in_symbolic_inline_fallback: false,
+            in_typed_intrinsic_cast: false,
             or_pat_bindings: None,
             match_view_collector: None,
             expected_return_ty: None,
