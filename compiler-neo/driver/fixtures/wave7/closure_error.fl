@@ -1,0 +1,33 @@
+enum ReadErr {
+    Empty,
+}
+
+fn take(ok: bool) -> !ReadErr u32 {
+    if ok { 41u32 } else { error ReadErr.Empty }
+}
+
+fn step(f: %c fn(bool) -> !E u32, ok: bool) -> !E u32 where E, c: Type.vars.Closure {
+    f(ok)
+}
+
+fn count(ok: bool) -> u32 {
+    let offset = 1u32;
+    step(
+        |x| {
+            let n = take(x)!;
+            add(n, offset)
+        },
+        ok,
+    ) match {
+        v! => v,
+        error _ => 0u32,
+    }
+}
+
+fn add(x: u32, y: u32) -> !ReadErr u32 {
+    x + y
+}
+
+pub fn main() -> u32 {
+    if count(false) == 0u32 { count(true) } else { 1u32 }
+}

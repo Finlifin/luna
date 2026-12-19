@@ -51,7 +51,8 @@ impl:closures Writer {
             let slot = u.extra_slice()[base + 1usize + i].*.as(usize);
             params.push(m.kind(u.locals.get(slot).ok_or(LlvmBackendErr.VerificationFailed)!.core)!);
         }
-        let needs_ctx = m.pool.*.tag_of(self.frame.core(c.body)!) == RawTermTag.effect_qualified;
+        let output = self.frame.core(c.body)!;
+        let needs_ctx = m.pool.*.tag_of(output) == RawTermTag.effect_qualified;
         if needs_ctx {
             params.push(.pointer);
         }
@@ -66,6 +67,13 @@ impl:closures Writer {
 
         var child = Writer.new(u, m, f);
         child.frame.returns = result;
+
+        -- A propagated failure exits the lambda using its own error row.
+        -- An effect context is a separate trailing argument.
+        let row = if needs_ctx { m.child(output, 0usize)! } else { output }
+        if m.pool.*.tag_of(row) == RawTermTag.error_qualified {
+            child.frame.error_return = row;
+        }
         child.allocate_locals()!;
         let context: ?PtrRef = if k == .pointer { null } else { addr_of(child.ir.param(.pointer, 0u32)) }
         let first = context.is_some().select(1usize, 0usize);

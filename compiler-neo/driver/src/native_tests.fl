@@ -564,3 +564,12 @@ test discrete_enum_checked_construction_preserves_call_order_and_inherent_priori
         .fixtures = "compiler-neo/driver/fixtures/wave7",
     );
 }
+
+test propagated_errors_exit_the_lambda_before_the_enclosing_function {
+    native(
+        "closure_error.fl",
+        42i32,
+        .fixtures = "compiler-neo/driver/fixtures/wave7",
+        .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
+    );
+}
