@@ -550,3 +550,371 @@ fn main() -> i32 { check_unexecuted_guard_in_else(One.b) }
     );
 }
 
+#[test]
+fn issue_0275_effect_handler_enum_layout_invalidation() {
+    let dir = fresh_temp_dir("issue-0275");
+
+    // Repro A: active payload pointer inside handled computation across `flip()` -> E7303.
+    let bad_in_comp = r#"
+effect flip() -> void;
+
+enum Slot {
+    ptr(*u64),
+    num(usize),
+}
+
+fn smash_enum_via_handler() -> u64 {
+    var val: u64 = 7u64;
+    var e = Slot.ptr(val.ref);
+    let ep = e.ref;
+    do {
+        ep match {
+            Slot.ptr(p) => {
+                flip();
+                p.*.*
+            },
+            Slot.num(_) => 0u64,
+        }
+    }# {
+        flip() => {
+            ep.* = Slot.num(0x4141414141414141usize);
+            resume(());
+        }
+    }
+}
+fn main() -> i32 { smash_enum_via_handler().as(i32) }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_in_comp", bad_in_comp);
+    assert!(
+        errs > 0 && (diags.contains("E7303") || diags.contains("E7302")),
+        "Issue 0275: handler overwriting enum must invalidate active payload pointer inside computation, got errs={errs}:\n{diags}"
+    );
+
+    // Repro B: payload pointer outliving `EffectHandle` -> E7303.
+    let bad_post_handle = r#"
+effect flip() -> void;
+
+enum Slot {
+    ptr(*u64),
+    num(usize),
+}
+
+fn smash_post_handle_enum() -> u64 {
+    var val: u64 = 7u64;
+    var e = Slot.ptr(val.ref);
+    let ep = e.ref;
+    ep match {
+        Slot.ptr(p) => {
+            do {
+                flip();
+            }# {
+                flip() => {
+                    ep.* = Slot.num(0x4141414141414141usize);
+                    resume(());
+                }
+            };
+            p.*.*
+        },
+        Slot.num(_) => 0u64,
+    }
+}
+fn main() -> i32 { smash_post_handle_enum().as(i32) }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_post_handle", bad_post_handle);
+    assert!(
+        errs > 0 && (diags.contains("E7303") || diags.contains("E7302")),
+        "Issue 0275: handler overwriting enum must invalidate payload pointer after EffectHandle, got errs={errs}:\n{diags}"
+    );
+}
+
+#[test]
+fn issue_0282_hof_closure_captured_resource_invalidation() {
+    let dir = fresh_temp_dir("issue-0282");
+
+    // Repro A1: `std.sync.OnceLock.get_or_init` closure overwriting captured enum -> E7303.
+    let bad_once_enum = r#"
+use std.sync.OnceLock;
+
+enum Slot {
+    ptr(*u64),
+    num(usize),
+}
+
+fn smash_enum_via_std_once() -> u64 {
+    var val: u64 = 7u64;
+    var e = Slot.ptr(val.ref);
+    let ep = e.ref;
+    let once = OnceLock<u64>.new();
+    ep match {
+        Slot.ptr(p) => {
+            let _ = once.get_or_init(|| -> u64 {
+                ep.* = Slot.num(0x4141414141414141usize);
+                0u64
+            });
+            p.*.*
+        },
+        Slot.num(_) => 0u64,
+    }
+}
+fn main() -> i32 { smash_enum_via_std_once().as(i32) }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_once_enum", bad_once_enum);
+    assert!(
+        errs > 0 && (diags.contains("E7303") || diags.contains("E7302")),
+        "Issue 0282: OnceLock.get_or_init closure mutating enum must emit E7303/E7302, got errs={errs}:\n{diags}"
+    );
+
+    // Repro A2: cross-module `hof.run_thunk` closure reallocating captured `Vec` -> E7302.
+    let bad_pub_thunk_vec = r#"
+use std.collections.Vec;
+
+mod hof {
+    pub fn run_thunk(f: %c fn())
+    where
+        c: Type.vars.Closure,
+    {
+        f();
+    }
+}
+
+fn uaf_vec_via_pub_thunk() -> u64 {
+    var v = Vec<u64>.new();
+    v.push(42u64);
+    let p: *u64 = v[0];
+    let vp = v.ref;
+    hof.run_thunk(|| {
+        vp.push(99u64);
+    });
+    p.*
+}
+fn main() -> i32 { uaf_vec_via_pub_thunk().as(i32) }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_pub_thunk_vec", bad_pub_thunk_vec);
+    assert!(
+        errs > 0 && diags.contains("E7302"),
+        "Issue 0282: pub HOF closure pushing to captured Vec must emit E7302, got errs={errs}:\n{diags}"
+    );
+
+    // Repro B: same-module `local_run_thunk` closure overwriting captured enum -> E7303.
+    let bad_local_thunk_enum = r#"
+enum Slot {
+    ptr(*u64),
+    num(usize),
+}
+
+fn local_run_thunk(f: %c fn())
+where
+    c: Type.vars.Closure,
+{
+    f();
+}
+
+fn smash_enum_via_local_thunk() -> u64 {
+    var val: u64 = 7u64;
+    var e = Slot.ptr(val.ref);
+    let ep = e.ref;
+    ep match {
+        Slot.ptr(p) => {
+            local_run_thunk(|| {
+                ep.* = Slot.num(0x4141414141414141usize);
+            });
+            p.*.*
+        },
+        Slot.num(_) => 0u64,
+    }
+}
+fn main() -> i32 { smash_enum_via_local_thunk().as(i32) }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_local_thunk_enum", bad_local_thunk_enum);
+    assert!(
+        errs > 0 && (diags.contains("E7303") || diags.contains("E7302")),
+        "Issue 0282: same-module HOF closure overwriting enum must emit E7303/E7302, got errs={errs}:\n{diags}"
+    );
+
+    // Positive: read-only closure passed to HOF must NOT invalidate live views.
+    let good_readonly_thunk = r#"
+use std.collections.Vec;
+
+fn local_run_thunk(f: %c fn() -> u64) -> u64
+where
+    c: Type.vars.Closure,
+{
+    f()
+}
+
+fn read_only_closure_preserves_view() -> u64 {
+    var v = Vec<u64>.new();
+    v.push(42u64);
+    let p: *u64 = v[0];
+    let vp = v.ref;
+    let n = local_run_thunk(|| -> u64 { vp.len().as(u64) });
+    p.* + n
+}
+fn main() -> i32 { read_only_closure_preserves_view().as(i32) }
+"#;
+    let (errs, diags) = check_case(&dir, "good_readonly_thunk", good_readonly_thunk);
+    assert_eq!(
+        errs, 0,
+        "Issue 0282: read-only closure in HOF must preserve live Vec views, got:\n{diags}"
+    );
+}
+
+#[test]
+fn issue_0265_and_0266_loop_break_continue_and_let_pattern_guard_invalidations() {
+    let dir = fresh_temp_dir("issue-0265-0266");
+
+    // Issue 0265 A: enum overwrite before `break` must invalidate post-loop payload view (`E7303`).
+    let bad_break_enum = r#"
+enum TagPtr {
+    ptr(*u64),
+    num(usize),
+}
+
+fn break_hides_enum_invalidation(cond: bool) -> u64 {
+    var x: u64 = 42u64;
+    var e = TagPtr.ptr(x.ref);
+    e.ref match {
+        TagPtr.ptr(q) => {
+            while true {
+                if cond {
+                    e = TagPtr.num(1usize);
+                    break;
+                }
+                break;
+            }
+            return q.*.*;
+        },
+        TagPtr.num(_) => return 0u64,
+    }
+}
+fn main() -> i32 { break_hides_enum_invalidation(true).as(i32) }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_break_enum", bad_break_enum);
+    assert!(
+        errs > 0 && (diags.contains("E7303") || diags.contains("E7302")),
+        "Issue 0265: enum overwrite before `break` must invalidate post-loop view, got errs={errs}:\n{diags}"
+    );
+
+    // Issue 0265 B: `Vec.clear()` before `continue` must invalidate view on next iteration (`E7302`).
+    let bad_continue_vec = r#"
+use std.collections.Vec;
+
+fn continue_hides_vec_clear() -> u64 {
+    var v = Vec<u64>.new();
+    v.push(11u64);
+    let p? = v.get_ref(0usize) else { return 0u64; };
+    var i: u64 = 0u64;
+    while i < 2u64 {
+        i = i + 1u64;
+        if i == 1u64 {
+            v.clear();
+            continue;
+        }
+        return p.*;
+    }
+    return 0u64;
+}
+fn main() -> i32 { continue_hides_vec_clear().as(i32) }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_continue_vec", bad_continue_vec);
+    assert!(
+        errs > 0 && diags.contains("E7302"),
+        "Issue 0265: Vec.clear() before `continue` must emit E7302 on next iteration, got errs={errs}:\n{diags}"
+    );
+
+    // Issue 0266 A: `let pat if overwrite_enum_false(en.ref) = ... else { q.*.* }` -> E7303.
+    let bad_let_guard_enum = r#"
+enum TagPtr {
+    ptr(*u64),
+    num(usize),
+}
+enum One {
+    a(u64),
+    b,
+}
+fn overwrite_enum_false(ep: *TagPtr) -> bool {
+    ep.* = TagPtr.num(1usize);
+    return false;
+}
+fn test_let_guard_enum_else() -> u64 {
+    var x: u64 = 42u64;
+    var en = TagPtr.ptr(x.ref);
+    let one = One.a(1u64);
+    en.ref match {
+        TagPtr.ptr(q) => {
+            let One.a(_n) if overwrite_enum_false(en.ref) = one else {
+                return q.*.*;
+            };
+            return 0u64;
+        },
+        TagPtr.num(_) => return 0u64,
+    }
+}
+fn main() -> i32 { test_let_guard_enum_else().as(i32) }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_let_guard_enum", bad_let_guard_enum);
+    assert!(
+        errs > 0 && (diags.contains("E7303") || diags.contains("E7302")),
+        "Issue 0266: failing guard overwriting enum must invalidate view in `else`, got errs={errs}:\n{diags}"
+    );
+
+    // Issue 0266 B: `let pat if clear_vec_false(v.ref) = ... else { p.* }` -> E7302.
+    let bad_let_guard_vec = r#"
+use std.collections.Vec;
+enum One {
+    a(u64),
+    b,
+}
+fn clear_vec_false(vp: *Vec<u64>) -> bool {
+    vp.clear();
+    return false;
+}
+fn test_let_guard_vec_else() -> u64 {
+    var v = Vec<u64>.new();
+    v.push(11u64);
+    let p? = v.get_ref(0usize) else { return 0u64; };
+    let one = One.a(1u64);
+    let One.a(_n) if clear_vec_false(v.ref) = one else {
+        return p.*;
+    };
+    return 0u64;
+}
+fn main() -> i32 { test_let_guard_vec_else().as(i32) }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_let_guard_vec", bad_let_guard_vec);
+    assert!(
+        errs > 0 && diags.contains("E7302"),
+        "Issue 0266: failing guard clearing Vec must invalidate view in `else`, got errs={errs}:\n{diags}"
+    );
+
+    // `verification.AsCell` protocol discovery (#499 / Issue 0104): an `AsCell`-implementing
+    // raw-address handle returning `&x` must be recognized as a view carrier and rejected on escape.
+    let bad_as_cell_escape = r#"
+struct RawView {
+    addr: usize,
+}
+impl verification.AsCell for RawView {
+    spec fn as_cell(*self) -> MemoryView {
+        self
+    }
+}
+fn borrow_raw(p: *i32) -> &p RawView {
+    RawView { addr: 0usize }
+}
+fn escape_raw_view() -> RawView {
+    var local: i32 = 42;
+    borrow_raw(local.ref)
+}
+fn main() -> i32 {
+    let _ = escape_raw_view();
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_as_cell_escape", bad_as_cell_escape);
+    assert!(
+        errs > 0 && (diags.contains("E7306") || diags.contains("E7304")),
+        "AsCell in verification pkg must be tracked as view carrier and reject local escape, got errs={errs}:\n{diags}"
+    );
+}
+
+

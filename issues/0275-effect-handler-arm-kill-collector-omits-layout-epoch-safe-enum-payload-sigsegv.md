@@ -1,7 +1,7 @@
 # Issue 0275: `memory_effects` `EffectHandle` Arm Kill Collector Omits `layout_epoch` — Safe Enum Payload Type-Confusion `SIGSEGV`
 
 - **Severity**: Sev-0 (100%-safe enum payload type-confusion `SIGSEGV` at both `-O0` and `-O2` when an effect handler arm overwrites an enum while `computation` or post-`EffectHandle` code holds an active payload pointer)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved on `swarm/fix-verify` (`fcu_verify/src/memory_effects.rs`: `ArmInvalidationKind::{Whole, Interior, Layout}` propagates enum `layout_epoch` across `EffectRequest` and post-`EffectHandle` state)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:6231-6249` (`EffectHandle` handler-arm diff loop records `generation` and `interior_generation` into `op_kills` and `all_arm_kills`, completely omitting `layout_epoch`)
   - `compiler/fcu_verify/src/memory_effects.rs:6456-6515` (reentrant conflict check and post-`EffectHandle` kill propagation apply only `generation` / `interior_generation`, omitting `invalidate_layout`)
