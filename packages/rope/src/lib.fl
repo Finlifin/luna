@@ -1,2 +1,2 @@
-pub use tree.{EditErr, Rope}
+pub use tree.{Checkpoint, EditErr, Rope}
 use tests;

@@ -94,3 +94,25 @@ test multibyte_leaf_boundaries {
     }
     std.panic.assert(rope.to_string().equals_str("😀x水"));
 }
+
+test line_rank_select_and_pool_ownership {
+    var text = String.new();
+    for _ in 0usize..3200usize {
+        text.push_str("水\n");
+    }
+    var rope = Rope<>.from_str(text.as_str());
+    let old = rope.checkpoint();
+    assert(rope.line_count() == 3201usize and rope.line_start(3200usize) == 12800usize);
+    assert(rope.line_at(4097usize) == null and rope.line_at(4096usize) == 1024usize);
+    rope.replace(4usize, 12000usize, "new\nsecond")! {
+        _ => fail(),
+    }
+    let newer = rope.checkpoint();
+    assert(rope.line_count() == 203usize and rope.line_start(2usize) == 8usize);
+    assert(rope.restore(old) and rope.line_at(12000usize) == 3000usize);
+    var other = Rope<>.new();
+    assert(not other.restore(old));
+    assert(rope.restore(newer));
+    rope.compact();
+    assert(not rope.restore(old) and rope.line_start(2usize) == 8usize);
+}
