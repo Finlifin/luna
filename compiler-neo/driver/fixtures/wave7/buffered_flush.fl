@@ -1,0 +1,29 @@
+use std.collections.Vec;
+use std.io.BufWriter;
+
+pub fn main() -> i32 {
+    var writer = BufWriter<Vec<u8>>.with_capacity(1usize, Vec<u8>.new());
+    writer.write_byte(20u8)! {
+        _ => return 1i32,
+    }
+    writer.write_byte(22u8)! {
+        _ => return 2i32,
+    }
+    return 3i32 while writer.buffered_len() != 1usize;
+    writer.flush_buf()! {
+        _ => return 4i32,
+    }
+    writer.flush()! {
+        _ => return 5i32,
+    }
+    return 6i32 while writer.buffered_len() != 0usize;
+    writer
+        .with_inner(
+            |sink: *Vec<u8>| -> i32 {
+                return 7i32 while sink.len() != 2usize;
+                let a = sink.get(0usize).unwrap();
+                let b = sink.get(1usize).unwrap();
+                if a == 20u8 and b == 22u8 { 42i32 } else { 8i32 }
+            },
+        )
+}

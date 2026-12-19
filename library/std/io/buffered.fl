@@ -404,7 +404,7 @@ where
 
     pub fn flush_buf(*self) -> !W.Err void
     where
-        outcomes modify(self) and read(.external) and write(.external) and kill(self.buf.buffer()) and kill(.external) and system(),
+        outcomes modify(self) and read(.heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
     {
         let len = self.buf.len();
         if len == 0 {
@@ -419,7 +419,7 @@ where
 
     pub fn flush(*self) -> !W.Err void
     where
-        outcomes modify(self) and read(.external) and write(.external) and kill(self.buf.buffer()) and kill(.external) and system(),
+        outcomes modify(self) and read(.heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
     {
         self.flush_buf()!;
         self.inner.as(Write).flush()
@@ -447,7 +447,7 @@ where
 
     pub fn write_byte(*self, byte: u8) -> !W.Err void
     where
-        outcomes modify(self) and read(.external) and write(.external) and kill(self.buf.buffer()) and kill(.external) and system(),
+        outcomes modify(self) and read(.heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
     {
         self.buffer_byte(byte)
     }
