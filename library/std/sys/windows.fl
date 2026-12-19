@@ -510,3 +510,92 @@ pub unsafe fn getenv_into(name: str, buf_addr: usize, cap: usize) -> ?usize {
     }
     n.as(usize)
 }
+
+^attrs.abi(.system)
+unsafe fn GetCommandLineW() -> usize;
+
+^attrs.abi(.system)
+unsafe fn LocalFree(ptr: usize) -> usize;
+
+^attrs.abi(.system)
+unsafe fn WideCharToMultiByte(
+    cp: u32,
+    flags: u32,
+    src: usize,
+    n: i32,
+    dst: usize,
+    capacity: i32,
+    fallback: usize,
+    used: usize,
+) -> i32;
+
+struct Arguments {
+    base: usize,
+}
+
+impl Drop for Arguments {
+    fn drop(*self) {
+        let _ = unsafe { LocalFree(self.base.*) }
+    }
+}
+
+-- Decode with the native Windows quoting rules, including empty arguments.
+-- Preserve the NUL delimiters expected by the platform-independent iterator.
+fn command_bytes() -> ![
+    IoErr,
+    mem.allocator.AllocErr,
+] collections.Vec<u8, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- mem.allocator.Allocator,
+    quote alloc: lift *A,
+{
+    let shell = ffi.c.DynamicLib.open("shell32.dll")! {
+        _ => return error last_os_err(),
+    }
+    let parse = unsafe {
+        shell
+            .require_symbol(
+                "CommandLineToArgvW",
+                ^attrs.abi(.system)
+                fn(usize, *i32) -> usize,
+            )
+    }! {
+        _ => return error last_os_err(),
+    }
+    var count = 0i32;
+    let ptr = unsafe { parse(GetCommandLineW(), count.ref) }
+    return error last_os_err() while ptr == 0usize;
+    let args = Arguments { base: ptr }
+    var data = collections.Vec<u8, .A = A, .allocator = alloc>.new();
+    for i in 0usize..count.as(usize) {
+        -- CommandLineToArgvW owns exactly count terminated UTF-16 strings.
+        let src = unsafe {
+            builtin
+                .mem
+                .raw_read(usize, args.base + i * Type.size_of(usize))
+        }
+        let size = unsafe {
+            WideCharToMultiByte(65001u32, 0u32, src, -1i32, 0usize, 0i32, 0usize, 0usize)
+        }
+        return error last_os_err() while size <= 0i32;
+        data.try_reserve(size.as(usize))!;
+        let actual = unsafe {
+            WideCharToMultiByte(
+                65001u32,
+                0u32,
+                src,
+                -1i32,
+                data.spare_capacity_addr(),
+                size,
+                0usize,
+                0usize,
+            )
+        }
+        return error last_os_err() while actual != size;
+        unsafe {
+            data.set_len(data.len() + size.as(usize));
+        }
+    }
+    data
+}
