@@ -1,0 +1,14 @@
+use std.sync.{Mutex, OnceLock, RwLock}
+
+pub fn main() -> i32 {
+    var once = OnceLock<i32>.new();
+    let _ = once.set(12i32);
+    let first? = once.with_ref(|p: *i32| -> *i32 { p }) else { return 1i32; }
+    var m = Mutex<i32>.new(14i32);
+    let guard = m.lock();
+    let second = guard.with_ref(|p: *i32| -> *i32 { p });
+    var r = RwLock<i32>.new(16i32);
+    let write = r.write();
+    let third = write.with_ref(|p: *i32| -> *i32 { p });
+    first.* + second.* + third.*
+}

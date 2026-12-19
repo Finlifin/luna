@@ -1,0 +1,17 @@
+pub fn retain(p: *i32) -> i32
+where
+    outcomes connect(p'cell, .external),
+{
+    1i32
+}
+
+pub fn relay(p: *i32, f: fn(*i32) -> i32) -> i32
+where
+    requires returns_only(f),
+{
+    f(p)
+}
+
+pub fn forward(p: *i32) -> i32 {
+    relay(p, retain)
+}

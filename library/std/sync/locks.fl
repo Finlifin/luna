@@ -127,6 +127,7 @@ where
     where
         R: Type,
         c: Type.vars.Closure,
+        requires returns_only(f),
         outcomes modify(self) and read(.external) and write(.external) and kill(self.lock) and kill(.external) and system(),
     {
         let lock_ptr = self.lock.*;
@@ -316,6 +317,7 @@ where
     where
         R: Type,
         c: Type.vars.Closure,
+        requires returns_only(f),
         outcomes modify(self) and read(.external) and write(.external) and kill(self.lock) and kill(.external) and system(),
     {
         let lock_ptr = self.lock.*;
@@ -558,6 +560,7 @@ impl OnceLock<T> where T: Type {
     where
         R: Type,
         c: Type.vars.Closure,
+        requires returns_only(f),
         outcomes modify(self) and read(.external) and write(.external) and kill(self.value) and kill(.external) and system(),
     {
         self.get() match {
@@ -693,6 +696,7 @@ impl LazyLock<T, c> where T: Type, c: Type.vars.Closure {
     where
         R: Type,
         u: Type.vars.Closure,
+        requires returns_only(f),
         outcomes modify(self) and read(.external) and write(.external) and kill(self.once) and kill(.external) and system(),
     {
         f(self.force())

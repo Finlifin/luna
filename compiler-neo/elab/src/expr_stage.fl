@@ -855,6 +855,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     .cell { target, range } => pack2(self.moved(target)!, self.maybe(range)!),
                     .binary { op: _, left, right } => pack2(self.moved(left)!, self.moved(right)!),
                     .nonescaping_args(value)
+                    or .returns_only(value)
                     or .repeatable(value)
                     or .reach_static(value) => self.moved(value)!.as(u64),
                     .reach_subset { value, bound } => pack2(self.moved(value)!, self.moved(bound)!),

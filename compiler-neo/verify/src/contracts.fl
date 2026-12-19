@@ -592,6 +592,7 @@ pub fn public_contract(body: *BodyIr<>, .pool: ?*SemanticPool<> = null) -> !Veri
         let action = required.kind match {
             .repeatable => Action.repeatable,
             .nonescaping_args => Action.nonescaping_args,
+            .returns_only => Action.returns_only,
         }
         facts.push(Fact { action: action, place: p });
     }

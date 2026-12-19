@@ -80,6 +80,7 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
                         or self.number(at + 1usize)! >= i;
                 },
                 .callback_nonescaping_args
+                or .callback_returns_only
                 or .callback_repeatable
                 or .mem_reach_static
                 or .mem_reach_subset
@@ -88,7 +89,10 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
                     -- handles. Validate postorder before exposing a packet.
                     return error BodyErr.InvalidWireData while data'bitvec[0..32].as(usize) >= i
                         or (op
-                            matches .callback_nonescaping_args or .callback_repeatable or .mem_reach_static)
+                            matches .callback_nonescaping_args
+                            or .callback_returns_only
+                            or .callback_repeatable
+                            or .mem_reach_static)
                             and at != 0usize
                         or (op matches .mem_reach_subset or .code_seq) and at >= i;
                 },

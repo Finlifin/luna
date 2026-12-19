@@ -501,6 +501,7 @@ impl Builder {
             -- execute in this region and must pass purity verification.
             .spec_op(.unary { kind: _, operand: x })
             or .spec_op(.nonescaping_args(x))
+            or .spec_op(.returns_only(x))
             or .spec_op(.repeatable(x))
             or .spec_op(.reach_static(x))
             or .spec_op(.reachable { value: x, targets: _ }) => self.append(x)!,

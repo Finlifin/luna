@@ -250,6 +250,7 @@ impl Context {
             .connect => std.fmt.format("connect({}, {})", name.as_str(), self.path(f.target).as_str()),
             .separated => std.fmt.format("separated({}, {})", name.as_str(), self.path(f.target).as_str()),
             .nonescaping_args => std.fmt.format("nonescaping_args({})", name.as_str()),
+            .returns_only => std.fmt.format("returns_only({})", name.as_str()),
             .repeatable => std.fmt.format("repeatable({})", name.as_str()),
             .returned or .element_source => std.fmt.format("&{}", name.as_str()),
             .empty => String<>.from_str("empty_effect()"),
@@ -370,6 +371,12 @@ fn ownership(ctx: Context, e: VerifyErr, issue: OwnershipIssue) -> CompilerDiag<
                         "end the borrow's scope before transferring ownership",
                     ),
 
+                .callback_retention =>
+                    (
+                        diag_codes.E7306,
+                        "cannot prove argument dependencies flow only to the result for",
+                        "do not retain argument dependencies in captures or external storage",
+                    ),
                 .callback_escape =>
                     (
                         diag_codes.E7306,

@@ -23,6 +23,10 @@ pub spec fn repeatable(f: F) -> bool where F;
 -- escape through a result, an error, the environment or external storage.
 pub spec fn nonescaping_args(f: F) -> bool where F;
 
+-- Inputs may flow to declared result paths, never into the callback's
+-- environment or other retained storage.
+pub spec fn returns_only(f: F) -> bool where F;
+
 pub trait Clone :- Once {
     spec fn clone_view(*self) -> MemoryView {
         empty_view()

@@ -669,7 +669,7 @@ fn predicate_view(
     return state.check(id, expected) while state.kind(id) != .call;
     let head = state.child(n, 0usize)!;
     let protocol = contract_protocol(state, head);
-    if protocol == "repeatable" or protocol == "nonescaping_args" {
+    if protocol == "repeatable" or protocol == "nonescaping_args" or protocol == "returns_only" {
         return error ElabErr.InvalidCall while n.children.len != 2u32;
         let operand = state.synth(state.child(n, 1usize)!, null)!;
         let body = state.unit.*.body.body;
@@ -683,10 +683,10 @@ fn predicate_view(
             or formal.is_comptime
             or (not (tag matches .contextual_closure or .closure_qualified)
                 and fc.pool.function_core(formal.ty.core).is_none());
-        let operation = if protocol == "repeatable" {
-            RawOp.callback_repeatable
-        } else {
-            RawOp.callback_nonescaping_args
+        let operation = when {
+            protocol == "repeatable" => RawOp.callback_repeatable,
+            protocol == "returns_only" => RawOp.callback_returns_only,
+            else => RawOp.callback_nonescaping_args,
         }
         return state.emit(n, operation, operand.raw_u32().as(u64), expected);
     }

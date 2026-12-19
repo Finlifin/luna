@@ -25,6 +25,7 @@ fn decoded_sort(code: u32) -> Sort {
 pub enum CallbackPredicate {
     repeatable,
     nonescaping_args,
+    returns_only,
 }
 
 derive Clone, Copy, Eq for CallbackPredicate;
@@ -34,12 +35,14 @@ impl CallbackPredicate {
         self match {
             .repeatable => 0x8000_0000u32,
             .nonescaping_args => 0x8000_0001u32,
+            .returns_only => 0x8000_0002u32,
         }
 
     pub fn name(self) -> str =
         self match {
             .repeatable => "repeatable",
             .nonescaping_args => "nonescaping_args",
+            .returns_only => "returns_only",
         }
 }
 
@@ -79,7 +82,13 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         let term = TermId.from_raw(self.extra_word(t, 1usize)?)?;
         return null while self.tag_of(term) != RawTermTag.val_int;
         let axis = self.data_of(term);
-        for p in [CallbackPredicate.repeatable, CallbackPredicate.nonescaping_args] {
+        for
+            p in [
+                CallbackPredicate.repeatable,
+                CallbackPredicate.nonescaping_args,
+                CallbackPredicate.returns_only,
+            ]
+        {
             return p while axis == p.selector();
         }
         null
@@ -96,7 +105,8 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
     pub fn callback_guarantee(*self, t: TermId, required: CallbackPredicate) -> bool {
         var current = t;
         while self.callback_predicate(current) is guarantee? do {
-            return true while guarantee == required;
+            return true while guarantee == required
+                or (guarantee == .nonescaping_args and required == .returns_only);
             current = TermId.from_raw(self.extra_word(current, 0usize).unwrap()).unwrap();
         }
         false

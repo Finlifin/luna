@@ -21,6 +21,7 @@ fn mask(kind: Kind) -> u32 =
     kind match {
         .repeatable => 16u32,
         .nonescaping_args => 32u32,
+        .returns_only => 64u32,
     }
 
 struct Requirement {
@@ -67,7 +68,9 @@ fn collect(body: *BodyIr<>, id: ExprId, out: *Evidence, depth: u32) -> !VerifyEr
             collect(body, right, out, depth + 1u32)!;
         },
         .spec_op(.condition_check { role: _, condition }) => collect(body, condition, out, depth + 1u32)!,
-        .spec_op(.repeatable(value)) or .spec_op(.nonescaping_args(value)) => {
+        .spec_op(.repeatable(value))
+        or .spec_op(.nonescaping_args(value))
+        or .spec_op(.returns_only(value)) => {
             let read = BodyExprView<.body = body> { id: value }
             let .local_read(local) = read else { return error VerifyErr.CfgMalformed; }
             let place = Place.local(body, local)!;
@@ -75,10 +78,10 @@ fn collect(body: *BodyIr<>, id: ExprId, out: *Evidence, depth: u32) -> !VerifyEr
             return error VerifyErr.CfgMalformed while place.root != .param
                 or slot.is_mutable
                 or slot.is_comptime;
-            let kind = if body.op_of(id) == luna_body_ir.RawOp.callback_repeatable {
-                Kind.repeatable
-            } else {
-                Kind.nonescaping_args
+            let kind = body.op_of(id).ok_or(VerifyErr.CfgMalformed)! match {
+                .callback_repeatable => Kind.repeatable,
+                .callback_returns_only => Kind.returns_only,
+                _ => Kind.nonescaping_args,
             }
             let item = Requirement { ordinal: place.ordinal, kind: kind }
             if add(out.parameters, item) and kind == .repeatable {
@@ -135,7 +138,7 @@ fn published(fc: *Fcu<>, target: DeclId) -> !VerifyErr Vec<Requirement> {
     }
     let words = value.summary.words(value.words.as_slice(), 2usize).ok_or(VerifyErr.CfgMalformed)!;
     for i in 0usize..words.len() {
-        for kind in [Kind.repeatable, Kind.nonescaping_args] {
+        for kind in [Kind.repeatable, Kind.nonescaping_args, Kind.returns_only] {
             if builtin.math.bit_and(words[i].*, mask(kind)) != 0u32 {
                 out.push(Requirement { ordinal: i.as(u32), kind: kind });
             }
@@ -185,6 +188,8 @@ impl CallbackChecks {
                         diag_codes.E7306,
                         "cannot prove callback argument nonescape across this module boundary",
                     ),
+                .returns_only =>
+                    (diag_codes.E7306, "cannot prove callback arguments escape only through the result"),
             }
             let d = CompilerDiag<>.new(code, .error_sev, span, text);
             emit_diag(d)#;
@@ -226,7 +231,7 @@ fn defer_use(
         -- A public caller consults the sealed parameter word only
         -- for a signature that can carry a retention precondition.
         let sink? = checks else { return false; }
-        for kind in [Kind.repeatable, Kind.nonescaping_args] {
+        for kind in [Kind.repeatable, Kind.nonescaping_args, Kind.returns_only] {
             var at = site;
             var checked = false;
             if call is direct? do {
@@ -242,18 +247,21 @@ fn defer_use(
     true
 }
 
--- Ordinary input dependencies may never be published or returned.
--- Environment and global roots have separate lifetimes.
-fn retains(facts: Slice<places.Fact>) -> bool {
+-- A result edge is legal only for the weaker returns_only contract.
+-- Captured and external writes both produce connect edges.
+fn retains(facts: Slice<places.Fact>, .allow_result: bool = false) -> bool {
     for i in 0usize..facts.len() {
         let f = facts[i].*;
-        return true while f.place.root == .param and (f.action matches .connect or .returned);
+        return true while f.place.root == .param
+            and (f.action == .connect or (not allow_result and f.action == .returned));
     }
     false
 }
 
 struct ArgumentProofs {
     captured: HashMap<ExprId, LocalIdx> = HashMap<ExprId, LocalIdx>.new(),
+    result_literals: Vec<ExprId> = Vec<ExprId>.new(),
+    result_bindings: Vec<LocalIdx> = Vec<LocalIdx>.new(),
     literals: Vec<ExprId> = Vec<ExprId>.new(),
     bindings: Vec<LocalIdx> = Vec<LocalIdx>.new(),
 }
@@ -274,17 +282,25 @@ impl ArgumentProofs {
         self.captured.get(actual)
     }
 
-    fn contains(*self, body: *BodyIr<>, actual: ExprId) -> bool {
+    fn contains(*self, body: *BodyIr<>, actual: ExprId, .allow_result: bool = false) -> bool {
         if self.source(body, actual) is local? do {
-            return self.bindings.as_slice().contains(local.ref);
+            return self.bindings.as_slice().contains(local.ref)
+                or (allow_result and self.result_bindings.as_slice().contains(local.ref));
         }
         self.literals.as_slice().contains(actual.ref)
+            or (allow_result and self.result_literals.as_slice().contains(actual.ref))
     }
 
     fn bind(*self, body: *BodyIr<>, local: LocalIdx, value: ExprId) {
         return while body.locals_slice()[local.index()].is_mutable.*;
         if self.contains(body, value) and not self.bindings.as_slice().contains(local.ref) {
             self.bindings.push(local);
+        }
+        if
+            self.contains(body, value, .allow_result = true)
+                and not self.result_bindings.as_slice().contains(local.ref)
+        {
+            self.result_bindings.push(local);
         }
     }
 }
@@ -300,12 +316,14 @@ fn proven(
 ) -> !VerifyErr bool {
     let ty = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
     return true while fc.pool.callback_guarantee(ty.core, kind);
-    if kind == .nonescaping_args {
+    if kind != .repeatable {
+        let allow_result = kind == .returns_only;
         if calls.target(body, actual) is decl? do {
             let d = oracle.resolve(fc, body.owner.*, decl)!;
-            return not (d.default_bound and not d.declared_bound) and not retains(d.facts.as_slice());
+            return not (d.default_bound and not d.declared_bound)
+                and not retains(d.facts.as_slice(), .allow_result = allow_result);
         }
-        return scoped.contains(body, actual);
+        return scoped.contains(body, actual, .allow_result = allow_result);
     }
     if scoped.source(body, actual) is local? do {
         return evidence.bindings.as_slice().contains(local.ref);
@@ -318,10 +336,10 @@ fn proven(
 }
 
 fn unavailable(id: ExprId, local: ?LocalIdx, kind: Kind) -> VerifyErr {
-    let issue = if kind == .repeatable {
-        passes.MoveKind.callback_consumption
-    } else {
-        passes.MoveKind.callback_escape
+    let issue = kind match {
+        .repeatable => passes.MoveKind.callback_consumption,
+        .nonescaping_args => passes.MoveKind.callback_escape,
+        .returns_only => passes.MoveKind.callback_retention,
     }
     VerifyErr.UseAfterMove(OwnershipIssue { id: id, local: local, kind: issue })
 }
@@ -379,6 +397,8 @@ fn check(
             let allowed = interface(fc, member)!;
             for i in 0usize..out.len() {
                 let ordinal = out.get(i).unwrap();
+                let stronger = Requirement { ordinal: ordinal.ordinal, kind: .nonescaping_args }
+                continue while ordinal.kind == .returns_only and allowed.as_slice().contains(stronger.ref);
                 return error unavailable(
                     graph.entry.*,
                     null,

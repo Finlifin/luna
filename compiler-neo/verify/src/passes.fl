@@ -43,6 +43,7 @@ enum MoveKind {
     partial_move,
     callback_consumption,
     callback_escape,
+    callback_retention,
 }
 
 derive Clone, Copy, Eq, Debug for MoveKind;

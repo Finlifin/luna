@@ -256,6 +256,7 @@ enum Action {
     element_source,
     repeatable,
     nonescaping_args,
+    returns_only,
     empty,
 }
 
@@ -275,6 +276,7 @@ impl Action {
             .element_source => 10u32,
             .repeatable => 11u32,
             .nonescaping_args => 12u32,
+            .returns_only => 13u32,
             .empty => 6u32,
         }
     }
@@ -292,6 +294,7 @@ impl Action {
             10u32 => .element_source,
             11u32 => .repeatable,
             12u32 => .nonescaping_args,
+            13u32 => .returns_only,
             6u32 => .empty,
             _ => null,
         }

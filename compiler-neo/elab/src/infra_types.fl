@@ -84,6 +84,7 @@ impl:types Binder {
                 guarantee in [
                     luna_pool.CallbackPredicate.repeatable,
                     luna_pool.CallbackPredicate.nonescaping_args,
+                    luna_pool.CallbackPredicate.returns_only,
                 ]
             {
                 continue while proto != guarantee.name();

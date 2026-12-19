@@ -101,12 +101,12 @@ impl Draft {
 
             -- A MemoryView template describes the storage a spec denotes.
             -- It is not a runtime borrow of the spec result itself.
-            if fact.action matches .repeatable or .nonescaping_args {
+            if fact.action matches .repeatable or .nonescaping_args or .returns_only {
                 return error VerifyErr.CfgMalformed while not spec_projection or fact.place.root != .param;
-                let kind = if fact.action == .repeatable {
-                    callbacks.Kind.repeatable
-                } else {
-                    callbacks.Kind.nonescaping_args
+                let kind = fact.action match {
+                    .repeatable => callbacks.Kind.repeatable,
+                    .returns_only => callbacks.Kind.returns_only,
+                    _ => callbacks.Kind.nonescaping_args,
                 }
                 let _ =
                     callbacks

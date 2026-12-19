@@ -280,6 +280,7 @@ pub enum SpecExpr {
 
     -- Boolean observations, distinct from an assertion about its value.
     nonescaping_args(ExprId),
+    returns_only(ExprId),
     repeatable(ExprId),
     reach_static(ExprId),
     reach_subset { value: ExprId, bound: ExprId },

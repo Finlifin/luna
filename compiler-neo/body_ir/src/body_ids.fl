@@ -296,6 +296,7 @@ pub enum RawOp {
     code_branch = 174,
     callback_repeatable = 175,
     callback_nonescaping_args = 176,
+    callback_returns_only = 177,
 }
 
 ^attrs.layout.base_type(u8)
@@ -604,6 +605,7 @@ impl RawOp {
             .code_branch => "code_branch",
             .callback_repeatable => "callback_repeatable",
             .callback_nonescaping_args => "callback_nonescaping_args",
+            .callback_returns_only => "callback_returns_only",
         }
     }
 }

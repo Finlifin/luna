@@ -135,6 +135,20 @@ where c: Type.vars.Closure, requires nonescaping_args(f)
 
 这个规格不限制回调值自身能否被保存，也不允许额外调用。若要在循环里把局部地址交给同一回调，应当分别声明 `requires repeatable(f)` 和 `requires nonescaping_args(f)`，并验证两项前提。
 
+`requires returns_only(f)` 允许本次实参携带的依赖沿声明的结果路径传出。正常和错误出口都必须遵守各自的可达性上界。回调不得把这些依赖保存在捕获环境或外部存储中。调用者仍须检查接收结果时的借用来源与存活期，包装函数也必须声明其结果依赖。
+
+```flurry
+pub fn relay(p: *i32, f: %c fn(*i32) -> *i32) -> &p &f *i32
+where
+    c: Type.vars.Closure,
+    requires returns_only(f),
+{
+    f(p)
+}
+```
+
+`nonescaping_args(f)` 蕴含 `returns_only(f)`，反向不成立。两者都不承诺 `repeatable(f)`。例如，返回传入指针的闭包可用于上面的 `relay`，把指针写进捕获槽位的闭包则不能。具名回调按接口契约检查，包括它声明的所有 `connect` 来源。
+
 设计接口时要分别交代：
 
 | 行为 | 需要保留的关系 |

@@ -103,7 +103,7 @@ pub use iterator_impl.{
     successors,
     zip,
 }
-pub use resources.{nonescaping_args, repeatable}
+pub use resources.{nonescaping_args, repeatable, returns_only}
 pub use memory_protocol.{
     AsCell,
     carried_view,
@@ -958,7 +958,7 @@ pub mod prelude {
         StepIterator,
         Sum,
     }
-    pub use resources.{nonescaping_args, repeatable}
+    pub use resources.{nonescaping_args, repeatable, returns_only}
     pub use memory_protocol.{
         AsCell,
         carried_view,

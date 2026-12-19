@@ -1758,3 +1758,44 @@ test observing_a_carried_view_does_not_allow_moving_a_noncopy_pointee {
         "struct Payload { p:*u32, } spec fn contents(x:*Payload) -> MemoryView { carried_view(x.*) }",
     );
 }
+
+test result_only_allows_return_but_not_argument_retention {
+    let relay =
+        "pub fn relay(p:*i32,f:%c fn(*i32) -> *i32) -> &p &f *i32 "
+        "where c:Type.vars.Closure, requires returns_only(f) { f(p) } ";
+    let named = "pub fn call(p:*i32,f:fn(*i32) -> i32) -> i32 where requires returns_only(f) { f(p) } ";
+    let end = "pub fn forward(p:*i32) -> i32 { call(p, observe) }";
+    let bad =
+        assemble(
+            named,
+            "pub fn observe(p:*i32) -> i32 where outcomes connect(p'cell,.external) { 1i32 } ",
+            end,
+        );
+    let ok = assemble(named, "pub fn observe(p:*i32) -> i32 where outcomes read(p) { 1i32 } ", end);
+    repair(7306u16, bad.as_str(), ok.as_str());
+
+    let invoke = "pub fn forward(p:*i32) -> i32 { relay(p, |q:*i32| -> *i32 { peek(q) }).* }";
+    let store =
+        assemble(
+            relay,
+            "pub fn peek(p:*i32) -> &p *i32 where outcomes connect(p'cell,.external) { p } ",
+            invoke,
+        );
+    let read = assemble(relay, "pub fn peek(p:*i32) -> &p *i32 where outcomes read(p) { p } ", invoke);
+    repair(7306u16, store.as_str(), read.as_str());
+
+    let outer = "pub fn read(p:*i32) -> i32 { var saved = p; relay(p, |q:*i32| -> *i32 { ";
+    let capture = assemble(relay, outer, "saved = q; q }).* }");
+    let borrow = assemble(relay, outer, "q }).* }");
+    repair(7306u16, capture.as_str(), borrow.as_str());
+}
+
+test result_only_does_not_upgrade_to_nonescaping_arguments {
+    let prefix =
+        "pub fn use_once(f:%c fn(*i32) -> *i32) where c:Type.vars.Closure, "
+        "requires nonescaping_args(f) {} "
+        "pub fn forward(g:%d fn(*i32) -> *i32) where d:Type.vars.Closure, requires ";
+    let bad = assemble(prefix, "returns_only(g)", " { use_once(g); }");
+    let good = assemble(prefix, "nonescaping_args(g)", " { use_once(g); }");
+    repair(7306u16, bad.as_str(), good.as_str());
+}

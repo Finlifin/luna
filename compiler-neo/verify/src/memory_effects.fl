@@ -821,12 +821,16 @@ impl Analysis {
             -- A callback contract restricts only the explicit actuals.
             -- Its environment still uses the ordinary call footprint.
             var confined = false;
+            var through_result = false;
             if site.callee.is_none() {
                 if site.function is value? do {
                     let ty = body.ty_of(value).ok_or(VerifyErr.CfgMalformed)!;
                     confined =
                         fc.pool.callback_guarantee(ty.core, .nonescaping_args)
                             or self.output.scoped.contains(body, value);
+                    through_result =
+                        fc.pool.callback_guarantee(ty.core, .returns_only)
+                            or self.output.scoped.contains(body, value, .allow_result = true);
                 }
             }
             let unknown_contract = not d.declared_bound;
@@ -850,7 +854,7 @@ impl Analysis {
                         graph,
                         id,
                         site.argument(body, i)!,
-                        unknown_contract and not confined,
+                        unknown_contract and not confined and not through_result,
                         infer_result and not confined,
                         .observe = observe,
                     )!;
@@ -1200,13 +1204,17 @@ fn analyze(
     let evidence = callbacks.declared(body)!;
     for i in 0usize..evidence.parameters.len() {
         let item = evidence.parameters.get(i).unwrap();
-        continue while item.kind != .nonescaping_args;
+        continue while item.kind == .repeatable;
         for j in 0usize..body.locals_slice().len() {
             continue while not body.locals_slice()[j].is_param.*;
             let local = LocalIdx.new(j.as(u32)).ok_or(VerifyErr.CfgMalformed)!;
             let p = Place.local(body, local)!;
             if p.root == .param and p.ordinal == item.ordinal {
-                ctx.output.scoped.bindings.push(local);
+                if item.kind == .nonescaping_args {
+                    ctx.output.scoped.bindings.push(local);
+                } else {
+                    ctx.output.scoped.result_bindings.push(local);
+                }
                 break;
             }
         }
@@ -1218,9 +1226,12 @@ fn analyze(
         ctx.escaping_exit = false;
         let region = cfg.regions[i].*;
         run_region(ctx.ref, cfg, sites, paths, region, table.ref, work.ref)!;
-        if not ctx.escaping_exit and not callbacks.retains(ctx.output.resources.facts.as_slice()) {
+        if not callbacks.retains(ctx.output.resources.facts.as_slice(), .allow_result = true) {
             let literal = region.closure.ok_or(VerifyErr.CfgMalformed)!;
-            ctx.output.scoped.literals.push(literal);
+            ctx.output.scoped.result_literals.push(literal);
+            if not ctx.escaping_exit and not callbacks.retains(ctx.output.resources.facts.as_slice()) {
+                ctx.output.scoped.literals.push(literal);
+            }
 
             -- Closure bodies are checked before their enclosing region.
             -- Publish a proven immutable let to later sibling captures
