@@ -54,6 +54,10 @@ where
         ptr_from_addr<T>(self.raw_addr.*)'refcell
     }
 
+    pub spec fn value_view(*self) -> MemoryView {
+        ptr_from_addr<T>(self.raw_addr.*)'refcell(0usize)
+    }
+
     fn take_raw(*self) -> RawBlock {
         let addr = self.raw_addr.*;
         let layout = self.raw_layout.*;
@@ -107,7 +111,7 @@ where
 
     pub fn replace(*self, value: T) -> T
     where
-        outcomes modify(self) and verification.read(.heap) and verification.write(.heap) and kill(self.pointee()) and kill(.heap) and system(),
+        outcomes modify(self) and verification.read(.heap) and verification.write(.heap) and kill(self.value_view()) and kill(.heap) and system(),
     {
         let addr = self.raw_addr.*;
         let old = unsafe { builtin.mem.raw_read(T, addr) }
@@ -119,7 +123,7 @@ where
 
     pub fn set(*self, value: T)
     where
-        outcomes modify(self) and verification.read(.heap) and verification.write(.heap) and kill(self.pointee()) and kill(.heap) and system(),
+        outcomes modify(self) and verification.read(.heap) and verification.write(.heap) and kill(self.value_view()) and kill(.heap) and system(),
     {
         let addr = self.raw_addr.*;
         let old = unsafe { builtin.mem.raw_read(T, addr) }

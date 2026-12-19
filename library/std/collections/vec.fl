@@ -404,7 +404,7 @@ where
 
     pub fn pop(*self) -> ?T
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.sub_view(self.length() - 1usize, self.length())) and kill(.heap) and system(),
     {
         let len = self.raw_len.*;
         return null while len == 0usize;
@@ -463,7 +463,7 @@ where
 
     pub fn remove(*self, index: usize) -> ?T
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.sub_view(index, self.length())) and kill(.heap) and system(),
     {
         let len = self.raw_len.*;
         return null while index >= len;
@@ -485,7 +485,7 @@ where
 
     pub fn swap_remove(*self, index: usize) -> ?T
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.sub_view(index, self.length())) and kill(.heap) and system(),
     {
         let len = self.raw_len.*;
         return null while index >= len;
@@ -523,7 +523,7 @@ where
 
     pub fn replace(*self, index: usize, value: T) -> &self.* ?T
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.at_view(index)) and kill(.heap) and system(),
     {
         if index >= self.raw_len.* {
             retire_value(value);
@@ -539,7 +539,7 @@ where
 
     pub fn set(*self, index: usize, value: T) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.at_view(index)) and kill(.heap) and system(),
     {
         self.replace(index, value) match {
             old? => {
@@ -552,7 +552,7 @@ where
 
     pub fn truncate(*self, new_len: usize)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.sub_view(new_len, self.length())) and kill(.heap) and system(),
     {
         let len = self.raw_len.*;
         return while new_len >= len;
