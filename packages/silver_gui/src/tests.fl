@@ -2496,3 +2496,28 @@ test multiline_input_pointer_maps_to_rendered_lines {
     check(app.editor_offset(Vec2.new(12.0f32, caret.y + 1.0f32)) == 4usize);
     check(app.editor_offset(Vec2.new(12.0f32, 9.0f32)) == 0usize);
 }
+
+test modal_editor_preserves_input_and_blocks_background_focus {
+    let cfg = window_config { title: "Rename", width: 300u32, height: 200u32 }
+    let theme = Theme.silver_light();
+    var app = SilverApp.new_wgpu_fallback(cfg, theme)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let floating = overlay.Overlay.dialog(Size.new(300.0f32, 200.0f32), Size.new(200.0f32, 48.0f32), 9u32);
+    let base = hbox { width: 300px, height: 200px, tag: 1u32 }
+    let field = label { "private", tag: 2u32, width: 190px, height: 40px }# {
+        theme_ctx() => theme,
+    }
+    let popup = floating.wrap(base, field.editable(0usize, 0usize, true).named("Title"));
+    let _ = app.render_tree(popup, null)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(app.focused_tag() == 2u32);
+    app.focus_tag(1u32);
+    check(app.focused_tag() == 2u32);
+    let mods = KeyMod.default();
+    check(app.route_key(.backspace, mods) == .unhandled and app.route_key(.left, mods) == .unhandled);
+    check(app.route_key(.escape, mods) == .activate(9u32));
+    let tree = app.semantics();
+    check(tree[tree.len() - 1usize].name.as_str() == "Title");
+}

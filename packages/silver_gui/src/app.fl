@@ -1607,16 +1607,7 @@ impl SilverApp {
                 if not mods.ctrl and not mods.alt and (key == .enter or key == .char(32u8)) {
                     let role = self.role_of(id);
                     let tag? = self.focused_tag() else { return KeyResponse.unhandled; }
-                    if
-                        role == .button
-                            or role == .checkbox
-                            or role == .radio
-                            or role == .switch_control
-                            or role == .menu_item
-                            or role == .tab
-                            or role == .list_item
-                            or role == .row
-                    {
+                    if role.activatable() {
                         return KeyResponse.activate(tag);
                     }
                 }
@@ -1646,12 +1637,12 @@ impl SilverApp {
                 return KeyResponse.activate(tag) while self.enabled_in(id, root);
             }
         }
-        if self.dismissed_by.* matches _? { KeyResponse.consumed } else { KeyResponse.unhandled }
+        if (self.dismissed_by.* matches _?) and not self.editing_focus() { KeyResponse.consumed } else { KeyResponse.unhandled }
     }
 
     pub fn focus_tag(*self, tag: ?u32) {
         if tag is target? do {
-            if self.root_node.* is root? do {
+            if self.semantic_root() is root? do {
                 for i in 0usize..self.mounted.len() {
                     let id = self.mounted[i].layout_id.*;
                     if self.mounted[i].props.tag.*.contains(target) and self.enabled_in(id, root) {
@@ -1661,7 +1652,9 @@ impl SilverApp {
                 }
             }
         }
-        self.change_focus(null, false);
+        if self.dismissed_by.* matches null {
+            self.change_focus(null, false);
+        }
     }
 
     pub fn focused_tag(*self) -> ?u32 {

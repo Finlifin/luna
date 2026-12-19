@@ -620,7 +620,7 @@ where
                                 .unhandled => {},
                             }
                         }
-                        if mods.ctrl.* or mods.alt.* {
+                        if mods.ctrl.* or mods.alt.* or app.editing_focus() {
                             queue.post(root, WidgetEvent.desktop_key(key.*, mods.*));
                             continue;
                         }
@@ -639,10 +639,12 @@ where
                     -- Payloads in the native event record live until the next poll.
                     -- Yield the batch here so consumers can copy them exactly once.
                     .preedit(_, start, end) => {
+                        continue while (app.dismissed_by.* matches _?) and not app.editing_focus();
                         queue.post(root, WidgetEvent.preedit(start.*, end.*));
                         break;
                     },
                     .delete_surrounding(before, after) => {
+                        continue while (app.dismissed_by.* matches _?) and not app.editing_focus();
                         queue.post(root, WidgetEvent.delete_surrounding(before.*, after.*));
                     },
                     .clipboard_ready(id, ok) => {
@@ -665,7 +667,7 @@ where
                         break;
                     },
                     .text_input(s) => {
-                        continue while app.dismissed_by.* matches _?;
+                        continue while (app.dismissed_by.* matches _?) and not app.editing_focus();
                         blink_at = 0u64;
                         app.show_caret(true);
                         if self.keyboard_navigation.* and app.editing_focus() {
