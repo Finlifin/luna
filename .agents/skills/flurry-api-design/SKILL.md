@@ -153,3 +153,4 @@ description: >-
 - [references/type-allocator-memory-contracts.md](references/type-allocator-memory-contracts.md) — 分配器子句与 `DecideAllocErr` 完整模板、`AsCell` vs `spec fn` 视图与 `&r T` 规则、`outcomes` 契约、`Linear` 与 `OptionCase` 实战范式。
 - [references/traits-effects-metaprogramming.md](references/traits-effects-metaprogramming.md) — Tier 1/2 协议对照清单、两相 trait 选型、孤儿规则与 `impl use`、结构精度特化、参数化 `derive fn` + `meta.reflection`、代数效应/`direct_passing`/`HandleError`/`StackPool` 与 `template fn` 模板。
 - 编写具体实现代码、性能优化与语法核查时，阅读 [`flurry-programming`](../flurry-programming/SKILL.md)。
+- 设计高吞吐 SoA、零开销句柄、无锁分页池、零拷贝镜像与事务回滚等 DOD 架构时，阅读 [`flurry-dod-programming`](../flurry-dod-programming/SKILL.md)。

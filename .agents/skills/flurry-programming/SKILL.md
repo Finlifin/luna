@@ -156,3 +156,4 @@ description: >-
 - [references/performance-and-lowlevel.md](references/performance-and-lowlevel.md) — SOTA 性能模式、BitVec/模式枚举超优化友好写法、SIMD/SWAR 与安全 FFI 手册。
 - [references/syntax-and-traps.md](references/syntax-and-traps.md) — Flurry 语法速查、全部 `'view` 与官方 `^attrs.*` 清单、以及当前编译器阶段性注意点。
 - 设计库接口、trait/effect 架构与三层生态边界时，阅读 [`flurry-api-design`](../flurry-api-design/SKILL.md)。
+- 构建高吞吐 SoA/池化/零拷贝/IR/引擎等面向数据（DOD）架构时，阅读 [`flurry-dod-programming`](../flurry-dod-programming/SKILL.md)。
