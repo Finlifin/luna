@@ -1695,6 +1695,9 @@ struct MemoryVerifier<'a, 'fcu> {
     active_handler_kills: FxHashMap<DeclId, SmallVec<[(ResourceNodeId, ArmInvalidationKind); 4]>>,
     /// Active enclosing loop frames for `Break`/`Continue` state propagation (Issue 0265).
     loop_stack: Vec<MemLoopFrame>,
+    /// Stack of `(node, diagnostic_message)` entries protected from mutation while evaluating
+    /// a `match` / `let` / pattern guard (Issues 0192 & 0255).
+    guard_protected_nodes: Vec<(ResourceNodeId, &'static str)>,
     /// Stack of resource nodes borrowed/passed into active `EffectHandle` computations,
     /// used to detect reentrant handler `kill`/`realloc` conflicts (`E7302`).
     effect_comp_borrowed: Vec<FxHashSet<ResourceNodeId>>,
@@ -3936,6 +3939,127 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         self.record_access_for_dep_at(state, dep, kind, field_or_target, site);
     }
 
+    fn check_guard_protected_write(&mut self, nid: ResourceNodeId, site_expr: ExprId) {
+        if self.guard_protected_nodes.is_empty() {
+            return;
+        }
+        if let Some(&(_, reason)) = self
+            .guard_protected_nodes
+            .iter()
+            .rev()
+            .find(|&&(n, _)| n == nid)
+            && self.try_mark_reported(diag_code::LAYOUT_INVALIDATED, site_expr, nid.0)
+        {
+            self.emit_error_with_notes(
+                site_expr,
+                None,
+                diag_code::LAYOUT_INVALIDATED,
+                reason,
+                Vec::new(),
+            );
+        }
+    }
+
+    fn push_guard_protected_for_pattern(
+        &mut self,
+        state: &TwoGraphState,
+        pat: PatId,
+        scrutinee_local: Option<LocalIdx>,
+        scrutinee_ty: TermId,
+    ) {
+        if let Some(loc) = scrutinee_local
+            && scrutinee_ty != TermId::ANY_TYPE
+            && !crate::affine_cleanup::is_copy_with_proven_rigids(
+                self.pt,
+                scrutinee_ty,
+                self.provider,
+                &self.proven_copy_rigids,
+                0,
+            )
+            && let Some(&nid) = state.local_nodes.get(loc.index())
+        {
+            self.guard_protected_nodes
+                .push((nid, "cannot mutate matched scrutinee inside a match guard"));
+        }
+        let mut pat_locals: SmallVec<[LocalIdx; 4]> = SmallVec::new();
+        self.collect_pattern_binding_locals(pat, &mut pat_locals);
+        for loc in pat_locals {
+            let loc_ty = self
+                .body
+                .locals
+                .get(loc.index())
+                .map_or(TermId::ANY_TYPE, |m| m.ty.core);
+            if loc_ty != TermId::ANY_TYPE
+                && !crate::affine_cleanup::is_copy_with_proven_rigids(
+                    self.pt,
+                    loc_ty,
+                    self.provider,
+                    &self.proven_copy_rigids,
+                    0,
+                )
+                && let Some(&nid) = state.local_nodes.get(loc.index())
+            {
+                self.guard_protected_nodes.push((
+                    nid,
+                    "cannot mutate non-Copy pattern binding inside a match guard",
+                ));
+            }
+        }
+    }
+
+    fn collect_pattern_binding_locals(&self, pat: PatId, out: &mut SmallVec<[LocalIdx; 4]>) {
+        if pat.is_none() || pat.index() >= self.body.patterns.len() {
+            return;
+        }
+        match self.body.pat_view(pat) {
+            PatView::Binding { local, inner } => {
+                if !out.contains(&local) {
+                    out.push(local);
+                }
+                if inner.is_some() {
+                    self.collect_pattern_binding_locals(inner, out);
+                }
+            }
+            PatView::Observe { local, inner } => {
+                if !out.contains(&local) {
+                    out.push(local);
+                }
+                if inner.is_some() {
+                    self.collect_pattern_binding_locals(inner, out);
+                }
+            }
+            PatView::OptionalPresent(inner)
+            | PatView::ErrorResult { inner, .. }
+            | PatView::Remap { pattern: inner, .. }
+            | PatView::Guard { pattern: inner, .. } => {
+                self.collect_pattern_binding_locals(inner, out);
+            }
+            PatView::Variant { fields, .. }
+            | PatView::Record { fields, .. }
+            | PatView::Tuple(fields)
+            | PatView::TypeTuple(fields)
+            | PatView::NominalType { fields, .. }
+            | PatView::NormalForm {
+                arguments: fields, ..
+            }
+            | PatView::Or(fields) => {
+                for f in fields.iter() {
+                    self.collect_pattern_binding_locals(f, out);
+                }
+            }
+            PatView::AnonRecord(fields) => {
+                for (_, f) in fields.iter() {
+                    self.collect_pattern_binding_locals(f, out);
+                }
+            }
+            PatView::Then { first, next, .. } => {
+                self.collect_pattern_binding_locals(first, out);
+                self.collect_pattern_binding_locals(next, out);
+            }
+            _ => {}
+        }
+    }
+
     fn record_access_for_dep_at(
         &mut self,
         state: &TwoGraphState,
@@ -3950,6 +4074,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         };
         if node.origin == ResourceOrigin::Constant {
             self.check_constant_access(kind, site_expr);
+        }
+        if matches!(
+            kind,
+            FootprintKind::Write | FootprintKind::Kill | FootprintKind::Move
+        ) {
+            self.check_guard_protected_write(dep.node, site_expr);
         }
         if matches!(
             kind,
@@ -4958,7 +5088,23 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 let has_pat_expr = pattern_has_embedded_expr(self.body, pattern);
                 if guard.is_some() {
+                    let scrutinee_local = if !scrutinee_is_ptr {
+                        match self.body.expr_view(value) {
+                            ExprView::Local(loc) => Some(loc),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let saved_guard = self.guard_protected_nodes.len();
+                    self.push_guard_protected_for_pattern(
+                        state,
+                        pattern,
+                        scrutinee_local,
+                        scrutinee_ty,
+                    );
                     self.eval_expr(state, guard);
+                    self.guard_protected_nodes.truncate(saved_guard);
                 }
                 if otherwise.is_some() {
                     if (guard.is_some() || has_pat_expr) && !state.diverged {
@@ -4981,6 +5127,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     // drops the old variant payload (killing nested owned heap buffers like `E.S(String)`).
                     // Overwriting any non-Copy / Drop-owning local similarly drops its old heap buffer.
                     if let Some(&nid) = state.local_nodes.get(root.index()) {
+                        self.check_guard_protected_write(nid, expr);
                         // Issue 0087: reject unsynchronized writes to captured outer `var`
                         // inside an `async effect` handler arm (`async-algebraic-effect.md:45`).
                         if self.unsafe_depth == 0
@@ -5094,6 +5241,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         TermId::VOID
                     };
                     if let Some(&nid) = state.local_nodes.get(place.root.index()) {
+                        self.check_guard_protected_write(nid, expr);
                         let path: SmallVec<[u32; 4]> = place.fields().map(|f| f.index).collect();
                         state.invalidate_layout_at(nid, &Projection::fields(&path), expr);
                         if state.nodes[nid.0 as usize].is_enum || type_is_enum(self.pt.fcu, val_ty)
@@ -5269,7 +5417,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         expr,
                     );
                     if arm.guard.is_some() {
+                        let saved_guard = self.guard_protected_nodes.len();
+                        self.push_guard_protected_for_pattern(
+                            &arm_state,
+                            arm.pattern,
+                            scrutinee_local,
+                            scrutinee_ty,
+                        );
                         self.eval_expr(&mut arm_state, arm.guard);
+                        self.guard_protected_nodes.truncate(saved_guard);
                     }
                     if arm.guard.is_some() || has_pat_expr {
                         // Issue 0076: if `arm.guard` (or an embedded pattern guard/then) fails,
@@ -13583,7 +13739,21 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     scrutinee_ty,
                     site,
                 );
+                let saved_guard = self.guard_protected_nodes.len();
+                let scrut_loc = scrutinee_node.and_then(|(nid, _)| {
+                    state.nodes.get(nid.0 as usize).and_then(|n| match n.origin {
+                        ResourceOrigin::Local(loc) => Some(loc),
+                        _ => None,
+                    })
+                });
+                self.push_guard_protected_for_pattern(
+                    state,
+                    pattern,
+                    if scrutinee_is_ptr { None } else { scrut_loc },
+                    scrutinee_ty,
+                );
                 self.eval_expr(state, condition);
+                self.guard_protected_nodes.truncate(saved_guard);
             }
             PatView::Then { first, value, next } => {
                 self.bind_pattern_deps(
@@ -16692,6 +16862,7 @@ pub fn verify_memory_effects(
         reported_diag_spans: FxHashSet::default(),
         active_handler_kills: FxHashMap::default(),
         loop_stack: Vec::new(),
+        guard_protected_nodes: Vec::new(),
         effect_comp_borrowed: Vec::new(),
         effect_comp_dep_sets: Vec::new(),
         active_async_scopes: Vec::new(),

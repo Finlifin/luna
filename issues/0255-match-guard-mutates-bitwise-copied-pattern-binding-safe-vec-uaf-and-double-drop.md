@@ -1,7 +1,7 @@
 # Issue 0255: Match Guard Mutating Bitwise-Copied Non-`Copy` Pattern Binding via `.ref` Causes 100%-Safe Heap UAF, Double-Free, and Double-Drop (2nd-Order Bypass of Issue 0076)
 
 - **Severity**: Sev-0 (100%-safe heap use-after-free, double-free, double-drop, and memory leak)
-- **Status**: Open on `luna-s1-astra1` (`dev@652734f3`)
+- **Status**: Resolved on branch `swarm/fix-verify` (`memory_effects` protects non-`Copy` pattern bindings from `Write`/`Kill`/`Move` during `match`/`let`/pattern guards (`E7303`) while allowing read-only observations).
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/affine_cleanup.rs:1506-1568` (`ExprView::Match` guard check for `pat_local`)
   - `compiler/fcu_iir/src/llvm_emit.rs:6227-6259` (`IirInstView::Match` binds `arm.pattern` by bitwise copy into fresh local allocas before running `emit_match_guard`)

@@ -498,3 +498,320 @@ fn main() -> i32 {
         "Issue 0194 Repro 2b: all 6 Track values (initial + 5 loop reinits) must drop (got {rc})"
     );
 }
+
+#[test]
+fn issue_0192_match_guard_cannot_overwrite_scrutinee_directly_or_via_ptr() {
+    let dir = fresh_temp_dir("issue-0192");
+
+    // Vector A: direct overwrite `e = ETrack.b(99)` inside wildcard arm guard -> E7403 / E7303.
+    let bad_direct_overwrite = r#"
+struct Track { id: i32 }
+impl Drop for Track { fn drop(*self) {} }
+enum ETrack { a(Track), b(i32) }
+
+fn main() -> i32 {
+    var e: ETrack = ETrack.a(Track { id: 10 });
+    let r = e match {
+        ETrack.a(_) if do { e = ETrack.b(99); false } => 0,
+        ETrack.a(t) => t.id + 100,
+        ETrack.b(n) => n,
+    };
+    r
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_direct_overwrite", bad_direct_overwrite);
+    assert!(
+        errs > 0 && (diags.contains("E7403") || diags.contains("E7303")),
+        "Issue 0192 Vector A (direct guard overwrite of scrutinee) must fail E7403/E7303, got errs={errs}:\n{diags}"
+    );
+
+    // Vector B: overwrite via pointer `overwrite_ptr(e.ref)` inside wildcard arm guard -> E7303.
+    let bad_ptr_overwrite = r#"
+use std.prelude.*;
+use std.mem.Box;
+
+enum EBox { a(Box<i32>), b(i32) }
+fn overwrite_ptr(p: *EBox) { p.* = EBox.b(99); }
+
+fn main() -> i32 {
+    var e: EBox = EBox.a(Box<i32>.new(12345));
+    let r = e match {
+        EBox.a(_) if do { overwrite_ptr(e.ref); false } => 0,
+        EBox.a(bx) => bx.get(),
+        EBox.b(n) => n,
+    };
+    r
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_ptr_overwrite", bad_ptr_overwrite);
+    assert!(
+        errs > 0 && diags.contains("E7303"),
+        "Issue 0192 Vector B (pointer guard overwrite of scrutinee) must fail E7303, got errs={errs}:\n{diags}"
+    );
+}
+
+#[test]
+fn issue_0255_match_guard_cannot_mutate_non_copy_pattern_binding_but_allows_reads() {
+    let dir = fresh_temp_dir("issue-0255");
+
+    // Repro A: mutating/reallocating Vec pattern binding via `.ref` in guard -> E7303.
+    let bad_vec_mutate_guard = r#"
+use std.prelude.*;
+use std.collections.Vec;
+
+enum VecEnum { holding(Vec<u64>), empty }
+
+fn push_and_false(v: *Vec<u64>) -> bool {
+    v.push(777u64);
+    false
+}
+
+fn main() -> i32 {
+    var v = Vec<u64>.new();
+    v.push(11u64);
+    let e = VecEnum.holding(v);
+    e match {
+        VecEnum.holding(inner) if push_and_false(inner.ref) => { let _ = inner; 0 },
+        VecEnum.holding(inner2) => inner2.len().as(i32),
+        VecEnum.empty => 0,
+    }
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_vec_mutate_guard", bad_vec_mutate_guard);
+    assert!(
+        errs > 0 && diags.contains("E7303"),
+        "Issue 0255 Repro A (Vec push on pattern binding in guard) must fail E7303, got errs={errs}:\n{diags}"
+    );
+
+    // Repro B: overwriting Drop pattern binding via `.ref` in guard -> E7303.
+    let bad_overwrite_binding_guard = r#"
+struct Track { id: u64 }
+impl Drop for Track { fn drop(*self) {} }
+enum Two { a(Track), b(u64) }
+
+fn overwrite_and_false(p: *Track) -> bool {
+    p.* = Track { id: 0u64 };
+    false
+}
+
+fn main() -> i32 {
+    let e = Two.a(Track { id: 10u64 });
+    e match {
+        Two.a(t) if overwrite_and_false(t.ref) => { let _ = t; 0 },
+        other => { let _ = other; 1 },
+    }
+}
+"#;
+    let (errs, diags) = check_case(
+        &dir,
+        "bad_overwrite_binding_guard",
+        bad_overwrite_binding_guard,
+    );
+    assert!(
+        errs > 0 && diags.contains("E7303"),
+        "Issue 0255 Repro B (overwrite pattern binding in guard) must fail E7303, got errs={errs}:\n{diags}"
+    );
+
+    // Positive: read-only observation (`inner.ref.len()`) on non-Copy pattern binding in guard MUST pass!
+    let good_readonly_guard = r#"
+use std.prelude.*;
+use std.collections.Vec;
+
+enum VecEnum { holding(Vec<u64>), empty }
+
+fn main() -> i32 {
+    var v = Vec<u64>.new();
+    v.push(11u64);
+    let e = VecEnum.holding(v);
+    e match {
+        VecEnum.holding(inner) if inner.ref.len() > 0usize => { let _ = inner; 1 },
+        VecEnum.holding(inner2) => { let _ = inner2; 2 },
+        VecEnum.empty => 0,
+    }
+}
+"#;
+    let (errs, diags) = check_case(&dir, "good_readonly_guard", good_readonly_guard);
+    assert_eq!(
+        errs, 0,
+        "Issue 0255 positive read-only `inner.ref.len()` guard must pass, got:\n{diags}"
+    );
+}
+
+#[test]
+fn issue_0256_let_pattern_else_diverge_guard_moves_and_unmatched_drop() {
+    let dir = fresh_temp_dir("issue-0256");
+
+    // Repro A: non-diverging `else` in `let pat = expr else { ... }` -> error.
+    let bad_nondiv_else = r#"
+struct Track { id: u64 }
+impl Drop for Track { fn drop(*self) {} }
+enum Two { a(Track), b(u64) }
+
+fn non_div(e: Two) -> i32 {
+    let Two.a(_t) = e else {
+        let _ = 1;
+    };
+    42
+}
+
+fn main() -> i32 { non_div(Two.b(99u64)) }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_nondiv_else", bad_nondiv_else);
+    assert!(
+        errs > 0,
+        "Issue 0256 Repro A (non-diverging `let ... else`) must fail check, got errs={errs}:\n{diags}"
+    );
+
+    // Repro B: guard moves outer local before failing into `else` -> E7401.
+    let bad_guard_outer_move = r#"
+struct Track { id: u64 }
+impl Drop for Track { fn drop(*self) {} }
+enum One { a(u64), b }
+
+fn consume_false(t: Track) -> bool { let _ = t; false }
+
+fn main() -> i32 {
+    let outer = Track { id: 10u64 };
+    let e = One.a(1u64);
+    let One.a(_n) if consume_false(outer) = e else {
+        let _again = outer;
+        return 1;
+    };
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_guard_outer_move", bad_guard_outer_move);
+    assert!(
+        errs > 0 && diags.contains("E7401"),
+        "Issue 0256 Repro B (outer move in `let` guard used in `else`) must fail E7401, got errs={errs}:\n{diags}"
+    );
+
+    // Repro C (Runtime O0): unmatched local scrutinee in `let Two.a(t) = e else { return ... }`
+    // and guard-fail `let Two.a(t) if false = e else { return ... }` MUST drop `e` (`7 + 13 = 20`)!
+    let run_else_drops_scrut = r#"
+static DROPS: i32 = 0;
+
+struct Track { id: i32 }
+impl Drop for Track {
+    fn drop(*self) -> void {
+        DROPS = DROPS + self.id.*;
+    }
+}
+enum Two { a(Track), b(Track) }
+
+fn run_mismatch() -> i32 {
+    let e = Two.b(Track { id: 7 });
+    let Two.a(t) = e else { return 1; };
+    let _ = t;
+    2
+}
+
+fn run_guard_fail() -> i32 {
+    let e = Two.a(Track { id: 13 });
+    let Two.a(t) if false = e else { return 1; };
+    let _ = t;
+    2
+}
+
+fn main() -> i32 {
+    DROPS = 0;
+    let _ = run_mismatch();
+    let d1 = DROPS;
+    let _ = run_guard_fail();
+    let d2 = DROPS;
+    if d1 == 7 and d2 == 20 { return 0; }
+    100 + d1 + d2
+}
+"#;
+    let rc = build_and_run_case(
+        &dir,
+        "run_else_drops_scrut",
+        run_else_drops_scrut,
+        OptimizationLevel::O0,
+    );
+    assert_eq!(
+        rc, 0,
+        "Issue 0256 Repro C: unmatched and guard-failed `let ... else` locals must drop (got rc={rc})"
+    );
+}
+
+#[test]
+fn issue_0257_computed_then_pattern_rejects_linear_and_owning_drop_intermediates() {
+    let dir = fresh_temp_dir("issue-0257");
+
+    // Repro A1: `_ and make_lin() is _` discards Linear -> E7409.
+    let bad_then_lin_wild = r#"
+struct Lin { x: i32 }
+impl Linear for Lin {}
+fn make_lin() -> Lin { Lin { x: 42 } }
+
+fn main() -> i32 {
+    1 match {
+        _ and make_lin() is _ => 42,
+    }
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_then_lin_wild", bad_then_lin_wild);
+    assert!(
+        errs > 0 && diags.contains("E7409"),
+        "Issue 0257 Repro A1 (`_ and make_lin() is _`) must fail E7409, got errs={errs}:\n{diags}"
+    );
+
+    // Repro A2: `_ and make_lin_b() is LinEnum.a(l)` discards Linear on mismatch -> E7409.
+    let bad_then_lin_mismatch = r#"
+struct Lin { x: i32 }
+impl Linear for Lin {}
+enum LinEnum { a(Lin), b(Lin) }
+fn make_lin_b() -> LinEnum { LinEnum.b(Lin { x: 7 }) }
+
+fn main() -> i32 {
+    1 match {
+        _ and make_lin_b() is LinEnum.a(l) => { let Lin { x } = l; x },
+        _ => 42,
+    }
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_then_lin_mismatch", bad_then_lin_mismatch);
+    assert!(
+        errs > 0 && diags.contains("E7409"),
+        "Issue 0257 Repro A2 (Linear mismatch in Then pattern) must fail E7409, got errs={errs}:\n{diags}"
+    );
+
+    // Repro B: owning Drop intermediate in Then pattern -> E7408.
+    let bad_then_drop = r#"
+struct Track { id: u64 }
+impl Drop for Track { fn drop(*self) {} }
+enum Two { a(Track), b(Track) }
+fn make_two_b() -> Two { Two.b(Track { id: 7u64 }) }
+
+fn main() -> i32 {
+    let x = 1u64;
+    x match {
+        _ and make_two_b() is Two.a(t) => { let _ = t; 1 },
+        _ => 2,
+    }
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_then_drop", bad_then_drop);
+    assert!(
+        errs > 0 && diags.contains("E7408"),
+        "Issue 0257 Repro B (owning Drop intermediate in Then pattern) must fail E7408, got errs={errs}:\n{diags}"
+    );
+
+    // Positive: Copy scalar intermediate in Then pattern remains valid.
+    let good_then_copy = r#"
+fn double(n: i32) -> i32 { n * 2 }
+
+fn main() -> i32 {
+    21 match {
+        x and double(x) is 42 => 0,
+        _ => 1,
+    }
+}
+"#;
+    let (errs, diags) = check_case(&dir, "good_then_copy", good_then_copy);
+    assert_eq!(
+        errs, 0,
+        "Issue 0257 positive Copy Then pattern must pass, got:\n{diags}"
+    );
+}

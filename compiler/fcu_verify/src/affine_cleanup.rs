@@ -1124,14 +1124,37 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     }
                 }
                 self.last_expr_is_owned_dyn = false;
-                if !kept_drop_parent_live {
-                    self.check_expr(state, value);
-                }
+                // Issue 0256: when `let pat = local else { ... }` has an `else` branch and matches
+                // an affine local directly, keep `src_local` live on `otherwise_state` (the
+                // unmatched / guard-false path) while moving it on the matched path, so unmatched
+                // locals are properly dropped in `else` instead of leaked.
+                let deferred_affine_scrut = if otherwise.is_some()
+                    && !kept_drop_parent_live
+                    && let ExprView::Local(src_local) = self.body.expr_view(value)
+                    && !self
+                        .local_is_copy
+                        .get(src_local.index())
+                        .copied()
+                        .unwrap_or(true)
+                {
+                    self.check_local_readable(state, src_local, None, value);
+                    Some(src_local)
+                } else {
+                    if !kept_drop_parent_live {
+                        self.check_expr(state, value);
+                    }
+                    None
+                };
                 let val_is_owned_dyn = std::mem::take(&mut self.last_expr_is_owned_dyn);
                 if state.diverged {
                     return None;
                 }
                 let mut otherwise_state = state.clone();
+                if let Some(src_local) = deferred_affine_scrut {
+                    if pattern_consumes_scrutinee(self, pattern) {
+                        self.use_local_value(state, src_local, expr);
+                    }
+                }
                 let vty = self.body.ty(value).core;
                 if matches!(self.body.pat_view(pattern), PatView::Wild) {
                     if self
@@ -1168,7 +1191,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         kept_drop_parent_live,
                     );
                 }
+                let pat_locals_before = state.scopes.last().map_or(0, |f| f.locals.len());
                 self.bind_pattern(state, pattern, expr);
+                let pat_locals_after = state.scopes.last().map_or(0, |f| f.locals.len());
                 if val_is_owned_dyn
                     && let PatView::Binding { local, inner } = self.body.pat_view(pattern)
                     && inner.is_none()
@@ -1180,7 +1205,71 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     self.emit_cleanup_site(expr, CleanupAction::ScopeExitDrop, drop_loc, drop_ty);
                 }
                 if guard.is_some() {
+                    let guard_scrut_borrow = deferred_affine_scrut.and_then(|sl| {
+                        if state
+                            .locals
+                            .get(sl.index())
+                            .is_some_and(|t| matches!(t.state, InitState::Live))
+                        {
+                            state.acquire_borrow(sl, false, None, guard);
+                            Some(BorrowTarget {
+                                owner: sl,
+                                is_mut: false,
+                                field: None,
+                            })
+                        } else {
+                            None
+                        }
+                    });
                     self.check_expr(state, guard);
+                    if let Some(bt) = guard_scrut_borrow {
+                        state.release_borrow_target(bt);
+                    }
+                    // Issue 0256: moving a non-Copy pattern binding inside a `let ... if guard`
+                    // leaves the scrutinee / `else` branch inconsistent; reject with `E7401`.
+                    if let Some(pat_frame) = state.scopes.last() {
+                        let end = pat_locals_after.min(pat_frame.locals.len());
+                        let start = pat_locals_before.min(end);
+                        let pat_slice: SmallVec<[LocalIdx; 4]> =
+                            pat_frame.locals[start..end].iter().copied().collect();
+                        for pat_local in pat_slice {
+                            let idx = pat_local.index();
+                            if idx < self.local_is_copy.len()
+                                && !self.local_is_copy[idx]
+                                && !matches!(state.locals[idx].state, InitState::Live)
+                            {
+                                let name = self.local_label(pat_local);
+                                self.emit_error(
+                                    guard,
+                                    diag_code::USE_AFTER_MOVE,
+                                    format!(
+                                        "cannot move non-Copy pattern binding {name} inside a `let` guard"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    // Issue 0256: propagate outer-local moves performed by `guard` into
+                    // `otherwise_state` (the guard-false path) while restoring the tentative
+                    // pattern bindings and deferred scrutinee back to `otherwise_state`.
+                    if otherwise.is_some() && !state.diverged {
+                        let mut guard_fail = state.clone();
+                        if let Some(pat_frame) = state.scopes.last() {
+                            let end = pat_locals_after.min(pat_frame.locals.len());
+                            let start = pat_locals_before.min(end);
+                            for &pat_local in &pat_frame.locals[start..end] {
+                                if let Some(orig) = otherwise_state.locals.get(pat_local.index()) {
+                                    guard_fail.locals[pat_local.index()] = orig.clone();
+                                }
+                            }
+                        }
+                        if let Some(sl) = deferred_affine_scrut
+                            && let Some(orig) = otherwise_state.locals.get(sl.index())
+                        {
+                            guard_fail.locals[sl.index()] = orig.clone();
+                        }
+                        self.join_flow_states(&mut otherwise_state, &guard_fail, guard);
+                    }
                 }
                 if otherwise.is_some() {
                     // Issue 0113: when `let pat = expr else { ... }` fails to match `pat`,
@@ -1194,8 +1283,15 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         );
                     }
                     self.check_expr(&mut otherwise_state, otherwise);
-                    // Only join if `otherwise` does not diverge (usually it returns/breaks).
+                    // Issue 0256: per `docs/control-flow/pattern-matching/index.md:62-64`, the
+                    // `else` block of `let pat = expr else { ... }` must diverge so control never
+                    // falls through with uninitialized pattern bindings.
                     if !otherwise_state.diverged {
+                        self.emit_error(
+                            otherwise,
+                            diag_code::USE_BEFORE_INIT,
+                            "`let ... else` block must diverge; falling through leaves pattern bindings uninitialized",
+                        );
                         self.join_flow_states(state, &otherwise_state, expr);
                     }
                 }
@@ -1792,7 +1888,29 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     self.bind_pattern(&mut arm_state, arm.pattern, expr);
                     let pat_binding_count = arm_state.scopes.last().map_or(0, |f| f.locals.len());
                     if arm.guard.is_some() {
+                        // Issue 0192: pin `direct_affine_local` with a temporary borrow during
+                        // match guard evaluation so wildcard/non-consuming arms cannot overwrite
+                        // or move the matched scrutinee (`e = ...`) before subsequent arms run.
+                        let guard_scrut_borrow = direct_affine_local.and_then(|sl| {
+                            if arm_state
+                                .locals
+                                .get(sl.index())
+                                .is_some_and(|t| matches!(t.state, InitState::Live))
+                            {
+                                arm_state.acquire_borrow(sl, false, None, arm.guard);
+                                Some(BorrowTarget {
+                                    owner: sl,
+                                    is_mut: false,
+                                    field: None,
+                                })
+                            } else {
+                                None
+                            }
+                        });
                         self.check_expr(&mut arm_state, arm.guard);
+                        if let Some(bt) = guard_scrut_borrow {
+                            arm_state.release_borrow_target(bt);
+                        }
                     }
                     if has_guard {
                         let guard_site = if arm.guard.is_some() { arm.guard } else { expr };
@@ -4226,6 +4344,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             PatView::Or(alts) => alts
                 .iter()
                 .any(|a| self.pattern_drops_linear_payload(a, scrut_ty)),
+            PatView::Then { first, value, next } => {
+                self.pattern_drops_linear_payload(first, scrut_ty)
+                    || (value.is_some()
+                        && value.index() < self.body.node_count()
+                        && self.pattern_drops_linear_payload(next, self.body.ty(value).core))
+            }
             PatView::OptionalPresent(inner) => match fcu.pool.view(scrut_ty) {
                 semantic_pool::TermData::Optional(inner_ty) => {
                     self.pattern_drops_linear_payload(inner, inner_ty)
@@ -4815,7 +4939,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             }
             | PatView::Or(fields) => fields.iter().any(|f| self.pat_binds_non_copy(f)),
             PatView::AnonRecord(fields) => fields.iter().any(|(_, p)| self.pat_binds_non_copy(p)),
-            PatView::Then { first, .. } => self.pat_binds_non_copy(first),
+            PatView::Then { first, next, .. } => {
+                self.pat_binds_non_copy(first) || self.pat_binds_non_copy(next)
+            }
             _ => false,
         }
     }
@@ -4894,6 +5020,38 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             PatView::Then { first, value, next } => {
                 self.bind_pattern(state, first, site);
                 self.check_expr(state, value);
+                // Issue 0257 (per `docs/control-flow/pattern-matching/index.md:326`):
+                // computed `and ... is` intermediate results currently support Copy values;
+                // owning `Linear` or `Drop` intermediate results lack fail-path/wildcard drop
+                // glue and must be rejected rather than silently discarding linear values or
+                // leaking resources.
+                if value.is_some() && value.index() < self.body.node_count() {
+                    let vty = self.body.ty(value).core;
+                    if self
+                        .pt
+                        .fcu
+                        .requires_exact_use(vty, &self.proven_linear_rigids)
+                    {
+                        self.emit_error(
+                            value,
+                            diag_code::LINEAR_NOT_CONSUMED,
+                            "computed `and ... is` pattern does not support owning `Linear` intermediate values",
+                        );
+                    } else if !is_copy_with_proven_rigids(
+                        self.pt,
+                        vty,
+                        self.provider,
+                        &self.proven_copy_rigids,
+                        0,
+                    ) && self.provider.needs_drop_type(self.pt, vty)
+                    {
+                        self.emit_error(
+                            value,
+                            diag_code::PARTIAL_MOVE_USE,
+                            "computed `and ... is` pattern does not support owning `Drop` intermediate values",
+                        );
+                    }
+                }
                 self.bind_pattern(state, next, site);
             }
             PatView::CodeEvidence(outputs) => {
