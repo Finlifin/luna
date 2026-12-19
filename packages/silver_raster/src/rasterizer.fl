@@ -82,7 +82,6 @@ struct MeshTile {
 
 pub struct RasterCanvas {
     tiles: Vec<MeshTile>,
-    victim: usize = 0usize,
     fb: Framebuffer,
     width: u32,
     height: u32,
@@ -377,7 +376,7 @@ impl RasterCanvas {
             }
         }
 
-        -- Up to four 4 MiB surfaces per canvas. Ignore fractional positions
+        -- Limit each tile to 4 MiB. Ignore fractional positions
         -- and unequal radii as they require different coverage at each edge.
         var hit: ?usize = null;
         var save: ?color.MeshGradient = null;
@@ -543,6 +542,18 @@ impl RasterCanvas {
             let width = rect.width.as(u32);
             let height = rect.height.as(u32);
             let byte_count = width.as(usize) * height.as(usize) * 4usize;
+
+            -- Small and large variants of one material often coexist.
+            -- Bound both storage and lookup work. Evict before allocation
+            -- so a resize cannot transiently exceed the pixel budget.
+            var used = byte_count;
+            for index in 0usize..self.tiles.len() {
+                used += self.tiles[index].pixels.len();
+            }
+            while self.tiles.len() >= 12usize or used > 16777216usize {
+                used -= self.tiles[0usize].pixels.len();
+                let _ = self.tiles.remove(0usize);
+            }
             var pixels = Vec<u8>.with_capacity(byte_count);
             let source = self.fb.rgba_bytes();
             for y in rect.y.as(u32)..rect.bottom().as(u32) {
@@ -550,12 +561,7 @@ impl RasterCanvas {
                 pixels.extend_from_slice(source.slice(offset, offset + width.as(usize) * 4usize).unwrap());
             }
             let tile = MeshTile { gradient: m, width: width, height: height, radius: radius, hdr: f.hdr_tone_map, pixels: pixels }
-            if self.tiles.len() < 4usize {
-                self.tiles.push(tile);
-            } else {
-                self.tiles[self.victim.*].* = tile;
-                self.victim.* = (self.victim.* + 1usize) % 4usize;
-            }
+            self.tiles.push(tile);
         }
     }
 
@@ -870,4 +876,22 @@ impl RasterCanvas {
         }
         out
     }
+}
+
+test mesh_cache_evicts_old_tiles_without_changing_new_samples {
+    var canvas = RasterCanvas.new(48u32, 48u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let black = LinearColor.from_hex(0u32, 1.0f32);
+    var first = 0u8;
+    for i in 0u32..15u32 {
+        let shade = if i == 0u32 or i == 14u32 { 0x958302u32 } else { i * 0x100000u32 }
+        let mesh = color.MeshGradient { top_left: shade, top_right: shade, bottom_left: shade, bottom_right: shade }
+        canvas.fill_rounded_rect(Rect.new(0.0f32, 0.0f32, 48.0f32, 48.0f32), CornerRadii.uniform(8.0f32), .mesh(mesh), 0.0f32, black, false);
+        if i == 0u32 {
+            first = canvas.pixel_srgb(20u32, 20u32)[0].*;
+        }
+        assert(canvas.tiles.len() <= 12usize);
+    }
+    assert(first != 0u8 and canvas.pixel_srgb(20u32, 20u32)[0].* == first);
 }
