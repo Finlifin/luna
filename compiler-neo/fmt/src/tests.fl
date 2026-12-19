@@ -213,6 +213,11 @@ test import_order_ignores_whitespace_and_respects_eof_comment {
 test contextual_and_generic_angle_delimiters {
     let context = formatted("pub trait Build { comptime fn make(x: < |- T >) -> < |- T >; }");
     std.panic.assert(context.contains("make(x: < |- T >) -> < |- T >;"));
+    let nested = formatted("fn f(x: Pack< < |- u32 > >, y: Pack<Pack<u8>>) {}");
+    std.panic.assert(nested.contains("Pack< < |- u32 > >"));
+    std.panic.assert(nested.contains("Pack<Pack<u8>>"));
+    let many = formatted("fn g(x: Pack< < |- u32 >, < |- bool > >) {}");
+    std.panic.assert(many.contains("Pack< < |- u32 >, < |- bool > >"));
     let expanded = formatted("--% .max_width 16\nfn f(){let a=Wrapper<Thing, .ctx = r> { x: v } }");
     std.panic.assert(expanded.contains(".ctx = r> {"));
 }

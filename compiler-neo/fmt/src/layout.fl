@@ -154,6 +154,12 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
             (prev.token matches .lit_str_plain or .lit_str_end)
                 and (kind matches .lit_str_plain or .lit_str_start) => .line,
             mark.after_turnstile => .space,
+            -- Keep a contextual type distinct from the enclosing argument
+            -- list. Adjacent opening angles would lex as a left shift.
+            (kind matches .sep_lt or .punct_lt) and prev.token == TokenKind.punct_lt => .space,
+            kind == TokenKind.punct_gt
+                and (prev.token matches .punct_gt or .sep_gt)
+                and self.mark(i - 1usize).context_close => .space,
             mark.import
                 and frame == Frame.block
                 and prev.token == TokenKind.punct_rbrace
@@ -542,12 +548,14 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
                     and not mark.context_open
                     and not self.mark(end).context_close;
             if end > i + 1usize and (clause or ordinary) {
+                -- The group supplies the first gap when its first item is a code type.
+                let nested = mark.kind == TokenKind.punct_lt and self.mark(i + 1usize).context_open;
                 self
                     .lines
                     .start_list(
                         self.stack.len(),
                         end,
-                        clause or self.frame.* == Frame.object,
+                        clause or self.frame.* == Frame.object or nested,
                         clause,
                         force_list or groups.force_break(mark, self.scope.style.*),
                     )!;
