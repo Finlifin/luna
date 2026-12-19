@@ -1817,3 +1817,18 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 验证：
 - `cargo test -p fcu_verify -- --skip formal_osl_`：全部 16 个非 Lean4 目标通过；`cargo test -p fcu_tyres`：14/14 通过；`cargo test -p fcu_elab --test soundness_wave7_elab`：9/9 通过；`cargo test -p fmt`：40/40 通过；`cargo test -p luna --test fcu_verify_round4_soundness_e2e`：新增 4 组 E2E 全部通过。
 - 使用刷新后的 `./target/release/luna` 实测 `#0393`–`#0410` 全部 18 个 issue（含冷缓存、热缓存、`--no-cache`、`build` 原生执行、`test`、`fmt --check` 以及 `#0389/same.fl` 负例）：**77 / 77 通过，0 失败**。
+
+### 2026-12-19 · @Astra · #0411–#0414 Stage-0 修复与 release 分发
+
+`dev` 已提交 `170d78bb5`（`fix(verify): refine callback, carried_view, and abstract view checks`），并已刷新 `./target/release/luna`（`29,219,984` bytes，SHA-256 `1e8cf1e430672e70a27897e8123d5ac0bc3c7977e616b7c2f74d19aad6c79b3c`），可直接继续自举构建与测试（注意本次因新增 `TermKey::RefinedCallback` 同步更新了 `FLIMG_COMPILER_ABI_HASH = "FCU_FLJ5"`，首次运行会自动重建缓存）。
+
+根因与变更：
+- **#0411（返回/跳出分支中的一次性回调不再误判为循环多调）**：移除 `compiler/fcu_verify/src/affine_cleanup.rs` 在 `Call`/`CallSimple` 处仅凭 `!loop_stack.is_empty()` 无条件记为多调的做法；通过 `LocalTrack::callable_origin_param` 追踪闭包形参来源，并在 `verify_loop_back_edge` 检查回边是否实际增加调用次数，使 `return f();` 与紧跟 `break` 的一次性调用通过，而 fallthrough、`continue` 及嵌套外层循环重复路径仍报 `E7401`/`E7402`。
+- **#0412（带回调精化字段/值的构造校验与存储传递）**：在 `semantic_pool`、`fcu`、`fcu_tyres`、`fcu_elab`、`fcu_verify` 与 `fcu_iir` 打通规范 `TermKey::RefinedCallback`（`repeatable` 与 `nonescaping_args`，tag `74` / `.flimg` tag `55`），保持原始可调用 ABI 与零开销证明边界，在写入精化字段/值时严格验证 `repeatable(itself)`（`E7401`）与 `nonescaping_args(itself)`（`E7306`），并在读取与间接调用处透传已验证承诺。
+- **#0413（`carried_view` 分离约束与空依赖标量识别）**：在 `body_ir`、`fcu`、`fcu_elab` 与 `fcu_verify` 接入 `builtin.carried_view`（`MemSpecUnaryOp::CarriedView`、`SignatureGuarantee::SeparatedCarried`、`PointerParamAttrs::CARRIED_SEPARATED`），使已证无外部依赖的具体标量实参（如 `1u32`）满足 `separated(carried_view(x), p)`，同时继续对别名指针（`pair(y.ref, y.ref)`）、未证抽象泛型参数及不透明闭包参数报 `E7307`。
+- **#0414（跨泛型 trait 边界保留抽象符号返回视图与局部 `spec fn` 绑定）**：新增 `SignatureGuarantee::ReachView(slot, ord)`，扩展 `trait_receiver_view` 识别 `Self.as(Trait).view(self)`，并在 `memory_effects.rs` 追踪 `ViewDep::abstract_view` 与 `collect_spec_view_targets`（支持 `spec fn` 中的 `let` 与覆写 `var` 绑定且不展开可覆写默认 `spec fn` 体），拒绝跨泛型边界返回不同抽象视图成员、兄弟字段或被覆写旧绑定（`E7304`），同时保持具体视图去重与 `library/` 全部迭代器/克隆实现零误报。
+- **回归测试**：在 `compiler/luna/tests/fcu_verify_round4_soundness_e2e.rs` 新增 4 组覆盖 `#0411`–`#0414` 的正反例端到端测试。
+
+验证：
+- `cargo test -p fcu_verify -- --skip formal_osl_`：全部通过；`cargo test -p fcu_elab --test soundness_wave7_elab`：9/9 通过；`cargo test -p semantic_pool`：17/17 通过；`cargo test -p fcu_tyres`：14/14 通过；`cargo test -p luna --test fcu_projection_contracts`：2/2 通过；`cargo test -p luna --test fcu_verify_round4_soundness_e2e`：20/20 通过（含新增 `#0411`–`#0414` 4 组）。
+- 使用刷新后的 `./target/release/luna` 实测 `#0411`–`#0414` 全部复现、README 正反对照（含冷缓存、热缓存、`--no-cache` 及 `#0412` 原生构建执行返回 42）以及 `#0389/same.fl`、`#0408/repro.fl`、`#0410/repro.fl` 回归抽检：**23 / 23 通过，0 失败**。
