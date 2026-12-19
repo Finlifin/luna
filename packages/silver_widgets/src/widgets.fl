@@ -292,8 +292,7 @@ impl Palette {
     }
 
     pub fn chip(self, title: str, selected: bool, width: f32) -> #[theme_ctx] UiNode {
-        let fill = if selected { self.tint } else { self.surface }
-        let edge = if selected { self.accent } else { self.edge }
+        let fill = if selected { self.tint } else { self.subtle }
         let ink = if selected { self.on_tint } else { self.ink }
         button {
             title,
@@ -305,8 +304,6 @@ impl Palette {
             font_px: 13u16,
             squircle: false,
             radius: 16.0f32,
-            border_width: 1.0f32,
-            border_color: linear_rgb(edge),
             bg: linear_rgb(fill),
             color: linear_rgb(ink),
         }#

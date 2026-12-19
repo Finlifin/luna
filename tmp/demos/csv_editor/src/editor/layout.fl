@@ -54,11 +54,7 @@ fn line(value: str, width: f32, height: f32, size: u16, color: u32) -> #[theme_c
 impl Editor {
     fn tool(*self, title: str, id: u32, width: f32, order: usize) -> #[theme_ctx] UiNode {
         let colors = theme_ctx()#.colors();
-        let style = if id == SAVE {
-            chip(colors.accent, colors.on_accent)
-        } else {
-            chip(colors.surface, colors.ink).border(colors.edge, 1.0f32)
-        }
+        let style = if id == SAVE { chip(colors.accent, colors.on_accent) } else { chip(colors.subtle, colors.ink) }
         button {
             title,
             tag: id,
@@ -122,13 +118,22 @@ impl Editor {
         let field = if browsing {
             let value = preview(self.sheet.current(), 92usize);
             label {
-                value.as_str(), tag: FIELD, motion_slot: FIELD, visual: self.sample(FIELD),
-                width: 882px, height: 34px, single_line: true, text_align: 0.02f32,
-                appearance: chip(colors.surface, colors.ink).border(colors.edge, 1.0f32),
+                value.as_str(),
+                tag: FIELD,
+                motion_slot: FIELD,
+                visual: self.sample(FIELD),
+                width: 882px,
+                height: 34px,
+                single_line: true,
+                text_align: 0.02f32,
+                appearance: chip(colors.subtle, colors.ink),
             }#
         } else {
             let hint = if self.mode.* == Mode.jump { "Row number" } else { "Cell value" }
-            self.draft.field(silver_widgets.Palette.from_colors(colors), hint, true, 882.0f32, .height = 34.0f32)#.action(silver_gui.Action { id: FIELD })
+            self
+                .draft
+                .field(silver_widgets.Palette.from_colors(colors), hint, true, 882.0f32, .height = 34.0f32)#
+                .action(silver_gui.Action { id: FIELD })
         }
         hbox {
             width: 1080px,

@@ -1,5 +1,5 @@
 use silver_gui.colors.readable;
-use silver_gui.style.{HOVER, PRESSED, SELECTED, Selector}
+use silver_gui.style.{SELECTED, Selector}
 use silver_gui.{Appearance, StyleSheet}
 use silver_gui.{ColorScheme, SchemeMode}
 use std.prelude.*;
@@ -72,8 +72,6 @@ impl Palette {
                 KeySelector.for_role(KeyRole.operator).requiring(SELECTED).in_layer(1u8),
                 p.fill(self.secondary).ink(silver_gui.colors.foreground(self.secondary)),
             );
-        sheet.add(KeySelector.any().requiring(HOVER).excluding(PRESSED).in_layer(1u8), p.border(self.muted, 1.0f32));
-        sheet.add(KeySelector.any().requiring(PRESSED).in_layer(1u8), p.border(self.accent, 1.5f32));
         sheet
     }
 }

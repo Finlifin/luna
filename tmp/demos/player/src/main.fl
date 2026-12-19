@@ -91,7 +91,7 @@ fn seek_position(fraction: f32, length: u64) -> u64 {
 fn transport_style(selected: bool) -> #[theme_ctx] Appearance {
     let colors = theme_ctx()#.colors();
     let shape = Appearance.empty().rounded(silver_widgets.Metrics {}.radius).type_size(14u16);
-    if selected { shape.fill(colors.accent).ink(colors.on_accent) } else { shape.fill(colors.surface).ink(colors.ink).border(colors.edge, 1.0f32) }
+    if selected { shape.fill(colors.accent).ink(colors.on_accent) } else { shape.fill(colors.subtle).ink(colors.ink) }
 }
 
 fn transport_motion() -> Motion {

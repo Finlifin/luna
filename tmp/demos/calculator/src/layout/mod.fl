@@ -116,7 +116,7 @@ impl Orbit {
 
     fn key_view(*self, i: usize) -> #[theme_ctx] UiNode {
         let key = self.keys[i].*;
-        let style = key.appearance(self.sheet, self.input.*, self.calc.op.*);
+        let style = key.appearance(self.sheet, self.calc.op.*);
         var control = KeyButton { key: key, style: style, fx: self.key_effect(i, style), degrees: self.calc.degrees.* }
         control.view()#
     }

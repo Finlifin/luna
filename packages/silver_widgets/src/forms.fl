@@ -514,10 +514,10 @@ impl EditBuffer {
                 width: px(width),
                 height: px(height),
                 radius: p.metrics.radius,
-                bg: linear_rgb(p.surface),
+                bg: linear_rgb(p.subtle),
                 color: linear_rgb(if empty { p.muted } else { p.ink }),
                 border_color: linear_rgb(if focused { p.accent } else { p.edge }),
-                border_width: if focused { 2.0f32 } else { 1.0f32 },
+                border_width: if focused { 1.5f32 } else { 0.0f32 },
                 single_line: true,
                 font_px: p.metrics.font,
             }#;
