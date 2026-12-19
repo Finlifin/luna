@@ -1053,7 +1053,12 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         let callee = invoke.callee;
-        let core = self.value_type(callee).core;
+
+        -- Borrow paths describe where the callable came from. Inspect
+        -- its signature and safety through the same operand view, keeping
+        -- the original expression and environment on the call.
+        let operand = self.value_operand(self.value_type(callee)).ok_or(ElabErr.InvalidType)!;
+        let core = fc.pool.callback_base(operand.core);
         let target_decl = static_target(self.unit.*.body.body, callee, invoke.witness.is_some())!;
 
         if target_decl is declared? do {
@@ -1549,6 +1554,26 @@ test parentheses_preserve_field_invocation_over_a_same_named_method {
         "struct Ops { step: comptime fn(u32) -> u32, } comptime fn invoke(o:Ops) -> u32 { (o.step)(7u32) }";
     let ct = expr_tests.program(staged, code.ref).unwrap();
     std.panic.assert(expr_tests.contains(ct.ref, RawOp.field));
+}
+
+test borrowed_function_values_keep_their_argument_and_safety_checks {
+    var code = 0u16;
+    let valid =
+        "fn get(p:*u8, f:unsafe fn(u32) -> u32) -> &p unsafe fn(u32) -> u32 { f } "
+        "fn run(p:*u8, f:unsafe fn(u32) -> u32) -> u32 { unsafe { get(p, f)(7u32) } }";
+    let body = expr_tests.program(valid, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.call_simple));
+
+    let unguarded =
+        "fn get(p:*u8, f:unsafe fn() -> u32) -> &p unsafe fn() -> u32 { f } "
+        "fn run(p:*u8, f:unsafe fn() -> u32) -> u32 { get(p, f)() }";
+    std.panic.assert(expr_tests.program(unguarded, code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2262.number);
+
+    let wrong =
+        "fn get(p:*u8, f:fn(u32) -> u32) -> &p fn(u32) -> u32 { f } "
+        "fn run(p:*u8, f:fn(u32) -> u32) -> u32 { get(p, f)(false) }";
+    std.panic.assert(expr_tests.program(wrong, code.ref) matches error ElabErr.TypeMismatch);
 }
 
 test dependent_function_values_consume_their_own_binder {
