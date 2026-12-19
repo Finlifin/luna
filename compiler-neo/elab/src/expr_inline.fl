@@ -82,6 +82,20 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         self.emit(n, RawOp.inline_control, body.raw_u32().as(u64), self.value_type(body))
     }
 
+    -- A nominal head fixes its declaration kind before its arguments
+    -- close. Only inspect a literal type operand. A producer, projection
+    -- or type parameter must still wait for the evaluator.
+    fn known_selector(*self, id: ExprId) -> ?TermId {
+        let body = self.unit.*.body.body;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: id }
+        let .reflection(.query { op: .type_kind, selector, operand }) = view else { return null; }
+        let arg = luna_body_ir.BodyExprView<.body = body> { id: operand }
+        let .constant(.type_value(t)) = arg else { return null; }
+        return null while t.has_runtime_env() or fc.pool.tag_of(t.core) != .nominal;
+        let value = luna_resolution.type_kind(fc, t.core, selector.as(u32))?;
+        value.select(TermId.val_true, TermId.val_false)
+    }
+
     fn fold_selector(
         *self,
         id: HirNodeId,
@@ -101,8 +115,9 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
         var bindings = Vec<ExprId>.new();
         if expr_stage.open_comptime_call(fc, self.unit.*.body.body, mark, bindings.ref, .selector = true) {
+            let known = self.known_selector(expression);
             self.unit.*.body.rollback(mark);
-            return null;
+            return known;
         }
 
         -- A selector runs in its own VM frame. Replay the same frozen

@@ -519,6 +519,23 @@ test opaque_closure_results_keep_only_their_declared_or_owned_origins {
     }
 }
 
+test inline_deriver_selects_the_known_head_of_an_open_subject {
+    let path = std.fmt.format("/tmp/luna-open-head-{}.fl", std.process.id());
+    let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
+    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let source =
+        "trait Code { fn code(*self) -> usize; } "
+        "derive fn by_kind for Code where requires Type.predicates.is_struct(Self) or "
+        "Type.predicates.is_enum(Self) { fn code(*self) -> usize { "
+        "inline if Type.predicates.is_struct(Self) { 42usize } else { "
+        "meta.enum_variant_index(self) } } } "
+        "struct Record where T { v:T, } derive Code.use(by_kind) for Record<T> where T; "
+        "enum Choice where T { one(T), zero, } derive Code.use(by_kind) for Choice<T> where T;";
+    engine.set_overlay(req.path, source).unwrap();
+    let checked = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(checked.exit_code, 0i32);
+}
+
 test inline_deriver_cannot_apply_subject_guards_to_unrelated_operands {
     let path = std.fmt.format("/tmp/luna-shape-guard-{}.fl", std.process.id());
     let req = SemanticRequest { path: path.as_str(), sysroot: "compiler-neo/driver/fixtures/wave5/sysroot" }
