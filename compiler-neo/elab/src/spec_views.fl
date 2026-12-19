@@ -979,6 +979,47 @@ fn receiver_spec(fc: *Fcu<>, file: UnitInput, owner: HirOwnerRecord) -> bool {
     receiver
 }
 
+-- Restrict conditional expansion to the original implementation
+-- binder. Reusing a slot from another generic implementation would
+-- give layout queries an unrelated argument of the same ordinal.
+fn order_choice(fc: *Fcu<>, file: UnitInput, branch: HirNodeId) -> bool {
+    let h = file.hir;
+    let node? = h.node(branch) else { return false; }
+    return false while node.children.len != 3u32;
+    var id = h.child(branch, 0usize).unwrap();
+    let test_node = h.node(id).unwrap();
+    if test_node.token is key? do {
+        if fc.strings.get(key) == "or" {
+            let rhs? = h.child(id, 1usize) else { return false; }
+            id = rhs;
+        }
+    }
+    let cmp = h.node(id).unwrap();
+    let .expr(e) = cmp.element else { return false; }
+    return false while h.expr_tag(e) != .binary;
+    let token? = cmp.token else { return false; }
+    let op = fc.strings.get(token).unwrap_or("");
+    op == ">" or op == "<" or op == ">=" or op == "<="
+}
+
+fn conditional_body(fc: *Fcu<>, file: UnitInput, root: HirNodeId) -> bool {
+    let h = file.hir;
+    let node? = h.node(root) else { return false; }
+    let .expr(e) = node.element else { return false; }
+    if h.expr_tag(e) == .if_expr {
+        return order_choice(fc, file, root);
+    }
+    return false while h.expr_tag(e) != .block_expr or node.children.is_empty();
+    for i in 0usize..node.children.len_usize() {
+        let .expr(child)? = h.element(h.child(root, i).unwrap()) else { return false; }
+        if i + 1usize == node.children.len_usize() {
+            return h.expr_tag(child) == .if_expr and order_choice(fc, file, h.child(root, i).unwrap());
+        }
+        return false while h.expr_tag(child) != .let_stmt;
+    }
+    false
+}
+
 -- Unfold a field or forwarded receiver only in the defining module.
 -- Elsewhere the checked invocation is itself the observation.
 fn observation(
@@ -1002,6 +1043,20 @@ fn observation(
     let caller? = context.owner(decl) else { return value; }
     return value while context.hir.pkg.* != file.hir.pkg.* or caller.module != owner.module;
     let root? = owner.body else { return value; }
+    if
+        context.range.start == file.range.start
+            and caller.lexical_parent == owner.lexical_parent
+            and state.spec_depth.* == 0u32
+            and state.value_type(value).core == TermId.ty_usize
+            and conditional_body(fc, file, root)
+    {
+        let actual? = argument(body, call, 0usize) else { return value; }
+        let first = BodyExprView<.body = body> { id: actual }
+        let .local_read(receiver) = first else { return value; }
+        let local? = body.locals_slice().get(receiver.index()) else { return value; }
+        return value while not local.is_param or fc.strings.lookup("self") != local.name;
+        return expand_body(state, file, call, root, value);
+    }
     let id? = single_expression(file, root) else { return value; }
     let h = file.hir;
     let .expr(e)? = h.element(id) else { return value; }
@@ -1067,7 +1122,7 @@ fn expand_body(
             id = h.child(id, 0usize).unwrap();
             continue;
         }
-        break while scalar and (tag matches .deref or .call);
+        break while scalar and (tag matches .deref or .call or .if_expr or .block_expr);
         if kind == TermId.ty_memory_effect {
             return original while not (tag matches .call or .binary or .resolved_param);
             break;

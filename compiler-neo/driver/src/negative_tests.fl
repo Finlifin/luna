@@ -2447,3 +2447,90 @@ test direct_concrete_trait_views_retain_the_selected_receiver {
     let good = assemble(head, "a", ") } }");
     repair(7304u16, bad.as_str(), good.as_str(), .detail = "self.b.x", .sysroot = root);
 }
+
+test guard_implication_only_restricts_the_positive_case {
+    let header =
+        "pub fn operation(a:bool,b:bool) where outcomes "
+        "case a => empty_effect(), case else => system(), {} "
+        "pub fn f(a:bool,b:bool) where outcomes case ";
+    let tail = " => empty_effect(), case else => system(), { operation(a,b) }";
+    let stronger = assemble(header, "b and a", tail);
+    let weaker = assemble(header, "a or b", tail);
+    repair(7301u16, weaker.as_str(), stronger.as_str());
+
+    -- a=true, b=false still enters the system-effect arm of operation.
+    let fallback =
+        "pub fn operation(a:bool,b:bool) where outcomes "
+        "case a => system(), case else => empty_effect(), {} "
+        "pub fn f(a:bool,b:bool) where outcomes case a and b => system(), case else => ";
+    let missing = assemble(fallback, "empty_effect()", ", { operation(a,b) }");
+    let covered = assemble(fallback, "system()", ", { operation(a,b) }");
+    repair(7301u16, missing.as_str(), covered.as_str());
+}
+
+test whole_guard_equality_precedes_local_simplification {
+    let header =
+        "pub fn operation(a:bool,b:bool) where outcomes "
+        "case a or b => empty_effect(), case else => system(), {} "
+        "pub fn f(a:bool,b:bool) where outcomes case a or b => empty_effect(), "
+        "case else => system(), { if not b { operation(";
+    let good = assemble(header, "a", ",b); } }");
+    let changed = assemble(header, "not a", ",b); } }");
+    repair(7301u16, changed.as_str(), good.as_str());
+}
+
+test frozen_integer_guard_limits_retain_their_identity {
+    let header =
+        "const TOP:usize = 41usize; const OTHER:usize = 42usize; "
+        "pub fn operation(n:usize) where outcomes case n < TOP => empty_effect(), case else => system(), {} "
+        "pub fn f(n:usize) where outcomes case n < ";
+    let tail = " => empty_effect(), case else => system(), { operation(n) }";
+    let good = assemble(header, "TOP", tail);
+    let changed = assemble(header, "OTHER", tail);
+    repair(7301u16, changed.as_str(), good.as_str());
+}
+
+test conditional_limit_requires_the_same_observation_and_order {
+    let header =
+        "pub mod provider { pub struct Segment { private used:usize, private room:usize, } "
+        "impl Segment { pub spec fn size(*self) -> usize = self.used.*; "
+        "pub spec fn cap(*self) -> usize = self.room.*; "
+        "pub fn grow(*self) where outcomes case self.size() < self.cap() => modify(self), "
+        "case else => modify(self) and system(), {} } } "
+        "struct Pair { a:provider.Segment, b:provider.Segment, } impl Pair { "
+        "pub spec fn size(*self) -> usize = self.a.size(); "
+        "pub spec fn cap(*self) -> usize { let ceiling = 255usize; if ";
+    let tail =
+        " } pub fn grow(*self) where outcomes case self.size() < self.cap() => modify(self), "
+        "case else => modify(self) and system(), { self.a.grow() } }";
+    let good = assemble(header, "self.a.cap() > ceiling { ceiling } else { self.a.cap() }", tail);
+    let reversed = assemble(header, "self.a.cap() < ceiling { ceiling } else { self.a.cap() }", tail);
+    let sibling = assemble(header, "self.a.cap() > ceiling { ceiling } else { self.b.cap() }", tail);
+    repair(7301u16, reversed.as_str(), good.as_str());
+    repair(7301u16, sibling.as_str(), good.as_str());
+}
+
+test guarded_difference_preserves_the_subtrahend_and_layout_argument {
+    let header =
+        "pub mod store { pub struct Slots where T { private lo:usize, private hi:usize, } "
+        "impl Slots<T> where T { pub spec fn size(*self) -> usize = self.lo.*; "
+        "pub spec fn cap(*self) -> usize = self.hi.*; "
+        "pub fn reserve(*self,n:usize) where outcomes case Type.size_of(T) == 0usize or "
+        "(self.size() <= self.cap() and n <= self.cap() - self.size()) => read(self), "
+        "case else => modify(self) and system(), {} } } "
+        "struct Window where K,T { x:store.Slots<T>, y:store.Slots<T>, } "
+        "impl Window<K,T> where K,T { pub spec fn cap(*self) -> usize { let limit = 100usize; "
+        "if Type.size_of(";
+    let middle =
+        ") == 0usize or self.x.cap() > limit { limit } else { self.x.cap() } } "
+        "pub fn reserve(*self,n:usize) where outcomes case self.x.size() <= self.cap() "
+        "and n <= self.cap() - ";
+    let tail = " => read(self), case else => modify(self) and system(), { self.x.reserve(n) } }";
+    let regular = assemble(header, "T", middle);
+    let mismatched = assemble(header, "K", middle);
+    let good = assemble(regular.as_str(), "self.x.size()", tail);
+    let wrong_type = assemble(mismatched.as_str(), "self.x.size()", tail);
+    let wrong_base = assemble(regular.as_str(), "self.y.size()", tail);
+    repair(7301u16, wrong_type.as_str(), good.as_str());
+    repair(7301u16, wrong_base.as_str(), good.as_str());
+}
