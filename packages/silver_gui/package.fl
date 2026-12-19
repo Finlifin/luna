@@ -12,6 +12,8 @@ pub const PACKAGE = {
     namespace: "lang.flurry.packages",
     name: "silver_gui",
     version: "0.1.0",
+    license: "MPL-2.0",
+    authors: ["Finlifin"],
     entry: "src/lib.fl",
     implicit_prelude: false,
     description: "Silver GUI: idiomatic Flurry stack-instance coroutines, zero-macro variadic DSL, and dual-backend Vulkan-first rendering",

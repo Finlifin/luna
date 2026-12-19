@@ -1,3 +1,6 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+
 {-
     `silver_i18n` — Independent internationalization package for Silver GUI.
 

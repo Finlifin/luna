@@ -1,5 +1,9 @@
 # Silver Studio
 
+Copyright (c) 2026 Finlifin · [MPL-2.0](../../../LICENSE) · [第三方声明](NOTICE.txt)
+
+执行 `studio --version` 查看版本与署名。Windows 发行包在 Git 工作树根目录通过 `python3 tmp/demos/studio/package_windows.py` 生成，输出到 `tmp/demos/studio/target/silver-studio-win64.zip`。其中包含许可证、第三方声明和对应源码。解压 `source.zip` 后，在源码根目录设置 `LUNA` 为已有编译器的绝对路径，执行 `tmp/demos/studio/run.sh --wine --build-only` 可重新构建。SSH 客户端由用户自行安装，基础程序不依赖它们。
+
 在仓库根目录运行。默认显示标题栏，传入 `--no-decoration` 可关闭。默认上下分屏，F6 或单击切换焦点。单独启动编辑器时不启动 shell。
 
 ```sh

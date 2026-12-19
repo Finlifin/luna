@@ -1,3 +1,11 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+
+{-
+    Composes the Silver layout, window, graphics and text packages.
+    See THIRD_PARTY_NOTICES.md for sources and credits.
+-}
+
 {-
     `silver_gui` — Top-level Flurry-native GUI framework integrating:
     - `silver_i18n` (BCP-47 locales, CLDR plurals, RTL, direct-passing `#locale_ctx`)

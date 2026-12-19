@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Finlifin
+// SPDX-License-Identifier: MPL-2.0
+
 // Offline Win32 transport test. The child stands in for the chosen SSH
 // executable, checks its inherited environment, and echoes raw input.
 #include "session.c"

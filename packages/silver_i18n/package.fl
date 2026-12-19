@@ -8,6 +8,8 @@ pub const PACKAGE = {
     namespace: "lang.flurry.packages",
     name: "silver_i18n",
     version: "0.1.0",
+    license: "MPL-2.0",
+    authors: ["Finlifin"],
     entry: "src/lib.fl",
     implicit_prelude: false,
     description: "Silver GUI I18n: BCP-47 locales, CLDR plurals, RTL coordinate mirroring, precompiled MessageCatalog, and direct-passing locale effects",

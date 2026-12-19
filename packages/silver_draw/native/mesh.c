@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Finlifin
+// SPDX-License-Identifier: MPL-2.0
+
 // Synchronous offscreen queue for Silver's Flurry mesh batches. No window
 // or surface is needed. The host retains all input and output spans.
 #include <stdbool.h>

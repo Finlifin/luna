@@ -1,3 +1,13 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+
+{-
+    The parser follows Paul Williams' DEC ANSI parser state diagram and
+    DEC VT100 and xterm control sequences. The Windows transport uses
+    external OpenSSH or PuTTY Plink clients when requested.
+    See THIRD_PARTY_NOTICES.md for sources and credits.
+-}
+
 mod grid;
 mod parser;
 mod tests;

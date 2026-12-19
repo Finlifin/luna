@@ -9,6 +9,8 @@ pub const PACKAGE = {
     namespace: "lang.flurry.packages",
     name: "silver_text",
     version: "0.1.0",
+    license: "MPL-2.0",
+    authors: ["Finlifin"],
     entry: "src/lib.fl",
     implicit_prelude: false,
     description: "Silver GUI Text: SFNT parser, dual-channel GlyphAtlas, 6-stage BiDi/Kinsoku layout, ClusterMap, and TextRope",

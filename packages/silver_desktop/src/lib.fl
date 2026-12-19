@@ -1,3 +1,11 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+
+{-
+    Desktop API facade over silver_window and its native Wayland client.
+    See THIRD_PARTY_NOTICES.md for sources and credits.
+-}
+
 pub use silver_window.native.{
     Caption,
     CaptionButton,

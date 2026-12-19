@@ -1,3 +1,6 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+
 {-
     Silver Markdown GPU Viewer Demo (`tmp/demos/markdown_viewer`):
     - Desktop GPU window (Vulkan 1.3 / WebGPU / CPU fallback):

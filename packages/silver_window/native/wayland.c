@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Finlifin
+// SPDX-License-Identifier: MPL-2.0
+
 #define _GNU_SOURCE
 #include "cursor-shape-v1.h"
 #include "fractional-scale-v1.h"

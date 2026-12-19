@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Finlifin
+// SPDX-License-Identifier: MPL-2.0
+
 #include <math.h>
 #include <stdbool.h>
 #include <stddef.h>

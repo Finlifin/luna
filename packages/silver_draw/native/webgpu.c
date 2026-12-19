@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Finlifin
+// SPDX-License-Identifier: MPL-2.0
+
 // Hardware surface adapter for Silver. Both pipelines consume the same packed
 // instances, atlas and compositor layers. No CPU pixel buffer or readback.
 #include "gpu_frame.h"

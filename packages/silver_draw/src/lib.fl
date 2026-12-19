@@ -1,3 +1,6 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+
 {-
     `silver_draw` — Independent scene drawing, Track-1 spring animation, and
     Vulkan-first / WGPU-fallback dual-backend render package for Silver GUI.

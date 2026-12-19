@@ -1,0 +1,39 @@
+Silver Studio
+Copyright (c) 2026 Finlifin
+
+Silver Studio and the Silver libraries are part of Flurry & Luna.
+This Source Code Form is subject to the terms of the Mozilla Public
+License, v. 2.0. If a copy of the MPL was not distributed with this
+file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+The Windows archive includes LICENSE and the corresponding project
+sources in source.zip. Extract source.zip and see tmp/demos/studio/README.md
+for build instructions. The Luna compiler is available separately from
+https://github.com/Finlifin/luna.
+
+Data included in Studio
+-----------------------
+The editor uses column-width data generated from unicode-width 0.1.14.
+Copyright (c) 2015 The Rust Project Developers
+The complete MIT notice is in licenses/LICENSE-width in the distribution
+and packages/source_map/LICENSE-width in the source tree.
+
+Windows build notices
+---------------------
+Khronos OpenGL and EGL platform headers, Zig and the mingw-w64 runtime
+have separate notices in licenses/. Windows GDI, WGL, OpenGL drivers and
+fonts are provided by the system.
+
+Design references and optional programs
+---------------------------------------
+The editor uses the rope design of Hans-J. Boehm, Russ Atkinson and
+Michael Plass and AVL balancing by Georgy Adelson-Velsky and Evgenii Landis.
+The terminal parser follows Paul Williams' DEC ANSI parser model, DEC VT100
+documentation and the XTerm Control Sequences maintained by Thomas E. Dickey.
+
+The Windows transport was informed by PuTTY's handling of console and
+standard handles. Plink (Simon Tatham and the PuTTY contributors) and
+OpenSSH (the OpenBSD project and contributors) are optional programs
+installed by the user. Neither client nor its source is in this package.
+https://www.chiark.greenend.org.uk/~sgtatham/putty/licence.html
+https://www.openssh.com/permit.html

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Finlifin
+// SPDX-License-Identifier: MPL-2.0
+
 // The frontend owns VT state. This translation unit only transports bytes.
 #define _GNU_SOURCE
 #include <stdint.h>

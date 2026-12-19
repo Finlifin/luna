@@ -10,6 +10,8 @@ pub const PACKAGE = {
     namespace: "lang.flurry.packages",
     name: "silver_draw",
     version: "0.1.0",
+    license: "MPL-2.0",
+    authors: ["Finlifin"],
     entry: "src/lib.fl",
     implicit_prelude: false,
     description: "Silver GUI Draw: POD PrimitiveStream, Track-1 spring animator, and Vulkan-first / WGPU-fallback dual render backend",
