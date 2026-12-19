@@ -199,7 +199,7 @@ pub fn main() -> i32 {
 #[test]
 fn issue_0208_enum_with_zst_drop_payload_compiles_and_drops_cleanly() {
     let src = r#"
-static DROPS: i32 = 0i32;
+static var DROPS: i32 = 0i32;
 
 struct Zst {}
 impl Drop for Zst {
@@ -507,7 +507,7 @@ pub fn main() -> i32 {
 #[test]
 fn issue_0185_temp_drop_operand_in_null_comparison_drops_before_branch() {
     let src = r#"
-static DROPS: i32 = 0i32;
+static var DROPS: i32 = 0i32;
 
 struct Track { id: i32 }
 impl Drop for Track {
@@ -553,7 +553,7 @@ pub fn main() -> i32 {
 #[test]
 fn issue_0185_borrowed_field_null_comparison_drops_exactly_once() {
     let src = r#"
-static DROPS: i32 = 0i32;
+static var DROPS: i32 = 0i32;
 
 struct Track { id: i32 }
 impl Drop for Track {
@@ -1466,6 +1466,108 @@ pub fn main() -> i32 {
             out.status.code(),
             Some(42),
             "field-level align parity failed at {opt:?}; stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn dr0016_static_rodata_constant_vs_writable_global_ir() {
+    // Regression for DR-0016: pure immutable non-nominal `static` (scalars, fixed arrays,
+    // tuples, optionals, records) must emit as LLVM `constant` (`.rodata`), whereas
+    // `static var`, `Atomic*` / structs wrapping `Atomic*`, `^attrs.mem.volatile`, and
+    // user-defined interior-mutable nominals fail closed to writable LLVM `global`s.
+    let src = r#"
+use std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};
+
+struct AtomicWrap {
+    cnt: AtomicU64,
+}
+derive std.sync.Sync for AtomicWrap;
+
+struct UserAtomicCell {
+    raw: u64,
+}
+unsafe impl std.sync.Sync for UserAtomicCell {}
+
+^attrs.mem.volatile
+struct MmioReg {
+    bits: u32,
+}
+unsafe impl std.sync.Sync for MmioReg {}
+
+static IMMUT_SCALAR: i32 = 42i32;
+static IMMUT_LUT: Array<u8, 4usize> = [1u8, 2u8, 3u8, 4u8];
+static var MUT_COUNTER: i32 = 5i32;
+static ATOMIC_CELL: AtomicU64 = static_atomic_u64(7u64);
+static ATOMIC_WRAP: AtomicWrap = AtomicWrap { cnt: static_atomic_u64(9u64) };
+static USER_CELL: UserAtomicCell = UserAtomicCell { raw: 2u64 };
+static VOL_REG: MmioReg = MmioReg { bits: 11u32 };
+
+pub fn main() -> i32 {
+    let a = IMMUT_SCALAR;
+    let b = IMMUT_LUT[2usize].*.as(i32);
+    let c = unsafe {
+        MUT_COUNTER = MUT_COUNTER + 1i32;
+        MUT_COUNTER
+    };
+    let d = ATOMIC_CELL.fetch_add(1u64, AtomicOrdering.seq_cst).as(i32);
+    let e = ATOMIC_WRAP.cnt.fetch_add(1u64, AtomicOrdering.seq_cst).as(i32);
+    let u = unsafe {
+        builtin.atomics.atomic_store(USER_CELL.raw.ref, 4u64, 5u8);
+        builtin.atomics.atomic_load(USER_CELL.raw.ref, 5u8).as(i32)
+    };
+    let f = VOL_REG.bits.as(i32);
+    -- 42 + 3 + 6 + 7 + 9 + 4 + 11 = 82
+    a + b + c + d + e + u + f
+}
+"#;
+    let case = TempCase::new("dr0016_rodata");
+    let entry = case.write("main.fl", src);
+    let bytes = emit_artifact_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O0,
+            lto_mode: LtoMode::None,
+            jobs: 2,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        },
+        SingleModuleArtifact::LlvmIr,
+    )
+    .unwrap_or_else(|e| panic!("[dr0016_rodata] emit LLVM IR failed: {e}"));
+    let ir = String::from_utf8(bytes).expect("LLVM IR is valid UTF-8");
+
+    let find_global_line = |needle: &str| -> String {
+        ir.lines()
+            .find(|l| l.starts_with('@') && l.contains(needle) && l.contains(" = "))
+            .unwrap_or_else(|| panic!("missing global matching `{needle}` in LLVM IR:\n{ir}"))
+            .to_owned()
+    };
+
+    for immut_sym in ["IMMUT_SCALAR", "IMMUT_LUT"] {
+        let line = find_global_line(immut_sym);
+        assert!(
+            line.contains(" constant "),
+            "expected immutable `{immut_sym}` to be LLVM `constant` (.rodata), got:\n{line}"
+        );
+    }
+    for writable_sym in ["MUT_COUNTER", "ATOMIC_CELL", "ATOMIC_WRAP", "USER_CELL", "VOL_REG"] {
+        let line = find_global_line(writable_sym);
+        assert!(
+            line.contains(" global ") && !line.contains(" constant "),
+            "expected writable/nominal `{writable_sym}` to be LLVM `global`, got:\n{line}"
+        );
+    }
+
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run("dr0016_rodata_run", src, opt);
+        assert_eq!(
+            out.status.code(),
+            Some(82),
+            "DR-0016 static rodata/global runtime check failed at {opt:?}; stderr={}",
             String::from_utf8_lossy(&out.stderr)
         );
     }

@@ -6665,9 +6665,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     if st.init != TermId::VAL_UNIT && st.init != TermId::ANY_TYPE {
                         let phys = lower_term_with_subst(self.fcu, pointee_term, &[], 0);
                         if let Some(init_val) = self.emit_const_term_for_phys(st.init, &phys, 0) {
-                            return Ok(self
-                                .sink
-                                .define_global_with_init(&gname, pointee_ty, init_val, false));
+                            let is_rodata_const = crate::volatile::static_is_rodata_constant(
+                                self.fcu,
+                                decl,
+                                pointee_term,
+                            );
+                            return Ok(self.sink.define_global_with_init(
+                                &gname,
+                                pointee_ty,
+                                init_val,
+                                is_rodata_const,
+                            ));
                         }
                     }
                 }

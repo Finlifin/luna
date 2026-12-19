@@ -146,3 +146,70 @@ pub(crate) fn term_contains_volatile(fcu: &Fcu, ty: TermId) -> bool {
     }
     false
 }
+
+/// Returns `true` when every by-value component of `ty` is provably pure immutable data
+/// (primitives other than `Continuation`, fixed arrays, tuples, records, SIMD vectors,
+/// optionals, and error results composed solely of those).
+///
+/// Fails closed (`false`) on all nominal types (including `Atomic*`, `Mutex`, `RwLock`,
+/// `OnceLock`, volatile nominals, and user-defined interior-mutable structs) as well as
+/// `MaybeUninit`/`ManuallyDrop`, pointers, closures, and trait objects, avoiding any
+/// library-name special cases (`AGENTS.md` §5, DR-0016).
+pub(crate) fn term_is_provably_pure_immutable_data(fcu: &Fcu, ty: TermId) -> bool {
+    let mut pending = vec![ty];
+    let mut seen = FxHashSet::default();
+    while let Some(term) = pending.pop() {
+        if !seen.insert(term) {
+            continue;
+        }
+        match fcu.pool.view(term) {
+            TermData::Primitive(p) if p != semantic_pool::Primitive::Continuation => {}
+            TermData::ValInt(_)
+            | TermData::ValBool(_)
+            | TermData::ValChar(_)
+            | TermData::ValUnit
+            | TermData::ValFloat16(_)
+            | TermData::ValBFloat16(_)
+            | TermData::ValFloat32(_)
+            | TermData::ValFloat64(_)
+            | TermData::ValDecimal(_)
+            | TermData::ValBitVec(_)
+            | TermData::ValString(_)
+            | TermData::ValSymbol(_) => {}
+            TermData::ValTuple(items) => pending.extend(items),
+            TermData::ValListConcat { parts, .. } => pending.extend(parts),
+            TermData::Optional(inner)
+            | TermData::Lift(inner)
+            | TermData::Computation { result: inner, .. } => pending.push(inner),
+            TermData::ErrorResult { errors, result } => {
+                pending.push(result);
+                pending.extend(errors);
+            }
+            TermData::Tuple(items) => pending.extend(items),
+            TermData::Record(fields) => pending.extend(fields.into_iter().map(|(_, t)| t)),
+            TermData::NormalForm { head, args, .. }
+                if matches!(
+                    crate::lower::classify_builtin_nf_head(fcu, head),
+                    Some(
+                        crate::lower::BuiltinNfLayoutKind::Array
+                            | crate::lower::BuiltinNfLayoutKind::Tuple
+                            | crate::lower::BuiltinNfLayoutKind::SimdStorage
+                    )
+                ) =>
+            {
+                pending.extend(args);
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Returns `true` when `static` declaration `decl` of storage type `pointee_term` is provably
+/// pure immutable data eligible for LLVM `constant` (`.rodata`) emission (DR-0016).
+pub(crate) fn static_is_rodata_constant(fcu: &Fcu, decl: DeclId, pointee_term: TermId) -> bool {
+    !fcu.decls.is_mutable_static(decl)
+        && !fcu.decls.is_static_volatile(decl)
+        && !term_contains_volatile(fcu, pointee_term)
+        && term_is_provably_pure_immutable_data(fcu, pointee_term)
+}
