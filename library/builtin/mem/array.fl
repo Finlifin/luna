@@ -1,4 +1,4 @@
-use bindings.{integer_to_usize, tuple_elem, tuple_len}
+use bindings.{tuple_elem, tuple_len}
 use mem.maybe_uninit.MaybeUninit;
 use mem.raw as raw;
 use mem.slice.Slice;
@@ -68,7 +68,8 @@ impl VariadicArrayBuffer<T, N> where T, N: usize {
         VariadicArrayBuffer<T, N> { initialized: 0, storage: unsafe { MaybeUninit<Array<T, N>>.uninit() } }
     }
 
-    pub fn write_slot(*self, idx: usize, elem: T) {
+    pub fn push(*self, elem: T) {
+        let idx = self.initialized.*;
         assumes idx < N;
         let base = unsafe { self.storage.as_mut_ptr().cast_ptr(T) }
         unsafe { raw.write(raw.ptr_add(base, idx), elem) }
@@ -76,28 +77,38 @@ impl VariadicArrayBuffer<T, N> where T, N: usize {
     }
 
     pub fn as_slice(*self) -> &self Slice<T> {
+        let count = self.initialized.*;
+        if count == 0 {
+            return Slice<T>.empty();
+        }
         let base = unsafe { self.storage.as_ptr().cast_ptr(T) }
         let addr = unsafe { raw.ptr_addr(base) }
-        unsafe { Slice<T>.from_raw_parts(addr, self.initialized.*) }
+        unsafe { Slice<T>.from_raw_parts(addr, count) }
     }
 
-    pub fn into_array(*self) -> Array<T, N> {
-        assumes self.initialized.* == N;
-        self.initialized.* = 0;
-        unsafe { raw.read(self.storage.as_ptr()) }
+    pub fn into_array(self) -> &self Array<T, N>
+    where
+        outcomes read(self'cell) and move(self'cell) and system(),
+    {
+        assumes self.initialized == N;
+        var this = self;
+        this.initialized = 0;
+        let arr = unsafe { raw.read(this.storage.as_ptr()) }
+        raw.forget(this);
+        arr
     }
 }
 
 impl Drop for VariadicArrayBuffer<T, N> where T, N: usize {
     fn drop(*self) {
         let count = self.initialized.*;
+        self.initialized.* = 0;
         let base = unsafe { self.storage.as_mut_ptr().cast_ptr(T) }
         var i: usize = 0;
         while i < count {
             unsafe { raw.drop_in_place(raw.ptr_add(base, i)) }
             i = i + 1;
         }
-        self.initialized.* = 0;
     }
 }
 
@@ -202,7 +213,7 @@ impl Array<T, N> where T, N: usize {
         var i: usize = 0;
         while i < N {
             let cloned = value.as(Clone).clone();
-            buf.write_slot(i, cloned);
+            buf.push(cloned);
             i = i + 1;
         }
         buf.into_array()
@@ -214,7 +225,7 @@ impl Array<T, N> where T, N: usize {
         var buf = VariadicArrayBuffer<T, N>.uninit();
         var i: usize = 0;
         while i < N {
-            buf.write_slot(i, f(i));
+            buf.push(f(i));
             i = i + 1;
         }
         buf.into_array()
@@ -227,7 +238,7 @@ impl Array<T, N> where T, N: usize {
         var i: usize = 0;
         while i < N {
             let item = f(i)!;
-            buf.write_slot(i, item);
+            buf.push(item);
             i = i + 1;
         }
         buf.into_array()
@@ -316,7 +327,7 @@ impl Array<T, N> where T, N: usize {
             src.index = idx + 1;
             let base = unsafe { src.storage.as_ptr().cast_ptr(T) }
             let elem = unsafe { raw.read(raw.ptr_add(base, idx)) }
-            out.write_slot(idx, f(elem));
+            out.push(f(elem));
         }
         out.into_array()
     }
@@ -332,7 +343,7 @@ impl Array<T, N> where T, N: usize {
             let base = unsafe { src.storage.as_ptr().cast_ptr(T) }
             let elem = unsafe { raw.read(raw.ptr_add(base, idx)) }
             let mapped = f(elem)!;
-            out.write_slot(idx, mapped);
+            out.push(mapped);
         }
         out.into_array()
     }
@@ -349,7 +360,7 @@ impl Array<T, N> where T, N: usize {
             let rbase = unsafe { right.storage.as_ptr().cast_ptr(U) }
             let a = unsafe { raw.read(raw.ptr_add(lbase, idx)) }
             let b = unsafe { raw.read(raw.ptr_add(rbase, idx)) }
-            out.write_slot(idx, (a, b));
+            out.push((a, b));
         }
         out.into_array()
     }
@@ -359,7 +370,7 @@ impl Array<T, N> where T, N: usize {
         var out = VariadicArrayBuffer<*T, N>.uninit();
         var i: usize = 0;
         while i < N {
-            out.write_slot(i, unsafe { raw.ptr_add(base, i) });
+            out.push(unsafe { raw.ptr_add(base, i) });
             i = i + 1;
         }
         out.into_array()
@@ -375,15 +386,13 @@ impl Array<T, N> where T, N: usize {
             let idx = src.index;
             src.index = idx + 1;
             let elem = unsafe { raw.read(raw.ptr_add(base, idx)) }
-            left.write_slot(idx, elem);
+            left.push(elem);
         }
-        var r_idx: usize = 0;
         while src.index < N {
             let idx = src.index;
             src.index = idx + 1;
             let elem = unsafe { raw.read(raw.ptr_add(base, idx)) }
-            right.write_slot(r_idx, elem);
-            r_idx = r_idx + 1;
+            right.push(elem);
         }
         (left.into_array(), right.into_array())
     }
@@ -443,7 +452,7 @@ impl Clone for Array<T, N> where T :- Clone, N: usize {
             var elem = unsafe { raw.read(slot) }
             let item = elem.as(Clone).clone();
             unsafe { raw.write(slot, elem) }
-            buf.write_slot(i, item);
+            buf.push(item);
             i = i + 1;
         }
         buf.into_array()
@@ -457,7 +466,7 @@ impl Default for Array<T, N> where T :- Default, N: usize {
         var buf = VariadicArrayBuffer<T, N>.uninit();
         var i: usize = 0;
         while i < N {
-            buf.write_slot(i, T.default());
+            buf.push(T.default());
             i = i + 1;
         }
         buf.into_array()
@@ -551,9 +560,9 @@ impl VariadicCollector for Array<T, N> where T, N: usize {
         const checked = require_array_variadic_shape(T, N, S);
         inline if Type.predicates.is_tuple(S) and tuple_len_or_zero(S) == N {
             var buf = VariadicArrayBuffer<T, N>.uninit();
-            inline for (idx, elem) in args'tuple_indexed {
+            inline for (_idx, elem) in args'tuple_indexed {
                 inline if elem'type == T {
-                    buf.write_slot(integer_to_usize(idx), elem);
+                    buf.push(elem);
                 } else {
                     discard_variadic_arg(elem);
                     assumes false;

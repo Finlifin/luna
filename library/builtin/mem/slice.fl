@@ -1,4 +1,3 @@
-use bindings.integer_to_usize;
 use control.runtime_abort;
 use mem.array.{VariadicArrayBuffer, tuple_len_or_zero}
 use mem.raw.{
@@ -1409,9 +1408,9 @@ impl VariadicCollector for Slice<T> where T {
 
     fn variadic_collect(tmp: *Tmp(S), args: S) -> &Self.as(VariadicCollector).collect_view<S>(tmp) &args Slice<T> where S {
         inline if Type.predicates.is_tuple(S) {
-            inline for (idx, elem) in args'tuple_indexed {
+            inline for (_idx, elem) in args'tuple_indexed {
                 inline if elem'type == T {
-                    tmp.write_slot(integer_to_usize(idx), elem);
+                    tmp.push(elem);
                 } else {
                     discard_collector_arg(elem);
                     assumes false;
