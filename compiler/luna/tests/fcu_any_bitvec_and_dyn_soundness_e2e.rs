@@ -4059,3 +4059,91 @@ fn main() -> i32 {
         assert_eq!(build_and_run_opt("issue_0186_eq_comptime_eq_dispatch", positive, opt), 42);
     }
 }
+
+#[test]
+fn issue_0186_enum_variant_shorthand_eq_and_ne() {
+    // Data-carrying enum without `Eq` still rejects `== .variant` with `E2269`.
+    assert_check_rejects(
+        "issue_0186_shorthand_non_eq_data_enum_rejected",
+        r#"
+enum NonEqData {
+    empty,
+    num(i32),
+}
+fn main() -> i32 {
+    let e = NonEqData.empty;
+    if e == .empty { 1i32 } else { 0i32 }
+}
+"#,
+        &["E2269", "Eq"],
+    );
+
+    let positive = r#"
+enum LineBreaks {
+    editor,
+    strict,
+    unicode,
+}
+
+enum Mode {
+    fast,
+    slow,
+}
+derive Clone, Copy, Eq for Mode;
+
+enum TaggedMod10 {
+    empty,
+    num(i32),
+}
+derive Clone, Copy for TaggedMod10;
+
+impl Eq for TaggedMod10 {
+    fn eq(*self, other: *Self) -> bool {
+        (self.*, other.*) match {
+            (TaggedMod10.empty, TaggedMod10.empty) => true,
+            (TaggedMod10.num(a), TaggedMod10.num(b)) => (a % 10i32) == (b % 10i32),
+            _ => false,
+        }
+    }
+}
+
+fn main() -> i32 {
+    var fails = 0i32;
+
+    -- 1. Plain unit-only enum (no `Eq` impl) with `.variant` shorthand on RHS and LHS
+    let policy = LineBreaks.editor;
+    if not (policy == .editor) { fails = fails + 1i32; }
+    if policy != .editor { fails = fails + 2i32; }
+    if policy == .strict { fails = fails + 4i32; }
+    if not (.editor == policy) { fails = fails + 8i32; }
+    if not (.strict != policy) { fails = fails + 16i32; }
+
+    -- 2. Optional `Eq` enum with `.variant` shorthand on RHS and LHS
+    let opt_m: ?Mode = .fast;
+    if not (opt_m == .fast) { fails = fails + 32i32; }
+    if not (.fast == opt_m) { fails = fails + 64i32; }
+    if opt_m == .slow { fails = fails + 128i32; }
+
+    -- 3. Data-carrying enum with custom `Eq` and unit/payload `.variant` shorthands
+    let e0 = TaggedMod10.empty;
+    if not (e0 == .empty) { fails = fails + 256i32; }
+    if not (.empty == e0) { fails = fails + 512i32; }
+    if e0 == .num(13i32) { fails = fails + 1024i32; }
+    let e1 = TaggedMod10.num(13i32);
+    if not (e1 == .num(23i32)) { fails = fails + 2048i32; }
+    if e1 != .num(23i32) { fails = fails + 4096i32; }
+    if e1 == .num(24i32) { fails = fails + 8192i32; }
+    let opt_e: ?TaggedMod10 = .num(13i32);
+    if not (opt_e == .num(23i32)) { fails = fails + 16384i32; }
+
+    if fails == 0i32 { return 42i32; }
+    fails
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(
+            build_and_run_opt("issue_0186_enum_shorthand_eq", positive, opt),
+            42
+        );
+    }
+}

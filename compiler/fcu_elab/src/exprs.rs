@@ -26341,11 +26341,32 @@ fn elaborate_binary_expr(
             | OwnedBinOp::Rem(p)
             if p.is_empty() || p == OpPostfix::PERCENT || p == OpPostfix::PIPE
     );
-    let is_unsuffixed_lit = |eid: OwnedExprId| -> bool {
+    let is_symbol_chain = |mut eid: OwnedExprId| -> bool {
+        for _ in 0..16 {
+            match file.expr(eid).kind {
+                OwnedExprKind::Lit(OwnedLit::Symbol(_)) => return true,
+                OwnedExprKind::Projection(inner, _) => eid = inner,
+                _ => return false,
+            }
+        }
+        false
+    };
+    let is_pure_contextual_atom = |eid: OwnedExprId| -> bool {
         matches!(
             file.expr(eid).kind,
             OwnedExprKind::Lit(OwnedLit::Integer(_) | OwnedLit::Float(_)) | OwnedExprKind::Null
-        )
+        ) || is_symbol_chain(eid)
+    };
+    let is_contextual_shorthand = |eid: OwnedExprId| -> bool {
+        if is_pure_contextual_atom(eid) {
+            return true;
+        }
+        match file.expr(eid).kind {
+            OwnedExprKind::Application(callee, _) | OwnedExprKind::ExtendedApplication(callee, _) => {
+                is_symbol_chain(callee)
+            }
+            _ => false,
+        }
     };
     let exp_val = expected.map(|e| unwrap_computation(elab.pool(), e));
     let lhs_exp = if is_logical || is_cmp {
@@ -26359,8 +26380,8 @@ fn elaborate_binary_expr(
     let (l_e, l_ty, r_e, r_ty) = if (is_cmp || is_same_type_arith)
         && !is_logical
         && lhs_exp.is_none()
-        && is_unsuffixed_lit(lhs)
-        && !is_unsuffixed_lit(rhs)
+        && is_pure_contextual_atom(lhs)
+        && !is_pure_contextual_atom(rhs)
     {
         let (re, r_ty) = elaborate_expr(exec, elab, file, rhs, None)?;
         let r_val = unwrap_computation(elab.pool(), r_ty);
@@ -26405,8 +26426,7 @@ fn elaborate_binary_expr(
                         | TermData::Rigid { .. }
                         | TermData::Bound { .. }
                 )
-                && !is_unsuffixed_lit(rhs)
-                && !matches!(file.expr(rhs).kind, OwnedExprKind::Null)
+                && !is_contextual_shorthand(rhs)
             {
                 // Preserve heterogeneous `Eq<.Rhs = R>` (e.g. `String == "hello"`):
                 // do not force `rhs` to unify with `lhs`'s nominal type before trait dispatch.
