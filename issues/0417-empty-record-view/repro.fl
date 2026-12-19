@@ -1,0 +1,15 @@
+struct Item {
+    index: u32,
+}
+
+pub fn consume(p: *u32, item: Item) -> u32
+where
+    requires separated(p, carried_view(item)),
+{
+    p.* + item.index
+}
+
+pub fn main() -> u32 {
+    var n = 20u32;
+    consume(n.ref, Item { index: 22u32 })
+}
