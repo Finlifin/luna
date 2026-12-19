@@ -29,8 +29,8 @@ where
     quote alloc: lift *A,
     outcomes
         modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and builtin.read(.heap)
-            and builtin.write(.heap)
+            and verification.read(.heap)
+            and verification.write(.heap)
             and kill(out.buffer())
             and kill(.heap)
             and system(),
@@ -202,8 +202,8 @@ where
     quote alloc: lift *A,
     outcomes
         modify(buf, A.as(Allocator).alloc_state_view(alloc))
-            and builtin.read(input, .heap)
-            and builtin.write(.heap)
+            and verification.read(input, .heap)
+            and verification.write(.heap)
             and kill(buf.buffer())
             and kill(.heap)
             and system(),
@@ -281,8 +281,8 @@ where
     quote alloc: lift *A,
     outcomes
         modify(buf, A.as(Allocator).alloc_state_view(alloc))
-            and builtin.read(input, .heap)
-            and builtin.write(.heap)
+            and verification.read(input, .heap)
+            and verification.write(.heap)
             and kill(buf.buffer())
             and kill(.heap)
             and system(),

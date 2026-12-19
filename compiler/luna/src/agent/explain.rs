@@ -1041,7 +1041,7 @@ const CATALOG: &[ExplainEntry] = &[
         name: "invalid_package_graph",
         title: "Invalid package dependency graph",
         summary: "Package identities or dependency edges in `package.fl` / workspace manifests are invalid or cyclic.",
-        details: "Check `[dependencies]` and sysroot package ordering (`builtin`, `meta`, `attrs` -> `build` -> `std` -> `verification`).",
+        details: "Check `[dependencies]` and sysroot package ordering (`attrs` -> `verification` -> `builtin` -> `meta` -> `build` -> `std`).",
         bad_example: None,
         good_example: None,
         related: &["E4006"],

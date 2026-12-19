@@ -6,8 +6,7 @@
 use control.{runtime_abort, runtime_panic}
 use numeric.comparison.Eq;
 use primitives.{NoReturn, Type, bool, str}
-use protocols.memory.{carried_view, connect, modify, system}
-use protocols.resources.{Clone, Copy, nonescaping_args}
+use protocols.resources.{Clone, Copy}
 use protocols.traits.Default;
 
 pub trait ErrorResultOps where T, E {
@@ -17,15 +16,15 @@ pub trait ErrorResultOps where T, E {
     where
         c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(pred), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, pred'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system();
     fn is_err_and(self, pred: %c fn(E) -> bool) -> bool
     where
         c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(pred), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, pred'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system();
     fn contains(self, expected: T) -> bool
     where
@@ -42,55 +41,55 @@ pub trait ErrorResultOps where T, E {
     where
         c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(fallback), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, fallback'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system();
     fn unwrap_or_default(self) -> T
     where
         requires T :- Default;
 
-    fn map(self, f: %c fn(T) -> U) -> &(carried_view(self), carried_view(f)) !E U
+    fn map(self, f: %c fn(T) -> U) -> &(self'reach, f'reach) !E U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system();
     fn map_err(self, f: %c fn(E) -> F) -> !F T
     where
         F, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system();
-    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> &(carried_view(self), carried_view(default_val), carried_view(f)) U
+    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> &(self'reach, default_val'reach, f'reach) U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(default_val), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, default_val'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system();
-    fn map_or_else(self, fallback: %c1 fn(E) -> U, f: %c2 fn(T) -> U) -> &(carried_view(self), carried_view(fallback), carried_view(f)) U
+    fn map_or_else(self, fallback: %c1 fn(E) -> U, f: %c2 fn(T) -> U) -> &(self'reach, fallback'reach, f'reach) U
     where
         U, c1: Type.vars.Closure, c2: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(fallback), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, fallback'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system();
 
-    fn and_then(self, f: %c fn(T) -> !E U) -> &(carried_view(self), carried_view(f)) !E U
+    fn and_then(self, f: %c fn(T) -> !E U) -> &(self'reach, f'reach) !E U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system();
     fn or_else(self, f: %c fn(E) -> !F T) -> !F T
     where
         F, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system();
     fn inspect(self, observer: %c fn(*T)) -> !E T
     where c: Type.vars.Closure, requires nonescaping_args(observer);
@@ -147,8 +146,8 @@ impl ErrorResultOps<T, E> for !E T where T, E {
     where
         c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(pred), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, pred'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system(),
     =
         self match {
@@ -160,8 +159,8 @@ impl ErrorResultOps<T, E> for !E T where T, E {
     where
         c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(pred), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, pred'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system(),
     =
         self match {
@@ -207,8 +206,8 @@ impl ErrorResultOps<T, E> for !E T where T, E {
     where
         c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(fallback), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, fallback'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system(),
     =
         self match {
@@ -248,12 +247,12 @@ impl ErrorResultOps<T, E> for !E T where T, E {
                 },
         }
 
-    fn map(self, f: %c fn(T) -> U) -> &(carried_view(self), carried_view(f)) !E U
+    fn map(self, f: %c fn(T) -> U) -> &(self'reach, f'reach) !E U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system(),
     =
         self match {
@@ -265,8 +264,8 @@ impl ErrorResultOps<T, E> for !E T where T, E {
     where
         F, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system(),
     =
         self match {
@@ -274,12 +273,12 @@ impl ErrorResultOps<T, E> for !E T where T, E {
             error failure => error f(failure),
         }
 
-    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> &(carried_view(self), carried_view(default_val), carried_view(f)) U
+    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> &(self'reach, default_val'reach, f'reach) U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(default_val), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, default_val'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system(),
     =
         self match {
@@ -287,12 +286,12 @@ impl ErrorResultOps<T, E> for !E T where T, E {
             error _ => default_val,
         }
 
-    fn map_or_else(self, fallback: %c1 fn(E) -> U, f: %c2 fn(T) -> U) -> &(carried_view(self), carried_view(fallback), carried_view(f)) U
+    fn map_or_else(self, fallback: %c1 fn(E) -> U, f: %c2 fn(T) -> U) -> &(self'reach, fallback'reach, f'reach) U
     where
         U, c1: Type.vars.Closure, c2: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(fallback), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, fallback'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system(),
     {
         self match {
@@ -301,12 +300,12 @@ impl ErrorResultOps<T, E> for !E T where T, E {
         }
     }
 
-    fn and_then(self, f: %c fn(T) -> !E U) -> &(carried_view(self), carried_view(f)) !E U
+    fn and_then(self, f: %c fn(T) -> !E U) -> &(self'reach, f'reach) !E U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system(),
     =
         self match {
@@ -318,8 +317,8 @@ impl ErrorResultOps<T, E> for !E T where T, E {
     where
         F, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system(),
     =
         self match {

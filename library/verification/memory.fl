@@ -1,37 +1,41 @@
 {-
     Specification-layer memory views, `AsCell` target-guided adaptation protocol,
-    and the six atomic memory effects (`read`, `write`, `kill`, `move`, `connect`,
-    `system`) plus combinators (`modify`, `separated`, `union_view`, `empty_view`,
-    `empty_effect`).
+    the six atomic memory effects (`read`, `write`, `kill`, `move`, `connect`,
+    `system`), combinators (`modify`, `union_view`, `empty_view`, `empty_effect`),
+    and the unified HO-DOSL relation primitives (`sub_view`, `separated`) with
+    library sugar (`reach_subset`, `reach_static`).
 
-    Raw compiler bindings live centrally in `builtin.primitives` and
-    `builtin.bindings`; this module exposes the public `spec fn` API.
+    Raw compiler bindings live centrally in `verification.bindings`.
 -}
 use bindings.{
+    MemoryEffect,
+    MemoryView,
+    bool,
     mem_addr_ptr,
     mem_connect,
     mem_empty_effect,
     mem_empty_view,
     mem_kill,
     mem_move,
-    mem_reach_static,
-    mem_reach_subset,
     mem_read,
     mem_separated,
     mem_str_view,
+    mem_sub_view,
     mem_system,
     mem_union_view,
     mem_write,
+    str,
+    usize,
 }
-use primitives.{MemoryEffect, MemoryView, bool, str, usize}
 
 -- Determines the default specification-layer MemoryView for a type when an
--- expression appears in a MemoryView target position (such as read(e),
--- write(e), or &e T).
+-- expression appears in a MemoryView target position (such as `read(e)`,
+-- `write(e)`, `sub_view(a, b)`, `separated(a, b)`, or `&e T`).
 --
--- Types that do not implement AsCell (including scalar values and owning
--- heap containers such as Vec<T> / String) do NOT silently fall back to
--- 'cell; callers must write e'cell explicitly or invoke a named spec fn view.
+-- Types that do not implement `AsCell` (including scalar values and owning
+-- heap containers such as `Vec<T>` / `String`) do NOT silently fall back to
+-- `'cell`; callers must write `e'cell`, `e'reach`, or invoke a named `spec fn`
+-- view explicitly.
 pub trait AsCell {
     spec fn as_cell(self) -> MemoryView;
 }
@@ -66,10 +70,6 @@ where
         }
     }
 }
-
--- Union of external dependencies already carried by the value.
--- This excludes its storage slot, even for a by-value parameter.
-pub spec fn carried_view(value: T) -> MemoryView where T;
 
 pub spec fn read(...views: MemoryView) -> MemoryEffect {
     mem_read(views)
@@ -111,18 +111,26 @@ pub spec fn modify(...views: MemoryView) -> MemoryEffect {
     read(views) and write(views)
 }
 
--- All external dependencies of value must survive the current stack.
-pub spec fn reach_static(value: T) -> bool where T {
-    mem_reach_static(value)
+-- Unified HO-DOSL view containment (`sub ⊆ sup`).
+pub spec fn sub_view(sub: MemoryView, sup: MemoryView) -> bool {
+    mem_sub_view(sub, sup)
 }
 
--- The external roots required by value are covered by those of bound.
-pub spec fn reach_subset(value: T, bound: U) -> bool where T, U {
-    mem_reach_subset(value, bound)
-}
-
+-- Unified HO-DOSL view disjointness (`a ⊥ b`).
 pub spec fn separated(a: MemoryView, b: MemoryView) -> bool {
     mem_separated(a, b)
+}
+
+-- Pure library sugar: all external dependencies of `value` survive the current
+-- stack frame (`value'reach ⊆ .immortal`).
+pub spec fn reach_static(value: T) -> bool where T {
+    sub_view(value'reach, .immortal)
+}
+
+-- Pure library sugar: the external dependencies carried by `value` are covered
+-- by those carried by `bound` (`value'reach ⊆ bound'reach`).
+pub spec fn reach_subset(value: T, bound: U) -> bool where T, U {
+    sub_view(value'reach, bound'reach)
 }
 
 pub spec fn ptr_from_addr(addr: usize) -> *T where T {

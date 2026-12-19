@@ -9892,6 +9892,7 @@ fn sig_expr_root_param(file: &OwnedFileHir, mut expr: OwnedExprId, params: &[&st
             | OwnedExprKind::Deref(base)
             | OwnedExprKind::Ref(base)
             | OwnedExprKind::TakeCell(base)
+            | OwnedExprKind::TakeReach(base)
             | OwnedExprKind::TakeRefCell { target: base, .. } => {
                 expr = *base;
             }
@@ -9948,7 +9949,11 @@ pub(crate) fn expr_mentions_value_refinement_subject(
             | OwnedExprKind::Projection(e, _)
             | OwnedExprKind::OptionPropagate(e)
             | OwnedExprKind::ErrorPropagate(e)
-            | OwnedExprKind::TakeOld(e) => walk(file, *e, d),
+            | OwnedExprKind::TakeOld(e)
+            | OwnedExprKind::TakeCell(e)
+            | OwnedExprKind::TakeReach(e)
+            | OwnedExprKind::TakeCallOutcomes(e)
+            | OwnedExprKind::TakeCallView(e) => walk(file, *e, d),
             OwnedExprKind::LiteralConversion { literal, .. } => walk(file, *literal, d),
             OwnedExprKind::Application(head, args)
             | OwnedExprKind::ExtendedApplication(head, args)
@@ -10140,7 +10145,7 @@ fn collect_reach_requirements(
             let Some(decl) = resolve_expr_to_decl(pt, file, *head) else {
                 return Ok(());
             };
-            if !crate::ptc_bridge::is_builtin_package_decl(pt.fcu, decl) {
+            if !crate::ptc_bridge::is_verification_or_builtin_package_decl(pt.fcu, decl) {
                 return Ok(());
             }
             let Some(meta) = pt.fcu.decls.meta(decl) else {
@@ -10198,7 +10203,7 @@ fn collect_sig_repeatable_params(
             let is_repeatable = resolve_expr_to_decl(pt, file, *head).map_or_else(
                 || sig_expr_head_name(file, *head) == Some("repeatable"),
                 |decl| {
-                    crate::ptc_bridge::is_builtin_package_decl(pt.fcu, decl)
+                    crate::ptc_bridge::is_verification_or_builtin_package_decl(pt.fcu, decl)
                         && pt
                             .fcu
                             .decls
@@ -10369,7 +10374,8 @@ fn collect_sig_outcome_guarantees(
                         if let Some(slot) = sig_expr_root_param(file, ae, params) {
                             let inner = match &file.expr(ae).kind {
                                 OwnedExprKind::TakeRefCell { target, .. }
-                                | OwnedExprKind::TakeCell(target) => *target,
+                                | OwnedExprKind::TakeCell(target)
+                                | OwnedExprKind::TakeReach(target) => *target,
                                 _ => ae,
                             };
                             let is_bare_param = matches!(
@@ -10468,6 +10474,7 @@ fn sig_param_path_inner(
             }
             _ if inline_only => break,
             OwnedExprKind::TakeCell(base)
+            | OwnedExprKind::TakeReach(base)
             | OwnedExprKind::TakeRefCell { target: base, .. }
             | OwnedExprKind::Ref(base)
             | OwnedExprKind::Deref(base) => expr = *base,

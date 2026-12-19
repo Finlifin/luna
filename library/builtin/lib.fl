@@ -27,7 +27,6 @@ use protocols.{
     hash as hash_protocol,
     implicit_passing,
     iterator as iterator_impl,
-    memory as memory_protocol,
     native_resources,
     ops,
     patterns,
@@ -103,25 +102,6 @@ pub use iterator_impl.{
     successors,
     zip,
 }
-pub use resources.{nonescaping_args, repeatable}
-pub use memory_protocol.{
-    AsCell,
-    carried_view,
-    connect,
-    empty_effect,
-    empty_view,
-    kill,
-    modify,
-    move,
-    ptr_from_addr,
-    reach_static,
-    reach_subset,
-    read,
-    separated,
-    system,
-    union_view,
-    write,
-}
 pub use ops.{
     Add,
     AddAssign,
@@ -172,8 +152,6 @@ pub use primitives.{
     Continuation,
     Float,
     Integer,
-    MemoryEffect,
-    MemoryView,
     NoReturn,
     Symbol,
     Type,
@@ -958,25 +936,6 @@ pub mod prelude {
         StepIterator,
         Sum,
     }
-    pub use resources.{nonescaping_args, repeatable}
-    pub use memory_protocol.{
-        AsCell,
-        carried_view,
-        connect,
-        empty_effect,
-        empty_view,
-        kill,
-        modify,
-        move,
-        ptr_from_addr,
-        reach_static,
-        reach_subset,
-        read,
-        separated,
-        system,
-        union_view,
-        write,
-    }
     pub use numeric_bitvec.{BitIndexIter, BitVecUtil, RevBitIndexIter, SignedIntForWidth, SignedInteger, UnsignedIntForWidth, UnsignedInteger}
     pub use ops.{
         Add,
@@ -1028,8 +987,6 @@ pub mod prelude {
         Continuation,
         Float,
         Integer,
-        MemoryEffect,
-        MemoryView,
         NoReturn,
         Symbol,
         Type,

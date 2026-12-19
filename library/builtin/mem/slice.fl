@@ -16,16 +16,16 @@ use mem.raw.{
     swap as raw_swap,
 }
 use numeric.comparison.{Eq, Ord, Order}
-use primitives.{MemoryView as SpecMemoryView, Type, bool, usize, void}
+use primitives.{Type, bool, usize, void}
 use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
 use protocols.hash.{Hash, Hasher}
 use protocols.iterator.{Iterator, SliceIter, emit_item, slice_iter}
-use protocols.memory.{AsCell, kill, modify, ptr_from_addr, read, system, union_view, write}
 use protocols.ops.{Index, SpaceApply, VariadicCollector}
 use protocols.patterns.{ConcatPatternView, ListPatternView, StableConcatPatternView, StableListPatternView}
-use protocols.resources.{Clone, Copy, repeatable}
+use protocols.resources.{Clone, Copy}
 use types.tuple.Tuple;
+use verification.{MemoryView as SpecMemoryView, read, write}
 
 {-
     Immutable contiguous slice view Slice<T>.

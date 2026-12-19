@@ -1,0 +1,16 @@
+{-
+    Higher-order callable verification predicates.
+    In HO-DOSL, these lower uniformly onto `CallSpec` sub-contract checking
+    (`actual_spec ⊑ required_spec`) with zero runtime ABI or PTC impact.
+-}
+use bindings.bool;
+
+-- A verifier predicate on the value of a callable parameter (`CallSpec.mode ==
+-- Repeatable`). Every normal or error return must preserve its next invocation.
+-- This says nothing about escaping arguments or duplicating the environment.
+pub spec fn repeatable(f: F) -> bool where F;
+
+-- A separate value requirement on a callable parameter. No callback argument
+-- reachability may escape through a result, an error, the environment, or
+-- external storage.
+pub spec fn nonescaping_args(f: F) -> bool where F;

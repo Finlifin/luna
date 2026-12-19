@@ -44,7 +44,7 @@ pub struct LlvmType {
 derive Clone, Copy for LlvmType;
 
 impl AsCell for LlvmType {
-    spec fn as_cell(self) -> builtin.MemoryView = self.context;
+    spec fn as_cell(self) -> verification.MemoryView = self.context;
 }
 
 impl Context {
@@ -268,7 +268,7 @@ pub struct Global {
 derive Clone, Copy for Global;
 
 impl AsCell for Global {
-    spec fn as_cell(self) -> builtin.MemoryView = self.module;
+    spec fn as_cell(self) -> verification.MemoryView = self.module;
 }
 
 impl Module {
@@ -356,15 +356,15 @@ derive Clone, Copy for BasicBlock;
 derive Clone, Copy for Value;
 
 impl AsCell for Function {
-    spec fn as_cell(self) -> builtin.MemoryView = self.module;
+    spec fn as_cell(self) -> verification.MemoryView = self.module;
 }
 
 impl AsCell for BasicBlock {
-    spec fn as_cell(self) -> builtin.MemoryView = self.module;
+    spec fn as_cell(self) -> verification.MemoryView = self.module;
 }
 
 impl AsCell for Value {
-    spec fn as_cell(self) -> builtin.MemoryView = self.module;
+    spec fn as_cell(self) -> verification.MemoryView = self.module;
 }
 
 -- LLVMTypeKind values from llvm-c/Core.h.
@@ -838,7 +838,7 @@ pub struct StackSlot {
 derive Clone, Copy for StackSlot;
 
 impl AsCell for StackSlot {
-    spec fn as_cell(self) -> builtin.MemoryView = self.module;
+    spec fn as_cell(self) -> verification.MemoryView = self.module;
 }
 
 impl Function {

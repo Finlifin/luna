@@ -1,7 +1,7 @@
 use mem.raw.{drop_in_place, ptr_cast, read, unwrap_manually_drop, wrap_manually_drop}
-use primitives.{MemoryView, Type}
-use protocols.memory.{carried_view, spec_ptr_cast}
+use primitives.Type;
 use protocols.resources.{Clone, Copy}
+use verification.MemoryView;
 
 pub use primitives.ManuallyDropStorage;
 
@@ -55,7 +55,7 @@ impl Clone for ManuallyDrop<T> where T :- Clone {
 
 impl Clone for ManuallyDropStorage<T> where T :- Copy {
     spec fn clone_view(*self) -> MemoryView {
-        carried_view(self.*)
+        self.*'reach
     }
 
     fn clone(*self) -> Self {

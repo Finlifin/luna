@@ -56,6 +56,17 @@ pub(crate) fn is_builtin_package_decl(fcu: &fcu::Fcu, decl: DeclId) -> bool {
     fcu.pool.try_sym_str(pkg_sym) == Some("builtin")
 }
 
+/// Returns `true` iff `decl` is declared inside the canonical `verification` or `builtin` package.
+pub(crate) fn is_verification_or_builtin_package_decl(fcu: &fcu::Fcu, decl: DeclId) -> bool {
+    let Some(meta) = fcu.decls.meta(decl) else {
+        return false;
+    };
+    let Some(pkg_sym) = fcu.packages.package_name(meta.pkg) else {
+        return false;
+    };
+    matches!(fcu.pool.try_sym_str(pkg_sym), Some("verification" | "builtin"))
+}
+
 /// Strictly resolve a dotted module/package path (`a.b.c`) to its `DeclId` WITHOUT
 /// falling back to a bare tail-name lookup in prelude/current module.
 fn resolve_module_path_strict(

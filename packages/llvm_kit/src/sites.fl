@@ -12,7 +12,7 @@ pub struct CallSite {
 derive Clone, Copy for CallSite;
 
 impl AsCell for CallSite {
-    spec fn as_cell(self) -> builtin.MemoryView = self.instruction;
+    spec fn as_cell(self) -> verification.MemoryView = self.instruction;
 }
 
 impl CallSite {

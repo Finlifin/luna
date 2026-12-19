@@ -4,7 +4,7 @@ use mem.maybe_uninit.MaybeUninitStorage;
 use numeric.math_ext;
 use numeric.math_intrinsics;
 use primitives.{Type, bool, i32, isize, str, u128, u32, u8, usize, void}
-use protocols.memory.{empty_effect, ptr_from_addr, read as mem_read_eff, spec_ptr_cast, system as mem_system_eff, write as mem_write_eff}
+use verification.{read as mem_read_eff, system as mem_system_eff, write as mem_write_eff}
 use types.tuple.Tuple;
 
 {-

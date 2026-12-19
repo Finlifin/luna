@@ -45,8 +45,8 @@ impl Graph<N, E, .A = A, .allocator = alloc> where N, E, A :- Allocator, quote a
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and connect(value'cell, self)
                 and kill(self.vertices.buffer())
                 and kill(.heap)
@@ -72,8 +72,8 @@ impl Graph<N, E, .A = A, .allocator = alloc> where N, E, A :- Allocator, quote a
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and connect(value'cell, self)
                 and kill(self.vertices.buffer())
                 and kill(.heap)
@@ -122,8 +122,8 @@ impl Graph<N, E, .A = A, .allocator = alloc> where N, E, A :- Allocator, quote a
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and connect(value'cell, self)
                 and kill(self.edges.buffer())
                 and kill(self.adjacency(a, b))
@@ -138,8 +138,8 @@ impl Graph<N, E, .A = A, .allocator = alloc> where N, E, A :- Allocator, quote a
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and connect(value'cell, self)
                 and kill(self.edges.buffer())
                 and kill(self.adjacency(a, b))

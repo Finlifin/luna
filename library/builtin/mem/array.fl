@@ -8,12 +8,12 @@ use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
 use protocols.hash.{Hash, Hasher}
 use protocols.iterator.{IntoIterator, Iterator, emit_item}
-use protocols.memory.{empty_effect, kill, modify, read, system, write}
 use protocols.ops.{Index, VariadicCollector}
 use protocols.patterns.{ListPatternView, StableListPatternView}
-use protocols.resources.{Clone, Copy, Drop, repeatable}
+use protocols.resources.{Clone, Copy, Drop}
 use protocols.traits.Default;
 use types.tuple.Tuple;
+use verification.{read, write}
 
 pub use primitives.Array;
 

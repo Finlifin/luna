@@ -524,8 +524,8 @@ unsafe fn unescape_chunk_64(p: *u8, e: *u8, base: *u8, out_len_ref: *usize, unes
 where
     outcomes
         modify(base, out_len_ref, done_pos_ref, p, e)
-            and builtin.read(unesc_lut, .external)
-            and builtin.write(.external)
+            and verification.read(unesc_lut, .external)
+            and verification.write(.external)
             and connect(p, done_pos_ref)
             and system(),
 {
@@ -720,7 +720,7 @@ impl JsonRawReader {
     ^inline_always
     pub fn set_batch(*self, dst: ?NonNull<u8>, limit: usize)
     where
-        outcomes modify(self) and builtin.read(dst'cell, .heap) and builtin.write(.heap) and connect(dst'cell, self) and system(),
+        outcomes modify(self) and verification.read(dst'cell, .heap) and verification.write(.heap) and connect(dst'cell, self) and system(),
     {
         self.batch_dst.* = dst;
         self.batch_limit.* = limit;
@@ -765,7 +765,7 @@ impl JsonRawReader {
     ^inline_always
     pub fn set_position(*self, pos: *u8)
     where
-        outcomes modify(self, pos) and builtin.read(.heap) and builtin.write(.heap) and system(),
+        outcomes modify(self, pos) and verification.read(.heap) and verification.write(.heap) and system(),
     {
         let base = self.base.*;
         self.pos.* = unsafe { base.padding_add(pos.byte_diff(base)) }
@@ -1259,8 +1259,8 @@ impl JsonRawReader {
     where
         outcomes
             modify(self, out_start, out_len)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and connect(self.pos.*, out_start)
                 and connect(self.end.*, out_start)
                 and system(),
@@ -1290,8 +1290,8 @@ impl JsonRawReader {
     where
         outcomes
             modify(self, out_start, out_len)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and connect(self.pos.*, out_start)
                 and connect(self.end.*, out_start)
                 and system(),
@@ -1304,8 +1304,8 @@ impl JsonRawReader {
     where
         outcomes
             modify(self, out_start, out_len)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and connect(self.pos.*, out_start)
                 and connect(self.end.*, out_start)
                 and system(),

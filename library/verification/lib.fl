@@ -1,2 +1,55 @@
-{- Reserved package identity; advanced verification APIs are not implemented. -}
-pub mod prelude {}
+{-
+    Program verification and memory-specification primitives (HO-DOSL / OSL).
+    Second layer of the strictly acyclic sysroot DAG:
+      attrs <- verification <- builtin <- meta <- build <- std
+    `verification.prelude` is automatically imported into `builtin`, `meta`,
+    `build`, `std`, and user packages (never into `verification` itself).
+-}
+pub mod contracts;
+pub mod memory;
+
+pub use bindings.{MemoryEffect, MemoryView}
+pub use contracts.{nonescaping_args, repeatable}
+pub use memory.{
+    AsCell,
+    connect,
+    empty_effect,
+    empty_view,
+    kill,
+    modify,
+    move,
+    ptr_from_addr,
+    reach_static,
+    reach_subset,
+    read,
+    separated,
+    spec_ptr_cast,
+    sub_view,
+    system,
+    union_view,
+    write,
+}
+
+pub mod prelude {
+    pub use .bindings.{MemoryEffect, MemoryView}
+    pub use .contracts.{nonescaping_args, repeatable}
+    pub use .memory.{
+        AsCell,
+        connect,
+        empty_effect,
+        empty_view,
+        kill,
+        modify,
+        move,
+        ptr_from_addr,
+        reach_static,
+        reach_subset,
+        read,
+        separated,
+        spec_ptr_cast,
+        sub_view,
+        system,
+        union_view,
+        write,
+    }
+}

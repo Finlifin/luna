@@ -12,7 +12,7 @@ pub struct Entry {
 derive Clone, Copy for Entry;
 
 impl AsCell for Entry {
-    spec fn as_cell(self) -> builtin.MemoryView = builtin.union_view(self.name, self.bytes, self.exports);
+    spec fn as_cell(self) -> verification.MemoryView = verification.union_view(self.name, self.bytes, self.exports);
 }
 
 impl Entry {

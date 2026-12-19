@@ -230,12 +230,12 @@ where
         quote ta: lift *TA,
         requires separated(self, tx.reads.buffer()),
         outcomes
-            builtin.modify(self)
-                and builtin.modify(tx, TA.as(Allocator).alloc_state_view(ta))
-                and builtin.read(.heap)
-                and builtin.write(.heap)
-                and builtin.read(.external)
-                and builtin.write(.external)
+            verification.modify(self)
+                and verification.modify(tx, TA.as(Allocator).alloc_state_view(ta))
+                and verification.read(.heap)
+                and verification.write(.heap)
+                and verification.read(.external)
+                and verification.write(.external)
                 and kill(tx.reads.buffer())
                 and kill(.heap)
                 and kill(.external)
@@ -250,12 +250,12 @@ where
         requires TA :- Allocator,
         quote ta: lift *TA,
         outcomes
-            builtin.modify(self)
-                and builtin.modify(tx, TA.as(Allocator).alloc_state_view(ta))
-                and builtin.read(.heap)
-                and builtin.write(.heap)
-                and builtin.read(.external)
-                and builtin.write(.external)
+            verification.modify(self)
+                and verification.modify(tx, TA.as(Allocator).alloc_state_view(ta))
+                and verification.read(.heap)
+                and verification.write(.heap)
+                and verification.read(.external)
+                and verification.write(.external)
                 and kill(tx.writes.buffer())
                 and kill(.heap)
                 and kill(.external)
@@ -271,12 +271,12 @@ where
         quote ta: lift *TA,
         c: Type.vars.Closure,
         outcomes
-            builtin.modify(self)
-                and builtin.modify(tx, TA.as(Allocator).alloc_state_view(ta))
-                and builtin.read(.heap)
-                and builtin.write(.heap)
-                and builtin.read(.external)
-                and builtin.write(.external)
+            verification.modify(self)
+                and verification.modify(tx, TA.as(Allocator).alloc_state_view(ta))
+                and verification.read(.heap)
+                and verification.write(.heap)
+                and verification.read(.external)
+                and verification.write(.external)
                 and kill(tx.reads.buffer())
                 and kill(tx.writes.buffer())
                 and kill(.heap)
@@ -470,12 +470,12 @@ where
         requires VA :- Allocator + Sync,
         quote va: lift *VA,
         outcomes
-            builtin.modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.modify(tv)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
-                and builtin.read(.external)
-                and builtin.write(.external)
+            verification.modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and verification.modify(tv)
+                and verification.read(.heap)
+                and verification.write(.heap)
+                and verification.read(.external)
+                and verification.write(.external)
                 and kill(self.reads.buffer())
                 and kill(.heap)
                 and kill(.external)
@@ -530,12 +530,12 @@ where
         requires VA :- Allocator + Sync,
         quote va: lift *VA,
         outcomes
-            builtin.modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.modify(tv)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
-                and builtin.read(.external)
-                and builtin.write(.external)
+            verification.modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and verification.modify(tv)
+                and verification.read(.heap)
+                and verification.write(.heap)
+                and verification.read(.external)
+                and verification.write(.external)
                 and kill(self.writes.buffer())
                 and kill(.heap)
                 and kill(.external)
@@ -592,12 +592,12 @@ where
         quote va: lift *VA,
         c: Type.vars.Closure,
         outcomes
-            builtin.modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.modify(tv)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
-                and builtin.read(.external)
-                and builtin.write(.external)
+            verification.modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and verification.modify(tv)
+                and verification.read(.heap)
+                and verification.write(.heap)
+                and verification.read(.external)
+                and verification.write(.external)
                 and kill(self.reads.buffer())
                 and kill(self.writes.buffer())
                 and kill(.heap)
@@ -675,11 +675,11 @@ where
         c1: Type.vars.Closure,
         c2: Type.vars.Closure,
         outcomes
-            builtin.modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(.heap)
-                and builtin.write(.heap)
-                and builtin.read(.external)
-                and builtin.write(.external)
+            verification.modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and verification.read(.heap)
+                and verification.write(.heap)
+                and verification.read(.external)
+                and verification.write(.external)
                 and kill(self.reads.buffer())
                 and kill(self.writes.buffer())
                 and kill(.heap)
@@ -888,11 +888,11 @@ where
     c1: Type.vars.Closure,
     c2: Type.vars.Closure,
     outcomes
-        builtin.modify(tx, A.as(Allocator).alloc_state_view(alloc))
-            and builtin.read(.heap)
-            and builtin.write(.heap)
-            and builtin.read(.external)
-            and builtin.write(.external)
+        verification.modify(tx, A.as(Allocator).alloc_state_view(alloc))
+            and verification.read(.heap)
+            and verification.write(.heap)
+            and verification.read(.external)
+            and verification.write(.external)
             and kill(tx.reads.buffer())
             and kill(tx.writes.buffer())
             and kill(.heap)

@@ -174,8 +174,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(name, bounds'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(name, bounds'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.bucket_configs.buffer())
                 and kill(.heap)
                 and system(),
@@ -315,8 +315,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(name, labels'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(name, labels'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.counters.buffer())
                 and kill(.heap)
                 and system(),
@@ -329,8 +329,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(name, labels'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(name, labels'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.gauges.buffer())
                 and kill(.heap)
                 and system(),
@@ -343,8 +343,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(name, labels'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(name, labels'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.histograms.buffer())
                 and kill(.heap)
                 and system(),
@@ -357,8 +357,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(name'cell, labels'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(name'cell, labels'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.counters.buffer())
                 and kill(.heap)
                 and system(),
@@ -372,8 +372,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(name'cell, labels'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(name'cell, labels'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.gauges.buffer())
                 and kill(.heap)
                 and system(),
@@ -387,8 +387,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(name'cell, labels'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(name'cell, labels'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.histograms.buffer())
                 and kill(.heap)
                 and system(),
@@ -402,8 +402,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), ring'cell)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and kill(self.counters.buffer())
                 and kill(self.gauges.buffer())
                 and kill(self.histograms.buffer())

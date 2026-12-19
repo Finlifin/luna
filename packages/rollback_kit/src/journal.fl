@@ -30,8 +30,8 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and kill(self.marks.buffer())
                 and kill(.heap)
                 and system(),
@@ -43,8 +43,8 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and kill(self.marks.buffer())
                 and kill(.heap)
                 and system(),
@@ -56,8 +56,8 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and kill(self.entries.buffer())
                 and kill(.heap)
                 and system(),
@@ -72,8 +72,8 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), inverse'cell)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and connect(inverse'cell, self)
                 and kill(self.entries.buffer())
                 and kill(.heap)
@@ -88,8 +88,8 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), inverse'cell)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and connect(inverse'cell, self)
                 and kill(self.entries.buffer())
                 and kill(.heap)
@@ -102,8 +102,8 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and kill(self.marks.buffer())
                 and kill(self.entries.buffer())
                 and kill(.heap)
@@ -131,8 +131,8 @@ impl UndoLog<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc
         requires repeatable(undo),
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(.external)
-                and builtin.write(.external)
+                and verification.read(.external)
+                and verification.write(.external)
                 and kill(self.marks.buffer())
                 and kill(self.entries.buffer())
                 and kill(.external)

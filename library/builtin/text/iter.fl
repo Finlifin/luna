@@ -1,7 +1,6 @@
 use bindings.{str_byte, str_byte_length, str_slice, try_u64_to_usize}
-use primitives.{MemoryView, Type, bool, char, str, u64, u8, usize, void}
+use primitives.{Type, bool, char, str, u64, u8, usize, void}
 use protocols.iterator.{DoubleEndedIterator, ExactSizeIterator, FusedIterator, Iterator, StepIterator, emit_item}
-use protocols.memory.union_view;
 use protocols.resources.{Clone, Copy}
 use text.utf8.{decode_utf8_char, decode_utf8_char_back, is_ascii_whitespace_byte, is_unicode_whitespace}
 use types.tuple.Tuple;

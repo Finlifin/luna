@@ -38,49 +38,49 @@ where
 
     pub fn slab_str(*self) -> &self.string_slab.buffer() str
     where
-        outcomes builtin.read(self) and system(),
+        outcomes verification.read(self) and system(),
     {
         self.string_slab.as_str()
     }
 
     pub fn nodes_slice(*self) -> &self.nodes.buffer() Slice<TomlNode>
     where
-        outcomes builtin.read(self) and system(),
+        outcomes verification.read(self) and system(),
     {
         self.nodes.as_slice()
     }
 
     pub fn raw_bytes_slice(*self) -> &self.raw_bytes.buffer() Slice<u8>
     where
-        outcomes builtin.read(self) and system(),
+        outcomes verification.read(self) and system(),
     {
         self.raw_bytes.as_slice()
     }
 
     pub fn tables_slice(*self) -> &self.tables.buffer() Slice<TomlTableData>
     where
-        outcomes builtin.read(self) and system(),
+        outcomes verification.read(self) and system(),
     {
         self.tables.as_slice()
     }
 
     pub fn table_entries_slice(*self) -> &self.table_entries.buffer() Slice<TomlTableEntry>
     where
-        outcomes builtin.read(self) and system(),
+        outcomes verification.read(self) and system(),
     {
         self.table_entries.as_slice()
     }
 
     pub fn arrays_slice(*self) -> &self.arrays.buffer() Slice<TomlArrayData>
     where
-        outcomes builtin.read(self) and system(),
+        outcomes verification.read(self) and system(),
     {
         self.arrays.as_slice()
     }
 
     pub fn array_items_slice(*self) -> &self.array_items.buffer() Slice<TomlArrayItem>
     where
-        outcomes builtin.read(self) and system(),
+        outcomes verification.read(self) and system(),
     {
         self.array_items.as_slice()
     }
@@ -123,7 +123,7 @@ where
 
     pub fn root_id(*self) -> TomlNodeId
     where
-        outcomes builtin.read(self),
+        outcomes verification.read(self),
     {
         self.root.*
     }
@@ -134,8 +134,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and kill(self.nodes.buffer())
                 and kill(.heap)
                 and system(),
@@ -153,8 +153,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(text, .heap)
-                and builtin.write(.heap)
+                and verification.read(text, .heap)
+                and verification.write(.heap)
                 and kill(self.string_slab.buffer())
                 and kill(self.raw_bytes.buffer())
                 and kill(.heap)
@@ -172,8 +172,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(bytes'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(bytes'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.string_slab.buffer())
                 and kill(self.raw_bytes.buffer())
                 and kill(.heap)
@@ -189,8 +189,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and kill(self.nodes.buffer())
                 and kill(self.tables.buffer())
                 and kill(.heap)
@@ -206,8 +206,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and kill(self.nodes.buffer())
                 and kill(self.arrays.buffer())
                 and kill(.heap)
@@ -295,8 +295,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and kill(self.table_entries.buffer())
                 and kill(.heap)
                 and system(),
@@ -313,8 +313,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(key, .heap)
-                and builtin.write(.heap)
+                and verification.read(key, .heap)
+                and verification.write(.heap)
                 and kill(self.string_slab.buffer())
                 and kill(self.raw_bytes.buffer())
                 and kill(self.table_entries.buffer())
@@ -334,8 +334,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and kill(self.array_items.buffer())
                 and kill(.heap)
                 and system(),
@@ -514,8 +514,8 @@ where
         quote src_alloc: lift *SrcA,
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(override_doc, .heap)
-                and builtin.write(.heap)
+                and verification.read(override_doc, .heap)
+                and verification.write(.heap)
                 and kill(self.nodes.buffer())
                 and kill(self.string_slab.buffer())
                 and kill(self.raw_bytes.buffer())

@@ -355,10 +355,10 @@ where
         c: Type.vars.Closure,
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(name, read'cell)
+                and verification.read(name, read'cell)
                 and kill(self.files.buffer())
                 and kill(self.names.buffer())
-                and builtin.read(.heap)
+                and verification.read(.heap)
                 and write(.heap)
                 and kill(.heap)
                 and system(),

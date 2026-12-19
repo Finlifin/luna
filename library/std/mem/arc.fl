@@ -147,7 +147,7 @@ where
 {
     fn clone(*self) -> Self
     where
-        outcomes builtin.read(self) and builtin.read(.heap) and builtin.write(.heap) and kill(self.pointee()) and system(),
+        outcomes verification.read(self) and verification.read(.heap) and verification.write(.heap) and kill(self.pointee()) and system(),
     {
         let addr = self.raw_addr.*;
         if addr != 0usize {

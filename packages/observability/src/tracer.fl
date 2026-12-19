@@ -152,8 +152,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(name, target, fields'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(name, target, fields'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.spans.buffer())
                 and kill(self.active_stack.buffer())
                 and kill(.heap)
@@ -169,8 +169,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), bag'cell)
-                and builtin.read(name, target, .heap)
-                and builtin.write(.heap)
+                and verification.read(name, target, .heap)
+                and verification.write(.heap)
                 and connect(bag'cell, self)
                 and kill(self.spans.buffer())
                 and kill(self.active_stack.buffer())
@@ -186,8 +186,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(name'cell, target'cell, fields'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(name'cell, target'cell, fields'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.spans.buffer())
                 and kill(self.active_stack.buffer())
                 and kill(.heap)
@@ -203,8 +203,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), ring'cell)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and kill(self.spans.buffer())
                 and kill(self.active_stack.buffer())
                 and kill(.heap)
@@ -234,8 +234,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and kill(self.active_stack.buffer())
                 and kill(.heap)
                 and system(),
@@ -268,8 +268,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(field'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(field'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.spans.buffer())
                 and kill(.heap)
                 and system(),
@@ -282,8 +282,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(field'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(field'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.spans.buffer())
                 and kill(.heap)
                 and system(),
@@ -371,8 +371,8 @@ impl SpanToken {
         quote alloc: lift *A,
         outcomes
             modify(tracer, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(name, target, .heap)
-                and builtin.write(.heap)
+                and verification.read(name, target, .heap)
+                and verification.write(.heap)
                 and kill(tracer.active_stack.buffer())
                 and kill(tracer.spans.buffer())
                 and kill(.heap)
@@ -394,8 +394,8 @@ impl SpanToken {
         quote alloc: lift *A,
         outcomes
             modify(tracer, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and kill(tracer.active_stack.buffer())
                 and kill(.heap)
                 and system(),

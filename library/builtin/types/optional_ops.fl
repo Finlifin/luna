@@ -7,8 +7,7 @@ use control.{runtime_abort, runtime_panic}
 use mem.raw;
 use numeric.comparison.Eq;
 use primitives.{Type, bool, str}
-use protocols.memory.{carried_view, connect, kill, modify, read, system, write}
-use protocols.resources.{Clone, Copy, nonescaping_args}
+use protocols.resources.{Clone, Copy}
 use protocols.traits.Default;
 use types.tuple.Tuple;
 
@@ -19,15 +18,15 @@ pub trait OptionalOps where T {
     where
         c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(pred), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, pred'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system();
     fn is_none_or(self, pred: %c fn(T) -> bool) -> bool
     where
         c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(pred), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, pred'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system();
     fn contains(self, expected: T) -> bool
     where
@@ -39,34 +38,34 @@ pub trait OptionalOps where T {
     where
         requires T :- Default;
 
-    fn map(self, f: %c fn(T) -> U) -> &(carried_view(self), carried_view(f)) ?U
+    fn map(self, f: %c fn(T) -> U) -> &(self'reach, f'reach) ?U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system();
-    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> &(carried_view(self), carried_view(default_val), carried_view(f)) U
+    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> &(self'reach, default_val'reach, f'reach) U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(default_val), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, default_val'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system();
-    fn map_or_else(self, default_fn: %c1 fn() -> U, f: %c2 fn(T) -> U) -> &(carried_view(self), carried_view(default_fn), carried_view(f)) U
+    fn map_or_else(self, default_fn: %c1 fn() -> U, f: %c2 fn(T) -> U) -> &(self'reach, default_fn'reach, f'reach) U
     where
         U, c1: Type.vars.Closure, c2: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(default_fn), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, default_fn'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system();
 
-    fn and_then(self, f: %c fn(T) -> ?U) -> &(carried_view(self), carried_view(f)) ?U
+    fn and_then(self, f: %c fn(T) -> ?U) -> &(self'reach, f'reach) ?U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system();
     fn or_opt(self, fallback: ?T) -> ?T;
     fn or_else(self, fallback: %c fn() -> ?T) -> ?T where c: Type.vars.Closure;
@@ -77,13 +76,13 @@ pub trait OptionalOps where T {
     where c: Type.vars.Closure, requires nonescaping_args(observer);
 
     fn zip(self, other: ?U) -> ?Tuple<T, U> where U;
-    fn zip_with(self, other: ?U, combine: %c fn(T, U) -> V) -> &(carried_view(self), carried_view(other), carried_view(combine)) ?V
+    fn zip_with(self, other: ?U, combine: %c fn(T, U) -> V) -> &(self'reach, other'reach, combine'reach) ?V
     where
         U, V, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(other), carried_view(combine), .heap, .external)
-                and connect(carried_view(self), .external)
-                and connect(carried_view(other), .external)
+            modify(self'reach, other'reach, combine'reach, .heap, .external)
+                and connect(self'reach, .external)
+                and connect(other'reach, .external)
                 and system();
     fn unzip(self) -> Tuple<?A, ?B>
     where
@@ -114,7 +113,7 @@ pub trait OptionalOps where T {
                 and system();
     fn replace(*self, value: T) -> ?T
     where
-        outcomes modify(self, carried_view(value)) and read(.heap) and write(.heap) and kill(self.*'cell) and kill(.heap) and system();
+        outcomes modify(self, value'reach) and read(.heap) and write(.heap) and kill(self.*'cell) and kill(.heap) and system();
 
     fn ok_or(self, err: E) -> !E T where E;
     fn ok_or_else(self, err: %c fn() -> E) -> !E T where E, c: Type.vars.Closure;
@@ -123,7 +122,7 @@ pub trait OptionalOps where T {
         Inner,
         requires T == *Inner,
         requires Inner :- Copy;
-    fn cloned(self) -> &carried_view(self) ?Inner
+    fn cloned(self) -> &self'reach ?Inner
     where
         Inner,
         requires T == *Inner,
@@ -154,8 +153,8 @@ impl OptionalOps<T> for ?T where T {
     where
         c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(pred), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, pred'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system(),
     =
         self match {
@@ -167,8 +166,8 @@ impl OptionalOps<T> for ?T where T {
     where
         c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(pred), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, pred'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system(),
     =
         self match {
@@ -205,12 +204,12 @@ impl OptionalOps<T> for ?T where T {
             null => T.as(Default).default(),
         }
 
-    fn map(self, f: %c fn(T) -> U) -> &(carried_view(self), carried_view(f)) ?U
+    fn map(self, f: %c fn(T) -> U) -> &(self'reach, f'reach) ?U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system(),
     =
         self match {
@@ -218,12 +217,12 @@ impl OptionalOps<T> for ?T where T {
             null => null,
         }
 
-    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> &(carried_view(self), carried_view(default_val), carried_view(f)) U
+    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> &(self'reach, default_val'reach, f'reach) U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(default_val), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, default_val'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system(),
     =
         self match {
@@ -231,12 +230,12 @@ impl OptionalOps<T> for ?T where T {
             null => default_val,
         }
 
-    fn map_or_else(self, default_fn: %c1 fn() -> U, f: %c2 fn(T) -> U) -> &(carried_view(self), carried_view(default_fn), carried_view(f)) U
+    fn map_or_else(self, default_fn: %c1 fn() -> U, f: %c2 fn(T) -> U) -> &(self'reach, default_fn'reach, f'reach) U
     where
         U, c1: Type.vars.Closure, c2: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(default_fn), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, default_fn'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system(),
     {
         self match {
@@ -245,12 +244,12 @@ impl OptionalOps<T> for ?T where T {
         }
     }
 
-    fn and_then(self, f: %c fn(T) -> ?U) -> &(carried_view(self), carried_view(f)) ?U
+    fn and_then(self, f: %c fn(T) -> ?U) -> &(self'reach, f'reach) ?U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
+            modify(self'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
                 and system(),
     =
         self match {
@@ -313,13 +312,13 @@ impl OptionalOps<T> for ?T where T {
 
     {- Both inputs are ordinary, eagerly evaluated arguments. Only combination
        is conditional; an unmatched payload still has its normal cleanup. -}
-    fn zip_with(self, other: ?U, combine: %c fn(T, U) -> V) -> &(carried_view(self), carried_view(other), carried_view(combine)) ?V
+    fn zip_with(self, other: ?U, combine: %c fn(T, U) -> V) -> &(self'reach, other'reach, combine'reach) ?V
     where
         U, V, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(other), carried_view(combine), .heap, .external)
-                and connect(carried_view(self), .external)
-                and connect(carried_view(other), .external)
+            modify(self'reach, other'reach, combine'reach, .heap, .external)
+                and connect(self'reach, .external)
+                and connect(other'reach, .external)
                 and system(),
     {
         self match {
@@ -399,7 +398,7 @@ impl OptionalOps<T> for ?T where T {
 
     fn replace(*self, value: T) -> ?T
     where
-        outcomes modify(self, carried_view(value)) and read(.heap) and write(.heap) and kill(self.*'cell) and kill(.heap) and system(),
+        outcomes modify(self, value'reach) and read(.heap) and write(.heap) and kill(self.*'cell) and kill(.heap) and system(),
     {
         unsafe { raw.replace(self, value) }
     }
@@ -431,7 +430,7 @@ impl OptionalOps<T> for ?T where T {
         }
     }
 
-    fn cloned(self) -> &carried_view(self) ?Inner
+    fn cloned(self) -> &self'reach ?Inner
     where
         Inner,
         requires T == *Inner,

@@ -1,6 +1,5 @@
 use mem.raw;
-use primitives.{MemoryView, Type, bf16, f16}
-use protocols.memory.empty_view;
+use primitives.{Type, bf16, f16}
 use resources.{Clone, Copy}
 use types.tuple.Tuple;
 

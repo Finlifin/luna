@@ -496,8 +496,8 @@ unsafe fn emit_grow_sink(sink: *JsonRawSink, p_ref: **u8, p_end_ref: **u8, need:
 where
     outcomes
         modify(sink, p_ref, p_end_ref)
-            and builtin.read(.external)
-            and builtin.write(.external)
+            and verification.read(.external)
+            and verification.write(.external)
             and connect(sink, p_ref)
             and connect(sink, p_end_ref)
             and system(),
@@ -812,8 +812,8 @@ unsafe fn emit_num_array_fast(
 where
     outcomes
         modify(sink, p_ref, p_end_ref, ip_ref, ip_end)
-            and builtin.read(nodes_base, d100_lut, .heap)
-            and builtin.write(.heap)
+            and verification.read(nodes_base, d100_lut, .heap)
+            and verification.write(.heap)
             and connect(sink, p_ref)
             and connect(sink, p_end_ref)
             and system(),
@@ -900,8 +900,8 @@ unsafe fn emit_pair_array_fast(
 where
     outcomes
         modify(sink, p_ref, p_end_ref, ip_ref, ip_end)
-            and builtin.read(nodes_base, items_base, .heap)
-            and builtin.write(.heap)
+            and verification.read(nodes_base, items_base, .heap)
+            and verification.write(.heap)
             and connect(sink, p_ref)
             and connect(sink, p_end_ref)
             and system(),
@@ -979,8 +979,8 @@ unsafe fn emit_clean_long_str_dom(sink: *JsonRawSink, p_ref: **u8, p_end_ref: **
 where
     outcomes
         modify(sink, p_ref, p_end_ref, src)
-            and builtin.read(.heap)
-            and builtin.write(.heap)
+            and verification.read(.heap)
+            and verification.write(.heap)
             and connect(sink, p_ref)
             and connect(sink, p_end_ref)
             and system(),
@@ -1641,8 +1641,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and kill(self.nodes.buffer())
                 and kill(.heap)
                 and system(),
@@ -1657,8 +1657,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(text, .heap)
-                and builtin.write(.heap)
+                and verification.read(text, .heap)
+                and verification.write(.heap)
                 and kill(self.string_slab.buffer())
                 and kill(.heap)
                 and system(),
@@ -1674,8 +1674,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(items'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(items'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.array_items.buffer())
                 and kill(.heap)
                 and system(),
@@ -1696,8 +1696,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(entries'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(entries'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.object_entries.buffer())
                 and kill(.heap)
                 and system(),
@@ -3296,7 +3296,7 @@ fn parse_borrowed_string_sink(p_ref: **u8, input_base: *u8, end: *u8, sink: *Jso
 fn parse_number_slow_flat(p_in: *u8, end: *u8, out_tag: *u32, out_bits: *u64, out_p: **u8) -> u8
 where
     outcomes
-        modify(p_in, end, out_tag, out_bits, out_p) and builtin.read(.external) and builtin.write(.external) and connect(p_in, out_p) and system(),
+        modify(p_in, end, out_tag, out_bits, out_p) and verification.read(.external) and verification.write(.external) and connect(p_in, out_p) and system(),
 {
     let (is_float, bits, next_p) = unsafe { parse_json_number_dom(p_in, end) } match {
         ok! => ok,
@@ -3515,8 +3515,8 @@ where
     requires separated(heap_entries, entries_base),
     outcomes
         modify(sc, heap_entries, entries_base, entries_len_ref)
-            and builtin.read(.heap)
-            and builtin.write(.heap)
+            and verification.read(.heap)
+            and verification.write(.heap)
             and kill(heap_entries.buffer())
             and kill(.heap)
             and connect(heap_entries, sc)
@@ -3567,8 +3567,8 @@ where
     requires separated(heap_items, items_base),
     outcomes
         modify(sc, heap_items, items_base, items_len_ref)
-            and builtin.read(.heap)
-            and builtin.write(.heap)
+            and verification.read(.heap)
+            and verification.write(.heap)
             and kill(heap_items.buffer())
             and kill(.heap)
             and connect(heap_items, sc)
@@ -3615,8 +3615,8 @@ fn push_sc_entry_cold(sc: *DomScratch, heap_entries: *Vec<CompactEntry>, k_start
 where
     outcomes
         modify(sc, heap_entries)
-            and builtin.read(.heap)
-            and builtin.write(.heap)
+            and verification.read(.heap)
+            and verification.write(.heap)
             and kill(heap_entries.buffer())
             and kill(.heap)
             and connect(heap_entries, sc)
@@ -3641,8 +3641,8 @@ fn push_sc_item_slow(sc: *DomScratch, heap_items: *Vec<u32>, val_idx: u32) -> u8
 where
     outcomes
         modify(sc, heap_items)
-            and builtin.read(.heap)
-            and builtin.write(.heap)
+            and verification.read(.heap)
+            and verification.write(.heap)
             and kill(heap_items.buffer())
             and kill(.heap)
             and connect(heap_items, sc)
@@ -3767,7 +3767,7 @@ fn close_sc_obj_helper(
     out_count: *usize,
 ) -> u8
 where
-    outcomes modify(sc, entries_base, entries_len_ref, out_start, out_count) and builtin.read(.external) and builtin.write(.external) and system(),
+    outcomes modify(sc, entries_base, entries_len_ref, out_start, out_count) and verification.read(.external) and verification.write(.external) and system(),
 {
     let cnt = sc.entries_len.wrapping_sub(cur_start);
     let dst = entries_len_ref.*;
@@ -3798,7 +3798,7 @@ fn close_sc_arr_helper(
     out_count: *usize,
 ) -> u8
 where
-    outcomes modify(sc, items_base, items_len_ref, out_start, out_count) and builtin.read(.external) and builtin.write(.external) and system(),
+    outcomes modify(sc, items_base, items_len_ref, out_start, out_count) and verification.read(.external) and verification.write(.external) and system(),
 {
     let cnt = sc.items_len.wrapping_sub(cur_start);
     let dst = items_len_ref.*;
@@ -3927,8 +3927,8 @@ where
             out_empty,
             end,
         )
-            and builtin.read(.heap)
-            and builtin.write(.heap)
+            and verification.read(.heap)
+            and verification.write(.heap)
             and kill(heap_entries.buffer())
             and kill(heap_items.buffer())
             and kill(heap_frames.buffer())
@@ -4032,8 +4032,8 @@ where
             items_len_ref,
             out_val_idx,
         )
-            and builtin.read(.heap)
-            and builtin.write(.heap)
+            and verification.read(.heap)
+            and verification.write(.heap)
             and system(),
 {
     let nl = nodes_len_ref.*;
@@ -4166,7 +4166,7 @@ fn finish_num_arr_fast(
     arr_start_ptr: *u32,
 ) -> u8
 where
-    outcomes modify(cur, p_after, node_p, item_p, arr_start_ptr) and builtin.read(.external) and builtin.write(.external) and system(),
+    outcomes modify(cur, p_after, node_p, item_p, arr_start_ptr) and verification.read(.external) and verification.write(.external) and system(),
 {
     return DOM_ERR_OVERFLOW while unsafe { cur.nodes_end.*.byte_diff(node_p) } == 0usize;
     let arr_count = unsafe { item_p.byte_diff(arr_start_ptr) }.wrapping_shr(2u32);
@@ -4192,7 +4192,7 @@ fn parse_num_array_tail_cold(
     cur: *DomCursors,
 ) -> u8
 where
-    outcomes modify(cur, p_in, node_p_in, item_p_in, arr_start_ptr, arr_open_p) and builtin.read(.external) and builtin.write(.external) and system(),
+    outcomes modify(cur, p_in, node_p_in, item_p_in, arr_start_ptr, arr_open_p) and verification.read(.external) and verification.write(.external) and system(),
 {
     var p = p_in;
     var node_p = node_p_in;
@@ -4252,7 +4252,7 @@ where
 -- with `],[` continuation across arrays of numeric arrays (e.g., GeoJSON coordinate rings, matrices).
 fn parse_num_array_direct_fast(p_in: *u8, p_open_in: *u8, cur: *DomCursors, dst_p_ref: **u32, dst_end: *u32, allow_arr_cont: bool) -> u8
 where
-    outcomes modify(cur, dst_p_ref, p_in, p_open_in, dst_end) and builtin.read(.external) and builtin.write(.external) and system(),
+    outcomes modify(cur, dst_p_ref, p_in, p_open_in, dst_end) and verification.read(.external) and verification.write(.external) and system(),
 {
     var arr_start_idx = cur.items_len.*;
     var arr_start_ptr = unsafe { cur.items_base.*.padding_add(arr_start_idx.wrapping_shl(2u32)) }

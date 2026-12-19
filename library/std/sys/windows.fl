@@ -45,7 +45,7 @@ unsafe fn WriteFile(
     lpNumberOfBytesWritten: *u32,
     lpOverlapped: usize,
 ) -> i32
-where outcomes builtin.read(.external) and builtin.write(lpNumberOfBytesWritten) and system();
+where outcomes verification.read(.external) and verification.write(lpNumberOfBytesWritten) and system();
 
 ^attrs.abi(.system)
 unsafe fn ReadFile(
@@ -55,7 +55,7 @@ unsafe fn ReadFile(
     lpNumberOfBytesRead: *u32,
     lpOverlapped: usize,
 ) -> i32
-where outcomes builtin.write(.external) and builtin.write(lpNumberOfBytesRead) and system();
+where outcomes verification.write(.external) and verification.write(lpNumberOfBytesRead) and system();
 
 ^attrs.abi(.system)
 unsafe fn CreateFileA(
@@ -81,7 +81,7 @@ unsafe fn SetFilePointerEx(
     lpNewFilePointer: *i64,
     dwMoveMethod: u32,
 ) -> i32
-where outcomes builtin.write(lpNewFilePointer) and system();
+where outcomes verification.write(lpNewFilePointer) and system();
 
 ^attrs.abi(.system)
 unsafe fn SetEndOfFile(hFile: usize) -> i32;
@@ -127,15 +127,15 @@ unsafe fn Sleep(dwMilliseconds: u32);
 
 ^attrs.abi(.system)
 unsafe fn QueryPerformanceCounter(lpPerformanceCount: *i64) -> i32
-where outcomes builtin.write(lpPerformanceCount) and system();
+where outcomes verification.write(lpPerformanceCount) and system();
 
 ^attrs.abi(.system)
 unsafe fn QueryPerformanceFrequency(lpFrequency: *i64) -> i32
-where outcomes builtin.write(lpFrequency) and system();
+where outcomes verification.write(lpFrequency) and system();
 
 ^attrs.abi(.system)
 unsafe fn GetSystemTimeAsFileTime(lpSystemTimeAsFileTime: *u64)
-where outcomes builtin.write(lpSystemTimeAsFileTime) and system();
+where outcomes verification.write(lpSystemTimeAsFileTime) and system();
 
 ^attrs.abi(.system)
 unsafe fn GetCurrentDirectoryA(nBufferLength: u32, lpBuffer: usize) -> u32;
