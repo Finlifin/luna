@@ -3635,6 +3635,75 @@ fn elaborate_expr_guarded(
             let e = elab.body.emit_mem_ref_cell_view(t_e, r_e, ty, range);
             Ok((e, ty))
         }
+        OwnedExprKind::TakeReach(target) => {
+            elab.body.header.flags |= BodyFlags::HAS_SPEC_OPS;
+            let prev_spec = elab.modal.contains(UnitModalFlags::IN_SPEC);
+            elab.modal.insert(UnitModalFlags::IN_SPEC);
+            let res = elaborate_expr(exec, elab, file, *target, None);
+            if !prev_spec {
+                elab.modal.remove(UnitModalFlags::IN_SPEC);
+            }
+            let (t_e, _) = res?;
+            let ty = TypeRef::from_closed(TermId::MEMORY_VIEW);
+            let e = elab
+                .body
+                .emit_mem_spec_unary(MemSpecUnaryOp::ReachView, t_e, ty, range);
+            Ok((e, ty))
+        }
+        OwnedExprKind::TakeCallOutcomes(call) => {
+            elab.body.header.flags |= BodyFlags::HAS_SPEC_OPS;
+            let is_call = matches!(
+                file.expr(*call).kind,
+                OwnedExprKind::Application(..) | OwnedExprKind::ExtendedApplication(..)
+            );
+            if !is_call {
+                let diag = elab.emit_error(
+                    span,
+                    Some(2252),
+                    "`'call_outcomes` requires a call expression `f(args...)`",
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            let prev_spec = elab.modal.contains(UnitModalFlags::IN_SPEC);
+            elab.modal.insert(UnitModalFlags::IN_SPEC);
+            let res = elaborate_expr(exec, elab, file, *call, None);
+            if !prev_spec {
+                elab.modal.remove(UnitModalFlags::IN_SPEC);
+            }
+            let (c_e, _) = res?;
+            let ty = TypeRef::from_closed(TermId::MEMORY_EFFECT);
+            let e = elab
+                .body
+                .emit_mem_spec_unary(MemSpecUnaryOp::CallOutcomes, c_e, ty, range);
+            Ok((e, ty))
+        }
+        OwnedExprKind::TakeCallView(call) => {
+            elab.body.header.flags |= BodyFlags::HAS_SPEC_OPS;
+            let is_call = matches!(
+                file.expr(*call).kind,
+                OwnedExprKind::Application(..) | OwnedExprKind::ExtendedApplication(..)
+            );
+            if !is_call {
+                let diag = elab.emit_error(
+                    span,
+                    Some(2253),
+                    "`'call_view` requires a call expression `f(args...)`",
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            let prev_spec = elab.modal.contains(UnitModalFlags::IN_SPEC);
+            elab.modal.insert(UnitModalFlags::IN_SPEC);
+            let res = elaborate_expr(exec, elab, file, *call, None);
+            if !prev_spec {
+                elab.modal.remove(UnitModalFlags::IN_SPEC);
+            }
+            let (c_e, _) = res?;
+            let ty = TypeRef::from_closed(TermId::MEMORY_VIEW);
+            let e = elab
+                .body
+                .emit_mem_spec_unary(MemSpecUnaryOp::CallView, c_e, ty, range);
+            Ok((e, ty))
+        }
         OwnedExprKind::TakeTagName(inner) => {
             let (v_e, v_ty) = elaborate_expr(exec, elab, file, *inner, None)?;
             let str_ty = TypeRef::from_closed(TermId::STR);
@@ -14153,7 +14222,8 @@ fn elaborate_call_expr(
     // 3. Indirect / closure / function-value call.
     let (callee_e, callee_ty) = elaborate_expr(exec, elab, file, callee_id, None)?;
     let callee_base = elab.pool().callback_base(callee_ty.core);
-    let (callee_is_abi_variadic, callee_unwrapped_for_safety) = match elab.pool().view(callee_base) {
+    let (callee_is_abi_variadic, callee_unwrapped_for_safety) = match elab.pool().view(callee_base)
+    {
         TermData::AbiFunction {
             variadic, inner, ..
         } => (variadic, inner),
@@ -15713,8 +15783,10 @@ fn finish_decl_call_with_positionals(
         // For callable parameters (closures), prioritize waiting on the closure's INPUT
         // parameter types (`T` in `fn(T) -> U`) rather than its return type `U` (which the
         // closure itself produces!).
-        let check_terms: SmallVec<[TermId; 4]> =
-            match elab.pool().view(elab.pool().callback_base(pt_dep)) {
+        let check_terms: SmallVec<[TermId; 4]> = match elab
+            .pool()
+            .view(elab.pool().callback_base(pt_dep))
+        {
             TermData::ContextualClosure { signature, .. } | TermData::Closure { signature, .. } => {
                 let (fn_params, _) = extract_callable_sig(elab.pool(), signature);
                 if fn_params.is_empty() {
@@ -16483,8 +16555,9 @@ fn finish_decl_call_with_positionals(
                                 let target_inf = elab.inf.frozen(TypeRef::from_closed(target_ty));
                                 let prev_ct = elab.modal.contains(UnitModalFlags::IN_COMPTIME);
                                 elab.modal |= UnitModalFlags::IN_COMPTIME;
-                                let coll_m_opt =
-                                    find_trait_method_for_receiver(exec, elab, target_inf, coll_sym);
+                                let coll_m_opt = find_trait_method_for_receiver(
+                                    exec, elab, target_inf, coll_sym,
+                                );
                                 if !prev_ct {
                                     elab.modal.remove(UnitModalFlags::IN_COMPTIME);
                                 }
@@ -16630,8 +16703,9 @@ fn finish_decl_call_with_positionals(
                                 let target_inf = elab.inf.frozen(TypeRef::from_closed(target_ty));
                                 let prev_ct = elab.modal.contains(UnitModalFlags::IN_COMPTIME);
                                 elab.modal |= UnitModalFlags::IN_COMPTIME;
-                                let coll_m_opt =
-                                    find_trait_method_for_receiver(exec, elab, target_inf, coll_sym);
+                                let coll_m_opt = find_trait_method_for_receiver(
+                                    exec, elab, target_inf, coll_sym,
+                                );
                                 if !prev_ct {
                                     elab.modal.remove(UnitModalFlags::IN_COMPTIME);
                                 }

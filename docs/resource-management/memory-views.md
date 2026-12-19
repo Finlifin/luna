@@ -8,11 +8,13 @@
 
 ## 语法
 
-区域描述处于规格层，由两个基底原语、`AsCell` 协议以及 `spec fn` 统一构成：
+区域描述处于规格层，由统一后缀 take-view 原语、`AsCell` 协议以及 `spec fn` 统一构成：
 
 ~~~text
 cell_view -> expr'cell
 refcell_view -> expr'refcell ( '(' expr ')' )?
+reach_view -> expr'reach
+call_view -> application'call_view
 projection -> expr.id
 index_application -> expr[expr]
 dereference -> expr.*
@@ -20,36 +22,38 @@ read_footprint -> read(expr*)
 write_footprint -> write(expr*)
 ~~~
 
-- `place'cell`：取可寻址位置（变量、静态量、字段等）自身的单个存储槽位，类型为 `builtin.MemoryView`。纯右值临时表达式不可取 `'cell`。
-- `ptr'refcell` / `ptr'refcell(index)` / `ptr'refcell(begin..end)`：从原始指针出发，描述其所指分配中的单个或多个连续元素区域，类型为 `builtin.MemoryView`。`'refcell` 与 `'cell` 的核心差异在于 `'refcell` 可以描述不止一个元素。
+- `place'cell`：取可寻址位置（变量、静态量、字段等）自身的单个存储槽位，类型为 `verification.MemoryView`。纯右值临时表达式不可取 `'cell`。
+- `ptr'refcell` / `ptr'refcell(index)` / `ptr'refcell(begin..end)`：从原始指针出发，描述其所指分配中的单个或多个连续元素区域，类型为 `verification.MemoryView`。`'refcell` 与 `'cell` 的核心差异在于 `'refcell` 可以描述不止一个元素。
+- `value'reach`：投影值 `value` 携带的外部可达性依赖视图并集（不含 `value` 自身的存储槽位），类型为 `verification.MemoryView`。已证不含外部依赖的标量/纯值化简为 `empty_view()`；未知来源的不透明泛型、指针或回调保持抽象 `Reach(value)`，绝不静默当空集。
+- `f(a1, ...)'call_view`：在规格上下文中投影调用表达式 `f(a1, ...)` 返回值的外部可达性视图，类型为 `verification.MemoryView`。内部调用走正常调用类型检查，不执行运行时调用，也不消耗仿射实参。
 - 自定义容器通过 `spec fn` 暴露具名视图（例如 `header`、`buffer`、`at_view`、`sub_view`），并可按需实现 `AsCell` 协议决定该类型在规格上下文中的默认视图。
 
 ## 正式定义
 
 ### `AsCell` 协议与默认目标
 
-`builtin` 定义 `AsCell` 协议，将“某类型作为内存效果操作数或可达性限定时默认指向哪一块区域”的选择权交给类型本身：
+`verification`（由默认 `verification.prelude` 导出）定义 `AsCell` 协议，将“某类型作为内存效果操作数或可达性限定时默认指向哪一块区域”的选择权交给类型本身：
 
 ~~~flurry
 pub trait AsCell {
-    spec fn as_cell(self) -> builtin.MemoryView;
+    spec fn as_cell(self) -> verification.MemoryView;
 }
 
-impl AsCell for builtin.MemoryView {
-    spec fn as_cell(self) -> builtin.MemoryView = self
+impl AsCell for verification.MemoryView {
+    spec fn as_cell(self) -> verification.MemoryView = self
 }
 
 impl AsCell for *T where T {
-    spec fn as_cell(self) -> builtin.MemoryView = self'refcell
+    spec fn as_cell(self) -> verification.MemoryView = self'refcell
 }
 
 impl AsCell for Slice<T> where T {
-    spec fn as_cell(self) -> builtin.MemoryView = self.data'refcell(0..self.len)
+    spec fn as_cell(self) -> verification.MemoryView = self.data'refcell(0..self.len)
 }
 ~~~
 
 - `spec fn` 属于规格层，不产生 runtime 执行，也不受仿射资源消耗限制。
-- 在明确目标类型为 `builtin.MemoryView` 的规格上下文中（例如 `read(e)`、`write(e)`、`&e T`），编译器按[接收者适配与隐式转换](../type/receiver-adaptation.md#ascell-目标引导适配)执行单步最浅层 `AsCell` 适配。
+- 在明确目标类型为 `verification.MemoryView` 的规格上下文中（例如 `read(e)`、`write(e)`、`&e T`），编译器按[接收者适配与隐式转换](../type/receiver-adaptation.md#ascell-目标引导适配)执行单步最浅层 `AsCell` 适配。
 - **未实现 `AsCell` 的类型不默认退化为 `'cell`**，必须显式写作 `e'cell` 或调用具名 `spec fn` 视图。
   - 例如 `static counter: u32` 的类型 `u32` 未实现 `AsCell`，不能写 `write(counter)`，必须显式写 `write(counter'cell)`。
   - `static global_ptr: *i32` 的类型 `*i32` 实现了 `AsCell`，因此 `write(global_ptr)` 指写入目标 `i32`（`global_ptr'refcell`）；若要修改该静态指针变量槽位本身，必须显式写 `write(global_ptr'cell)`。
@@ -67,7 +71,8 @@ impl AsCell for Slice<T> where T {
    - $\pi$（`Path` / `Interval`）：该 $(\rho, g)$ 内的字段/变体布局路径或元素区间 `[a..b)`，其中的动态索引取建立时刻的符号快照值。
    - 在具体基底上，身份是**外延的**：只要覆盖同一块 $(\rho, g, \pi)$，不论通过哪个别名指针或辅助 `spec fn` 构造，均表示同一区域。
 2. **抽象符号视图（Abstract View）**：跨过私有字段封装或泛型 trait 边界时，视图停止展开，保持为带快照的符号项 $\text{ViewTerm}(\text{spec\_fn},\ \text{recv}@\sigma_0,\ \text{args}@\sigma_0)$（如 `vec.buffer()`、`map.node_value(key)`），其 `⊆`、`⊥` 与包含层级由接口公开的 `lemma` 或编译该类型时验证导出的关系摘要提供。
-   - 粗粒度来源根（`.constant`、`.heap`、`.local`、`.global`、`.tls`、`.external`）是各自来源分类上的顶元上界。
+   - 粗粒度来源根（`.constant`、`.global`、`.immortal`、`.heap`、`.local`、`.tls`、`.external`）是各自来源分类上的顶元上界，其中 `.constant ⊆ .immortal` 且 `.global ⊆ .immortal`（`.immortal` 表示独立于当前栈帧、程序生命期存活的根上界；禁止使用关键字 `.static`）。
+   - 验证器以统一的多项式时间关系闭包求解 `sub_view(a, b)`（$a \subseteq b$，自反、传递、并集与根格闭包）与 `separated(a, b)`（$a \perp b$，对称、空视图律及向下单调律 $a \subseteq a' \land b \subseteq b' \land a' \perp b' \Rightarrow a \perp b$）。
 
 每个视图身份还携带**基数标记**与**源码出处**：
 - **Singleton vs Summary**：`Singleton` 表示确定对应运行时恰好一个具体实例，允许强更新与精确所有权转移；`Summary` 表示可能汇总多个动态实例（如循环历史分配或全元素集合），写入只能弱更新（合并依赖）。
@@ -198,13 +203,15 @@ C 的 `restrict` 是另一种访问约束承诺，不能从两个普通指针或
 ~~~text
 ViewIdentity =
   Grounded(instance_id, gen_id, path_or_interval)
+  | Reach(value)
   | Symbolic(spec_fn, receiver_at_snapshot, args_at_snapshot)
+  | CallView(call_site)
   | Union(ViewIdentity*) | Empty | RootTop(root_kind)
 
 ViewRecord = (ViewIdentity, cardinality: Singleton | Summary, provenance)
 ~~~
 
-1. 在规格上下文目标类型为 `builtin.MemoryView` 时，执行单步最浅层 `AsCell` 适配，拒绝缺少 `AsCell` 实现且未显式标注 `'cell` 的表达式。
+1. 在规格上下文目标类型为 `verification.MemoryView` 时，执行单步最浅层 `AsCell` 适配，拒绝缺少 `AsCell` 实现且未显式标注 `'cell` 的表达式。
 2. 按可见性/封装边界决定将 `spec fn` 展开为具体基底，还是保留为抽象符号视图。
 3. 在正确的入口或出口快照中固定相关实例身份、世代和符号索引值，避免后续重新绑定；不把内容事实揉入身份。
 4. 用外延身份区分、布局路径、区间关系及已交付 `lemma` 证明包含或分离。

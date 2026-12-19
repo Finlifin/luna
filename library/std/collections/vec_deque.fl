@@ -614,7 +614,7 @@ impl ListPatternView for VecDequeSlice<T> where T :- Copy {
     assoc Rest: Type = VecDequeSlice<T>;
 
     spec fn rest_view(*self) -> MemoryView {
-        union_view(carried_view(self.first_part.*), carried_view(self.second_part.*))
+        union_view(self.first_part.*'reach, self.second_part.*'reach)
     }
 
     fn list_pattern_view_get_len(*self) -> usize = self.len();

@@ -2304,6 +2304,16 @@ impl BodyIrBuilder {
         self.push_expr(RawOp::MEM_SEPARATED, pack2(left.0, right.0), ty, span)
     }
 
+    pub fn emit_mem_sub_view(
+        &mut self,
+        left: ExprId,
+        right: ExprId,
+        ty: TypeRef,
+        span: SourceRange,
+    ) -> ExprId {
+        self.push_expr(RawOp::MEM_SUB_VIEW, pack2(left.0, right.0), ty, span)
+    }
+
     pub fn emit_assert_reachability(
         &mut self,
         value: ExprId,
@@ -3569,6 +3579,9 @@ impl BodyIrBuilder {
                 }
                 ExprView::MemSeparated(l, r) => {
                     self.emit_mem_separated(map_expr(l), map_expr(r), ty, span);
+                }
+                ExprView::MemSubView(l, r) => {
+                    self.emit_mem_sub_view(map_expr(l), map_expr(r), ty, span);
                 }
                 ExprView::AssertReachability { value, targets } => {
                     let ts: Vec<ExprId> = targets.iter().map(map_expr).collect();

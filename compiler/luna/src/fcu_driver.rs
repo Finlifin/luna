@@ -53,12 +53,10 @@ use crate::package_cache::parallel_map_ordered;
 use crate::packages::{SourcePackage, discover_sources_excluding, sysroot_package_may_depend_on};
 use crate::pkg::manifest::{ResolveOptions, resolve_graph_for_input};
 
-/// Layered sysroot package order matching `frontend::sysroot_package_may_depend_on`:
-/// `{builtin, meta, attrs}` core SCC -> `build` -> `std` -> `verification`.
+/// Layered sysroot package order matching `packages::sysroot_package_may_depend_on`:
+/// `attrs` <- `verification` <- `builtin` <- `meta` <- `build` <- `std`.
 const CANONICAL_SYSROOT_ORDER: [&str; 6] =
-    ["builtin", "meta", "attrs", "build", "std", "verification"];
-
-const CORE_SCC_NAMES: [&str; 3] = ["builtin", "meta", "attrs"];
+    ["attrs", "verification", "builtin", "meta", "build", "std"];
 
 /// Exact telemetry, phase timings, `.flimg` cache stats, and memory report returned by
 /// [`check_path_fcu`].
@@ -6037,7 +6035,6 @@ fn compute_package_merkle_keys(
         .map(|(i, p)| (p.resolution_id, i))
         .collect();
 
-    // Joint input hash for `{builtin, meta, attrs}` core SCC so mutual dependencies stay acyclic.
     let mut sorted_features = target.features.clone();
     sorted_features.sort_by(|a, b| a.0.cmp(&b.0));
     let hash_target_features = |h: &mut Sha256| {
@@ -6047,29 +6044,11 @@ fn compute_package_merkle_keys(
             h.update(&[u8::from(*v)]);
         }
     };
-    let mut scc_hasher = Sha256::new();
-    scc_hasher.update(b"flurry-fcu-core-scc-v4:");
-    hash_build_context(&mut scc_hasher, target, build_ctx, None, lang_items_digest);
-    hash_target_features(&mut scc_hasher);
-    for (idx, pkg) in graph.packages.iter().enumerate() {
-        if CORE_SCC_NAMES.contains(&pkg.name.as_str()) {
-            hash_len_prefixed_bytes(&mut scc_hasher, pkg.name.as_bytes());
-            scc_hasher.update(&pkg.identity.to_le_bytes());
-            if let Some(version) = graph.versions.get(&pkg.name) {
-                scc_hasher.update(&[1u8]);
-                hash_len_prefixed_bytes(&mut scc_hasher, version.as_bytes());
-            } else {
-                scc_hasher.update(&[0u8]);
-            }
-            hash_pkg_files(&mut scc_hasher, &sources[idx]);
-        }
-    }
-    let core_scc_digest = scc_hasher.finalize();
 
     for idx in 0..n {
         let pkg = &graph.packages[idx];
         let mut h = Sha256::new();
-        h.update(b"flurry-fcu-pkg-merkle-v5:");
+        h.update(b"flurry-fcu-pkg-merkle-v6:");
         hash_build_context(
             &mut h,
             target,
@@ -6087,36 +6066,32 @@ fn compute_package_merkle_keys(
             h.update(&[0u8]);
         }
 
-        if CORE_SCC_NAMES.contains(&pkg.name.as_str()) {
-            h.update(&core_scc_digest);
-        } else {
-            hash_pkg_files(&mut h, &sources[idx]);
-            let mut dep_entries: Vec<(&str, [u8; 32])> = Vec::new();
-            for e in graph
-                .dependencies
-                .iter()
-                .filter(|e| e.requester == pkg.resolution_id)
-            {
-                let Some(&prov_idx) = res_id_to_idx.get(&e.provider) else {
-                    return Err(format!(
-                        "internal error: package '{}' depends on unknown provider id {}",
-                        pkg.name, e.provider
-                    ));
-                };
-                if prov_idx >= idx {
-                    return Err(format!(
-                        "internal error: non-topological dependency edge from '{}' (idx {}) to '{}' (idx {})",
-                        pkg.name, idx, graph.packages[prov_idx].name, prov_idx
-                    ));
-                }
-                dep_entries.push((e.alias.as_str(), keys[prov_idx]));
+        hash_pkg_files(&mut h, &sources[idx]);
+        let mut dep_entries: Vec<(&str, [u8; 32])> = Vec::new();
+        for e in graph
+            .dependencies
+            .iter()
+            .filter(|e| e.requester == pkg.resolution_id)
+        {
+            let Some(&prov_idx) = res_id_to_idx.get(&e.provider) else {
+                return Err(format!(
+                    "internal error: package '{}' depends on unknown provider id {}",
+                    pkg.name, e.provider
+                ));
+            };
+            if prov_idx >= idx {
+                return Err(format!(
+                    "internal error: non-topological dependency edge from '{}' (idx {}) to '{}' (idx {})",
+                    pkg.name, idx, graph.packages[prov_idx].name, prov_idx
+                ));
             }
-            dep_entries.sort_by_key(|(alias, _)| *alias);
-            h.update(&(dep_entries.len() as u32).to_le_bytes());
-            for (alias, dep_key) in dep_entries {
-                hash_len_prefixed_bytes(&mut h, alias.as_bytes());
-                h.update(&dep_key);
-            }
+            dep_entries.push((e.alias.as_str(), keys[prov_idx]));
+        }
+        dep_entries.sort_by_key(|(alias, _)| *alias);
+        h.update(&(dep_entries.len() as u32).to_le_bytes());
+        for (alias, dep_key) in dep_entries {
+            hash_len_prefixed_bytes(&mut h, alias.as_bytes());
+            h.update(&dep_key);
         }
         keys[idx] = h.finalize();
     }

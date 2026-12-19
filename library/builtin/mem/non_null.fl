@@ -1,12 +1,12 @@
 use mem.raw.{ptr_add, ptr_addr, ptr_offset, ptr_sub, raw_ptr, raw_read, raw_write}
 use numeric.comparison.{Eq, Ord, Order}
-use primitives.{MemoryView, Type, bool, isize, usize}
+use primitives.{Type, bool, isize, usize}
 use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
 use protocols.hash.{Hash, Hasher}
-use protocols.memory.{AsCell, ptr_from_addr}
 use protocols.patterns.OptionCase;
 use protocols.resources.{Clone, Copy}
+use verification.MemoryView;
 
 {-
     Non-null typed pointer wrapper. Stored as an integer address so

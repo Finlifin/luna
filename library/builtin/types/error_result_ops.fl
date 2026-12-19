@@ -6,8 +6,7 @@
 use control.{runtime_abort, runtime_panic}
 use numeric.comparison.Eq;
 use primitives.{NoReturn, Type, bool, str}
-use protocols.memory.{carried_view, connect, modify, system}
-use protocols.resources.{Clone, Copy, nonescaping_args}
+use protocols.resources.{Clone, Copy}
 use protocols.traits.Default;
 
 pub trait ErrorResultOps where T, E {
@@ -17,16 +16,18 @@ pub trait ErrorResultOps where T, E {
     where
         c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(pred), .heap, .external)
-                and connect(carried_view(self), .external)
-                and system();
+            self match {
+                value! => pred(value)'call_outcomes,
+                error _ => empty_effect(),
+            };
     fn is_err_and(self, pred: %c fn(E) -> bool) -> bool
     where
         c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(pred), .heap, .external)
-                and connect(carried_view(self), .external)
-                and system();
+            self match {
+                _! => empty_effect(),
+                error failure => pred(failure)'call_outcomes,
+            };
     fn contains(self, expected: T) -> bool
     where
         requires T :- Eq;
@@ -38,60 +39,111 @@ pub trait ErrorResultOps where T, E {
     fn err(self) -> ?E;
 
     fn unwrap_or(self, fallback: T) -> T;
-    fn unwrap_or_else(self, fallback: %c fn(E) -> T) -> T
+    fn unwrap_or_else(
+        self,
+        fallback: %c fn(E) -> T,
+    ) -> &(self match {
+        value! => value'reach,
+        error failure => fallback(failure)'call_view,
+    }) T
     where
         c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(fallback), .heap, .external)
-                and connect(carried_view(self), .external)
-                and system();
+            self match {
+                _! => empty_effect(),
+                error failure => fallback(failure)'call_outcomes,
+            };
     fn unwrap_or_default(self) -> T
     where
         requires T :- Default;
 
-    fn map(self, f: %c fn(T) -> U) -> &(carried_view(self), carried_view(f)) !E U
+    fn map(
+        self,
+        f: %c fn(T) -> U,
+    ) -> &(self match {
+        value! => f(value)'call_view,
+        error failure => failure'reach,
+    }) !E U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
-                and system();
-    fn map_err(self, f: %c fn(E) -> F) -> !F T
+            self match {
+                value! => f(value)'call_outcomes,
+                error _ => empty_effect(),
+            };
+    fn map_err(
+        self,
+        f: %c fn(E) -> F,
+    ) -> &(self match {
+        value! => value'reach,
+        error failure => f(failure)'call_view,
+    }) !F T
     where
         F, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
-                and system();
-    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> &(carried_view(self), carried_view(default_val), carried_view(f)) U
+            self match {
+                _! => empty_effect(),
+                error failure => f(failure)'call_outcomes,
+            };
+    fn map_or(
+        self,
+        default_val: U,
+        f: %c fn(T) -> U,
+    ) -> &(self match {
+        value! => f(value)'call_view,
+        error _ => default_val'reach,
+    }) U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(default_val), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
-                and system();
-    fn map_or_else(self, fallback: %c1 fn(E) -> U, f: %c2 fn(T) -> U) -> &(carried_view(self), carried_view(fallback), carried_view(f)) U
+            self match {
+                value! => f(value)'call_outcomes,
+                error _ => empty_effect(),
+            };
+    fn map_or_else(
+        self,
+        fallback: %c1 fn(E) -> U,
+        f: %c2 fn(T) -> U,
+    ) -> &(self match {
+        value! => f(value)'call_view,
+        error failure => fallback(failure)'call_view,
+    }) U
     where
         U, c1: Type.vars.Closure, c2: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(fallback), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
-                and system();
+            self match {
+                value! => f(value)'call_outcomes,
+                error failure => fallback(failure)'call_outcomes,
+            };
 
-    fn and_then(self, f: %c fn(T) -> !E U) -> &(carried_view(self), carried_view(f)) !E U
+    fn and_then(
+        self,
+        f: %c fn(T) -> !E U,
+    ) -> &(self match {
+        value! => f(value)'call_view,
+        error failure => failure'reach,
+    }) !E U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
-                and system();
-    fn or_else(self, f: %c fn(E) -> !F T) -> !F T
+            self match {
+                value! => f(value)'call_outcomes,
+                error _ => empty_effect(),
+            };
+    fn or_else(
+        self,
+        f: %c fn(E) -> !F T,
+    ) -> &(self match {
+        value! => value'reach,
+        error failure => f(failure)'call_view,
+    }) !F T
     where
         F, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
-                and system();
+            self match {
+                _! => empty_effect(),
+                error failure => f(failure)'call_outcomes,
+            };
     fn inspect(self, observer: %c fn(*T)) -> !E T
     where c: Type.vars.Closure, requires nonescaping_args(observer);
     fn inspect_err(self, observer: %c fn(*E)) -> !E T
@@ -147,9 +199,10 @@ impl ErrorResultOps<T, E> for !E T where T, E {
     where
         c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(pred), .heap, .external)
-                and connect(carried_view(self), .external)
-                and system(),
+            self match {
+                value! => pred(value)'call_outcomes,
+                error _ => empty_effect(),
+            },
     =
         self match {
             value! => pred(value),
@@ -160,9 +213,10 @@ impl ErrorResultOps<T, E> for !E T where T, E {
     where
         c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(pred), .heap, .external)
-                and connect(carried_view(self), .external)
-                and system(),
+            self match {
+                _! => empty_effect(),
+                error failure => pred(failure)'call_outcomes,
+            },
     =
         self match {
             _! => false,
@@ -203,13 +257,20 @@ impl ErrorResultOps<T, E> for !E T where T, E {
             error _ => fallback,
         }
 
-    fn unwrap_or_else(self, fallback: %c fn(E) -> T) -> T
+    fn unwrap_or_else(
+        self,
+        fallback: %c fn(E) -> T,
+    ) -> &(self match {
+        value! => value'reach,
+        error failure => fallback(failure)'call_view,
+    }) T
     where
         c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(fallback), .heap, .external)
-                and connect(carried_view(self), .external)
-                and system(),
+            self match {
+                _! => empty_effect(),
+                error failure => fallback(failure)'call_outcomes,
+            },
     =
         self match {
             value! => value,
@@ -248,52 +309,82 @@ impl ErrorResultOps<T, E> for !E T where T, E {
                 },
         }
 
-    fn map(self, f: %c fn(T) -> U) -> &(carried_view(self), carried_view(f)) !E U
+    fn map(
+        self,
+        f: %c fn(T) -> U,
+    ) -> &(self match {
+        value! => f(value)'call_view,
+        error failure => failure'reach,
+    }) !E U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
-                and system(),
+            self match {
+                value! => f(value)'call_outcomes,
+                error _ => empty_effect(),
+            },
     =
         self match {
             value! => f(value),
             error failure => error failure,
         }
 
-    fn map_err(self, f: %c fn(E) -> F) -> !F T
+    fn map_err(
+        self,
+        f: %c fn(E) -> F,
+    ) -> &(self match {
+        value! => value'reach,
+        error failure => f(failure)'call_view,
+    }) !F T
     where
         F, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
-                and system(),
+            self match {
+                _! => empty_effect(),
+                error failure => f(failure)'call_outcomes,
+            },
     =
         self match {
             value! => value,
             error failure => error f(failure),
         }
 
-    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> &(carried_view(self), carried_view(default_val), carried_view(f)) U
+    fn map_or(
+        self,
+        default_val: U,
+        f: %c fn(T) -> U,
+    ) -> &(self match {
+        value! => f(value)'call_view,
+        error _ => default_val'reach,
+    }) U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(default_val), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
-                and system(),
+            self match {
+                value! => f(value)'call_outcomes,
+                error _ => empty_effect(),
+            },
     =
         self match {
             value! => f(value),
             error _ => default_val,
         }
 
-    fn map_or_else(self, fallback: %c1 fn(E) -> U, f: %c2 fn(T) -> U) -> &(carried_view(self), carried_view(fallback), carried_view(f)) U
+    fn map_or_else(
+        self,
+        fallback: %c1 fn(E) -> U,
+        f: %c2 fn(T) -> U,
+    ) -> &(self match {
+        value! => f(value)'call_view,
+        error failure => fallback(failure)'call_view,
+    }) U
     where
         U, c1: Type.vars.Closure, c2: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(fallback), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
-                and system(),
+            self match {
+                value! => f(value)'call_outcomes,
+                error failure => fallback(failure)'call_outcomes,
+            },
     {
         self match {
             value! => f(value),
@@ -301,26 +392,40 @@ impl ErrorResultOps<T, E> for !E T where T, E {
         }
     }
 
-    fn and_then(self, f: %c fn(T) -> !E U) -> &(carried_view(self), carried_view(f)) !E U
+    fn and_then(
+        self,
+        f: %c fn(T) -> !E U,
+    ) -> &(self match {
+        value! => f(value)'call_view,
+        error failure => failure'reach,
+    }) !E U
     where
         U, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
-                and system(),
+            self match {
+                value! => f(value)'call_outcomes,
+                error _ => empty_effect(),
+            },
     =
         self match {
             value! => f(value),
             error failure => error failure,
         }
 
-    fn or_else(self, f: %c fn(E) -> !F T) -> !F T
+    fn or_else(
+        self,
+        f: %c fn(E) -> !F T,
+    ) -> &(self match {
+        value! => value'reach,
+        error failure => f(failure)'call_view,
+    }) !F T
     where
         F, c: Type.vars.Closure,
         outcomes
-            modify(carried_view(self), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
-                and system(),
+            self match {
+                _! => empty_effect(),
+                error failure => f(failure)'call_outcomes,
+            },
     =
         self match {
             value! => value,

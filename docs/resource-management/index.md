@@ -123,4 +123,4 @@ view 指向字符缓冲区，不依赖 intermediate 的局部槽位。owner 在�
 5. 在函数边界交付效果上界、结果关系和各出口保证。
 6. 用已成立的保证约束优化与降码。
 
-safe 的全部检查位于 normalized IR；verified 检查位于 instantiated IR。类型、布局和实现选择为程序检查提供输入；而逐语句的内存状态、效果与证明义务不交给 PTC。
+safe 的全部检查位于 normalized IR（基于 HO-DOSL：统一 `MemoryView` 格代数、离散能力格 `CapFact`、高阶 `CallSpec` 投影与两张图 $G_R / G_D$，核心规格原语由 `verification` 内置包提供）；verified 检查位于 instantiated IR（OSL + 分数权限）。类型、布局和实现选择为程序检查提供输入；而逐语句的内存状态、效果与证明义务不交给 PTC。

@@ -33,7 +33,7 @@ use crate::hir_repr::{
 
 /// The six builtin packages exempt from orphan rules for builtin types (`AGENTS.md` §3).
 pub const BUILTIN_IMPL_EXEMPT_PACKAGES: [&str; 6] =
-    ["builtin", "meta", "build", "attrs", "std", "verification"];
+    ["attrs", "verification", "builtin", "meta", "build", "std"];
 
 /// Returns `true` iff `name` is one of the six builtin packages.
 #[inline]
@@ -1495,10 +1495,18 @@ pub(crate) fn register_protocol_if_match(
         ("meta", "ComptimeIntoIterator", DeclKind::Trait) => {
             fcu.protocols.comptime_into_iterator_trait = Some(decl)
         }
-        ("builtin", "union_view", DeclKind::Function) => fcu.protocols.union_view = Some(decl),
-        ("builtin", "empty_view", DeclKind::Function) => fcu.protocols.empty_view = Some(decl),
-        ("builtin", "carried_view", DeclKind::Function) => fcu.protocols.carried_view = Some(decl),
-        ("builtin", "AsCell", DeclKind::Trait) => fcu.protocols.as_cell_trait = Some(decl),
+        ("verification", "carried_view", DeclKind::Function) => {
+            fcu.protocols.carried_view = Some(decl)
+        }
+        ("verification" | "builtin", "union_view", DeclKind::Function) => {
+            fcu.protocols.union_view = Some(decl)
+        }
+        ("verification" | "builtin", "empty_view", DeclKind::Function) => {
+            fcu.protocols.empty_view = Some(decl)
+        }
+        ("verification" | "builtin", "AsCell", DeclKind::Trait) => {
+            fcu.protocols.as_cell_trait = Some(decl)
+        }
         ("builtin", "Copy", DeclKind::Trait) => fcu.protocols.copy_trait = Some(decl),
         ("builtin", "Clone", DeclKind::Trait) => fcu.protocols.clone_trait = Some(decl),
         ("builtin", "Drop", DeclKind::Trait) => fcu.protocols.drop_trait = Some(decl),

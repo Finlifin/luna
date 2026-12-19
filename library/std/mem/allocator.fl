@@ -1,5 +1,4 @@
 use builtin.fmt.Debug;
-use builtin.{read, write}
 use mem.layout.Layout;
 use mem.slab;
 use sys;

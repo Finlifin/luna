@@ -402,6 +402,13 @@ fn write_term(
                     out.push_str(" and ");
                 }
                 out.push_str("nonescaping_args(itself)");
+                first = false;
+            }
+            if (guarantees & semantic_pool::callback_guarantee::RETURNS_ONLY) != 0 {
+                if !first {
+                    out.push_str(" and ");
+                }
+                out.push_str("returns_only(itself)");
             }
             out.push_str(" } (");
             write_term(fcu, clause_scope, base, depth + 1, out);

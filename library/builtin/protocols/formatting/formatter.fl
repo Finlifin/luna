@@ -6,7 +6,7 @@ use protocols.formatting.display.Display;
 use protocols.formatting.options.{FormatOptions, count_str_chars, default_format_options, write_char_repeat, write_char_utf8}
 use protocols.formatting.writer.ByteWriter;
 use protocols.iterator.{Iterator, StepIterator}
-use protocols.resources.{Clone, Copy, nonescaping_args}
+use protocols.resources.{Clone, Copy}
 use types.tuple.Tuple;
 
 {-

@@ -243,7 +243,8 @@ impl Projection {
                     Self::InteriorPath(combined)
                 }
                 Self::Path(a) => {
-                    let combined: std::sync::Arc<[u32]> = a.iter().chain(b.iter()).copied().collect();
+                    let combined: std::sync::Arc<[u32]> =
+                        a.iter().chain(b.iter()).copied().collect();
                     Self::InteriorPath(combined)
                 }
                 _ => Self::Interior,
@@ -355,7 +356,11 @@ impl Projection {
         } else {
             Self::Field(field)
         };
-        Some((tag & !(Self::PATH | Self::DEREF_PATH | Self::INTERIOR_PATH), slot, projection))
+        Some((
+            tag & !(Self::PATH | Self::DEREF_PATH | Self::INTERIOR_PATH),
+            slot,
+            projection,
+        ))
     }
 }
 

@@ -179,6 +179,7 @@ impl CalleeContractView {
                         | SignatureGuarantee::WriteRegion(_)
                         | SignatureGuarantee::ReadEnv(_)
                         | SignatureGuarantee::WriteEnv(_)
+                        | SignatureGuarantee::CallOutcomesParam(..)
                 )
             });
         let mut footprint = Vec::new();
@@ -1565,9 +1566,7 @@ fn default_needs_drop_rec(fcu: &Fcu, ty: TermId, env: Option<&BoundEnv<'_>>, dep
             // Any opaque/unelaborated non-Copy nominal defaults to requiring cleanup tracking.
             true
         }
-        TermData::RefinedCallback { base, .. } => {
-            default_needs_drop_rec(fcu, base, env, depth + 1)
-        }
+        TermData::RefinedCallback { base, .. } => default_needs_drop_rec(fcu, base, env, depth + 1),
         TermData::Closure { environment, .. } => environment
             .iter()
             .any(|&e| default_needs_drop_rec(fcu, e, env, depth + 1)),
@@ -1702,9 +1701,7 @@ pub(crate) fn cleanup_summary_types(pt: &PerThread<'_>, root: TermId) -> Option<
             TermData::Record(fields) => fields.into_iter().for_each(|(_, ty)| add(ty)),
             TermData::Optional(inner)
             | TermData::RefinedCallback { base: inner, .. }
-            | TermData::ContextualClosure { context: inner, .. } => {
-                add(inner)
-            }
+            | TermData::ContextualClosure { context: inner, .. } => add(inner),
             TermData::ErrorResult { result, errors } => {
                 add(result);
                 errors.into_iter().for_each(add);

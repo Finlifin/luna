@@ -9,7 +9,6 @@ use mem.raw.checked_add_usize;
 use mem.slice.Slice;
 use numeric.comparison.{Eq, Ord, Order}
 use primitives.{
-    MemoryView,
     Type as IterationType,
     bf16,
     bool,
@@ -30,8 +29,7 @@ use primitives.{
     usize as IterationIndex,
     void as IterationUnit,
 }
-use protocols.memory.{carried_view, connect, empty_view, modify, system, union_view}
-use protocols.resources.{Clone, Copy, repeatable, nonescaping_args}
+use protocols.resources.{Clone, Copy}
 use protocols.traits.Default;
 use types.tuple.Tuple;
 
@@ -405,9 +403,9 @@ pub trait Iterator {
         A, E, c: IterationType.vars.Closure,
         requires repeatable(f),
         outcomes
-            modify(carried_view(self), carried_view(initial), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
-                and connect(carried_view(initial), .external)
+            modify(self'reach, initial'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
+                and connect(initial'reach, .external)
                 and system(),
     {
         var accumulator = initial;
@@ -498,9 +496,9 @@ pub trait Iterator {
         A, c: IterationType.vars.Closure,
         requires repeatable(f),
         outcomes
-            modify(carried_view(self), carried_view(initial), carried_view(f), .heap, .external)
-                and connect(carried_view(self), .external)
-                and connect(carried_view(initial), .external)
+            modify(self'reach, initial'reach, f'reach, .heap, .external)
+                and connect(self'reach, .external)
+                and connect(initial'reach, .external)
                 and system(),
     {
         var accumulator = initial;
@@ -970,7 +968,7 @@ impl IntoIterator for ?T where T {
     assoc Iter: IterationType = OnceIter<T>;
 
     spec fn iter_view(self) -> MemoryView {
-        carried_view(self)
+        self'reach
     }
 
     fn into_iter(self) -> OnceIter<T> {
@@ -987,7 +985,7 @@ where
     assoc Iter: IterationType = OnceIter<T>;
 
     spec fn iter_view(self) -> MemoryView {
-        carried_view(self)
+        self'reach
     }
 
     fn into_iter(self) -> OnceIter<T> {
@@ -1175,7 +1173,7 @@ impl Iterator for OnceIter<T> where T {
 
 impl StepIterator for OnceIter<T> where T {
     spec fn item_view(*self) -> MemoryView {
-        carried_view(self.item.*)
+        self.item.*'reach
     }
 
     fn next(*self) -> ?T {
@@ -1391,7 +1389,7 @@ impl Iterator for RepeatNIter<T> where T :- Clone {
 impl StepIterator for RepeatNIter<T> where T :- Clone {
     spec fn item_view(*self) -> MemoryView {
         union_view(
-            carried_view(self.value.*),
+            self.value.*'reach,
             self.value match {
                 value? => T.as(Clone).clone_view(value),
                 null => empty_view(),
@@ -1475,7 +1473,7 @@ impl Iterator for SuccessorsIter<T, c> where T, c: IterationType.vars.Closure {
 
 impl StepIterator for SuccessorsIter<T, c> where T, c: IterationType.vars.Closure {
     spec fn item_view(*self) -> MemoryView {
-        carried_view(self.next_item.*)
+        self.next_item.*'reach
     }
 
     fn next(*self) -> ?T {
@@ -2573,7 +2571,7 @@ where
         }
     }
 
-    pub fn peek_copy(*self) -> &(I.as(StepIterator).item_view(self.iter), carried_view(self.peeked.*)) ?T
+    pub fn peek_copy(*self) -> &(I.as(StepIterator).item_view(self.iter), self.peeked.*'reach) ?T
     where
         requires T :- Copy,
     {
@@ -2586,7 +2584,7 @@ where
         item
     }
 
-    pub fn next_if(*self, pred: %c pure fn(*T) -> bool) -> &(I.as(StepIterator).item_view(self.iter), carried_view(self.peeked.*)) ?T
+    pub fn next_if(*self, pred: %c pure fn(*T) -> bool) -> &(I.as(StepIterator).item_view(self.iter), self.peeked.*'reach) ?T
     where c: IterationType.vars.Closure, requires nonescaping_args(pred)
     {
         let cur = unsafe { raw.replace(self.peeked, null) }
@@ -2640,7 +2638,7 @@ where
     requires I.Item == T,
 {
     spec fn item_view(*self) -> MemoryView {
-        union_view(I.as(StepIterator).item_view(self.iter), carried_view(self.peeked.*))
+        union_view(I.as(StepIterator).item_view(self.iter), self.peeked.*'reach)
     }
 
     fn next(*self) -> ?T {

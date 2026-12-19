@@ -869,6 +869,56 @@ where
 }
 
 #[test]
+fn formats_ho_dosl_take_views_and_immortal_root() {
+    let src = "\
+pub spec fn reach_subset(value: T, bound: U) -> bool where T, U {
+    sub_view(value'reach, bound'reach)
+}
+
+pub spec fn reach_static(value: T) -> bool where T {
+    sub_view(value'reach, .immortal)
+}
+
+pub fn apply(f: %c fn(T) -> U, x: T) -> &f(x)'call_view U
+where
+    T,
+    U,
+    c: Type.vars.Closure,
+    outcomes f(x)'call_outcomes,
+{
+    f(x)
+}
+
+pub fn opt_map(opt: ?T, f: %c fn(T) -> U) -> &(opt match { value? => f(value)'call_view, null => empty_view() }) ?U
+where
+    T,
+    U,
+    c: Type.vars.Closure,
+    outcomes
+        opt match {
+            value? => f(value)'call_outcomes,
+            null => empty_effect(),
+        },
+{
+    null
+}
+";
+    let once = fmt_ok(src);
+    let twice = fmt_ok(&once);
+    assert_eq!(
+        once, twice,
+        "HO-DOSL formatting must be idempotent:\n{once}"
+    );
+    assert!(once.contains("value'reach"), "{once}");
+    assert!(once.contains("bound'reach"), "{once}");
+    assert!(once.contains(".immortal"), "{once}");
+    assert!(once.contains("f(x)'call_view"), "{once}");
+    assert!(once.contains("f(x)'call_outcomes"), "{once}");
+    assert!(once.contains("f(value)'call_view"), "{once}");
+    assert!(once.contains("f(value)'call_outcomes"), "{once}");
+}
+
+#[test]
 fn formats_async_effect_handler_arms_without_angle_brackets() {
     let src = "\
 async effect timeout_alarm(ns: u64) -> bool;

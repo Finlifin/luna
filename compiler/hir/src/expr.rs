@@ -262,6 +262,12 @@ pub enum ExprKind<'hir> {
         target: &'hir Expr<'hir>,
         range: Option<&'hir Expr<'hir>>,
     },
+    /// External reachability view carried by a value `value'reach`.
+    TakeReach(&'hir Expr<'hir>),
+    /// Projected memory effects of a specification-context call `f(a1, ...)'call_outcomes`.
+    TakeCallOutcomes(&'hir Expr<'hir>),
+    /// Projected return reachability view of a specification-context call `f(a1, ...)'call_view`.
+    TakeCallView(&'hir Expr<'hir>),
     TakeBitVec(&'hir Expr<'hir>),
     TakeTagName(&'hir Expr<'hir>),
     TakeAttribute(&'hir Expr<'hir>),

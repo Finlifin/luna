@@ -62,7 +62,7 @@ pub(crate) fn discover_sources_excluding(
 }
 
 /// Enforce the strictly acyclic layered sysroot dependency DAG:
-/// `attrs` <- `builtin` <- `meta` <- `build` <- `std` <- `verification`.
+/// `attrs` <- `verification` <- `builtin` <- `meta` <- `build` <- `std`.
 ///
 /// Each sysroot package may only depend on strictly lower layers, eliminating
 /// the historical `{builtin, meta, attrs}` circular SCC. Non-sysroot
@@ -73,13 +73,13 @@ pub(crate) fn sysroot_package_may_depend_on(requester_name: &str, provider_name:
     }
     match requester_name {
         "attrs" => false,
-        "builtin" => matches!(provider_name, "attrs"),
-        "meta" => matches!(provider_name, "attrs" | "builtin"),
-        "build" => matches!(provider_name, "attrs" | "builtin" | "meta"),
-        "std" => matches!(provider_name, "attrs" | "builtin" | "meta" | "build"),
-        "verification" => matches!(
+        "verification" => matches!(provider_name, "attrs"),
+        "builtin" => matches!(provider_name, "attrs" | "verification"),
+        "meta" => matches!(provider_name, "attrs" | "verification" | "builtin"),
+        "build" => matches!(provider_name, "attrs" | "verification" | "builtin" | "meta"),
+        "std" => matches!(
             provider_name,
-            "attrs" | "builtin" | "meta" | "build" | "std"
+            "attrs" | "verification" | "builtin" | "meta" | "build"
         ),
         _ => true,
     }
@@ -91,7 +91,7 @@ mod tests {
 
     #[test]
     fn sysroot_dag_is_strictly_acyclic_layered_topology() {
-        let layers = ["attrs", "builtin", "meta", "build", "std", "verification"];
+        let layers = ["attrs", "verification", "builtin", "meta", "build", "std"];
         for (req_idx, req) in layers.iter().enumerate() {
             for (prov_idx, prov) in layers.iter().enumerate() {
                 assert_eq!(

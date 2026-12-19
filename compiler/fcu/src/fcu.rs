@@ -342,11 +342,7 @@ pub fn min_ge_matching_mask(lo: u128, mask: u128, val: u128, width: u32) -> Opti
         }
         free_zero_above.trailing_zeros()
     };
-    let low_mask = if pivot == 0 {
-        0
-    } else {
-        (1u128 << pivot) - 1
-    };
+    let low_mask = if pivot == 0 { 0 } else { (1u128 << pivot) - 1 };
     let high_mask = wmask & !low_mask & !(1u128 << pivot);
     Some((lo & high_mask) | (1u128 << pivot) | (val & low_mask))
 }
@@ -527,7 +523,8 @@ impl PatternEnumLayout {
         let cube_covered = |prefix_mask: u128, prefix_val: u128, rem_bits: u32| -> (u128, u128) {
             let mut acc = (0u128, 0u128);
             for v in &self.variants {
-                let (d_hi, d_lo) = v.covered_count_in_cube(width, prefix_mask, prefix_val, rem_bits);
+                let (d_hi, d_lo) =
+                    v.covered_count_in_cube(width, prefix_mask, prefix_val, rem_bits);
                 acc = add_u129(acc, d_hi, d_lo);
             }
             acc
@@ -685,6 +682,11 @@ pub struct Fcu {
     pub param_refinements: parking_lot::RwLock<
         rustc_hash::FxHashMap<(semantic_pool::DeclId, usize), (semantic_pool::FileId, u32)>,
     >,
+    /// Refined callable field contract bits `(struct_decl, field_index) -> bits`:
+    /// bit 0 (`1`): `repeatable(itself)`, bit 1 (`2`): `nonescaping_args(itself)`,
+    /// bit 2 (`4`): `sub_view(itself'reach, .immortal)`.
+    pub field_call_contracts:
+        parking_lot::RwLock<rustc_hash::FxHashMap<(semantic_pool::DeclId, u32), u8>>,
     /// Native libraries requested at comptime (e.g. via `meta.bindings.link_library` / `StaticLink`).
     pub link_libs: parking_lot::RwLock<Vec<String>>,
 
@@ -764,6 +766,7 @@ impl Fcu {
             refinements: RefinementPool::new(),
             pattern_enums: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
             param_refinements: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
+            field_call_contracts: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
             link_libs: parking_lot::RwLock::new(Vec::new()),
             units: UnitTable::new(),
             wait_graph: Mutex::new(WaitGraph::new()),
@@ -1123,11 +1126,9 @@ impl Fcu {
             },
             "is_sized" => match view {
                 TermData::Primitive(Primitive::Str) | TermData::TraitObject { .. } => false,
-                TermData::Nominal { decl, .. } => self
-                    .decls
-                    .nominals
-                    .get(decl.0)
-                    .is_none_or(|nh| nh.is_sized),
+                TermData::Nominal { decl, .. } => {
+                    self.decls.nominals.get(decl.0).is_none_or(|nh| nh.is_sized)
+                }
                 _ => true,
             },
             _ => return None,
@@ -1410,13 +1411,11 @@ impl Fcu {
                         continue;
                     }
                     let raw_fty = TermId(chunk[1]);
-                    if let Some(mut inner) = self
-                        .structural_pattern_enum_niche_in_env(child_binding(raw_fty), depth + 1)
+                    if let Some(mut inner) =
+                        self.structural_pattern_enum_niche_in_env(child_binding(raw_fty), depth + 1)
                     {
                         inner.field_path.insert(0, fi as u32);
-                        inner
-                            .field_types
-                            .insert(0, resolve_concrete_field(raw_fty));
+                        inner.field_types.insert(0, resolve_concrete_field(raw_fty));
                         return Some(inner);
                     }
                 }
@@ -1439,7 +1438,10 @@ impl Fcu {
         if env_binding_is_symbolic(&self.pool, target, 0) {
             return false;
         }
-        if self.structural_pattern_enum_niche_in_env(target, 0).is_some() {
+        if self
+            .structural_pattern_enum_niche_in_env(target, 0)
+            .is_some()
+        {
             return true;
         }
         let Some(opt_tr) = self.protocols.option_case_trait else {
@@ -1938,10 +1940,11 @@ impl Fcu {
                             EnvBinding::InEnv(raw_subj, &subst_slice),
                         );
                         let pred_name = self.pool.sym_str(pred_sym);
-                        let pred_ok = match self.eval_builtin_type_predicate(pred_name, subj_b.term()) {
-                            Some(actual) => actual == want,
-                            None => false,
-                        };
+                        let pred_ok =
+                            match self.eval_builtin_type_predicate(pred_name, subj_b.term()) {
+                                Some(actual) => actual == want,
+                                None => false,
+                            };
                         if !pred_ok {
                             constraints_ok = false;
                             break;

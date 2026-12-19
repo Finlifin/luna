@@ -1,5 +1,5 @@
 use bindings.{str_byte_comptime, str_byte_length, str_byte_length_comptime, str_slice, str_slice_comptime}
-use primitives.{MemoryView, Type, bool, str, u64}
+use primitives.{Type, bool, str, u64}
 use text.bytes.TextBytes;
 
 {-

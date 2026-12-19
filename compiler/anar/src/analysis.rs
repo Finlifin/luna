@@ -2182,6 +2182,18 @@ impl WorkspaceAnalyzer {
                 ),
                 ("cell", "Storage cell memory view ('cell)"),
                 ("refcell", "Referenced storage cell memory view ('refcell)"),
+                (
+                    "reach",
+                    "Carried external reachability memory view ('reach)",
+                ),
+                (
+                    "call_outcomes",
+                    "Projected memory effects of a spec call ('call_outcomes)",
+                ),
+                (
+                    "call_view",
+                    "Projected return reachability view of a spec call ('call_view)",
+                ),
                 ("unfold", "Unfold verification predicate view ('unfold)"),
                 ("fold", "Fold verification predicate view ('fold)"),
             ]

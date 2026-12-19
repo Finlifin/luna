@@ -706,8 +706,8 @@ where
     T,
     outcomes
         modify(slot, value'cell)
-            and builtin.read(.heap)
-            and builtin.write(.heap)
+            and verification.read(.heap)
+            and verification.write(.heap)
             and connect(value'cell, slot)
             and kill(slot.value.*)
             and kill(.heap)
@@ -722,7 +722,7 @@ pub fn take_decode_slot(slot: *DecodeSlot<T>) -> !DeserializeErr T
 where
     T: Type,
     requires T :- JsonDecode,
-    outcomes modify(slot) and builtin.read(.heap) and builtin.write(.heap) and kill(slot.value.*) and kill(.heap) and system(),
+    outcomes modify(slot) and verification.read(.heap) and verification.write(.heap) and kill(slot.value.*) and kill(.heap) and system(),
 {
     return T.default_when_missing() while not slot.present.*;
     slot.present.* = false;
@@ -1078,7 +1078,7 @@ derive Clone, Copy, Eq for EnumHeaderRaw;
 
 pub fn reader_restore_pos(reader: *JsonRawReader, pos: ?NonNull<u8>)
 where
-    outcomes modify(reader, pos'cell) and builtin.read(.heap) and builtin.write(.heap) and connect(pos'cell, reader) and system(),
+    outcomes modify(reader, pos'cell) and verification.read(.heap) and verification.write(.heap) and connect(pos'cell, reader) and system(),
 {
     pos match {
         nn? => reader.set_position(unsafe { nn.as_ptr() }),

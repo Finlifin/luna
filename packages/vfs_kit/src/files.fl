@@ -115,7 +115,7 @@ impl Vfs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(path, bytes'cell, .heap)
+                and verification.read(path, bytes'cell, .heap)
                 and write(.heap)
                 and kill(self.overlay.buffer())
                 and kill(.heap)
@@ -131,7 +131,7 @@ impl Vfs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(path, bytes'cell, .heap)
+                and verification.read(path, bytes'cell, .heap)
                 and write(.heap)
                 and kill(self.overlay.buffer())
                 and kill(.heap)
@@ -151,7 +151,7 @@ impl Vfs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(path, text, .heap)
+                and verification.read(path, text, .heap)
                 and write(.heap)
                 and kill(self.overlay.buffer())
                 and kill(.heap)
@@ -167,7 +167,7 @@ impl Vfs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(path, .heap)
+                and verification.read(path, .heap)
                 and write(.heap)
                 and kill(self.overlay.buffer())
                 and kill(.heap)
@@ -182,7 +182,7 @@ impl Vfs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(path, .heap)
+                and verification.read(path, .heap)
                 and write(.heap)
                 and kill(self.overlay.buffer())
                 and kill(.heap)

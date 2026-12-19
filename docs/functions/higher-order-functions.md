@@ -149,6 +149,19 @@ where
 
 `nonescaping_args(f)` 蕴含 `returns_only(f)`，反向不成立。两者都不承诺 `repeatable(f)`。例如，返回传入指针的闭包可用于上面的 `relay`，把指针写进捕获槽位的闭包则不能。具名回调按接口契约检查，包括它声明的所有 `connect` 来源。
 
+在 HO-DOSL 中，`repeatable`、`returns_only`、`nonescaping_args`（位于 `verification` 内置包，默认 prelude 自动导出）以及带 `refines { ... }` 的精化回调字段均统一归约到可调用实体的验证摘要 **`CallSpec { mode, nonescaping_args, returns_only, req, outcomes, ret_view }`** 与子契约检验 `actual_spec ⊑ required_spec`（对运行时 ABI 与 PTC 零影响）。高阶函数可在签名中通过后缀 take-view **`f(a1, ...)'call_outcomes`** 与 **`f(a1, ...)'call_view`** 多态转发回调的实际效果与返回可达性：
+
+```flurry
+pub fn apply(f: %c fn(T) -> U, value: T) -> &f(value)'call_view U
+where T, U, c: Type.vars.Closure,
+    outcomes f(value)'call_outcomes
+{
+    f(value)
+}
+```
+
+内部调用 `f(value)` 接受完全正常的调用类型检查，但在规格上下文中不执行运行时调用、不消耗仿射实参。调用点按实参闭包的真实 `CallSpec` 实例化：纯闭包保持纯度与空视图，借用/读写闭包精确传递对应效果与返回依赖，不透明回调保守回退以保证健全性。
+
 设计接口时要分别交代：
 
 | 行为 | 需要保留的关系 |

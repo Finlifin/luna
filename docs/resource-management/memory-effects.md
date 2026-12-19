@@ -17,7 +17,7 @@ requires_clause -> requires (':' id)? expr
 ensures_clause -> ensures (':' id)? expr
 ~~~
 
-原子内存效果与组合效果统一通过 **`spec fn`** 表达，而非 `predicate`。区域参数类型为 `builtin.MemoryView`，调用处经由[接收者适配](../type/receiver-adaptation.md#ascell-目标引导适配)中的 `AsCell` 规则自动规约，无需再借助 `quote id: lift Any` 特判。
+原子内存效果与组合效果统一通过 **`spec fn`** 表达，而非 `predicate`。区域参数类型为 `verification.MemoryView`，调用处经由[接收者适配](../type/receiver-adaptation.md#ascell-目标引导适配)中的 `AsCell` 规则自动规约，无需再借助 `quote id: lift Any` 特判。高阶回调的内存效果通过统一后缀 take-view `f(a1, ...)'call_outcomes` 投影为 `verification.MemoryEffect`（内部调用走正常调用类型检查，不执行且不消耗仿射实参）。
 
 为提供精确的诊断定位，`case`、`requires`、`ensures`、`asserts`、`assumes`、`invariant`、`decreases` 等验证与契约关键字均支持附加 `:label`（例如 `case:need_realloc`、`requires:in_bounds`、`ensures:preserved`）。
 
@@ -33,7 +33,7 @@ where requires:access p.ghost.mutability == .writable and p.ghost.alignment >= 4
 }
 ~~~
 
-首批原子命题使用 `.writable`、`.read_only` 和大于等于正二次幂的对齐下界。当前支持在 `requires` 的正向合取项中引用完整指针参数或 `Slice` 参数。签名记录相应义务，调用点逐一证明，函数体使用这些前提。只读前提禁止通过对应资源执行写入、移动或终结。访问足迹和访问权限分别检查。
+首批原子命题使用 `.writable`、`.read_only` 和大于等于正二次幂的对齐下界。在 HO-DOSL 中，`ghost.mutability` 与 `ghost.alignment` 统一表示为离散能力格 `CapFact(ViewTerm, CapKind)`（`Writable ⊑ ReadOnly`，`Align(M) ⊑ Align(N)` 当 $M \ge N$；不在 NIR `safe` 引入分数权限算术，保留 Flurry `*T` 的顺序可变别名模型）。读写权限可沿 `sub_view(a, b)` 向下继承。对齐约束作用于起始地址。仅凭包含关系无法证明两个视图具有相同的对齐下界，必须另证地址相同或偏移满足目标对齐。签名记录相应义务，调用点逐一证明，函数体使用这些前提。只读前提禁止通过对应资源执行写入、移动或终结。访问足迹和访问权限分别检查。
 
 直接取址的局部存储根据目标槽的可变性提供权限，完整槽的对齐取自编译目标布局。别名沿用资源来源。控制流汇合后，每个可能来源都满足的性质才可使用。间接加载的指针不能从保存该指针的槽继承目标权限。缺少来源证据时，调用点不能假设已有可写权限或足够的对齐。字段偏移的精细对齐推理和用户自定义 ghost 声明仍待接入。
 
@@ -41,22 +41,22 @@ where requires:access p.ghost.mutability == .writable and p.ghost.alignment >= 4
 
 ### 原子效果与 `spec fn` 抽象
 
-六种原子内存效果均由 `builtin` 以 `spec fn` 提供，返回 `builtin.MemoryEffect`；常用组合子（如 `modify` 以及多参形式 `read(a, b)`、`write(a, b)`）同样以普通 `spec fn` 构造：
+六种原子内存效果均由 `verification`（默认 `verification.prelude` 自动导出）以 `spec fn` 提供，返回 `verification.MemoryEffect`；常用组合子（如 `modify` 以及多参形式 `read(a, b)`、`write(a, b)`）同样以普通 `spec fn` 构造（原始 `.mem_*'builtin` 集中绑定于 `verification.bindings`）：
 
 ~~~flurry
-pub spec fn read(v: builtin.MemoryView) -> builtin.MemoryEffect = .mem_read'builtin(v)
-pub spec fn write(v: builtin.MemoryView) -> builtin.MemoryEffect = .mem_write'builtin(v)
-pub spec fn kill(v: builtin.MemoryView) -> builtin.MemoryEffect = .mem_kill'builtin(v)
-pub spec fn move(v: builtin.MemoryView) -> builtin.MemoryEffect = .mem_move'builtin(v)
-pub spec fn connect(src: builtin.MemoryView, dst: builtin.MemoryView) -> builtin.MemoryEffect = .mem_connect'builtin(src, dst)
-pub spec fn system() -> builtin.MemoryEffect = .mem_system'builtin()
+pub spec fn read(...views: MemoryView) -> MemoryEffect { mem_read(views) }
+pub spec fn write(...views: MemoryView) -> MemoryEffect { mem_write(views) }
+pub spec fn kill(...views: MemoryView) -> MemoryEffect { mem_kill(views) }
+pub spec fn move(...views: MemoryView) -> MemoryEffect { mem_move(views) }
+pub spec fn connect(holder: MemoryView, target: MemoryView) -> MemoryEffect { mem_connect(holder, target) }
+pub spec fn system() -> MemoryEffect { mem_system() }
 
-pub spec fn modify(v: builtin.MemoryView) -> builtin.MemoryEffect = read(v) and write(v)
+pub spec fn modify(...views: MemoryView) -> MemoryEffect { read(views) and write(views) }
 ~~~
 
 - `spec fn` 处于规格层，构造程序行为规格而非执行对应的 runtime 内存动作，也不受仿射资源消耗限制。
-- 粗粒度来源根（`.constant`、`.heap`、`.local`、`.global`、`.tls`、`.external`）作为 `builtin.MemoryView` 上界直接传入同一套 `spec fn` 接口。
-- 传入的表达式统一按 `AsCell` 目标引导适配转成 `builtin.MemoryView`；未实现 `AsCell` 的类型必须显式写 `e'cell` 或调用具名 `spec fn` 视图，不隐式默认 `'cell`。
+- 粗粒度来源根（`.constant`、`.global`、`.immortal`、`.heap`、`.local`、`.tls`、`.external`）作为 `verification.MemoryView` 上界直接传入同一套 `spec fn` 接口（其中 `.constant ⊆ .immortal` 且 `.global ⊆ .immortal`）。
+- 传入的表达式统一按 `AsCell` 目标引导适配转成 `verification.MemoryView`；未实现 `AsCell` 的类型必须显式写 `e'cell`、`e'reach` 或调用具名 `spec fn` 视图，不隐式默认 `'cell`。
 
 ### 两张图上的六种效果
 
@@ -80,12 +80,22 @@ pub spec fn modify(v: builtin.MemoryView) -> builtin.MemoryEffect = read(v) and 
 检查器仍须拒绝将该地址发布到 `.external`。这条规则仅适用于 `connect` 的来源，
 `read(p'cell)` 和 `write(p'cell)` 仍描述形参槽位自身。
 
-用 `spec fn carried_view(value: T) -> MemoryView where T` 描述传入值已携带的外部依赖的并集。
-它不包含存放这个值的参数槽位，也不凭空建立对值自身存储的借用。没有外部依赖的值给出空视图。
-例如，`carried_view(p)` 对指针描述其指向的区域，`carried_view(p.*)` 描述读出的值携带的依赖。
-`read(carried_view(x))` 与 `write(carried_view(x))` 分别声明对这些区域的读写，
-`requires separated(carried_view(x), dst)` 要求它们与目标分离。
-返回限定 `&carried_view(x) T` 允许结果继承这些依赖。该规格不授予移动、释放或逃逸权限。
+用后缀 take-view `value'reach`（类型为 `verification.MemoryView`）描述传入值已携带的外部依赖的并集。
+它不包含存放这个值的参数槽位，也不凭空建立对值自身存储的借用。已证不含外部依赖的标量/纯值化简为空视图 `empty_view()`；来源未知的不透明泛型、指针或回调保持抽象 `Reach(value)`，绝不静默当空集。
+例如，`p'reach` 对指针描述其指向的区域，`p.*'reach` 描述读出的值携带的依赖。
+`read(x'reach)` 与 `write(x'reach)` 分别声明对这些区域的读写，
+`requires separated(x'reach, dst)` 要求它们与目标分离，
+`requires sub_view(x'reach, bound'reach)` 约束依赖包含关系。
+返回限定 `&x'reach T` 允许结果继承这些依赖。该规格不授予移动、释放或逃逸权限。
+
+高阶接口通过 `f(a1, ...)'call_outcomes` 与 `f(a1, ...)'call_view` 多态转发回调的真实内存效果与返回可达性，避免退化为保守的 `.heap`/`.external`/`system()` 上界；例如 `OptionalOps.map` 写作：
+
+```flurry
+outcomes self match {
+    value? => f(value)'call_outcomes,
+    null => empty_effect(),
+}
+```
 
 两张图的区分直接消除了两类经典混淆：
 1. **移动容器 vs 扩容重分配**：`let v2 = v1` 在资源图上转移 `owns` 边而不 `kill` 堆分配，因此指向堆缓冲区的视图仍然有效；`v1.push(...)` 扩容则在资源图上 `kill(old_buffer)` 并建立新分配节点，指向旧世代缓冲区的视图立即失效，而扩容后重新获取的视图绑定到新世代节点。

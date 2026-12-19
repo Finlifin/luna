@@ -133,7 +133,7 @@ impl LanguageItems {
                     record(result.ref.records, owner.name, id);
                 }
                 continue while owner.item_tag != .trait_def;
-                if primary {
+                if primary or (trusted(input, file.pkg.*) and fc.strings.get(owner.name) == "AsCell") {
                     record(result.ref.runtime, owner.name, id);
                     order.push(owner.name);
                 }

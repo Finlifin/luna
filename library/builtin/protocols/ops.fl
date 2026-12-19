@@ -1,5 +1,4 @@
 use primitives.*;
-use protocols.memory.empty_view;
 
 -- ==========================================================================
 -- builtin/ops – operator traits

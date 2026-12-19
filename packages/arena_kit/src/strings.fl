@@ -111,8 +111,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(text, .heap)
-                and builtin.write(.heap)
+                and verification.read(text, .heap)
+                and verification.write(.heap)
                 and kill(self.slabs.buffer())
                 and kill(self.ranges.directory())
                 and kill(.heap)
@@ -132,8 +132,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(text, .heap)
-                and builtin.write(.heap)
+                and verification.read(text, .heap)
+                and verification.write(.heap)
                 and kill(self.slabs.buffer())
                 and kill(self.ranges.directory())
                 and kill(.heap)

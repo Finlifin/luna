@@ -52,8 +52,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), logs'cell, traces'cell, metrics'cell)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and kill(self.logger.records.buffer())
                 and kill(self.tracer.spans.buffer())
                 and kill(self.tracer.active_stack.buffer())
@@ -78,8 +78,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(fields'cell, target, message, .heap)
-                and builtin.write(.heap)
+                and verification.read(fields'cell, target, message, .heap)
+                and verification.write(.heap)
                 and kill(self.logger.records.buffer())
                 and kill(.heap)
                 and system(),
@@ -95,8 +95,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(fields'cell, target, name, .heap)
-                and builtin.write(.heap)
+                and verification.read(fields'cell, target, name, .heap)
+                and verification.write(.heap)
                 and kill(self.tracer.spans.buffer())
                 and kill(self.tracer.active_stack.buffer())
                 and kill(.heap)
@@ -114,8 +114,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and kill(self.tracer.active_stack.buffer())
                 and kill(.heap)
                 and system(),
@@ -129,8 +129,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(field'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(field'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.tracer.spans.buffer())
                 and kill(.heap)
                 and system(),
@@ -144,8 +144,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(labels'cell, name, .heap)
-                and builtin.write(.heap)
+                and verification.read(labels'cell, name, .heap)
+                and verification.write(.heap)
                 and kill(self.metrics.counters.buffer())
                 and kill(.heap)
                 and system(),
@@ -159,8 +159,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(labels'cell, name, .heap)
-                and builtin.write(.heap)
+                and verification.read(labels'cell, name, .heap)
+                and verification.write(.heap)
                 and kill(self.metrics.gauges.buffer())
                 and kill(.heap)
                 and system(),
@@ -174,8 +174,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(labels'cell, name, .heap)
-                and builtin.write(.heap)
+                and verification.read(labels'cell, name, .heap)
+                and verification.write(.heap)
                 and kill(self.metrics.histograms.buffer())
                 and kill(.heap)
                 and system(),
@@ -189,8 +189,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(fields'cell, target'cell, message'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(fields'cell, target'cell, message'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.logger.records.buffer())
                 and kill(.heap)
                 and system(),
@@ -204,8 +204,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(fields'cell, target'cell, name'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(fields'cell, target'cell, name'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.tracer.spans.buffer())
                 and kill(self.tracer.active_stack.buffer())
                 and kill(.heap)
@@ -223,8 +223,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(field'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(field'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.tracer.spans.buffer())
                 and kill(.heap)
                 and system(),
@@ -238,8 +238,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(labels'cell, name'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(labels'cell, name'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.metrics.counters.buffer())
                 and kill(.heap)
                 and system(),
@@ -253,8 +253,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(labels'cell, name'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(labels'cell, name'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.metrics.gauges.buffer())
                 and kill(.heap)
                 and system(),
@@ -268,8 +268,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(labels'cell, name'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(labels'cell, name'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.metrics.histograms.buffer())
                 and kill(.heap)
                 and system(),

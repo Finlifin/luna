@@ -713,7 +713,7 @@ where
         requires:lasting reach_static(body),
         outcomes
             modify(self'cell, next_thread_id_seq'cell, park_tls_init_state'cell, park_tls_key'cell, A.as(Allocator).alloc_state_view(alloc))
-                and modify(carried_view(body))
+                and modify(body'reach)
                 and read(.external)
                 and write(.external)
                 and kill(.external)
@@ -978,10 +978,10 @@ where
         requires T :- Send,
         c: Type.vars.Closure,
         requires (%c fn() -> T) :- Send,
-        requires separated(self.children.buffer(), carried_view(body)),
+        requires separated(self.children.buffer(), body'reach),
         outcomes
             modify(self, next_thread_id_seq'cell, park_tls_init_state'cell, park_tls_key'cell, A.as(Allocator).alloc_state_view(alloc))
-                and modify(carried_view(body))
+                and modify(body'reach)
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(self.children.buffer())
@@ -998,7 +998,7 @@ where
         requires Arg :- Send,
         T: Type,
         requires T :- Send,
-        requires separated(self.children.buffer(), carried_view(arg)),
+        requires separated(self.children.buffer(), arg'reach),
         outcomes
             modify(self, next_thread_id_seq'cell, park_tls_init_state'cell, park_tls_key'cell, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
@@ -1127,10 +1127,10 @@ where
         T: Type,
         requires T :- Send,
         c: Type.vars.Closure,
-        requires separated(self.children.buffer(), carried_view(body)),
+        requires separated(self.children.buffer(), body'reach),
         outcomes
             modify(self, next_thread_id_seq'cell, park_tls_init_state'cell, park_tls_key'cell, A.as(Allocator).alloc_state_view(alloc))
-                and modify(carried_view(body))
+                and modify(body'reach)
                 and read(.heap, .external)
                 and write(.heap, .external)
                 and kill(self.children.buffer())
@@ -1279,7 +1279,7 @@ where
     requires:lasting reach_static(body),
     outcomes
         modify(next_thread_id_seq'cell, park_tls_init_state'cell, park_tls_key'cell, A.as(Allocator).alloc_state_view(allocator))
-            and modify(carried_view(body))
+            and modify(body'reach)
             and read(.external)
             and write(.external)
             and kill(.external)

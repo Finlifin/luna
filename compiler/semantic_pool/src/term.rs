@@ -78,6 +78,7 @@ impl Primitive {
 
     /// Primitive IDs also serve as trait lookup keys. Only 0..=29 are TermIds.
     const INT_BASE: u32 = 32;
+
     #[inline]
     pub const fn from_fixed_id(id: u32) -> Option<Self> {
         match id {
@@ -483,7 +484,10 @@ impl AbiKind {
 /// Callback value-refinement guarantee bitflags carried on [`TermKey::RefinedCallback`].
 pub mod callback_guarantee {
     pub const REPEATABLE: u8 = 1 << 0;
+
     pub const NONESCAPING_ARGS: u8 = 1 << 1;
+
+    pub const RETURNS_ONLY: u8 = 1 << 2;
 }
 
 /// Borrowed input key for zero-allocation term interning into [`crate::SemanticPool`].

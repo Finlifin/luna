@@ -119,8 +119,8 @@ impl ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- A
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(text, .external)
-                and builtin.write(.external)
+                and verification.read(text, .external)
+                and verification.write(.external)
                 and kill(self.table)
                 and kill(.external)
                 and system(),
@@ -133,8 +133,8 @@ impl ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- A
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(text, .external)
-                and builtin.write(.external)
+                and verification.read(text, .external)
+                and verification.write(.external)
                 and kill(self.table)
                 and kill(.external)
                 and system(),

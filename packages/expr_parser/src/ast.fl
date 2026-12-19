@@ -231,8 +231,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(name, .heap)
-                and builtin.write(.heap)
+                and verification.read(name, .heap)
+                and verification.write(.heap)
                 and kill(self.names.buffer())
                 and kill(self.values.buffer())
                 and kill(.heap)
@@ -245,8 +245,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(name, .heap)
-                and builtin.write(.heap)
+                and verification.read(name, .heap)
+                and verification.write(.heap)
                 and kill(self.names.buffer())
                 and kill(self.values.buffer())
                 and kill(.heap)
@@ -259,8 +259,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(name, .heap)
-                and builtin.write(.heap)
+                and verification.read(name, .heap)
+                and verification.write(.heap)
                 and kill(self.names.buffer())
                 and kill(self.values.buffer())
                 and kill(.heap)
@@ -273,8 +273,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(name, .heap)
-                and builtin.write(.heap)
+                and verification.read(name, .heap)
+                and verification.write(.heap)
                 and kill(self.names.buffer())
                 and kill(self.values.buffer())
                 and kill(.heap)
@@ -326,8 +326,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and kill(self.nodes.buffer())
                 and kill(.heap)
                 and system(),
@@ -369,8 +369,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and kill(self.nodes.buffer())
                 and kill(.heap)
                 and system(),

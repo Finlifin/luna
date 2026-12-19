@@ -189,7 +189,7 @@ pub fn elaborate_nominal_header(
             let mut fields = Vec::with_capacity(s.fields.len());
             let mut has_comptime_only_field = false;
             let file_id = pt.fcu.decls.meta(decl).map_or(fcu::FileId(0), |m| m.file);
-            for f in &s.fields {
+            for (fi, f) in s.fields.iter().enumerate() {
                 let name = pt.fcu.pool.intern_sym(pt.tid, &f.name);
                 if fields.iter().any(|prev: &SynthFieldSpec| prev.name == name) {
                     let diag = pt.fcu.diags.emit(
@@ -210,6 +210,14 @@ pub fn elaborate_nominal_header(
                     pt.active_unit,
                     ty,
                 )?;
+                let call_bits =
+                    crate::sigs::extract_refined_call_contract_bits(exec, pt, &file, f.ty);
+                if call_bits != 0 {
+                    pt.fcu
+                        .field_call_contracts
+                        .write()
+                        .insert((decl, fi as u32), call_bits);
+                }
                 if is_comptime_only_term(&pt.fcu.pool, ty) {
                     has_comptime_only_field = true;
                 }
@@ -1928,11 +1936,7 @@ impl EnumIntDomain {
 
     /// Convert an inclusive domain-checked interval `[lo..=hi]` into 1 or 2 unsigned
     /// `bw`-bit intervals inside `0..=width_mask()`.
-    fn inclusive_range_to_bit_intervals(
-        self,
-        lo: EnumInt129,
-        hi: EnumInt129,
-    ) -> Vec<(u128, u128)> {
+    fn inclusive_range_to_bit_intervals(self, lo: EnumInt129, hi: EnumInt129) -> Vec<(u128, u128)> {
         let wmask = self.width_mask();
         match (lo, hi) {
             (EnumInt129::NonNeg(a), EnumInt129::NonNeg(b)) => vec![(a & wmask, b & wmask)],
@@ -1966,9 +1970,7 @@ fn enum_int_domain_of_term(
         TermData::Primitive(Primitive::Isize) => Some(EnumIntDomain::signed(target_pointer_bits)),
         TermData::Primitive(Primitive::U128) => Some(EnumIntDomain::unsigned(128)),
         TermData::Primitive(Primitive::I128) => Some(EnumIntDomain::signed(128)),
-        TermData::Primitive(Primitive::SizedInt { signed, width })
-            if width > 0 && width <= 128 =>
-        {
+        TermData::Primitive(Primitive::SizedInt { signed, width }) if width > 0 && width <= 128 => {
             if signed {
                 Some(EnumIntDomain::signed(width.into()))
             } else {

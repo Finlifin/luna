@@ -1,11 +1,10 @@
 use bindings;
 use mem.raw as raw_mem;
 use numeric.comparison.{Eq, Ord}
-use primitives.{MemoryView, Type, bool, i128, i16, i32, i64, i8, isize, u128, u16, u32, u64, u8, usize, void}
+use primitives.{Type, bool, i128, i16, i32, i64, i8, isize, u128, u16, u32, u64, u8, usize, void}
 use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
 use protocols.iterator.{Iterator, emit_item}
-use protocols.memory.{carried_view, union_view}
 use protocols.resources.{Clone, Copy}
 use types.tuple.Tuple;
 
@@ -19,7 +18,7 @@ pub enum Bound where T: Type {
 -- Clone-only enum payloads await borrowed pointer-match views.
 impl Clone for Bound<T> where T :- Copy {
     spec fn clone_view(*self) -> MemoryView {
-        carried_view(self.*)
+        self.*'reach
     }
 
     fn clone(*self) -> Self {

@@ -1965,6 +1965,7 @@ fn fmt_expr(
         }
         ExprView::MemEffectJoin(l, r) => fmt_bin_op("mem-effect-join", l, r, b, pool, decls, f),
         ExprView::MemSeparated(l, r) => fmt_bin_op("mem-separated", l, r, b, pool, decls, f),
+        ExprView::MemSubView(l, r) => fmt_bin_op("mem-sub-view", l, r, b, pool, decls, f),
         ExprView::AssertReachability { value, targets } => {
             f.write_str("(assert-reachability ")?;
             fmt_expr(b, pool, decls, value, f)?;

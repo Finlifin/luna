@@ -2263,7 +2263,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     self.check_local_readable(state, local, field, callee);
                     if field.is_none() {
                         if let Some(track) = state.locals.get_mut(local.index()) {
-                            track.callable_invocations = track.callable_invocations.saturating_add(1);
+                            track.callable_invocations =
+                                track.callable_invocations.saturating_add(1);
                             if track.callable_invocations >= 2 {
                                 let origin = track
                                     .callable_origin_param
@@ -2345,7 +2346,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 self.param_callable_multi[origin] = true;
                             }
                         }
-                        if arg_is_oneshot {
+                        if arg_is_oneshot && !self.checked_repeatable_boundary(arg.value) {
                             self.emit_error(
                                 arg.value,
                                 diag_code::USE_AFTER_MOVE,
@@ -2432,7 +2433,8 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     self.check_local_readable(state, local, field, callee);
                     if field.is_none() {
                         if let Some(track) = state.locals.get_mut(local.index()) {
-                            track.callable_invocations = track.callable_invocations.saturating_add(1);
+                            track.callable_invocations =
+                                track.callable_invocations.saturating_add(1);
                             if track.callable_invocations >= 2 {
                                 let origin = track
                                     .callable_origin_param
@@ -2514,7 +2516,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                                 self.param_callable_multi[origin] = true;
                             }
                         }
-                        if arg_is_oneshot {
+                        if arg_is_oneshot && !self.checked_repeatable_boundary(arg) {
                             self.emit_error(
                                 arg,
                                 diag_code::USE_AFTER_MOVE,
@@ -3345,7 +3347,10 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             .map(|m| m.ty.core)
                             .unwrap_or(TermId::VOID);
                         let cap_is_closure = matches!(
-                            self.pt.fcu.pool.view(self.pt.fcu.pool.callback_base(cap_ty)),
+                            self.pt
+                                .fcu
+                                .pool
+                                .view(self.pt.fcu.pool.callback_base(cap_ty)),
                             semantic_pool::TermData::ContextualClosure { .. }
                                 | semantic_pool::TermData::Closure { .. }
                         );
@@ -3554,6 +3559,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
             | ExprView::MemEffectAtomic { .. }
             | ExprView::MemEffectJoin(_, _)
             | ExprView::MemSeparated(_, _)
+            | ExprView::MemSubView(_, _)
             | ExprView::QuoteExpr { .. } => None,
 
             ExprView::AssertReachability { value, .. } => self.check_expr(state, value),
@@ -4796,6 +4802,30 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         }
     }
 
+    // The empty block inserted by elaboration checks the refinement
+    // while visiting its result. Do not diagnose that same boundary again.
+    fn checked_repeatable_boundary(&self, expr: ExprId) -> bool {
+        let ExprView::Block {
+            statements, result, ..
+        } = self.body.expr_view(expr)
+        else {
+            return false;
+        };
+        let flag = semantic_pool::callback_guarantee::REPEATABLE;
+        statements.is_empty()
+            && result.is_some()
+            && self
+                .pt
+                .fcu
+                .pool
+                .has_callback_guarantee(self.body.ty(expr).core, flag)
+            && !self
+                .pt
+                .fcu
+                .pool
+                .has_callback_guarantee(self.body.ty(result).core, flag)
+    }
+
     fn verify_repeatable_value(&mut self, state: &FlowState, operand: ExprId, site: ExprId) {
         let mut actual = operand;
         for _ in 0..8 {
@@ -4803,10 +4833,12 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 break;
             }
             let ty = self.body.ty(actual).core;
-            if self.pt.fcu.pool.has_callback_guarantee(
-                ty,
-                semantic_pool::callback_guarantee::REPEATABLE,
-            ) {
+            if self
+                .pt
+                .fcu
+                .pool
+                .has_callback_guarantee(ty, semantic_pool::callback_guarantee::REPEATABLE)
+            {
                 return;
             }
             if let ExprView::Block { statements, result } = self.body.expr_view(actual)
@@ -6161,7 +6193,12 @@ pub fn verify_affine_and_cleanup(
     };
     if !is_spec && boundary != fcu::ContractBoundary::Private {
         for i in 0..param_count {
-            if !checker.param_callable_multi.get(i).copied().unwrap_or(false) {
+            if !checker
+                .param_callable_multi
+                .get(i)
+                .copied()
+                .unwrap_or(false)
+            {
                 continue;
             }
             let pty = body
@@ -6923,9 +6960,7 @@ fn type_may_contain_closure(fcu: &fcu::Fcu, ty: TermId, depth: u8) -> bool {
         semantic_pool::TermData::ContextualClosure { .. }
         | semantic_pool::TermData::Closure { .. }
         | semantic_pool::TermData::ClosureContextValue { .. } => true,
-        semantic_pool::TermData::Optional(inner) => {
-            type_may_contain_closure(fcu, inner, depth + 1)
-        }
+        semantic_pool::TermData::Optional(inner) => type_may_contain_closure(fcu, inner, depth + 1),
         semantic_pool::TermData::ErrorResult { result, errors } => {
             type_may_contain_closure(fcu, result, depth + 1)
                 || errors

@@ -125,8 +125,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(.external)
-                and builtin.write(.external)
+                and verification.read(.external)
+                and verification.write(.external)
                 and kill(self.threads.buffer())
                 and kill(.external)
                 and system(),

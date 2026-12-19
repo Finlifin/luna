@@ -52,8 +52,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(toml_src, .heap)
-                and builtin.write(.heap)
+                and verification.read(toml_src, .heap)
+                and verification.write(.heap)
                 and kill(self.doc.nodes.buffer())
                 and kill(self.doc.string_slab.buffer())
                 and kill(self.doc.raw_bytes.buffer())

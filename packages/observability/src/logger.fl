@@ -125,8 +125,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(message, target, fields'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(message, target, fields'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.records.buffer())
                 and kill(.heap)
                 and system(),
@@ -145,8 +145,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(message'cell, target'cell, fields'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(message'cell, target'cell, fields'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.records.buffer())
                 and kill(.heap)
                 and system(),
@@ -165,8 +165,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), ring'cell)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and kill(self.records.buffer())
                 and kill(.heap)
                 and system(),
@@ -183,8 +183,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), bag'cell)
-                and builtin.read(message, target, .heap)
-                and builtin.write(.heap)
+                and verification.read(message, target, .heap)
+                and verification.write(.heap)
                 and connect(bag'cell, self)
                 and kill(self.records.buffer())
                 and kill(.heap)

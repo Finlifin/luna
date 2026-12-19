@@ -142,9 +142,9 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
-                and builtin.connect(key'cell, self)
+                and verification.read(.heap)
+                and verification.write(.heap)
+                and verification.connect(key'cell, self)
                 and kill(self.stack.buffer())
                 and kill(self.rows.buffer())
                 and kill(self.keys.buffer())
@@ -159,9 +159,9 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
-                and builtin.connect(key'cell, self)
+                and verification.read(.heap)
+                and verification.write(.heap)
+                and verification.connect(key'cell, self)
                 and kill(self.stack.buffer())
                 and kill(self.rows.buffer())
                 and kill(self.keys.buffer())
@@ -186,9 +186,9 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
-                and builtin.connect(value'cell, self)
+                and verification.read(.heap)
+                and verification.write(.heap)
+                and verification.connect(value'cell, self)
                 and kill(self.stack.buffer())
                 and kill(self.rows.buffer())
                 and kill(.heap)
@@ -202,9 +202,9 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
-                and builtin.connect(value'cell, self)
+                and verification.read(.heap)
+                and verification.write(.heap)
+                and verification.connect(value'cell, self)
                 and kill(self.stack.buffer())
                 and kill(self.rows.buffer())
                 and kill(.heap)
@@ -224,8 +224,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and kill(self.stack.buffer())
                 and kill(self.rows.buffer())
                 and kill(.heap)
@@ -241,8 +241,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and kill(self.stack.buffer())
                 and kill(self.rows.buffer())
                 and kill(.heap)
@@ -280,8 +280,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(key'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(key'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.rows.buffer())
                 and kill(.heap)
                 and system(),
@@ -294,8 +294,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(key'cell, .heap)
-                and builtin.write(.heap)
+                and verification.read(key'cell, .heap)
+                and verification.write(.heap)
                 and kill(self.rows.buffer())
                 and kill(.heap)
                 and system(),

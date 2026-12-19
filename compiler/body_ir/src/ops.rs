@@ -356,8 +356,11 @@ impl RawOp {
 
     pub const INT_WRAPPING_DIV: Self = Self(0xA2);
 
+    /// HO-DOSL view containment relation `sub_view(a, b)` (`a ⊆ b`).
+    pub const MEM_SUB_VIEW: Self = Self(0xA3);
+
     /// Highest defined opcode tag.
-    pub const MAX_DEFINED: u8 = 0xA2;
+    pub const MAX_DEFINED: u8 = 0xA3;
 
     /// Returns `true` if `self` is a valid defined opcode tag.
     #[inline]
@@ -375,7 +378,7 @@ impl RawOp {
     /// Returns `true` if this opcode is a specification-layer memory view / effect op.
     #[inline]
     pub const fn is_spec_op(self) -> bool {
-        matches!(self.0, 0x90..=0x98)
+        matches!(self.0, 0x90..=0x98 | 0xA3)
     }
 
     /// Returns `true` if this opcode is an algebraic effect op.
@@ -538,6 +541,7 @@ impl RawOp {
             Self::MEM_EFFECT_ATOMIC => "mem-effect-atomic",
             Self::MEM_EFFECT_JOIN => "mem-effect-join",
             Self::MEM_SEPARATED => "mem-separated",
+            Self::MEM_SUB_VIEW => "mem-sub-view",
             Self::ASSERT_REACHABILITY => "assert-reachability",
             Self::QUOTE_EXPR => "quote-expr",
             Self::SPLICE_EXPR => "splice-expr",
@@ -1741,6 +1745,7 @@ pub enum MemoryRootKind {
     Global = 3,
     Tls = 4,
     External = 5,
+    Immortal = 6,
 }
 
 impl MemoryRootKind {
@@ -1755,6 +1760,7 @@ impl MemoryRootKind {
         Self::Global,
         Self::Tls,
         Self::External,
+        Self::Immortal,
     ];
 
     #[inline]
@@ -1766,6 +1772,7 @@ impl MemoryRootKind {
             3 => Some(Self::Global),
             4 => Some(Self::Tls),
             5 => Some(Self::External),
+            6 => Some(Self::Immortal),
             _ => None,
         }
     }
@@ -1779,6 +1786,7 @@ impl MemoryRootKind {
             Self::Global => "global",
             Self::Tls => "tls",
             Self::External => "external",
+            Self::Immortal => "immortal",
         }
     }
 }
@@ -1789,14 +1797,16 @@ impl fmt::Display for MemoryRootKind {
     }
 }
 
-/// 4 unary memory-specification view operations (`0x92 MEM_SPEC_UNARY`).
+/// 6 unary memory-specification view/effect operations (`0x92 MEM_SPEC_UNARY`).
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MemSpecUnaryOp {
     CellView = 0,
     StrView = 1,
     AddrPtr = 2,
-    CarriedView = 3,
+    ReachView = 3,
+    CallOutcomes = 4,
+    CallView = 5,
 }
 
 impl MemSpecUnaryOp {
@@ -1804,7 +1814,9 @@ impl MemSpecUnaryOp {
         Self::CellView,
         Self::StrView,
         Self::AddrPtr,
-        Self::CarriedView,
+        Self::ReachView,
+        Self::CallOutcomes,
+        Self::CallView,
     ];
 
     #[inline]
@@ -1813,7 +1825,9 @@ impl MemSpecUnaryOp {
             0 => Some(Self::CellView),
             1 => Some(Self::StrView),
             2 => Some(Self::AddrPtr),
-            3 => Some(Self::CarriedView),
+            3 => Some(Self::ReachView),
+            4 => Some(Self::CallOutcomes),
+            5 => Some(Self::CallView),
             _ => None,
         }
     }
@@ -1824,7 +1838,9 @@ impl MemSpecUnaryOp {
             Self::CellView => "mem-cell-view",
             Self::StrView => "mem-str-view",
             Self::AddrPtr => "mem-addr-ptr",
-            Self::CarriedView => "mem-carried-view",
+            Self::ReachView => "mem-reach-view",
+            Self::CallOutcomes => "mem-call-outcomes",
+            Self::CallView => "mem-call-view",
         }
     }
 }
@@ -3796,6 +3812,7 @@ pub enum ExprView<'a> {
     },
     MemEffectJoin(ExprId, ExprId),
     MemSeparated(ExprId, ExprId),
+    MemSubView(ExprId, ExprId),
     AssertReachability {
         value: ExprId,
         targets: ExprSlice<'a>,
@@ -4949,6 +4966,10 @@ pub fn decode_expr<'a>(op: RawOp, data: u64, extra: &'a [u32]) -> ExprView<'a> {
         RawOp::MEM_SEPARATED => {
             let (l, r) = unpack2(data);
             ExprView::MemSeparated(ExprId(l), ExprId(r))
+        }
+        RawOp::MEM_SUB_VIEW => {
+            let (l, r) = unpack2(data);
+            ExprView::MemSubView(ExprId(l), ExprId(r))
         }
         RawOp::ASSERT_REACHABILITY => {
             let (value, idx) = unpack2(data);

@@ -1014,14 +1014,14 @@ pub fn exit_group(code: i32) {
 -- ── Legacy Allocation Intrinsic Shims (non-x86-64 fallback) ──────────────────
 pub unsafe fn alloc(size: u64, align: u64) -> usize
 where
-    outcomes builtin.write(.heap),
+    outcomes verification.write(.heap),
 {
     target.System.alloc'intrinsic(size, align).as(usize)
 }
 
 pub unsafe fn dealloc(addr: usize, size: u64, align: u64)
 where
-    outcomes builtin.kill(.heap),
+    outcomes verification.kill(.heap),
 {
     target.System.dealloc'intrinsic(addr, size, align)
 }

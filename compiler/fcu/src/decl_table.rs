@@ -641,10 +641,20 @@ pub enum SignatureGuarantee<'a> {
     Repeatable(u32),
     /// Parameter slot requires a callback that does not escape its arguments (`requires nonescaping_args(f)`).
     NonescapingArgs(u32),
+    /// Argument dependencies may leave only through declared results.
+    ReturnsOnly(u32),
     /// Parameter slots `(a, b)` required separated with carried-view bitmask (bit 0 = `a`, bit 1 = `b`).
     SeparatedCarried(u32, u32, u32),
     /// Return reachability targeting a trait's abstract `spec fn` view (`(slot, member_ordinal)`).
     ReachView(u32, u32),
+    /// HO-DOSL view containment between parameter views (`sub_view(a, b)` / `reach_subset(a, b)`).
+    SubView(u32, u32),
+    /// HO-DOSL view containment against a named origin root (`sub_view(a, .immortal)` / `reach_static(a)`).
+    SubViewRoot(u32, u32),
+    /// Higher-order `outcomes` projection `f(args...)'call_outcomes`: `(fn_slot, arg_slots)`.
+    CallOutcomesParam(u32, &'a [u32]),
+    /// Higher-order return reachability projection `f(args...)'call_view`: `(fn_slot, arg_slots)`.
+    CallViewParam(u32, &'a [u32]),
 }
 
 impl<'a> SignatureGuarantee<'a> {
@@ -660,8 +670,20 @@ impl<'a> SignatureGuarantee<'a> {
             Self::WriteView(slot, view) => out.extend([26, slot, view]),
             Self::Repeatable(slot) => out.extend([30, slot]),
             Self::NonescapingArgs(slot) => out.extend([31, slot]),
+            Self::ReturnsOnly(slot) => out.extend([38, slot]),
             Self::SeparatedCarried(a, b, mask) => out.extend([32, a, b, mask]),
             Self::ReachView(slot, view) => out.extend([33, slot, view]),
+            Self::SubView(a, b) => out.extend([34, a, b]),
+            Self::SubViewRoot(a, root) => out.extend([35, a, root]),
+            Self::CallOutcomesParam(slot, args) | Self::CallViewParam(slot, args) => {
+                let tag = if matches!(self, Self::CallOutcomesParam(..)) {
+                    36
+                } else {
+                    37
+                };
+                out.extend([tag, slot, args.len() as u32]);
+                out.extend_from_slice(args);
+            }
             Self::System => out.push(2),
             Self::Kill(slot) => out.extend([3, slot]),
             Self::Reach(slot, []) => out.extend([4, slot]),
@@ -731,12 +753,24 @@ impl<'a> SignatureGuarantee<'a> {
                         26 => Self::WriteView(slot, *words.split_off_first()?),
                         30 => Self::Repeatable(slot),
                         31 => Self::NonescapingArgs(slot),
+                        38 => Self::ReturnsOnly(slot),
                         32 => {
                             let b = *words.split_off_first()?;
                             let mask = *words.split_off_first()?;
                             Self::SeparatedCarried(slot, b, mask)
                         }
                         33 => Self::ReachView(slot, *words.split_off_first()?),
+                        34 => Self::SubView(slot, *words.split_off_first()?),
+                        35 => Self::SubViewRoot(slot, *words.split_off_first()?),
+                        36 | 37 => {
+                            let n = *words.split_off_first()? as usize;
+                            let args = words.split_off(..n)?;
+                            if tag == 36 {
+                                Self::CallOutcomesParam(slot, args)
+                            } else {
+                                Self::CallViewParam(slot, args)
+                            }
+                        }
                         7 => Self::ReachDeref(slot, &[]),
                         12 => Self::Connect(slot, *words.split_off_first()?),
                         15 => Self::GhostWritable(slot),
@@ -1147,4 +1181,30 @@ impl Default for DenseDeclTable {
     fn default() -> Self {
         Self::new()
     }
+}
+
+#[test]
+fn higher_order_guarantees_have_distinct_wire_tags() {
+    use SignatureGuarantee::*;
+    let facts = [
+        NonescapingArgs(1),
+        SeparatedCarried(1, 2, 3),
+        ReachView(2, 4),
+        SubView(1, 2),
+        SubViewRoot(3, 6),
+        CallOutcomesParam(2, &[1, 0]),
+        CallViewParam(0, &[]),
+        ReturnsOnly(1),
+    ];
+    let mut words = Vec::new();
+    for (offset, fact) in facts.iter().enumerate() {
+        let start = words.len();
+        fact.encode(&mut words);
+        assert_eq!(words[start], 31 + offset as u32);
+    }
+    assert_eq!(
+        SignatureGuarantee::decode(&words).collect::<Vec<_>>(),
+        facts
+    );
+    assert!(SignatureGuarantee::decode(&[36, 0, 2, 1]).next().is_none());
 }

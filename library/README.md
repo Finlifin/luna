@@ -17,7 +17,7 @@
 | **`attrs`** | 是 | 官方 `__flurry_*` 属性键的公开包装入口：`abi`、`comptime_phase`、`metadata`、`stable_since`、`attrs.packed.{byte,bit}`、`attrs.layout.align`、`attrs.mem.volatile`、`attrs.purity.{p0..p5}`、`attrs.effects.{direct_passing,stack_strategy}`、`attrs.macros.*`、`attrs.compilation.{intrinsic_enum,pipeline}`、`attrs.derivation.default`、`attrs.quote_fn_template.*` | [`attrs/README.md`](attrs/README.md) |
 | **`build`** | 是 | 按声明归属包解析的编译期构建上下文：`build.mode`、`build.target`（`arch`/`os`/`pointer_bits`/`features`）及直接依赖的 `build.package_metadata(alias)` | [`build/README.md`](build/README.md) |
 | **`std`** | **否（显式）** | 宿主运行时标准库（当前原生实现面向 x86_64 Linux）：运行时依赖分配器（`Allocator`、`SystemAllocator`、`DefaultAllocator`、`FixedBufferAllocator`、`ArenaAllocator`）、`Box`/`Vec`/`VecDeque`/`HashMap`/`HashSet`、`String`、`std.fmt`（编译期校验变参 `format`/`println`）、`std.io`、`std.fs`、`std.time`、`std.process`、`std.sync`、`std.net`、`std.runtime`、`std.os.{linux,unix}` | [`std/README.md`](std/README.md) |
-| **`verification`** | 是（空） | 高级形式化程序验证库占位包；保留包身份与依赖边界，高级证明 API 暂缓交付（`safe` 所需基础内存规格归属 `builtin.mem`） | [`verification/README.md`](verification/README.md) |
+| **`verification`** | 是 | 内存规格、视图格代数与回调契约原语（`MemoryView`、`MemoryEffect`、`AsCell`、`read`/`write`/`kill`/`move`/`connect`/`system`、`modify`/`empty_effect`/`empty_view`/`union_view`、`sub_view`/`separated`、`reach_subset`/`reach_static`、`repeatable`/`nonescaping_args`、`ptr_from_addr`/`spec_ptr_cast`）；位于无环 sysroot DAG 第二层（`attrs <- verification <- builtin <- meta <- build <- std`），高级形式化 OSL 证明库后续在此扩展 | [`verification/README.md`](verification/README.md) |
 
 ---
 

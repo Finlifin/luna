@@ -1,5 +1,4 @@
 use primitives.*;
-use protocols.memory.empty_view;
 
 -- Affine resource protocols, independent of allocation and formatting.
 
@@ -13,19 +12,6 @@ pub trait Linear {}
 pub trait Once :- Linear {}
 
 impl Once for T where T {}
-
--- A verifier predicate on the value of a callable parameter. Every
--- normal or error return must preserve its next invocation. This says
--- nothing about escaping arguments or duplicating the environment.
-pub spec fn repeatable(f: F) -> bool where F;
-
--- A separate value requirement. No callback argument dependency may
--- escape through a result, an error, the environment or external storage.
-pub spec fn nonescaping_args(f: F) -> bool where F;
-
--- Inputs may flow to declared result paths, never into the callback's
--- environment or other retained storage.
-pub spec fn returns_only(f: F) -> bool where F;
 
 pub trait Clone :- Once {
     spec fn clone_view(*self) -> MemoryView {

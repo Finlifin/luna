@@ -17,7 +17,7 @@
         distinguishing absent (`null`) from empty match (`""`).
 -}
 use builtin.mem.MaybeUninit;
-use builtin.{Any, Array, AsCell, MemoryView, Type, bool, emit_item, str, u32, u64, u8, usize, void}
+use builtin.{Any, Array, Type, bool, emit_item, str, u32, u64, u8, usize, void}
 use ct_automaton.{ct_plan_cap_slots, ct_plan_nfa_len, ct_plan_uses_tdfa}
 use ct_codegen.{
     PikeFrame,
@@ -357,7 +357,7 @@ where
 {-
     Ergonomic input-bound matcher view from `proposal_trace/2026-9-19-regex.fl`:
         `let matcher = RegexMatcher.new(uri);`
-    Implements `builtin.AsCell` so `&matcher` directly denotes `matcher.input`.
+    Implements `verification.AsCell` so `&matcher` directly denotes `matcher.input`.
 -}
 pub struct RegexMatcher {
     input: str,

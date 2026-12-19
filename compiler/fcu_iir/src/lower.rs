@@ -2158,14 +2158,8 @@ impl<'a> UnitLowerer<'a> {
                 }
                 (TermData::ValInt(a), TermData::ValInt(b)) => a == b,
                 (
-                    TermData::Nominal {
-                        decl: d1,
-                        args: a1,
-                    },
-                    TermData::Nominal {
-                        decl: d2,
-                        args: a2,
-                    },
+                    TermData::Nominal { decl: d1, args: a1 },
+                    TermData::Nominal { decl: d2, args: a2 },
                 ) if d1 == d2 => {
                     let v1: SmallVec<[TermId; 4]> = a1.into_iter().collect();
                     let v2: SmallVec<[TermId; 4]> = a2.into_iter().collect();
@@ -7350,6 +7344,7 @@ impl<'a> UnitLowerer<'a> {
             | ExprView::MemEffectAtomic { .. }
             | ExprView::MemEffectJoin(_, _)
             | ExprView::MemSeparated(_, _)
+            | ExprView::MemSubView(_, _)
             | ExprView::QuoteExpr { .. } => Ok(self.unit.push_inst(
                 IirOp::Unit,
                 0,

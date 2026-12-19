@@ -1,6 +1,6 @@
 -- Explicit conversion protocols, independent of formatting and allocation.
 use numeric.comparison.Eq;
-use primitives.{MemoryView, Symbol, Type, bool, void}
+use primitives.{Symbol, Type, bool, void}
 use protocols.formatting.debug.Debug;
 use protocols.formatting.writer.ByteWriter;
 use protocols.resources.{Clone, Copy}

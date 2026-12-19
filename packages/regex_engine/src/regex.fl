@@ -62,7 +62,7 @@ where
 
     pub fn span(*self, index: usize) -> ?MatchSpan
     where
-        outcomes builtin.read(self) and system(),
+        outcomes verification.read(self) and system(),
     {
         let s_idx = index * 2;
         let e_idx = s_idx + 1;
@@ -85,7 +85,7 @@ where
 
     pub fn get_str(*self, index: usize, text: str) -> &text ?str
     where
-        outcomes builtin.read(self, text) and system(),
+        outcomes verification.read(self, text) and system(),
     {
         self.span(index) match {
             sp? => text.slice(sp.start().as(u64), sp.end().as(u64)),
@@ -168,8 +168,8 @@ where
     quote alloc: lift *A,
     outcomes
         modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and builtin.read(text, caps, replacement, .heap)
-            and builtin.write(.heap)
+            and verification.read(text, caps, replacement, .heap)
+            and verification.write(.heap)
             and kill(out.buffer())
             and kill(.heap)
             and system(),
@@ -412,8 +412,8 @@ where
     where
         outcomes
             modify(A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(self, text, replacement, .heap)
-                and builtin.write(.heap)
+                and verification.read(self, text, replacement, .heap)
+                and verification.write(.heap)
                 and kill(.heap)
                 and system(),
     {

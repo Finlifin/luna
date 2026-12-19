@@ -558,7 +558,7 @@ where
         T: Type,
         requires T :- Send,
         c: Type.vars.Closure,
-        requires separated(self.pending_tasks.buffer(), carried_view(body)),
+        requires separated(self.pending_tasks.buffer(), body'reach),
         outcomes
             modify(self, next_task_id_counter'cell, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)

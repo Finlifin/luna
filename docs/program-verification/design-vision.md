@@ -26,13 +26,18 @@
 
 `verified` 不要求用户学习一套与 `safe` 割裂的规格语言，而是复用同一套表面构造并在 OSL 中赋予更强解释：
 
-| 表面语法 / `safe` 概念 | `verified` 层的 OSL 解释 |
+| 表面语法 / `safe`（HO-DOSL）概念 | `verified` 层的 OSL 解释 |
 |---|---|
 | `ptr'refcell` | 单格权限断言 `ptr ↦{π} v`（`read` 对应分数权限 $0 < \pi \le 1$，`write`/`kill` 对应独占权限 $\pi = 1$） |
 | `ptr'refcell(b..e)` | 迭代分离合取 $\bigast_{i \in [b, e)} (\text{ptr} + i \mapsto\{\pi\} v_i)$ |
+| `x'reach` | 值 `x` 携带外部依赖片段的抽象足迹谓词 $\text{Reach}(x)$ |
 | 私有容器 `spec fn` 视图（如 `vec.buffer()`） | 抽象分离谓词；在私有字段可见模块内通过 take view 显式展开/折叠，跨边界靠公开 `lemma` 推理 |
+| `.immortal`（含 `.constant`/`.global`） | 持久只读/全局共享堆区 $\mathcal{H}_{\text{immortal}}$ |
+| `sub_view(V1, V2)` | 足迹包含蕴涵 $\text{Foot}(V_1) \subseteq \text{Foot}(V_2)$ |
 | `separated(V1, V2)` | 分离合取 `P(V1) * Q(V2)`，启用 Frame Rule |
-| `outcomes` 分支与 `!E` | OSL 多出口 outcome 断言 |
+| `CapFact(V, ReadOnly \| Writable \| Align(N))` | 分数读权限 $\exists \pi.\, V \mapsto\{\pi\} \_$、独占写权限 $V \mapsto\{1\} \_$ 与对齐纯算术前提 $\text{addr}(V) \bmod N = 0$ |
+| `CallSpec` 与 `f(a)'call_outcomes` / `f(a)'call_view` | 高阶 OSL 规范三元组 $\langle P_{\text{req}} \rangle\; f(a)\; \langle \Phi_{\text{outcomes},\,\text{ret\_view}} \rangle$ |
+| `outcomes` 分支与 `!E` | OSL 多出口 outcome 断言 $\Phi_1 \oplus_o \Phi_2$ |
 
 > [!IMPORTANT]
 > Flurry 的普通 `*T` 允许顺序别名，因此翻译到 OSL 时**不得**仅凭形参出现两个 `*T` 就隐式构造分离合取 `*`。只有具备显式 `separated` 契约、非重叠结构体布局或已证不相交区间时，才拆入分离合取。

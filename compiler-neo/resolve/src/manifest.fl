@@ -143,7 +143,7 @@ impl WorkspaceGraph<.A = A, .allocator = alloc> where A :- Allocator, quote allo
     pub fn canonical_path(path: str) -> !ManifestErr String<> = paths.canonical(path);
 }
 
--- 6 个内置包的规范加载拓扑序（attrs < builtin < meta < build < std < verification）
+-- 6 个内置包的规范加载拓扑序（attrs < verification < builtin < meta < build < std）
 pub pure fn is_implicit_prelude_sysroot_pkg(name: str) -> bool {
     name match {
         "builtin" or "meta" or "build" or "attrs" or "verification" => true,

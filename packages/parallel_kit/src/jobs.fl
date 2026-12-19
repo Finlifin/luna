@@ -68,8 +68,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), job'cell)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and connect(job'cell, self)
                 and kill(self.jobs.buffer())
                 and kill(.heap)
@@ -82,8 +82,8 @@ where
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc), job'cell)
-                and builtin.read(.heap)
-                and builtin.write(.heap)
+                and verification.read(.heap)
+                and verification.write(.heap)
                 and connect(job'cell, self)
                 and kill(self.jobs.buffer())
                 and kill(.heap)

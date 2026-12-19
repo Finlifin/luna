@@ -3670,7 +3670,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             | ExprView::MemViewUnion(_)
             | ExprView::MemEffectAtomic { .. }
             | ExprView::MemEffectJoin(..)
-            | ExprView::MemSeparated(..) => Ok(EvalFlow::Value(VmVal::UNIT)),
+            | ExprView::MemSeparated(..)
+            | ExprView::MemSubView(..) => Ok(EvalFlow::Value(VmVal::UNIT)),
             ExprView::QuoteExpr { fragment, .. } => {
                 let mut frag = body
                     .quote_fragments
@@ -9017,11 +9018,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     for (i, &limb) in iv.limbs.iter().take(4).enumerate() {
                         mag |= (limb as u128) << (i * 32);
                     }
-                    let bits = if iv.negative {
-                        mag.wrapping_neg()
-                    } else {
-                        mag
-                    };
+                    let bits = if iv.negative { mag.wrapping_neg() } else { mag };
                     Some((128u32, bits))
                 }
                 TermData::ValBitVec(bv) => {
@@ -9034,8 +9031,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 _ => None,
             };
             if let Some((src_w, raw_bits)) = raw_bits_opt
-                && let Some(unpacked) =
-                    self.unpack_bits_lsb_to_term(raw_bits, src_w, target_ty)?
+                && let Some(unpacked) = self.unpack_bits_lsb_to_term(raw_bits, src_w, target_ty)?
             {
                 return Ok(Some(ComptimeVal::term(unpacked)));
             }
@@ -9084,7 +9080,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
             TermData::Primitive(Primitive::Char) => {
                 let c = char::from_u32(raw_bits as u32).unwrap_or('\0');
-                Ok(Some(self.host.pool().intern_term(tid, &TermKey::ValChar(c))))
+                Ok(Some(
+                    self.host.pool().intern_term(tid, &TermKey::ValChar(c)),
+                ))
             }
             TermData::Primitive(p)
                 if matches!(
@@ -9144,7 +9142,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     )))
                 } else if let Ok(i32_v) = i32::try_from(signed_val) {
                     Ok(Some(
-                        self.host.pool().intern_term(tid, &TermKey::ValIntI32(i32_v)),
+                        self.host
+                            .pool()
+                            .intern_term(tid, &TermKey::ValIntI32(i32_v)),
                     ))
                 } else {
                     let neg = signed_val < 0;
@@ -9226,13 +9226,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                         let fty = if arg_vec.is_empty() {
                             df.ty
                         } else {
-                            semantic_pool::subst_term(
-                                self.host.pool(),
-                                tid,
-                                df.ty,
-                                0,
-                                &arg_vec,
-                            )
+                            semantic_pool::subst_term(self.host.pool(), tid, df.ty, 0, &arg_vec)
                         };
                         if let Some(inner) =
                             self.unpack_bits_lsb_to_term(raw_bits, src_width, fty)?

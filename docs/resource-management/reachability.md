@@ -15,16 +15,27 @@ reference -> expr.ref
 projection -> expr.id
 ~~~
 
-`&r T` 为 `T` 描述外部有效性要求；它不是另一种取址运算。其中 `r` 处于目标类型为 `builtin.MemoryView` 的规格上下文，按[接收者适配](../type/receiver-adaptation.md#ascell-目标引导适配)执行最浅层 `AsCell` 适配。多个限定可串联写作 `&a &b T`，也可分组简写为 `&(a, b) T`，语义均为区域依赖的并集。
+`&r T` 为 `T` 描述外部有效性要求；它不是另一种取址运算。其中 `r` 处于目标类型为 `verification.MemoryView` 的规格上下文，按[接收者适配](../type/receiver-adaptation.md#ascell-目标引导适配)执行最浅层 `AsCell` 适配。多个限定可串联写作 `&a &b T`，也可分组简写为 `&(a, b) T`，语义均为区域依赖的并集。高阶回调返回的可达性依赖使用 `f(a1, ...)'call_view` 投影（可在容器方法上与 `match` 组合，例如 `&(self match { value? => f(value)'call_view, null => empty_view() }) ?U`）。
 
 ## 正式定义
 
-### 可达集合谓词
+### 可达集合与统一视图包含谓词
 
-记 `R(x)` 为值 `x` 的外部有效性依赖在资源根上的集合。值自身的槽位和随值移交的所有权不自动成为外部依赖。DR-0008 的首批谓词在规格层使用，由资源验证器证明。
+记 `value'reach` 为值 `value` 的外部有效性依赖视图（类型为 `verification.MemoryView`）。值自身的槽位和随值移交的所有权不自动成为外部依赖。HO-DOSL 在验证器中以两大核心关系原语 `sub_view(a, b)`（$a \subseteq b$）与 `separated(a, b)`（$a \perp b$）统一求解可达性与分离性；`reach_subset` 与 `reach_static` 在 `library/verification/memory.fl` 中直接定义为纯库 `spec fn` 语法糖：
 
-- `reach_subset(x, y)` 要求 `R(x) ⊆ R(y)`。关系自反、传递，双向包含表达根集合相等。同根不代表投影区域相同，也不授予读写、别名或释放权限。
-- `reach_static(x)` 要求 `R(x)` 中的每个根都可以独立于当前调用栈存活。常量与静态存储满足该要求。若 `reach_subset(x, y)` 与 `reach_static(y)` 成立，则 `reach_static(x)` 成立。互相包含本身不能证明独立存活。
+~~~flurry
+pub spec fn reach_subset(value: T, bound: U) -> bool where T, U {
+    sub_view(value'reach, bound'reach)
+}
+
+pub spec fn reach_static(value: T) -> bool where T {
+    sub_view(value'reach, .immortal)
+}
+~~~
+
+- `sub_view(a, b)`（$a \subseteq b$）自反、传递、支持并集分解与根格 `.constant ⊆ .immortal`、`.global ⊆ .immortal`，并向下单调驱动 `separated`（$a \subseteq a' \land b \subseteq b' \land a' \perp b' \Rightarrow a \perp b$）与 `CapFact` 能力继承。
+- `reach_subset(x, y)` 展开为 `sub_view(x'reach, y'reach)`，表达 $R(x) \subseteq R(y)$。同根不代表投影区域相同，也不授予读写、别名或释放权限。
+- `reach_static(x)` 展开为 `sub_view(x'reach, .immortal)`，要求 `x'reach` 中的每个根都独立于当前调用栈存活（`.constant` 与 `.global` 满足该要求；`.local`、`.heap`、`.tls`、`.external` 均不满足）。若 `reach_subset(x, y)` 与 `reach_static(y)` 成立，则由 `sub_view` 传递性自动推出 `reach_static(x)`。
 
 ~~~flurry
 fn read_first(p: *i32, owner: *i32) -> i32
@@ -34,7 +45,7 @@ where requires:roots reach_subset(p, owner) and reach_static(owner)
 }
 ~~~
 
-当前检查支持在 `requires` 的合取项中对完整形参使用位置实参。调用点必须证明前提，函数体可使用已声明的前提。分支合并产生的多个可能来源不能直接作为右侧必有根的证明。来源未知的视图不能按空集处理。可达集合谓词不会生成运行时遍历，也不属于 PTC 类型命题。
+分支合并产生的多个可能来源不能直接作为右侧必有根的证明。来源未知的不透明值或视图保持抽象 `Reach(x)`，绝不按空集处理。可达集合与视图包含谓词不会生成运行时遍历，也不属于 PTC 类型命题。
 
 ### 要求与拥有
 
@@ -84,7 +95,7 @@ where requires:roots reach_subset(p, owner) and reach_static(owner)
 
 结果、写入外部对象的值和捕获环境，都必须在作用域退出清理（含逆序 `Drop`）之后仍满足依赖。把局部地址装进堆容器不会延长局部对象的生命；擦除类型也不会删除这项要求。
 
-来源根 `.constant`、`.heap`、`.local`、`.global`、`.tls`、`.external` 表示粗粒度来源类别上界，不证明具体对象永远有效。不同调用的局部存储不能合并成一个全程序的 `.local` 对象。
+来源根 `.constant`、`.global`、`.immortal`、`.heap`、`.local`、`.tls`、`.external` 表示粗粒度来源类别上界（其中 `.constant ⊆ .immortal` 且 `.global ⊆ .immortal`），不证明具体堆/局部对象永远有效。不同调用的局部存储不能合并成一个全程序的 `.local` 对象。
 
 ## 常见示例
 

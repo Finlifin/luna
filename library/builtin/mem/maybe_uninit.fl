@@ -1,8 +1,8 @@
 use mem.array.{Array, VariadicArrayBuffer}
 use mem.raw.{drop_in_place, ptr_add, ptr_cast, read, uninit_storage, write as raw_write, zeroed_storage}
-use primitives.{MemoryView, Type, usize}
-use protocols.memory.{carried_view, empty_effect}
+use primitives.{Type, usize}
 use protocols.resources.{Clone, Copy, Linear}
+use verification.MemoryView;
 
 pub use primitives.MaybeUninitStorage;
 
@@ -90,7 +90,7 @@ impl MaybeUninit<T> where T {
 
 impl Clone for MaybeUninit<T> where T :- Copy {
     spec fn clone_view(*self) -> MemoryView {
-        carried_view(self.raw.*)
+        self.raw.*'reach
     }
 
     fn clone(*self) -> Self {
@@ -100,7 +100,7 @@ impl Clone for MaybeUninit<T> where T :- Copy {
 
 impl Clone for MaybeUninitStorage<T> where T :- Copy {
     spec fn clone_view(*self) -> MemoryView {
-        carried_view(self.*)
+        self.*'reach
     }
 
     fn clone(*self) -> Self {
