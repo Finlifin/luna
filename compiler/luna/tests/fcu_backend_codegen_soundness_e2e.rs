@@ -1104,3 +1104,91 @@ pub fn main() -> i32 {
         "avx2_superset_caller (+avx2,+fma) should remain eligible to inline +avx2 @avx2_step at -O2:\n{sup_ir}"
     );
 }
+
+#[test]
+fn dr0013_issue_0120_specialization_and_drop_do_not_inherit_blanket_memory_none_or_readonly() {
+    let src = r#"
+use std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};
+
+static COUNTER: AtomicU64 = static_atomic_u64(0u64);
+
+trait Act {
+    fn run() -> i32;
+}
+impl Act for T where T {
+    fn run() -> i32 { 1i32 }
+}
+impl Act for u64 {
+    fn run() -> i32 {
+        let _ = COUNTER.fetch_add(20u64, AtomicOrdering.relaxed);
+        1i32
+    }
+}
+
+trait Touch {
+    fn touch(p: *Self) -> i32;
+}
+impl Touch for T where T {
+    fn touch(p: *Self) -> i32 {
+        let _ = p;
+        0i32
+    }
+}
+impl Touch for u64 {
+    fn touch(p: *u64) -> i32 {
+        p.* = 21u64;
+        1i32
+    }
+}
+
+struct DropBump {
+    delta: u64,
+}
+impl Drop for DropBump {
+    fn drop(*self) {
+        let _ = COUNTER.fetch_add(self.delta.*, AtomicOrdering.relaxed);
+    }
+}
+
+^attrs.compilation.inline_never
+fn call_act() -> i32 where T {
+    T.as(Act).run()
+}
+
+^attrs.compilation.inline_never
+fn wrapper_act() -> i32 {
+    let _ = call_act<u64>();
+    0i32
+}
+
+^attrs.compilation.inline_never
+fn call_touch(p: *T) -> i32 where T {
+    T.as(Touch).touch(p)
+}
+
+^attrs.compilation.inline_never
+fn consume_generic(x: T) -> i32 where T {
+    let _ = x;
+    0i32
+}
+
+pub fn main() -> i32 {
+    let _ = wrapper_act();
+    var slot: u64 = 0u64;
+    let _ = call_touch(slot.ref);
+    let _ = consume_generic(DropBump { delta: 1u64 });
+    let c = COUNTER.load(AtomicOrdering.relaxed);
+    (c + slot).as(i32)
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run("dr0013_issue_0120", src, opt);
+        assert_eq!(
+            out.status.code(),
+            Some(42),
+            "DR-0013 / issue_0120 specialization/drop summary test failed at {opt:?}: status={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}

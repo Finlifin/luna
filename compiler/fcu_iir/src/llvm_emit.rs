@@ -2782,6 +2782,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             cgu.unit_indices.iter().copied(),
         );
 
+        let unit_by_symbol: FxHashMap<&str, usize> = all_units
+            .iter()
+            .enumerate()
+            .map(|(i, u)| (u.symbol.as_str(), i))
+            .collect();
+
         // 2. Resolve external declarations at their typed uses. A CGU dependency
         // contains an ABI hash, not enough information to declare a prototype.
         for &idx in &cgu.unit_indices {
@@ -2789,6 +2795,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 &all_units[idx],
                 all_units,
                 &calls.by_key,
+                &unit_by_symbol,
                 calls.reaches_cycle[idx],
             )?;
         }
@@ -2811,8 +2818,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let units = std::slice::from_ref(unit);
         self.volatile = VolatileBodies::collect(self.fcu, units);
         let calls = crate::concrete_calls::ConcreteCalls::new(self.fcu, units, [0]);
-        let fid =
-            self.emit_unit_body_unchecked(unit, units, &calls.by_key, calls.reaches_cycle[0])?;
+        let unit_by_symbol: FxHashMap<&str, usize> = units
+            .iter()
+            .enumerate()
+            .map(|(i, u)| (u.symbol.as_str(), i))
+            .collect();
+        let fid = self.emit_unit_body_unchecked(
+            unit,
+            units,
+            &calls.by_key,
+            &unit_by_symbol,
+            calls.reaches_cycle[0],
+        )?;
         self.sink.end_module();
         Ok(fid)
     }
@@ -2822,6 +2839,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         unit: &IirUnit,
         all_units: &[IirUnit],
         unit_by_key: &FxHashMap<(DeclId, Vec<TermId>, crate::mono::RuntimeEnvShapeId), usize>,
+        unit_by_symbol: &FxHashMap<&str, usize>,
         reaches_cycle: bool,
     ) -> Result<LlvmFnId, EmitError> {
         let ev_slots = if unit.link_attrs.abi == CallConv::FlurryFast {
@@ -2951,16 +2969,24 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
         // Attach ALL certified function attributes directly from `FnVerificationSummary`
         // (and concrete monomorphized CGU call graph / C ABI `sret`+`byval` promotion!).
-        self.attach_certified_fn_attrs(
+        let (has_opaque_call, callee_mem) = self.attach_certified_fn_attrs(
             func,
             unit,
             all_units,
             unit_by_key,
+            unit_by_symbol,
             reaches_cycle,
             has_sret,
             has_indirect_param,
         );
-        self.attach_certified_param_attrs(func, unit, &param_phys_indices, env_base);
+        self.attach_certified_param_attrs(
+            func,
+            unit,
+            &param_phys_indices,
+            env_base,
+            has_opaque_call,
+            callee_mem,
+        );
         for (pidx, tattr, ty) in param_type_attrs {
             self.sink.add_param_type_attr(func, pidx, tattr, ty);
             if tattr == LlvmTypeParamAttr::SRet {
@@ -4300,6 +4326,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         root_unit: &IirUnit,
         all_units: &[IirUnit],
         unit_by_key: &FxHashMap<(DeclId, Vec<TermId>, crate::mono::RuntimeEnvShapeId), usize>,
+        unit_by_symbol: &FxHashMap<&str, usize>,
     ) -> (bool, bool, bool, bool, MemoryEffect) {
         let mut may_trap = false;
         let mut has_opaque_call = false;
@@ -4390,9 +4417,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         may_trap = true;
                     }
                     Some(
-                        IirInstView::BitUpdate { selections, .. }
-                        | IirInstView::BitWritePtr { selections, .. },
+                        IirInstView::BitUpdate { ref selections, .. }
+                        | IirInstView::BitWritePtr { ref selections, .. },
                     ) => {
+                        if !is_root && matches!(view, Some(IirInstView::BitWritePtr { .. })) {
+                            merge_callee_mem(&mut callee_mem, MemoryEffect::ArgMemReadWrite);
+                        }
                         if selections.iter().any(|s| {
                             matches!(
                                 s,
@@ -4516,6 +4546,36 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         }
                     }
                     Some(
+                        IirInstView::DropCall { drop_glue_idx, .. }
+                        | IirInstView::DropCallPtr { drop_glue_idx, .. },
+                    ) => {
+                        // DR-0013 / Issue 0120: Follow concrete monomorphized drop glue units
+                        // so specialized `Drop` impls on generic `T` override stale generic
+                        // summaries on callers.
+                        if let Some(root) = unit.drop_glues.get(drop_glue_idx as usize) {
+                            let sym = crate::mono::mangle_drop_glue_symbol(self.fcu, root);
+                            if let Some(&ui) = unit_by_symbol.get(sym.as_str()) {
+                                if visited_units.insert(ui)
+                                    && let Some(callee_unit) = all_units.get(ui)
+                                {
+                                    worklist.push(callee_unit);
+                                }
+                            } else if crate::lower::term_needs_drop_iir(self.fcu, root.ty, 0) {
+                                may_trap = true;
+                                has_opaque_call = true;
+                                callee_no_free = false;
+                                callee_no_sync = false;
+                                callee_mem = MemoryEffect::Unknown;
+                            }
+                        }
+                    }
+                    Some(IirInstView::WritePtr { .. }) if !is_root => {
+                        merge_callee_mem(&mut callee_mem, MemoryEffect::ArgMemReadWrite);
+                    }
+                    Some(IirInstView::StaticAddr(_)) if !is_root => {
+                        merge_callee_mem(&mut callee_mem, MemoryEffect::ReadOnly);
+                    }
+                    Some(
                         IirInstView::CallIndirect { .. }
                         | IirInstView::DynCall { .. }
                         | IirInstView::DropTraitObject { .. },
@@ -4570,7 +4630,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     #[allow(dead_code)]
     fn unit_may_trap_at_llvm_emit(&self, unit: &IirUnit) -> bool {
         let empty = FxHashMap::default();
-        let (may_trap, has_opaque_call, _, _, _) = self.scan_emit_safety(unit, &[], &empty);
+        let empty_syms = FxHashMap::default();
+        let (may_trap, has_opaque_call, _, _, _) =
+            self.scan_emit_safety(unit, &[], &empty, &empty_syms);
         may_trap || has_opaque_call
     }
 
@@ -4580,15 +4642,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         unit: &IirUnit,
         all_units: &[IirUnit],
         unit_by_key: &FxHashMap<(DeclId, Vec<TermId>, crate::mono::RuntimeEnvShapeId), usize>,
+        unit_by_symbol: &FxHashMap<&str, usize>,
         reaches_cycle: bool,
         has_sret: bool,
         has_indirect_param: bool,
-    ) {
+    ) -> (bool, MemoryEffect) {
         let b = &unit.behavior;
         let uses_cap = unit.uses_capturing_continuations(self.fcu);
         let returns_never = unwrap_value_term(self.fcu, unit.return_ty.core) == TermId::NEVER;
         let (scan_may_trap, has_opaque_call, callee_no_free, callee_no_sync, callee_mem) =
-            self.scan_emit_safety(unit, all_units, unit_by_key);
+            self.scan_emit_safety(unit, all_units, unit_by_key, unit_by_symbol);
         let may_trap = reaches_cycle
             || returns_never
             || !b.no_trap_or_unwind()
@@ -4670,6 +4733,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         if unit.link_attrs.cold {
             self.sink.add_fn_attr(func, LlvmFnAttr::Cold);
         }
+        (has_opaque_call, callee_mem)
     }
 
     /// Issue 0111: If local `l`'s declared storage slot type wraps `target_ty_term` in one or
@@ -4720,8 +4784,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         unit: &IirUnit,
         param_phys_indices: &[Option<u32>],
         env_base: u32,
+        has_opaque_call: bool,
+        callee_mem: MemoryEffect,
     ) {
         let unit_volatile = self.unit_accesses_volatile(unit);
+        // DR-0013 / Issue 0120: Reconcile pointer parameter attributes against concrete
+        // monomorphized callees so a specialized trait or `Drop` impl writing/reading/capturing
+        // a pointer argument never inherits stale blanket `readonly`/`writeonly`/`nocapture`.
+        let callee_may_write = has_opaque_call
+            || matches!(
+                callee_mem,
+                MemoryEffect::ArgMemReadWrite | MemoryEffect::Unknown
+            );
+        let callee_may_read = has_opaque_call || callee_mem != MemoryEffect::None;
+        let callee_may_capture = has_opaque_call || callee_mem == MemoryEffect::Unknown;
         for (i, p) in unit.params.iter().enumerate() {
             let Some(idx) = param_phys_indices.get(i).copied().flatten() else {
                 continue;
@@ -4736,17 +4812,23 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             if !param_volatile && p.ptr_attrs.contains(PointerParamAttrs::NOALIAS) {
                 self.sink.add_param_attr(func, idx, LlvmParamAttr::NoAlias);
             }
-            if !param_volatile && p.ptr_attrs.contains(PointerParamAttrs::READONLY) {
+            if !param_volatile
+                && !callee_may_write
+                && p.ptr_attrs.contains(PointerParamAttrs::READONLY)
+            {
                 self.sink.add_param_attr(func, idx, LlvmParamAttr::ReadOnly);
             }
-            if !param_volatile && p.ptr_attrs.contains(PointerParamAttrs::WRITEONLY) {
+            if !param_volatile
+                && !callee_may_read
+                && p.ptr_attrs.contains(PointerParamAttrs::WRITEONLY)
+            {
                 self.sink
                     .add_param_attr(func, idx, LlvmParamAttr::WriteOnly);
             }
             if p.ptr_attrs.contains(PointerParamAttrs::NONNULL) {
                 self.sink.add_param_attr(func, idx, LlvmParamAttr::NonNull);
             }
-            if p.ptr_attrs.contains(PointerParamAttrs::NO_CAPTURE) {
+            if !callee_may_capture && p.ptr_attrs.contains(PointerParamAttrs::NO_CAPTURE) {
                 self.sink
                     .add_param_attr(func, idx, LlvmParamAttr::NoCapture);
             }
