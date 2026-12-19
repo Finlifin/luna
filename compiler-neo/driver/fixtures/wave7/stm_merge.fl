@@ -1,0 +1,36 @@
+use std.sync.stm.{StmErr, TVar, Tx, atomically, or_else, retry}
+
+pub fn main() -> i32 {
+    var cell = TVar<i64>.new(20i64);
+    let p = cell.ref;
+    let first =
+        atomically(
+            |tx: *Tx| -> !StmErr i64 {
+                or_else(
+                    tx,
+                    |child: *Tx| -> !StmErr i64 {
+                        let n = child.read(p)!;
+                        child.write(p, n + 1i64)!;
+                        n
+                    },
+                    |fallback: *Tx| -> !StmErr i64 { 0i64 },
+                )
+            },
+        );
+    let second =
+        atomically(
+            |tx: *Tx| -> !StmErr i64 {
+                or_else(
+                    tx,
+                    |child: *Tx| -> !StmErr i64 {
+                        let n = child.read(p)!;
+                        child.write(p, n + 5i64)!;
+                        let _never: NoReturn = retry()!;
+                        0i64
+                    },
+                    |fallback: *Tx| -> !StmErr i64 { fallback.read(p)! + 1i64 },
+                )
+            },
+        );
+    if cell.read_atomic() == 21i64 { (first + second).as(i32) } else { 1i32 }
+}

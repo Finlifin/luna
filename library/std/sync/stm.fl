@@ -630,7 +630,10 @@ where
         error StmErr.Retry
     }
 
-    fn merge_reads_from(*self, child: *Tx<.A = A, .allocator = alloc>) -> !StmErr void {
+    fn merge_reads_from(*self, child: *Tx<.A = A, .allocator = alloc>) -> !StmErr void
+    where
+        requires separated(self, child),
+    {
         let n = child.reads.len();
         var i: usize = 0usize;
         while i < n {
@@ -644,7 +647,10 @@ where
         }
     }
 
-    fn merge_writes_from(*self, child: *Tx<.A = A, .allocator = alloc>) -> !StmErr void {
+    fn merge_writes_from(*self, child: *Tx<.A = A, .allocator = alloc>) -> !StmErr void
+    where
+        requires separated(self, child),
+    {
         let n = child.writes.len();
         var i: usize = 0usize;
         while i < n {
