@@ -1473,12 +1473,31 @@ fn lower_layout<const HFA: bool>(
                     DeclKind::Newtype => {
                         let words = fcu.pool.extra_slice(hdr.fields);
                         if let Some(w) = words.chunks_exact(2).next() {
-                            return lower_layout::<HFA>(
+                            let inner = lower_layout::<HFA>(
                                 fcu,
                                 TermId(w[1]),
                                 &resolved_args,
                                 depth + 1,
                             );
+                            if hdr.align_override > 1
+                                && physical_type_size_align(&inner, ptr_bits).1
+                                    < u64::from(hdr.align_override)
+                            {
+                                return PhysicalLlvmType::Struct {
+                                    fields: vec![
+                                        inner,
+                                        PhysicalLlvmType::Alignment(hdr.align_override),
+                                    ],
+                                    packed: false,
+                                };
+                            }
+                            return inner;
+                        }
+                        if hdr.align_override > 1 {
+                            return PhysicalLlvmType::Struct {
+                                fields: vec![PhysicalLlvmType::Alignment(hdr.align_override)],
+                                packed: false,
+                            };
                         }
                         return PhysicalLlvmType::Struct {
                             fields: Vec::new(),
@@ -1487,11 +1506,24 @@ fn lower_layout<const HFA: bool>(
                     }
                     DeclKind::Enum | DeclKind::SyntheticEnum => {
                         if let Some(pe) = fcu.pattern_enums.read().get(&decl) {
-                            return PhysicalLlvmType::Int(pe.bit_width.max(1));
+                            let inner = PhysicalLlvmType::Int(pe.bit_width.max(1));
+                            if hdr.align_override > 1
+                                && physical_type_size_align(&inner, ptr_bits).1
+                                    < u64::from(hdr.align_override)
+                            {
+                                return PhysicalLlvmType::Struct {
+                                    fields: vec![
+                                        inner,
+                                        PhysicalLlvmType::Alignment(hdr.align_override),
+                                    ],
+                                    packed: false,
+                                };
+                            }
+                            return inner;
                         }
                         let info =
                             enum_physical_layout_info(fcu, hdr.variants, &resolved_args, depth + 1);
-                        return match info.repr {
+                        let base = match info.repr {
                             EnumPhysicalRepr::ZeroSized => PhysicalLlvmType::Struct {
                                 fields: Vec::new(),
                                 packed: false,
@@ -1506,8 +1538,19 @@ fn lower_layout<const HFA: bool>(
                                             fields: Vec::new(),
                                             packed: false,
                                         }
+                                    } else if hdr.align_override > 1
+                                        && physical_type_size_align(&single, ptr_bits).1
+                                            < u64::from(hdr.align_override)
+                                    {
+                                        return PhysicalLlvmType::Struct {
+                                            fields: vec![
+                                                single,
+                                                PhysicalLlvmType::Alignment(hdr.align_override),
+                                            ],
+                                            packed: false,
+                                        };
                                     } else {
-                                        single
+                                        return single;
                                     }
                                 } else {
                                     PhysicalLlvmType::Struct {
@@ -1532,6 +1575,7 @@ fn lower_layout<const HFA: bool>(
                                 }
                             }
                         };
+                        return apply_enum_align_override(base, hdr.align_override, ptr_bits);
                     }
                     _ => {}
                 }
@@ -1887,6 +1931,200 @@ fn enum_physical_layout_info(
         single_variant_fields,
         max_payload_bytes: max_bytes,
         max_payload_align: max_align,
+    }
+}
+
+/// Parse a comma-separated LLVM target-feature specification (`"+avx2, fma, -sse3"`)
+/// into ordered `(feature_name, enabled)` overrides.
+pub fn parse_target_feature_overrides(raw: &str) -> Vec<(String, bool)> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('-') {
+            let name = rest.trim();
+            if !name.is_empty() {
+                out.push((name.to_owned(), false));
+            }
+        } else {
+            let name = trimmed.strip_prefix('+').unwrap_or(trimmed).trim();
+            if !name.is_empty() {
+                out.push((name.to_owned(), true));
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` when `fn_raw` enables or disables any target feature relative to
+/// the target's `baseline` feature set (DR-0017).
+pub fn has_extra_target_features(baseline: &[(String, bool)], fn_raw: Option<&str>) -> bool {
+    let Some(raw) = fn_raw else {
+        return false;
+    };
+    let mut base_map: std::collections::BTreeMap<&str, bool> = std::collections::BTreeMap::new();
+    for (feat, enabled) in baseline {
+        base_map.insert(feat.as_str(), *enabled);
+    }
+    let mut effective = base_map.clone();
+    let parsed = parse_target_feature_overrides(raw);
+    for (feat, enabled) in &parsed {
+        effective.insert(feat.as_str(), *enabled);
+    }
+    parsed.iter().any(|(feat, _)| {
+        effective.get(feat.as_str()).copied().unwrap_or(false)
+            != base_map.get(feat.as_str()).copied().unwrap_or(false)
+    })
+}
+
+/// Returns `true` iff inlining a callee with `callee_raw` into a caller with `caller_raw`
+/// on `baseline` target features is ISA-safe (DR-0017):
+/// - every feature enabled in `callee` must be enabled in `caller`, and
+/// - any feature explicitly disabled in `callee` (`-feat`) must not be enabled in `caller`.
+pub fn target_features_inline_compatible(
+    baseline: &[(String, bool)],
+    caller_raw: Option<&str>,
+    callee_raw: Option<&str>,
+) -> bool {
+    if caller_raw == callee_raw {
+        return true;
+    }
+    let mut caller_map: std::collections::BTreeMap<String, bool> =
+        std::collections::BTreeMap::new();
+    let mut callee_map: std::collections::BTreeMap<String, bool> =
+        std::collections::BTreeMap::new();
+    for (feat, enabled) in baseline {
+        caller_map.insert(feat.clone(), *enabled);
+        callee_map.insert(feat.clone(), *enabled);
+    }
+    if let Some(raw) = caller_raw {
+        for (feat, enabled) in parse_target_feature_overrides(raw) {
+            caller_map.insert(feat, enabled);
+        }
+    }
+    let mut callee_explicit_disabled: Vec<String> = Vec::new();
+    if let Some(raw) = callee_raw {
+        for (feat, enabled) in parse_target_feature_overrides(raw) {
+            callee_map.insert(feat.clone(), enabled);
+            if !enabled {
+                callee_explicit_disabled.push(feat);
+            }
+        }
+    }
+    for (feat, callee_en) in &callee_map {
+        if *callee_en && !caller_map.get(feat).copied().unwrap_or(false) {
+            return false;
+        }
+    }
+    for feat in &callee_explicit_disabled {
+        if !callee_map.get(feat).copied().unwrap_or(false)
+            && caller_map.get(feat).copied().unwrap_or(false)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Append or wrap `PhysicalLlvmType::Alignment(align_override)` onto an enum physical
+/// representation when `align_override > 1` exceeds its natural alignment (#0246).
+fn apply_enum_align_override(
+    phys: PhysicalLlvmType,
+    align_override: u32,
+    ptr_bits: u32,
+) -> PhysicalLlvmType {
+    if align_override <= 1
+        || physical_type_size_align(&phys, ptr_bits).1 >= u64::from(align_override)
+    {
+        return phys;
+    }
+    match phys {
+        PhysicalLlvmType::Struct {
+            mut fields,
+            packed: false,
+        } => {
+            fields.push(PhysicalLlvmType::Alignment(align_override));
+            PhysicalLlvmType::Struct {
+                fields,
+                packed: false,
+            }
+        }
+        other => PhysicalLlvmType::Struct {
+            fields: vec![other, PhysicalLlvmType::Alignment(align_override)],
+            packed: false,
+        },
+    }
+}
+
+/// Returns `true` when `ty_term` is a `DeclKind::Newtype` whose explicit
+/// `^attrs.layout.align(N)` exceeds its inner field's physical alignment, causing
+/// `lower_layout` to wrap it in `{ inner, Alignment(N) }` (#0246).
+pub(crate) fn is_overaligned_newtype(fcu: &Fcu, ty_term: TermId) -> bool {
+    let TermData::Nominal { decl, args } = fcu.pool.view(ty_term) else {
+        return false;
+    };
+    let Some(hdr) = fcu.decls.nominals.get(decl.0) else {
+        return false;
+    };
+    if hdr.kind != DeclKind::Newtype || hdr.align_override <= 1 {
+        return false;
+    }
+    let words = fcu.pool.extra_slice(hdr.fields);
+    let Some(w) = words.chunks_exact(2).next() else {
+        return false;
+    };
+    let resolved_args: Vec<SubstTerm> = args
+        .into_iter()
+        .map(|a| resolve_in_env(fcu, a, &[]))
+        .collect();
+    let inner = lower_layout::<false>(fcu, TermId(w[1]), &resolved_args, 0);
+    physical_type_size_align(&inner, fcu.target_pointer_bits).1 < u64::from(hdr.align_override)
+}
+
+/// Returns `true` when `ty_term` is a scalar-backed enum (`PatternEnum`, `UnitTag`,
+/// or 1-field `SingleVariantPayload`) whose explicit `^attrs.layout.align(N)` wrapped
+/// its value inside `{ inner, Alignment(N) }` (#0246).
+pub(crate) fn is_overaligned_scalar_enum(fcu: &Fcu, decl: DeclId, ty_term: TermId) -> bool {
+    let Some(hdr) = fcu.decls.nominals.get(decl.0) else {
+        return false;
+    };
+    if !matches!(hdr.kind, DeclKind::Enum | DeclKind::SyntheticEnum) || hdr.align_override <= 1 {
+        return false;
+    }
+    if let Some(pe) = fcu.pattern_enums.read().get(&decl) {
+        let (_, a) = physical_type_size_align(
+            &PhysicalLlvmType::Int(pe.bit_width.max(1)),
+            fcu.target_pointer_bits,
+        );
+        return a < u64::from(hdr.align_override);
+    }
+    let resolved_args: Vec<SubstTerm> = match fcu.pool.view(ty_term) {
+        TermData::Nominal { args, .. } => args
+            .into_iter()
+            .map(|a| resolve_in_env(fcu, a, &[]))
+            .collect(),
+        _ => Vec::new(),
+    };
+    let info = enum_physical_layout_info(fcu, hdr.variants, &resolved_args, 0);
+    match info.repr {
+        EnumPhysicalRepr::UnitTag { tag_bits } => {
+            let (_, a) = physical_type_size_align(
+                &PhysicalLlvmType::Int(tag_bits),
+                fcu.target_pointer_bits,
+            );
+            a < u64::from(hdr.align_override)
+        }
+        EnumPhysicalRepr::SingleVariantPayload { field_count: 1 } => info
+            .single_variant_fields
+            .first()
+            .is_some_and(|single| {
+                !matches!(single, PhysicalLlvmType::Void)
+                    && physical_type_size_align(single, fcu.target_pointer_bits).1
+                        < u64::from(hdr.align_override)
+            }),
+        _ => false,
     }
 }
 
@@ -4417,7 +4655,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             self.sink.add_fn_attr(func, LlvmFnAttr::Memory(mem));
         }
         match unit.link_attrs.inline_hint {
-            InlineHint::Always => self.sink.add_fn_attr(func, LlvmFnAttr::AlwaysInline),
+            InlineHint::Always => {
+                // DR-0017: never force-inline a function carrying non-baseline `target_feature`s.
+                if !has_extra_target_features(
+                    &self.fcu.target_features,
+                    self.fcu.decls.target_features(unit.key.decl).as_deref(),
+                ) {
+                    self.sink.add_fn_attr(func, LlvmFnAttr::AlwaysInline);
+                }
+            }
             InlineHint::Never => self.sink.add_fn_attr(func, LlvmFnAttr::NoInline),
             InlineHint::Default => {}
         }
@@ -8199,7 +8445,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             | IirInstView::Array(items)
             | IirInstView::AnonRecord(items)
             | IirInstView::Record { fields: items, .. } => {
-                // Newtypes wrap a single field transparently.
+                // Newtypes wrap a single field (transparently unless over-aligned; #0246).
                 if let TermData::Nominal { decl, args } = self.fcu.pool.view(inst_ty_term) {
                     if self
                         .fcu
@@ -8209,7 +8455,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         .is_some_and(|h| h.kind == DeclKind::Newtype)
                     {
                         if let Some(first) = items.into_iter().next() {
-                            return self.emit_inst(ctx, first);
+                            let fv = self.emit_inst(ctx, first)?;
+                            if is_overaligned_newtype(self.fcu, inst_ty_term) {
+                                let agg = self.sink.const_undef(inst_ty);
+                                return Ok(self.sink.build_insert_value(agg, fv, 0, "nt_wrap"));
+                            }
+                            return Ok(fv);
                         }
                         return Ok(self.sink.const_null(inst_ty));
                     }
@@ -8274,7 +8525,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if let Some(pe) = self.fcu.pattern_enums.read().get(&declaration).cloned()
                     && let Some(vspec) = pe.variants.get(index as usize)
                 {
-                    let mut acc = self.const_int_u128(inst_ty, pe.bit_width, vspec.fixed_value);
+                    let pe_int_ty = self.sink.define_type(LlvmTypeDesc::Int(pe.bit_width.max(1)));
+                    let mut acc = self.const_int_u128(pe_int_ty, pe.bit_width, vspec.fixed_value);
                     for (fi, item) in fields.into_iter().enumerate() {
                         let fv = self.emit_inst(ctx, item)?;
                         if let Some(fspec) = vspec.fields.get(fi) {
@@ -8315,7 +8567,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     if !vspec.ranges.is_empty() && !vspec.covers_full_width(pe.bit_width) {
                         let in_range = self.emit_pattern_enum_range_check(
                             acc,
-                            inst_ty,
+                            pe_int_ty,
                             pe.bit_width,
                             &vspec.ranges,
                         );
@@ -8329,6 +8581,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         self.sink.build_unreachable();
                         self.sink.position_at_end(ok_bb);
                         ctx.current_bb = ok_bb;
+                    }
+                    if is_overaligned_scalar_enum(self.fcu, declaration, inst_ty_term) {
+                        let agg = self.sink.const_undef(inst_ty);
+                        return Ok(self.sink.build_insert_value(agg, acc, 0, "pe_align"));
                     }
                     return Ok(acc);
                 }
@@ -8351,14 +8607,28 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 match repr {
                     EnumPhysicalRepr::ZeroSized => Ok(self.sink.const_null(inst_ty)),
-                    EnumPhysicalRepr::UnitTag { .. } => {
-                        Ok(self.sink.const_int(inst_ty, index as u64, false))
+                    EnumPhysicalRepr::UnitTag { tag_bits } => {
+                        let tag_ty = self.sink.define_type(LlvmTypeDesc::Int(tag_bits));
+                        let tag_v = self.sink.const_int(tag_ty, index as u64, false);
+                        if is_overaligned_scalar_enum(self.fcu, declaration, inst_ty_term) {
+                            let agg = self.sink.const_undef(inst_ty);
+                            Ok(self.sink.build_insert_value(agg, tag_v, 0, "ev_align"))
+                        } else {
+                            Ok(tag_v)
+                        }
                     }
                     EnumPhysicalRepr::SingleVariantPayload { .. } => {
                         if field_vals.is_empty() {
                             Ok(self.sink.const_null(inst_ty))
                         } else if field_vals.len() == 1 {
-                            Ok(field_vals[0].0)
+                            if is_overaligned_scalar_enum(self.fcu, declaration, inst_ty_term) {
+                                let agg = self.sink.const_undef(inst_ty);
+                                Ok(self
+                                    .sink
+                                    .build_insert_value(agg, field_vals[0].0, 0, "ev_align"))
+                            } else {
+                                Ok(field_vals[0].0)
+                            }
                         } else {
                             let mut agg = self.sink.const_undef(inst_ty);
                             for (fi, (fv, _)) in field_vals.into_iter().enumerate() {
@@ -8399,7 +8669,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if let Some(pe) = self.fcu.pattern_enums.read().get(&declaration).cloned()
                     && let Some(vspec) = pe.variants.get(index as usize)
                 {
-                    return Ok(self.const_int_u128(inst_ty, pe.bit_width, vspec.fixed_value));
+                    let pe_int_ty = self.sink.define_type(LlvmTypeDesc::Int(pe.bit_width.max(1)));
+                    let word = self.const_int_u128(pe_int_ty, pe.bit_width, vspec.fixed_value);
+                    if is_overaligned_scalar_enum(self.fcu, declaration, inst_ty_term) {
+                        let agg = self.sink.const_undef(inst_ty);
+                        return Ok(self.sink.build_insert_value(agg, word, 0, "pe_align"));
+                    }
+                    return Ok(word);
                 }
                 let args: Vec<TermId> = match self.fcu.pool.view(inst_ty_term) {
                     TermData::Nominal { args, .. } => args.into_iter().collect(),
@@ -8409,8 +8685,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     EnumPhysicalRepr::ZeroSized | EnumPhysicalRepr::SingleVariantPayload { .. } => {
                         Ok(self.sink.const_null(inst_ty))
                     }
-                    EnumPhysicalRepr::UnitTag { .. } => {
-                        Ok(self.sink.const_int(inst_ty, index as u64, false))
+                    EnumPhysicalRepr::UnitTag { tag_bits } => {
+                        let tag_ty = self.sink.define_type(LlvmTypeDesc::Int(tag_bits));
+                        let tag_v = self.sink.const_int(tag_ty, index as u64, false);
+                        if is_overaligned_scalar_enum(self.fcu, declaration, inst_ty_term) {
+                            let agg = self.sink.const_undef(inst_ty);
+                            Ok(self.sink.build_insert_value(agg, tag_v, 0, "ev_align"))
+                        } else {
+                            Ok(tag_v)
+                        }
                     }
                     EnumPhysicalRepr::TaggedUnion { tag_bits } => {
                         let slot = self.sink.build_alloca(inst_ty, "enum_unit_tmp");
@@ -8478,6 +8761,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if let TermData::Nominal { decl, args } = self.fcu.pool.view(val_term) {
                     if let Some(hdr) = self.fcu.decls.nominals.get(decl.0) {
                         if hdr.kind == DeclKind::Newtype {
+                            if is_overaligned_newtype(self.fcu, val_term) {
+                                return Ok(self.sink.build_extract_value(v, 0, "nt_unwrap"));
+                            }
                             return Ok(v);
                         }
                         if hdr.kind == DeclKind::Union {
@@ -8930,50 +9216,117 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 {
                     return Ok(opt_v);
                 }
-                let v = self.emit_inst(ctx, operand)?;
-                let src_core = ctx.unit.tys[operand.index()].core;
+                let mut v = self.emit_inst(ctx, operand)?;
+                let mut src_core = ctx.unit.tys[operand.index()].core;
+                // Unwrap any over-aligned newtype or over-aligned scalar enum wrapper
+                // (`{ inner, Alignment(N) }`) on the source before conversion (#0246).
+                for _ in 0..16 {
+                    if is_overaligned_newtype(self.fcu, src_core) {
+                        v = self.sink.build_extract_value(v, 0, "nt_unwrap");
+                        if let Some(inner) = self.project_field_term(src_core, 0) {
+                            src_core = inner;
+                        } else {
+                            break;
+                        }
+                    } else if let TermData::Nominal { decl, .. } = self.fcu.pool.view(src_core)
+                        && is_overaligned_scalar_enum(self.fcu, decl, src_core)
+                    {
+                        v = self.sink.build_extract_value(v, 0, "enum_unwrap");
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                // Collect any over-aligned newtype or over-aligned scalar enum wrappers
+                // on the destination so we convert to the inner representation first, then wrap.
+                let mut dst_core = inst_ty_term;
+                let mut dst_wrap_tys: smallvec::SmallVec<[LlvmTypeId; 2]> =
+                    smallvec::SmallVec::new();
+                let mut dst_inner_override: Option<LlvmTypeId> = None;
+                for _ in 0..16 {
+                    if is_overaligned_newtype(self.fcu, dst_core) {
+                        dst_wrap_tys.push(self.lower_type(dst_core));
+                        if let Some(inner) = self.project_field_term(dst_core, 0) {
+                            dst_core = inner;
+                        } else {
+                            break;
+                        }
+                    } else if let TermData::Nominal { decl, args } = self.fcu.pool.view(dst_core)
+                        && is_overaligned_scalar_enum(self.fcu, decl, dst_core)
+                    {
+                        dst_wrap_tys.push(self.lower_type(dst_core));
+                        if let Some(pe) = self.fcu.pattern_enums.read().get(&decl) {
+                            dst_inner_override =
+                                Some(self.sink.define_type(LlvmTypeDesc::Int(pe.bit_width.max(1))));
+                        } else {
+                            let arg_vec: Vec<TermId> = args.into_iter().collect();
+                            if let EnumPhysicalRepr::UnitTag { tag_bits } =
+                                enum_physical_repr(self.fcu, decl, &arg_vec)
+                            {
+                                dst_inner_override =
+                                    Some(self.sink.define_type(LlvmTypeDesc::Int(tag_bits)));
+                            }
+                        }
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                let conv_dst_ty = dst_inner_override.unwrap_or_else(|| {
+                    if dst_wrap_tys.is_empty() {
+                        inst_ty
+                    } else {
+                        self.lower_type(dst_core)
+                    }
+                });
                 // The checked name view shares the read-only text descriptor.
-                if op == UnaryConvOp::PrimitiveConvert
-                    && inst_ty_term == TermId::STR
+                let mut conv_val = if op == UnaryConvOp::PrimitiveConvert
+                    && dst_core == TermId::STR
                     && unwrap_value_term(self.fcu, src_core) == TermId::SYMBOL
                 {
-                    return Ok(v);
-                }
-                let is_float = |t: TermId| {
-                    matches!(
-                        self.fcu.pool.view(t),
-                        TermData::Primitive(
-                            semantic_pool::Primitive::F16
-                                | semantic_pool::Primitive::Bf16
-                                | semantic_pool::Primitive::F32
-                                | semantic_pool::Primitive::F64
-                        )
-                    )
-                };
-                let is_bitvec = |t: TermId| {
-                    matches!(
-                        self.fcu.pool.view(t),
-                        TermData::Primitive(semantic_pool::Primitive::BitVec(_))
-                    )
-                };
-                let effective_op = if op == UnaryConvOp::PrimitiveConvert
-                    && ((is_bitvec(src_core) && is_float(inst_ty_term))
-                        || (is_float(src_core) && is_bitvec(inst_ty_term)))
-                {
-                    UnaryConvOp::BitConvert
+                    v
                 } else {
-                    op
+                    let is_float = |t: TermId| {
+                        matches!(
+                            self.fcu.pool.view(t),
+                            TermData::Primitive(
+                                semantic_pool::Primitive::F16
+                                    | semantic_pool::Primitive::Bf16
+                                    | semantic_pool::Primitive::F32
+                                    | semantic_pool::Primitive::F64
+                            )
+                        )
+                    };
+                    let is_bitvec = |t: TermId| {
+                        matches!(
+                            self.fcu.pool.view(t),
+                            TermData::Primitive(semantic_pool::Primitive::BitVec(_))
+                        )
+                    };
+                    let effective_op = if op == UnaryConvOp::PrimitiveConvert
+                        && ((is_bitvec(src_core) && is_float(dst_core))
+                            || (is_float(src_core) && is_bitvec(dst_core)))
+                    {
+                        UnaryConvOp::BitConvert
+                    } else {
+                        op
+                    };
+                    let src_unsigned = is_unsigned_term(self.fcu, src_core);
+                    let dst_unsigned = is_unsigned_term(self.fcu, dst_core);
+                    self.sink.build_conv_signedness(
+                        effective_op,
+                        v,
+                        src_unsigned,
+                        conv_dst_ty,
+                        dst_unsigned,
+                        "conv",
+                    )
                 };
-                let src_unsigned = is_unsigned_term(self.fcu, src_core);
-                let dst_unsigned = is_unsigned_term(self.fcu, inst_ty_term);
-                Ok(self.sink.build_conv_signedness(
-                    effective_op,
-                    v,
-                    src_unsigned,
-                    inst_ty,
-                    dst_unsigned,
-                    "conv",
-                ))
+                for wrap_ty in dst_wrap_tys.into_iter().rev() {
+                    let agg = self.sink.const_undef(wrap_ty);
+                    conv_val = self.sink.build_insert_value(agg, conv_val, 0, "nt_wrap");
+                }
+                Ok(conv_val)
             }
             IirInstView::BitIndex(val, idx) => {
                 let v = self.emit_inst(ctx, val)?;
@@ -10679,6 +11032,21 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         sentinel: u128,
     ) -> LlvmValId {
         let Some((&first, rest)) = path.split_first() else {
+            if let PhysicalLlvmType::Struct { fields, packed: false } = phys
+                && fields.len() == 2
+                && matches!(fields[1], PhysicalLlvmType::Alignment(_))
+            {
+                let inner_ty = self.intern_physical_type(&fields[0]);
+                let inner_val = self.emit_structural_niche_null(
+                    &fields[0],
+                    inner_ty,
+                    &[],
+                    bit_width,
+                    sentinel,
+                );
+                let agg = self.sink.const_null(target_ty);
+                return self.sink.build_insert_value(agg, inner_val, 0, "niche_align");
+            }
             return self.const_int_u128(target_ty, bit_width, sentinel);
         };
         if let PhysicalLlvmType::Struct { fields, packed } = phys
@@ -10777,8 +11145,40 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
         if let Some(niche) = self.fcu.structural_pattern_enum_niche(inner_ty) {
             let mut cur = scrut_val;
+            let mut cur_phys = lower_term_to_physical_type(self.fcu, inner_ty);
             for &fi in &niche.field_path {
+                while let PhysicalLlvmType::Struct {
+                    fields,
+                    packed: false,
+                } = &cur_phys
+                {
+                    if fields.len() == 2 && matches!(fields[1], PhysicalLlvmType::Alignment(_)) {
+                        cur = self.sink.build_extract_value(cur, 0, "niche_aw");
+                        cur_phys = fields[0].clone();
+                    } else {
+                        break;
+                    }
+                }
                 cur = self.sink.build_extract_value(cur, fi, "niche_f");
+                if let PhysicalLlvmType::Struct { fields, .. } = cur_phys
+                    && let Some(next) = fields.into_iter().nth(fi as usize)
+                {
+                    cur_phys = next;
+                } else {
+                    cur_phys = PhysicalLlvmType::Void;
+                }
+            }
+            while let PhysicalLlvmType::Struct {
+                fields,
+                packed: false,
+            } = &cur_phys
+            {
+                if fields.len() == 2 && matches!(fields[1], PhysicalLlvmType::Alignment(_)) {
+                    cur = self.sink.build_extract_value(cur, 0, "niche_aw");
+                    cur_phys = fields[0].clone();
+                } else {
+                    break;
+                }
             }
             let leaf_ty = self
                 .sink
@@ -11035,6 +11435,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             PhysicalLlvmType::Struct { fields, .. } => {
                 let mut acc = self.sink.const_int(i1_ty, 1, false);
                 for (i, f) in fields.iter().enumerate() {
+                    if matches!(f, PhysicalLlvmType::Alignment(_)) {
+                        continue;
+                    }
                     let lv = self.sink.build_extract_value(l, i as u32, "peq_l");
                     let rv = self.sink.build_extract_value(r, i as u32, "peq_r");
                     let feq = self.emit_phys_eq(lv, rv, f);
@@ -11221,6 +11624,23 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         .is_some_and(|h| h.kind == DeclKind::Newtype)
                     {
                         if let Some(first) = fields.into_iter().next() {
+                            if is_overaligned_newtype(self.fcu, nom_ty) {
+                                let inner_t = self.project_field_term(nom_ty, 0);
+                                let (in_ll_ty, in_phys) = match inner_t {
+                                    Some(ft) => (
+                                        self.lower_type(ft),
+                                        Some(lower_term_to_physical_type(self.fcu, ft)),
+                                    ),
+                                    None => (self.infer_const_val_type(first), None),
+                                };
+                                let fv = self.emit_const_term_val(
+                                    first,
+                                    in_ll_ty,
+                                    in_phys.as_ref(),
+                                )?;
+                                let agg = self.sink.const_undef(expected_ty);
+                                return Ok(self.sink.build_insert_value(agg, fv, 0, "cnt_wrap"));
+                            }
                             return self.emit_const_term_val(first, expected_ty, expected_phys);
                         }
                         return Ok(self.sink.const_null(expected_ty));
@@ -11306,7 +11726,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     if let Some((bit_width, word)) =
                         encode_const_pattern_enum_bits(self.fcu, decl, vidx, &items, 0)
                     {
-                        return Ok(self.const_int_u128(expected_ty, bit_width, word));
+                        let pe_int_ty = self.sink.define_type(LlvmTypeDesc::Int(bit_width.max(1)));
+                        let val = self.const_int_u128(pe_int_ty, bit_width, word);
+                        if is_overaligned_scalar_enum(self.fcu, decl, nom_ty) {
+                            let agg = self.sink.const_undef(expected_ty);
+                            return Ok(self.sink.build_insert_value(agg, val, 0, "cpe_align"));
+                        }
+                        return Ok(val);
                     }
                     let arg_vec: Vec<TermId> = args.into_iter().collect();
                     let repr = enum_physical_repr(self.fcu, decl, &arg_vec);
@@ -11314,8 +11740,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         EnumPhysicalRepr::ZeroSized => {
                             return Ok(self.sink.const_null(expected_ty));
                         }
-                        EnumPhysicalRepr::UnitTag { .. } => {
-                            return Ok(self.sink.const_int(expected_ty, vidx as u64, false));
+                        EnumPhysicalRepr::UnitTag { tag_bits } => {
+                            let tag_ty = self.sink.define_type(LlvmTypeDesc::Int(tag_bits));
+                            let tag_v = self.sink.const_int(tag_ty, vidx as u64, false);
+                            if is_overaligned_scalar_enum(self.fcu, decl, nom_ty) {
+                                let agg = self.sink.const_undef(expected_ty);
+                                return Ok(self.sink.build_insert_value(agg, tag_v, 0, "cev_align"));
+                            }
+                            return Ok(tag_v);
                         }
                         EnumPhysicalRepr::SingleVariantPayload { .. } => {
                             if items.is_empty() {
@@ -11341,6 +11773,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 let (fv, ft_opt) = field_vals[0];
                                 if ft_opt.is_some_and(|ft| self.is_void_term(ft)) {
                                     return Ok(self.sink.const_null(expected_ty));
+                                }
+                                if is_overaligned_scalar_enum(self.fcu, decl, nom_ty) {
+                                    let agg = self.sink.const_undef(expected_ty);
+                                    return Ok(self.sink.build_insert_value(
+                                        agg,
+                                        fv,
+                                        0,
+                                        "cenum_sv_align",
+                                    ));
                                 }
                                 return Ok(fv);
                             }
@@ -11975,9 +12416,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
             return acc_val.expect("DST pattern enum variant has at least one element");
         }
-        let scrut_ty = self.lower_type(eff_ty_term);
+        let scrut_ty = self.sink.define_type(LlvmTypeDesc::Int(pe.bit_width.max(1)));
         let raw_val = if is_ptr {
             self.sink.build_load(scrut_ty, scrut_val, "pe_ld")
+        } else if let TermData::Nominal { decl, .. } = self.fcu.pool.view(eff_ty_term)
+            && is_overaligned_scalar_enum(self.fcu, decl, eff_ty_term)
+        {
+            self.sink.build_extract_value(scrut_val, 0, "pe_unwrap")
         } else {
             scrut_val
         };
@@ -12290,13 +12735,21 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                         };
                                         (t, tty)
                                     }
-                                    EnumPhysicalRepr::UnitTag { .. } => {
+                                    EnumPhysicalRepr::UnitTag { tag_bits } => {
+                                        let tty =
+                                            self.sink.define_type(LlvmTypeDesc::Int(tag_bits));
                                         let t = if is_ptr {
-                                            self.sink.build_load(inner_llvm_ty, scrut_val, "ev_tag")
+                                            self.sink.build_load(tty, scrut_val, "ev_tag")
+                                        } else if is_overaligned_scalar_enum(
+                                            self.fcu,
+                                            decl,
+                                            eff_ty_term,
+                                        ) {
+                                            self.sink.build_extract_value(scrut_val, 0, "ev_tag")
                                         } else {
                                             scrut_val
                                         };
-                                        (t, inner_llvm_ty)
+                                        (t, tty)
                                     }
                                 };
                                 let exp = self.sink.const_int(tag_ty, vidx, false);
@@ -12643,13 +13096,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         };
                         (t, tty)
                     }
-                    EnumPhysicalRepr::UnitTag { .. } => {
+                    EnumPhysicalRepr::UnitTag { tag_bits } => {
+                        let tty = self.sink.define_type(LlvmTypeDesc::Int(tag_bits));
                         let t = if is_ptr {
-                            self.sink.build_load(inner_llvm_ty, scrut_val, "ev_tag")
+                            self.sink.build_load(tty, scrut_val, "ev_tag")
+                        } else if is_overaligned_scalar_enum(self.fcu, declaration, eff_ty_term) {
+                            self.sink.build_extract_value(scrut_val, 0, "ev_tag")
                         } else {
                             scrut_val
                         };
-                        (t, inner_llvm_ty)
+                        (t, tty)
                     }
                 };
                 let exp = self.sink.const_int(tag_ty, index as u64, false);
@@ -12752,10 +13208,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 enum_variant_field_terms(self.fcu, declaration, index, &args);
                             if field_count == 1 {
                                 let ft = field_terms.first().copied().unwrap_or(TermId::ANY_TYPE);
+                                let fv = if !is_ptr
+                                    && is_overaligned_scalar_enum(
+                                        self.fcu,
+                                        declaration,
+                                        eff_ty_term,
+                                    ) {
+                                    self.sink.build_extract_value(scrut_val, 0, "ev_f0")
+                                } else {
+                                    scrut_val
+                                };
                                 self.emit_pattern_match_inner(
                                     ctx,
                                     sub_pats[0],
-                                    scrut_val,
+                                    fv,
                                     ft,
                                     is_ptr,
                                     fail_bb,
@@ -12797,13 +13263,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         }
                         return Ok(());
                     }
-                    EnumPhysicalRepr::UnitTag { .. } => {
+                    EnumPhysicalRepr::UnitTag { tag_bits } => {
+                        let tag_ty = self.sink.define_type(LlvmTypeDesc::Int(tag_bits));
                         let tag_val = if is_ptr {
-                            self.sink.build_load(inner_llvm_ty, scrut_val, "ev_tag")
+                            self.sink.build_load(tag_ty, scrut_val, "ev_tag")
+                        } else if is_overaligned_scalar_enum(self.fcu, declaration, eff_ty_term) {
+                            self.sink.build_extract_value(scrut_val, 0, "ev_tag")
                         } else {
                             scrut_val
                         };
-                        let exp = self.sink.const_int(inner_llvm_ty, index as u64, false);
+                        let exp = self.sink.const_int(tag_ty, index as u64, false);
                         let eq = self.sink.build_icmp(LlvmCmpPred::Eq, tag_val, exp, "ev_eq");
                         let ok_lbl = self.fresh_label("ev_ok");
                         let ok_bb = self.sink.append_block(ctx.func, &ok_lbl);
@@ -12926,8 +13395,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         let ft = self
                             .project_field_term(eff_ty_term, 0)
                             .unwrap_or(eff_ty_term);
+                        let inner_val =
+                            if !is_ptr && is_overaligned_newtype(self.fcu, eff_ty_term) {
+                                self.sink.build_extract_value(scrut_val, 0, "pat_nt")
+                            } else {
+                                scrut_val
+                            };
                         self.emit_pattern_match_inner(
-                            ctx, sp, scrut_val, ft, is_ptr, fail_bb, used_fail,
+                            ctx, sp, inner_val, ft, is_ptr, fail_bb, used_fail,
                         )?;
                     }
                     return Ok(());

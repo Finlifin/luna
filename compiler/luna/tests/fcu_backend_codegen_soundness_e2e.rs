@@ -442,7 +442,7 @@ struct BudgetAlloc {
     remaining: usize,
 }
 
-impl Allocator for BudgetAlloc {
+unsafe impl Allocator for BudgetAlloc {
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         if self.remaining.* == 0usize {
             return error AllocErr.OutOfMemory;
@@ -602,7 +602,7 @@ pub fn main() -> i32 {
     unsafe { DROPS = 0i32; }
     let d2 = check_holder_field();
     let a2 = unsafe { DROPS };
-    if d2 == 0i32 and a2 <= 1i32 {
+    if d2 == 0i32 and a2 == 1i32 {
         return 42i32;
     }
     d2 * 10i32 + a2
@@ -708,5 +708,399 @@ pub fn main() -> i32 {
     assert!(
         res3.is_err(),
         "construct_struct must reject non-nominal primitive target i32"
+    );
+}
+
+#[test]
+fn issue_0246_aligned_newtype_no_oob_or_stack_corruption() {
+    let src_ptr_nt = r#"
+^attrs.layout.align(64)
+newtype AlignedPtrNt64 = *u64;
+
+impl Clone for AlignedPtrNt64 {
+    fn clone(*self) -> Self {
+        let p: *u64 = self.*.as(*u64);
+        return p.as(AlignedPtrNt64);
+    }
+}
+impl Copy for AlignedPtrNt64 {}
+
+^attrs.compilation.inline_never
+fn trigger_oob(p: *u64) -> u64 {
+    let poison1 = [
+        0x4141414141414141u64, 0x4141414141414141u64,
+        0x4141414141414141u64, 0x4141414141414141u64,
+        0x4141414141414141u64, 0x4141414141414141u64,
+        0x4141414141414141u64, 0x4141414141414141u64,
+    ];
+    let nt_arr = [p.as(AlignedPtrNt64), p.as(AlignedPtrNt64)];
+    let poison2 = [
+        0x4141414141414141u64, 0x4141414141414141u64,
+        0x4141414141414141u64, 0x4141414141414141u64,
+        0x4141414141414141u64, 0x4141414141414141u64,
+        0x4141414141414141u64, 0x4141414141414141u64,
+    ];
+    let s = nt_arr.as_slice();
+    let p0 = unsafe { s[0].as(usize) };
+    let p1 = unsafe { s[1].as(usize) };
+    if p0 % 64usize != 0usize or (p1 - p0) != 64usize {
+        return 99u64;
+    }
+    let val_ptr: *u64 = s[1].*.as(*u64);
+    return val_ptr.* + poison1[0].* - poison2[0].*;
+}
+
+pub fn main() -> i32 {
+    var x: u64 = 42u64;
+    return trigger_oob(x.ref).as(i32);
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run("issue_0246_ptr_nt", src_ptr_nt, opt);
+        assert_eq!(
+            out.status.code(),
+            Some(42),
+            "issue_0246 AlignedPtrNt64 failed at {opt:?}: status={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let src_byte_nt = r#"
+^attrs.layout.align(32)
+newtype AlignedByte32 = u8;
+
+impl Clone for AlignedByte32 {
+    fn clone(*self) -> Self {
+        return self.*.as(u8).as(AlignedByte32);
+    }
+}
+impl Copy for AlignedByte32 {}
+
+^attrs.compilation.inline_never
+fn trigger_stack_corruption() -> i32 {
+    var guard1: u64 = 0x1111111111111111u64;
+    var guard2: u64 = 0x2222222222222222u64;
+    var nt_arr = [1u8.as(AlignedByte32), 2u8.as(AlignedByte32)];
+    var guard3: u64 = 0x3333333333333333u64;
+    var guard4: u64 = 0x4444444444444444u64;
+    var guard5: u64 = 0x5555555555555555u64;
+    var guard6: u64 = 0x6666666666666666u64;
+    var s = nt_arr.as_slice();
+    s[1].* = 0xFFu8.as(AlignedByte32);
+    let raw_1: u8 = nt_arr[1].*.as(u8);
+    let intact = guard1 == 0x1111111111111111u64
+        and guard2 == 0x2222222222222222u64
+        and guard3 == 0x3333333333333333u64
+        and guard4 == 0x4444444444444444u64
+        and guard5 == 0x5555555555555555u64
+        and guard6 == 0x6666666666666666u64;
+    if raw_1 == 0xFFu8 and intact {
+        return 42i32;
+    }
+    1i32
+}
+
+pub fn main() -> i32 {
+    trigger_stack_corruption()
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run("issue_0246_byte_nt", src_byte_nt, opt);
+        assert_eq!(
+            out.status.code(),
+            Some(42),
+            "issue_0246 AlignedByte32 stack guard failed at {opt:?}: status={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn issue_0246_aligned_enum_layout_stride_and_match_parity() {
+    let src = r#"
+^attrs.layout.align(32)
+enum AlignedTagged {
+    a(u8),
+    b(u16),
+}
+
+^attrs.layout.align(64)
+enum AlignedUnit {
+    first,
+    second,
+    third,
+}
+
+struct SmallPair { x: u8, y: u8 }
+
+^attrs.layout.align(32)
+enum AlignedSingleScalar {
+    only(u16),
+}
+
+^attrs.layout.align(32)
+enum AlignedSingleStruct {
+    only(SmallPair),
+}
+
+^attrs.compilation.inline_never
+fn check_tagged() -> i32 {
+    let arr = [AlignedTagged.a(10u8), AlignedTagged.b(32u16)];
+    let p0 = unsafe { arr[0].as(usize) };
+    let p1 = unsafe { arr[1].as(usize) };
+    let stride = builtin.mem.stride_of(AlignedTagged);
+    let align = builtin.mem.align_of(AlignedTagged);
+    if align != 32usize or stride != 32usize or p0 % 32usize != 0usize or (p1 - p0) != stride {
+        return 1i32;
+    }
+    let s = arr.as_slice();
+    let v0 = s[0] match {
+        .a(x) => x.*.as(i32),
+        .b(y) => y.*.as(i32),
+    };
+    let v1 = s[1] match {
+        .a(x) => x.*.as(i32),
+        .b(y) => y.*.as(i32),
+    };
+    if v0 + v1 == 42i32 { 0i32 } else { 2i32 }
+}
+
+^attrs.compilation.inline_never
+fn check_unit() -> i32 {
+    let arr = [AlignedUnit.first, AlignedUnit.third];
+    let p0 = unsafe { arr[0].as(usize) };
+    let p1 = unsafe { arr[1].as(usize) };
+    let stride = builtin.mem.stride_of(AlignedUnit);
+    let align = builtin.mem.align_of(AlignedUnit);
+    if align != 64usize or stride != 64usize or p0 % 64usize != 0usize or (p1 - p0) != stride {
+        return 10i32;
+    }
+    let u = AlignedUnit.second;
+    let code = u match {
+        .first => 1i32,
+        .second => 2i32,
+        .third => 3i32,
+    };
+    let s = arr.as_slice();
+    let c1 = s[1] match {
+        .first => 1i32,
+        .second => 2i32,
+        .third => 3i32,
+    };
+    if code == 2i32 and c1 == 3i32 { 0i32 } else { 11i32 }
+}
+
+^attrs.compilation.inline_never
+fn check_single() -> i32 {
+    let a1 = [AlignedSingleScalar.only(7u16), AlignedSingleScalar.only(13u16)];
+    let p0 = unsafe { a1[0].as(usize) };
+    let p1 = unsafe { a1[1].as(usize) };
+    let st1 = builtin.mem.stride_of(AlignedSingleScalar);
+    if builtin.mem.align_of(AlignedSingleScalar) != 32usize or st1 != 32usize or (p1 - p0) != st1 {
+        return 20i32;
+    }
+    let v1 = AlignedSingleScalar.only(15u16) match {
+        .only(x) => x.as(i32),
+    };
+    let a2 = [
+        AlignedSingleStruct.only(SmallPair { x: 1u8, y: 2u8 }),
+        AlignedSingleStruct.only(SmallPair { x: 3u8, y: 4u8 }),
+    ];
+    let q0 = unsafe { a2[0].as(usize) };
+    let q1 = unsafe { a2[1].as(usize) };
+    let st2 = builtin.mem.stride_of(AlignedSingleStruct);
+    if builtin.mem.align_of(AlignedSingleStruct) != 32usize or st2 != 32usize or (q1 - q0) != st2 {
+        return 21i32;
+    }
+    let v2 = AlignedSingleStruct.only(SmallPair { x: 10u8, y: 17u8 }) match {
+        .only(p) => p.x.as(i32) + p.y.as(i32),
+    };
+    if v1 + v2 == 42i32 { 0i32 } else { 22i32 }
+}
+
+pub fn main() -> i32 {
+    let r1 = check_tagged();
+    if r1 != 0i32 { return r1; }
+    let r2 = check_unit();
+    if r2 != 0i32 { return r2; }
+    let r3 = check_single();
+    if r3 != 0i32 { return r3; }
+    42i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run("issue_0246_enum_align", src, opt);
+        assert_eq!(
+            out.status.code(),
+            Some(42),
+            "issue_0246 aligned enum parity failed at {opt:?}: status={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn dr0015_volatile_field_and_newtype_emit_volatile_ir_without_nosync_or_readonly() {
+    let src = r#"
+struct MmioReg {
+    ^attrs.mem.volatile
+    ctrl: u32,
+}
+
+^attrs.mem.volatile
+newtype Reg32 = u32;
+
+impl Clone for Reg32 {
+    fn clone(*self) -> Self {
+        self.*.as(u32).as(Reg32)
+    }
+}
+impl Copy for Reg32 {}
+
+^attrs.abi(.c)
+pub fn touch_volatile_field(r: *MmioReg) -> u32 {
+    r.ctrl.* = 1u32;
+    r.ctrl.* = 2u32;
+    r.ctrl.*
+}
+
+^attrs.abi(.c)
+pub fn touch_volatile_newtype(p: *Reg32) -> u32 {
+    p.* = 1u32.as(Reg32);
+    p.* = 2u32.as(Reg32);
+    p.*.as(u32)
+}
+
+pub fn main() -> i32 {
+    var r = MmioReg { ctrl: 0u32 };
+    var n = 0u32.as(Reg32);
+    let a = touch_volatile_field(r.ref);
+    let b = touch_volatile_newtype(n.ref);
+    if a == 2u32 and b == 2u32 { 42i32 } else { 1i32 }
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let ir = emit_llvm_ir("dr0015_volatile_ir", src, opt);
+        for fn_name in ["touch_volatile_field", "touch_volatile_newtype"] {
+            let needle = format!("@{fn_name}(");
+            let mut line_start = None;
+            let mut offset = 0usize;
+            for line in ir.split_inclusive('\n') {
+                if line.starts_with("define ") && line.contains(&needle) {
+                    line_start = Some(offset);
+                    break;
+                }
+                offset += line.len();
+            }
+            let line_start = line_start
+                .unwrap_or_else(|| panic!("[{opt:?}] missing define @{fn_name} in LLVM IR:\n{ir}"));
+            let body_end = ir[line_start..]
+                .find("\n}")
+                .map_or(ir.len(), |i| line_start + i + 2);
+            let fn_ir = &ir[line_start..body_end];
+            assert!(
+                fn_ir.contains("store volatile i32 1"),
+                "[{opt:?}] @{fn_name} dropped first volatile write:\n{fn_ir}"
+            );
+            assert!(
+                fn_ir.contains("store volatile i32 2"),
+                "[{opt:?}] @{fn_name} dropped second volatile write:\n{fn_ir}"
+            );
+            assert!(
+                fn_ir.contains("load volatile i32"),
+                "[{opt:?}] @{fn_name} dropped volatile load:\n{fn_ir}"
+            );
+            let header = fn_ir.lines().next().unwrap_or("");
+            assert!(
+                !header.contains("readonly"),
+                "[{opt:?}] @{fn_name} must not have readonly param attr:\n{header}"
+            );
+            // Resolve `#N` attribute group on the function header, if present.
+            if let Some(hash_pos) = header.rfind('#') {
+                let grp_id: String = header[hash_pos..]
+                    .chars()
+                    .take_while(|c| *c == '#' || c.is_ascii_digit())
+                    .collect();
+                let grp_prefix = format!("attributes {grp_id} =");
+                if let Some(grp_line) = ir.lines().find(|l| l.starts_with(&grp_prefix)) {
+                    assert!(
+                        !grp_line.contains("nosync")
+                            && !grp_line.contains("memory(none)")
+                            && !grp_line.contains("memory(read")
+                            && !grp_line.contains("memory(argmem: read)"),
+                        "[{opt:?}] @{fn_name} has forbidden purity attr in {grp_line}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn dr0017_target_feature_suppresses_incompatible_cross_boundary_inlining() {
+    let src = r#"
+^attrs.compilation.target_feature("+avx2")
+^attrs.abi(.c)
+pub fn avx2_step(x: i32) -> i32 {
+    x + 7i32
+}
+
+^attrs.abi(.c)
+pub fn baseline_caller(x: i32) -> i32 {
+    unsafe { avx2_step(x) }
+}
+
+^attrs.compilation.target_feature("+avx2,+fma")
+^attrs.abi(.c)
+pub fn avx2_superset_caller(x: i32) -> i32 {
+    unsafe { avx2_step(x) }
+}
+
+pub fn main() -> i32 {
+    baseline_caller(35i32)
+}
+"#;
+    let case = TempCase::new("dr0017_inline_suppress");
+    let entry = case.write("main.fl", src);
+    let bytes = emit_artifact_path_fcu(
+        &entry,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O2,
+            lto_mode: LtoMode::None,
+            jobs: 2,
+            verify_modules: true,
+            target_triple: Some("x86_64-unknown-linux-gnu".to_owned()),
+            ..FcuBuildOptions::default()
+        },
+        SingleModuleArtifact::LlvmIr,
+    )
+    .unwrap_or_else(|e| panic!("[dr0017_inline_suppress O2] emit LLVM IR failed: {e}"));
+    let ir = String::from_utf8(bytes).expect("LLVM IR is valid UTF-8");
+    let def_start = ir
+        .find("@baseline_caller(")
+        .unwrap_or_else(|| panic!("missing @baseline_caller in LLVM IR:\n{ir}"));
+    let body_end = ir[def_start..]
+        .find("\n}")
+        .map_or(ir.len(), |i| def_start + i + 2);
+    let caller_ir = &ir[def_start..body_end];
+    assert!(
+        caller_ir.contains("@avx2_step("),
+        "baseline_caller must NOT inline +avx2 callee @avx2_step at -O2:\n{caller_ir}"
+    );
+    let sup_start = ir
+        .find("@avx2_superset_caller(")
+        .unwrap_or_else(|| panic!("missing @avx2_superset_caller in LLVM IR:\n{ir}"));
+    let sup_end = ir[sup_start..]
+        .find("\n}")
+        .map_or(ir.len(), |i| sup_start + i + 2);
+    let sup_ir = &ir[sup_start..sup_end];
+    assert!(
+        !sup_ir.contains("@avx2_step("),
+        "avx2_superset_caller (+avx2,+fma) should remain eligible to inline +avx2 @avx2_step at -O2:\n{sup_ir}"
     );
 }

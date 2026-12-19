@@ -890,7 +890,7 @@ fn flatten_term_for_c_abi(
                 }
                 DeclKind::Newtype => {
                     let words = fcu.pool.extra_slice(hdr.fields);
-                    if let Some(w) = words.chunks_exact(2).next() {
+                    let mut info = if let Some(w) = words.chunks_exact(2).next() {
                         flatten_term_for_c_abi(
                             fcu,
                             TermId(w[1]),
@@ -908,7 +908,12 @@ fn flatten_term_for_c_abi(
                             unaligned: false,
                             truncated: false,
                         }
+                    };
+                    if hdr.align_override > 1 && u64::from(hdr.align_override) > info.align {
+                        info.align = u64::from(hdr.align_override);
+                        info.size = align_up(info.size, info.align);
                     }
+                    info
                 }
                 _ => {
                     let phys = lower_term_with_subst(fcu, term, cur_env, depth);

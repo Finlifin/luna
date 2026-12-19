@@ -1685,6 +1685,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 "DAG VariantTupleField pattern enum field OOB".into(),
                             )
                         })?;
+                        if crate::llvm_emit::is_overaligned_scalar_enum(self.fcu, decl, cur_ty) {
+                            cur_val = self.sink.build_extract_value(cur_val, 0, "dag_pe_w");
+                        }
                         cur_val = self.emit_dag_pattern_enum_field(cur_val, fspec);
                         cur_ty = fspec.ty;
                     } else {
@@ -1724,6 +1727,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                         "DAG VariantRecordField pattern enum unknown field".into(),
                                     )
                                 })?;
+                        if crate::llvm_emit::is_overaligned_scalar_enum(self.fcu, decl, cur_ty) {
+                            cur_val = self.sink.build_extract_value(cur_val, 0, "dag_pe_w");
+                        }
                         cur_val = self.emit_dag_pattern_enum_field(cur_val, fspec);
                         cur_ty = fspec.ty;
                     } else {
@@ -1806,7 +1812,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
             EnumPhysicalRepr::SingleVariantPayload { field_count } => {
                 if field_count == 1 {
-                    enum_val
+                    if crate::llvm_emit::is_overaligned_scalar_enum(self.fcu, decl, enum_ty_term) {
+                        self.sink.build_extract_value(enum_val, 0, "dag_evf")
+                    } else {
+                        enum_val
+                    }
                 } else {
                     self.sink
                         .build_extract_value(enum_val, field_idx, "dag_evf")
@@ -2024,7 +2034,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
 
                 if let Some(pe) = self.dag_fixed_pattern_enum(decl) {
-                    self.emit_dag_pattern_enum_switch(ctx, &pe, sw_val, &cases, def_bb);
+                    let raw_sw = if crate::llvm_emit::is_overaligned_scalar_enum(
+                        self.fcu, decl, sw_ty,
+                    ) {
+                        self.sink.build_extract_value(sw_val, 0, "dag_pe_w")
+                    } else {
+                        sw_val
+                    };
+                    self.emit_dag_pattern_enum_switch(ctx, &pe, raw_sw, &cases, def_bb);
                     return Ok(());
                 }
 
@@ -2040,13 +2057,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             .unwrap_or(def_bb);
                         self.sink.build_br(dest);
                     }
-                    EnumPhysicalRepr::UnitTag { .. } => {
-                        let tag_ty = self.lower_type(sw_ty);
+                    EnumPhysicalRepr::UnitTag { tag_bits } => {
+                        let tag_ty = self.sink.define_type(LlvmTypeDesc::Int(tag_bits));
+                        let tag_val = if crate::llvm_emit::is_overaligned_scalar_enum(
+                            self.fcu, decl, sw_ty,
+                        ) {
+                            self.sink.build_extract_value(sw_val, 0, "dag_etag")
+                        } else {
+                            sw_val
+                        };
                         let sw_cases: Vec<(LlvmValId, LlvmBlockId)> = cases
                             .into_iter()
                             .map(|(vidx, bb)| (self.sink.const_int(tag_ty, vidx as u64, false), bb))
                             .collect();
-                        self.sink.build_switch(sw_val, def_bb, &sw_cases);
+                        self.sink.build_switch(tag_val, def_bb, &sw_cases);
                     }
                     EnumPhysicalRepr::TaggedUnion { tag_bits } => {
                         let tag_ty = self.sink.define_type(LlvmTypeDesc::Int(tag_bits));

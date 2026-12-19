@@ -1,7 +1,7 @@
 # Issue 0246 · Split-brain layout on `^attrs.layout.align(N) newtype` causes 100%-safe stack buffer overflow, pointer forgery `SIGSEGV` (`O0=139 | O2=80`), and adjacent local corruption (`O0=2`); `^attrs.layout.align(N)` and `base_type(T)` silently ignored on `enum`
 
 - **Severity**: **Sev-0** (100%-safe arbitrary stack/heap out-of-bounds read & write, pointer forgery `SIGSEGV`, and adjacent stack-frame corruption with zero `unsafe`; plus silent ABI/layout corruption on `enum` with `^attrs.layout.align(N)` or `^attrs.layout.base_type(T)`)
-- **Status**: `Open` (reproduced on `luna-s1-wave18` / `dev@ba924ba9` with `--sysroot library-s1-wave18`)
+- **Status**: Partial (`align(N)` resolved; `base_type(T)` on non-pattern tagged enums handed off to `fcu_elab`) — Defect A (`^attrs.layout.align(N) newtype` split-brain OOB/SIGSEGV) and Defect B `^attrs.layout.align(N)` on all `enum` layouts (`TaggedUnion`, `UnitTag`, `PatternEnum`, `SingleVariantPayload`, `ZeroSized`) are fixed across `semantic_pool/src/layout.rs`, `fcu_iir/src/{llvm_emit.rs,match_dag_emit.rs,c_abi.rs}` with O0/O2 E2E tests; `^attrs.layout.base_type(T)` on non-pattern data-carrying enums (scoped to pattern/discrete-tag enums per `docs/comptime/official-attribute-keys.md:24`) remains to be diagnosed or propagated in `compiler/fcu_elab/src/nominals.rs`.
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/llvm_emit.rs:1351-1365` (`DeclKind::Newtype` ignores `hdr.align_override`)
   - `compiler/semantic_pool/src/layout.rs:1196-1205` (`NominalLayoutIds::Newtype` honors `decl_align` -> split-brain vs `llvm_emit.rs`!)

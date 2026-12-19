@@ -640,6 +640,17 @@ impl<'a> RewriteCtx<'a> {
                                 let target = &self.snapshots[target_idx];
                                 let should_inline = target.root.is_some()
                                     && !target.uses_capturing_continuations(self.fcu)
+                                    && crate::llvm_emit::target_features_inline_compatible(
+                                        &self.fcu.target_features,
+                                        self.fcu
+                                            .decls
+                                            .target_features(self.unit.key.decl)
+                                            .as_deref(),
+                                        self.fcu
+                                            .decls
+                                            .target_features(target.key.decl)
+                                            .as_deref(),
+                                    )
                                     && (target.link_attrs.inline_hint == InlineHint::Always
                                         || (target.ops.len() <= MAX_AUTO_INLINE_OPS
                                             && effect_row_contains_any(

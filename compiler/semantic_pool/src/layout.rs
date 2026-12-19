@@ -1189,7 +1189,13 @@ fn layout_with_niche_at(
                 }
                 NominalLayoutIds::EnumUnit(count) => {
                     let bits = unit_enum_tag_bits(count)?;
-                    let layout = integer_layout(bits)?;
+                    let mut layout = integer_layout(bits)?;
+                    if let Some(explicit) = decl_align
+                        && explicit > layout.align
+                    {
+                        layout.align = explicit;
+                        layout.size = align_up(layout.size, explicit)?;
+                    }
                     let niche = if bits > 0 {
                         tag_niche(count, bits).map(|mut n| {
                             n.path.clear();
@@ -1201,18 +1207,31 @@ fn layout_with_niche_at(
                     Ok(LayoutWithNiche { layout, niche })
                 }
                 NominalLayoutIds::EnumSymbol => {
-                    layout_with_niche_at(world, TermId::SYMBOL, depth + 1, visiting, fuel)
+                    let mut out =
+                        layout_with_niche_at(world, TermId::SYMBOL, depth + 1, visiting, fuel)?;
+                    if let Some(explicit) = decl_align
+                        && explicit > out.layout.align
+                    {
+                        out.layout.align = explicit;
+                        out.layout.size = align_up(out.layout.size, explicit)?;
+                    }
+                    Ok(out)
                 }
                 NominalLayoutIds::EnumFixedBits { width, niche, .. } => {
                     if width > MAX_BIT_WIDTH {
                         Err(LayoutError::Unsupported(ty))
                     } else {
-                        let layout = integer_layout(width)?;
+                        let mut layout = integer_layout(width)?;
+                        let niche_bits = (layout.size * 8) as u32;
+                        if let Some(explicit) = decl_align
+                            && explicit > layout.align
+                        {
+                            layout.align = explicit;
+                            layout.size = align_up(layout.size, explicit)?;
+                        }
                         let niche = niche.map(|(start, count)| Niche {
                             path: SmallVec::new(),
-                            scalar: NicheScalar::Int {
-                                bits: (layout.size * 8) as u32,
-                            },
+                            scalar: NicheScalar::Int { bits: niche_bits },
                             start,
                             count,
                             needs_bool_widen: false,
@@ -1221,17 +1240,17 @@ fn layout_with_niche_at(
                     }
                 }
                 NominalLayoutIds::EnumAggregate(variants) => {
-                    if variants.is_empty() {
-                        Ok(no_niche(TypeLayout { size: 0, align: 1 }))
+                    let mut layout = if variants.is_empty() {
+                        TypeLayout { size: 0, align: 1 }
                     } else if variants.len() == 1 {
-                        let single = variant_payload_layout_with_niche(
+                        variant_payload_layout_with_niche(
                             world,
                             &variants[0],
                             depth + 1,
                             visiting,
                             fuel,
-                        )?;
-                        Ok(no_niche(single.layout))
+                        )?
+                        .layout
                     } else {
                         let tag_bits = sum_tag_bits(variants.len())?;
                         let tag = integer_layout(tag_bits)?;
@@ -1250,9 +1269,15 @@ fn layout_with_niche_at(
                             );
                         }
                         let payload = union_layout(&payloads)?;
-                        let layout = struct_layout(&[tag, payload])?;
-                        Ok(no_niche(layout))
+                        struct_layout(&[tag, payload])?
+                    };
+                    if let Some(explicit) = decl_align
+                        && explicit > layout.align
+                    {
+                        layout.align = explicit;
+                        layout.size = align_up(layout.size, explicit)?;
                     }
+                    Ok(no_niche(layout))
                 }
             };
             visiting.pop();

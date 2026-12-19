@@ -240,6 +240,8 @@ pub struct CguSymbolResolver {
     caller_callees: FxHashMap<String, Vec<ResolvedCalleeSpec>>,
     /// `symbol -> ResolvedCalleeSpec` for all known units & external declarations.
     by_symbol: FxHashMap<String, ResolvedCalleeSpec>,
+    /// Target baseline feature set from `Fcu::target_features` (DR-0017).
+    baseline_features: Vec<(String, bool)>,
 }
 
 impl CguSymbolResolver {
@@ -327,6 +329,7 @@ impl CguSymbolResolver {
         Self {
             caller_callees,
             by_symbol,
+            baseline_features: fcu.target_features.clone(),
         }
     }
 
@@ -2044,6 +2047,7 @@ mod imp {
         ret_ty: LLVMTypeRef,
         ret_is_void: bool,
         call_conv: c_uint,
+        target_features: Option<String>,
     }
 
     #[derive(Clone)]
@@ -2580,6 +2584,11 @@ mod imp {
                 (sym.set_linkage)(fn_val, linkage);
             }
             let actual_fn_ty = unsafe { (sym.global_get_value_type)(fn_val) };
+            let target_features = self
+                .resolver
+                .as_ref()
+                .and_then(|r| r.resolve_symbol(symbol))
+                .and_then(|s| s.target_features.clone());
             let info = ConcreteFnInfo {
                 value: fn_val,
                 fn_ty: if actual_fn_ty.is_null() {
@@ -2590,6 +2599,7 @@ mod imp {
                 ret_ty: ret_llvm_ty,
                 ret_is_void,
                 call_conv: cc,
+                target_features,
             };
             self.resolved_fn_cache
                 .insert(symbol.to_string(), info.clone());
@@ -3144,6 +3154,7 @@ mod imp {
                     ret_ty: eff_ret_ty,
                     ret_is_void: eff_ret_is_void,
                     call_conv: self.call_conv_code(eff_abi),
+                    target_features: None,
                 });
 
             let id = LlvmFnId(self.functions.len() as u32);
@@ -3197,6 +3208,7 @@ mod imp {
                     ret_ty: ret_llvm,
                     ret_is_void,
                     call_conv: self.call_conv_code(eff_abi),
+                    target_features: None,
                 });
 
             // Stamp `"target-cpu"` and `"target-features"` string attributes onto every
@@ -5416,6 +5428,45 @@ mod imp {
                 )
             };
             unsafe { (sym.set_instruction_call_conv)(call_inst, info.call_conv) };
+            // DR-0017: suppress cross-boundary inlining when callee target features
+            // are not compatible with caller target features on this target baseline.
+            let caller_features = self
+                .current_fn_symbol
+                .as_deref()
+                .and_then(|s| self.resolver.as_ref()?.resolve_symbol(s))
+                .and_then(|s| s.target_features.as_deref());
+            let callee_features = info.target_features.as_deref();
+            if caller_features.is_some() || callee_features.is_some() {
+                let mut baseline = self
+                    .resolver
+                    .as_ref()
+                    .map(|r| r.baseline_features.clone())
+                    .unwrap_or_default();
+                if let Some(global_attrs) = self.options.attrs.as_deref() {
+                    baseline.extend(fcu_iir::parse_target_feature_overrides(global_attrs));
+                }
+                if !fcu_iir::target_features_inline_compatible(
+                    &baseline,
+                    caller_features,
+                    callee_features,
+                ) {
+                    unsafe {
+                        let kind = (sym.get_enum_attribute_kind_for_name)(
+                            c"noinline".as_ptr(),
+                            "noinline".len(),
+                        );
+                        if kind != 0 {
+                            let noinline_attr =
+                                (sym.create_enum_attribute)(active.context, kind, 0);
+                            (sym.add_call_site_attribute)(
+                                call_inst,
+                                LLVM_ATTRIBUTE_FUNCTION_INDEX,
+                                noinline_attr,
+                            );
+                        }
+                    }
+                }
+            }
             self.last_call_inst = Some(call_inst);
             if info.ret_is_void {
                 self.const_null(ret_ty)
@@ -9648,5 +9699,45 @@ mod target_feature_tests {
             Some("+sse2,+avx2,+fma".to_owned())
         );
         assert_eq!(merge_llvm_target_features(Some("  "), Some(" , ")), None);
+    }
+
+    #[test]
+    fn target_feature_inline_compatibility_respects_baseline_and_superset() {
+        let baseline = vec![("sse2".to_owned(), true)];
+        assert!(!fcu_iir::has_extra_target_features(&baseline, None));
+        assert!(!fcu_iir::has_extra_target_features(&baseline, Some("+sse2")));
+        assert!(fcu_iir::has_extra_target_features(&baseline, Some("+avx2")));
+        assert!(fcu_iir::has_extra_target_features(&baseline, Some("-sse2")));
+
+        // Baseline caller cannot inline callee requiring extra +avx2.
+        assert!(!fcu_iir::target_features_inline_compatible(
+            &baseline,
+            None,
+            Some("+avx2")
+        ));
+        // Caller with +avx2,+fma can inline callee requiring +avx2.
+        assert!(fcu_iir::target_features_inline_compatible(
+            &baseline,
+            Some("+avx2,+fma"),
+            Some("+avx2")
+        ));
+        // Baseline caller can inline callee requiring only baseline +sse2.
+        assert!(fcu_iir::target_features_inline_compatible(
+            &baseline,
+            None,
+            Some("+sse2")
+        ));
+        // Caller with baseline +sse2 cannot inline callee that explicitly disables -sse2.
+        assert!(!fcu_iir::target_features_inline_compatible(
+            &baseline,
+            None,
+            Some("-sse2")
+        ));
+        // Caller that disables -sse2 cannot inline a baseline (+sse2) callee.
+        assert!(!fcu_iir::target_features_inline_compatible(
+            &baseline,
+            Some("-sse2"),
+            None
+        ));
     }
 }

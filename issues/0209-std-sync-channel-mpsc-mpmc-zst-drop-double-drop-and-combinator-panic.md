@@ -1,7 +1,7 @@
 # Issue 0209: `std.sync` `MpscSender.try_send` & `MpmcSender.try_send` Drop ZST `T` on Send, Causing 100%-Safe Double-Drop on Recv/Drop
 
 - **Severity**: Sev-0 (100%-safe double-drop of every zero-sized `Drop` value sent through `Mpsc` or `Mpmc` channels)
-- **Status**: Open on `dev@ba924ba9` (`luna-s1-wave18`) — live execution currently masked by Issue `0208` (`TrySendErr<ZstDrop>` LLVM GEP crash)
+- **Status**: Resolved — `std.sync.channel` ZST `try_send`/`try_recv`/drop fix (`library/std/sync/channel.fl`) and `bitvec_opt::combinator_fusion` `ModEq` `|modulus| == 1` guard (`cac142b4`) both landed on `dev`.
 - **Affected Subsystem**:
   - `library/std/sync/channel.fl:463-469` (`MpscSender.try_send`), `546` (`MpscReceiver.try_recv`), `247-251` (`mpsc_drop_shared`)
   - `library/std/sync/channel.fl:839-845` (`MpmcSender.try_send`), `917` (`MpmcReceiver.try_recv`), `720-725` (`mpmc_drop_shared`)

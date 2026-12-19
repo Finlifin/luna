@@ -68,6 +68,13 @@ fn scan(fcu: &Fcu, decl: DeclId, mut visit: impl FnMut(DeclId)) -> bool {
             body_ir::ExprView::StaticAddress(d) if fcu.decls.is_static_volatile(d) => {
                 return true;
             }
+            body_ir::ExprView::ReadPtr(p) | body_ir::ExprView::WritePtr { pointer: p, .. } => {
+                if let TermData::Pointer(inner) = fcu.pool.view(body.ty(p).core)
+                    && term_contains_volatile(fcu, inner)
+                {
+                    return true;
+                }
+            }
             body_ir::ExprView::PtrField {
                 declaration, index, ..
             }
