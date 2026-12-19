@@ -31,7 +31,9 @@ fn extra_expr(body: *BodyIr<>, range: ExtraSlice, i: usize) -> !VerifyErr ExprId
 
 struct Binding {
     local: luna_body_ir.LocalIdx,
-    origin: Place,
+
+    -- A bound empty view differs from an unbound local.
+    origin: ?Place,
 }
 
 derive Clone, Copy for Binding;
@@ -70,6 +72,60 @@ fn projected(
     }
 }
 
+-- Elaboration has already unrolled inline control. Interpret only
+-- straight-line assignments of checked view values. Evaluate each RHS
+-- in the previous scope before replacing that local, including when
+-- the new value is empty. An opaque step invalidates the entire proof.
+fn view_step(
+    pool: ?*SemanticPool<>,
+    body: *BodyIr<>,
+    id: ExprId,
+    scope: *Vec<Binding>,
+    depth: u32,
+) -> !VerifyErr void {
+    return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
+    let node = BodyExprView<.body = body> { id: id }
+    node match {
+        .control_flow(.block { statements, result, ... }) => {
+            for i in 0usize..statements.len_usize() {
+                view_step(pool, body, extra_expr(body, statements, i)!, scope, depth + 1u32)!;
+            }
+            if result is last? do {
+                view_step(pool, body, last, scope, depth + 1u32)!;
+            }
+        },
+        .local_write(.bind { local, value }) or .local_write(.assign { local, value }) => {
+            let meta = body.locals_slice().get(local.index()).ok_or(VerifyErr.CfgMalformed)!;
+            return error VerifyErr.CfgMalformed while meta.is_param or meta.is_env_param;
+            if meta.is_comptime {
+                let init = BodyExprView<.body = body> { id: value }
+                if init is .constant(_) do {
+                    return;
+                }
+                return error VerifyErr.CfgMalformed;
+            }
+            return error VerifyErr.CfgMalformed while meta.ty.core != TermId.ty_memory_view;
+            var paths = Vec<Place>.new();
+            views(pool, body, value, paths.ref, depth + 1u32, .bindings = scope.as_slice())!;
+            var i = scope.len();
+            while i > 0usize {
+                i -= 1usize;
+                if scope.get(i).unwrap().local == local {
+                    let _ = scope.swap_remove(i);
+                }
+            }
+            return error VerifyErr.MemoryBudgetExceeded(id) while scope.len() + paths.len() >= 65536usize;
+            if paths.is_empty() {
+                scope.push(Binding { local: local, origin: null });
+            }
+            for j in 0usize..paths.len() {
+                scope.push(Binding { local: local, origin: paths.get(j) });
+            }
+        },
+        _ => return error VerifyErr.CfgMalformed,
+    }
+}
+
 fn views(
     pool: ?*SemanticPool<>,
     body: *BodyIr<>,
@@ -79,23 +135,31 @@ fn views(
     .bindings: Slice<Binding> = Slice<Binding>.empty(),
     .slot: bool = false,
     .connecting: bool = false,
+    .allow_steps: bool = false,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32 or out.len() >= 65536usize;
     let v = BodyExprView<.body = body> { id: id }
     v match {
-        .control_flow(.block { statements, result: operand?, ... })
-            if statements
-                .is_empty() =>
+        .control_flow(.block { statements, result: operand?, ... }) => {
+            -- Only a complete spec body can introduce an accumulator.
+            -- Never ignore a mutation inside a nested operand.
+            return error VerifyErr.CfgMalformed while not allow_steps and not statements.is_empty();
+            var scope = Vec<Binding>.new();
+            scope.extend_from_slice(bindings);
+            for i in 0usize..statements.len_usize() {
+                view_step(pool, body, extra_expr(body, statements, i)!, scope.ref, depth + 1u32)!;
+            }
             views(
                 pool,
                 body,
                 operand,
                 out,
                 depth + 1u32,
-                .bindings = bindings,
+                .bindings = scope.as_slice(),
                 .slot = slot,
                 .connecting = connecting,
-            )!,
+            )!;
+        },
         .control_flow(.select_arm { scrutinee, plan, ... }) => {
             let p = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!;
             return error VerifyErr.CfgMalformed while not p.is_exhaustive or not body.validate_plan(p);
@@ -122,14 +186,17 @@ fn views(
 
         .local_read(local) => {
             if not slot {
-                let start = out.len();
+                var found = false;
                 for i in 0usize..bindings.len() {
                     let entry = bindings[i].*;
                     continue while entry.local != local;
                     return error VerifyErr.MemoryBudgetExceeded(id) while out.len() >= 65536usize;
-                    out.push(entry.origin);
+                    found = true;
+                    if entry.origin is path? do {
+                        out.push(path);
+                    }
                 }
-                return while out.len() != start;
+                return while found;
             }
 
             -- A parameter's own slot lives in the callee frame. Its
@@ -206,6 +273,14 @@ fn views(
         ) => views(pool, body, x, out, depth + 1u32, .bindings = bindings)!,
         .memory(.constant { decl: _, value: _ }) => out.push(Place { root: .constant, ordinal: 0u32 }),
         .memory(.address(d)) => out.push(Place { root: .global, ordinal: d.raw_u32() }),
+        .reflection(.binary { op: .field_ptr, left, right }) => {
+            let index = memory_effects.field_index(body, right).ok_or(VerifyErr.CfgMalformed)!;
+            let first = out.len();
+            views(pool, body, left, out, depth + 1u32, .bindings = bindings, .slot = slot)!;
+            for i in first..out.len() {
+                out.set(i, out.get(i).unwrap().project(index, id)!);
+            }
+        },
         .aggregate(.field { op: _, value: x, index }) or .memory(.field { op: _, pointer: x, index }) => {
             let first = out.len();
             views(pool, body, x, out, depth + 1u32, .bindings = bindings, .slot = slot)!;
@@ -228,7 +303,7 @@ pub fn append_view_decision(
     words: *Vec<u32>,
 ) -> !VerifyErr void {
     var complete = Vec<Place>.new();
-    views(pool, body, root, complete.ref, 0u32)! {
+    views(pool, body, root, complete.ref, 0u32, .allow_steps = true)! {
         .CfgMalformed => return,
         err => return error err,
     }

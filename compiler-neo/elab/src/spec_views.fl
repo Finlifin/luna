@@ -531,9 +531,10 @@ pub fn view_decision(
     let decl = unit.owner.*;
     let owner = input.owner(decl)?;
     return null while not owner.modifiers.is_spec;
-    let root = single_expression(input, owner.body?)?;
+    let root = single_expression(input, owner.body?).unwrap_or(owner.body?);
     let .expr(e)? = input.hir.element(root) else { return null; }
-    return null while input.hir.expr_tag(e) != .match_expr;
+    let kind = input.hir.expr_tag(e)?;
+    return null while not (kind matches .match_expr or .inline_control or .block_expr);
     let sig = sigs.function_core(fc, fc.decls.signature(decl)?.term())?;
     return null while fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32();
 
