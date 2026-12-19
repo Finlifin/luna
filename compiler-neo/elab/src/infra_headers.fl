@@ -208,17 +208,21 @@ fn fields(binder: *Binder, layout: ?NominalKind, encoding: ?luna_pool.EnumRepr) 
     }
 
     var terms = Vec<TermId>.new();
+    var names = Vec<luna_base.SymId>.new();
     if kind == .transparent {
         let representation = binder.owner.body.*.ok_or(ElabErr.InvalidType)!;
         terms.push(binder.resolve(representation)!);
+        names.push(luna_base.SymId.empty);
     }
 
     for i in 0usize..h.node(item).unwrap().children.len_usize() {
         let edge = h.child(item, i).unwrap();
         let node = h.node(edge).unwrap();
         node.element match {
-            .clause(.field)
-            or .clause(.union_variant) => terms.push(binder.resolve(binder.child(edge, 0usize)!)!),
+            .clause(.field) or .clause(.union_variant) => {
+                terms.push(binder.resolve(binder.child(edge, 0usize)!)!);
+                names.push(node.name.unwrap_or(luna_base.SymId.empty));
+            },
             _ => {},
         }
     }
@@ -228,7 +232,9 @@ fn fields(binder: *Binder, layout: ?NominalKind, encoding: ?luna_pool.EnumRepr) 
         leaves(binder.input.*, item, variants.ref, 0u32)!;
 
         for i in 0usize..variants.len() {
-            variant_payloads(binder, variants.get(i).unwrap(), terms.ref)!;
+            let variant = variants.get(i).unwrap();
+            variant_payloads(binder, variant, terms.ref)!;
+            names.push(h.node(variant).unwrap().name.unwrap_or(luna_base.SymId.empty));
         }
     }
 
@@ -238,7 +244,7 @@ fn fields(binder: *Binder, layout: ?NominalKind, encoding: ?luna_pool.EnumRepr) 
         .fc
         .*
         .decls
-        .set_fields(decl, terms.as_slice(), .kind = kind, .encoding = encoding);
+        .set_fields(decl, terms.as_slice(), .names = names.as_slice(), .kind = kind, .encoding = encoding);
     core
 }
 

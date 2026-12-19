@@ -156,19 +156,7 @@ impl Context {
         }
 
         let decl = DeclId.new(raw)?;
-        let source = self.fc.decls.source(decl)?;
-        let h = self.file(source)?;
-        let item = source.owner.node;
-        var k = 0usize;
-
-        for i in 0usize..h.node(item)?.children.len_usize() {
-            let node = h.node(h.child(item, i)?)?;
-            continue while not (node.element
-                matches .clause(.field) or .clause(.union_variant) or .clause(.enum_variant));
-            return (node.name?, self.fc.field_type(decl, k)?) while k == ordinal;
-            k += 1usize;
-        }
-        null
+        self.fc.decls.named_field(decl, ordinal)
     }
 
     fn path(self, p: Place) -> String<> {
@@ -212,11 +200,15 @@ impl Context {
             }
 
             let k = p.path.wrapping_shr(depth * 8u32)'bitvec[0..8].as(usize);
-            let (field, next)? = self.field(ty, k) else { break; }
-            let symbol? = self.fc.strings.get(field) else { break; }
-            break while symbol.is_empty();
+            let entry = self.field(ty, k);
+            let (field, next) = entry.unwrap_or((SymId.empty, TermId.ty_any));
+            let symbol = self.fc.strings.get(field).unwrap_or("");
             name.push_str(".");
-            name.push_str(symbol);
+            if symbol.is_empty() {
+                name.push_str(std.fmt.format("{}", k).as_str());
+            } else {
+                name.push_str(symbol);
+            }
             ty = next;
         }
         name

@@ -1187,3 +1187,31 @@ test concrete_calls_use_the_selected_spec_effect_without_inventing_writes {
     std.panic.assert_eq(accepted.exit_code, 0i32);
     std.panic.assert(accepted.diagnostics.is_empty());
 }
+
+test reachability_diagnostic_keeps_fields_from_other_files {
+    let root = std.fmt.format("/tmp/luna-view-fields-{}", std.process.id());
+    let manifest = std.fmt.format("{}/package.fl", root.as_str());
+    let entry = std.fmt.format("{}/lib.fl", root.as_str());
+    let model = std.fmt.format("{}/model.fl", root.as_str());
+    let consumer = std.fmt.format("{}/consumer.fl", root.as_str());
+    std.fs.create_dir_all(root.as_str()).unwrap();
+    let package_text = "pub const PACKAGE = {name:\"views\",version:\"1.0.0\",entry:\"lib.fl\"}";
+    std.fs.write_str(manifest.as_str(), package_text).unwrap();
+    std.fs.write_str(entry.as_str(), "mod model; mod consumer;").unwrap();
+    std.fs.write_str(model.as_str(), "pub struct Inner { pub value:*u32, }").unwrap();
+    let source =
+        "use .model.Inner; struct Outer { inner:Inner, } "
+        "pub fn expose(x:*Outer) -> *u32 { x.inner.value.* }";
+    std.fs.write_str(consumer.as_str(), source).unwrap();
+    let req = requests.SemanticRequest { path: root.as_str() }
+    var compiler = DriverEngine<>.new(SessionOptions.default_options());
+    let bad = compiler.execute_semantic(.check_cmd, req).unwrap();
+    for file in [consumer.as_str(), model.as_str(), entry.as_str(), manifest.as_str()] {
+        std.fs.remove_file(file).unwrap();
+    }
+    std.fs.remove_dir(root.as_str()).unwrap();
+    std.panic.assert_eq(bad.exit_code, 1i32);
+    let issue = bad.diagnostics[0usize];
+    std.panic.assert_eq(issue.code.number.*, 7304u16);
+    std.panic.assert(issue.message.as_str().contains("x.inner.value.*"));
+}

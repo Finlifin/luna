@@ -52,6 +52,7 @@ struct DeclColumns {
     body_indices: Vec<?u32>,
     bodies: Vec<BodyIr<>>,
     fields: Vec<TermId>,
+    field_names: Vec<SymId>,
     associated: Vec<DeclId>,
     summary_extra: Vec<u32>,
 }
@@ -74,6 +75,7 @@ impl DeclColumns {
             body_indices: Vec<?u32>.new(),
             bodies: Vec<BodyIr<>>.new(),
             fields: Vec<TermId>.new(),
+            field_names: Vec<SymId>.new(),
             associated: Vec<DeclId>.new(),
             summary_extra: Vec<u32>.new(),
         }
@@ -199,6 +201,7 @@ impl DeclColumns {
         *self,
         id: DeclId,
         fields: Slice<TermId>,
+        .names: Slice<SymId> = Slice<SymId>.empty(),
         .kind: NominalKind = .structure,
         .encoding: ?luna_pool.EnumRepr = null,
     ) -> bool
@@ -207,10 +210,11 @@ impl DeclColumns {
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.fields.buffer(), .heap)
+                and kill(self.fields.buffer(), self.field_names.buffer(), .heap)
                 and system(),
     {
         let i? = self.local_index(id) else { return false; }
+        return false while not names.is_empty() and names.len() != fields.len();
         return false while encoding.is_some() and kind != .enumeration;
         let r? = ExtraSlice.new(self.fields.len().as(u32), fields.len().as(u32)) else { return false; }
 
@@ -223,6 +227,13 @@ impl DeclColumns {
             return false while self.vector_storage.* == id;
         }
         self.fields.extend_from_slice(fields);
+        if names.is_empty() {
+            for _ in 0usize..fields.len() {
+                self.field_names.push(SymId.empty);
+            }
+        } else {
+            self.field_names.extend_from_slice(names);
+        }
         self.meta[i].fields.* = r;
         self.meta[i].encoding.* = encoding;
         self.meta[i].kind.* = kind;

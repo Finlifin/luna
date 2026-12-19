@@ -218,6 +218,7 @@ impl DenseDeclTable {
         *self,
         id: DeclId,
         fields: Slice<TermId>,
+        .names: Slice<SymId> = Slice<SymId>.empty(),
         .kind: NominalKind = .structure,
         .encoding: ?luna_pool.EnumRepr = null,
     ) -> bool
@@ -230,7 +231,18 @@ impl DenseDeclTable {
                 and system(),
     {
         let guard = self.storage.write();
-        guard.as_ptr().set_fields(id, fields, .kind = kind, .encoding = encoding)
+        guard.as_ptr().set_fields(id, fields, .names = names, .kind = kind, .encoding = encoding)
+    }
+
+    -- Publish the display name and domain from the same field range.
+    -- Reading both under one guard also works after the defining HIR retires.
+    pub fn named_field(*self, id: DeclId, index: usize) -> ?Tuple<SymId, TermId> {
+        let guard = self.storage.read();
+        let cols = guard.as_ptr();
+        let range = cols.metadata(id)?.fields;
+        return null while index >= range.len_usize();
+        let k = range.start_usize() + index;
+        (cols.field_names.get(k)?, cols.fields.get(k)?)
     }
 
     pub fn field_type(*self, id: DeclId, index: usize) -> ?TermId {
@@ -346,4 +358,20 @@ impl DenseDeclTable {
         let guard = self.storage.write();
         guard.as_ptr().set_body(id, body, .transparent = transparent)
     }
+}
+
+test field_names_follow_the_published_domain_range {
+    var table = DenseDeclTable.new();
+    let a = table.add();
+    let b = table.add();
+    let names = [SymId.new(77u32).unwrap()];
+    let field = [TermId.ty_i32];
+    std.panic.assert(table.set_fields(a, field.as_slice()));
+    std.panic.assert(table.set_fields(b, field.as_slice(), .names = names.as_slice()));
+    let bad = [TermId.ty_bool, TermId.ty_str];
+    std.panic.assert(not table.set_fields(b, bad.as_slice(), .names = names.as_slice()));
+    let (key, ty) = table.named_field(b, 0usize).unwrap();
+    std.panic.assert_eq(key, names[0usize].*);
+    std.panic.assert_eq(ty, TermId.ty_i32);
+    std.panic.assert(table.named_field(a, 1usize).is_none());
 }
