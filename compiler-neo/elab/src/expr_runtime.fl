@@ -125,6 +125,31 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         fc.pool.try_instantiate(TypeRef.with_env(core, env), Slice<TypeRef>.empty()).unwrap()
     }
 
+    -- The method binder owns local clause arguments. Specialize only its
+    -- enclosing interface or impl here, using the same selected inputs as
+    -- the signature and requires clauses, before inferring method metas.
+    fn carrier_domain(
+        *self,
+        decl: DeclId,
+        input: UnitInput,
+        id: HirNodeId,
+        previous: Slice<RuntimeAtom>,
+        invocation: ?expr_methods.Invocation,
+    ) -> !ElabErr TypeRef {
+        var binder = sigs.Binder.open(fc, input, decl)!;
+        let core = binder.ref.resolve(id)!;
+        let domain = TypeRef.with_env(core, fc.pool.intern_env(previous));
+        let invoke? = invocation else { return domain; }
+        let receiver? = invoke.subject else { return domain; }
+        let parent? = binder.ref.parent() else { return domain; }
+        let inputs = requirements.parent_arguments(binder.ref, self.unit.*.body.body, invoke)!;
+        let level = binder.ref.has_method_frame().select(1u32, 0u32);
+        fc
+            .pool
+            .try_instantiate(domain, inputs.as_slice(), .receiver = (parent, receiver), .under = level)
+            .unwrap()
+    }
+
     fn runtime_identity(
         *self,
         decl: DeclId,
@@ -133,11 +158,13 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         source: HirNodeId,
         defaulted: bool,
         previous: Slice<RuntimeAtom>,
+        invocation: ?expr_methods.Invocation,
     ) -> !ElabErr RuntimeAtom {
         let hole = previous.len().as(u16);
         let input = clauses.input.*;
         let id = input.hir.child(param, 0usize).ok_or(ElabErr.InvalidType)!;
-        let formal = sigs.resolve_type(fc, input, decl, id)!;
+        let domain = self.carrier_domain(decl, input, id, previous, invocation)!;
+        let formal = domain.core;
         let lifted = fc.pool.tag_of(formal) == RawTermTag.lift_op;
         let inner = if lifted { TermId.from_raw(fc.pool.data_of(formal)).unwrap() } else { formal }
 
@@ -204,7 +231,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     }
                     let actual = self.value_type(value);
                     if not any_carrier {
-                        self.check_carrier(inner, actual, clauses, previous)!;
+                        self.check_carrier(inner, actual, clauses, domain.env)!;
                     }
 
                     let _ = self
@@ -237,7 +264,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let value = self.check(source, null)!;
             let actual = self.value_type(value);
             if not any_carrier {
-                self.check_carrier(inner, actual, clauses, previous)!;
+                self.check_carrier(inner, actual, clauses, domain.env)!;
             }
             clauses.values.push(value);
             return RuntimeAtom.inherited(level, index);
@@ -263,7 +290,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 let declaration = sigs.initializer_reference(fc, scope, source).unwrap_or(storage);
                 self.signature(declaration)!
             }
-            self.check_carrier(inner, ty(actual), clauses, previous)!;
+            self.check_carrier(inner, ty(actual), clauses, domain.env)!;
         }
         RuntimeAtom.global(global)
     }
@@ -276,13 +303,13 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         inner: TermId,
         actual: TypeRef,
         clauses: *Clauses,
-        previous: Slice<RuntimeAtom>,
+        env: RuntimeEnvId,
     ) -> !ElabErr void {
         var carrier = actual;
         if fc.pool.tag_of(carrier.core) == RawTermTag.lift_op {
             carrier.core = TermId.from_raw(fc.pool.data_of(carrier.core)).ok_or(ElabErr.InvalidType)!;
         }
-        self.infer_argument(inner, carrier, clauses.metas.as_slice(), fc.pool.intern_env(previous))
+        self.infer_argument(inner, carrier, clauses.metas.as_slice(), env)
     }
 
     fn quote_local(*self, local: LocalIdx, parameter: bool) -> !ElabErr RuntimeAtom {
@@ -490,7 +517,13 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         env
     }
 
-    fn call_parameters(*self, d: DeclId, explicit: ?HirNode, clauses: *Clauses) -> !ElabErr void {
+    fn call_parameters(
+        *self,
+        d: DeclId,
+        explicit: ?HirNode,
+        clauses: *Clauses,
+        .invocation: ?expr_methods.Invocation = null,
+    ) -> !ElabErr void {
         let input? = self.input.*.for_decl(d) else { return; }
         clauses.input.* = input;
         clauses.input.default_owner.* = d;
@@ -569,7 +602,8 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         );
                     continue;
                 }
-                let a = self.runtime_identity(d, clauses, id, src, defaulted, atoms.as_slice())!;
+                let a =
+                    self.runtime_identity(d, clauses, id, src, defaulted, atoms.as_slice(), invocation)!;
                 atoms.push(a);
                 continue;
             }
@@ -827,4 +861,20 @@ test member_addresses_validate_the_receiver_type_arguments {
     std.panic.assert(body.deliveries_slice().is_empty());
     let bad = expr_tests.program(std.fmt.format("{}{}", header, extra).as_str(), code.ref);
     std.panic.assert(bad matches error ElabErr.InvalidCall);
+}
+
+test method_quote_domain_retains_receiver_inputs_and_runtime_identity {
+    let source =
+        "struct Cell where A, quote p:lift *A { item:u32, } "
+        "impl Cell<A,p> where A, quote p:lift *A { "
+        "fn pin(*self, value:T) -> T where T, quote source:*Cell<A,p> { value } } "
+        "fn run() -> u8 { var owner=0u32; let x=Cell<u32,owner.ref>{item:2u32} ";
+    var code = 0u16;
+    let ok = std.fmt.format("{}{}", source, "x.pin<u8,x.ref>(42u8) }");
+    let _ = expr_tests.program(ok.as_str(), code.ref).unwrap();
+    let other =
+        std
+            .fmt
+            .format("{}{}", source, "var p=0u32; let y=Cell<u32,p.ref>{item:3u32} x.pin<u8,y.ref>(42u8) }");
+    std.panic.assert(expr_tests.program(other.as_str(), code.ref) matches error ElabErr.TypeMismatch);
 }

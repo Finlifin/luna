@@ -1102,7 +1102,13 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             -- Names and default expressions belong to the interface visible
             -- at the call site. The selected implementation supplies the body.
-            self.call_parameters(invoke.contract.unwrap_or(decl), supplied, clauses.ref)!;
+            self
+                .call_parameters(
+                    invoke.contract.unwrap_or(decl),
+                    supplied,
+                    clauses.ref,
+                    .invocation = invoke,
+                )!;
         } else {
             return error ElabErr.InvalidCall while explicit;
         }
