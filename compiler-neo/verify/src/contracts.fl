@@ -430,20 +430,29 @@ fn views(
 
 -- Return paths and effect bounds must agree on tag and payload ordinals.
 -- If any arm is opaque, do not publish a subset as the full footprint.
+-- The optional result is a local forwarding certificate. An empty
+-- certificate proves emptiness. Opaque expressions and nonempty
+-- concrete paths (already encoded in words) need no such certificate.
 pub fn append_view_decision(
     pool: *luna_pool.SemanticPool<>,
     body: *BodyIr<>,
     root: ExprId,
     words: *Vec<u32>,
-) -> !VerifyErr Vec<TermId> {
+) -> !VerifyErr ?Vec<TermId> {
     var symbolic = Vec<TermId>.new();
     var complete = Vec<Place>.new();
     views(pool, body, root, complete.ref, 0u32, .allow_steps = true, .symbolic = symbolic.ref)! {
-        .CfgMalformed => return Vec<TermId>.new(),
+        .CfgMalformed => return null,
         err => return error err,
     }
     for i in 0usize..complete.len() {
-        return Vec<TermId>.new() while complete.get(i).unwrap().root != .param;
+        return null while complete.get(i).unwrap().root != .param;
+    }
+
+    -- An exhaustive computation may legitimately finish with no roots,
+    -- including when the last assignment replaced a nonempty view.
+    if complete.is_empty() {
+        return Vec<TermId>.new();
     }
     if not symbolic.is_empty() {
         -- Bound comparison work across all alternatives, including
@@ -453,10 +462,10 @@ pub fn append_view_decision(
         var recipes = Vec<TermId>.new();
         for i in 0usize..complete.len() {
             let result = view_recipe(pool, complete.get(i).unwrap(), symbolic.as_slice())! {
-                .CfgMalformed => return Vec<TermId>.new(),
+                .CfgMalformed => return null,
                 err => return error err,
             }
-            let recipe? = result else { return Vec<TermId>.new(); }
+            let recipe? = result else { return null; }
             recipes.push(recipe);
         }
         return recipes;
@@ -465,7 +474,7 @@ pub fn append_view_decision(
         let path = Fact { action: .returned, place: complete.get(i).unwrap() }
         path.encode(words);
     }
-    Vec<TermId>.new()
+    null
 }
 
 fn action(

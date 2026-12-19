@@ -2418,3 +2418,32 @@ test static_reads_require_runtime_but_field_borrows_do_not_load_storage {
         "const slot:u32=42u32; const copy:u32=slot;",
     );
 }
+
+test checked_empty_view_accumulators_release_the_receiver {
+    let root = "compiler-neo/driver/fixtures/wave5/sysroot";
+    let head =
+        "trait Access { spec fn region(*self)->MemoryView; "
+        "fn dup(*self) -> &Self.as(Access).region(self) Self; } "
+        "enum State { idle, busy, } impl Access for State { "
+        "spec fn region(*self) -> MemoryView { var view: MemoryView=";
+    let tail =
+        "; view } fn dup(*self) -> Self { State.idle } } "
+        "struct Wrap { a:State, } pub fn expose(w:*Wrap) -> State { State.as(Access).dup(w.a) }";
+    let bad = assemble(head, "self'refcell", tail);
+    let good = assemble(head, "empty_view()", tail);
+    repair(7304u16, bad.as_str(), good.as_str(), .detail = "w.a", .sysroot = root);
+}
+
+test direct_concrete_trait_views_retain_the_selected_receiver {
+    let root = "compiler-neo/driver/fixtures/wave5/sysroot";
+    let head =
+        "struct Unit { x:u32, } trait Read { spec fn region(*self)->MemoryView; "
+        "fn get(*self)-> &Self.as(Read).region(self) *u32; } impl Read for Unit { "
+        "spec fn region(*self)->MemoryView { self.x'refcell } fn get(*self)->*u32 { self.x } } "
+        "struct Outer { a:Unit, b:Unit, } impl Read for Outer { "
+        "spec fn region(*self)->MemoryView { Unit.as(Read).region(self.a) } "
+        "fn get(*self)->*u32 { Unit.as(Read).get(self.";
+    let bad = assemble(head, "b", ") } }");
+    let good = assemble(head, "a", ") } }");
+    repair(7304u16, bad.as_str(), good.as_str(), .detail = "self.b.x", .sysroot = root);
+}

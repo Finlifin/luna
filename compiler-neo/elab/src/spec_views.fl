@@ -558,7 +558,11 @@ pub fn view_decision(
     let root = single_expression(input, owner.body?).unwrap_or(owner.body?);
     let .expr(e)? = input.hir.element(root) else { return null; }
     let kind = input.hir.expr_tag(e)?;
-    return null while not (kind matches .match_expr or .inline_control or .block_expr);
+
+    -- A direct call can resolve to a concrete implementation only when
+    -- checked. Run it through the same typed view analysis as a block
+    -- containing that call. Opaque calls still produce no certificate.
+    return null while not (kind matches .match_expr or .inline_control or .block_expr or .call);
     let sig = sigs.function_core(fc, fc.decls.signature(decl)?.term())?;
     return null while fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32();
 

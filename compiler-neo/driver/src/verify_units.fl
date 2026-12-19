@@ -73,6 +73,7 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
     var declared = false;
     var conditions = Vec<u32>.new();
     var forwarding = Vec<luna_pool.TermId>.new();
+    var proved_empty = false;
     for i in 0usize..h.node(owner.node).unwrap().children.len_usize() {
         let child = h.child(owner.node, i).unwrap();
         continue while not (h.node(child).unwrap().element
@@ -170,9 +171,13 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
         if owner.modifiers.is_spec and paths.is_empty() {
             var unit = UnitElab<>.new(id);
             if luna_elab.view_decision(pt, input, unit.ref) is root? do {
-                forwarding = luna_verify
+                let decision = luna_verify
                     .append_view_decision(fc.pool, unit.ref.body.body, root, words.ref)! {
                     _ => return error DriverErr.CompilationFailed,
+                }
+                if decision is recipes? do {
+                    proved_empty = recipes.is_empty();
+                    forwarding = recipes;
                 }
             }
         }
@@ -200,6 +205,7 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
         not bound.is_empty()
             or declared
             or not words.is_empty()
+            or proved_empty
             or not forwarding.is_empty()
             or direct.is_some()
     {
@@ -209,6 +215,7 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
                 id,
                 words.as_slice(),
                 .forwarding = forwarding.as_slice(),
+                .proved_empty = proved_empty,
                 .direct_view = direct,
                 .trait_bound = bound.as_slice(),
                 .conditions = conditions.as_slice(),

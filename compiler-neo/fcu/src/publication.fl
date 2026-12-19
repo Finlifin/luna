@@ -69,6 +69,7 @@ fn commit_set_contract(
     id: DeclId,
     words: Slice<u32>,
     forwarding: Slice<TermId>,
+    proved_empty: bool,
     direct_view: ?TermId,
     trait_bound: Slice<u32>,
     conditions: Slice<u32>,
@@ -96,7 +97,11 @@ where
     let start = end + trait_bound.len();
     return false while forwarding.len() > u32.MAX.as(usize) - start;
     var recipes: ?ExtraSlice = null;
-    if not forwarding.is_empty() {
+
+    -- A missing proof is distinct from a checked, empty projection.
+    -- Store the latter in a zero-length span without writing any terms.
+    return false while proved_empty and not forwarding.is_empty();
+    if proved_empty or not forwarding.is_empty() {
         recipes = ExtraSlice.new(start.as(u32), forwarding.len().as(u32));
         return false while recipes.is_none();
     }
@@ -173,6 +178,7 @@ impl:verified_products DenseDeclTable {
         id: DeclId,
         words: Slice<u32>,
         .forwarding: Slice<TermId> = Slice<TermId>.empty(),
+        .proved_empty: bool = false,
         .direct_view: ?TermId = null,
         .trait_bound: Slice<u32> = Slice<u32>.empty(),
         .conditions: Slice<u32> = Slice<u32>.empty(),
@@ -186,7 +192,16 @@ impl:verified_products DenseDeclTable {
                 and system(),
     {
         let guard = self.storage.write();
-        commit_set_contract(guard.as_ptr(), id, words, forwarding, direct_view, trait_bound, conditions)
+        commit_set_contract(
+            guard.as_ptr(),
+            id,
+            words,
+            forwarding,
+            proved_empty,
+            direct_view,
+            trait_bound,
+            conditions,
+        )
     }
 
     pub fn forwarded_views(*self, id: DeclId) -> ?Vec<TermId> {
@@ -399,6 +414,15 @@ test view_recipes_do_not_extend_portable_contract_slices {
         );
     std.panic.assert(table.set_contract(b, own.as_slice()));
     std.panic.assert(table.forwarded_views(b).is_none());
+    let c = table.add();
+    std
+        .panic
+        .assert(
+            not table.set_contract(c, own.as_slice(), .forwarding = paths.as_slice(), .proved_empty = true),
+        );
+    std.panic.assert(table.set_contract(c, Slice<u32>.empty(), .proved_empty = true));
+    std.panic.assert(table.forwarded_views(c).unwrap().is_empty());
+    std.panic.assert(table.contract_words(c).unwrap().is_empty());
     let recipes = table.forwarded_views(a).unwrap();
     std.panic.assert_eq(recipes.len(), 2usize);
     std.panic.assert_eq(recipes.get(0usize).unwrap(), TermId.ty_i32);
