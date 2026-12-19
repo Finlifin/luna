@@ -53,3 +53,12 @@ pub struct VariantDomain {
 }
 
 derive Clone, Copy, Eq, Debug for VariantDomain;
+
+-- Transient matrix input. The same error type may occur in different
+-- rows, so its identity alone cannot determine a switch's cardinality.
+pub struct ErrorPatternDomains {
+    pub patterns: Slice<PatId> = Slice<PatId>.empty(),
+    pub tag_counts: Slice<u32> = Slice<u32>.empty(),
+}
+
+derive Clone, Copy for ErrorPatternDomains;

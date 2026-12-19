@@ -8,10 +8,11 @@
 use closures.Propagation;
 use exprs.{Expressions, ty}
 use luna_base.{DeclId, SymId}
-use luna_body_ir.{BodyOperand, ExprId, LocalIdx, MatchArm, RawOp, VariantDomain, pack2, pack_sub}
+use luna_body_ir.{BodyOperand, ExprId, LocalIdx, MatchArm, RawOp, pack2, pack_sub}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
+use patterns.PatternDomains;
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -551,7 +552,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         *self,
         root: HirNodeId,
         selected: ErrorCase,
-        domains: *Vec<VariantDomain>,
+        domains: *PatternDomains,
         start: usize,
     ) -> !ElabErr luna_body_ir.PatId {
         let slots = self.unit.*.slots;
@@ -581,7 +582,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         let mark = self.unit.*.slots.len();
         let arm = self.node(at);
-        var domains = Vec<VariantDomain>.new();
+        var domains = PatternDomains {}
         let pat = self.pattern(self.child(arm, 0usize)!, row, domains.ref)!;
         let body = self.check(self.child(arm, 1usize)!, target)!;
         words.push(.pat(pat));
@@ -647,7 +648,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let error_type = self.signature_term(row.core, i)!;
             let member = self.component(row, error_type);
             let mark = self.unit.*.slots.len();
-            var domains = Vec<VariantDomain>.new();
+            var domains = PatternDomains {}
             var branches = Vec<MatchArm>.new();
 
             let selected = ErrorCase { row: row, key: error_type }
@@ -683,7 +684,12 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     .unit
                     .*
                     .body
-                    .compile_match(member, branches.as_slice(), .domains = domains.as_slice())! {
+                    .compile_match(
+                        member,
+                        branches.as_slice(),
+                        .domains = domains.variants.as_slice(),
+                        .error_domains = domains.errors.view(),
+                    )! {
                     _ => return error ElabErr.InvalidPattern,
                 }
 

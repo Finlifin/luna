@@ -7,10 +7,11 @@ use exprs.{Expressions, ty}
 use infra_binders.has;
 use input.UnitInput;
 use luna_base.{DeclId, SymId}
-use luna_body_ir.{BodyOperand, ExprId, PatId, RawOp, VariantDomain}
+use luna_body_ir.{BodyOperand, ExprId, PatId, RawOp}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
+use patterns.PatternDomains;
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -436,7 +437,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let (app, _) = self.arm_pattern(arm)!;
         return error ElabErr.InvalidPattern while app.children.len_usize() != op.count + 1usize;
         var patterns = Vec<PatId>.new();
-        var domains = Vec<VariantDomain>.new();
+        var domains = PatternDomains {}
 
         for i in 0usize..op.count {
             let t = ty(self.signature_term(op.sig, i + 2usize)!);
