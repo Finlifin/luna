@@ -404,7 +404,11 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
 
             let key = ExportSlotKey { module: edge.source, name: name }
             let candidate = self.slots.get(key);
-            if not candidate.is_some_and(|entry| self.visible(scope, edge.source, entry)) {
+            let visible = candidate match {
+                entry? => self.visible(scope, edge.source, entry),
+                null => false,
+            }
+            if not visible {
                 let watch = NegativeExportDep {
                     subscriber: caller,
                     watched: edge.source,
