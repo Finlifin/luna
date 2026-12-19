@@ -1,0 +1,342 @@
+use motion.{cluster_end, locate, measure}
+use rope.{Checkpoint, EditErr, Rope}
+use std.prelude.*;
+
+pub struct Selection {
+    pub anchor: usize,
+    pub caret: usize,
+}
+
+derive Clone, Copy, Eq, Default, Debug for Selection;
+
+impl Selection {
+    pub pure fn start(self) -> usize = self.anchor.min(self.caret);
+    pub pure fn end(self) -> usize = self.anchor.max(self.caret);
+    pub pure fn empty(self) -> bool = self.anchor == self.caret;
+}
+
+pub struct Position {
+    pub line: usize,
+    pub column: usize,
+}
+
+derive Clone, Copy, Eq, Debug for Position;
+
+pub enum Move {
+    left,
+    right,
+    up,
+    down,
+    home,
+    end,
+    first,
+    last,
+}
+
+derive Clone, Copy, Eq for Move;
+
+struct Revision {
+    tree: Checkpoint,
+    selection: Selection,
+    id: u64,
+}
+
+derive Clone, Copy for Revision;
+
+pub struct Editor {
+    text: Rope<>,
+    selection: Selection,
+    undo_stack: Vec<Revision>,
+    redo_stack: Vec<Revision>,
+    preferred: ?usize = null,
+    current: u64 = 0u64,
+    serial: u64 = 0u64,
+    saved: u64 = 0u64,
+}
+
+impl Editor {
+    pub fn new(text: str) -> Self =
+        Editor { text: Rope<>.from_str(text), selection: Selection.default(), undo_stack: Vec<Revision>.new(), redo_stack: Vec<Revision>.new() }
+    pub fn byte_len(*self) -> usize = self.text.byte_len();
+    pub fn line_count(*self) -> usize = self.text.line_count();
+    pub fn line_start(*self, line: usize) -> ?usize = self.text.line_start(line);
+    pub fn cursor_line(*self) -> usize = self.text.line_at(self.selection.caret.*).unwrap();
+    pub fn selection(*self) -> Selection = self.selection.*;
+    pub fn revision(*self) -> u64 = self.current.*;
+    pub fn dirty(*self) -> bool = self.saved.* != self.current.*;
+
+    pub fn mark_saved(*self) {
+        self.saved.* = self.current.*;
+    }
+
+    pub fn contents(*self) -> String = self.text.to_string();
+    fn span(*self, start: usize, end: usize) -> String =
+        self.text.slice(start, end)! {
+            _ => builtin.control.runtime_abort(),
+        }
+    pub fn selected(*self) -> String = self.span(self.selection.*.start(), self.selection.*.end());
+
+    pub fn line(*self, index: usize) -> ?String {
+        let start? = self.line_start(index) else { return null; }
+        let end = self.line_start(index + 1usize) match {
+            next? => next - 1usize,
+            null => self.byte_len(),
+        }
+        var text = self.span(start, end);
+        if text.as_str().ends_with("\r") {
+            let _ = text.pop_char();
+        }
+        text
+    }
+
+    pub fn select(*self, anchor: usize, caret: usize) -> bool {
+        return false while self.text.byte_to_char(anchor) == null or self.text.byte_to_char(caret) == null;
+        self.selection.* = Selection { anchor: anchor, caret: caret }
+        self.preferred.* = null;
+        true
+    }
+
+    pub fn select_all(*self) {
+        let _ = self.select(0usize, self.byte_len());
+    }
+
+    pub fn position(*self) -> Position {
+        let index = self.cursor_line();
+        let start = self.line_start(index).unwrap();
+        let text = self.line(index).unwrap();
+        let (column, _) = measure(text.as_str(), self.selection.caret.* - start);
+        Position { line: index, column: column }
+    }
+
+    pub fn hit(*self, line: usize, column: usize) -> usize {
+        let start? = self.line_start(line) else { return self.byte_len(); }
+        let text = self.line(line).unwrap();
+        start + locate(text.as_str(), column)
+    }
+
+    pub fn move_to(*self, offset: usize, selecting: bool) -> bool {
+        self.select(selecting.select(self.selection.anchor.*, offset), offset)
+    }
+
+    pub fn navigate(*self, dir: Move, .selecting: bool = false) {
+        let sel = self.selection.*;
+        let index = self.cursor_line();
+        let start = self.line_start(index).unwrap();
+        let text = self.line(index).unwrap();
+        let rel = sel.caret - start;
+        let (column, prev) = measure(text.as_str(), rel);
+        let goal = self.preferred.*.unwrap_or(column);
+        let dest = dir match {
+            .first => 0usize,
+            .last => self.byte_len(),
+            .home => start,
+            .end => start + text.len(),
+            .up => self.hit(index.saturating_sub(1usize), goal),
+            .down => self.hit((index + 1usize).min(self.line_count() - 1usize), goal),
+            .left =>
+                when {
+                    not selecting and not sel.empty() => sel.start(),
+                    rel > 0usize => start + prev,
+                    index == 0usize => 0usize,
+                    else => self.hit(index - 1usize, usize.MAX),
+                },
+            .right =>
+                when {
+                    not selecting and not sel.empty() => sel.end(),
+                    rel >= text.len() => self.line_start(index + 1usize).unwrap_or(self.byte_len()),
+                    else => start + cluster_end(text.as_str(), rel),
+                },
+        }
+        let _ = self.move_to(dest, selecting);
+        if dir == Move.up or dir == Move.down {
+            self.preferred.* = goal;
+        }
+    }
+
+    fn snapshot(*self) -> Revision = Revision { tree: self.text.checkpoint(), selection: self.selection.*, id: self.current.* }
+
+    fn restore(*self, state: Revision) {
+        assert(self.text.restore(state.tree));
+        self.selection.* = state.selection;
+        self.current.* = state.id;
+        self.preferred.* = null;
+    }
+
+    fn record(*self, before: Revision) {
+        self.undo_stack.push(before);
+        self.redo_stack.clear();
+        self.serial.* += 1u64;
+        self.current.* = self.serial.*;
+        self.preferred.* = null;
+    }
+
+    pub fn undo(*self) -> bool
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.undo_stack.buffer())
+                and kill(self.redo_stack.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let previous? = self.undo_stack.pop() else { return false; }
+        self.redo_stack.push(self.snapshot());
+        self.restore(previous);
+        true
+    }
+
+    pub fn redo(*self) -> bool
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.undo_stack.buffer())
+                and kill(self.redo_stack.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let next? = self.redo_stack.pop() else { return false; }
+        self.undo_stack.push(self.snapshot());
+        self.restore(next);
+        true
+    }
+
+    pub fn compact(*self)
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.text)
+                and kill(self.undo_stack.buffer())
+                and kill(self.redo_stack.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        self.text.compact();
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
+    pub fn insert(*self, value: str) -> !EditErr void
+    where
+        outcomes
+            modify(self)
+                and read(value, .heap)
+                and write(.heap)
+                and kill(self.text)
+                and kill(self.undo_stack.buffer())
+                and kill(self.redo_stack.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let before = self.snapshot();
+        let sel = before.selection;
+        return while sel.empty() and value.is_empty();
+        self.text.replace(sel.start(), sel.end(), value)!;
+        let end = sel.start() + value.len();
+        self.selection.* = Selection { anchor: end, caret: end }
+        self.record(before);
+    }
+
+    pub fn erase(*self, .backward: bool = true) -> !EditErr void
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.text)
+                and kill(self.undo_stack.buffer())
+                and kill(self.redo_stack.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        let original = self.selection.*;
+        if original.empty() {
+            self.navigate(if backward { Move.left } else { Move.right }, .selecting = true);
+        }
+        return while self.selection.*.empty();
+        self.insert("")! {
+            _ as err => {
+                self.selection.* = original;
+                return error err;
+            },
+        }
+        self.undo_stack[self.undo_stack.len() - 1usize].selection.* = original;
+    }
+
+    -- Read a bounded window including the overlap needed by a match that
+    -- begins in one block and ends in the next. Avoid flattening the rope.
+    fn search(*self, query: str, start: usize, limit: usize) -> ?usize {
+        return null while query.is_empty() or start > limit or query.len() > limit - start;
+        var at = start;
+        while at <= limit - query.len() {
+            var next = limit.min(at.saturating_add(query.len().max(8192usize)));
+            while next < limit and self.text.byte_to_char(next) == null {
+                next += 1usize;
+            }
+            var end = limit.min(next.saturating_add(query.len() - 1usize));
+            while end < limit and self.text.byte_to_char(end) == null {
+                end += 1usize;
+            }
+            let part = self.span(at, end);
+            if part.as_str().find(query) is offset? do {
+                return at + offset.as(usize);
+            }
+            at = next;
+        }
+        null
+    }
+
+    pub fn find_next(*self, query: str, .wrap: bool = true) -> bool {
+        let start = self.selection.*.end();
+        if self.search(query, start, self.byte_len()) is at? do {
+            return self.select(at, at + query.len());
+        }
+        return false while not wrap;
+        let at? = self.search(query, 0usize, start) else { return false; }
+        self.select(at, at + query.len())
+    }
+
+    -- Ranges refer to the pre-edit document, in ascending nonoverlapping
+    -- order. Validate first, splice backwards, publish just one undo entry.
+    pub fn replace_ranges(*self, ranges: Slice<Selection>, text: str) -> !EditErr void
+    where
+        outcomes
+            modify(self)
+                and read(ranges, text, .heap)
+                and write(.heap)
+                and kill(self.text)
+                and kill(self.undo_stack.buffer())
+                and kill(self.redo_stack.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        return while ranges.len() == 0usize;
+        var end = 0usize;
+        for i in 0usize..ranges.len() {
+            let sel = ranges.get(i).unwrap();
+            return error EditErr.InvalidRange while sel.start() < end or sel.end() > self.byte_len();
+            return error EditErr.NotBoundary while self.text.byte_to_char(sel.start()) == null or self.text.byte_to_char(sel.end()) == null;
+            end = sel.end();
+        }
+        let before = self.snapshot();
+        var i = ranges.len();
+        while i > 0usize {
+            i -= 1usize;
+            let sel = ranges.get(i).unwrap();
+            self.text.replace(sel.start(), sel.end(), text)! {
+                _ as err => {
+                    self.restore(before);
+                    return error err;
+                },
+            }
+        }
+        let caret = ranges.get(0usize).unwrap().start() + text.len();
+        self.selection.* = Selection { anchor: caret, caret: caret }
+        self.record(before);
+    }
+}

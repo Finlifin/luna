@@ -1,0 +1,71 @@
+use document.{Editor, Selection}
+use std.prelude.*;
+
+test history {
+    var ed = Editor.new("A水\nb");
+    ed.navigate(.right);
+    ed.erase(.backward = false)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(ed.contents().equals_str("A\nb"));
+    assert(ed.undo() and not ed.dirty());
+}
+
+test grapheme_crlf_and_columns {
+    var ed = Editor.new("é👩‍💻\t水\r\nX\n123456789");
+    ed.navigate(.right);
+    assert(ed.selection().caret == 3usize);
+    ed.navigate(.right);
+    assert(ed.selection().caret == 14usize);
+    ed.navigate(.end);
+    assert(ed.position().column == 6usize);
+    ed.navigate(.down);
+    assert(ed.position().column == 1usize);
+    ed.navigate(.down);
+    assert(ed.position().column == 6usize);
+    ed.navigate(.up);
+    ed.navigate(.home);
+    ed.erase()! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(ed.line_count() == 2usize and ed.line(0usize).unwrap().equals_str("é👩‍💻\t水X"));
+    assert(ed.undo() and ed.position().line == 1usize and ed.position().column == 0usize);
+}
+
+test transactional_edits {
+    var ed = Editor.new("x水xx");
+    var ranges = Vec<Selection>.new();
+    ranges.push(Selection { anchor: 0usize, caret: 1usize });
+    ranges.push(Selection { anchor: 5usize, caret: 4usize });
+    ed.replace_ranges(ranges.as_slice(), "test")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(ed.contents().equals_str("test水testx"));
+    ed.mark_saved();
+    assert(ed.undo() and ed.dirty() and ed.contents().equals_str("x水xx"));
+    assert(ed.redo() and not ed.dirty());
+    assert(ed.undo());
+    ranges.push(Selection { anchor: 3usize, caret: 6usize });
+    assert(ed.replace_ranges(ranges.as_slice(), "z") matches error _);
+    assert(ed.contents().equals_str("x水xx") and ed.redo());
+    assert(ed.undo());
+    ed.insert("start\n")! {
+        _ => builtin.control.runtime_abort(),
+    }
+    assert(not ed.redo());
+    ed.compact();
+    assert(not ed.undo() and ed.contents().equals_str("start\nx水xx"));
+}
+
+test search_across_boundaries {
+    var text = String.new();
+    for _ in 0usize..8191usize {
+        text.push_str("a");
+    }
+    text.push_str("1水\n2");
+    var ed = Editor.new(text.as_str());
+    assert(ed.find_next("1水\n2"));
+    assert(ed.selected().equals_str("1水\n2"));
+    assert(not ed.find_next("a", .wrap = false) and ed.find_next("aa"));
+    assert(ed.selection().anchor == 0usize);
+}

@@ -1,0 +1,12 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "silver_editor",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        rope: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../rope" },
+        source_map: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../source_map" },
+    },
+}

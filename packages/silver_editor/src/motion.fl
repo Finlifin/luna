@@ -1,0 +1,53 @@
+use source_map.scalar_width;
+use std.prelude.*;
+
+fn regional(cp: u32) -> bool = cp >= 0x1f1e6u32 and cp <= 0x1f1ffu32;
+
+-- Grid clusters keep combining marks, emoji modifiers, regional pairs and
+-- joiner sequences with the preceding base, independent of the host locale.
+pub fn cluster_end(text: str, start: usize) -> usize {
+    let (first, after)? = builtin.text.decode_utf8_char(text, start.as(u64)) else { return start; }
+    var pos = after;
+    var pair = regional(first.as(u32));
+    var joined = false;
+    while pos < text.byte_length() {
+        let (ch, next)? = builtin.text.decode_utf8_char(text, pos) else { break; }
+        let cp = ch.as(u32);
+        let modifier = cp >= 0x1f3fbu32 and cp <= 0x1f3ffu32;
+        break while cp < 32u32 or (not joined and not modifier and not (pair and regional(cp)) and scalar_width(ch) != 0usize and cp != 0x200du32);
+        pair = false;
+        joined = cp == 0x200du32;
+        pos = next;
+    }
+    pos.as(usize)
+}
+
+pub fn cluster_width(text: str, start: usize, column: usize) -> usize {
+    let (ch, _)? = builtin.text.decode_utf8_char(text, start.as(u64)) else { return 0usize; }
+    return 4usize - column % 4usize while ch.as(u32) == 9u32;
+    if regional(ch.as(u32)) { 2usize } else { scalar_width(ch).max(1usize) }
+}
+
+fn locate(line: str, column: usize) -> usize {
+    var pos = 0usize;
+    var x = 0usize;
+    while pos < line.len() {
+        let w = cluster_width(line, pos, x);
+        break while column < x + w;
+        x += w;
+        pos = cluster_end(line, pos);
+    }
+    pos
+}
+
+fn measure(line: str, end: usize) -> Tuple<usize, usize> {
+    var prev = 0usize;
+    var pos = 0usize;
+    var x = 0usize;
+    while pos < end and pos < line.len() {
+        prev = pos;
+        x += cluster_width(line, pos, x);
+        pos = cluster_end(line, pos);
+    }
+    (x, prev)
+}
