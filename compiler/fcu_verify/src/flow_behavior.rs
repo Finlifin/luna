@@ -2612,6 +2612,13 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             }
 
             ExprView::AssignLocal { root, value } => {
+                if !self.in_probe
+                    && let Some(slot) = self.body.locals.get(root.index())
+                    && self.type_is_volatile_whole(slot.ty.core)
+                {
+                    self.has_volatile_access = true;
+                }
+                self.check_volatile_whole_expr(value);
                 let res = self.walk_expr(env, value);
                 env.assign_val(root, &res.arith);
                 if self.text_active {

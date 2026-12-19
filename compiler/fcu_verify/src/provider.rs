@@ -458,6 +458,11 @@ pub(crate) fn overridable_trait_impl_method_target(
     meta: Option<DeclMeta>,
 ) -> Option<DeclId> {
     let m = meta?;
+    // DR-0013 (#0120): a trait method declaration (including default method bodies) is always
+    // overridable by concrete impls; never inline its private/SCC draft body summary.
+    if m.boundary == ContractBoundary::TraitMethod {
+        return Some(callee);
+    }
     let parent = m.parent.get()?;
     let imp = fcu.decls.impls.get(parent.0)?;
     let trait_decl = imp.trait_decl;
@@ -486,6 +491,39 @@ pub(crate) fn overridable_trait_impl_method_target(
         }
     }
     Some(callee)
+}
+
+/// Reconcile an overridable generic/blanket trait impl's interface view against the trait
+/// declaration's contract so callers never inherit stronger behavioral guarantees (`pure`,
+/// `memory(none)`, `willreturn`, empty footprint, or stricter `PointerParamAttrs`) from a
+/// blanket impl that a specialization may override (DR-0013 / Issue 0120).
+pub(crate) fn reconcile_overridable_trait_contract(
+    view: &mut CalleeContractView,
+    iface_view: &CalleeContractView,
+) {
+    view.flags = VerifyFlags(view.flags.0 & iface_view.flags.0);
+    view.purity_tier = crate::codec::join_purity_tier(view.purity_tier, iface_view.purity_tier);
+    view.memory_effect =
+        crate::codec::join_memory_effect(view.memory_effect, iface_view.memory_effect);
+    view.stack_bound_kind =
+        crate::codec::join_stack_bound_kind(view.stack_bound_kind, iface_view.stack_bound_kind);
+    for fp in &iface_view.footprint {
+        if !view.footprint.contains(fp) {
+            view.footprint.push(fp.clone());
+        }
+    }
+    for (dst, src) in view
+        .param_contracts
+        .iter_mut()
+        .zip(iface_view.param_contracts.iter())
+    {
+        dst.ptr_attrs &= src.ptr_attrs;
+    }
+    for pair in &iface_view.separated_pairs {
+        if !view.separated_pairs.contains(pair) {
+            view.separated_pairs.push(*pair);
+        }
+    }
 }
 
 fn term_contains_type_var(fcu: &Fcu, ty: TermId, depth: u32) -> bool {

@@ -797,6 +797,10 @@ struct ViewDep {
     /// dependency originated from a generic trait call (`T.as(Trait).method(...)`) whose
     /// signature promised `&Self.as(Trait).view(self)` (Issue #0414).
     abstract_view: Option<(DeclId, u32)>,
+    /// `true` iff this dependency tracks an explicitly-annotated `&param`/`&env` non-pointer
+    /// descriptor handle (such as `StackPool.acquire_stack -> &self !StackPoolErr StackSlot`,
+    /// DR-0018 / Issue 0330) whose concrete nominal type has no raw `*T` fields.
+    explicit_handle: bool,
 }
 
 impl ViewDep {
@@ -818,6 +822,7 @@ impl ViewDep {
             field_aliased: false,
             buffer_depth: 0,
             abstract_view: None,
+            explicit_handle: false,
         }
     }
 
@@ -909,6 +914,7 @@ fn insert_dep(set: &mut DepSet, dep: ViewDep) {
         existing.from_connect &= dep.from_connect;
         existing.loaded_ptr |= dep.loaded_ptr;
         existing.field_aliased |= dep.field_aliased;
+        existing.explicit_handle |= dep.explicit_handle;
         return;
     }
     set.push(dep);
@@ -1167,6 +1173,7 @@ impl TwoGraphState {
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
+                            explicit_handle: false,
                         },
                     );
                 }
@@ -1190,6 +1197,7 @@ impl TwoGraphState {
                         field_aliased: false,
                         buffer_depth: 0,
                         abstract_view: None,
+                        explicit_handle: false,
                     },
                 );
             }
@@ -1711,6 +1719,10 @@ struct MemoryVerifier<'a, 'fcu> {
     /// Stack of `(node, diagnostic_message)` entries protected from mutation while evaluating
     /// a `match` / `let` / pattern guard (Issues 0192 & 0255).
     guard_protected_nodes: Vec<(ResourceNodeId, &'static str)>,
+    /// Pointer expressions directly consumed by `ReadPtr`/`WritePtr`/`BitWritePtr`, used to
+    /// distinguish immediate volatile field access (`r.mmio.*` / `r.mmio.* = v`) from safe
+    /// escaping non-volatile `*T` pointers derived from `^attrs.mem.volatile` fields (DR-0015).
+    direct_ptr_access_exprs: FxHashSet<ExprId>,
     /// Stack of resource nodes borrowed/passed into active `EffectHandle` computations,
     /// used to detect reentrant handler `kill`/`realloc` conflicts (`E7302`).
     effect_comp_borrowed: Vec<FxHashSet<ResourceNodeId>>,
@@ -2169,6 +2181,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
+                            explicit_handle: false,
                         },
                     );
                 }
@@ -2374,6 +2387,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             field_aliased: false,
             buffer_depth: 0,
             abstract_view: None,
+            explicit_handle: false,
         };
         for (set, suspended) in &mut self.effect_comp_dep_sets {
             if *suspended {
@@ -2397,7 +2411,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             return;
         }
         let ret_ty = self.body.tys.cores[ret_expr.index()];
-        if !type_may_carry_view(self.pt.fcu, ret_ty, &self.view_protocol_traits)
+        let any_explicit_handle = ret_deps.iter().any(|d| d.explicit_handle);
+        if !any_explicit_handle
+            && !type_may_carry_view(self.pt.fcu, ret_ty, &self.view_protocol_traits)
             && !type_may_contain_closure(self.pt.fcu, ret_ty, 0)
         {
             return;
@@ -2687,6 +2703,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         field_aliased: false,
                         buffer_depth: 0,
                         abstract_view: None,
+                        explicit_handle: false,
                     };
                     self.record_access_for_dep_at(state, &dep, fp.kind, field, site);
                 }
@@ -3952,6 +3969,70 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         self.record_access_for_dep_at(state, dep, kind, field_or_target, site);
     }
 
+    /// DR-0015 Option A: forbid deriving a safe non-volatile `*T` pointer from a
+    /// `^attrs.mem.volatile` field outside direct `ReadPtr`/`WritePtr`/`BitWritePtr`.
+    /// Direct field reads/writes (`r.field.*` / `r.field.* = v`), `*VolatileNewtype`
+    /// projections (where the pointee type itself carries `^attrs.mem.volatile`), and
+    /// explicit `unsafe { ... }` blocks remain allowed.
+    fn check_safe_volatile_field_ptr_escape(
+        &mut self,
+        container_expr: ExprId,
+        declaration: body_ir::OptDeclId,
+        index: u32,
+        ptr_expr: ExprId,
+    ) {
+        let decl = declaration.get().or_else(|| {
+            if container_expr.is_none() || container_expr.index() >= self.body.node_count() {
+                return None;
+            }
+            let mut ty = self.body.ty(container_expr).core;
+            for _ in 0..4 {
+                match self.pt.fcu.pool.view(ty) {
+                    semantic_pool::TermData::Pointer(inner)
+                    | semantic_pool::TermData::Lift(inner) => ty = inner,
+                    semantic_pool::TermData::Nominal { decl, .. } => return Some(decl),
+                    _ => return None,
+                }
+            }
+            None
+        });
+        let Some(d) = decl else {
+            return;
+        };
+        if !self
+            .pt
+            .fcu
+            .decls
+            .is_field_volatile(&self.pt.fcu.pool, d, index)
+        {
+            return;
+        }
+        if ptr_expr.is_none() || ptr_expr.index() >= self.body.node_count() {
+            return;
+        }
+        let pointee = match self.pt.fcu.pool.view(self.body.ty(ptr_expr).core) {
+            semantic_pool::TermData::Pointer(inner) => inner,
+            _ => return,
+        };
+        if type_contains_volatile(self.pt.fcu, pointee, 0) {
+            return;
+        }
+        if self.try_mark_reported(diag_code::LOCAL_REACHABILITY_VIOLATION, ptr_expr, index) {
+            let mut notes = Vec::new();
+            self.push_help(
+                &mut notes,
+                "help: read or write the volatile field directly (`r.field.*` / `r.field.* = v`), wrap the register in a `^attrs.mem.volatile` newtype/struct, or use `unsafe { ... }`".to_string(),
+            );
+            self.emit_error_with_notes(
+                ptr_expr,
+                None,
+                diag_code::LOCAL_REACHABILITY_VIOLATION,
+                "cannot derive non-volatile pointer `*T` from `^attrs.mem.volatile` field outside `unsafe`",
+                notes,
+            );
+        }
+    }
+
     fn check_guard_protected_write(&mut self, nid: ResourceNodeId, site_expr: ExprId) {
         if self.guard_protected_nodes.is_empty() {
             return;
@@ -4539,7 +4620,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 continue;
             };
             if let ResourceOrigin::Local(l) = node.origin {
-                if returns_local_escape_carrier {
+                if returns_local_escape_carrier || dep.explicit_handle {
                     if !self.try_mark_reported(
                         diag_code::LOCAL_ADDRESS_ESCAPE,
                         diag_ret_expr,
@@ -4624,7 +4705,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 continue;
             }
-            if !returns_view_carrier {
+            if !returns_view_carrier && !dep.explicit_handle {
                 continue;
             }
             self.check_dep_valid(state, dep, diag_ret_expr);
@@ -4756,6 +4837,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 field_aliased: false,
                 buffer_depth: 0,
                 abstract_view: None,
+                explicit_handle: false,
             },
         );
         out
@@ -4892,6 +4974,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         field_aliased: false,
                         buffer_depth: 0,
                         abstract_view: None,
+                        explicit_handle: false,
                     },
                 );
                 deps
@@ -4906,6 +4989,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     .cloned()
                     .unwrap_or_default();
                 if !deps.is_empty() {
+                    for d in &deps {
+                        if d.explicit_handle {
+                            self.check_dep_valid(state, d, expr);
+                        }
+                    }
                     self.record_comp_deps(&deps);
                 }
                 deps
@@ -5707,6 +5795,18 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
 
             // ── Runtime Pointers (Two-Graph Core Operations) ────────────────
             ExprView::AddressOf(target) => {
+                // DR-0015 Option A: forbid safely taking a non-volatile `*T` pointer to a
+                // `^attrs.mem.volatile` field outside direct `ReadPtr`/`WritePtr`/`BitWritePtr`.
+                if self.unsafe_depth == 0
+                    && !self.direct_ptr_access_exprs.contains(&expr)
+                    && let ExprView::Field {
+                        value: base,
+                        declaration,
+                        index,
+                    } = self.body.expr_view(target)
+                {
+                    self.check_safe_volatile_field_ptr_escape(base, declaration, index, expr);
+                }
                 // Distinguish taking address of a local slot (`Local(l)` / `Field(Local(l), f)`)
                 // vs taking address of a variant payload bound via `LayoutStable` vs rvalue temp.
                 if let Some((local, path)) = self.resolve_root_local(target) {
@@ -5728,7 +5828,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     let gen_stale = d.generation != n.generation;
                                     let int_stale =
                                         has_slot_layout && n.interior_invalidation(d).is_some();
-                                    if n.reallocated && (gen_stale || int_stale) {
+                                    if d.explicit_handle || (n.reallocated && (gen_stale || int_stale))
+                                    {
                                         self.check_dep_valid(state, d, expr);
                                     }
                                 }
@@ -5763,6 +5864,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
+                            explicit_handle: false,
                         },
                     );
                     self.record_comp_deps(&out);
@@ -5798,6 +5900,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 field_aliased: false,
                                 buffer_depth: 0,
                                 abstract_view: None,
+                                explicit_handle: false,
                             },
                         );
                         union_deps(&mut out, &inner_deps);
@@ -5919,6 +6022,28 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             propagated.loaded_ptr = true;
                             propagated.field_aliased = true;
                             insert_dep(&mut loaded_deps, propagated);
+                        }
+                    }
+                    loaded_deps
+                } else if ty_is_concrete_nominal(self.pt.fcu, res_ty) {
+                    let mut loaded_deps = DepSet::new();
+                    for dep in &ptr_deps {
+                        let local_origin =
+                            state
+                                .nodes
+                                .get(dep.node.0 as usize)
+                                .and_then(|n| match n.origin {
+                                    ResourceOrigin::Local(loc) => Some(loc),
+                                    _ => None,
+                                });
+                        if let Some(loc) = local_origin {
+                            if let Some(slot_deps) = state.local_deps.get(loc.index()) {
+                                for inner in slot_deps.iter().filter(|d| d.explicit_handle) {
+                                    insert_dep(&mut loaded_deps, inner.clone());
+                                }
+                            }
+                        } else if dep.explicit_handle {
+                            insert_dep(&mut loaded_deps, dep.clone());
                         }
                     }
                     loaded_deps
@@ -6314,8 +6439,21 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 DepSet::new()
             }
 
-            ExprView::PtrField { pointer, index, .. }
-            | ExprView::PtrAnonField { pointer, index, .. } => {
+            ExprView::PtrField {
+                pointer,
+                declaration,
+                index,
+            } => {
+                if self.unsafe_depth == 0 && !self.direct_ptr_access_exprs.contains(&expr) {
+                    self.check_safe_volatile_field_ptr_escape(pointer, declaration, index, expr);
+                }
+                let mut ptr_deps = self.eval_expr(state, pointer);
+                for d in &mut ptr_deps {
+                    d.field = d.field.project(&Projection::Field(index));
+                }
+                ptr_deps
+            }
+            ExprView::PtrAnonField { pointer, index, .. } => {
                 let mut ptr_deps = self.eval_expr(state, pointer);
                 for d in &mut ptr_deps {
                     d.field = d.field.project(&Projection::Field(index));
@@ -7313,6 +7451,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
+                            explicit_handle: false,
                         },
                     );
                     return out;
@@ -7770,6 +7909,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         field_aliased: false,
                                         buffer_depth: 0,
                                         abstract_view: None,
+                                        explicit_handle: false,
                                     };
                                     if let Some(slot_deps) =
                                         arm_state.local_deps.get_mut(ploc.index())
@@ -8180,6 +8320,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 field_aliased: false,
                                 buffer_depth: 0,
                                 abstract_view: None,
+                                explicit_handle: false,
                             },
                         );
                     }
@@ -8202,6 +8343,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 field_aliased: false,
                                 buffer_depth: 0,
                                 abstract_view: None,
+                                explicit_handle: false,
                             },
                         );
                     }
@@ -8463,6 +8605,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 if !type_may_carry_view(self.pt.fcu, field_ty, &self.view_protocol_traits)
                     && !type_may_contain_closure(self.pt.fcu, field_ty, 0)
                 {
+                    if ty_is_concrete_nominal(self.pt.fcu, field_ty)
+                        && deps.iter().any(|d| d.explicit_handle)
+                    {
+                        deps.retain(|d| d.explicit_handle);
+                        return deps;
+                    }
                     return DepSet::new();
                 }
                 let val_is_ptr = value.is_some()
@@ -8564,6 +8712,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 field_aliased: false,
                                 buffer_depth: 0,
                                 abstract_view: None,
+                                explicit_handle: false,
                             };
                             if let Some(slot_deps) = closure_state.local_deps.get_mut(ploc.index())
                             {
@@ -8942,6 +9091,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
+                            explicit_handle: false,
                         },
                     );
                     self.record_comp_deps(&deps);
@@ -11954,8 +12104,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         continue;
                     }
                     // A concrete non-view return value (e.g. `bool`, `Tuple<usize>`, `Simd<u32, 4>`)
-                    // cannot carry a borrowed pointer or memory view.
-                    if !type_may_carry_view(self.pt.fcu, call_ret_ty, &self.view_protocol_traits) {
+                    // cannot carry a borrowed pointer or memory view — EXCEPT when the callee
+                    // explicitly declares `&param` reachability on a concrete nominal descriptor
+                    // handle (e.g. `StackPool.acquire_stack -> &self !StackPoolErr StackSlot`,
+                    // DR-0018 / Issue 0330).
+                    let ret_may_carry_view =
+                        type_may_carry_view(self.pt.fcu, call_ret_ty, &self.view_protocol_traits);
+                    let is_explicit_handle_reach = !ret_may_carry_view
+                        && !is_parametric
+                        && callee_sig_returns_concrete_nominal(self.pt.fcu, callee_decl);
+                    if !ret_may_carry_view && !is_explicit_handle_reach {
                         continue;
                     }
                     // A zero-sized `*void` temporary (e.g. `VariadicCollector` with `Tmp = void`)
@@ -12236,11 +12394,18 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             {
                                 propagated.rebind_generation = Some(node.rebind_generation);
                             }
+                            if is_explicit_handle_reach {
+                                propagated.explicit_handle = true;
+                                if let Some(node) = state.nodes.get(adep.node.0 as usize) {
+                                    propagated.rebind_generation = Some(node.rebind_generation);
+                                }
+                            }
                             // Copying/reading a value via `DEREF_VALUE_PROVENANCE_FIELD` (e.g.
                             // `(*T).clone()`, `Slice.clone()`) preserves the dereferenced value's
                             // existing `interior_generation` and `buffer_depth` without entering
                             // an interior buffer level (Issue 0188).
                             if !slot_only
+                                && !propagated.explicit_handle
                                 && !edge.field_index.is_deref_value()
                                 && arg_is_ptr
                                 && edge.field_index != PARAMETRIC_ELEM_PROVENANCE_FIELD
@@ -12406,6 +12571,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
+                            explicit_handle: false,
                         },
                     );
                 }
@@ -12430,6 +12596,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
+                            explicit_handle: false,
                         },
                     );
                 }
@@ -12453,6 +12620,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
+                            explicit_handle: false,
                         },
                     );
                 }
@@ -12502,6 +12670,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                 field_aliased: false,
                                                 buffer_depth: 0,
                                                 abstract_view: None,
+                                                explicit_handle: false,
                                             },
                                         );
                                     }
@@ -12526,6 +12695,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                 field_aliased: false,
                                                 buffer_depth: 0,
                                                 abstract_view: None,
+                                                explicit_handle: false,
                                             },
                                         );
                                     }
@@ -12559,6 +12729,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                             field_aliased: false,
                                             buffer_depth: 0,
                                             abstract_view: None,
+                                            explicit_handle: false,
                                         },
                                     );
                                 }
@@ -12641,6 +12812,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         field_aliased: false,
                         buffer_depth: 0,
                         abstract_view: None,
+                        explicit_handle: false,
                     },
                 );
             }
@@ -13551,7 +13723,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     && !type_may_carry_view(self.pt.fcu, ty, &self.view_protocol_traits)
                     && !type_may_contain_closure(self.pt.fcu, ty, 0)
                 {
-                    deps.clear();
+                    deps.retain(|d| d.explicit_handle);
                 }
                 let mut slot_layout_deps = DepSet::new();
                 // Any pattern binding inside an enum variant has an in-place address tied to the
@@ -13589,6 +13761,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             field_aliased: false,
                             buffer_depth: 0,
                             abstract_view: None,
+                            explicit_handle: false,
                         };
                         insert_dep(&mut slot_layout_deps, layout_dep.clone());
                         if scrutinee_is_ptr {
@@ -13668,6 +13841,24 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         state,
                         inner,
                         scrutinee_deps,
+                        scrutinee_node,
+                        scrutinee_is_ptr,
+                        true,
+                        branch_ty,
+                        site,
+                    );
+                } else if label.get().is_none()
+                    && scrutinee_deps.iter().any(|d| d.explicit_handle)
+                {
+                    let handle_deps: DepSet = scrutinee_deps
+                        .iter()
+                        .filter(|d| d.explicit_handle)
+                        .cloned()
+                        .collect();
+                    self.bind_pattern_deps(
+                        state,
+                        inner,
+                        &handle_deps,
                         scrutinee_node,
                         scrutinee_is_ptr,
                         true,
@@ -16892,6 +17083,7 @@ pub fn verify_memory_effects(
         active_handler_kills: FxHashMap::default(),
         loop_stack: Vec::new(),
         guard_protected_nodes: Vec::new(),
+        direct_ptr_access_exprs: collect_direct_ptr_access_exprs(body),
         effect_comp_borrowed: Vec::new(),
         effect_comp_dep_sets: Vec::new(),
         active_async_scopes: Vec::new(),
@@ -19937,6 +20129,84 @@ fn pat_moves_all_payload(body: BodyIrRef<'_>, pat: PatId) -> bool {
 
 /// Returns `true` iff `target` of `AddressOf(target)` evaluates an rvalue temporary (such as a
 /// function call or struct literal) rather than an existing addressable place.
+/// Collect pointer expressions directly consumed by `ReadPtr`, `WritePtr`, or `BitWritePtr`
+/// (unwrapping transparent `Block`/`CallPrep` wrappers) for DR-0015 volatile field pointer checks.
+fn collect_direct_ptr_access_exprs(body: BodyIrRef<'_>) -> FxHashSet<ExprId> {
+    let mut out = FxHashSet::default();
+    let count = body.node_count();
+    for i in 0..count {
+        let e = ExprId(i as u32);
+        let ptr_opt = match body.expr_view(e) {
+            ExprView::ReadPtr(p)
+            | ExprView::WritePtr { pointer: p, .. }
+            | ExprView::BitWritePtr { pointer: p, .. } => Some(p),
+            _ => None,
+        };
+        if let Some(mut p) = ptr_opt {
+            for _ in 0..8 {
+                if p.is_none() || p.index() >= count {
+                    break;
+                }
+                out.insert(p);
+                match body.expr_view(p) {
+                    ExprView::Block {
+                        statements, result, ..
+                    }
+                    | ExprView::CallPrep {
+                        statements, result, ..
+                    } if statements.is_empty() && result.is_some() => {
+                        p = result;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` iff `ty` (after unwrapping optional / lift / error / computation wrappers)
+/// resolves to a concrete nominal struct, enum, or newtype declaration.
+fn ty_is_concrete_nominal(fcu: &fcu::Fcu, mut ty: TermId) -> bool {
+    for _ in 0..8 {
+        match fcu.pool.view(ty) {
+            semantic_pool::TermData::Optional(inner)
+            | semantic_pool::TermData::Lift(inner)
+            | semantic_pool::TermData::Computation { result: inner, .. }
+            | semantic_pool::TermData::ErrorResult { result: inner, .. }
+            | semantic_pool::TermData::DeferredErrorResult { result: inner, .. } => ty = inner,
+            semantic_pool::TermData::Nominal { decl, .. } => {
+                return fcu.decls.nominals.get(decl.0).is_some_and(|h| {
+                    matches!(
+                        h.kind,
+                        fcu::DeclKind::Struct
+                            | fcu::DeclKind::SyntheticStruct
+                            | fcu::DeclKind::Enum
+                            | fcu::DeclKind::SyntheticEnum
+                            | fcu::DeclKind::Newtype
+                    )
+                });
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Returns `true` iff `callee_decl`'s uninstantiated signature returns a concrete nominal type
+/// (unwrapping `ErrorResult`/`DeferredErrorResult`/`Optional`/`Computation`, NOT a bare type
+/// parameter `Bound`/`Rigid`). Used to preserve explicit `&param` reachability on opaque
+/// descriptor handles such as `StackPool.acquire_stack -> &self !StackPoolErr StackSlot` (DR-0018).
+fn callee_sig_returns_concrete_nominal(fcu: &fcu::Fcu, callee_decl: DeclId) -> bool {
+    let Some(sig) = fcu.decls.sigs.get(callee_decl.0) else {
+        return false;
+    };
+    let Some(ty) = crate::provider::inspect_fn_signature_return_ty(fcu, sig.sig) else {
+        return false;
+    };
+    ty_is_concrete_nominal(fcu, ty)
+}
+
 fn is_rvalue_temp_target(body: BodyIrRef<'_>, target: ExprId) -> bool {
     if target.is_none() || target.index() >= body.node_count() {
         return false;

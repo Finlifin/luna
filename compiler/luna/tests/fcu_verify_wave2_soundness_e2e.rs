@@ -1192,3 +1192,282 @@ fn main() -> i32 {
         "Issue 0191 positive: DefaultAllocator Box.leak() must escape and stay writable, got:\n{diags}"
     );
 }
+
+#[test]
+fn dr_0015_volatile_p0_purity_and_no_safe_field_ptr_escape() {
+    let dir = fresh_temp_dir("dr-0015");
+
+    // Negative 1: `pure fn` reading/writing `^attrs.mem.volatile` field -> E7501.
+    let bad_pure_vol_field = r#"
+struct Regs {
+    ^attrs.mem.volatile
+    status: u32,
+    normal: u32,
+}
+
+pure fn read_mmio(r: *Regs) -> u32 {
+    r.status.*
+}
+
+fn main() -> i32 { 0 }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_pure_vol_field", bad_pure_vol_field);
+    assert!(
+        errs > 0 && diags.contains("E7501"),
+        "DR-0015: pure fn reading volatile field must fail E7501, got errs={errs}:\n{diags}"
+    );
+
+    // Negative 2: `pure fn` dereferencing/overwriting `*VolatileNewtype` or local `VolatileNewtype` -> E7501.
+    let bad_pure_vol_newtype = r#"
+^attrs.mem.volatile
+newtype Reg32 = u32;
+derive Clone, Copy for Reg32;
+
+pure fn touch_reg(p: *Reg32) -> u32 {
+    let v = p.*;
+    v.as(u32)
+}
+
+fn main() -> i32 { 0 }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_pure_vol_newtype", bad_pure_vol_newtype);
+    assert!(
+        errs > 0 && diags.contains("E7501"),
+        "DR-0015: pure fn reading *VolatileNewtype must fail E7501, got errs={errs}:\n{diags}"
+    );
+
+    // Negative 3 (DR-0015 Option A): safe escaping non-volatile `*u32` from `^attrs.mem.volatile` field -> rejected.
+    let bad_escape_vol_field_ptr = r#"
+struct Regs {
+    ^attrs.mem.volatile
+    status: u32,
+    normal: u32,
+}
+
+fn leak_mmio_ptr(r: *Regs) -> &r *u32 {
+    r.status
+}
+
+fn main() -> i32 { 0 }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_escape_vol_field_ptr", bad_escape_vol_field_ptr);
+    assert!(
+        errs > 0 && diags.contains("E73"),
+        "DR-0015 Option A: safe non-volatile `*u32` from volatile field must fail E73xx, got errs={errs}:\n{diags}"
+    );
+
+    // Positive: direct volatile read/write in non-pure fn, `*VolatileNewtype` projection, and
+    // pure read of non-volatile sibling field MUST all pass.
+    let good_volatile = r#"
+^attrs.mem.volatile
+newtype Reg32 = u32;
+derive Clone, Copy for Reg32;
+
+struct Regs {
+    ^attrs.mem.volatile
+    status: u32,
+    reg: Reg32,
+    normal: u32,
+}
+
+fn rw_direct(r: *Regs) -> u32 {
+    r.status.* = 1u32;
+    r.status.*
+}
+
+fn borrow_vol_newtype(r: *Regs) -> &r *Reg32 {
+    r.reg
+}
+
+pure fn read_normal() -> u32 {
+    let r = Regs { status: 0u32, reg: Reg32(5u32), normal: 7u32 };
+    r.normal
+}
+
+fn main() -> i32 {
+    var r = Regs { status: 0u32, reg: Reg32(5u32), normal: 7u32 };
+    let _ = rw_direct(r.ref);
+    let p = borrow_vol_newtype(r.ref);
+    let _ = p.*;
+    read_normal().as(i32)
+}
+"#;
+    let (errs, diags) = check_case(&dir, "good_volatile", good_volatile);
+    assert_eq!(
+        errs, 0,
+        "DR-0015 positive direct volatile access, *VolatileNewtype, and sibling pure read must pass, got:\n{diags}"
+    );
+}
+
+#[test]
+fn dr_0013_issue_0120_blanket_impl_does_not_leak_purity_or_memory_none() {
+    let dir = fresh_temp_dir("dr-0013");
+
+    // Negative: `pure fn` calling generic `T.as(Act).run()` must fail E7501 even if the
+    // overridable blanket impl is `pure` (because trait `Act.run` is not `pure`).
+    let bad_pure_blanket = r#"
+trait Act {
+    fn run() -> i32;
+}
+impl Act for T where T {
+    pure fn run() -> i32 { 1 }
+}
+
+pure fn call_act() -> i32 where T {
+    T.as(Act).run()
+}
+
+fn main() -> i32 { call_act<i32>() }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_pure_blanket", bad_pure_blanket);
+    assert!(
+        errs > 0 && diags.contains("E7501"),
+        "DR-0013: pure fn calling non-pure trait method with pure blanket impl must fail E7501, got errs={errs}:\n{diags}"
+    );
+
+    // Runtime O0 & O2 (#0120 Repro A1): specialized impl atomic write MUST NOT be deleted at O2.
+    let run_spec_atomic = r#"
+use std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};
+static COUNTER: AtomicU64 = static_atomic_u64(0u64);
+
+trait Act {
+    fn run() -> i32;
+}
+impl Act for T where T {
+    fn run() -> i32 { 1 }
+}
+impl Act for u64 {
+    fn run() -> i32 {
+        let _ = COUNTER.fetch_add(41u64, AtomicOrdering.relaxed);
+        1
+    }
+}
+
+fn call_act() -> i32 where T {
+    T.as(Act).run()
+}
+
+fn wrapper() -> i32 {
+    let _ = call_act<u64>();
+    1
+}
+
+fn main() -> i32 {
+    let a = wrapper();
+    let c = COUNTER.load(AtomicOrdering.relaxed).as(i32);
+    a + c
+}
+"#;
+    let rc_o0 = build_and_run_case(&dir, "run_spec_atomic", run_spec_atomic, OptimizationLevel::O0);
+    assert_eq!(rc_o0, 42, "DR-0013 (#0120) O0 expected 42, got {rc_o0}");
+    let rc_o2 = build_and_run_case(&dir, "run_spec_atomic", run_spec_atomic, OptimizationLevel::O2);
+    assert_eq!(rc_o2, 42, "DR-0013 (#0120) O2 expected 42, got {rc_o2}");
+}
+
+#[test]
+fn dr_0018_stack_pool_acquire_stack_reachability_enforced() {
+    let dir = fresh_temp_dir("dr-0018");
+
+    // Negative 1: escaping `StackSlot` out of local `GuardedStackPool`'s function -> E7306.
+    let bad_escape_slot = r#"
+use std.runtime.{GuardedStackPool, StackPool, StackPoolErr, StackSlot};
+
+fn escape_slot() -> !StackPoolErr StackSlot {
+    var pool = GuardedStackPool.new(65536usize)!;
+    pool.ref.as(StackPool).acquire_stack(4096usize)
+}
+
+fn main() -> i32 {
+    let _ = escape_slot();
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_escape_slot", bad_escape_slot);
+    assert!(
+        errs > 0 && diags.contains("E7306"),
+        "DR-0018: escaping StackSlot past local GuardedStackPool must fail E7306, got errs={errs}:\n{diags}"
+    );
+
+    // Negative 2: using `StackSlot` after inner-block `GuardedStackPool` drops -> E7302.
+    let bad_block_uaf_slot = r#"
+use std.runtime.{GuardedStackPool, StackPool, StackPoolErr, StackSlot};
+
+fn use_after_pool_drop() -> !StackPoolErr usize {
+    var escaped: ?StackSlot = null;
+    do {
+        var pool = GuardedStackPool.new(65536usize)!;
+        let slot = pool.ref.as(StackPool).acquire_stack(4096usize)!;
+        escaped = slot;
+    };
+    escaped match {
+        s? => s.base_addr(),
+        null => 0usize,
+    }
+}
+
+fn main() -> i32 {
+    let _ = use_after_pool_drop();
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_block_uaf_slot", bad_block_uaf_slot);
+    assert!(
+        errs > 0 && diags.contains("E7302"),
+        "DR-0018: using StackSlot after GuardedStackPool drops must fail E7302, got errs={errs}:\n{diags}"
+    );
+
+    // Negative 3: public wrapper returning acquired `StackSlot` without declaring `&p` -> E7304.
+    let bad_undeclared_wrapper = r#"
+use std.runtime.{StackPool, StackPoolErr, StackSlot};
+
+pub fn wrap_bad(p: *P) -> !StackPoolErr StackSlot
+where
+    P: Type,
+    requires P :- StackPool,
+{
+    p.as(StackPool).acquire_stack(4096usize)
+}
+
+fn main() -> i32 { 0 }
+"#;
+    let (errs, diags) = check_case(&dir, "bad_undeclared_wrapper", bad_undeclared_wrapper);
+    assert!(
+        errs > 0 && diags.contains("E7304"),
+        "DR-0018: wrapper returning StackSlot without `&p` must fail E7304, got errs={errs}:\n{diags}"
+    );
+
+    // Positive: declaring `&p` on wrapper and acquiring/using/releasing two slots while pool lives.
+    let good_pool_usage = r#"
+use std.runtime.{GuardedStackPool, StackPool, StackPoolErr, StackSlot};
+
+pub fn wrap_ok(p: *P) -> &p !StackPoolErr StackSlot
+where
+    P: Type,
+    requires P :- StackPool,
+{
+    p.as(StackPool).acquire_stack(4096usize)
+}
+
+fn use_two_slots() -> !StackPoolErr usize {
+    var pool = GuardedStackPool.new(65536usize)!;
+    let s1 = wrap_ok(pool.ref)!;
+    let s2 = wrap_ok(pool.ref)!;
+    let total = s1.size_bytes() + s2.size_bytes();
+    unsafe {
+        pool.ref.as(StackPool).release_stack(s2);
+        pool.ref.as(StackPool).release_stack(s1);
+    }
+    total
+}
+
+fn main() -> i32 {
+    let _ = use_two_slots();
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "good_pool_usage", good_pool_usage);
+    assert_eq!(
+        errs, 0,
+        "DR-0018 positive: `&p` wrapper and acquiring/using/releasing two slots while pool lives must pass, got:\n{diags}"
+    );
+}

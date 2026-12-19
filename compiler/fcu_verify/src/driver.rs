@@ -651,20 +651,7 @@ impl CalleeOracle for SingleFlightOracle<'_> {
                     iface_sig,
                     iface_contract,
                 );
-                view.flags = VerifyFlags(view.flags.0 & iface_view.flags.0);
-                view.purity_tier =
-                    crate::codec::join_purity_tier(view.purity_tier, iface_view.purity_tier);
-                view.memory_effect =
-                    crate::codec::join_memory_effect(view.memory_effect, iface_view.memory_effect);
-                view.stack_bound_kind = crate::codec::join_stack_bound_kind(
-                    view.stack_bound_kind,
-                    iface_view.stack_bound_kind,
-                );
-                for pair in iface_view.separated_pairs {
-                    if !view.separated_pairs.contains(&pair) {
-                        view.separated_pairs.push(pair);
-                    }
-                }
+                crate::provider::reconcile_overridable_trait_contract(&mut view, &iface_view);
             }
             return Ok(view);
         }
