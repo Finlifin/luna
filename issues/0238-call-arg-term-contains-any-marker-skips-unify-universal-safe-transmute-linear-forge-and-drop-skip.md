@@ -1,7 +1,7 @@
 # Issue 0238: Call-Argument `term_contains_any_marker` Skip Bypasses Type Checking — Universal 100%-Safe Transmute, `Linear` Forgery/Discharge, Silent `Drop` Skip, and LLVM Verifier Crash
 
 - **Severity**: **Sev-0 (Critical Type-System & Memory-Safety Soundness)**
-- **Status**: `Open` on `luna-s1-wave18` (`dev@ba924ba9`)
+- **Status**: Resolved (`swarm/fix-elab`: removed blanket `term_contains_any_marker` unification short-circuits across call arguments, returns, branches, match arms, and struct/variant fields, and added matching-head structural recursion in `unify_expected_inner` + tuple `?Any` element retyping in `coerce_to_expected_wrapper`; verified by `issue_0238_call_arg_and_compound_any_type_checks_enforce_outer_heads`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:16856-16873` (call-site argument check in `elaborate_call`)
   - Second-order bypass of Issue `0149` (`opt_any_mismatch` / `opt_any_needs_retype` only guard top-level `?Any`)

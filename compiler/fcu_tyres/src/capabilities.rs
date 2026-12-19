@@ -253,6 +253,11 @@ pub enum CapabilityWitness {
     ClosureStructural {
         sub_witnesses: Vec<CapabilityWitness>,
     },
+    /// Structural `Copy` propagation for built-in compound types (`Tuple`, `Record`,
+    /// `ErrorResult`, `Closure`, `Array`, pointers, function pointers, and scalar primitives).
+    StructuralCopy {
+        sub_witnesses: Vec<CapabilityWitness>,
+    },
     /// Proved by `PtcOracle` from lexical type propositions.
     PtcProved,
 }
@@ -386,7 +391,9 @@ pub(crate) fn discharge_trait_goal_inner<E: UnitExecutor>(
         if pt.fcu.protocols.linear_trait == Some(goal.trait_id) {
             return CapabilityOutcome::Satisfied(CapabilityWitness::LinearTransfer);
         }
-        if pt.fcu.protocols.once_trait == Some(goal.trait_id) {
+        if pt.fcu.protocols.once_trait == Some(goal.trait_id)
+            || pt.fcu.protocols.copy_trait == Some(goal.trait_id)
+        {
             let exact = CapabilityEnv::exact_inputs(pt, &expanded);
             if pt.fcu.requires_exact_use(goal.subject.core, &exact) {
                 return CapabilityOutcome::Unsatisfied;
@@ -394,9 +401,11 @@ pub(crate) fn discharge_trait_goal_inner<E: UnitExecutor>(
         }
     }
 
-    // 3. `dyn Trait<args>` inherently satisfies `Trait<args>`.
+    // 3. `dyn Trait<args>` inherently satisfies `Trait<args>` (except `Copy`, since unsized
+    //    trait objects cannot be copied by value).
     if let TermData::TraitObject { interface, args } = pt.fcu.pool.view(goal.subject.core) {
         if interface == goal.trait_id
+            && pt.fcu.protocols.copy_trait != Some(interface)
             && args.len() == goal.trait_args.len()
             && args.iter().zip(goal.trait_args.iter()).all(|(a, b)| a == b)
         {
@@ -448,6 +457,24 @@ pub(crate) fn discharge_trait_goal_inner<E: UnitExecutor>(
             return CapabilityOutcome::Satisfied(CapabilityWitness::ClosureStructural {
                 sub_witnesses,
             });
+        }
+    }
+
+    // 4.6. Structural `Copy` satisfaction for built-in structural type constructors
+    //      (primitives except `Continuation`/`Object`, pointers, function pointers,
+    //      optionals, error rows, tuples, records, closures, and builtin `Array`).
+    if goal.trait_args.is_empty() && pt.fcu.protocols.copy_trait == Some(goal.trait_id) {
+        if let Some(structural_outcome) = discharge_structural_copy_goal(
+            pt,
+            exec,
+            qctx,
+            caps,
+            goal,
+            active_goals,
+            ptc,
+            budget,
+        ) {
+            return structural_outcome;
         }
     }
 
@@ -745,9 +772,190 @@ fn extract_concrete_closure_captures(
         TermData::Closure { environment, .. } => Some(environment),
         TermData::ContextualClosure { context, .. } => match pool.view(context) {
             TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => Some(elems),
-            TermData::Primitive(Primitive::Unit | Primitive::Void) => Some(SmallVec::new()),
+            TermData::ValRecord(fields) | TermData::Record(fields) => {
+                Some(fields.into_iter().map(|(_, ty)| ty).collect())
+            }
+            TermData::Primitive(Primitive::Unit | Primitive::Void) | TermData::ValUnit => {
+                Some(SmallVec::new())
+            }
             _ => None,
         },
         _ => None,
     }
+}
+
+fn flatten_tuple_list_terms(
+    pool: &semantic_pool::SemanticPool,
+    term: TermId,
+    out: &mut SmallVec<[TermId; 8]>,
+    depth: u32,
+) {
+    if depth > 16 {
+        out.push(term);
+        return;
+    }
+    match pool.view(term) {
+        TermData::ValUnit => {}
+        TermData::ValListConcat { parts, .. } => {
+            for p in parts {
+                flatten_tuple_list_terms(pool, p, out, depth + 1);
+            }
+        }
+        TermData::ValNominal { fields, .. } => {
+            for f in fields {
+                flatten_tuple_list_terms(pool, f, out, depth + 1);
+            }
+        }
+        TermData::ValTuple(xs) | TermData::Tuple(xs) => {
+            for x in xs {
+                out.push(x);
+            }
+        }
+        _ => out.push(term),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn discharge_structural_copy_goal<E: UnitExecutor>(
+    pt: &mut PerThread<'_>,
+    exec: Option<&E>,
+    qctx: &ImplQueryContext<'_>,
+    caps: &CapabilityEnv,
+    goal: &TraitGoal,
+    active_goals: &mut Vec<TraitGoal>,
+    ptc: &mut dyn PtcOracle,
+    budget: &mut Budget,
+) -> Option<CapabilityOutcome> {
+    let subj = goal.subject.core;
+    if subj == TermId::CONTINUATION {
+        return Some(CapabilityOutcome::Unsatisfied);
+    }
+    let mut sub_terms: SmallVec<[TermId; 8]> = SmallVec::new();
+    match pt.fcu.pool.view(subj) {
+        TermData::TraitObject { .. }
+        | TermData::Primitive(Primitive::Continuation | Primitive::Object) => {
+            return Some(CapabilityOutcome::Unsatisfied);
+        }
+        TermData::Primitive(_)
+        | TermData::Pointer(_)
+        | TermData::Function { .. }
+        | TermData::PureFunction(_)
+        | TermData::UnsafeFunction(_)
+        | TermData::AbiFunction { .. }
+        | TermData::ComptimeFunction(_)
+        | TermData::NormalFormFunction { .. } => {
+            return Some(CapabilityOutcome::Satisfied(
+                CapabilityWitness::StructuralCopy {
+                    sub_witnesses: Vec::new(),
+                },
+            ));
+        }
+        TermData::Lift(inner)
+        | TermData::Optional(inner)
+        | TermData::RefinedCallback { base: inner, .. }
+        | TermData::RefinedTrait { base: inner, .. } => {
+            sub_terms.push(inner);
+        }
+        TermData::Tuple(items) => {
+            sub_terms.extend(items);
+        }
+        TermData::Record(fields) => {
+            sub_terms.extend(fields.into_iter().map(|(_, ty)| ty));
+        }
+        TermData::ErrorResult { errors, result } => {
+            sub_terms.push(result);
+            sub_terms.extend(errors);
+        }
+        TermData::Closure { environment, .. } => {
+            sub_terms.extend(environment);
+        }
+        TermData::ContextualClosure { context, signature } => {
+            if matches!(pt.fcu.pool.view(signature), TermData::TraitObject { .. }) {
+                return Some(CapabilityOutcome::Unsatisfied);
+            }
+            if context == TermId::VAL_EMPTY_CLOSURE_CTX {
+                return Some(CapabilityOutcome::Satisfied(
+                    CapabilityWitness::StructuralCopy {
+                        sub_witnesses: Vec::new(),
+                    },
+                ));
+            }
+            match pt.fcu.pool.view(context) {
+                TermData::ClosureContextValue(elems) | TermData::Tuple(elems) => {
+                    sub_terms.extend(elems);
+                }
+                TermData::ValRecord(fields) | TermData::Record(fields) => {
+                    sub_terms.extend(fields.into_iter().map(|(_, ty)| ty));
+                }
+                TermData::Primitive(Primitive::Unit | Primitive::Void) | TermData::ValUnit => {
+                    return Some(CapabilityOutcome::Satisfied(
+                        CapabilityWitness::StructuralCopy {
+                            sub_witnesses: Vec::new(),
+                        },
+                    ));
+                }
+                _ => return None,
+            }
+        }
+        TermData::NormalForm { head, args, .. } => {
+            let meta = pt.fcu.decls.meta(head)?;
+            if !pt
+                .fcu
+                .protocols
+                .builtin_implementation_packages
+                .contains(&meta.pkg)
+            {
+                return None;
+            }
+            match pt.fcu.pool.sym_str(meta.name) {
+                "Tuple" => {
+                    if args.len() == 1 {
+                        flatten_tuple_list_terms(&pt.fcu.pool, args[0], &mut sub_terms, 0);
+                    } else {
+                        sub_terms.extend(args);
+                    }
+                }
+                "Array" => {
+                    if let Some(&elem_ty) = args.first() {
+                        sub_terms.push(elem_ty);
+                    } else {
+                        return Some(CapabilityOutcome::Unsatisfied);
+                    }
+                }
+                _ => return None,
+            }
+        }
+        _ => return None,
+    }
+
+    active_goals.push(goal.clone());
+    let mut sub_witnesses = Vec::with_capacity(sub_terms.len());
+    for sub_ty in sub_terms {
+        let sub_goal = TraitGoal {
+            subject: TypeRef::new(sub_ty, goal.subject.env),
+            trait_id: goal.trait_id,
+            trait_args: SmallVec::new(),
+            phase: goal.phase,
+        };
+        match discharge_trait_goal_inner(
+            pt,
+            exec,
+            qctx,
+            caps,
+            &sub_goal,
+            active_goals,
+            ptc,
+            budget,
+        ) {
+            CapabilityOutcome::Satisfied(w) => sub_witnesses.push(w),
+            other => {
+                active_goals.pop();
+                return Some(other);
+            }
+        }
+    }
+    active_goals.pop();
+    Some(CapabilityOutcome::Satisfied(
+        CapabilityWitness::StructuralCopy { sub_witnesses },
+    ))
 }

@@ -1,7 +1,7 @@
 # Issue 0237 · `is_type_provably_non_copy` (`_ => false` fallthrough) bypasses `E2225`/`E2227` on `!E T`, `Array<T,N>`, `Closure`, `Record`, `TraitObject`, & generic `Nominal<T>` -> universal 100%-safe `Vec` heap UAF & `Linear` forgery
 
 - **Severity**: Sev-0 (Universal Soundness Breach — 3-line 100%-safe bitwise cloner for ANY non-Copy / `Drop` / `Vec<u64>` / `Linear` type -> live heap UAF corruption, double-drop, and `Linear` token forgery)
-- **Status**: Open (reproduced on `luna-s1-wave18` / `dev@ba924ba9`)
+- **Status**: Resolved (`swarm/fix-elab`: positive conservative `is_type_provably_copy` backed by `fcu_tyres::discharge_trait_goal` structural `Copy` propagation + PTC finite type-equality disjunction elimination; verified by `issue_0237_positive_copy_check_rejects_non_copy_compound_and_generic_deref`)
 - **Affected Subsystem**: `compiler/fcu_elab/src/exprs.rs:1685, 2459, 25178-25245` (`is_type_provably_non_copy`), `compiler/fcu_elab/src/patterns.rs:2935`
 - **Authoritative Spec**:
   - `docs/resource-management/pointers.md` & `docs/resource-management/once-clone-copy.md`: dereferencing a pointer by value (`p.*`) or binding via `ref` pattern in safe code MUST require the pointee type to implement `Copy`; moving out of a pointer to a non-`Copy` or `Linear` type is strictly forbidden (`E2225`/`E2227`).

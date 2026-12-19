@@ -1877,3 +1877,253 @@ fn main() -> i32 {
         assert_eq!(build_and_run_opt("dr0021_newtype_positive", positive, opt), 42);
     }
 }
+
+#[test]
+fn issue_0237_positive_copy_check_rejects_non_copy_compound_and_generic_deref() {
+    // 1. `!MyErr LinTok` and `!MyErr Vec<u64>` must reject `p.*` with `E2225`.
+    assert_check_rejects(
+        "issue_0237_err_linear_deref",
+        r#"
+struct LinTok { v: i64 }
+impl Linear for LinTok {}
+struct MyErr {}
+impl Copy for MyErr {}
+fn main() -> i32 {
+    let r1: !MyErr LinTok = LinTok { v: 1i64 };
+    let r2 = do { let p = r1.ref; p.* };
+    let _ = r1 match { LinTok { v }! => v, error _ => 0i64 };
+    let _ = r2 match { LinTok { v }! => v, error _ => 0i64 };
+    0i32
+}
+"#,
+        &["E2225", "Copy"],
+    );
+    assert_check_rejects(
+        "issue_0237_err_vec_deref",
+        r#"
+use std.collections.Vec;
+struct MyErr {}
+impl Copy for MyErr {}
+fn main() -> i32 {
+    let v = Vec<u64>.new();
+    let r1: !MyErr Vec<u64> = v;
+    let _r2 = do { let p = r1.ref; p.* };
+    0i32
+}
+"#,
+        &["E2225", "Copy"],
+    );
+
+    // 2. `Array<DropTok, 1>` must reject `p.*` with `E2225`.
+    assert_check_rejects(
+        "issue_0237_array_drop_deref",
+        r#"
+struct DropTok { id: i32 }
+impl Drop for DropTok { fn drop(*self) -> void {} }
+fn main() -> i32 {
+    let arr: Array<DropTok, 1> = [DropTok { id: 1i32 }];
+    let _dup = arr.ref.*;
+    0i32
+}
+"#,
+        &["E2225", "Copy"],
+    );
+
+    // 3. Closure capturing a non-`Copy` value must reject `p.*` with `E2225`.
+    assert_check_rejects(
+        "issue_0237_closure_non_copy_deref",
+        r#"
+struct DropTok { id: i32 }
+impl Drop for DropTok { fn drop(*self) -> void {} }
+fn main() -> i32 {
+    let tok = DropTok { id: 7i32 };
+    let f = |x: i32| -> i32 { let _ = tok; x };
+    let _g = f.ref.*;
+    0i32
+}
+"#,
+        &["E2225", "Copy"],
+    );
+
+    // 4. Generic `Wrap<T>` without `Copy` bound (or with `T :- Linear`) must reject `p.*`.
+    assert_check_rejects(
+        "issue_0237_generic_wrap_linear_deref",
+        r#"
+struct Wrap where T { inner: T }
+impl Copy for Wrap<T> where T :- Copy {}
+fn clone_wrap(x: Wrap<T>) -> Wrap<T> where T, requires T :- Linear {
+    let p = x.ref;
+    let _dup = p.*;
+    x
+}
+fn main() -> i32 { 0i32 }
+"#,
+        &["E2225", "Copy"],
+    );
+
+    // 5. `ref` pattern on `*!MyErr DropTok` must reject with `E2227`.
+    assert_check_rejects(
+        "issue_0237_ref_pat_err_drop",
+        r#"
+struct DropTok { id: i32 }
+impl Drop for DropTok { fn drop(*self) -> void {} }
+struct MyErr {}
+impl Copy for MyErr {}
+fn main() -> i32 {
+    let r: !MyErr DropTok = DropTok { id: 1i32 };
+    let p = r.ref;
+    p match {
+        ref _x => 1i32,
+    }
+}
+"#,
+        &["E2227", "Copy"],
+    );
+
+    // 6. Positive controls: structural `Copy` compounds (`!CopyErr i32`, `Array<(i32, i32), 2>`,
+    //    `Copy`-capturing closure, and generic `Wrap<T>` with `T :- Copy`) deref cleanly.
+    let positive = r#"
+struct CopyErr {}
+impl Clone for CopyErr { fn clone(*self) -> Self { CopyErr {} } }
+impl Copy for CopyErr {}
+struct Wrap where T { inner: T }
+impl Clone for Wrap<T> where T :- Copy {
+    fn clone(*self) -> Self { Wrap<T> { inner: self.inner.* } }
+}
+impl Copy for Wrap<T> where T :- Copy {}
+
+fn deref_wrap(w: *Wrap<T>) -> T where T :- Copy {
+    let copied = w.*;
+    copied.inner
+}
+
+fn main() -> i32 {
+    let r: !CopyErr i32 = 10i32;
+    let r2 = r.ref.*;
+    let v1 = r2 match { x! => x, error _ => 0i32 };
+
+    let arr: Array<Tuple<i32, i32>, 2> = [(1i32, 2i32), (3i32, 4i32)];
+    let arr2 = arr.ref.*;
+    let (a0, a1) = arr2[0].*;
+    let (b0, b1) = arr2[1].*;
+    let v2 = a0 + a1 + b0 + b1;
+
+    let base: i32 = 12i32;
+    let f = |x: i32| -> i32 { base + x };
+    let g = f.ref.*;
+    let v3 = g(0i32);
+
+    let w = Wrap<i32> { inner: 10i32 };
+    let v4 = deref_wrap(w.ref);
+    v1 + v2 + v3 + v4
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("issue_0237_positive_copy_deref", positive, opt), 42);
+    }
+}
+
+#[test]
+fn issue_0238_call_arg_and_compound_any_type_checks_enforce_outer_heads() {
+    // 1. Defect A: `(null, FakeLinear { ... })` (`Tuple<?Any, FakeLinear>`) must be rejected
+    //    when passed to a nominal struct parameter or returned as a nominal struct (`E2202`).
+    assert_check_rejects(
+        "issue_0238_tuple_null_transmute_call",
+        r#"
+struct SecretLinear { secret: u64 }
+impl Linear for SecretLinear {}
+struct FakeLinear { secret: u64 }
+struct TargetLinear { opt: ?u64, tok: SecretLinear }
+fn forge_linear(pair: TargetLinear) -> SecretLinear { pair.tok }
+fn main() -> i32 {
+    let tok = forge_linear((null, FakeLinear { secret: 1u64 }));
+    let SecretLinear { secret } = tok;
+    secret.as(i32)
+}
+"#,
+        &["E2202"],
+    );
+    assert_check_rejects(
+        "issue_0238_tuple_null_transmute_return",
+        r#"
+struct SecretLinear { secret: u64 }
+impl Linear for SecretLinear {}
+struct FakeLinear { secret: u64 }
+struct TargetLinear { opt: ?u64, tok: SecretLinear }
+fn forge_ret() -> TargetLinear {
+    (null, FakeLinear { secret: 1u64 })
+}
+fn main() -> i32 {
+    let TargetLinear { opt: _, tok } = forge_ret();
+    let SecretLinear { secret } = tok;
+    secret.as(i32)
+}
+"#,
+        &["E2202"],
+    );
+    assert_check_rejects(
+        "issue_0238_tuple_null_to_bool",
+        r#"
+fn takes_bool(b: bool) -> i32 { if b { 1i32 } else { 0i32 } }
+fn main() -> i32 { takes_bool((null, 1i64)) }
+"#,
+        &["E2202"],
+    );
+
+    // 2. Defect B: passing non-pointer or `Linear` newtype to `fn(p: *T) where T` or
+    //    non-`MyWrap` to `fn(w: MyWrap<T>) where T` must be rejected with `E2202`.
+    assert_check_rejects(
+        "issue_0238_linear_newtype_to_generic_ptr",
+        r#"
+newtype LinearToken = *u64;
+impl Linear for LinearToken {}
+fn drop_linear_via_unbound_ptr(p: *T) -> i32 where T { let _ = p; 7i32 }
+fn main() -> i32 {
+    var x: u64 = 42u64;
+    let tok: LinearToken = x.ref.as(LinearToken);
+    drop_linear_via_unbound_ptr(tok)
+}
+"#,
+        &["E2202"],
+    );
+    assert_check_rejects(
+        "issue_0238_u64_to_generic_ptr",
+        r#"
+fn takes_generic_ptr(p: *T) -> i32 where T { let _ = p; 7i32 }
+fn main() -> i32 { takes_generic_ptr(42u64) }
+"#,
+        &["E2202"],
+    );
+    assert_check_rejects(
+        "issue_0238_u64_to_generic_wrap",
+        r#"
+struct MyWrap where T { val: T }
+fn takes_wrap(w: MyWrap<T>) -> i32 where T { let _ = w; 7i32 }
+fn main() -> i32 { takes_wrap(42u64) }
+"#,
+        &["E2202"],
+    );
+
+    // 3. Positive controls: valid `(null, 42i32)` passed to `(?T, T)` and `*i32` passed to `*T`.
+    let positive = r#"
+fn take_pair(p: Tuple<?T, T>) -> T where T :- Copy {
+    let (opt, fallback) = p;
+    opt match {
+        v? => v,
+        null => fallback,
+    }
+}
+fn read_ptr(p: *T) -> T where T :- Copy {
+    p.*
+}
+fn main() -> i32 {
+    let a = take_pair<i32>((null, 20i32));
+    var x: i32 = 22i32;
+    let b = read_ptr(x.ref);
+    a + b
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        assert_eq!(build_and_run_opt("issue_0238_positive_generic_and_tuple_null", positive, opt), 42);
+    }
+}
