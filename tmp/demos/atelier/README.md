@@ -41,4 +41,5 @@ tmp/demos/atelier/run.sh --glass --vulkan
 - `silver_widgets.Outline<T>` 与 `Placement` 管理折叠、落点和子树移动，`Rule` 求值嵌套条件。
 - `UiNode.glass` 接收 `BackdropFilter`，只采样同一窗口内先画出的内容。
   GPU 表面不允许复制时只显示着色层。CPU 使用不同的模糊核，边缘效果可能略有差异。
-- `FillStyle.mesh` 绘制带颗粒的渐变，`UiNode.strokes` 绘制局部坐标的贝塞尔曲线。
+- `FillStyle.mesh` 的 `white_grain` 控制白色颗粒强度，`halo` 控制沿轮廓向内衰减的白光，取值均为 0 到 1。
+  周报沿贝塞尔曲线按弧长等距布点，用 `UiNode.strokes` 绘制独立圆点。

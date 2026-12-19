@@ -3,13 +3,13 @@
 use lab.{at, txt}
 use silver_gui.style.linear_rgb;
 use silver_gui.{AlignItems, FillStyle, LogicalInsets, UiChildren, UiNode, Vec2, button, hbox, theme_ctx, vbox}
-use silver_gui.{BezierPrimitive, LinearColor, MeshGradient}
+use silver_gui.{BezierPrimitive, MeshGradient}
 use silver_widgets.Month;
 use silver_widgets.widgets.px;
 use std.prelude.*;
 
 const WHITE: u32 = 0xFAFCFFu32;
-const PAPER: u32 = 0xE8EAECu32;
+const PAPER: u32 = 0xD9DBDCu32;
 const UNIT: f32 = 78.0f32;
 const FIRST: f32 = 46.0f32;
 
@@ -21,13 +21,34 @@ struct Week {
     detail: bool = false,
 }
 
-fn stroke(items: *Vec<BezierPrimitive>, a: Vec2, b: Vec2, c: Vec2, width: f32, ink: LinearColor) {
-    items.push(BezierPrimitive { a: a, b: b, c: c, stroke_width: width, color: ink });
-}
-
 fn dot(items: *Vec<BezierPrimitive>, x: f32, y: f32, width: f32, alpha: f32) {
     let p = Vec2.new(x, y);
-    stroke(items, p, p.add(Vec2.new(0.08f32, 0.0f32)), p.add(Vec2.new(0.16f32, 0.0f32)), width, linear_rgb(WHITE).with_alpha(alpha));
+    items.push(BezierPrimitive { a: p, b: p, c: p, stroke_width: width, color: linear_rgb(WHITE).with_alpha(alpha) });
+}
+
+-- Carry the remaining distance across every half-span and every day.
+-- Independent x increments would stretch the gaps on steep sections.
+const PITCH: f32 = 4.35f32;
+
+fn dotted_arc(items: *Vec<BezierPrimitive>, a: Vec2, b: Vec2, c: Vec2, remaining: f32) -> f32 {
+    var prev = a;
+    var gap = remaining;
+    for step in 1usize..33usize {
+        let t = step.as(f32) / 32.0f32;
+        let u = 1.0f32 - t;
+        let next = a.scale(u * u).add(b.scale(2.0f32 * u * t)).add(c.scale(t * t));
+        let segment = next.sub(prev);
+        let length = segment.length();
+        while gap < length {
+            let p = prev.add(segment.scale(gap / length));
+            let fade = ((p.x - FIRST).min(FIRST + UNIT * 6.0f32 - p.x) / (UNIT * 1.35f32)).max(0.0f32).min(1.0f32);
+            dot(items, p.x, p.y, 1.45f32 + 0.65f32 * fade, 0.19f32 + 0.81f32 * fade);
+            gap += PITCH;
+        }
+        gap -= length;
+        prev = next;
+    }
+    gap
 }
 
 fn name(month: Month) -> str {
@@ -69,12 +90,14 @@ fn swatch(i: usize) -> FillStyle {
     let colors =
         [
             MeshGradient {
-                top_left: 0x182538u32,
-                top_right: 0x181C35u32,
-                bottom_left: 0x194553u32,
-                bottom_right: 0x76577Du32,
-                glow: 0x58CADBu32,
-                grain: 0.32f32,
+                top_left: 0x101C30u32,
+                top_right: 0x14182Bu32,
+                bottom_left: 0x266073u32,
+                bottom_right: 0x936B8Bu32,
+                glow: 0x68E7F2u32,
+                grain: 0.40f32,
+                white_grain: 0.036f32,
+                halo: 0.67f32,
             },
             MeshGradient {
                 top_left: 0x953795u32,
@@ -82,7 +105,9 @@ fn swatch(i: usize) -> FillStyle {
                 bottom_left: 0xFF9B6Au32,
                 bottom_right: 0xA64061u32,
                 glow: 0x513F3Bu32,
-                grain: 0.25f32,
+                grain: 0.31f32,
+                white_grain: 0.054f32,
+                halo: 0.78f32,
             },
             MeshGradient {
                 top_left: 0x292E53u32,
@@ -90,14 +115,16 @@ fn swatch(i: usize) -> FillStyle {
                 bottom_left: 0x86CBE4u32,
                 bottom_right: 0xD397E2u32,
                 glow: 0x5C7BCFu32,
-                grain: 0.25f32,
+                grain: 0.31f32,
+                white_grain: 0.054f32,
+                halo: 0.78f32,
             },
         ];
     FillStyle.mesh(colors[i].*)
 }
 
 fn round_button(id: u32, text: str, selected: bool) -> #[theme_ctx] UiNode {
-    let fill = linear_rgb(WHITE).with_alpha(if selected { 1.0f32 } else { 0.033f32 });
+    let fill = linear_rgb(WHITE).with_alpha(if selected { 1.0f32 } else { 0.014f32 });
     button {
         text,
         tag: id,
@@ -223,18 +250,19 @@ impl Week {
     fn plot(*self) -> UiNode {
         var lines = Vec<BezierPrimitive>.new();
         for i in 0usize..84usize {
-            dot(lines.ref, 28.0f32 + 6.0f32 * i.as(f32), 118.0f32, 1.3f32, 0.20f32);
+            dot(lines.ref, 28.0f32 + 6.0f32 * i.as(f32), 118.0f32, 1.2f32, 0.12f32);
         }
         let x = FIRST + self.day.*.as(f32) * UNIT;
         let y = self.height(self.day.*);
         let delta = 118.0f32 - y;
         let n = (delta.abs() / 4.0f32).as(usize);
         for i in 0usize..n {
-            dot(lines.ref, x, y + delta * i.as(f32) / n.as(f32), 1.5f32, 0.68f32);
+            dot(lines.ref, x, y + delta * i.as(f32) / n.as(f32), 1.5f32, 0.55f32);
         }
 
         -- Match both tangents at the join. The harmonic mean keeps the
         -- two controls ordered on monotone spans, even near a sharp peak.
+        var gap = 0.0f32;
         for i in 0usize..6usize {
             let x0 = FIRST + i.as(f32) * UNIT;
             let y0 = self.height(i);
@@ -242,20 +270,8 @@ impl Week {
             let a = y0 + self.slope(i) * 0.25f32;
             let b = y1 - self.slope(i + 1usize) * 0.25f32;
             let mid = Vec2.new(x0 + UNIT * 0.5f32, (a + b) * 0.5f32);
-            if i == 0usize or i == 5usize {
-                let count = ((y0 - y1).abs().max(UNIT) / 4.0f32).as(usize);
-                for j in 0usize..count {
-                    let t = j.as(f32) / count.as(f32);
-                    let first = t < 0.5f32;
-                    let u = if first { t * 2.0f32 } else { t * 2.0f32 - 1.0f32 }
-                    let v = 1.0f32 - u;
-                    let h = if first { v * v * y0 + 2.0f32 * u * v * a + u * u * mid.y } else { v * v * mid.y + 2.0f32 * u * v * b + u * u * y1 }
-                    dot(lines.ref, x0 + t * UNIT, h, 1.5f32, 0.53f32);
-                }
-            } else {
-                stroke(lines.ref, Vec2.new(x0, y0), Vec2.new(x0 + UNIT * 0.25f32, a), mid, 1.8f32, linear_rgb(WHITE));
-                stroke(lines.ref, mid, Vec2.new(x0 + UNIT * 0.75f32, b), Vec2.new(x0 + UNIT, y1), 1.8f32, linear_rgb(WHITE));
-            }
+            gap = dotted_arc(lines.ref, Vec2.new(x0, y0), Vec2.new(x0 + UNIT * 0.25f32, a), mid, gap);
+            gap = dotted_arc(lines.ref, mid, Vec2.new(x0 + UNIT * 0.75f32, b), Vec2.new(x0 + UNIT, y1), gap);
         }
         for i in 0usize..7usize {
             if i == self.day.* {
@@ -265,8 +281,8 @@ impl Week {
                 dot(lines.ref, FIRST + UNIT * i.as(f32), self.height(i), 6.0f32, 1.0f32);
             }
         }
-        dot(lines.ref, x, y, 51.0f32, 0.13f32);
-        dot(lines.ref, x, y, 15.0f32, 0.19f32);
+        dot(lines.ref, x, y, 53.0f32, 0.065f32);
+        dot(lines.ref, x, y, 14.0f32, 0.17f32);
         dot(lines.ref, x, y, 7.0f32, 1.0f32);
         hbox { width: 560px, height: 202px, tag: 700u32 }
             .strokes(lines)
@@ -383,4 +399,18 @@ test selected_week_and_sample {
     week.action(721u32);
     week.action(713u32);
     assert(week.reading(week.metric, week.day) == 162u32);
+}
+
+test plot_dots_keep_spacing_across_a_steep_join {
+    var dots = Vec<BezierPrimitive>.new();
+    let peak = Vec2.new(120.0f32, 42.0f32);
+    let gap = dotted_arc(dots.ref, Vec2.new(81.0f32, 160.0f32), Vec2.new(100.5f32, 42.0f32), peak, 0.0f32);
+    let _ = dotted_arc(dots.ref, peak, Vec2.new(139.5f32, 42.0f32), Vec2.new(159.0f32, 44.0f32), gap);
+    assert(dots.len() > 34usize);
+    for i in 1usize..dots.len() {
+        let point = dots[i].*;
+        let step = point.a.sub(dots[i - 1usize].a.*).length();
+        assert(step > 4.1f32 and step < 4.36f32);
+        assert(point.a.sub(point.c).length() == 0.0f32 and point.stroke_width < step);
+    }
 }

@@ -107,6 +107,10 @@ pub struct MeshGradient {
     pub bottom_right: u32,
     pub glow: ?u32 = null,
     pub grain: f32 = 0.0f32,
+
+    -- Peak white mix for sparse highlights and the inward edge falloff.
+    pub white_grain: f32 = 0.0f32,
+    pub halo: f32 = 0.0f32,
 }
 
 derive Clone, Copy, Eq, Debug for MeshGradient;
@@ -117,18 +121,67 @@ pure fn blend(a: LinearColor, b: LinearColor, t: f32) -> LinearColor {
 
 impl MeshGradient {
     pub pure fn sample(self, u: f32, v: f32, x: f32, y: f32) -> LinearColor {
-        let upper = blend(LinearColor.from_hex(self.top_left, 1.0f32), LinearColor.from_hex(self.top_right, 1.0f32), u);
-        let lower = blend(LinearColor.from_hex(self.bottom_left, 1.0f32), LinearColor.from_hex(self.bottom_right, 1.0f32), u);
+        self.prepare().sample_edge(u, v, x, y, u.min(1.0f32 - u).min(v.min(1.0f32 - v)))
+    }
+
+    -- Resolve sRGB once per draw, outside the pixel loop.
+    pub pure fn prepare(self) -> PreparedMesh {
+        PreparedMesh {
+            top_left: LinearColor.from_hex(self.top_left, 1.0f32),
+            top_right: LinearColor.from_hex(self.top_right, 1.0f32),
+            bottom_left: LinearColor.from_hex(self.bottom_left, 1.0f32),
+            bottom_right: LinearColor.from_hex(self.bottom_right, 1.0f32),
+            glow: self.glow match {
+                rgb? => LinearColor.from_hex(rgb, 1.0f32),
+                null => null,
+            },
+            grain: f32_clamp(self.grain, 0.0f32, 1.0f32),
+            white_grain: f32_clamp(self.white_grain, 0.0f32, 1.0f32),
+            halo: f32_clamp(self.halo, 0.0f32, 1.0f32),
+        }
+    }
+}
+
+pub struct PreparedMesh {
+    top_left: LinearColor,
+    top_right: LinearColor,
+    bottom_left: LinearColor,
+    bottom_right: LinearColor,
+    glow: ?LinearColor,
+    grain: f32,
+    white_grain: f32,
+    halo: f32,
+}
+
+derive Clone, Copy for PreparedMesh;
+
+impl PreparedMesh {
+    -- Edge inset is the interior SDF distance divided by the shorter side.
+    -- Grain uses local pixel centers, so moving a panel preserves the pattern.
+    pub pure fn sample_edge(self, u: f32, v: f32, x: f32, y: f32, inset: f32) -> LinearColor {
+        let upper = blend(self.top_left, self.top_right, u);
+        let lower = blend(self.bottom_left, self.bottom_right, u);
         var color = blend(upper, lower, v * v);
         if self.glow is rgb? do {
             let dx = (u - 0.5f32) * 2.0f32;
             let k = (1.0f32 - dx * dx) * v * v * v;
-            color = blend(color, LinearColor.from_hex(rgb, 1.0f32), k * k);
+            color = blend(color, rgb, k * k);
         }
-        let f = x * 0.06711056f32 + y * 0.00583715f32;
-        let n = 52.982f32 * (f - builtin.math.floor(f));
-        let t = (n - builtin.math.floor(n) - 0.5f32) * f32_clamp(self.grain, 0.0f32, 1.0f32);
-        LinearColor.new(color.r + t * (color.r + 0.02f32), color.g + t * (color.g + 0.02f32), color.b + t * (color.b + 0.02f32), 1.0f32)
+        if self.grain > 0.0f32 or self.white_grain > 0.0f32 {
+            let key = x.max(0.0f32).as(u32).wrapping_mul(0x9E3779B1u32).wrapping_add(y.max(0.0f32).as(u32).wrapping_mul(0x85EBCA77u32));
+            let bits = builtin.math.bit_xor(key, key.wrapping_shr(16u32)).wrapping_mul(0xC2B2AE3Du32);
+            let n = bits.wrapping_shr(8u32).as(f32) / 16777216.0f32;
+            let t = (n - 0.5f32) * self.grain;
+            color = LinearColor.new(color.r + t * (color.r + 0.02f32), color.g + t * (color.g + 0.02f32), color.b + t * (color.b + 0.02f32), 1.0f32);
+            let n2 = n * n;
+            color = blend(color, LinearColor.new(1.0f32, 1.0f32, 1.0f32, 1.0f32), n2 * n2 * n2 * self.white_grain);
+        }
+        if self.halo > 0.0f32 {
+            let d = inset.max(0.0f32) * 110.0f32;
+            let light = 0.78f32 / (1.0f32 + d * d) + 0.22f32 / (1.0f32 + 0.05f32 * d * d);
+            color = blend(color, LinearColor.new(1.0f32, 1.0f32, 1.0f32, 1.0f32), light * self.halo);
+        }
+        color
     }
 }
 

@@ -482,8 +482,10 @@ impl SdfInstanceBatch {
                             q.fill match {
                                 .mesh(m) => {
                                     flags = bit_or(flags, SDF_FLAG_MESH);
-                                    ca = color_to_vec4(LinearColor.from_hex(m.top_left, 1.0f32));
-                                    cb = color_to_vec4(LinearColor.from_hex(m.top_right, 1.0f32));
+
+                                    -- Opaque mesh fills use the three spare alpha lanes for surface effects.
+                                    ca = color_to_vec4(LinearColor.from_hex(m.top_left, m.white_grain));
+                                    cb = color_to_vec4(LinearColor.from_hex(m.top_right, m.halo));
                                     gp = color_to_vec4(LinearColor.from_hex(m.bottom_left, m.grain));
                                     bottom = m.bottom_right;
                                     if m.glow is rgb? do {

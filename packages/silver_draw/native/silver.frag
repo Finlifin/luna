@@ -137,12 +137,17 @@ void main(){
  float d;
  if(kind==4u){
    vec2 a=s.points.xy,b=s.radii.xy,c=s.points.zw,prev=a;
-   d=1e30;
-   for(int i=1;i<=24;i++){
-     float t=float(i)/24.0;
-     vec2 next=mix(mix(a,b,t),mix(b,c,t),t),v=next-prev;
-     d=min(d,length(p-prev-v*clamp(dot(p-prev,v)/max(dot(v,v),1e-8),0,1)));
-     prev=next;
+   // A round point has one distance evaluation, regardless of its radius.
+   if(all(equal(a,b)) && all(equal(a,c))){
+     d=length(p-a);
+   }else{
+     d=1e30;
+     for(int i=1;i<=24;i++){
+       float t=float(i)/24.0;
+       vec2 next=mix(mix(a,b,t),mix(b,c,t),t),v=next-prev;
+       d=min(d,length(p-prev-v*clamp(dot(p-prev,v)/max(dot(v,v),1e-8),0,1)));
+       prev=next;
+     }
    }
    d-=s.params.w*0.5;
  }else{
@@ -166,8 +171,21 @@ void main(){
       float dx=(u-0.5)*2.0,k=(1.0-dx*dx)*v*v*v;
       c=mix(c,linearize(unpackUnorm4x8(s.meta.w).bgr),k*k);
     }
-    float n=fract(52.982*fract(dot(p,vec2(0.06711056,0.00583715))))-0.5;
-    ink=vec4(c+(c+0.02)*n*s.points.w,1.0);
+    // Match MeshGradient.sample_edge, including the local integer noise seed.
+    if(s.points.w>0.0 || s.ink.a>0.0){
+      uvec2 xy=uvec2(max(p-s.box.xy,vec2(0.0)));
+      uint key=xy.x*0x9E3779B1u+xy.y*0x85EBCA77u;
+      uint bits=(key^(key>>16))*0xC2B2AE3Du;
+      float n=float(bits>>8)/16777216.0,n2=n*n;
+      c+=(c+0.02)*(n-0.5)*clamp(s.points.w,0.0,1.0);
+      c=mix(c,vec3(1.0),n2*n2*n2*clamp(s.ink.a,0.0,1.0));
+    }
+    if(s.endInk.a>0.0){
+      float inset=max(-d,0.0)*110.0/min(s.box.z,s.box.w);
+      float light=0.78/(1.0+inset*inset)+0.22/(1.0+0.05*inset*inset);
+      c=mix(c,vec3(1.0),light*clamp(s.endInk.a,0.0,1.0));
+    }
+    ink=vec4(c,1.0);
  }
  if((flags&6u)!=0u){
     vec2 axis=s.points.zw-s.points.xy;

@@ -328,6 +328,10 @@ impl RasterCanvas {
         -- Both rounded boxes and squircles have flat interiors. Convert a
         -- solid once, then replace opaque spans or composite translucent ones.
         -- Keep the SDF for fractional edges, borders and corner arcs.
+        let mesh: ?color.PreparedMesh = fill match {
+            .mesh(m) => m.prepare(),
+            _ => null,
+        }
         let solid: ?LinearColor = fill match {
             .solid(color) => self.effective_color(color),
             _ => null,
@@ -428,16 +432,15 @@ impl RasterCanvas {
                     null =>
                         self
                             .effective_color(
-                                fill match {
-                                    .mesh(
-                                        m,
-                                    ) =>
+                                mesh match {
+                                    m? =>
                                         m
-                                            .sample(
+                                            .sample_edge(
                                                 f32_clamp((fx - rect.x) / rect.width, 0.0f32, 1.0f32),
                                                 f32_clamp((fy - rect.y) / rect.height, 0.0f32, 1.0f32),
-                                                fx,
-                                                fy,
+                                                fx - rect.x,
+                                                fy - rect.y,
+                                                -d / rect.width.min(rect.height),
                                             ),
                                     _ => fill.sample(fx, fy),
                                 },
@@ -483,6 +486,10 @@ impl RasterCanvas {
 
     pub fn stroke_quad_bezier(*self, a: Vec2, b: Vec2, c_pt: Vec2, stroke_width: f32, color: LinearColor) {
         let half = f32_max(0.5f32, stroke_width * 0.5f32);
+        if a.x == b.x and b.x == c_pt.x and a.y == b.y and b.y == c_pt.y {
+            self.stroke_capsule(a, a, half, color);
+            return;
+        }
         let pad = half + 2.0f32;
         let min_x = f32_min(a.x, f32_min(b.x, c_pt.x)) - pad;
         let min_y = f32_min(a.y, f32_min(b.y, c_pt.y)) - pad;

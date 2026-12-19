@@ -307,3 +307,30 @@ test glass_samples_prior_scene_and_respects_clip {
     assert(c.pixel_srgb(30u32, 8u32)[0usize].* == 255u8);
     assert(c.pixel_srgb(30u32, 0u32)[0usize].* == 0u8);
 }
+
+test mesh_highlights_follow_the_shape_and_survive_translation {
+    var canvas = RasterCanvas.new(204u32, 100u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let black = LinearColor.from_hex(0u32, 1.0f32);
+    canvas.clear(black);
+    let fill =
+        FillStyle
+            .mesh(color.MeshGradient { top_left: 0u32, top_right: 0u32, bottom_left: 0u32, bottom_right: 0u32, white_grain: 0.055f32, halo: 0.8f32 });
+    for x in [0.0f32, 104.0f32] {
+        canvas.fill_rounded_rect(Rect.new(x, 0.0f32, 100.0f32, 100.0f32), CornerRadii.uniform(24.0f32), fill, 0.0f32, black, false);
+    }
+    check(canvas.pixel_srgb(0u32, 0u32)[0].* == 0u8);
+    check(canvas.pixel_srgb(7u32, 7u32)[0].* > 100u8);
+    check(canvas.pixel_srgb(50u32, 0u32)[0].* > canvas.pixel_srgb(50u32, 6u32)[0].*);
+    var bright = 0usize;
+    for x in 24u32..76u32 {
+        let sample = canvas.pixel_srgb(x, 50u32);
+        check(sample[0].* == sample[1].* and sample[1].* == sample[2].*);
+        check(sample[0].* == canvas.pixel_srgb(x + 104u32, 50u32)[0].*);
+        if sample[0].* > 35u8 {
+            bright += 1usize;
+        }
+    }
+    check(bright > 0usize and bright < 26usize);
+}
