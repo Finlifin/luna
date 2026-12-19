@@ -263,6 +263,10 @@ impl Viewer {
 }
 
 impl CanvasView for Viewer {
+    fn open_file(*self, path: str) -> bool {
+        self.open(path);
+        true
+    }
     fn prepare(*self, size: Size) {
         if self.render_failed.* {
             self.status.* = "";

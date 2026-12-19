@@ -58,12 +58,7 @@ impl Editor {
                 self.note(if ok { "Copied cell" } else { "Clipboard unavailable" });
             },
             'v' => {
-                let value = win.get_clipboard();
-                return while value.is_empty();
-                if self.mode.* == Mode.browse {
-                    self.begin(false);
-                }
-                self.draft.left.push_str(value.as_str());
+                self.paste_token.* = win.request_paste();
             },
             _ => {},
         }
@@ -164,6 +159,9 @@ impl MountableView<Change, Command> for Editor {
             },
             _ => {},
         }
+        if not (event matches .clipboard_ready(_, _)) {
+            self.paste_token.* = null;
+        }
         let row = self.sheet.row.*;
         let col = self.sheet.col.*;
         let panel = self.panel.*;
@@ -171,6 +169,17 @@ impl MountableView<Change, Command> for Editor {
         self.notice.clear();
         self.closing.* = false;
         event match {
+            .clipboard_ready(id, ok) => {
+                return true while not self.paste_token.*.contains(id);
+                self.paste_token.* = null;
+                return true while not ok;
+                let value = win.event_text();
+                return true while value.is_empty();
+                if self.mode.* == Mode.browse {
+                    self.begin(false);
+                }
+                self.draft.left.push_str(value.as_str());
+            },
             .desktop_key(k, m) => self.key(k, m, win),
             .action(tag) => {
                 if pending.message(tag) is command? do {

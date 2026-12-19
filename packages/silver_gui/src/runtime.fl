@@ -101,6 +101,8 @@ pub enum WidgetEvent {
     hover_tag(?u32),
     press_tag(?u32),
     desktop_key(silver_window.native.DesktopKey, silver_window.native.KeyMod),
+    clipboard_ready(u32, bool),
+    open_file,
     text_char(char),
     close_requested,
     wheel(i32),

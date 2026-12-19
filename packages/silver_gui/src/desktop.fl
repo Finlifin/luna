@@ -626,6 +626,16 @@ where
                         }
                         queue.post(root, WidgetEvent.desktop_key(key.*, mods.*));
                     },
+                    -- Payloads in the native event record live until the next poll.
+                    -- Yield the batch here so consumers can copy them exactly once.
+                    .clipboard_ready(id, ok) => {
+                        queue.post(root, WidgetEvent.clipboard_ready(id.*, ok.*));
+                        break;
+                    },
+                    .open_file(_) => {
+                        queue.post(root, WidgetEvent.open_file);
+                        break;
+                    },
                     .text_input(s) => {
                         continue while app.dismissed_by.* matches _?;
                         blink_at = 0u64;

@@ -6,6 +6,9 @@
 #include "viewporter.h"
 #include "xdg-decoration-unstable-v1.h"
 #include "xdg-shell.h"
+#include <glib.h>
+#include <pthread.h>
+#include <signal.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
@@ -44,7 +47,19 @@ typedef struct PresentationClock {
 
 #include "decoration.h"
 
+enum { TRANSFERS = 10 };
+typedef struct {
+  int fd, event;
+  size_t used, capacity;
+  char *data;
+} Transfer;
+
 typedef struct Window {
+  Transfer transfers[TRANSFERS];
+  int paste_token;
+  const char *pending_text, *text_type;
+  struct wl_data_offer *drag;
+  bool accept_files, pending_files;
   Caption caption;
   PresentationClock clock;
   SilverDmaFeed *feed;
@@ -906,97 +921,7 @@ static const struct zwp_text_input_v3_listener input_listener = {
     .commit_string = commit,
     .delete_surrounding_text = delete_text,
     .done = done};
-static const char mime[] = "text/plain;charset=utf-8";
-static void target(void *d, struct wl_data_source *s, const char *type) {}
-static void send_copy(void *d, struct wl_data_source *s, const char *type,
-                      int fd) {
-  Window *w = d;
-  if (w->copy && w->source == s) {
-    size_t n = strlen(w->copy);
-    if (n <= 4096 && fcntl(fd, F_SETFL, O_NONBLOCK) >= 0) {
-      ssize_t written = write(fd, w->copy, n);
-      (void)written;
-    }
-  }
-  close(fd);
-}
-static void cancelled(void *d, struct wl_data_source *s) {
-  Window *w = d;
-  if (w->source == s)
-    w->source = NULL;
-  wl_data_source_destroy(s);
-}
-static const struct wl_data_source_listener source_listener = {
-    .target = target, .send = send_copy, .cancelled = cancelled};
-static void offered(void *d, struct wl_data_offer *o, const char *type) {}
-static const struct wl_data_offer_listener offer_listener = {.offer = offered};
-static void new_offer(void *d, struct wl_data_device *dev,
-                      struct wl_data_offer *o) {
-  Window *w = d;
-  if (w->pending)
-    wl_data_offer_destroy(w->pending);
-  w->pending = o;
-  wl_data_offer_add_listener(o, &offer_listener, w);
-}
-static void selection(void *d, struct wl_data_device *dev,
-                      struct wl_data_offer *o) {
-  Window *w = d;
-  if (w->offer)
-    wl_data_offer_destroy(w->offer);
-  w->offer = o;
-  if (o == w->pending)
-    w->pending = NULL;
-}
-static void drag_enter(void *d, struct wl_data_device *dev, uint32_t serial,
-                       struct wl_surface *s, wl_fixed_t x, wl_fixed_t y,
-                       struct wl_data_offer *o) {
-  if (o)
-    wl_data_offer_accept(o, serial, NULL);
-}
-static void drag_end(void *d, struct wl_data_device *dev) {}
-static void drag_motion(void *d, struct wl_data_device *dev, uint32_t time,
-                        wl_fixed_t x, wl_fixed_t y) {}
-static const struct wl_data_device_listener device_listener = {
-    new_offer, drag_enter, drag_end, drag_motion, drag_end, selection};
-int sw_copy(Window *w, const char *str) {
-  if (!w->device || !w->serial || strlen(str) > 4096)
-    return 0;
-  if (w->source)
-    wl_data_source_destroy(w->source);
-  free(w->copy);
-  w->copy = strdup(str);
-  w->source = wl_data_device_manager_create_data_source(w->manager);
-  wl_data_source_add_listener(w->source, &source_listener, w);
-  wl_data_source_offer(w->source, mime);
-  wl_data_source_offer(w->source, "text/plain");
-  wl_data_device_set_selection(w->device, w->source, w->serial);
-  wl_display_flush(w->display);
-  return 1;
-}
-const char *sw_paste(Window *w) {
-  if (w->source)
-    return w->copy;
-  if (!w->offer)
-    return NULL;
-  int f[2];
-  if (pipe2(f, O_CLOEXEC))
-    return NULL;
-  wl_data_offer_receive(w->offer, mime, f[1]);
-  close(f[1]);
-  wl_display_flush(w->display);
-  free(w->paste);
-  w->paste = calloc(65536, 1);
-  struct pollfd p = {f[0], POLLIN, 0};
-  size_t off = 0;
-  while (w->paste && off < 65535 && poll(&p, 1, 100) > 0) {
-    ssize_t n = read(f[0], w->paste + off, 65535 - off);
-    if (n <= 0)
-      break;
-    off += n;
-  }
-  close(f[0]);
-  return w->paste;
-}
+#include "transfer.h"
 static void shm_format(void *d, struct wl_shm *shm, uint32_t format) {
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
   // RGBA bytes already match XBGR on little-endian displays.
@@ -1083,6 +1008,8 @@ void sw_close(Window *w) {
   DROP(frame, wl_callback);
   DROP(input, zwp_text_input_v3);
   DROP(ime, zwp_text_input_manager_v3);
+  for (int i = 0; i < TRANSFERS; i++) transfer_close(&w->transfers[i]);
+  DROP(drag, wl_data_offer);
   DROP(offer, wl_data_offer);
   DROP(pending, wl_data_offer);
   DROP(source, wl_data_source);
@@ -1127,6 +1054,7 @@ Window *sw_open_mode(const char *title, int width, int height, int mode) {
   Window *w = calloc(1, sizeof *w);
   if (!w)
     return NULL;
+  for (int i = 0; i < TRANSFERS; i++) w->transfers[i].fd = -1;
   w->caption.mode = mode;
   w->caption.client = true;
   w->clock.trace = getenv("SILVER_TRACE") != NULL;
@@ -1225,10 +1153,15 @@ void sw_wait(Window *w, int ms) {
     if (ms < 0 || ms > left)
       ms = left;
   }
-  struct pollfd p[3] = {{wl_display_get_fd(w->display), POLLIN, 0},
+  struct pollfd p[3 + TRANSFERS] = {{wl_display_get_fd(w->display), POLLIN, 0},
                         {w->wake_fd, POLLIN, 0},
                         {w->feed ? w->feed->ready : -1, POLLIN, 0}};
   nfds_t count = w->feed ? 3 : 2;
+  for (int i = 0; i < TRANSFERS; i++) {
+    Transfer *t = &w->transfers[i];
+    p[i + 3] = (struct pollfd){t->fd, t->event ? POLLIN : POLLOUT, 0};
+    if (t->fd >= 0) count = i + 4;
+  }
   // The WSI implementation has its own event queue on this display. It
   // may already have read our frame callback. Dispatch before sleeping,
   // and pair every successful prepare with exactly one read or cancel.
@@ -1264,6 +1197,9 @@ void sw_wait(Window *w, int ms) {
     if (rc < 0 && errno != EINTR)
       w->closed = true;
   }
+  for (int i = 0; rc > 0 && i < TRANSFERS; i++)
+    if (p[i + 3].revents && p[i + 3].fd == w->transfers[i].fd)
+      advance_transfer(w, &w->transfers[i]);
   if (rc > 0 && (p[2].revents & POLLIN) && silver_feed_take(w->feed))
     w->feed_ready = true;
   if (rc > 0 && (p[1].revents & POLLIN)) {

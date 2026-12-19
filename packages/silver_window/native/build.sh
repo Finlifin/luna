@@ -21,7 +21,7 @@ for path in stable/presentation-time/presentation-time stable/xdg-shell/xdg-shel
   set -- "$@" "$out/$name.c"
 done
 cc -std=c11 -O2 -fPIC -shared -Wall -Wextra -Werror -Wno-unused-parameter -I"$out" wayland.c "$@" \
-  $(pkg-config --cflags --libs wayland-client xkbcommon wayland-cursor vulkan) -Wl,-z,defs -o "$out/libsilver_window.so.tmp"
+  $(pkg-config --cflags --libs wayland-client xkbcommon wayland-cursor vulkan glib-2.0) -Wl,-z,defs -o "$out/libsilver_window.so.tmp"
 mv "$out/libsilver_window.so.tmp" "$out/libsilver_window.so"
 
 if [ "${SILVER_WEBGPU_TEST:-0}" = 1 ] || [ "${SILVER_WEBGPU:-0}" = 1 ]; then
@@ -29,6 +29,6 @@ if [ "${SILVER_WEBGPU_TEST:-0}" = 1 ] || [ "${SILVER_WEBGPU:-0}" = 1 ]; then
 fi
 if [ "${SILVER_WINDOW_TEST:-0}" = 1 ]; then
   cc -std=c11 -g -fsanitize=address,undefined -I"$out" test.c "$@" \
-    $(pkg-config --cflags --libs wayland-client xkbcommon wayland-cursor vulkan) -o "$out/smoke"
+    $(pkg-config --cflags --libs wayland-client xkbcommon wayland-cursor vulkan glib-2.0) -o "$out/smoke"
   timeout 8 "$out/smoke"
 fi

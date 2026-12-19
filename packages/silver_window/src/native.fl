@@ -90,6 +90,8 @@ pub enum DesktopEvent {
     mouse_up(i32, i32, u8),
     mouse_wheel(i32),
     focus_lost,
+    clipboard_ready(u32, bool),
+    open_file(String),
     preedit(String, i32, i32),
     delete_surrounding(u32, u32),
 }
@@ -115,6 +117,9 @@ const Native: Type = DynamicLink {
     sw_title: fn(usize, usize) -> void,
     sw_copy: fn(usize, usize) -> i32,
     sw_paste: fn(usize) -> usize,
+    sw_accept_files: fn(usize, i32) -> void,
+    sw_request_paste: fn(usize) -> i32,
+    sw_event_text: fn(usize) -> usize,
     sw_width: fn(usize) -> u32,
     sw_height: fn(usize) -> u32,
     sw_scale: fn(usize) -> u32,
@@ -388,6 +393,21 @@ impl DesktopWindow {
         ok != 0i32
     }
 
+    pub fn accept_files(*self, enabled: bool) {
+        unsafe {
+            self.lib.sw_accept_files(self.handle.*, enabled.select(1i32, 0i32));
+        }
+    }
+
+    -- A successful request yields a clipboard_ready event. Take the text
+    -- before polling again. A read error is distinct from empty content.
+    pub fn request_paste(*self) -> ?u32 {
+        let id = unsafe { self.lib.sw_request_paste(self.handle.*) }
+        if id > 0i32 { id.as(u32) } else { null }
+    }
+
+    pub fn event_text(*self) -> String = read_string(unsafe { self.lib.sw_event_text(self.handle.*) });
+
     pub fn get_clipboard(*self) -> String = read_string(unsafe { self.lib.sw_paste(self.handle.*) });
 
     pub fn begin_frame(*self, bg: Rgb8)
@@ -466,6 +486,8 @@ impl DesktopWindow {
         kind match {
             1 => return DesktopEvent.quit,
             12 => return DesktopEvent.backend_failed,
+            13 => return DesktopEvent.clipboard_ready(y.as(u32), x != 0i32),
+            14 => return DesktopEvent.open_file(read_string(addr)),
             2 => return DesktopEvent.resized(x.as(u32), y.as(u32)),
             3 => return DesktopEvent.key_down(DesktopKey.from_xkb(x), KeyMod.from_xkb(y.as(u16))),
             4 => return DesktopEvent.text_input(read_string(addr)),

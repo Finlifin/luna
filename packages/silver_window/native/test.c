@@ -58,7 +58,42 @@ static void test_caption_surface(void) {
   sw_close(w);
 }
 
+static void test_transfers(void) {
+  Window w = {0};
+  for (int i = 0; i < TRANSFERS; i++) w.transfers[i].fd = -1;
+  int fd[2];
+  assert(!pipe2(fd, O_CLOEXEC | O_NONBLOCK));
+  const size_t n = 2 * 1024 * 1024 + 17;
+  w.copy = malloc(n + 1);
+  assert(w.copy);
+  memset(w.copy, 'a', n);
+  w.copy[n] = 0;
+  send_copy(&w, NULL, mime, fd[1]);
+  w.copy[0] = 'z';
+  Transfer *r = &w.transfers[0], *s = &w.transfers[2];
+  r->fd = fd[0];
+  r->event = PASTE_READY;
+  assert(s->fd >= 0);
+  while (r->fd >= 0) {
+    advance_transfer(&w, r);
+    if (s->fd >= 0) advance_transfer(&w, s);
+  }
+  assert(w.count == 1 && w.queue[0].kind == PASTE_READY);
+  assert(strlen(w.queue[0].text) == n && w.queue[0].text[0] == 'a');
+  assert(!pipe(fd));
+  close(fd[0]);
+  send_copy(&w, NULL, mime, fd[1]);
+  assert(s->fd == -1);
+  offer_files(&w, "# URI list\r\nfile:///tmp/a%20b.svg\r\nfile://remote/tmp/f\r\nhttps://example.com\r\n");
+  assert(w.count == 2 && w.queue[1].kind == FILE_READY);
+  assert(!strcmp(w.queue[1].text, "/tmp/a b.svg"));
+  free(w.queue[0].text);
+  free(w.queue[1].text);
+  free(w.copy);
+}
+
 int main(void) {
+  test_transfers();
   test_caption_input();
   test_caption_surface();
   Window *w = sw_open("Silver native test", 484, 728);

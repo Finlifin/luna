@@ -73,6 +73,7 @@ impl CanvasFrame {
 }
 
 pub trait CanvasView {
+    fn open_file(*self, path: str) -> bool = false;
     -- Called once before composing a dirty frame, including the first frame.
     fn prepare(*self, size: Size) -> void;
 
@@ -258,6 +259,9 @@ impl CanvasSurface {
                     .backend_failed => return error GuiErr.WindowFailed(WindowErr.DisplayUnavailable),
                     .key_down(key, _) if key.* == DesktopKey.escape => {
                         return;
+                    },
+                    .open_file(path) => {
+                        if view.open_file(path.as_str()) { surface.request_repaint(); }
                     },
                     .resized(_, _) => {
                         resize = true;

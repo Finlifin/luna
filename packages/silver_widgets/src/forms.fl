@@ -43,6 +43,7 @@ pub struct EditBuffer {
     future: Vec<Snapshot>,
     kind: FieldKind,
     limit: usize,
+    awaiting_paste: ?u32 = null,
 }
 
 impl EditBuffer {
@@ -265,6 +266,13 @@ impl EditBuffer {
                 and kill(self.future.buffer())
                 and kill(self.now.text.buffer()),
     {
+        if event is .clipboard_ready(id, ok) do {
+            return false while not self.awaiting_paste.*.contains(id);
+            self.awaiting_paste.* = null;
+            return false while not ok;
+            let text = win.event_text();
+            return self.paste(text.as_str());
+        }
         if event is .text_char(ch) do {
             return self.apply(.insert(ch));
         }
@@ -274,8 +282,10 @@ impl EditBuffer {
             if key is .char(code) do {
                 let letter = code.as(char);
                 if letter == 'v' or letter == 'V' {
-                    let text = win.get_clipboard();
-                    return self.paste(text.as_str());
+                    if win.request_paste() is id? do {
+                        self.awaiting_paste.* = id;
+                    }
+                    return self.awaiting_paste.* matches _?;
                 }
                 let cut = letter == 'x' or letter == 'X';
                 if cut or letter == 'c' or letter == 'C' {
