@@ -228,6 +228,7 @@ where
         TA: Type,
         requires TA :- Allocator,
         quote ta: lift *TA,
+        requires separated(self, tx.reads.buffer()),
         outcomes
             builtin.modify(self)
                 and builtin.modify(tx, TA.as(Allocator).alloc_state_view(ta))

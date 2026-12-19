@@ -1,0 +1,13 @@
+use std.sync.stm.{StmErr, TVar, Tx, atomically}
+
+pub fn main() -> i32 {
+    var cell = TVar<i32>.new(20i32);
+    let p = cell.ref;
+    atomically(
+        |tx: *Tx| -> !StmErr i32 {
+            let first = p.read(tx)!;
+            p.write(tx, first + 2i32)!;
+            first + p.read(tx)!
+        },
+    )
+}
