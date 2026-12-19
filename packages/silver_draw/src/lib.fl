@@ -59,3 +59,7 @@ pub use sdf_pipeline.{
 pub mod motion;
 
 pub use motion.{Ease, Motion, Pose, Transition}
+
+pub mod stroke;
+
+pub use stroke.{PathStroke, StrokePattern}

@@ -11,6 +11,7 @@ pub const PACKAGE = {
     dependencies: {
         std: { namespace: "lang.flurry" },
         silver_gui: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_gui" },
+        silver_charts: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_charts" },
         silver_widgets: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_widgets" },
         silver_desktop: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_desktop" },
     },

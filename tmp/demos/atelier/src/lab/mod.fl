@@ -116,15 +116,7 @@ impl Lab {
     fn bar(*self) -> #[theme_ctx] UiNode {
         let names = ["Rules", "Project", "Strike analysis", "Weekly"];
 
-        var tabs = UiChildren.new();
-        for i in 0usize..names.len() {
-            let on = self.page.* == i;
-            tabs
-                .push(
-                    compact
-                        .action(10u32 + i.as(u32), names[i].*, 124.0f32, .bg = if on { 0x313133u32 } else { BG }, .ink = if on { INK } else { DIM })#,
-                );
-        }
+        let tabs = compact.tab_strip(names.as_slice(), self.page.*, 10u32, 124.0f32, 34.0f32, 6.0f32)#;
         hbox {
             width: 1040px,
             height: 68px,
@@ -214,11 +206,20 @@ impl MountableView<usize, u32> for Lab {
     }
 
     fn inputs_ready(*self) -> bool {
-        self.page.* == 0usize and self.rules.rows.running() or self.page.* == 1usize and self.project.rows.running()
+        self.page.* == 0usize and self.rules.rows.running()
+            or self.page.* == 1usize and self.project.rows.running()
+            or self.page.* == 3usize and self.week.running()
     }
 
     fn sample_inputs(*self, dt: f32, scope: *Scope) -> bool {
-        if self.tick(dt) {
+        let reduced = scope.reduced_motion();
+        let changed = self.page.* match {
+            3usize => self.week.tick(dt, reduced),
+            0usize => self.rules.rows.advance(self.rules.tree, dt, .reduced = reduced),
+            1usize => self.project.rows.advance(self.project.tree, dt, .reduced = reduced),
+            _ => false,
+        }
+        if changed {
             scope.refresh();
         }
         self.inputs_ready()

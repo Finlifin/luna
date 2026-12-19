@@ -98,5 +98,6 @@ pub const UMBRELLA = {
         "silver_draw",
         "silver_window",
         "silver_gui",
+        "silver_charts",
     ],
 }

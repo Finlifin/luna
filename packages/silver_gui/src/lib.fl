@@ -189,3 +189,5 @@ pub use model.{ColumnHeader, EditableModel, Expansion, ItemModel, Record, RowMap
 pub mod feedback;
 
 pub use feedback.DragGesture;
+
+pub use silver_draw.{PathStroke, StrokePattern}

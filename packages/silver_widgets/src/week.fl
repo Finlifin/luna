@@ -1,0 +1,138 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use calendar.Month;
+use compact;
+use silver_gui.style.linear_rgb;
+use silver_gui.{AlignItems, LogicalInsets, UiChildren, UiNode, Visual, button, hbox, stack, theme_ctx, vbox}
+use std.prelude.*;
+use widgets.px;
+
+pub struct WeekRange {
+    pub month: Month,
+    pub start: u32,
+}
+
+derive Clone, Copy for WeekRange;
+
+impl WeekRange {
+    pub fn new(month: Month, day: u32) -> ?Self {
+        return null while day == 0u32 or day > month.days() or (day + 6u32 > month.days() and month.shift(1i32) matches null);
+        WeekRange { month: month, start: day }
+    }
+
+    pub fn shift(*self, next: bool) {
+        let d = self.start.*;
+        let m = self.month.*;
+        if next {
+            return while d + 13u32 > m.days() and (m.shift(1i32) matches null);
+            if d + 7u32 <= m.days() {
+                self.start.* = d + 7u32;
+            } else if m.shift(1i32) is after? do {
+                self.start.* = d + 7u32 - m.days();
+                self.month.* = after;
+            }
+        } else if d > 7u32 {
+            self.start.* = d - 7u32;
+        } else if m.shift(-1i32) is prev? do {
+            self.start.* = prev.days() + d - 7u32;
+            self.month.* = prev;
+        }
+    }
+
+    pub fn title(*self, months: Array<str, 12>) -> String {
+        let m = self.month.*;
+        let d = self.start.*;
+        let end = d + 6u32;
+        let across = end > m.days();
+        let last = if across { m.shift(1i32).unwrap_or(m) } else { m }
+        std
+            .fmt
+            .format(
+                "{} {} – {} {}",
+                months[m.number().as(usize) - 1usize].*,
+                d,
+                months[last.number().as(usize) - 1usize].*,
+                if across { end - m.days() } else { end },
+            )
+    }
+}
+
+pub struct WeekPicker {
+    pub width: f32,
+    pub diameter: f32 = 48.0f32,
+    pub highlight: u32 = 0xFAFCFFu32,
+    pub foreground: u32 = 0xE3F0F4u32,
+    pub selected_ink: u32 = 0x131C27u32,
+}
+
+derive Clone, Copy for WeekPicker;
+
+impl WeekPicker {
+    pub fn view(self, selected: usize, first: u32, labels: Array<str, 7>, names: Array<str, 7>) -> #[theme_ctx] UiNode {
+        let diameter = self.diameter.min(self.width / 7.0f32);
+        let pitch = (self.width - diameter) / 6.0f32;
+        let highlight =
+            hbox { width: px(diameter), height: px(diameter), radius: diameter * 0.5f32, bg: linear_rgb(self.highlight) }
+                .transition_visual(Visual.offset(pitch * selected.min(6usize).as(f32), 0.0f32));
+        var days = UiChildren.new();
+        for i in 0usize..7usize {
+            days
+                .push(
+                    button {
+                        labels[i].*,
+                        tag: first + i.as(u32),
+                        width: px(diameter),
+                        height: px(diameter),
+                        radius: diameter * 0.5f32,
+                        bg: linear_rgb(self.highlight).with_alpha(0.014f32),
+                        padding: 0.0f32,
+                        font_px: 17u16,
+                        color: linear_rgb(if i == selected { self.selected_ink } else { self.foreground }),
+                    }#
+                        .named(names[i].*)
+                        .motion(silver_gui.feedback.press()),
+                );
+        }
+        stack {
+            width: px(self.width),
+            height: px(diameter),
+            highlight,
+            hbox { width: px(self.width), height: px(diameter), gap: pitch - diameter, days },
+        }
+    }
+}
+
+pub fn round_button(id: u32, text: str) -> #[theme_ctx] UiNode {
+    button {
+        text,
+        tag: id,
+        width: 48px,
+        height: 48px,
+        radius: 24.0f32,
+        padding: 0.0f32,
+        font_px: 24u16,
+        bg: linear_rgb(0xFAFCFFu32).with_alpha(0.014f32),
+        color: linear_rgb(0xE3F0F4u32),
+    }#
+        .motion(silver_gui.feedback.press())
+}
+
+pub fn date_range_navigator(title: str, prev: u32, next: u32, previous_name: str, next_name: str, .width: f32 = 270.0f32) -> #[theme_ctx] UiNode {
+    hbox {
+        width: px(width),
+        height: 62px,
+        align_items: AlignItems.center,
+        round_button(prev, "‹")#.named(previous_name),
+        compact.caption(title, width - 96.0f32, 48.0f32, .align = 0.5f32, .size = 18u16, .color = 0xFAFCFFu32)#,
+        round_button(next, "›")#.named(next_name),
+    }
+}
+
+test week_across_leap_day {
+    var range = WeekRange.new(Month.new(2024u32, 2u32).unwrap(), 26u32).unwrap();
+    range.shift(true);
+    assert(range.start == 4u32 and range.month.number() == 3u32);
+    range.shift(false);
+    assert(range.start == 26u32 and range.month.number() == 2u32);
+    assert(WeekRange.new(Month.new(9999u32, 12u32).unwrap(), 28u32) matches null);
+}

@@ -290,23 +290,16 @@ impl Project {
                     },
                 );
             body.push(hbox { height: 30px });
-            var bars = UiChildren.new();
+            var data = Array<f32, 24>.from_repeat(0.0f32);
             for i in 0usize..24usize {
-                let h = duration(item, i).as(f32);
-                bars
-                    .push(
-                        vbox {
-                            width: 12px,
-                            height: 130px,
-                            hbox { height: px(130.0f32 - h) },
-                            hbox {
-                                width: 12px,
-                                height: px(h),
-                                radius: 5.0f32,
-                                bg: linear_rgb(if i == 23usize { tone(item.status) } else { 0x48454Au32 }),
-                            },
-                        },
-                    );
+                data[i].* = duration(item, i).as(f32);
+            }
+            let bars = silver_charts.SparkBars {
+                size: Size.new(454.0f32, 130.0f32),
+                gap: 7.2f32,
+                scale: silver_charts.Scale { min: 0.0f32, max: 130.0f32 },
+                ink: linear_rgb(0x48454Au32),
+                highlight: linear_rgb(tone(item.status)),
             }
             body
                 .push(
@@ -329,7 +322,7 @@ impl Project {
                             compact.caption(time.as_str(), 226.0f32, 54.0f32, .align = 1.0f32, .size = 28u16)#,
                         },
                         hbox { height: 20px },
-                        hbox { width: 454px, height: 130px, gap: 7.2f32, bars },
+                        bars.view(data.as_slice(), 23usize),
                     },
                 );
             body.push(compact.caption("Local sample   ·   Last 24 responses", 510.0f32, 40.0f32, .color = DIM, .size = 13u16)#);

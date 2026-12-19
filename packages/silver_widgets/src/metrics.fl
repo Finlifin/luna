@@ -1,0 +1,38 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use compact;
+use silver_gui.{AlignItems, FillStyle, LogicalInsets, UiChildren, UiNode, hbox, theme_ctx, vbox}
+use std.prelude.*;
+use widgets.px;
+
+pub struct MetricCard {
+    pub width: f32,
+    pub height: f32,
+    pub fill: FillStyle,
+    pub radius: f32 = 38.0f32,
+    pub ink: u32 = 0xFAFCFFu32,
+}
+
+impl MetricCard {
+    pub fn view(self, id: u32, title: str, value: str, trend: str) -> #[theme_ctx] UiNode {
+        let inner = self.width - 56.0f32;
+        vbox {
+            width: px(self.width),
+            height: px(self.height),
+            padding: LogicalInsets.symmetric(28.0f32, 22.0f32),
+            radius: self.radius,
+            bg: self.fill,
+            tag: id,
+            compact.caption(title, inner, 32.0f32, .size = 16u16, .color = self.ink, .ellipsis = true)#,
+            hbox {
+                width: px(inner),
+                height: px(self.height - 80.0f32),
+                align_items: AlignItems.baseline,
+                compact.caption(value, inner - 40.0f32, self.height - 80.0f32, .size = 34u16, .color = self.ink, .tabular = true)#,
+                compact.caption(trend, 40.0f32, self.height - 88.0f32, .size = 24u16, .align = 1.0f32, .color = self.ink)#,
+            },
+        }
+            .named(title)
+            .motion(silver_gui.feedback.press(.rail = true))
+    }
+}

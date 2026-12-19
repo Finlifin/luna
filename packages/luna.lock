@@ -829,12 +829,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "silver_charts"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "silver_charts"
+entry = "src/lib.fl"
+checksum = "sha256:d270fdb93c7984b3340ca39e2d565d2bd613e884fe84b485629f7b5235e60c51"
+dependencies = [
+  "silver_gui = silver_gui 0.1.0 (silver_gui)",
+  "std = std (sysroot)",
+]
+
+[[package]]
 name = "silver_draw"
 namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "silver_draw"
 entry = "src/lib.fl"
-checksum = "sha256:39992593e0c9aaf8c0c7409edf08126e5c62c96f71640e60fc56d419fa09e030"
+checksum = "sha256:e1541eadeb6e2bc8517f146facc92bcd17297601be5cd6068e8d1e70809eeb3f"
 dependencies = [
   "silver_layout = silver_layout 0.1.0 (silver_layout)",
   "silver_raster = silver_raster 0.1.0 (silver_raster)",
@@ -850,7 +862,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "silver_gui"
 entry = "src/lib.fl"
-checksum = "sha256:c5b2dd9c9bae7d4fbeb16105fd2c7caa60c289e194e0234647dd3bc738e85e38"
+checksum = "sha256:3d950965ad9f25519092d6a92da24ec6e21c2693abc9c71419ac7372641a6696"
 dependencies = [
   "async_rt = async_rt 0.1.0 (async_rt)",
   "silver_draw = silver_draw 0.1.0 (silver_draw)",
