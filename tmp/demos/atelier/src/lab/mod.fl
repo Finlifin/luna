@@ -77,7 +77,19 @@ fn txt(s: str, w: f32, h: f32, .size: u16 = 15u16, .color: u32 = INK, .align: f3
 }
 
 fn btn(tag: u32, s: str, w: f32, .h: f32 = 34.0f32, .bg: u32 = PANEL, .ink: u32 = INK, .size: u16 = 14u16) -> #[theme_ctx] UiNode {
-    button { s, tag: tag, width: px(w), height: px(h), font_px: size, padding: 0.0f32, radius: 10.0f32, color: linear_rgb(ink), bg: linear_rgb(bg) }#
+    button {
+        s,
+        tag: tag,
+        width: px(w),
+        height: px(h),
+        font_px: size,
+        single_line: true,
+        text_align: 0.5f32,
+        padding: 0.0f32,
+        radius: 10.0f32,
+        color: linear_rgb(ink),
+        bg: linear_rgb(bg),
+    }#
         .motion(demo_controls.press(.rail = true))
 }
 

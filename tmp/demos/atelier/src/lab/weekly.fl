@@ -127,6 +127,8 @@ fn round_button(id: u32, text: str, selected: bool) -> #[theme_ctx] UiNode {
     let fill = linear_rgb(WHITE).with_alpha(if selected { 1.0f32 } else { 0.014f32 });
     button {
         text,
+        single_line: true,
+        text_align: 0.5f32,
         tag: id,
         width: 48px,
         height: 48px,

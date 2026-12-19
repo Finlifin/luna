@@ -248,6 +248,9 @@ impl Rules {
         } else {
             PANEL
         }
+
+        -- Reserve both insets, the inter-control gaps and the delete column.
+        -- Groups and leaf rows share a right edge at every indentation depth.
         var parts = UiChildren.new();
         parts.push(svg_button { icons.grip, "Move row", tag: tag(k, 0u32), width: 36px, height: 40px, bg: linear_rgb(shade), radius: 8.0f32 }#);
         r.data match {
@@ -255,7 +258,7 @@ impl Rules {
                 let title = std.fmt.format("{}   Group  ·  {}", if r.expanded { "⌄" } else { "›" }, self.tree.end_index(idx) - idx - 1usize);
                 parts.push(btn(tag(k, 11u32), title.as_str(), 137.0f32, .bg = shade)#);
                 parts.push(btn(tag(k, 7u32), if either { "OR" } else { "AND" }, 62.0f32, .ink = MINT, .bg = 0x2E3834u32)#);
-                parts.push(hbox { width: px(w - 516.0f32) });
+                parts.push(hbox { width: px(w - 529.0f32) });
                 parts.push(btn(tag(k, 5u32), "+ Condition", 114.0f32, .bg = shade, .ink = DIM)#);
                 parts.push(btn(tag(k, 6u32), "+ Group", 94.0f32, .bg = shade, .ink = DIM)#);
             },
@@ -292,7 +295,7 @@ impl Rules {
                             .ink = MINT,
                         )#,
                     );
-                parts.push(hbox { width: px(w - 385.0f32), height: 38px, gap: 6.0f32, align_items: AlignItems.center, chips });
+                parts.push(hbox { width: px(w - 374.0f32), height: 38px, gap: 6.0f32, align_items: AlignItems.center, chips });
             },
         }
         parts
