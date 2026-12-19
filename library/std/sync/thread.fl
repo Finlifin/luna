@@ -1312,6 +1312,7 @@ pub fn scope(f: %c fn(*ThreadScope<.A = A, .allocator = allocator>) -> R) -> R
 where
     R: Type,
     c: Type.vars.Closure,
+    requires nonescaping_args(f),
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
     quote .allocator: lift *A = DefaultAllocator.default,

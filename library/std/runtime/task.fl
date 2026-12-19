@@ -614,6 +614,7 @@ pub fn scoped(entry: %c fn(*TaskScope<.A = A, .allocator = allocator>) -> #Async
 where
     R: Type,
     c: Type.vars.Closure,
+    requires nonescaping_args(entry),
     .A: Type = DefaultAllocator,
     requires A :- Allocator + Sync,
     quote .allocator: lift *A = DefaultAllocator.default,

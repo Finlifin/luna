@@ -38,10 +38,24 @@ const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116444736000000000u64;
 unsafe fn GetStdHandle(nStdHandle: u32) -> usize;
 
 ^attrs.abi(.system)
-unsafe fn WriteFile(hFile: usize, lpBuffer: usize, nNumberOfBytesToWrite: u32, lpNumberOfBytesWritten: *u32, lpOverlapped: usize) -> i32;
+unsafe fn WriteFile(
+    hFile: usize,
+    lpBuffer: usize,
+    nNumberOfBytesToWrite: u32,
+    lpNumberOfBytesWritten: *u32,
+    lpOverlapped: usize,
+) -> i32
+where outcomes builtin.read(.external) and builtin.write(lpNumberOfBytesWritten) and system();
 
 ^attrs.abi(.system)
-unsafe fn ReadFile(hFile: usize, lpBuffer: usize, nNumberOfBytesToRead: u32, lpNumberOfBytesRead: *u32, lpOverlapped: usize) -> i32;
+unsafe fn ReadFile(
+    hFile: usize,
+    lpBuffer: usize,
+    nNumberOfBytesToRead: u32,
+    lpNumberOfBytesRead: *u32,
+    lpOverlapped: usize,
+) -> i32
+where outcomes builtin.write(.external) and builtin.write(lpNumberOfBytesRead) and system();
 
 ^attrs.abi(.system)
 unsafe fn CreateFileA(
@@ -61,7 +75,13 @@ unsafe fn CloseHandle(hObject: usize) -> i32;
 unsafe fn FlushFileBuffers(hFile: usize) -> i32;
 
 ^attrs.abi(.system)
-unsafe fn SetFilePointerEx(hFile: usize, liDistanceToMove: i64, lpNewFilePointer: *i64, dwMoveMethod: u32) -> i32;
+unsafe fn SetFilePointerEx(
+    hFile: usize,
+    liDistanceToMove: i64,
+    lpNewFilePointer: *i64,
+    dwMoveMethod: u32,
+) -> i32
+where outcomes builtin.write(lpNewFilePointer) and system();
 
 ^attrs.abi(.system)
 unsafe fn SetEndOfFile(hFile: usize) -> i32;
@@ -106,13 +126,16 @@ unsafe fn SwitchToThread() -> i32;
 unsafe fn Sleep(dwMilliseconds: u32);
 
 ^attrs.abi(.system)
-unsafe fn QueryPerformanceCounter(lpPerformanceCount: *i64) -> i32;
+unsafe fn QueryPerformanceCounter(lpPerformanceCount: *i64) -> i32
+where outcomes builtin.write(lpPerformanceCount) and system();
 
 ^attrs.abi(.system)
-unsafe fn QueryPerformanceFrequency(lpFrequency: *i64) -> i32;
+unsafe fn QueryPerformanceFrequency(lpFrequency: *i64) -> i32
+where outcomes builtin.write(lpFrequency) and system();
 
 ^attrs.abi(.system)
-unsafe fn GetSystemTimeAsFileTime(lpSystemTimeAsFileTime: *u64);
+unsafe fn GetSystemTimeAsFileTime(lpSystemTimeAsFileTime: *u64)
+where outcomes builtin.write(lpSystemTimeAsFileTime) and system();
 
 ^attrs.abi(.system)
 unsafe fn GetCurrentDirectoryA(nBufferLength: u32, lpBuffer: usize) -> u32;

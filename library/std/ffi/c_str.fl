@@ -207,7 +207,9 @@ where
     Uses a zero-allocation 4096-byte stack buffer for short strings and falls
     back to `CString` for longer strings.
 -}
-pub fn with_cstr(text: str, f: %c fn(*u8) -> R) -> !NulErr R where R: Type, c: Type.vars.Closure {
+pub fn with_cstr(text: str, f: %c fn(*u8) -> R) -> !NulErr R
+where R: Type, c: Type.vars.Closure, requires nonescaping_args(f)
+{
     let len = builtin.compiler.str_byte_length(text).as(usize);
     let src = if len > 0usize {
         unsafe { str_data_addr(text) }

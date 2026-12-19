@@ -1,0 +1,37 @@
+use std.cmp.{max_by, min_by}
+use std.ffi.with_cstr;
+use std.prelude.*;
+use std.sync.thread;
+
+fn compare(a: *i32, b: *i32) -> Order
+where
+    outcomes read(a, b),
+{
+    when {
+        a.* < b.* => .less,
+        a.* > b.* => .greater,
+        else => .equal,
+    }
+}
+
+pub fn main() -> i32 {
+    let low = min_by(19i32, 23i32, compare);
+    let high = max_by(19i32, 23i32, compare);
+    let small! = with_cstr("A", |p: *u8| -> u8 { p.* }) else { return 1i32; }
+    let long! = with_cstr(
+        "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+        |p: *u8| -> u8 { p.* },
+    ) else {
+        return 2i32;
+    }
+    if small != 65u8 or long != 66u8 {
+        return 3i32;
+    }
+    thread
+        .scope(
+            |s: *thread.ThreadScope| -> i32 {
+                let _ = s;
+                low + high
+            },
+        )
+}

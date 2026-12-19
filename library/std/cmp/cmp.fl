@@ -49,7 +49,9 @@ where
 }
 
 {- Return the minimum of `a` and `b` according to a custom comparator. -}
-pub fn min_by(a: T, b: T, compare: fn(*T, *T) -> Order) -> T where T: Type {
+pub fn min_by(a: T, b: T, compare: fn(*T, *T) -> Order) -> T
+where T: Type, requires nonescaping_args(compare)
+{
     compare(a.ref, b.ref) match {
         .greater => b,
         _ => a,
@@ -57,7 +59,9 @@ pub fn min_by(a: T, b: T, compare: fn(*T, *T) -> Order) -> T where T: Type {
 }
 
 {- Return the maximum of `a` and `b` according to a custom comparator. -}
-pub fn max_by(a: T, b: T, compare: fn(*T, *T) -> Order) -> T where T: Type {
+pub fn max_by(a: T, b: T, compare: fn(*T, *T) -> Order) -> T
+where T: Type, requires nonescaping_args(compare)
+{
     compare(a.ref, b.ref) match {
         .greater => a,
         _ => b,
