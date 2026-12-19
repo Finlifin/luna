@@ -1,0 +1,26 @@
+use std.sync.stm.{StmErr, TVar, Tx, atomically, retry}
+
+pub fn main() -> i32 {
+    var value = TVar<i32>.new(0i32);
+    let p = value.ref;
+    let seen =
+        atomically(
+            |outer: *Tx| -> !StmErr i32 {
+                outer.write(p, 20i32)!;
+                outer
+                    .or_else(
+                        |first: *Tx| -> !StmErr i32 {
+                            first.write(p, 99i32)!;
+                            let _never: NoReturn = retry()!;
+                            0i32
+                        },
+                        |second: *Tx| -> !StmErr i32 {
+                            let prior = second.read(p)!;
+                            second.write(p, prior + 2i32)!;
+                            prior
+                        },
+                    )
+            },
+        );
+    seen + value.read_atomic()
+}

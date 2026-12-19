@@ -661,8 +661,8 @@ where
         Composable alternative: executes `primary` in an isolated nested savepoint.
         - If `primary` succeeds, its reads and writes are merged into `self`.
         - If `primary` aborts with `StmErr.Retry`, its writes are rolled back,
-          its reads are merged into `self` (so an outer `retry` observes changes
-          to either branch), and `fallback` is executed.
+          its reads are retained while `fallback` runs in the same savepoint.
+          An outer `retry` observes reads from either branch.
         - `StmErr.Conflict` / `StmErr.MaxRetries` propagate immediately.
     -}
     pub fn or_else(
@@ -674,6 +674,8 @@ where
         R: Type,
         c1: Type.vars.Closure,
         c2: Type.vars.Closure,
+        requires nonescaping_args(primary),
+        requires nonescaping_args(fallback),
         outcomes
             builtin.modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and builtin.read(.heap)
@@ -688,24 +690,31 @@ where
     {
         let self_addr = unsafe { builtin.mem.ptr_addr(self) }
         var child = Tx<.A = A, .allocator = alloc>.new_child(self.read_version.*, self_addr);
-        primary(child.ref) match {
-            ok! => {
-                self.merge_reads_from(child.ref)!;
-                self.merge_writes_from(child.ref)!;
-                ok
-            },
-            error err => {
-                err match {
-                    .Retry => {
-                        self.merge_reads_from(child.ref)!;
-                        child.writes.clear();
-                        fallback(self)
-                    },
-                    .Conflict => error StmErr.Conflict,
-                    .MaxRetries => error StmErr.MaxRetries,
-                }
+        let result = primary(child.ref) match {
+            ok! => ok,
+            error err => err match {
+                .Retry => {
+                    child.writes.clear();
+                    fallback(child.ref) match {
+                        value! => value,
+                        error failure => {
+                            if failure matches .Retry {
+                                self.merge_reads_from(child.ref)!;
+                            }
+                            return error failure;
+                        },
+                    }
+                },
+                .Conflict => return error StmErr.Conflict,
+                .MaxRetries => return error StmErr.MaxRetries,
             },
         }
+
+        -- Both alternatives see the parent through the same savepoint.
+        -- Only the successful branch transfers ownership of its writes.
+        self.merge_reads_from(child.ref)!;
+        self.merge_writes_from(child.ref)!;
+        result
     }
 
     fn sort_writes_by_addr(*self) {
@@ -887,6 +896,8 @@ where
     quote alloc: lift *A,
     c1: Type.vars.Closure,
     c2: Type.vars.Closure,
+    requires nonescaping_args(primary),
+    requires nonescaping_args(fallback),
     outcomes
         builtin.modify(tx, A.as(Allocator).alloc_state_view(alloc))
             and builtin.read(.heap)
