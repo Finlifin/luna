@@ -1,0 +1,19 @@
+use std.collections.{Entry, HashMap}
+
+fn open(map: *HashMap<u32, i32>, key: u32) -> &map &map.buffer() Entry<u32, i32> {
+    map.entry(key)
+}
+
+pub fn main() -> i32 {
+    var map = HashMap<u32, i32>.new();
+    open(map.ref, 1u32) match {
+        .vacant(v) => {
+            let _ = v.insert(42i32);
+        },
+        .occupied(o) => return 1i32,
+    }
+    open(map.ref, 1u32) match {
+        .vacant(v) => 2i32,
+        .occupied(o) => o.get_mut().*,
+    }
+}

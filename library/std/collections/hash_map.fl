@@ -796,7 +796,7 @@ where
     pub fn get_mut(*self, key: *K) -> &self.buffer() ?*V = self.get_ptr(key);
 
     {- Lookup or prepare insertion via the SwissTable `Entry` API. -}
-    pub fn entry(*self, key: K) -> &self.buffer() &key Entry<K, V, .S = S, .A = A, .allocator = alloc> {
+    pub fn entry(*self, key: K) -> &self &self.buffer() &key Entry<K, V, .S = S, .A = A, .allocator = alloc> {
         var incoming = key;
         let target_hash = self.hash_key(incoming.ref);
         self.find_slot(incoming.ref, target_hash) match {
