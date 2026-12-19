@@ -1,7 +1,7 @@
 # Issue 0191: `Box.leak(self)` and `Box.into_raw(self)` Return Bare `*T` Without `&alloc` Reachability, Enabling 100%-Safe Stack & Heap UAF with Local Allocators
 
 - **Severity**: Sev-0 (Critical Memory-Safety Unsoundness in `std.mem.Box`: 100%-safe functions using a local `ArenaAllocator` / `FixedBufferAllocator` / `ScratchAllocator` return dangling `*T` pointers that dereference freed heap/stack memory)
-- **Status**: Open (verified on `sound/fixes@caae69a5`, `luna-s1-wave17`)
+- **Status**: Resolved on branch `swarm/fix-verify` (`codec::ReachabilityEdge::from_guarantee` decodes `SignatureGuarantee::ReachEnv(u32)` to `ReachSourceKind::EnvParam`, completing end-to-end `&alloc *T` enforcement on `Box.leak` and `Box.into_raw` alongside `fcu`/`fcu_elab` (`f67129ce`) and `library/std/mem/boxed.fl` (`dbfb9fb3`)).
 - **Affected Subsystem**:
   - `library/std/mem/boxed.fl:82-86` (`pub fn into_raw(self) -> *T`)
   - `library/std/mem/boxed.fl:100-102` (`pub fn leak(self) -> *T`)

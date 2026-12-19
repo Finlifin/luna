@@ -3982,6 +3982,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     ) {
         if let Some(loc) = scrutinee_local
             && scrutinee_ty != TermId::ANY_TYPE
+            && !(self.pat_is_observe_view(pat) && !type_is_enum(self.pt.fcu, scrutinee_ty))
             && !crate::affine_cleanup::is_copy_with_proven_rigids(
                 self.pt,
                 scrutinee_ty,
@@ -4020,6 +4021,19 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    fn pat_is_observe_view(&self, pat: PatId) -> bool {
+        if pat.is_none() || pat.index() >= self.body.patterns.len() {
+            return false;
+        }
+        match self.body.pat_view(pat) {
+            PatView::Observe { .. } => true,
+            PatView::Guard { pattern: inner, .. }
+            | PatView::Then { first: inner, .. }
+            | PatView::Remap { pattern: inner, .. } => self.pat_is_observe_view(inner),
+            _ => false,
+        }
+    }
+
     fn collect_pattern_binding_locals(&self, pat: PatId, out: &mut SmallVec<[LocalIdx; 4]>) {
         if pat.is_none() || pat.index() >= self.body.patterns.len() {
             return;
@@ -4033,10 +4047,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     self.collect_pattern_binding_locals(inner, out);
                 }
             }
-            PatView::Observe { local, inner } => {
-                if !out.contains(&local) {
-                    out.push(local);
-                }
+            PatView::Observe { inner, .. } => {
+                // `PatView::Observe` is a non-owning view observer (e.g. `ListPatternView`
+                // `[_, _]`), not a bitwise-copied `PatView::Binding`. Recurse into `inner`
+                // without protecting the synthetic observer local.
                 if inner.is_some() {
                     self.collect_pattern_binding_locals(inner, out);
                 }
@@ -12464,10 +12478,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             semantic_pool::TermData::RuntimeGlobal(gid) => {
                                 resolved_from_term = true;
                                 match self.pt.fcu.runtime_origins.origin(gid) {
-                                    Some(
-                                        fcu::GlobalRuntimeOrigin::DefaultAllocator
-                                        | fcu::GlobalRuntimeOrigin::ConstAddr { .. },
-                                    ) => {
+                                    Some(fcu::GlobalRuntimeOrigin::DefaultAllocator) => {
+                                        // Default global heap allocator is immortal mutable
+                                        // storage (not read-only `constant_node`), so leaked
+                                        // allocations may escape and remain writable.
+                                    }
+                                    Some(fcu::GlobalRuntimeOrigin::ConstAddr { .. }) => {
                                         insert_dep(
                                             &mut resolved_deps,
                                             ViewDep {

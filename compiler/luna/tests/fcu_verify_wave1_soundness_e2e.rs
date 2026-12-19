@@ -647,7 +647,7 @@ fn smash_enum_via_std_once() -> u64 {
     let once = OnceLock<u64>.new();
     ep match {
         Slot.ptr(p) => {
-            let _ = once.get_or_init(|| -> u64 {
+            let _ = once.get_or_init_copy(|| -> u64 {
                 ep.* = Slot.num(0x4141414141414141usize);
                 0u64
             });

@@ -1009,14 +1009,14 @@ impl Bailer for B {
     fn go(*self) -> #bail i32 { bail()# }
 }
 
-fn body_dyn_bail(d: dyn Bailer) -> #bail i32 {
+fn body_dyn_bail(d: *dyn Bailer) -> #bail i32 {
     let tok = LinToken { id: 3 };
     let _ = d.go();
     consume_lin(tok)
 }
 fn main() -> i32 {
     var b = B {};
-    let d: dyn Bailer = b.ref.dyn(Bailer);
+    let d: *dyn Bailer = b.ref.dyn(Bailer);
     body_dyn_bail(d)# { bail(k) => { let _ = k; 30 } }
 }
 "#;
@@ -1120,5 +1120,75 @@ fn main() -> i32 {
     assert_eq!(
         rc, 0,
         "Issue 0185: `o != null` must preserve `o` for occurrence narrowing and scope-exit drop (got rc={rc})"
+    );
+}
+
+#[test]
+fn issue_0191_box_leak_and_into_raw_enforce_local_allocator_reachability() {
+    let dir = fresh_temp_dir("issue-0191");
+
+    // Negative 1: `Box.leak()` backed by local `ArenaAllocator` escaping function -> E7306.
+    let bad_arena_leak = r#"
+use std.prelude.*;
+use std.mem.{AllocErr, ArenaAllocator, Box};
+
+fn escape_arena_leak() -> !AllocErr *i32 {
+    var arena = ArenaAllocator.new();
+    let b = Box<i32, .A = ArenaAllocator, .allocator = arena.ref>.new(12345)!;
+    b.leak()
+}
+
+fn main() -> i32 {
+    let _ = escape_arena_leak();
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_arena_leak", bad_arena_leak);
+    assert!(
+        errs > 0 && diags.contains("E7306"),
+        "Issue 0191: Box.leak() on local ArenaAllocator must fail E7306, got errs={errs}:\n{diags}"
+    );
+
+    // Negative 2: `Box.into_raw()` backed by local `ArenaAllocator` escaping function -> E7306.
+    let bad_arena_into_raw = r#"
+use std.prelude.*;
+use std.mem.{AllocErr, ArenaAllocator, Box};
+
+fn escape_arena_into_raw() -> !AllocErr *i32 {
+    var arena = ArenaAllocator.new();
+    let b = Box<i32, .A = ArenaAllocator, .allocator = arena.ref>.new(12345)!;
+    b.into_raw()
+}
+
+fn main() -> i32 {
+    let _ = escape_arena_into_raw();
+    0
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_arena_into_raw", bad_arena_into_raw);
+    assert!(
+        errs > 0 && diags.contains("E7306"),
+        "Issue 0191: Box.into_raw() on local ArenaAllocator must fail E7306, got errs={errs}:\n{diags}"
+    );
+
+    // Positive: `Box.leak()` on `DefaultAllocator` escapes AND remains writable (`p.* = 99`).
+    let good_default_leak_write = r#"
+use std.prelude.*;
+use std.mem.Box;
+
+fn leak_global_box() -> *i32 {
+    Box<i32>.new(42).leak()
+}
+
+fn main() -> i32 {
+    let p = leak_global_box();
+    p.* = 99;
+    p.*
+}
+"#;
+    let (errs, diags) = check_case(&dir, "good_default_leak_write", good_default_leak_write);
+    assert_eq!(
+        errs, 0,
+        "Issue 0191 positive: DefaultAllocator Box.leak() must escape and stay writable, got:\n{diags}"
     );
 }
