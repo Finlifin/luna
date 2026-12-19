@@ -408,6 +408,17 @@ struct LoopFrame {
     continue_states: Vec<FlowState>,
 }
 
+#[derive(Clone, Debug)]
+struct ClosureCaptureFrame {
+    /// Non-Copy captures belonging to this closure frame.
+    non_copy_captures: SmallVec<[LocalIdx; 4]>,
+    /// Set whenever any capture in `non_copy_captures` is moved (whole or partial) on any
+    /// reachable execution path inside the closure body, including diverging branches.
+    moved_any_capture: bool,
+    /// Callable captures invoked on any reachable path inside the closure body.
+    invoked_captures: SmallVec<[LocalIdx; 4]>,
+}
+
 /// Evaluates an expression and returns an optional `BorrowTarget` if the expression directly
 /// evaluates to a borrow (`AddressOf`) or copies a pointer local that holds an active borrow.
 struct AffineChecker<'a, 'fcu> {
@@ -449,6 +460,11 @@ struct AffineChecker<'a, 'fcu> {
     )>,
     /// Nesting depth of `ExprView::UnsafeScope` (Issue 0040 Defect A).
     unsafe_depth: u32,
+    /// When `true`, suppress diagnostics, cleanup site emission, and drop-root recording
+    /// while probing whether a closure body moves any non-Copy capture on any reachable path.
+    probe_mode: bool,
+    /// Stack of active closure frames tracking capture moves and invocations across all paths.
+    closure_capture_frames: Vec<ClosureCaptureFrame>,
     last_expr_is_oneshot_closure: bool,
     last_expr_is_proven_repeatable: bool,
     last_expr_is_linear_closure: bool,
@@ -468,6 +484,22 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         format!("local #{}", local.0)
     }
 
+    fn note_local_moved(&mut self, local: LocalIdx) {
+        for frame in &mut self.closure_capture_frames {
+            if frame.non_copy_captures.contains(&local) {
+                frame.moved_any_capture = true;
+            }
+        }
+    }
+
+    fn note_callable_invoked(&mut self, local: LocalIdx) {
+        for frame in &mut self.closure_capture_frames {
+            if !frame.invoked_captures.contains(&local) {
+                frame.invoked_captures.push(local);
+            }
+        }
+    }
+
     fn emit_move_error(
         &mut self,
         expr: ExprId,
@@ -476,6 +508,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         message: impl Into<String>,
         secondary_label: impl Into<String>,
     ) -> DiagId {
+        if self.probe_mode {
+            return DiagId(u32::MAX - 1);
+        }
         let span = self.expr_span(expr);
         let id = if self.oracle.suppress_diagnostics() {
             DiagId(u32::MAX - 1)
@@ -505,6 +540,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
     }
 
     fn emit_error(&mut self, expr: ExprId, code: u32, message: impl Into<String>) -> DiagId {
+        if self.probe_mode {
+            return DiagId(u32::MAX - 1);
+        }
         let span = self.expr_span(expr);
         let id = if self.oracle.suppress_diagnostics() {
             DiagId(u32::MAX - 1)
@@ -581,6 +619,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
     }
 
     fn record_drop_root(&mut self, ty: TermId) {
+        if self.probe_mode {
+            return;
+        }
         self.full_roots.insert(ty);
         if !self.drop_glue_roots.contains(&ty) {
             self.drop_glue_roots.push(ty);
@@ -605,6 +646,9 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         local: LocalIdx,
         ty: TermId,
     ) {
+        if self.probe_mode {
+            return;
+        }
         self.cleanup_sites.push(CleanupSite {
             expr_id: expr_id.0,
             action,
@@ -1745,6 +1789,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         && matches!(track.state, InitState::Live)
                     {
                         track.state = InitState::Moved { move_expr: value };
+                        self.note_local_moved(scrut_local);
                     }
                     self.last_expr_is_owned_dyn = false;
                     let arm_borrow = self.check_expr(&mut arm_state, arm.body);
@@ -2276,8 +2321,10 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             }
                             if track.is_oneshot_closure && matches!(track.state, InitState::Live) {
                                 track.state = InitState::Moved { move_expr: expr };
+                                self.note_local_moved(local);
                             }
                         }
+                        self.note_callable_invoked(local);
                     }
                 } else if let Some(bt) = self.check_expr(state, callee) {
                     state.release_borrow_target(bt);
@@ -2446,8 +2493,10 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             }
                             if track.is_oneshot_closure && matches!(track.state, InitState::Live) {
                                 track.state = InitState::Moved { move_expr: expr };
+                                self.note_local_moved(local);
                             }
                         }
+                        self.note_callable_invoked(local);
                     }
                 } else if let Some(bt) = self.check_expr(state, callee) {
                     state.release_borrow_target(bt);
@@ -3153,6 +3202,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                         }
                         arm_state.push_scope();
                         let scope_before = arm_state.scopes.last().map_or(0, |f| f.locals.len());
+                        self.check_handler_arm_pattern(arm.pattern, h.signature.core, expr);
                         self.bind_pattern(&mut arm_state, arm.pattern, expr);
                         let k_local_opt = if h.abi == body_ir::EffectAbi::Capturing {
                             arm_state.scopes.last().and_then(|f| {
@@ -3282,51 +3332,109 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 for cap in captures.iter() {
                     self.check_expr(state, cap.initializer);
                 }
-                // Verify closure body in a nested frame where params & captures are live.
-                // Clear outer function scopes so `return` inside the closure only drops
-                // locals belonging to the closure's own frame, never outer locals.
-                let mut closure_state = state.clone();
-                closure_state.scopes.clear();
-                closure_state.diverged = false;
-                closure_state.push_scope();
-                for p in parameters.iter() {
-                    closure_state.declare_in_scope(p);
-                    if let Some(t) = closure_state.locals.get_mut(p.index()) {
-                        t.state = InitState::Live;
-                        t.init_expr = Some(expr);
-                    }
-                }
-                for cap in captures.iter() {
-                    if let Some(t) = closure_state.locals.get_mut(cap.binding.index()) {
-                        t.state = InitState::Live;
-                        t.init_expr = Some(expr);
-                    }
-                }
-                self.effect_handler_min_scope_depth.push(0);
-                self.check_expr(&mut closure_state, body);
-                self.effect_handler_min_scope_depth.pop();
                 let captures_linear = captures.iter().any(|cap| {
                     let cidx = cap.binding.index();
                     self.local_is_linear.get(cidx).copied().unwrap_or(false)
                         || state.locals.get(cidx).is_some_and(|t| t.is_linear_closure)
                 });
-                let consumes_affine_capture = captures_linear
-                    || captures.iter().any(|cap| {
+                let non_copy_captures: SmallVec<[LocalIdx; 4]> = captures
+                    .iter()
+                    .filter_map(|cap| {
                         let cidx = cap.binding.index();
                         let is_copy = self.local_is_copy.get(cidx).copied().unwrap_or(false);
-                        !is_copy
-                            && closure_state
-                                .locals
-                                .get(cidx)
-                                .is_some_and(|t| !matches!(t.state, InitState::Live))
-                    });
-                if consumes_affine_capture {
-                    // One-shot closure owns its captures during the single invocation: drop any
-                    // remaining unmoved/conditionally-moved captures on body exit, and mark the
-                    // closure expression so codegen nulls slot 0 (`fn_ptr`) before running the body.
-                    for cap in captures.iter() {
-                        closure_state.declare_in_scope(cap.binding);
+                        (!is_copy).then_some(cap.binding)
+                    })
+                    .collect();
+
+                let make_closure_state = |declare_captures_in_scope: bool| -> FlowState {
+                    let mut cs = state.clone();
+                    cs.scopes.clear();
+                    cs.diverged = false;
+                    cs.push_scope();
+                    if declare_captures_in_scope {
+                        for cap in captures.iter() {
+                            cs.declare_in_scope(cap.binding);
+                        }
                     }
+                    for p in parameters.iter() {
+                        cs.declare_in_scope(p);
+                        if let Some(t) = cs.locals.get_mut(p.index()) {
+                            t.state = InitState::Live;
+                            t.init_expr = Some(expr);
+                        }
+                    }
+                    for cap in captures.iter() {
+                        if let Some(t) = cs.locals.get_mut(cap.binding.index()) {
+                            t.state = InitState::Live;
+                            t.init_expr = Some(expr);
+                        }
+                    }
+                    cs
+                };
+
+                // Determine whether this closure consumes any non-Copy capture on ANY reachable
+                // path (including diverging `return` branches) BEFORE running the real body check,
+                // so one-shot closures declare `cap.binding` in `scopes[0]` before early returns
+                // are checked and dropped (Issues 0280 & 0281).
+                let consumes_affine_capture = if captures_linear {
+                    true
+                } else if non_copy_captures.is_empty() {
+                    false
+                } else {
+                    let prev_probe = self.probe_mode;
+                    let prev_param_disps = self.param_dispositions.clone();
+                    let prev_param_multi = self.param_callable_multi.clone();
+                    let prev_implicit_drop = self.has_implicit_drop;
+                    let prev_unwind_drop = self.has_drop_across_unwind_point;
+                    let prev_oneshot = self.last_expr_is_oneshot_closure;
+                    let prev_repeatable = self.last_expr_is_proven_repeatable;
+                    let prev_linear = self.last_expr_is_linear_closure;
+                    let prev_owned_dyn = self.last_expr_is_owned_dyn;
+                    self.probe_mode = true;
+                    let mut probe_state = make_closure_state(false);
+                    self.closure_capture_frames.push(ClosureCaptureFrame {
+                        non_copy_captures: non_copy_captures.clone(),
+                        moved_any_capture: false,
+                        invoked_captures: SmallVec::new(),
+                    });
+                    self.effect_handler_min_scope_depth.push(0);
+                    self.check_expr(&mut probe_state, body);
+                    self.effect_handler_min_scope_depth.pop();
+                    let probe_frame = self.closure_capture_frames.pop();
+                    self.probe_mode = prev_probe;
+                    self.param_dispositions = prev_param_disps;
+                    self.param_callable_multi = prev_param_multi;
+                    self.has_implicit_drop = prev_implicit_drop;
+                    self.has_drop_across_unwind_point = prev_unwind_drop;
+                    self.last_expr_is_oneshot_closure = prev_oneshot;
+                    self.last_expr_is_proven_repeatable = prev_repeatable;
+                    self.last_expr_is_linear_closure = prev_linear;
+                    self.last_expr_is_owned_dyn = prev_owned_dyn;
+                    probe_frame.is_some_and(|f| f.moved_any_capture)
+                        || non_copy_captures.iter().any(|&cap_loc| {
+                            probe_state
+                                .locals
+                                .get(cap_loc.index())
+                                .is_some_and(|t| !matches!(t.state, InitState::Live))
+                        })
+                };
+
+                // Verify closure body in a nested frame where params & captures are live.
+                // Clear outer function scopes so `return` inside the closure only drops
+                // locals belonging to the closure's own frame, never outer locals.
+                let mut closure_state = make_closure_state(consumes_affine_capture);
+                self.closure_capture_frames.push(ClosureCaptureFrame {
+                    non_copy_captures,
+                    moved_any_capture: false,
+                    invoked_captures: SmallVec::new(),
+                });
+                self.effect_handler_min_scope_depth.push(0);
+                self.check_expr(&mut closure_state, body);
+                self.effect_handler_min_scope_depth.pop();
+                let real_frame = self.closure_capture_frames.pop();
+                if consumes_affine_capture {
+                    // One-shot closure owns its captures during the single invocation: mark the
+                    // closure expression so codegen nulls slot 0 (`fn_ptr`) before running the body.
                     self.emit_cleanup_site(
                         expr,
                         CleanupAction::ConsumeClosureEnv,
@@ -3361,12 +3469,14 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                             .locals
                             .get(cidx)
                             .is_some_and(|t| t.is_proven_repeatable_closure);
-                        cap_is_closure
-                            && !cap_proven
-                            && closure_state
-                                .locals
-                                .get(cidx)
-                                .is_some_and(|t| t.callable_invocations > 0)
+                        let invoked = closure_state
+                            .locals
+                            .get(cidx)
+                            .is_some_and(|t| t.callable_invocations > 0)
+                            || real_frame
+                                .as_ref()
+                                .is_some_and(|f| f.invoked_captures.contains(&cap.binding));
+                        cap_is_closure && !cap_proven && invoked
                     });
                     if !invokes_unproven_callable_cap {
                         self.last_expr_is_proven_repeatable = true;
@@ -3701,6 +3811,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
 
         state.locals[idx].state = InitState::Moved { move_expr: expr };
         state.locals[idx].clear_pending_moves();
+        self.note_local_moved(local);
         self.record_param_use(local, AffineParamDisposition::Move);
 
         if needs_drop
@@ -4317,6 +4428,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                     maybe_moved_fields: SmallVec::new(),
                     first_move: expr,
                 };
+                self.note_local_moved(local);
             }
             InitState::PartialMoved {
                 moved_fields,
@@ -4327,6 +4439,7 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
                 if !moved_fields.contains(&field_index) {
                     moved_fields.push(field_index);
                 }
+                self.note_local_moved(local);
             }
             _ => {}
         }
@@ -5771,6 +5884,56 @@ impl<'a, 'fcu> AffineChecker<'a, 'fcu> {
         }
     }
 
+    fn check_handler_arm_pattern(
+        &mut self,
+        pat: PatId,
+        op_sig: TermId,
+        site_expr: ExprId,
+    ) {
+        if pat.is_none() || pat.index() >= self.body.patterns.len() {
+            return;
+        }
+        let (op_param_tys, _, _, _, _) =
+            crate::provider::inspect_fn_signature(self.pt.fcu, op_sig);
+        if op_param_tys.is_empty() {
+            return;
+        }
+        if op_param_tys.len() == 1 {
+            let pty = op_param_tys[0];
+            self.check_pattern_wild_discards_linear(pat, pty, site_expr);
+            self.check_nested_custom_drop_pattern(pat, pty, site_expr, false);
+            if !self.pat_binds_non_copy(pat) && self.provider.needs_drop_type(self.pt, pty) {
+                self.has_implicit_drop = true;
+                self.record_drop_root(pty);
+            }
+            return;
+        }
+        match self.body.pat_view(pat) {
+            PatView::Tuple(sub_pats) => {
+                let pats: SmallVec<[PatId; 8]> = sub_pats.iter().collect();
+                for (sp, &pty) in pats.into_iter().zip(op_param_tys.iter()) {
+                    self.check_pattern_wild_discards_linear(sp, pty, site_expr);
+                    self.check_nested_custom_drop_pattern(sp, pty, site_expr, false);
+                    if !self.pat_binds_non_copy(sp) && self.provider.needs_drop_type(self.pt, pty)
+                    {
+                        self.has_implicit_drop = true;
+                        self.record_drop_root(pty);
+                    }
+                }
+            }
+            PatView::Wild => {
+                for &pty in &op_param_tys {
+                    self.check_pattern_wild_discards_linear(pat, pty, site_expr);
+                    if self.provider.needs_drop_type(self.pt, pty) {
+                        self.has_implicit_drop = true;
+                        self.record_drop_root(pty);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn check_pattern_wild_discards_linear(
         &mut self,
         pat: PatId,
@@ -6122,6 +6285,8 @@ pub fn verify_affine_and_cleanup(
         entry_linear_dp_ops,
         active_dp_handler_frames: Vec::new(),
         unsafe_depth: 0,
+        probe_mode: false,
+        closure_capture_frames: Vec::new(),
         last_expr_is_oneshot_closure: false,
         last_expr_is_proven_repeatable: false,
         last_expr_is_linear_closure: false,
@@ -6871,72 +7036,85 @@ fn collect_copy_rigids_from_precondition(
     provider: &dyn VerifyBodyProvider,
     out: &mut SmallVec<[TermId; 4]>,
 ) {
-    // Flatten `a or b or c` disjunctions; if EVERY disjunct is `Rigid(R) == CopyTy` for the
-    // SAME rigid `R`, then `R` is guaranteed `Copy` along every valid execution path!
-    let mut disjuncts: SmallVec<[ExprId; 8]> = SmallVec::new();
-    let mut stack: SmallVec<[ExprId; 8]> = SmallVec::new();
-    stack.push(expr);
-    while let Some(cur) = stack.pop() {
-        if cur.is_none() || cur.index() >= body.node_count() {
-            continue;
-        }
-        match body.expr_view(cur) {
-            ExprView::Or(l, r) => {
-                stack.push(r);
-                stack.push(l);
-            }
-            ExprView::And(l, r) => {
-                collect_copy_rigids_from_precondition(pt, body, l, provider, out);
-                collect_copy_rigids_from_precondition(pt, body, r, provider, out);
-                return;
-            }
-            _ => disjuncts.push(cur),
-        }
-    }
-    if disjuncts.is_empty() {
-        return;
-    }
-    let mut target_rigid: Option<TermId> = None;
-    for d in disjuncts {
-        let pair = match body.expr_view(d) {
-            ExprView::TypeEqual(l, r) | ExprView::ScalarEq(l, r) | ExprView::TemplateEq(l, r) => {
-                Some((l, r))
-            }
-            ExprView::IntBinary {
-                op: body_ir::IntegerOp::Equal,
-                left,
-                right,
-            } => Some((left, right)),
-            _ => None,
-        };
-        let Some((l, r)) = pair else {
-            return;
-        };
-        let (lt, rt) = match (body.expr_view(l), body.expr_view(r)) {
-            (ExprView::TypeValue(a), ExprView::TypeValue(b)) => (a.core, b.core),
-            _ => return,
-        };
-        let (rigid, concrete) =
-            if matches!(pt.fcu.pool.view(lt), semantic_pool::TermData::Rigid { .. }) {
-                (lt, rt)
-            } else if matches!(pt.fcu.pool.view(rt), semantic_pool::TermData::Rigid { .. }) {
-                (rt, lt)
-            } else {
-                return;
-            };
-        if !provider.is_copy_type(pt, concrete) {
-            return;
-        }
-        match target_rigid {
-            None => target_rigid = Some(rigid),
-            Some(prev) if prev == rigid => {}
-            Some(_) => return,
-        }
-    }
-    if let Some(r) = target_rigid {
+    for r in collect_copy_rigids_from_precondition_inner(pt, body, expr, provider, 0) {
         if !out.contains(&r) {
             out.push(r);
         }
+    }
+}
+
+fn collect_copy_rigids_from_precondition_inner(
+    pt: &mut PerThread<'_>,
+    body: BodyIrRef<'_>,
+    expr: ExprId,
+    provider: &dyn VerifyBodyProvider,
+    depth: u32,
+) -> SmallVec<[TermId; 4]> {
+    if depth > 64 || expr.is_none() || expr.index() >= body.node_count() {
+        return SmallVec::new();
+    }
+    match body.expr_view(expr) {
+        // Conjunction: `l and r` proves every rigid proven by `l` OR proven by `r` (union).
+        ExprView::And(l, r) => {
+            let mut res =
+                collect_copy_rigids_from_precondition_inner(pt, body, l, provider, depth + 1);
+            for t in collect_copy_rigids_from_precondition_inner(pt, body, r, provider, depth + 1) {
+                if !res.contains(&t) {
+                    res.push(t);
+                }
+            }
+            res
+        }
+        // Disjunction: `l or r` proves a rigid `R` ONLY when BOTH branches prove `R` (intersection).
+        ExprView::Or(l, r) => {
+            let left =
+                collect_copy_rigids_from_precondition_inner(pt, body, l, provider, depth + 1);
+            if left.is_empty() {
+                return left;
+            }
+            let right =
+                collect_copy_rigids_from_precondition_inner(pt, body, r, provider, depth + 1);
+            left.into_iter().filter(|t| right.contains(t)).collect()
+        }
+        ExprView::Block { statements, result } if statements.is_empty() => {
+            collect_copy_rigids_from_precondition_inner(pt, body, result, provider, depth + 1)
+        }
+        ExprView::TypeEqual(l, r)
+        | ExprView::ScalarEq(l, r)
+        | ExprView::TemplateEq(l, r)
+        | ExprView::IntBinary {
+            op: body_ir::IntegerOp::Equal,
+            left: l,
+            right: r,
+        } => {
+            if l.is_none()
+                || l.index() >= body.node_count()
+                || r.is_none()
+                || r.index() >= body.node_count()
+            {
+                return SmallVec::new();
+            }
+            let (lt, rt) = match (body.expr_view(l), body.expr_view(r)) {
+                (ExprView::TypeValue(a), ExprView::TypeValue(b)) => (a.core, b.core),
+                _ => return SmallVec::new(),
+            };
+            let (rigid, concrete) =
+                if matches!(pt.fcu.pool.view(lt), semantic_pool::TermData::Rigid { .. }) {
+                    (lt, rt)
+                } else if matches!(pt.fcu.pool.view(rt), semantic_pool::TermData::Rigid { .. }) {
+                    (rt, lt)
+                } else {
+                    return SmallVec::new();
+                };
+            if provider.is_copy_type(pt, concrete) {
+                let mut res = SmallVec::new();
+                res.push(rigid);
+                res
+            } else {
+                SmallVec::new()
+            }
+        }
+        _ => SmallVec::new(),
     }
 }
 

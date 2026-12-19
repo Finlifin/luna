@@ -1,7 +1,7 @@
 # Issue 0280: `affine_cleanup` `ExprView::Closure` Omits Diverging-Branch Moves from `consumes_affine_capture` — Safe Triple-Drop and `Vec` Heap Double-Free
 
 - **Severity**: Sev-0 (100%-safe multi-call use-after-move, triple-drop of `Track`, and triple-free / heap UAF of `Vec<u64>` at both `-O0` and `-O2`)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved on `swarm/fix-verify` (`fcu_verify/src/affine_cleanup.rs`: closure capture-move frame tracks diverging-branch moves before one-shot classification)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/affine_cleanup.rs:3087-3096` (`ExprView::Closure` checks only `closure_state.locals[cidx].state` at normal fallthrough exit to decide `consumes_affine_capture`, ignoring moves on diverging `return` branches)
 
