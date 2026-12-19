@@ -503,3 +503,113 @@ pub fn main() -> i32 {
         .expect("spawn 16MB stack thread");
     handle.join().expect("issue_0202 test thread panicked");
 }
+
+#[test]
+fn issue_0185_temp_drop_operand_in_null_comparison_drops_before_branch() {
+    let src = r#"
+static DROPS: i32 = 0i32;
+
+struct Track { id: i32 }
+impl Drop for Track {
+    fn drop(*self) {
+        unsafe { DROPS = DROPS + 1i32; }
+    }
+}
+
+^attrs.compilation.inline_never
+fn make_track_opt(id: i32) -> ?Track {
+    Track { id }
+}
+
+pub fn main() -> i32 {
+    var observed_in_branch = -1i32;
+    if make_track_opt(1i32) == null {
+        return 99i32;
+    } else {
+        observed_in_branch = unsafe { DROPS };
+    }
+    if make_track_opt(2i32) != null {
+        let mid = unsafe { DROPS };
+        if observed_in_branch == 1i32 and mid == 2i32 {
+            return 42i32;
+        }
+        return mid;
+    }
+    3i32
+}
+"#;
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let out = build_and_run("issue_0185_temp_cmp", src, opt);
+        assert_eq!(
+            out.status.code(),
+            Some(42),
+            "issue_0185 temp comparison drop failed at {opt:?}: status={} stderr={}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+#[test]
+fn issue_0218_construct_struct_rejects_arity_and_field_type_mismatches() {
+    let src_transmute = r#"
+struct PtrU64 { p: *u64 }
+
+pub fn main() -> i32 {
+    var tiny: u8 = 0x5Au8;
+    let confused: PtrU64 = meta.structs.construct_struct(PtrU64, (tiny.ref,));
+    let _ = confused;
+    0i32
+}
+"#;
+    let case1 = TempCase::new("issue_0218_transmute");
+    let entry1 = case1.write("main.fl", src_transmute);
+    let exe1 = case1.root.join("prog");
+    let res1 = build_path_fcu(
+        &entry1,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        &exe1,
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O0,
+            lto_mode: LtoMode::None,
+            jobs: 2,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        },
+    );
+    assert!(
+        res1.is_err(),
+        "construct_struct must reject *u8 -> *u64 field type mismatch"
+    );
+
+    let src_arity = r#"
+struct PtrU64 { p: *u64 }
+
+pub fn main() -> i32 {
+    let uninit: PtrU64 = meta.structs.construct_struct(PtrU64, ());
+    let _ = uninit;
+    0i32
+}
+"#;
+    let case2 = TempCase::new("issue_0218_arity");
+    let entry2 = case2.write("main.fl", src_arity);
+    let exe2 = case2.root.join("prog");
+    let res2 = build_path_fcu(
+        &entry2,
+        &sysroot_dir(),
+        shared_cache_dir(),
+        &exe2,
+        FcuBuildOptions {
+            opt_level: OptimizationLevel::O0,
+            lto_mode: LtoMode::None,
+            jobs: 2,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        },
+    );
+    assert!(
+        res2.is_err(),
+        "construct_struct must reject wrong field arity ()"
+    );
+}
