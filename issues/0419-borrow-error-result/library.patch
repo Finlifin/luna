@@ -1,0 +1,45 @@
+--- a/library/builtin/protocols/native_resources.fl
++++ b/library/builtin/protocols/native_resources.fl
+@@ -1,3 +1,2 @@
+-use mem.raw;
+ use primitives.{Type, bf16, f16}
+ use resources.{Clone, Copy}
+@@ -22,7 +21,6 @@
+
+ {-
+-    Borrow the optional payload in place. A clone may retain a view
++    Borrow the active payload in place. A clone may retain a view
+     described by its implementation, so it must see the original storage.
+-    Error results currently move out and restore the active alternative.
+ -}
+ impl Clone for ?T where T :- Clone {
+@@ -51,23 +49,14 @@
+ {
+     spec fn clone_view(*self) -> MemoryView {
+-        self.* match {
+-            value! => T.as(Clone).clone_view(value.ref),
+-            error err => E.as(Clone).clone_view(err.ref),
++        self match {
++            value! => T.as(Clone).clone_view(value),
++            error err => E.as(Clone).clone_view(err),
+         }
+     }
+
+     fn clone(*self) -> Self {
+-        let current = unsafe { raw.read(self) }
+-        current match {
+-            value! => {
+-                let cloned = T.as(Clone).clone(value.ref);
+-                unsafe { raw.write(self, value) }
+-                cloned
+-            },
+-            error failure => {
+-                let cloned = E.as(Clone).clone(failure.ref);
+-                unsafe { raw.write(self, error failure) }
+-                error cloned
+-            },
++        self match {
++            value! => T.as(Clone).clone(value),
++            error failure => error E.as(Clone).clone(failure),
+         }
+     }
