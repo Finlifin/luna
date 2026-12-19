@@ -154,7 +154,7 @@ impl Iterator for Mask<N> where N: usize {
     inline fn iterate(self) -> #emit_item<usize> void {
         var rem = self.bits;
         while rem != 0u64 {
-            emit_item(ctz64_usize(rem));
+            emit_item(ctz64_usize(rem))#;
             rem = blsr64_fast(rem);
         }
     }
