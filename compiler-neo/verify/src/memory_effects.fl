@@ -29,7 +29,6 @@ pub struct MemoryEffects {
 
 struct Analysis {
     drop_calls: ?*drop_effects.DropCalls = null,
-    frontier: ?ExprId = null,
 
     impl use @memory_flow.origins;
 
@@ -177,6 +176,40 @@ fn direct_receiver(body: *BodyIr<>, pointer: ExprId) -> bool {
         }
     }
     false
+}
+
+-- Loads, scalar arithmetic and control flow do not invalidate the
+-- entry snapshot. Calls are checked against their separate declaration
+-- contracts in invoke. Everything else is conservative.
+fn preserves_entry(body: *BodyIr<>, id: ExprId) -> bool {
+    let view = BodyExprView<.body = body> { id: id }
+    view match {
+        .constant(_)
+        or .local_read(_)
+        or .local_write(.bind { ... })
+        or .local_write(.pattern { ... })
+        or .arithmetic(_)
+        or .control_flow(.branch { ... })
+        or .control_flow(.block { ... })
+        or .control_flow(.scope { ... })
+        or .memory(.field { op: .ptr_field, ... })
+        or .memory(.unary { op: .read_ptr, ... })
+        or .call(.function { ... })
+        or .call(.method { ... })
+        or .call(.simple { ... })
+        or .call(.general { ... })
+        or .call(.planned { ... }) => true,
+        _ => false,
+    }
+}
+
+fn read_only_contract(draft: *Draft) -> bool {
+    return false while not draft.declared_bound.* or draft.default_bound.*;
+    for i in 0usize..draft.facts.len() {
+        let action = draft.facts.get(i).unwrap().action;
+        return false while not (action matches .read or .separated or .sub_view or .returned or .empty);
+    }
+    true
 }
 
 impl Analysis {
@@ -829,7 +862,9 @@ impl Analysis {
             Draft { behavior: Behavior { purity: 0u8, stack: null }, default_bound: true }
         }
 
-        if self.frontier.* == id and d.declared_bound and not d.default_bound {
+        let at_entry = graph.entry_preserved.*;
+        graph.entry_preserved.* = at_entry and read_only_contract(d.ref);
+        if at_entry and d.declared_bound and not d.default_bound {
             if outcome_cases.forwarding(fc, body, site)! is branches? do {
                 var other = graph.copy();
                 let alternate = self.oracle.*.resolve(fc, body.owner.*, site.callee.unwrap())!;
@@ -1268,11 +1303,12 @@ fn run_region(
         bounds.ref.prepare(body, cfg, ctx.output.resources.obligations.as_slice(), .pool = fc.pool)!;
     }
 
-    ctx.frontier.* = bounds.frontier;
     let entry = region.entry.index();
     let budget = 64usize * count + 1024usize;
     var visits = 0usize;
-    table.incoming.set(entry, initial(ctx, region)!);
+    var start = initial(ctx, region)!;
+    start.entry_preserved = bounds.active;
+    table.incoming.set(entry, start);
 
     let _ = work.schedule(entry).unwrap();
     while work.pop() is i? do {
@@ -1282,10 +1318,12 @@ fn run_region(
 
         var state = table.take_state(i)!;
         bounds.ref.install(body, cfg, id, ctx.output.resources.obligations)!;
+        state.entry_preserved = state.entry_preserved and preserves_entry(body, id);
         ctx.step(state.ref, id, cfg)!;
 
         var cleanup = table.first.get(i).unwrap();
         while cleanup is j? do {
+            state.entry_preserved = false;
             let site = sites[j].*;
             cleanup = table.next.get(j).unwrap();
 

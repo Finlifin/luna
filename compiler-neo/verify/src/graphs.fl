@@ -255,6 +255,9 @@ impl Link {
 }
 
 struct DependencyGraph {
+    -- True only when every incoming path preserves the entry memory
+    -- snapshot used by conditional outcomes. Joins can only lose it.
+    entry_preserved: bool = false,
     edges: Vec<Link> = Vec<Link>.new(),
 }
 
@@ -262,7 +265,7 @@ impl DependencyGraph {
     fn copy(*self) -> Self {
         var edges = Vec<Link>.new();
         edges.extend_from_slice(self.edges.as_slice());
-        Self { edges: edges }
+        Self { edges: edges, entry_preserved: self.entry_preserved.* }
     }
 
     fn insert(*self, link: Link) -> bool {
@@ -301,7 +304,8 @@ impl DependencyGraph {
     }
 
     fn join(*self, incoming: *Self) -> bool {
-        var changed = false;
+        var changed = self.entry_preserved.* and not incoming.entry_preserved.*;
+        self.entry_preserved.* = self.entry_preserved.* and incoming.entry_preserved.*;
         for i in 0usize..incoming.edges.len() {
             changed = self.insert(incoming.edges.get(i).unwrap()) or changed;
         }

@@ -2307,3 +2307,26 @@ test borrowed_payload_read_crosses_the_byte_path_boundary {
     let good = assemble(head, "read(p)", tail);
     repair(7301u16, bad.as_str(), good.as_str());
 }
+
+test case_forwarding_requires_the_same_field_and_an_unchanged_entry_snapshot {
+    let first =
+        "struct Segment { used:usize, room:usize, } impl Segment { "
+        "spec fn size(*self) -> usize = self.used.*; "
+        "spec fn cap(*self) -> usize = self.room.*; "
+        "pub fn grow(*self, n:usize) where outcomes "
+        "case self.size() <= self.cap() and n <= self.cap() - self.size() => modify(self), "
+        "case else => modify(self) and system(), {} } "
+        "struct Pair { a:Segment, b:Segment, } impl Pair { "
+        "pub fn inspect(*self) -> usize where outcomes read(self), { self.a.used.* } "
+        "pub fn forward(*self,n:usize) where outcomes "
+        "case self.a.size() <= self.a.cap() and n <= self.a.cap() - self.a.size() => modify(self), "
+        "case else => modify(self) and system(), { return while n > self.inspect(); ";
+    let tail = "self.a.grow(n) } }";
+    let good = assemble(first, "", tail);
+    let sibling = assemble(first, "self.b.grow(n)", " } }");
+    let changed = assemble(first, "self.a.used.* = n; ", tail);
+    let joined = assemble(first, "if n < 4usize { self.a.used.* = n; } ", tail);
+    repair(7301u16, sibling.as_str(), good.as_str());
+    repair(7301u16, changed.as_str(), good.as_str());
+    repair(7301u16, joined.as_str(), good.as_str());
+}
