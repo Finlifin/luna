@@ -483,6 +483,19 @@ impl:calls Lower {
             },
 
             .handle { value, pre, before, post, after, handlers } => {
+                -- An empty specialized row has no discriminator. Keep
+                -- the single evaluation of the successful expression.
+                let input = self.visit(value)!;
+                let actual = self.out.*.ty_of(input).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                let pool = self.fc.*.pool;
+                if pool.tag_of(actual.term()) != .error_qualified {
+                    let original = self.body.*.ty_of(value).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                    let checked = self.resolve_type(original)!;
+                    return error IirVerifyErr.ErrorEffectAbiMismatch while not checked.abort_oom
+                        or actual != f.ty
+                        or self.out.*.env_of(input) != f.env;
+                    return input;
+                }
                 self.error_edges(f, p.ref, value)!;
                 p.word(1u32);
                 p.word(pat_word(pre));
@@ -492,11 +505,23 @@ impl:calls Lower {
                     p.push(self.visit(e)!);
                 }
 
-                p.word(handlers.len / 2u32);
+                let count = p.aux.len();
+                p.word(0u32);
+                var active = 0u32;
                 for i in 0usize..handlers.len_usize() / 2usize {
                     let pos = handlers.start_usize() + 2usize * i;
                     let raw = TermId.from_raw(self.read(pos)!).ok_or(IirVerifyErr.MalformedTypeRef)!;
-                    p.ty(self.specialize(TypeRef.pure_core(raw))!);
+                    let member = self.specialize(TypeRef.pure_core(raw))!;
+                    var present = false;
+                    for j in 2usize..pool.extra_slice(actual.term()).len_usize() {
+                        if pool.extra_word(actual.term(), j) == member.core.raw_u32() {
+                            present = true;
+                            break;
+                        }
+                    }
+                    continue while not present;
+                    active += 1u32;
+                    p.ty(member);
 
                     let offset = p.aux.len();
                     p.word(0u32);
@@ -506,6 +531,7 @@ impl:calls Lower {
                     }
                 }
 
+                p.aux.set(count, active);
                 if after is e? do {
                     p.push(self.visit(e)!);
                 }
