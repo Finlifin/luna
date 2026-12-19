@@ -2,6 +2,7 @@ use bindings.{str_byte as text_str_byte, str_byte_length as text_str_byte_length
 use mem.raw.{ptr_addr, raw_ptr, raw_read}
 use primitives.{MemoryView, Type, bool, char, str, u64, u8, usize}
 use protocols.memory.AsCell;
+use protocols.resources.repeatable;
 use text.iter.{
     BytesIter,
     CharIndicesIter,
@@ -61,9 +62,12 @@ pub trait TextBytes :- AsCell {
     fn trim_ascii(self) -> &self str;
     fn trim_ascii_start(self) -> &self str;
     fn trim_ascii_end(self) -> &self str;
-    fn trim_matches(self, pred: %c fn(char) -> bool) -> &self str where c: Type.vars.Closure;
-    fn trim_start_matches(self, pred: %c fn(char) -> bool) -> &self str where c: Type.vars.Closure;
-    fn trim_end_matches(self, pred: %c fn(char) -> bool) -> &self str where c: Type.vars.Closure;
+    fn trim_matches(self, pred: %c fn(char) -> bool) -> &self str
+    where c: Type.vars.Closure, requires repeatable(pred);
+    fn trim_start_matches(self, pred: %c fn(char) -> bool) -> &self str
+    where c: Type.vars.Closure, requires repeatable(pred);
+    fn trim_end_matches(self, pred: %c fn(char) -> bool) -> &self str
+    where c: Type.vars.Closure, requires repeatable(pred);
     pure fn bytes(self) -> &self BytesIter;
     pure fn chars(self) -> &self CharsIter;
     pure fn char_indices(self) -> &self CharIndicesIter;
@@ -448,7 +452,9 @@ impl TextBytes for str {
         self.trim_ascii_start().trim_ascii_end()
     }
 
-    fn trim_start_matches(self, pred: %c fn(char) -> bool) -> str where c: Type.vars.Closure {
+    fn trim_start_matches(self, pred: %c fn(char) -> bool) -> str
+    where c: Type.vars.Closure, requires repeatable(pred)
+    {
         let len = text_str_byte_length(self);
         var cur: u64 = 0;
         while cur < len {
@@ -468,7 +474,9 @@ impl TextBytes for str {
         }
     }
 
-    fn trim_end_matches(self, pred: %c fn(char) -> bool) -> str where c: Type.vars.Closure {
+    fn trim_end_matches(self, pred: %c fn(char) -> bool) -> str
+    where c: Type.vars.Closure, requires repeatable(pred)
+    {
         var end = text_str_byte_length(self);
         while end > 0 {
             let pair = decode_utf8_char_back(self, end) match {
@@ -487,7 +495,9 @@ impl TextBytes for str {
         }
     }
 
-    fn trim_matches(self, pred: %c fn(char) -> bool) -> str where c: Type.vars.Closure {
+    fn trim_matches(self, pred: %c fn(char) -> bool) -> str
+    where c: Type.vars.Closure, requires repeatable(pred)
+    {
         let len = text_str_byte_length(self);
         var start: u64 = 0;
         while start < len {

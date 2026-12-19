@@ -8,7 +8,7 @@ use mem.raw;
 use numeric.comparison.Eq;
 use primitives.{Type, bool, str}
 use protocols.memory.{kill, modify, read, system, write}
-use protocols.resources.{Clone, Copy}
+use protocols.resources.{Clone, Copy, nonescaping_args}
 use protocols.traits.Default;
 use types.tuple.Tuple;
 
@@ -35,8 +35,10 @@ pub trait OptionalOps where T {
     fn or_opt(self, fallback: ?T) -> ?T;
     fn or_else(self, fallback: %c fn() -> ?T) -> ?T where c: Type.vars.Closure;
     fn xor(self, other: ?T) -> ?T;
-    fn filter(self, pred: %c fn(*T) -> bool) -> ?T where c: Type.vars.Closure;
-    fn inspect(self, observer: %c fn(*T)) -> ?T where c: Type.vars.Closure;
+    fn filter(self, pred: %c fn(*T) -> bool) -> ?T
+    where c: Type.vars.Closure, requires nonescaping_args(pred);
+    fn inspect(self, observer: %c fn(*T)) -> ?T
+    where c: Type.vars.Closure, requires nonescaping_args(observer);
 
     fn zip(self, other: ?U) -> ?Tuple<T, U> where U;
     fn zip_with(self, other: ?U, combine: %c fn(T, U) -> V) -> ?V where U, V, c: Type.vars.Closure;
@@ -56,6 +58,7 @@ pub trait OptionalOps where T {
     fn take_if(*self, pred: %c fn(*T) -> bool) -> ?T
     where
         c: Type.vars.Closure,
+        requires nonescaping_args(pred),
         outcomes
             modify(self)
                 and read(.heap)
@@ -195,13 +198,15 @@ impl OptionalOps<T> for ?T where T {
 
     {- Observe the owned payload in place before deciding whether to retain it.
        A rejected payload is cleaned up by the ordinary resource rules. -}
-    fn filter(self, pred: %c fn(*T) -> bool) -> ?T where c: Type.vars.Closure =
+    fn filter(self, pred: %c fn(*T) -> bool) -> ?T
+    where c: Type.vars.Closure, requires nonescaping_args(pred) =
         self match {
             value? => if pred(value.ref) { value } else { null },
             null => null,
         }
 
-    fn inspect(self, observer: %c fn(*T)) -> ?T where c: Type.vars.Closure =
+    fn inspect(self, observer: %c fn(*T)) -> ?T
+    where c: Type.vars.Closure, requires nonescaping_args(observer) =
         self match {
             value? =>
                 do {
@@ -274,6 +279,7 @@ impl OptionalOps<T> for ?T where T {
     fn take_if(*self, pred: %c fn(*T) -> bool) -> ?T
     where
         c: Type.vars.Closure,
+        requires nonescaping_args(pred),
         outcomes
             modify(self)
                 and read(.heap)

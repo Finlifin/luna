@@ -1,0 +1,63 @@
+use std.prelude.*;
+
+enum SampleErr {
+    Missing,
+}
+
+derive Clone, Copy for SampleErr;
+
+fn produce(ok: bool) -> !SampleErr i32 {
+    return error SampleErr.Missing while not ok;
+    42i32
+}
+
+pub fn main() -> i32 {
+    let text = "..ok..".trim_matches(|c: char| -> bool { c == '.' });
+    if text != "ok" {
+        return 1i32;
+    }
+    var n: ?i32 = 42i32;
+    let kept = n.filter(|x: *i32| -> bool { x.* == 42i32 });
+    if kept.is_none() {
+        return 2i32;
+    }
+    let check = |x: *i32| {
+        std.panic.assert_eq(x.*, 42i32);
+    }
+    let _ = kept.inspect(check);
+    let _ =
+        produce(true)
+            .inspect_err(
+                |_e: *SampleErr| {
+                    std.panic.assert(false);
+                },
+            )
+            .unwrap();
+    let _ =
+        produce(false)
+            .inspect(
+                |_x: *i32| {
+                    std.panic.assert(false);
+                },
+            )
+            .is_err();
+    let _ =
+        produce(true)
+            .inspect(
+                |x: *i32| {
+                    std.panic.assert_eq(x.*, 42i32);
+                },
+            )
+            .unwrap();
+    let err =
+        produce(false)
+            .inspect_err(
+                |e: *SampleErr| {
+                    std.panic.assert(e.* matches .Missing);
+                },
+            );
+    if err.is_ok() {
+        return 3i32;
+    }
+    n.take_if(|x: *i32| -> bool { x.* != 0i32 }).unwrap()
+}

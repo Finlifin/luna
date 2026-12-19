@@ -6,7 +6,7 @@
 use control.{runtime_abort, runtime_panic}
 use numeric.comparison.Eq;
 use primitives.{NoReturn, Type, bool, str}
-use protocols.resources.{Clone, Copy}
+use protocols.resources.{Clone, Copy, nonescaping_args}
 use protocols.traits.Default;
 
 pub trait ErrorResultOps where T, E {
@@ -37,8 +37,10 @@ pub trait ErrorResultOps where T, E {
 
     fn and_then(self, f: %c fn(T) -> !E U) -> !E U where U, c: Type.vars.Closure;
     fn or_else(self, f: %c fn(E) -> !F T) -> !F T where F, c: Type.vars.Closure;
-    fn inspect(self, observer: %c fn(*T)) -> !E T where c: Type.vars.Closure;
-    fn inspect_err(self, observer: %c fn(*E)) -> !E T where c: Type.vars.Closure;
+    fn inspect(self, observer: %c fn(*T)) -> !E T
+    where c: Type.vars.Closure, requires nonescaping_args(observer);
+    fn inspect_err(self, observer: %c fn(*E)) -> !E T
+    where c: Type.vars.Closure, requires nonescaping_args(observer);
 
     fn flatten(self) -> !E Inner
     where
@@ -148,7 +150,8 @@ impl ErrorResultOps<T, E> for !E T where T, E {
 
     {- Observe only the active branch, then transfer its complete payload.
        The observer borrows the payload; ownership remains with the result. -}
-    fn inspect(self, observer: %c fn(*T)) -> !E T where c: Type.vars.Closure =
+    fn inspect(self, observer: %c fn(*T)) -> !E T
+    where c: Type.vars.Closure, requires nonescaping_args(observer) =
         self match {
             value! =>
                 do {
@@ -158,7 +161,8 @@ impl ErrorResultOps<T, E> for !E T where T, E {
             error failure => error failure,
         }
 
-    fn inspect_err(self, observer: %c fn(*E)) -> !E T where c: Type.vars.Closure =
+    fn inspect_err(self, observer: %c fn(*E)) -> !E T
+    where c: Type.vars.Closure, requires nonescaping_args(observer) =
         self match {
             value! => value,
             error failure =>
