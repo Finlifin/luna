@@ -384,13 +384,13 @@ pub fn main() -> i32 {
 
 #[test]
 fn div_05_04_static_purity_distinguishes_immutable_vs_uninit_volatile_and_write() {
-    // 1a. Issue 0182: Flurry `static` declarations are writable in safe code (`G = ...` / `G.ref.* = ...`),
-    // so reading a `static` inside a `pure fn` (P4) MUST fail with `E7501`.
+    // 1a. DR-0016 / Issue 0182: mutable `static var` declarations are external mutable state,
+    // so reading a `static var` inside a `pure fn` (P4) MUST fail with `E7501`.
     let bad_read_static = r#"
-static TABLE_VAL: i32 = 17i32;
+static var TABLE_VAL: i32 = 17i32;
 
 pure fn read_table() -> i32 {
-    TABLE_VAL
+    unsafe { TABLE_VAL }
 }
 
 pub fn main() -> i32 {
@@ -398,7 +398,7 @@ pub fn main() -> i32 {
 }
 "#;
     let rep = check_source("div_05_04_bad_read_static", bad_read_static);
-    assert_has_error_code(&rep, 7501, "pure fn reading writable static");
+    assert_has_error_code(&rep, 7501, "pure fn reading mutable static var");
 
     // 1b. Compile-time `const` reads remain permitted in `pure fn` (P4/P5).
     let ok_const = r#"

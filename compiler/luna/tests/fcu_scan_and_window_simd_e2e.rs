@@ -518,7 +518,9 @@ where outcomes modify(times) and read(base'refcell(0usize..len))
 -- A full ASCII mask in the expression cannot justify skipping a lane
 -- whose bit is later cleared.
 ^attrs.compilation.inline_never
-pub unsafe fn framed_with_partial_mask(base: *u8, len: usize) -> ?usize {
+pub unsafe fn framed_with_partial_mask(base: *u8, len: usize) -> ?usize
+where outcomes read(base'refcell(0usize..len))
+{
     let mask = 0x8080808080808080u64'bitvec;
     var i: usize = 0usize;
     while i < len {
@@ -1014,7 +1016,7 @@ pub fn main() -> i32 {
     -- 1. Zero-budget allocator: clean 40-byte string MUST borrow with 0 allocations & exact ptr identity!
     var zero_alloc = BudgetAllocator { remaining: 0u64, alloc_calls: 0u32 };
     let clean = "\"abcdefghijklmnopqrstuvwxyz0123456789ABCD\"";
-    let cow = read_str_cow<.A = BudgetAllocator, .allocator = zero_alloc.ref>(clean) match {
+    let cow = read_str_cow<.A = BudgetAllocator, .alloc = zero_alloc.ref>(clean) match {
         ok! => ok,
         error _ => return 1i32,
     };
@@ -1024,7 +1026,7 @@ pub fn main() -> i32 {
 
     -- 2. Zero-budget allocator on escaped string: MUST fail cleanly with AllocErr.OutOfMemory!
     let escaped = "\"abcdefghijklmnopqrst\\\\tail\"";
-    read_str_cow<.A = BudgetAllocator, .allocator = zero_alloc.ref>(escaped) match {
+    read_str_cow<.A = BudgetAllocator, .alloc = zero_alloc.ref>(escaped) match {
         _! => return 5i32,
         error AllocErr.OutOfMemory => {},
         error _ => return 6i32,

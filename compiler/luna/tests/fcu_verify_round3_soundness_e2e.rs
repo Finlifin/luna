@@ -265,13 +265,17 @@ fn issue_0311_async_static_writes_are_independent_of_first_use() {
     let dir = fresh_temp_dir("issue0311");
     for (name, setup, arm) in [
         ("direct", "", "COUNTER = n; COUNTER"),
-        ("pointer", "", "COUNTER.ref.* = n; COUNTER"),
-        ("call", "", "set(COUNTER.ref, n)"),
-        ("prior", "let _ = COUNTER.ref;", "COUNTER = n; COUNTER"),
+        ("pointer", "", "let p = unsafe { COUNTER.ref }; p.* = n; p.*"),
+        ("call", "", "let p = unsafe { COUNTER.ref }; set(p, n)"),
+        (
+            "prior",
+            "let _ = unsafe { COUNTER.ref };",
+            "let p = unsafe { COUNTER.ref }; p.* = n; p.* ",
+        ),
         ("local", "", "var slot = 0i32; set(slot.ref, n)"),
     ] {
         let source = format!(
-            r#"static COUNTER: i32 = 0;
+            r#"static var COUNTER: i32 = 0;
 async effect step(n: i32) -> i32;
 
 fn set(p: *i32, n: i32) -> i32 {{
@@ -294,6 +298,11 @@ fn run() -> #AsyncRuntimeOps i32 {{
         let (errors, diagnostics) = check_case(&dir, name, &source);
         if name == "local" {
             assert_eq!(errors, 0, "{diagnostics}");
+        } else if name == "direct" {
+            assert!(
+                errors > 0 && diagnostics.contains("E2262") && diagnostics.contains("COUNTER"),
+                "{name}: expected E2262 for safe direct write to static var, got {diagnostics}"
+            );
         } else {
             assert!(
                 errors > 0 && diagnostics.contains("E7405") && diagnostics.contains("COUNTER"),

@@ -616,7 +616,7 @@ impl ListPatternView for PurePairList {
     }
 
     ^attrs.purity.p3
-    fn list_pattern_view_get_element(*self, comptime index: usize) -> i32 {
+    unsafe fn list_pattern_view_get_element(*self, comptime index: usize) -> i32 {
         inline if index == 0usize {
             self.a.*
         } else {
@@ -647,7 +647,7 @@ impl ListPatternView for ImpurePairList {
         self.n.*
     }
 
-    fn list_pattern_view_get_element(*self, comptime index: usize) -> i32 {
+    unsafe fn list_pattern_view_get_element(*self, comptime index: usize) -> i32 {
         inline if index == 0usize {
             self.a.*
         } else {
@@ -865,7 +865,7 @@ impl ListPatternView for BadList {
     assoc Element: Type = i32;
     assoc Rest: Type = BadList;
     fn list_pattern_view_get_len(*self) -> usize { self.n.* }
-    fn list_pattern_view_get_element(*self, comptime index: usize) -> i32 { 0i32 }
+    unsafe fn list_pattern_view_get_element(*self, comptime index: usize) -> i32 { 0i32 }
     fn list_pattern_view_rest(*self, comptime start: usize) -> BadList { BadList { n: 0usize } }
 }
 fn bad(xs: BadList) -> i32 {
@@ -933,7 +933,7 @@ impl ListPatternView for CountingList {
         self.n.*
     }
 
-    fn list_pattern_view_get_element(*self, comptime index: usize) -> i32 {
+    unsafe fn list_pattern_view_get_element(*self, comptime index: usize) -> i32 {
         let p = self.elem_calls.*;
         p.* = p.* + 1i32;
         inline if index == 0usize { self.a.* } else { self.b.* }
@@ -969,7 +969,7 @@ impl ListPatternView for ImpureList {
         self.n.*
     }
 
-    fn list_pattern_view_get_element(*self, comptime index: usize) -> i32 {
+    unsafe fn list_pattern_view_get_element(*self, comptime index: usize) -> i32 {
         inline if index == 0usize { self.a.* } else { self.b.* }
     }
 

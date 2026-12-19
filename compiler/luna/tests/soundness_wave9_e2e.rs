@@ -287,11 +287,11 @@ use std.mem.{Arc, Box};
 use std.sync.{broadcast, mpmc, mpsc, oneshot, thread};
 
 trait Consumer9 {
-    fn consume(self) -> i32;
+    fn read(*self) -> i32;
 }
 struct OwnedBox9 { b: Box<i32> }
 impl Consumer9 for OwnedBox9 {
-    fn consume(self) -> i32 { self.b.as_ptr().* }
+    fn read(*self) -> i32 { self.b.as_ptr().* }
 }
 
 pub fn main() -> i32 {
@@ -323,8 +323,8 @@ pub fn main() -> i32 {
     if tv != 42 { return 12; }
 
     let ob = OwnedBox9 { b: Box<i32>.new(33) };
-    let d: dyn Consumer9 = ob.dyn(Consumer9);
-    if d.consume() != 33 { return 13; }
+    let d: *dyn Consumer9 = ob.ref.dyn(Consumer9);
+    if d.read() != 33 { return 13; }
 
     42
 }

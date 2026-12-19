@@ -1025,7 +1025,7 @@ fn global_address_checks_constant_writes_through_aliases() {
     }
     fs::write(
         &entry,
-        "static N: i32 = 42; const P: *i32 = N.ref; pub fn main() -> i32 { P.* = 17; P.* }",
+        "static var N: i32 = 42; const P: *i32 = N.ref; pub fn main() -> i32 { P.* = 17; P.* }",
     )
     .unwrap();
     let exe = work.join("app");

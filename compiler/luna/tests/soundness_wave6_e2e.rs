@@ -421,17 +421,23 @@ impl Drop for Loud115 {
 impl Speak115 for Loud115 {
     fn val(*self) -> i32 { self.n.* }
 }
-fn use_dyn_115(d: %c dyn Speak115) -> i32 where c: Type.vars.Closure { d.val() }
+fn use_dyn_115(d: %c *dyn Speak115) -> i32 where c: Type.vars.Closure { d.val() }
 
 fn test_0115() -> i32 {
     let r = if true {
-        let d = Loud115 { n: 10 }.as(dyn Speak115);
+        let l1 = Loud115 { n: 10 };
+        let d = l1.ref.as(*dyn Speak115);
         d.val()
     } else {
         0
     };
     if r != 10 or DROPS_0115.load(AtomicOrdering.relaxed) != 1u64 { return 66; }
-    let r2 = use_dyn_115(Loud115 { n: 32 }.as(dyn Speak115));
+    let r2 = if true {
+        let l2 = Loud115 { n: 32 };
+        use_dyn_115(l2.ref.as(*dyn Speak115))
+    } else {
+        0
+    };
     if r2 != 32 or DROPS_0115.load(AtomicOrdering.relaxed) != 2u64 { return 67; }
     0
 }
