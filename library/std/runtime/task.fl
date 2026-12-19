@@ -558,6 +558,7 @@ where
         T: Type,
         requires T :- Send,
         c: Type.vars.Closure,
+        requires separated(self.pending_tasks.buffer(), carried_view(body)),
         outcomes
             modify(self, next_task_id_counter'cell, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap, .external)
@@ -605,7 +606,6 @@ where
 {
     fn drop(*self) {
         self.cancel_tok.cancel();
-        self.pending_tasks.clear();
     }
 }
 

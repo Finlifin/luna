@@ -978,13 +978,14 @@ where
         requires T :- Send,
         c: Type.vars.Closure,
         requires (%c fn() -> T) :- Send,
+        requires separated(self.children.buffer(), carried_view(body)),
         outcomes
             modify(self, next_thread_id_seq'cell, park_tls_init_state'cell, park_tls_key'cell, A.as(Allocator).alloc_state_view(alloc))
                 and modify(carried_view(body))
-                and read(.external)
-                and write(.external)
+                and read(.heap, .external)
+                and write(.heap, .external)
                 and kill(self.children.buffer())
-                and kill(.external)
+                and kill(.heap, .external)
                 and connect(body'cell, .external)
                 and system(),
     {
@@ -997,12 +998,13 @@ where
         requires Arg :- Send,
         T: Type,
         requires T :- Send,
+        requires separated(self.children.buffer(), carried_view(arg)),
         outcomes
             modify(self, next_thread_id_seq'cell, park_tls_init_state'cell, park_tls_key'cell, A.as(Allocator).alloc_state_view(alloc))
-                and read(.external)
-                and write(.external)
+                and read(.heap, .external)
+                and write(.heap, .external)
                 and kill(self.children.buffer())
-                and kill(.external)
+                and kill(.heap, .external)
                 and connect(arg'cell, .external)
                 and system(),
     {
@@ -1125,6 +1127,16 @@ where
         T: Type,
         requires T :- Send,
         c: Type.vars.Closure,
+        requires separated(self.children.buffer(), carried_view(body)),
+        outcomes
+            modify(self, next_thread_id_seq'cell, park_tls_init_state'cell, park_tls_key'cell, A.as(Allocator).alloc_state_view(alloc))
+                and modify(carried_view(body))
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.children.buffer())
+                and kill(.heap, .external)
+                and connect(body'cell, .external)
+                and system(),
     {
         let layout? = Layout.of(ThreadPacket<T>) else { return error AllocErr.InvalidLayout; }
         let block = alloc.allocate(layout)!;
@@ -1240,17 +1252,16 @@ where
     quote alloc: lift *A,
 {
     fn drop(*self) {
-        -- Join all unjoined scoped child threads before exiting scope.
-        while true {
-            self.children.pop() match {
-                pkt_addr? => {
-                    if pkt_addr != 0 {
-                        let hdr = unsafe { builtin.mem.raw_ptr(ThreadPacketHeader, pkt_addr) }
-                        join_packet_handle_once(hdr);
-                        release_thread_packet_raw(pkt_addr);
-                    }
-                },
-                null => break,
+        -- Join in reverse spawn order. Each entry owns one packet reference.
+        -- The vector drops its address storage after the last join.
+        var remaining = self.children.len();
+        while remaining > 0usize {
+            remaining = remaining - 1usize;
+            let pkt_addr = self.children.get(remaining).unwrap();
+            if pkt_addr != 0usize {
+                let hdr = unsafe { builtin.mem.raw_ptr(ThreadPacketHeader, pkt_addr) }
+                join_packet_handle_once(hdr);
+                release_thread_packet_raw(pkt_addr);
             }
         }
     }

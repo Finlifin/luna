@@ -1,0 +1,19 @@
+use std.prelude.*;
+use std.sync.thread.{ThreadScope, scope}
+
+fn double(x: i32) -> i32 {
+    x * 2
+}
+
+fn launch(s: *ThreadScope<>) -> i32 {
+    let child = s.spawn_with(21i32, double)! {
+        _ => return 1i32,
+    }
+    child.join()! {
+        _ => return 2i32,
+    }
+}
+
+pub fn main() -> i32 {
+    scope(launch)
+}

@@ -1,0 +1,11 @@
+use std.task.{CancelToken, TaskScope}
+
+fn leave() -> CancelToken<> {
+    var tasks = TaskScope<>.new();
+    tasks.cancel_token()
+}
+
+pub fn main() -> i32 {
+    var token = leave();
+    if token.is_cancelled() { 42i32 } else { 1i32 }
+}
