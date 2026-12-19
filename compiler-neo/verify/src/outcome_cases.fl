@@ -11,30 +11,130 @@ use passes.VerifyErr;
 use places.{Fact, Place}
 use std.prelude.*;
 
-struct Projection {
-    base: LocalIdx,
-    index: u32,
+-- Only addresses of inline fields preserve a formal's storage.
+-- Loading a pointer out of that storage introduces another origin.
+fn formal_path(body: *BodyIr<>, id: ExprId, depth: u32) -> ?Place {
+    return null while depth > Place.MAX_DEPTH;
+    let view = BodyExprView<.body = body> { id: id }
+    view match {
+        .local_read(slot) => {
+            let row = body.locals_slice().get(slot.index())?;
+            return null while not row.is_param or row.is_mutable;
+            let base = Place.local(body, slot)! {
+                _ => return null,
+            }
+            return null while base.root != .param;
+            base
+        },
+        .memory(.field { op: .ptr_field, pointer, index }) => {
+            let base = formal_path(body, pointer, depth + 1u32)?;
+            base.project(index, id)! {
+                _ => return null,
+            }
+        },
+        _ => null,
+    }
 }
 
-derive Clone, Copy, Eq for Projection;
-
-fn projection(body: *BodyIr<>, id: ExprId) -> ?Projection {
+fn projection(body: *BodyIr<>, id: ExprId) -> ?Place {
     let load = BodyExprView<.body = body> { id: id }
     let .memory(.unary { op: .read_ptr, value }) = load else { return null; }
-    let field = BodyExprView<.body = body> { id: value }
-    let .memory(.field { op: .ptr_field, pointer, index }) = field else { return null; }
-    let receiver = BodyExprView<.body = body> { id: pointer }
-    let .local_read(base) = receiver else { return null; }
-    let row = body.locals_slice().get(base.index())?;
-    return null while not row.is_param or row.is_mutable;
-    Projection { base: base, index: index }
+    let path = formal_path(body, value, 0u32)?;
+    return null while path.depth == 0u32;
+    path
 }
 
--- Stop at any join, branch or potentially effectful instruction.
-fn snapshots(body: *BodyIr<>, graph: *Cfg, frontier: *?ExprId) -> Vec<?ExprId> {
-    var list = Vec<?ExprId>.new();
+-- A let prevents reassignment by name, not a store through a pointer.
+-- Keep the original field initializer and mark only those reads reachable
+-- after both exposing the slot and encountering a possible writer.
+struct Snapshots {
+    fields: Vec<?ExprId> = Vec<?ExprId>.new(),
+    changed: Vec<bool> = Vec<bool>.new(),
+}
+
+fn observing(body: *BodyIr<>, id: ExprId, fc: ?*Fcu<>) -> bool {
+    return true while body.op_of(id) == RawOp.address_of;
+    return false while not memory_effects.preserves_entry(body, id);
+    let resolved = calls.Call.read(body, id)! {
+        _ => return false,
+    }
+    let call? = resolved else { return true; }
+    return false while call.dynamic or call.witness.is_some();
+    let target? = call.callee else { return false; }
+    let context? = fc else { return false; }
+    let draft = oracle.Draft.from_declaration(context, target)! {
+        _ => return false,
+    }
+    memory_effects.read_only_contract(draft.ref)
+}
+
+fn changed_reads(body: *BodyIr<>, graph: *Cfg, fc: ?*Fcu<>) -> Vec<bool> {
+    var changed = Vec<bool>.new();
+    return changed while not body.ops_slice().contains(RawOp.address_of.ref);
+    var seen = Vec<u64>.new();
+    var clean = Vec<ExprId>.new();
+    var dirty = Vec<ExprId>.new();
+    var barriers = Vec<bool>.new();
+    for _ in 0usize..body.expr_count() {
+        changed.push(false);
+        seen.push(0u64);
+        barriers.push(false);
+    }
+    var fuel = 64usize * body.expr_count() + 1024usize;
+    for i in 0usize..body.expr_count() {
+        let address = ExprId.new(i.as(u32)).unwrap();
+        continue while body.op_of(address) != RawOp.address_of or not graph.reachable(address);
+        let node = BodyExprView<.body = body> { id: address }
+        let .memory(.unary { value, ... }) = node else { continue; }
+        let base = BodyExprView<.body = body> { id: value }
+        let .local_read(slot) = base else { continue; }
+
+        -- Drain the clean frontier first. The dirty traversal may
+        -- revisit those nodes, including reads on loop backedges.
+        clean.push(address);
+        for phase in 0u64..2u64 {
+            let mark = 2u64 * i.as(u64) + phase + 1u64;
+            let current = if phase == 0u64 { clean.ref } else { dirty.ref }
+            while current.pop() is id? do {
+                if fuel == 0usize {
+                    for j in 0usize..changed.len() {
+                        changed.set(j, true);
+                    }
+                    return changed;
+                }
+                fuel -= 1usize;
+                let previous = seen.get(id.index()).unwrap();
+                continue while previous == mark;
+                if previous == 0u64 {
+                    barriers.set(id.index(), not observing(body, id, fc));
+                }
+                seen.set(id.index(), mark);
+                if phase == 0u64 and barriers.get(id.index()).unwrap() {
+                    dirty.push(id);
+                    continue;
+                }
+                if phase != 0u64 and body.op_of(id) == RawOp.local {
+                    let view = BodyExprView<.body = body> { id: id }
+                    if view is .local_read(local) do {
+                        if local == slot {
+                            changed.set(id.index(), true);
+                        }
+                    }
+                }
+                let edges = graph.outgoing(id);
+                for j in 0usize..edges.len() {
+                    current.push(edges[j].to.*);
+                }
+            }
+        }
+    }
+    changed
+}
+
+fn snapshots(body: *BodyIr<>, graph: *Cfg, fc: ?*Fcu<>) -> Snapshots {
+    var saved = Snapshots { changed: changed_reads(body, graph, fc) }
     for _ in 0usize..body.locals_slice().len() {
-        list.push(null);
+        saved.fields.push(null);
     }
     var incoming = Vec<usize>.new();
     for _ in 0usize..body.expr_count() {
@@ -47,8 +147,10 @@ fn snapshots(body: *BodyIr<>, graph: *Cfg, frontier: *?ExprId) -> Vec<?ExprId> {
             incoming.set(k, incoming.get(k).unwrap() + 1usize);
         }
     }
+
+    -- Stop collecting initializers at a join, branch or possible effect.
     var id = graph.entry.*;
-    return list while incoming.get(id.index()).unwrap() != 0usize;
+    return saved while incoming.get(id.index()).unwrap() != 0usize;
     for _ in 0usize..body.expr_count() {
         let view = BodyExprView<.body = body> { id: id }
         view match {
@@ -59,51 +161,126 @@ fn snapshots(body: *BodyIr<>, graph: *Cfg, frontier: *?ExprId) -> Vec<?ExprId> {
             or .memory(.field { op: .ptr_field, ... })
             or .memory(.unary { op: .read_ptr, ... }) => {},
             .local_write(.bind { local, value }) => {
-                if local.index() < list.len() {
-                    list.set(local.index(), value);
+                if local.index() < saved.fields.len() {
+                    saved.fields.set(local.index(), value);
                 }
             },
-            _ => {
-                frontier.* = id;
-                break;
-            },
+            _ => break,
         }
         let next = graph.outgoing(id);
         break while next.len() != 1usize or next[0usize].kind.* != .normal;
         id = next[0usize].to.*;
         break while incoming.get(id.index()).unwrap() != 1usize;
     }
-    list
+    saved
 }
 
 enum Operand {
-    field(Projection),
-    difference(Projection, Projection),
+    field(Place),
+    difference(Place, Place),
+    layout(u8, TypeRef),
     param(LocalIdx),
     literal(i128),
+    frozen(TermId),
+    bounded(ExprId),
+    bounded_difference(ExprId, Place),
 }
 
 derive Clone, Copy, Eq for Operand;
 
-fn operand(body: *BodyIr<>, id: ExprId, saved: ?Slice<?ExprId>, depth: u32) -> ?Operand {
+-- Only use abstract observations in structural contract comparison.
+-- The publishing side authenticates eligible declarations in the HIR.
+-- The applying side must match the exact published identity and place.
+fn observed(body: *BodyIr<>, id: ExprId, encoding: *Encoding) -> ?Place {
+    let checked = calls.Call.read(body, id)! {
+        _ => return null,
+    }
+    let site? = checked else { return null; }
+    return null while site.dynamic or site.witness.is_some() or site.count() != 1usize;
+    let method = site.callee?;
+    if encoding.call.*.is_none() {
+        let methods = encoding.methods.*;
+        var declared = false;
+        for i in 0usize..methods.len() {
+            if methods[i].* == method {
+                declared = true;
+                break;
+            }
+        }
+        return null while not declared;
+    }
+    let receiver = site.argument(body, 0usize)! {
+        _ => return null,
+    }
+    var path = formal_path(body, receiver, 0u32)?;
+    path.projection = method;
+    path
+}
+
+fn operand(body: *BodyIr<>, id: ExprId, saved: ?*Snapshots, depth: u32, encoding: ?*Encoding) -> ?Operand {
     let v = BodyExprView<.body = body> { id: id }
     return null while depth >= 4u32;
     v match {
+        .call(_) if saved.is_none() => .field(observed(body, id, encoding?)?),
         .memory(.unary { op: .read_ptr, ... }) if saved.is_none() => .field(projection(body, id)?),
+        .residual(inner) => {
+            let .layout(selector, t) = operand(body, inner, saved, depth + 1u32, encoding)? else {
+                return null;
+            }
+            .layout(selector, t)
+        },
+        .reflection(.query { op: .type_layout, selector, operand: input }) => {
+            let ty = BodyExprView<.body = body> { id: input }
+            let .constant(.type_value(t)) = ty else { return null; }
+            .layout(selector, t)
+        },
         .arithmetic(.binary { op: .int_sub, left, right }) => {
-            let .field(x) = operand(body, left, saved, depth + 1u32)? else { return null; }
-            let .field(y) = operand(body, right, saved, depth + 1u32)? else { return null; }
-            .difference(x, y)
+            let .field(y) = operand(body, right, saved, depth + 1u32, encoding)? else { return null; }
+            operand(body, left, saved, depth + 1u32, encoding)? match {
+                .field(x) => .difference(x, y),
+                .bounded(x) => .bounded_difference(x, y),
+                _ => null,
+            }
+        },
+        .control_flow(.branch { ... } or .block { ... }) => {
+            let context? = encoding else { return null; }
+            return null while not context.choices.* or body.ty_of(id)?.core != TermId.ty_usize;
+            .bounded(id)
         },
         .constant(.boolean(b)) => .literal(b.select(1i128, 0i128)),
         .constant(.signed(n)) => .literal(n.as(i128)),
         .constant(.unsigned(n)) => .literal(n.as(i128)),
+        .constant(c) => {
+            -- Named constants survive as frozen terms, including target
+            -- integer limits. Compare identities in this revision only.
+            let context? = encoding else { return null; }
+            let t = c.frozen(context.pool.*)?.term();
+            let tag = context.pool.*.tag_of(t);
+            return null while not (tag matches .val_int or .val_int_big or .val_bool);
+            let pool = context.pool.*;
+            if tag == RawTermTag.val_int {
+                return .literal(pool.data_of(t)'bitvec.as(i32).as(i128));
+            }
+            if tag == RawTermTag.val_int_big {
+                let count = pool.extra_word(t, 0usize)?;
+                if count == 2u32 {
+                    let low = pool.extra_word(t, 1usize)?.as(i128);
+                    let high = pool.extra_word(t, 2usize)?.as(i128);
+                    return .literal(low + high.wrapping_shl(32u32));
+                }
+                return .literal(pool.extra_word(t, 1usize)?.as(i128)) while count == 1u32;
+            }
+            .frozen(t)
+        },
         .local_read(slot) => {
             return null while slot.index() >= body.locals_slice().len();
+            if saved is entry? do {
+                return null while entry.changed.get(id.index()).unwrap_or(false);
+            }
             let row = body.locals_slice()[slot.index()].*;
             return null while row.is_mutable;
             return .param(slot) while row.is_param;
-            let items = saved?;
+            let items = saved?.fields.as_slice();
             return null while slot.index() >= items.len();
             .field(projection(body, items[slot.index()].*?)?)
         },
@@ -148,12 +325,18 @@ impl Predicate {
     }
 }
 
-fn relation(body: *BodyIr<>, id: ExprId, depth: u32, .saved: ?Slice<?ExprId> = null) -> ?Predicate {
+fn relation(
+    body: *BodyIr<>,
+    id: ExprId,
+    depth: u32,
+    .saved: ?*Snapshots = null,
+    .encoding: ?*Encoding = null,
+) -> ?Predicate {
     return null while depth >= 64u32 or body.ty_of(id)?.core != TermId.ty_bool;
     let v = BodyExprView<.body = body> { id: id }
     if v is .arithmetic(.unary { op, value }) do {
         return null while op != RawOp.not_op;
-        return relation(body, value, depth + 1u32, .saved = saved)?.negate();
+        return relation(body, value, depth + 1u32, .saved = saved, .encoding = encoding)?.negate();
     }
     if v is .arithmetic(.binary { op, left, right }) do {
         -- Floating comparisons are unordered in the presence of NaNs.
@@ -170,12 +353,26 @@ fn relation(body: *BodyIr<>, id: ExprId, depth: u32, .saved: ?Slice<?ExprId> = n
             else => return null,
         }
         return Predicate {
-            left: operand(body, left, saved, 0u32)?,
-            right: operand(body, right, saved, 0u32)?,
+            left: operand(body, left, saved, 0u32, encoding)?,
+            right: operand(body, right, saved, 0u32, encoding)?,
             allowed: bits,
         }
     }
-    Predicate { left: operand(body, id, saved, 0u32)?, right: .literal(1i128), allowed: 2u8 }
+    Predicate { left: operand(body, id, saved, 0u32, encoding)?, right: .literal(1i128), allowed: 2u8 }
+}
+
+-- Local guards may compare a captured operand with a frozen constant.
+-- Supplying the pool for this purpose must not authorize spec calls or
+-- synthesize bounds from arbitrary conditional expressions.
+fn local_relation(
+    body: *BodyIr<>,
+    id: ExprId,
+    pool: ?*luna_pool.SemanticPool<>,
+    .saved: ?*Snapshots = null,
+) -> ?Predicate {
+    let source? = pool else { return relation(body, id, 0u32, .saved = saved); }
+    let local = Encoding { pool: source, choices: false }
+    relation(body, id, 0u32, .saved = saved, .encoding = local.ref)
 }
 
 fn assume(
@@ -184,40 +381,74 @@ fn assume(
     yes: bool,
     facts: *Vec<Predicate>,
     depth: u32,
-    .saved: ?Slice<?ExprId> = null,
+    pool: ?*luna_pool.SemanticPool<>,
+    .saved: ?*Snapshots = null,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 64u32 or facts.len() >= 65536usize;
     let v = BodyExprView<.body = body> { id: id }
     if v is .arithmetic(.binary { op, left, right }) do {
         if (op == RawOp.and_op and yes) or (op == RawOp.or_op and not yes) {
-            assume(body, left, yes, facts, depth + 1u32, .saved = saved)!;
-            return assume(body, right, yes, facts, depth + 1u32, .saved = saved);
+            assume(body, left, yes, facts, depth + 1u32, pool, .saved = saved)!;
+            return assume(body, right, yes, facts, depth + 1u32, pool, .saved = saved);
         }
     }
-    if relation(body, id, 0u32, .saved = saved) is proposition? do {
+    if local_relation(body, id, pool, .saved = saved) is proposition? do {
         facts.push(if yes { proposition } else { proposition.negate() });
     }
 }
 
-fn truth(body: *BodyIr<>, id: ExprId, facts: Slice<Predicate>, depth: u32) -> ?bool {
+fn truth(
+    body: *BodyIr<>,
+    id: ExprId,
+    facts: Slice<Predicate>,
+    depth: u32,
+    pool: ?*luna_pool.SemanticPool<>,
+) -> ?bool {
     return null while depth >= 64u32;
     let v = BodyExprView<.body = body> { id: id }
     if v is .arithmetic(.binary { op, left, right }) do {
         if (op matches .and_op or .or_op) {
             let decisive = op == RawOp.or_op;
-            let a = truth(body, left, facts, depth + 1u32);
+            let a = truth(body, left, facts, depth + 1u32, pool);
             return decisive while a == decisive;
-            let b = truth(body, right, facts, depth + 1u32);
+            let b = truth(body, right, facts, depth + 1u32, pool);
             return decisive while b == decisive;
             return null while a.is_none() or b.is_none();
             return not decisive;
         }
     }
-    relation(body, id, depth)?.known(facts)
+    local_relation(body, id, pool)?.known(facts)
+}
+
+-- Discriminants use the same ordinals as the projection recipe. An
+-- unknown pattern cannot exclude an alternative.
+fn arm_tag(body: *BodyIr<>, id: luna_body_ir.PatId) -> !VerifyErr ?u32 {
+    let node = pattern_tree.Node.read(body, id)!;
+    node.op match {
+        .optional_present => 1u32,
+        .optional_absent => 0u32,
+        .error_result => (node.first.as(u32) != u32.MAX).select(1u32, 0u32),
+        .variant_op => node.variant,
+        _ => null,
+    }
+}
+
+fn excluded(selected: Slice<Place>, base: Place, arm: ?u32) -> bool {
+    let tag? = arm else { return false; }
+    for i in 0usize..selected.len() {
+        let path = selected[i].*;
+        continue while path.depth != base.depth + 1u32 or not base.covers(path);
+        return path.field_from_end(0u32) != tag;
+    }
+    false
 }
 
 struct Entry {
-    saved: Vec<?ExprId> = Vec<?ExprId>.new(),
+    excluded_at: ?ExprId = null,
+    in_fallback: bool = false,
+    bindings: Vec<contracts.Binding> = Vec<contracts.Binding>.new(),
+    choices: Vec<Place> = Vec<Place>.new(),
+    saved: Snapshots = Snapshots {},
     pool: ?*luna_pool.SemanticPool<> = null,
     facts: Vec<Predicate> = Vec<Predicate>.new(),
 }
@@ -227,15 +458,92 @@ impl Entry {
         var entry = Self { pool: pool }
         let pre = body.contracts.requires_exprs.*;
         for i in 0usize..pre.len_usize() {
-            assume(body, contracts.extra_expr(body, pre, i)!, true, entry.ref.facts, 0u32)!;
+            assume(body, contracts.extra_expr(body, pre, i)!, true, entry.ref.facts, 0u32, pool)!;
         }
         entry
     }
 
+    -- Only a match on an intact entry value establishes its initial
+    -- discriminant. A match on a later load or mutable local does not.
+    fn choose(
+        *self,
+        body: *BodyIr<>,
+        source: ExprId,
+        index: luna_body_ir.MatchPlanIdx,
+        child: ExprId,
+        scope: *Vec<contracts.Binding>,
+    ) -> !VerifyErr void {
+        let pool? = self.pool.* else { return; }
+        let ty = body.ty_of(source).ok_or(VerifyErr.CfgMalformed)!;
+        return while not (pool.tag_of(ty.core) matches .optional or .error_qualified);
+        let node = BodyExprView<.body = body> { id: source }
+        let .local_read(local) = node else { return; }
+        let meta = body.locals_slice()[local.index()].*;
+        return while meta.is_mutable or self.saved.changed.get(source.index()).unwrap_or(false);
+        var base: ?Place = null;
+        if meta.is_param {
+            base = Place.local(body, local)!;
+        } else {
+            for i in 0usize..scope.len() {
+                let entry = scope.get(i).unwrap();
+                continue while entry.local != local;
+                return while base.is_some() and base != entry.origin;
+                base = entry.origin;
+            }
+        }
+        let path? = base else { return; }
+        let plan = body.plan_of(index).ok_or(VerifyErr.CfgMalformed)!;
+        for i in plan.arms.start_usize()..plan.arms.end_usize() {
+            let arm = body.arms_slice()[i].*;
+            continue while arm.body != child or not arm.reachable;
+            let tag? = arm_tag(body, arm.pattern)! else { return; }
+            self.choices.push(path.project(tag, source)!);
+            let roots = [path];
+            contracts.projected(body, plan, roots.as_slice(), source, scope)!;
+            return;
+        }
+    }
+
+    -- Reaching the next statement excludes a non-returning arm. As
+    -- with direct branch evidence, use only immutable operands and
+    -- snapshots saved before any possible mutation of their storage.
+    fn prior_branches(
+        *self,
+        body: *BodyIr<>,
+        statements: luna_base.ExtraSlice,
+        child: ExprId,
+    ) -> !VerifyErr void {
+        for i in 0usize..statements.len_usize() {
+            let previous = contracts.extra_expr(body, statements, i)!;
+            break while previous == child;
+            let stmt = BodyExprView<.body = body> { id: previous }
+            let .control_flow(.branch { condition, yes, no }) = stmt else { continue; }
+            let yes_exits = body.ty_of(yes).ok_or(VerifyErr.CfgMalformed)!.core == TermId.ty_noreturn;
+            var no_exits = false;
+            if no is other? do {
+                no_exits = body.ty_of(other).ok_or(VerifyErr.CfgMalformed)!.core == TermId.ty_noreturn;
+            }
+            continue while yes_exits == no_exits;
+            assume(body, condition, no_exits, self.facts, 0u32, self.pool.*, .saved = self.saved)!;
+        }
+    }
+
     fn at_site(*self, body: *BodyIr<>, graph: *Cfg, id: ExprId) -> !VerifyErr void {
+        self.in_fallback.* = self.excluded_at.* == id;
+        self.choices.clear();
+        var arms = Vec<ExprId>.new();
         var child = id;
         while graph.parent(child) is parent? do {
+            if self.excluded_at.* == parent {
+                self.in_fallback.* = true;
+            }
             let v = BodyExprView<.body = body> { id: parent }
+            if v is .control_flow(.block { statements, ... }) do {
+                self.prior_branches(body, statements, child)!;
+            }
+            if v matches .control_flow(.select_arm { ... }) {
+                arms.push(child);
+            }
             if v is .control_flow(.branch { condition, yes, no }) do {
                 if child == yes or no == child {
                     assume(
@@ -244,11 +552,20 @@ impl Entry {
                         child == yes,
                         self.facts,
                         0u32,
-                        .saved = self.saved.as_slice(),
+                        self.pool.*,
+                        .saved = self.saved,
                     )!;
                 }
             }
             child = parent;
+        }
+        self.bindings.clear();
+        while arms.pop() is arm? do {
+            let v = BodyExprView<.body = body> { id: graph.parent(arm).unwrap() }
+            let .control_flow(.select_arm { scrutinee, plan, ... }) = v else {
+                return error VerifyErr.CfgMalformed;
+            }
+            self.choose(body, scrutinee, plan, arm, self.bindings)!;
         }
     }
 
@@ -262,6 +579,7 @@ impl Entry {
     ) -> !VerifyErr void {
         let mark = self.facts.len();
         let start = out.len();
+        let choices: ?Slice<Place> = if implementation { self.choices.as_slice() } else { null }
         var restrict = false;
         var cursor = id;
         var level = depth;
@@ -270,21 +588,25 @@ impl Entry {
             return error VerifyErr.MemoryBudgetExceeded(cursor) while level >= 128u32;
             let v = BodyExprView<.body = body> { id: cursor }
             let .control_flow(.branch { condition, yes, no }) = v else {
-                alternative(self.pool.*, body, cursor, out, level, start, restrict)!;
+                alternative(self.pool.*, body, cursor, out, level, start, restrict, .choices = choices)!;
                 break;
             }
 
             level += 1u32;
-            let selected = truth(body, condition, self.facts.as_slice(), 0u32);
+            let selected: ?bool = if self.in_fallback.* and implementation and cursor == id {
+                false
+            } else {
+                truth(body, condition, self.facts.as_slice(), 0u32, self.pool.*)
+            }
             if selected != false {
-                alternative(self.pool.*, body, yes, out, level, start, restrict)!;
+                alternative(self.pool.*, body, yes, out, level, start, restrict, .choices = choices)!;
                 restrict = implementation;
             }
             break while selected == true;
 
             -- Every subsequent case, including else, is reached only
             -- under the complement of every earlier condition.
-            assume(body, condition, false, self.facts, 0u32)!;
+            assume(body, condition, false, self.facts, 0u32, self.pool.*)!;
             cursor = no.ok_or(VerifyErr.CfgMalformed)!;
         }
         self.facts.truncate(mark);
@@ -318,14 +640,37 @@ fn alternative(
     depth: u32,
     start: usize,
     restrict: bool,
+    .bindings: Slice<contracts.Binding> = Slice<contracts.Binding>.empty(),
+    .choices: ?Slice<Place> = null,
 ) -> !VerifyErr void {
-    return contracts.collect(pool, body, id, out, depth, false) while not restrict;
+    return contracts
+        .collect(
+            pool,
+            body,
+            id,
+            out,
+            depth,
+            false,
+            .bindings = bindings,
+            .choices = choices,
+        ) while not restrict;
     var other = Vec<Fact>.new();
-    contracts.collect(pool, body, id, other.ref, depth, false)!;
+    contracts.collect(pool, body, id, other.ref, depth, false, .bindings = bindings, .choices = choices)!;
     var common = Vec<Fact>.new();
     return error VerifyErr.MemoryBudgetExceeded(id) while (out.len() - start) * other.len() > 65536usize;
     for i in start..out.len() {
         let x = out.get(i).unwrap();
+
+        -- An invocation is one permission. Intersecting argument facts
+        -- individually would combine different calls into a new grant.
+        continue while x.action == .call_argument;
+        if x.action == .call_outcomes {
+            if call_projections.permits(other.as_slice(), out.as_slice(), i) {
+                let end = i + 1usize + x.target.ordinal.as(usize);
+                common.extend_from_slice(out.as_slice().slice(i, end).unwrap());
+            }
+            continue;
+        }
         for j in 0usize..other.len() {
             let y = other.get(j).unwrap();
             continue while x.action != y.action;
@@ -364,20 +709,76 @@ fn split(body: *BodyIr<>) -> ?Split {
 
 -- The recipe uses formal ordinals, never local expression numbers.
 -- Prefix tags give every operand an unambiguous fixed or recursive width.
-fn formal(body: *BodyIr<>, slot: LocalIdx, out: *Vec<u32>) -> bool {
-    let place = Place.local(body, slot)! {
-        _ => return false,
+fn encode_projection(path: Place, encoding: *Encoding, out: *Vec<u32>) -> bool {
+    let inputs = encoding.inputs.*;
+
+    -- Public scalar recipes must never name a field of the receiver.
+    return false while encoding.external.* and (path.projection.is_none() or path.depth != 0u32);
+    var depth = path.depth;
+    if not inputs.is_empty() {
+        let actual? = inputs.get(path.ordinal.as(usize)) else { return false; }
+
+        -- Compare in callee coordinates, removing exactly the receiver
+        -- prefix. A sibling with equal field ordinals must not match.
+        return false while not actual.covers(path) or (actual.depth == depth and path.projection.is_none());
+        depth -= actual.depth;
     }
-    return false while place.root != .param;
-    out.push(place.ordinal);
+    out.push(path.ordinal);
+    out.push(if path.projection is d? do { d.raw_u32() } else { u32.MAX });
+    out.push(depth);
+    for i in 0u32..depth {
+        out.push(path.field_from_end(depth - 1u32 - i));
+    }
     true
 }
 
-fn encode_operand(body: *BodyIr<>, value: Operand, out: *Vec<u32>) -> bool {
+-- Raw bound-variable numbers belong to individual binders. When
+-- comparing declarations, name each layout query by the callee's
+-- formal type parameter after checking the actual type substitution.
+struct Encoding {
+    choices: bool = true,
+    methods: Slice<luna_base.DeclId> = Slice<luna_base.DeclId>.empty(),
+    external: bool = false,
+    pool: *luna_pool.SemanticPool<>,
+    inputs: Slice<Place> = Slice<Place>.empty(),
+    call: ?calls.Call = null,
+    facts: Slice<Predicate> = Slice<Predicate>.empty(),
+}
+
+impl Encoding {
+    fn layout_parameter(*self, body: *BodyIr<>, ty: TypeRef) -> ?u32 {
+        if self.call.* is site? do {
+            let args = site.instance_args(body)! {
+                _ => return null,
+            }
+            for i in 0usize..args.len() {
+                return i.as(u32) while args.get(body.extra_slice(), i) == ty;
+            }
+            return null;
+        }
+        let pool = self.pool.*;
+        return null while ty.has_runtime_env() or not (pool.tag_of(ty.core) matches .bound or .bound_large);
+        let (level, idx, sort) = pool.bound_parts(ty.core);
+        return null while level != 0u32 or sort != 0u32;
+        idx
+    }
+}
+
+fn encode_operand(body: *BodyIr<>, value: Operand, encoding: *Encoding, out: *Vec<u32>) -> bool {
+    let inputs = encoding.inputs.*;
     value match {
         .param(slot) => {
+            let place = Place.local(body, slot)! {
+                _ => return false,
+            }
+            return false while place.root != .param;
+            if not inputs.is_empty() {
+                let actual? = inputs.get(place.ordinal.as(usize)) else { return false; }
+                return false while actual != place;
+            }
             out.push(0u32);
-            formal(body, slot, out)
+            out.push(place.ordinal);
+            true
         },
         .literal(n) => {
             out.push(1u32);
@@ -387,51 +788,211 @@ fn encode_operand(body: *BodyIr<>, value: Operand, out: *Vec<u32>) -> bool {
             out.push(n'bitvec[96..128].as(u32));
             true
         },
+        .bounded(x) => {
+            out.push(6u32);
+            encode_limit(body, x, encoding, out)
+        },
+        .bounded_difference(x, y) => {
+            out.push(7u32);
+            encode_limit(body, x, encoding, out) and encode_projection(y, encoding, out)
+        },
+        .frozen(t) => {
+            out.push(5u32);
+            out.push(t.raw_u32());
+            true
+        },
+        .layout(selector, t) => {
+            let index? = encoding.layout_parameter(body, t) else { return false; }
+            out.push(4u32);
+            out.push(selector.as(u32));
+            out.push(index);
+            true
+        },
         .field(x) => {
             out.push(2u32);
-            out.push(x.index);
-            formal(body, x.base, out)
+            encode_projection(x, encoding, out)
         },
         .difference(x, y) => {
             out.push(3u32);
-            out.push(x.index);
-            out.push(y.index);
-            formal(body, x.base, out) and formal(body, y.base, out)
+            encode_projection(x, encoding, out) and encode_projection(y, encoding, out)
         },
     }
 }
 
-fn encode_condition(body: *BodyIr<>, id: ExprId, out: *Vec<u32>, depth: u32) -> bool {
+-- An immutable conditional can establish a one-sided bound without
+-- evaluating the spec in the verifier. A local let is substituted only
+-- inside its own lexical block. All other origins remain opaque.
+struct Limit {
+    exception: ?ExprId,
+    source: Place,
+    ceiling: ExprId,
+}
+
+fn tail_value(body: *BodyIr<>, id: ExprId) -> ?ExprId {
+    let value = BodyExprView<.body = body> { id: id }
+    if value is .control_flow(.block { statements, result, ... }) do {
+        return null while not statements.is_empty();
+        return result;
+    }
+    id
+}
+
+fn immutable_value(body: *BodyIr<>, id: ExprId, bindings: luna_base.ExtraSlice) -> ?ExprId {
+    let value = BodyExprView<.body = body> { id: id }
+    let .local_read(slot) = value else { return id; }
+    let row = body.locals_slice().get(slot.index())?;
+    return null while row.is_mutable;
+    return id while row.is_param;
+    for i in 0usize..bindings.len_usize() {
+        let item = contracts.extra_expr(body, bindings, i)! {
+            _ => return null,
+        }
+        let stmt = BodyExprView<.body = body> { id: item }
+        let .local_write(.bind { local, value: input }) = stmt else { return null; }
+        return input while local == slot;
+    }
+    null
+}
+
+fn lower_limit(body: *BodyIr<>, id: ExprId, encoding: *Encoding) -> ?Limit {
+    return null while body.ty_of(id)?.core != TermId.ty_usize;
+    var bindings = luna_base.ExtraSlice.EMPTY;
+    var select = id;
+    let root = BodyExprView<.body = body> { id: id }
+    if root is .control_flow(.block { statements, result, ... }) do {
+        select = result?;
+        bindings = statements;
+    }
+    let choice = BodyExprView<.body = body> { id: select }
+    let .control_flow(.branch { condition, yes, no }) = choice else { return null; }
+    var exception: ?ExprId = null;
+    var comparison = condition;
+    let guard = BodyExprView<.body = body> { id: condition }
+    if guard is .arithmetic(.binary { op: .or_op, left, right }) do {
+        exception = left;
+        comparison = right;
+    }
+    let compare = BodyExprView<.body = body> { id: comparison }
+    let .arithmetic(.binary { op, left, right }) = compare else { return null; }
+    return null while not (op matches .int_gt or .int_ge or .int_lt or .int_le);
+    let greater = op matches .int_gt or .int_ge;
+    let limit = immutable_value(body, if greater { right } else { left }, bindings)?;
+    let input = if greater { left } else { right }
+    let positive = immutable_value(body, tail_value(body, yes)?, bindings)?;
+    let negative = tail_value(body, no?)?;
+    return null while body.ty_of(limit)?.core != TermId.ty_usize
+        or body.ty_of(input)?.core != TermId.ty_usize;
+    if positive != limit {
+        let a = operand(body, positive, null, 0u32, encoding)?;
+        let b = operand(body, limit, null, 0u32, encoding)?;
+        return null while a != b;
+    }
+    let .field(base) = operand(body, input, null, 0u32, encoding)? else { return null; }
+    return null while operand(body, negative, null, 0u32, encoding)? != Operand.field(base);
+    Limit { exception: exception, source: base, ceiling: limit }
+}
+
+fn encode_limit(body: *BodyIr<>, id: ExprId, outer: *Encoding, out: *Vec<u32>) -> bool {
+    return false while not outer.choices.* or outer.external.*;
+    let context = Encoding {
+        choices: false,
+        methods: outer.methods.*,
+        pool: outer.pool.*,
+        inputs: outer.inputs.*,
+        call: outer.call.*,
+    }
+    let bound? = lower_limit(body, id, context.ref) else { return false; }
+    return false while not encode_projection(bound.source, context.ref, out);
+    var limit = bound.ceiling;
+    let node = BodyExprView<.body = body> { id: limit }
+    if node is .arithmetic(.convert { conversion, value }) do {
+        let from? = body.ty_of(value) else { return false; }
+        return false while from.has_runtime_env();
+        out.push(conversion.as(u32) + 1u32);
+        out.push(from.core.raw_u32());
+        limit = value;
+    } else {
+        out.push(0u32);
+    }
+    let value? = operand(body, limit, null, 0u32, context.ref) else { return false; }
+    return false while not encode_operand(body, value, context.ref, out);
+    out.push(bound.exception.is_some().select(1u32, 0u32));
+    if bound.exception is condition? do {
+        return encode_condition(body, condition, out, 0u32, context.ref);
+    }
+    true
+}
+
+fn encode_condition(body: *BodyIr<>, id: ExprId, out: *Vec<u32>, depth: u32, encoding: *Encoding) -> bool {
     return false while depth >= 64u32 or out.len() >= 4096usize;
     let view = BodyExprView<.body = body> { id: id }
     if view is .arithmetic(.binary { op, left, right }) do {
         if op matches .and_op or .or_op {
+            -- At a particular call the path may already prove one
+            -- conjunct or exclude one disjunct. Keep the remaining
+            -- expression intact and require a full structural match.
+            let facts = encoding.facts.*;
+            if not facts.is_empty() {
+                let identity = op == RawOp.and_op;
+                if truth(body, left, facts, depth + 1u32, encoding.pool.*) == identity {
+                    return encode_condition(body, right, out, depth + 1u32, encoding);
+                }
+                if truth(body, right, facts, depth + 1u32, encoding.pool.*) == identity {
+                    return encode_condition(body, left, out, depth + 1u32, encoding);
+                }
+            }
             out.push((op == .and_op).select(8u32, 9u32));
-            return encode_condition(body, left, out, depth + 1u32)
-                and encode_condition(body, right, out, depth + 1u32);
+            return encode_condition(body, left, out, depth + 1u32, encoding)
+                and encode_condition(body, right, out, depth + 1u32, encoding);
         }
     }
-    let fact? = relation(body, id, 0u32) else { return false; }
+    let fact? = relation(body, id, 0u32, .encoding = encoding) else { return false; }
     out.push(fact.allowed.as(u32));
-    encode_operand(body, fact.left, out) and encode_operand(body, fact.right, out)
+    encode_operand(body, fact.left, encoding, out) and encode_operand(body, fact.right, encoding, out)
 }
 
--- Header: end of condition, end of true facts. Remaining words encode
--- the false facts. The portable contract remains the conservative union.
-pub fn conditional_effects(pool: *luna_pool.SemanticPool<>, body: *BodyIr<>) -> !VerifyErr Vec<u32> {
+-- Revision-local header: end of public recipe, end of private recipe,
+-- end of true facts. The portable summary remains their conservative
+-- union and never receives this directory or any local declaration ID.
+pub fn conditional_effects(
+    pool: *luna_pool.SemanticPool<>,
+    body: *BodyIr<>,
+    methods: Slice<luna_base.DeclId>,
+    symbolic: ?*BodyIr<>,
+) -> !VerifyErr Vec<u32> {
     var out = Vec<u32>.new();
     let branches? = split(body) else { return out; }
     out.push(0u32);
     out.push(0u32);
-    return Vec<u32>.new() while not encode_condition(body, branches.condition, out.ref, 0u32);
+    out.push(0u32);
+    if symbolic.is_some() or methods.is_empty() {
+        let public_body = symbolic.unwrap_or(body);
+        if split(public_body) is exposed? do {
+            let encoding = Encoding { pool: pool, methods: methods, external: true }
+            if not encode_condition(public_body, exposed.condition, out.ref, 0u32, encoding.ref) {
+                out.truncate(3usize);
+            }
+        }
+    }
+    let end = out.len();
+    out.set(0usize, end.as(u32));
+    let encoding = Encoding { pool: pool, methods: methods }
+    if not encode_condition(body, branches.condition, out.ref, 0u32, encoding.ref) {
+        return Vec<u32>.new() while end == 3usize;
+        out.truncate(end);
+    }
     var effects = Vec<Fact>.new();
     for i in 0usize..2usize {
-        out.set(i, out.len().as(u32));
+        out.set(i + 1usize, out.len().as(u32));
         let expr = if i == 0usize { branches.yes } else { branches.no }
         effects.clear();
         contracts.collect(pool, body, expr, effects.ref, 0u32, false)!;
         for j in 0usize..effects.len() {
-            effects.get(j).unwrap().encode(out.ref);
+            -- Conditional recipes are revision-local. Never restore a
+            -- projected effect as a write to the whole receiver.
+            let fact = effects.get(j).unwrap();
+            fact.encode(out.ref);
+            out.push(if fact.place.projection is member? do { member.raw_u32() + 1u32 } else { 0u32 });
         }
     }
     out
@@ -447,49 +1008,228 @@ struct Forward {
     no: Cases,
 }
 
--- Use only the declaration's explicit conditions. Inputs must be
--- identical immutable formals in order. The normal union still applies
--- to opaque callees, substituted receivers and non-entry calls.
-fn forwarding(fc: *Fcu<>, body: *BodyIr<>, site: calls.Call) -> !VerifyErr ?Forward {
+-- Match before simplifying. At a call inside a branch, the caller
+-- and callee may already state exactly the same compound condition.
+struct Recipe {
+    bits: u8,
+    words: Slice<u32>,
+    fuel: u32 = 256u32,
+}
+
+impl Recipe {
+    fn same(*self, body: *BodyIr<>, id: ExprId, encoding: *Encoding) -> bool {
+        var out = Vec<u32>.new();
+        let expected = self.words.*;
+        return false while not encode_condition(body, id, out.ref, 0u32, encoding)
+            or out.len() != expected.len();
+        for i in 0usize..expected.len() {
+            return false while out.get(i).unwrap() != expected[i].*;
+        }
+        true
+    }
+
+    -- For M = if P or X > Y { Y } else { X }, not P implies M <= X.
+    -- Thus L < M implies (P and L < MAX) or L < X. Likewise, a
+    -- subtraction may be widened only after L <= M has been proved.
+    fn upper_bound(*self, body: *BodyIr<>, id: ExprId, encoding: *Encoding) -> bool {
+        let root = BodyExprView<.body = body> { id: id }
+        let .arithmetic(.binary { op, left, right }) = root else { return false; }
+        var lhs = left;
+        var rhs = right;
+        var extra: ?ExprId = null;
+        if op == RawOp.and_op {
+            let pre = BodyExprView<.body = body> { id: left }
+            let .arithmetic(.binary { op: .int_le, left: len, right: cap }) = pre else { return false; }
+            let compared = BodyExprView<.body = body> { id: right }
+            let .arithmetic(.binary { op: .int_le, left: n, right: diff }) = compared else { return false; }
+            let difference = BodyExprView<.body = body> { id: diff }
+            let .arithmetic(.binary { op: .int_sub, left: other, right: sub }) = difference else {
+                return false;
+            }
+            let a? = operand(body, len, null, 0u32, encoding) else { return false; }
+            return false while operand(body, sub, null, 0u32, encoding) != a;
+            var x = Vec<u32>.new();
+            var y = Vec<u32>.new();
+            return false while not encode_limit(body, cap, encoding, x.ref)
+                or not encode_limit(body, other, encoding, y.ref)
+                or x.len() != y.len();
+            for i in 0usize..x.len() {
+                return false while x.get(i) != y.get(i);
+            }
+            extra = n;
+            lhs = len;
+            rhs = cap;
+        } else {
+            return false while op != RawOp.int_lt;
+        }
+
+        let bound? = lower_limit(body, rhs, encoding) else { return false; }
+        let item? = operand(body, lhs, null, 0u32, encoding) else { return false; }
+        let .field(origin) = item else { return false; }
+        let ty? = body.ty_of(lhs) else { return false; }
+        return false while ty.core != TermId.ty_usize;
+        var out = Vec<u32>.new();
+        if bound.exception is guard? do {
+            out.push(9u32);
+            if extra.is_none() {
+                out.push(8u32);
+            }
+            return false while not encode_condition(body, guard, out.ref, 0u32, encoding);
+            if extra.is_none() {
+                let bits = self.bits.*.as(u32);
+                return false while bits == 0u32 or bits > 64u32;
+                let limit = 1i128.wrapping_shl(bits) - 1i128;
+                out.push(1u32);
+                return false while not encode_operand(body, item, encoding, out.ref)
+                    or not encode_operand(body, .literal(limit), encoding, out.ref);
+            }
+        }
+        if extra.is_some() {
+            out.push(8u32);
+        }
+        out.push(extra.is_some().select(3u32, 1u32));
+        return false while not encode_operand(body, item, encoding, out.ref)
+            or not encode_operand(body, .field(bound.source), encoding, out.ref);
+        if extra is n? do {
+            let count? = operand(body, n, null, 0u32, encoding) else { return false; }
+            out.push(3u32);
+            return false while not encode_operand(body, count, encoding, out.ref)
+                or not encode_operand(body, .difference(bound.source, origin), encoding, out.ref);
+        }
+        let expected = self.words.*;
+        return false while expected.len() != out.len();
+        for i in 0usize..out.len() {
+            return false while out.get(i).unwrap() != expected[i].*;
+        }
+        true
+    }
+
+    -- A conjunction implies each of its conjuncts. A disjunction
+    -- implies neither operand unless the path excludes the other.
+    fn implied(*self, body: *BodyIr<>, id: ExprId, encoding: *Encoding, depth: u32) -> bool {
+        return false while depth >= 64u32 or self.fuel.* == 0u32;
+        self.fuel.* -= 1u32;
+        if depth != 0u32 {
+            return true while self.same(body, id, encoding);
+            if not encoding.facts.*.is_empty() {
+                let exact = Encoding {
+                    pool: encoding.pool.*,
+                    inputs: encoding.inputs.*,
+                    call: encoding.call.*,
+                }
+                return true while self.same(body, id, exact.ref);
+            }
+        }
+        let view = BodyExprView<.body = body> { id: id }
+        let .arithmetic(.binary { op, left, right }) = view else { return false; }
+        return true while self.upper_bound(body, id, encoding);
+        if op == RawOp.and_op {
+            return self.implied(body, left, encoding, depth + 1u32)
+                or self.implied(body, right, encoding, depth + 1u32);
+        }
+        return false while op != RawOp.or_op;
+        let facts = encoding.facts.*;
+        if truth(body, left, facts, depth + 1u32, encoding.pool.*) == false {
+            return self.implied(body, right, encoding, depth + 1u32);
+        }
+        truth(body, right, facts, depth + 1u32, encoding.pool.*) == false
+            and self.implied(body, left, encoding, depth + 1u32)
+    }
+}
+
+-- Calls and stores invalidate observations of memory, including
+-- spec projections on otherwise immutable pointers. Only value
+-- parameters whose slots were never exposed can still be compared.
+fn stable_condition(body: *BodyIr<>, id: ExprId, depth: u32) -> bool {
+    return false while depth >= 64u32;
+    let v = BodyExprView<.body = body> { id: id }
+    if v is .arithmetic(.binary { op, left, right }) do {
+        if op matches .and_op or .or_op {
+            return stable_condition(body, left, depth + 1u32)
+                and stable_condition(body, right, depth + 1u32);
+        }
+    }
+    let fact? = relation(body, id, depth) else { return false; }
+    (fact.left matches .param(_) or .literal(_) or .layout(_, _))
+        and (fact.right matches .param(_) or .literal(_) or .layout(_, _))
+}
+
+-- Compare only explicit conditions under an exact projection of the
+-- immutable formals used by the condition. A computed actual cannot
+-- prove any field or scalar equality but may be unused by the guard.
+fn forwarding(
+    fc: *Fcu<>,
+    body: *BodyIr<>,
+    site: calls.Call,
+    facts: Slice<Predicate>,
+    at_entry: bool,
+) -> !VerifyErr ?Forward {
     return null while site.dynamic or site.witness.is_some();
     let outer? = split(body) else { return null; }
     let decl? = site.callee else { return null; }
     let words? = fc.decls.conditional_effects(decl) else { return null; }
+    if not at_entry {
+        return null while not stable_condition(body, outer.condition, 0u32);
+        let ops = body.ops_slice();
+        return null while ops.contains(RawOp.address_of.ref) or ops.contains(RawOp.closure.ref);
+    }
+    var inputs = Vec<Place>.new();
     for i in 0usize..site.count() {
-        let arg = BodyExprView<.body = body> { id: site.argument(body, i)! }
-        let .local_read(slot) = arg else { return null; }
-        let place = Place.local(body, slot)!;
-        return null while place.root != .param
-            or place.ordinal.as(usize) != i
-            or body.locals_slice()[slot.index()].is_mutable.*;
+        let arg = site.argument(body, i)!;
+        let unknown = Place { root: .temporary, ordinal: arg.raw_u32() }
+        let place = formal_path(body, arg, 0u32).unwrap_or(unknown);
+        inputs.push(if place.ordinal.as(usize) == i { place } else { unknown });
     }
     let data = words.as_slice();
-    return error VerifyErr.CfgMalformed while data.len() < 2usize;
-    let start = data[0usize].*.as(usize);
-    let middle = data[1usize].*.as(usize);
-    return error VerifyErr.CfgMalformed while start < 2usize
+    return error VerifyErr.CfgMalformed while data.len() < 3usize;
+    let boundary = data[0usize].*.as(usize);
+    let start = data[1usize].*.as(usize);
+    let middle = data[2usize].*.as(usize);
+    return error VerifyErr.CfgMalformed while boundary < 3usize
+        or start < boundary
         or middle < start
         or middle > data.len()
-        or (middle - start) % Fact.WIDTH != 0usize
-        or (data.len() - middle) % Fact.WIDTH != 0usize;
-    var expected = Vec<u32>.new();
-    return null while not encode_condition(body, outer.condition, expected.ref, 0u32)
-        or expected.len() != start - 2usize;
-    for i in 0usize..expected.len() {
-        return null while expected.get(i).unwrap() != data[i + 2usize].*;
+        or (middle - start) % (Fact.WIDTH + 1usize) != 0usize
+        or (data.len() - middle) % (Fact.WIDTH + 1usize) != 0usize;
+    let caller? = fc.decls.source(body.owner.*) else { return null; }
+    let callee? = fc.decls.source(decl) else { return null; }
+    let local = caller.pkg == callee.pkg and caller.owner.module == callee.owner.module;
+    let first = local.select(boundary, 3usize);
+    let last = local.select(start, boundary);
+    return null while first == last;
+    var recipe = Recipe {
+        bits: fc.target.pointer_bits.*,
+        words: data.slice(first, last).ok_or(VerifyErr.CfgMalformed)!,
+    }
+    var encoding = Encoding { pool: fc.pool, inputs: inputs.as_slice(), call: site }
+    var same = recipe.ref.same(body, outer.condition, encoding.ref);
+    if not same {
+        encoding.facts = facts;
+        same = recipe.ref.same(body, outer.condition, encoding.ref);
+        return null while not same and not recipe.ref.implied(body, outer.condition, encoding.ref, 0u32);
     }
     var out = Forward { yes: Cases {}, no: Cases {} }
     contracts.collect(fc.pool, body, outer.yes, out.ref.yes.allowed, 0u32, false)!;
     contracts.collect(fc.pool, body, outer.no, out.ref.no.allowed, 0u32, false)!;
     var pos = start;
     while pos < data.len() {
-        let f = Fact.decode(data, pos).ok_or(VerifyErr.CfgMalformed)!;
+        var f = Fact.decode(data, pos).ok_or(VerifyErr.CfgMalformed)!;
+        let extra = data[pos + Fact.WIDTH].*;
+        if extra != 0u32 {
+            f.place.projection = luna_base.DeclId.new(extra - 1u32).ok_or(VerifyErr.CfgMalformed)!;
+        }
         if pos < middle {
             out.yes.effects.push(f);
+
+            -- If only implication holds, the caller's fallback may
+            -- execute either case of the callee. Keep both footprints.
+            if not same {
+                out.no.effects.push(f);
+            }
         } else {
             out.no.effects.push(f);
         }
-        pos += Fact.WIDTH;
+        pos += Fact.WIDTH + 1usize;
     }
     out
 }
@@ -497,7 +1237,6 @@ fn forwarding(fc: *Fcu<>, body: *BodyIr<>, site: calls.Call) -> !VerifyErr ?Forw
 -- Keep the published obligations intact for interface conformance. The
 -- temporary bounds also apply to implicit cleanup at the current CFG site.
 struct Bounds {
-    frontier: ?ExprId = null,
     active: bool = false,
     original: Vec<Fact> = Vec<Fact>.new(),
     entry: Entry = Entry {},
@@ -509,28 +1248,42 @@ impl Bounds {
         body: *BodyIr<>,
         graph: *Cfg,
         declared: Slice<Fact>,
+        .fc: ?*Fcu<> = null,
         .pool: ?*luna_pool.SemanticPool<> = null,
     ) -> !VerifyErr void {
         let list = body.contracts.outcomes_exprs.*;
         for i in 0usize..list.len_usize() {
             let id = contracts.extra_expr(body, list, i)!;
-            continue while body.op_of(id) != RawOp.if_op;
+            let op = body.op_of(id);
+            continue while op != RawOp.if_op and op != RawOp.match_op;
             self.entry.* = Entry.new(body, .pool = pool)!;
-            self.entry.saved.* = snapshots(body, graph, self.frontier);
+            self.entry.saved.* = snapshots(body, graph, fc);
+            if fc is context? do {
+                self.entry.excluded_at.* = postconditions.rejected_guard(context, body, graph);
+            }
             self.original.extend_from_slice(declared);
             self.active.* = true;
             break;
         }
     }
 
-    fn install(*self, body: *BodyIr<>, graph: *Cfg, site: ExprId, out: *Vec<Fact>) -> !VerifyErr void {
+    fn install(
+        *self,
+        body: *BodyIr<>,
+        graph: *Cfg,
+        site: ExprId,
+        out: *Vec<Fact>,
+        facts: *Vec<Predicate>,
+    ) -> !VerifyErr void {
+        facts.clear();
         return while not self.active.*;
         let mark = self.entry.facts.len();
         self.entry.at_site(body, graph, site)!;
+        facts.extend_from_slice(self.entry.facts.as_slice());
         out.clear();
         for i in 0usize..self.original.len() {
             let fact = self.original.get(i).unwrap();
-            if fact.action matches .sub_view or .separated or .returned {
+            if fact.action matches .sub_view or .separated or .capability or .returned {
                 out.push(fact);
             }
         }

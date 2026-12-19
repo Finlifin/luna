@@ -162,6 +162,7 @@ impl DropTarget {
         deps: *DependencyGraph,
         fact: Fact,
         .fc: ?*Fcu<> = null,
+        .projected: bool = false,
     ) -> !VerifyErr void {
         let source = self.paths(body, pool, deps, fact.place)!;
         let destinations = self.paths(body, pool, deps, fact.target)!;
@@ -169,6 +170,11 @@ impl DropTarget {
             let place = source.get(i).unwrap();
             for j in 0usize..destinations.len() {
                 let target = destinations.get(j).unwrap();
+                if fact.action == .capability {
+                    resources
+                        .require_access(fc.ok_or(VerifyErr.CfgMalformed)!, body, place, target, self.at)!;
+                    continue;
+                }
                 if fact.action == .sub_view {
                     resources.require_subset(place, target, self.at)!;
                     continue;
@@ -179,7 +185,7 @@ impl DropTarget {
                 }
                 let relocated = Fact { action: fact.action, place: place, target: target }
                 let local = if self.slot.root == .stack { LocalIdx.new(self.slot.ordinal) } else { null }
-                resources.record(relocated, self.at, .local = local, .fc = fc)!;
+                resources.record(relocated, self.at, .local = local, .fc = fc, .projected = projected)!;
                 deps.apply(relocated, self.at, resources)!;
             }
         }
@@ -232,12 +238,15 @@ fn opaque_drop(
     behavior: *Behavior,
     at: ExprId,
     dynamic: bool,
+    .projected: bool = false,
 ) -> !VerifyErr void {
     var unknown = Behavior { purity: 0u8, stack: null }
     unknown.flags.conservative_fallback = true;
     unknown.flags.has_dynamic_call = dynamic;
     behavior.absorb(unknown);
-    resources.record(Fact { action: .system_event, place: Place.EXTERNAL }, at)!;
+    if not projected {
+        resources.record(Fact { action: .system_event, place: Place.EXTERNAL }, at)!;
+    }
 }
 
 fn implicit_drop(
@@ -250,6 +259,7 @@ fn implicit_drop(
     site: CleanupSite,
     wi: WitnessIdx,
     paths: Slice<u32>,
+    .projected: bool = false,
 ) -> !VerifyErr void {
     let records = body.witnesses_slice();
     return error VerifyErr.MissingWitness while wi.index() >= records.len();
@@ -291,11 +301,20 @@ fn implicit_drop(
     behavior.absorb(result.behavior);
 
     if result.default_bound {
-        opaque_drop(resources, behavior, site.site_expr, false)!;
+        opaque_drop(resources, behavior, site.site_expr, false, .projected = projected)!;
     }
 
     for i in 0usize..result.facts.len() {
-        binding.apply(body, fc.pool, resources, deps, result.facts.get(i).unwrap(), .fc = fc)!;
+        binding
+            .apply(
+                body,
+                fc.pool,
+                resources,
+                deps,
+                result.facts.get(i).unwrap(),
+                .fc = fc,
+                .projected = projected,
+            )!;
     }
 }
 
@@ -457,4 +476,226 @@ test frozen_drop_maps_self_to_temporary_and_environment_to_parameter_field {
     let unknown = verify_memory_effects(fc, body.ref, graph.ref, sites.as_slice()).unwrap();
     std.panic.assert_eq(unknown.memory_kind(), 4u8);
     std.panic.assert(unknown.calls.flags.conservative_fallback);
+}
+
+-- A move between immutable locals transfers the same cleanup
+-- obligation. Never reuse provenance across a mutable assignment.
+fn aliases(body: *BodyIr<>, graph: *cfg.Cfg) -> Vec<?LocalIdx> {
+    let locals = body.locals_slice();
+    var sources = Vec<?LocalIdx>.new();
+    for i in 0usize..body.expr_count() {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        continue while not graph.reachable(id) or body.op_of(id) != luna_body_ir.RawOp.let_op;
+        let node = luna_body_ir.BodyExprView<.body = body> { id: id }
+        let .local_write(.bind { local, value, ... }) = node else { continue; }
+        let input = luna_body_ir.BodyExprView<.body = body> { id: value }
+        let .local_read(parent) = input else { continue; }
+        continue while locals[local.index()].is_mutable.* or locals[parent.index()].is_mutable.*;
+        while sources.len() <= local.index() {
+            sources.push(null);
+        }
+        sources.set(local.index(), parent);
+    }
+    sources
+}
+
+-- Convert the storage path used by cleanup glue to the ownership path
+-- named in a signature. An optional has one payload slot in storage,
+-- while its public projection is the present arm followed by field zero.
+fn owned_place(
+    fc: *Fcu<>,
+    body: *BodyIr<>,
+    site: CleanupSite,
+    paths: Slice<u32>,
+    bindings: Slice<contracts.Binding>,
+    sources: Slice<?LocalIdx>,
+) -> !VerifyErr ?Place {
+    var local = site.kind match {
+        .drop_local(x) or .drop_trait_object(x) or .drop_field { local: x, ... } => x,
+        .drop_temporary(id) => {
+            let v = luna_body_ir.BodyExprView<.body = body> { id: id }
+            let .local_read(x) = v else { return null; }
+            x
+        },
+    }
+    var steps = 0usize;
+    while local.index() < sources.len() {
+        let source? = sources[local.index()].* else { break; }
+        steps += 1usize;
+        return error VerifyErr.CfgMalformed while steps > sources.len();
+        local = source;
+    }
+    let meta = body.locals_slice().get(local.index()).ok_or(VerifyErr.CfgMalformed)!;
+    return null while meta.is_mutable;
+    var ty = meta.ty;
+    var result: ?Place = null;
+    if meta.is_param {
+        result = Place.local(body, local)!;
+    } else {
+        for i in 0usize..bindings.len() {
+            let item = bindings[i].*;
+            continue while item.local != local;
+            return null while item.origin.is_none() or (result.is_some() and result != item.origin);
+            result = item.origin;
+        }
+    }
+    let origin? = result else { return null; }
+    return null while origin.root != .param;
+    var place = origin;
+    let count = if site.path.is_empty() and (site.kind matches .drop_field { ... }) {
+        1usize
+    } else {
+        site.path.len_usize()
+    }
+    for i in 0usize..count {
+        let index = if site.path.is_empty() {
+            let .drop_field { field_idx, ... } = site.kind else { return error VerifyErr.CfgMalformed; }
+            field_idx.as(u32)
+        } else {
+            paths.get(site.path.start_usize() + i).ok_or(VerifyErr.CfgMalformed)!
+        }
+        let fields = owned.Members.of(fc, ty)!;
+        return error VerifyErr.CfgMalformed while index.as(usize) >= fields.len();
+        let tag = fc.pool.tag_of(fc.pool.callback_base(ty.core));
+        place = tag match {
+            .optional => place.payload(1u32, 0u32, site.site_expr)!,
+            .error_qualified => place.payload(index, 0u32, site.site_expr)!,
+            _ => place.project(index, site.site_expr)!,
+        }
+        ty = fields.get(index.as(usize));
+    }
+    place
+}
+
+fn permission(
+    fc: *Fcu<>,
+    body: *BodyIr<>,
+    graph: *cfg.Cfg,
+    site: CleanupSite,
+    paths: Slice<u32>,
+    sources: Slice<?LocalIdx>,
+    at: ExprId,
+) -> !VerifyErr ?Fact {
+    var entry = outcome_cases.Entry.new(body, .pool = fc.pool)!;
+    entry.ref.at_site(body, graph, at)!;
+    let path? = owned_place(fc, body, site, paths, entry.bindings.as_slice(), sources)! else {
+        return null;
+    }
+    var allowed = Vec<Fact>.new();
+    let list = body.contracts.outcomes_exprs.*;
+    for i in 0usize..list.len_usize() {
+        let id = contracts.extra_expr(body, list, i)!;
+        entry.ref.append(body, id, allowed.ref, 0u32, .implementation = true)!;
+    }
+    for i in 0usize..allowed.len() {
+        let item = allowed.get(i).unwrap();
+        return item while item.action == .drop_outcomes and item.place.covers(path);
+    }
+    null
+}
+
+-- A declared drop remains symbolic until the caller's normal ownership
+-- classification establishes a concrete type and its destructor witnesses.
+-- Call ids are visited in ascending order. The first level selects
+-- that call's formal paths, the second selects all of the drop glue
+-- for one path. No offsets are allocated for bodies without projections.
+struct DropCalls {
+    calls: Vec<usize> = Vec<usize>.new(),
+    paths: Vec<Place> = Vec<Place>.new(),
+    starts: Vec<usize> = Vec<usize>.new(),
+    fields: Vec<u32> = Vec<u32>.new(),
+    sites: Vec<CleanupSite> = Vec<CleanupSite>.new(),
+}
+
+impl DropCalls {
+    fn begin(*self, id: ExprId, path: Place) {
+        while self.calls.len() <= id.index() {
+            self.calls.push(self.paths.len());
+        }
+        self.paths.push(path);
+        self.starts.push(self.sites.len());
+    }
+
+    -- Absent means unknown. An empty slice proves the actual needs
+    -- no cleanup. An opaque destructor is a site without a witness.
+    fn lookup(*self, id: ExprId, path: Place) -> &self.sites.buffer() ?Slice<CleanupSite> {
+        let start? = self.calls.get(id.index()) else { return null; }
+        let end = self.calls.get(id.index() + 1usize).unwrap_or(self.paths.len());
+        for i in start..end {
+            continue while self.paths.get(i) != path;
+            let first = self.starts.get(i).unwrap();
+            let last = self.starts.get(i + 1usize).unwrap_or(self.sites.len());
+            let values = self.sites.as_slice();
+            return values.slice(first, last).unwrap();
+        }
+        null
+    }
+}
+
+fn subject(fc: *Fcu<>, base: TypeRef, path: Place) -> !VerifyErr ?TypeRef {
+    var ty = base;
+    var left = path.depth;
+    while left > 0u32 {
+        left -= 1u32;
+        let field = path.field_from_end(left).as(usize);
+        let tag = fc.pool.tag_of(fc.pool.callback_base(ty.core));
+        var index = field;
+        if tag matches .optional or .error_qualified {
+            return null while left == 0u32;
+            left -= 1u32;
+            return null while path.field_from_end(left) != 0u32;
+            if tag == .optional {
+                return null while field != 1usize;
+                index = 0usize;
+            }
+        }
+        let members = owned.Members.of(fc, ty)!;
+        return null while index >= members.len();
+        ty = members.get(index);
+    }
+    ty
+}
+
+test drop_projection_preserves_all_witnesses_at_the_same_call {
+    let call = ExprId.new(8u32).unwrap();
+    let next = ExprId.new(12u32).unwrap();
+    let first = Place { root: .param, ordinal: 0u32 }
+    let second = Place { root: .param, ordinal: 1u32 }
+    var store = DropCalls {}
+    std.panic.assert(store.ref.lookup(call, first).is_none());
+    store.begin(call, first);
+    for i in 0u32..2u32 {
+        store
+            .sites
+            .push(
+                CleanupSite {
+                    site_expr: call,
+                    kind: .drop_temporary(ExprId.new(3u32).unwrap()),
+                    runs_on_unwind: false,
+                    witness: WitnessIdx.new(i),
+                },
+            );
+    }
+    store.begin(call, second);
+    store.begin(next, first);
+    store
+        .sites
+        .push(
+            CleanupSite {
+                site_expr: next,
+                kind: .drop_temporary(ExprId.new(11u32).unwrap()),
+                runs_on_unwind: false,
+            },
+        );
+
+    let all = store.ref.lookup(call, first).unwrap();
+    std.panic.assert_eq(all.len(), 2usize);
+    std.panic.assert(all[0usize].witness.* == WitnessIdx.new(0u32));
+    std.panic.assert(all[1usize].witness.* == WitnessIdx.new(1u32));
+    std.panic.assert(store.ref.lookup(call, second).unwrap().is_empty());
+    std.panic.assert(store.ref.lookup(ExprId.new(9u32).unwrap(), first).is_none());
+    let dynamic = store.ref.lookup(next, first).unwrap();
+    std.panic.assert_eq(dynamic.len(), 1usize);
+    std.panic.assert(dynamic[0usize].witness.*.is_none());
+    std.panic.assert(store.ref.lookup(next, second).is_none());
 }

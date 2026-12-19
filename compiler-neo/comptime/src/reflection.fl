@@ -180,6 +180,19 @@ impl:reflection Vm {
         let selector = if unary { i.x } else { 0u32 }
         if
             i.op == RawOp.reflect_unary.code()
+                and (selector == RawOp.IMPLICIT_FILE.as(u32) or selector == RawOp.IMPLICIT_LINE.as(u32))
+        {
+            self.replayable.* = false;
+            let (file, line)? = self.implicit_site.* else { return error ComptimeErr.HostFailed; }
+            if selector == RawOp.IMPLICIT_FILE.as(u32) {
+                return error ComptimeErr.InvalidBody while i.ty != TermId.ty_str;
+                return self.string_id(file);
+            }
+            return error ComptimeErr.InvalidBody while i.ty != TermId.ty_u32;
+            return self.arena.unsigned(line.as(u64), i.ty);
+        }
+        if
+            i.op == RawOp.reflect_unary.code()
                 and (selector == RawOp.ERASE_ANY.as(u32)
                     or selector == RawOp.VALUE_AS.as(u32)
                     or selector == RawOp.VALUE_TYPE.as(u32))

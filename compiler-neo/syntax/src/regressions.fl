@@ -277,6 +277,17 @@ test declaration_families {
     check_tags(source, expected.as_slice());
 }
 
+test drop_outcomes_contributes_to_the_signature_hash {
+    let source = "fn observe(value:u32) where outcomes value'drop_outcomes {}";
+    let plain = "fn observe(value:u32) where outcomes value'reach {}";
+    let projected = signature(source);
+    let other = signature(plain);
+    std.panic.assert(projected.header_hash != other.header_hash);
+    std.panic.assert_eq(projected.body_hash, other.body_hash);
+    let expected = [AstTag.clause_outcomes, AstTag.expr_take_view];
+    check_tags(source, expected.as_slice());
+}
+
 test postfix_type_and_contextual_families {
     let source =
         "fn f(t: < x: T |- R >, p: < T -| x: T >) -> #E !SomeErr *T where requires T <: U ==> true, "

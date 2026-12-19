@@ -1,0 +1,16 @@
+diff --git a/library/std/collections/vec.fl b/library/std/collections/vec.fl
+index a6517cc7d..abb94f962 100644
+--- a/library/std/collections/vec.fl
++++ b/library/std/collections/vec.fl
+@@ -417,4 +417,5 @@ where
+     pub fn try_insert(*self, index: usize, value: T) -> !AllocErr bool
+     where
++        requires separated(self.buffer(), value'reach),
+         outcomes
+             modify(self, A.as(Allocator).alloc_state_view(alloc))
+@@ -451,4 +452,5 @@ where
+     pub fn insert(*self, index: usize, value: T) -> !DecideAllocErr(alloc) bool
+     where
++        requires separated(self.buffer(), value'reach),
+         outcomes
+             modify(self, A.as(Allocator).alloc_state_view(alloc))

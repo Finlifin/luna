@@ -381,7 +381,10 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     -- path will construct the outer success after checking the payload.
     fn literal_context(*self, want: ?TypeRef) -> ?TypeRef {
         let t = self.value_operand(want?)?;
-        return self.operand_type(t) while fc.pool.tag_of(t.core) == RawTermTag.error_qualified;
+        return self
+            .operand_type(
+                t,
+            ) while fc.pool.tag_of(t.core) matches .error_qualified or .deferred_error_result;
         t
     }
 
@@ -397,6 +400,19 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let sym? = n.name else { return error ElabErr.InvalidExpression; }
 
             if self.operand_type(context) is t? do {
+                if t.core == TermId.ty_memory_view and self.in_spec_context() {
+                    let root = fc.strings.get(sym).unwrap_or("") match {
+                        "constant" => 0u32,
+                        "heap" => 1u32,
+                        "local" => 2u32,
+                        "global" => 3u32,
+                        "tls" => 4u32,
+                        "external" => 5u32,
+                        "immortal" => 6u32,
+                        _ => return error ElabErr.InvalidExpression,
+                    }
+                    return self.emit(n, RawOp.mem_spec_nullary, luna_body_ir.pack_sub(0u8, root), t);
+                }
                 if self.nominal(t.core).is_some() {
                     return self.constructor(n, t, sym, null);
                 }
@@ -454,6 +470,27 @@ test fallible_literals_preserve_the_optional_success_carrier {
         .panic
         .assert(
             expr_tests.program("fn run() -> !E u8 where E { null }", code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
+}
+
+test deferred_error_rows_preserve_optional_literal_context {
+    let row =
+        "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; enum RetryErr { Busy, } "
+        "pure comptime fn choices(quote t:lift Type.vars.Any) -> Group<Type> "
+        "{ if true { [] } else { [RetryErr] } } ";
+    let accept =
+        std.fmt.format("{}{}", row, "fn run() -> !choices(t) ?u8 where quote t:lift *u32 { return null; }");
+    var code = 0u16;
+    let body = expr_tests.program(accept.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.optional_absent));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.optional_present));
+    let reject =
+        std.fmt.format("{}{}", row, "fn run() -> !choices(t) u8 where quote t:lift *u32 { return null; }");
+    std
+        .panic
+        .assert(
+            expr_tests.program(reject.as_str(), code.ref, .builtin_protocols = true)
                 matches error ElabErr.TypeMismatch,
         );
 }
@@ -538,4 +575,20 @@ test contextual_integers_require_a_fit_for_every_constructor {
     let other = "fn f() -> T where T, requires T == u32 or T == bool { 0 }";
     std.panic.assert(expr_tests.program(other, code.ref) matches error ElabErr.TypeMismatch);
     std.panic.assert(expr_tests.program("fn f() -> T where T { 1 }", code.ref) matches error _);
+}
+
+test spec_memory_roots_use_the_argument_type {
+    var code = 0u16;
+    let accepted =
+        expr_tests
+            .program(
+                "spec fn subset(x:MemoryView, y:MemoryView) -> bool { true } "
+                "spec fn observe(x:*?T) -> bool where T { subset(x.*'reach, .immortal) }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(accepted.ref, RawOp.mem_spec_nullary));
+    std.panic.assert(not expr_tests.contains(accepted.ref, RawOp.lit_sym));
+    let other = expr_tests.program("fn tag() -> Symbol { .immortal }", code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(other.ref, RawOp.lit_sym));
 }

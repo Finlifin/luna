@@ -59,6 +59,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     scope_start: usize = 0usize,
     holes: ?u8 = null,
     staging: bool = false,
+    open_selector: bool = false,
     const_initializer: bool = false,
     checking_inline: bool = false,
     observing_inline: bool = false,
@@ -67,6 +68,8 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     observed_types: Vec<TermId> = Vec<TermId>.new(),
     classifiers: Vec<receiver_cases.Definition> = Vec<receiver_cases.Definition>.new(),
     checking_contract: bool = false,
+    scalar_specs: ?*Vec<DeclId> = null,
+    abstract_scalars: bool = false,
     observing_pattern: bool = false,
     observed_slots: Vec<LocalIdx> = Vec<LocalIdx>.new(),
     spec_call: ?spec_views.Invocation = null,
@@ -103,6 +106,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     impl use @expr_overloads.overloads;
     impl use @patterns.patterns;
     impl use @calls.calls;
+    impl use @calls.closed_guards;
     impl use @call_goals.goals;
     impl use @expr_protocol_calls.protocol_calls;
 }
@@ -139,7 +143,32 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
     fn value_type(*self, e: ExprId) -> TypeRef = self.unit.*.body.body.ty_of(e).unwrap();
 
+    -- A field of a dereferenced record is also a place. Build only
+    -- the pointer chain when borrowing it. Keep the original load for
+    -- by-value users and never treat a loaded pointer as its slot.
+    fn borrowed_address(*self, n: HirNode, place: ExprId, result: TypeRef) -> ?ExprId {
+        let body = self.unit.*.body.body;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: place }
+        if view is .memory(.unary { op: .read_ptr, value }) do {
+            return value while self.value_type(value) == result;
+        }
+        let .aggregate(.field { op, value, index }) = view else { return null; }
+        return null while not (op matches .field or .anon_field);
+        let base = self.value_type(value);
+        return null while self.packed_field(base);
+        let pointer = self.borrowed_address(n, value, self.pointer_to(base))?;
+        let kind = if op == RawOp.field { RawOp.ptr_field } else { RawOp.ptr_anon_field }
+        let packed = luna_body_ir.pack2(pointer.raw_u32(), index);
+        self.unit.*.body.push_expr(kind, packed, result, .span = n.span)
+    }
+
     fn emit(*self, n: HirNode, op: RawOp, data: u64, result: TypeRef) -> ExprId {
+        if op == RawOp.address_of {
+            let place = ExprId.new(data.as(u32)).unwrap();
+            if self.borrowed_address(n, place, result) is address? do {
+                return address;
+            }
+        }
         self.unit.*.body.push_expr(op, data, result, .span = n.span)
     }
 
@@ -194,6 +223,24 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return error ElabErr.UnknownName while not row.modifiers.is_comptime
             or not (row.item_tag matches .fn_def or .fn_decl);
         binder.ref.function(row.node, row.modifiers, false)
+    }
+
+    -- A static has a frozen initializer and a distinct storage identity.
+    -- Read its place at runtime so address formation (including an implicit
+    -- method borrow) can recover that identity through the dereference.
+    fn runtime_static(*self, n: HirNode, d: DeclId, sig: TermId) -> !ElabErr ?ExprId {
+        let source? = fc.decls.source(d) else { return null; }
+        return null while source.owner.item_tag != .static_def;
+        let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
+        return error self
+            .reject(
+                .ComptimeFailed,
+                luna_base.diag_codes.E2503,
+                "a static storage location cannot be read at comptime",
+                .hint = "use a const binding for a compile-time value",
+            ) while self.phase() == .comptime_phase or owner.item_tag == .static_def;
+        let addr = self.emit(n, RawOp.static_address, d.raw_u32().as(u64), self.pointer_to(ty(sig)));
+        self.emit(n, RawOp.read_ptr, addr.raw_u32().as(u64), ty(sig))
     }
 
     fn constant_value(*self, n: HirNode, d: DeclId, sig: TermId) -> !ElabErr ?ExprId {
@@ -327,6 +374,9 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
 
             let sig = self.signature(d)!;
+            if self.runtime_static(n, d, sig)! is value? do {
+                return value;
+            }
             if sigs.function_core(fc, sig).is_some() {
                 self.check_callable_value(d)!;
                 return self.emit(n, RawOp.function, d.raw_u32().as(u64), ty(sig));
@@ -718,18 +768,20 @@ pub fn elaborate_contract(
     pt: *PerThread<fc>,
     input: UnitInput,
     unit: *UnitElab<>,
+    .scalar_specs: ?*Vec<DeclId> = null,
+    .abstract_scalars: bool = false,
 ) -> #emit_diag !ElabErr void where quote fc: *Fcu {
     let owner = input.owner(unit.owner.*).ok_or(ElabErr.InvalidDeclaration)!;
     sigs.bind_parameters<fc>(input, unit)!;
-    var state = Expressions<
-        fc,
-        RuntimeOwner> {
+    var state = Expressions<fc, RuntimeOwner> {
         pt: pt,
         input: input,
         unit: unit,
         returns: unit.result.*,
         site: owner.node,
         frames: Vec<Frame>.new(),
+        scalar_specs: scalar_specs,
+        abstract_scalars: abstract_scalars,
     }
     state.checking_contract = true;
     infra_contracts.lower(state.ref, owner)! {

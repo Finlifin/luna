@@ -28,7 +28,8 @@ pub struct MemoryEffects {
 }
 
 struct Analysis {
-    frontier: ?ExprId = null,
+    drop_calls: ?*drop_effects.DropCalls = null,
+    guard_facts: Vec<outcome_cases.Predicate> = Vec<outcome_cases.Predicate>.new(),
 
     impl use @memory_flow.origins;
 
@@ -42,6 +43,7 @@ struct Analysis {
     async_arm: ?ExprId = null,
     captures: ExtraSlice = ExtraSlice.EMPTY,
     escaping_exit: bool = false,
+    empty_views: ?*pipeline.EmptyViews = null,
 }
 
 fn borrowed(pool: *SemanticPool<>, ty: TermId) -> bool {
@@ -140,6 +142,7 @@ fn returned(ctx: *Analysis, graph: *DependencyGraph, value: ExprId, at: ExprId) 
             .record(
                 Fact { action: .returned, place: p },
                 at,
+                .projected = graph.projected_result(.register(value), p),
                 .created = graph.origin(.register(value), p),
                 .fc = ctx.fc.*,
             )!;
@@ -175,6 +178,40 @@ fn direct_receiver(body: *BodyIr<>, pointer: ExprId) -> bool {
         }
     }
     false
+}
+
+-- Loads, scalar arithmetic and control flow do not invalidate the
+-- entry snapshot. Calls are checked against their separate declaration
+-- contracts in invoke. Everything else is conservative.
+fn preserves_entry(body: *BodyIr<>, id: ExprId) -> bool {
+    let view = BodyExprView<.body = body> { id: id }
+    view match {
+        .constant(_)
+        or .local_read(_)
+        or .local_write(.bind { ... })
+        or .local_write(.pattern { ... })
+        or .arithmetic(_)
+        or .control_flow(.branch { ... })
+        or .control_flow(.block { ... })
+        or .control_flow(.scope { ... })
+        or .memory(.field { op: .ptr_field, ... })
+        or .memory(.unary { op: .read_ptr, ... })
+        or .call(.function { ... })
+        or .call(.method { ... })
+        or .call(.simple { ... })
+        or .call(.general { ... })
+        or .call(.planned { ... }) => true,
+        _ => false,
+    }
+}
+
+fn read_only_contract(draft: *Draft) -> bool {
+    return false while not draft.declared_bound.* or draft.default_bound.*;
+    for i in 0usize..draft.facts.len() {
+        let action = draft.facts.get(i).unwrap().action;
+        return false while not (action matches .read or .separated or .sub_view or .returned or .empty);
+    }
+    true
 }
 
 impl Analysis {
@@ -528,7 +565,7 @@ impl Analysis {
                 let call = Call.read(body, id)!;
 
                 if call is site? do {
-                    self.invoke(graph, id, site)!;
+                    self.invoke(graph, id, site, cfg)!;
                 }
             },
 
@@ -564,14 +601,14 @@ impl Analysis {
         while left != 0u32 {
             let head = left - 1u32;
             break while builtin.math.bit_and(path.indirect.wrapping_shr(head), 1u32) != 0u32;
-            let index = path.path.wrapping_shr(8u32 * head)'bitvec[0..8].as(u32);
+            let index = path.field_from_end(head);
             let v = BodyExprView<.body = body> { id: value }
             v match {
                 .aggregate(.variant { decl: _, index: tag, fields }) => {
                     break while left < 2u32;
                     return null while tag != index;
                     left -= 2u32;
-                    let field = path.path.wrapping_shr(8u32 * left)'bitvec[0..8].as(usize);
+                    let field = path.field_from_end(left).as(usize);
                     value = extra_expr(body, fields, field)!;
                 },
                 .aggregate(.record { decl: _, fields }) => {
@@ -654,6 +691,7 @@ impl Analysis {
         path: Place,
         fuel: u32,
         .elements: bool = false,
+        .result_view: bool = false,
     ) -> !VerifyErr void {
         if path.root == .stack and path.indirect != 0u32 {
             return error VerifyErr.MemoryBudgetExceeded(id) while fuel == 0u32;
@@ -666,30 +704,26 @@ impl Analysis {
                 continue while builtin.math.bit_and(path.indirect.wrapping_shr(suffix), 1u32) == 0u32;
 
                 -- A cell projection describes the slot itself.
-                break while builtin.math.bit_and(path.path.wrapping_shr(suffix * 8u32), 255u64) != 0u64;
+                break while path.field_from_end(suffix) != 0u32;
 
                 -- Loading a pointer through a local consumes only the
                 -- dereference. Retain the fields leading to the pointer
                 -- on intact inputs. A repacked value already carries its
                 -- component origins directly.
                 let consumed = suffix + 1u32;
-                let field = Place {
-                    root: path.root,
-                    ordinal: path.ordinal,
-                    depth: path.depth - consumed,
-                    path: if consumed == path.depth {
-                        0u64
-                    } else {
-                        path.path.wrapping_shr(consumed * 8u32)
-                    },
-                }
+                let field = path.prefix(path.depth - consumed, id)!;
                 let sources = graph.origins(.local(local), id, .component = field)!;
                 if sources.is_empty() {
                     -- An opaque descriptor can carry a dependency even
                     -- when its representation has only scalar fields.
                     if meta.is_param or meta.is_env_param {
                         let formal = Place.local(body, local)!;
-                        graph.depend(.register(id), path.tail(suffix, field.rebase(formal, id)!, id)!);
+                        graph
+                            .depend(
+                                .register(id),
+                                path.tail(suffix, field.rebase(formal, id)!, id)!,
+                                .projected_result = result_view,
+                            );
                         return;
                     }
 
@@ -701,12 +735,19 @@ impl Analysis {
                 }
                 for j in 0usize..sources.len() {
                     let base = sources.get(j).unwrap();
-                    self.return_path(graph, id, path.tail(suffix, base, id)!, fuel - 1u32)!;
+                    self
+                        .return_path(
+                            graph,
+                            id,
+                            path.tail(suffix, base, id)!,
+                            fuel - 1u32,
+                            .result_view = result_view,
+                        )!;
                 }
                 return;
             }
         }
-        graph.depend(.register(id), path);
+        graph.depend(.register(id), path, .projected_result = result_view);
     }
 
     fn empty_carried(*self, site: Call, path: Place) -> !VerifyErr bool {
@@ -728,8 +769,14 @@ impl Analysis {
         f: Fact,
         pending: *Vec<Fact>,
         .elements: bool = false,
+        .result_view: bool = false,
     ) -> !VerifyErr void {
         return while f.action == .empty;
+        if self.empty_views.* is evidence? do {
+            if f.place.projection is member? do {
+                return while evidence.includes(id, f.place, member);
+            }
+        }
         let from = if
             elements
                 and f.action == .returned
@@ -741,6 +788,19 @@ impl Analysis {
             graph.origins(.register(input), id, .component = f.place)!
         } else {
             self.origins(graph, site, id, f.place)!
+        }
+        if f.action == .capability {
+            return error VerifyErr
+                .SeparationUnproven(
+                    passes.MemoryIssue { id: id, fact: f, declaration: site.callee },
+                ) while from.is_empty() and self.oracle.*.final_round.*;
+            for i in 0usize..from.len() {
+                self
+                    .output
+                    .resources
+                    .require_access(self.fc.*, self.body.*, from.get(i).unwrap(), f.target, id)!;
+            }
+            return;
         }
         let to = self.origins(graph, site, id, f.target)!;
 
@@ -760,7 +820,7 @@ impl Analysis {
         for i in 0usize..from.len() {
             let p = from.get(i).unwrap();
             if f.action == .returned {
-                self.return_path(graph, id, p, 4u32, .elements = elements)!;
+                self.return_path(graph, id, p, 4u32, .elements = elements, .result_view = result_view)!;
                 continue;
             }
 
@@ -797,7 +857,7 @@ impl Analysis {
         }
     }
 
-    fn invoke(*self, graph: *DependencyGraph, id: ExprId, site: Call) -> !VerifyErr void {
+    fn invoke(*self, graph: *DependencyGraph, id: ExprId, site: Call, cfg: *Cfg) -> !VerifyErr void {
         let body = self.body.*;
         let fc = self.fc.*;
         let d = if site.callee is decl? do {
@@ -809,8 +869,16 @@ impl Analysis {
             Draft { behavior: Behavior { purity: 0u8, stack: null }, default_bound: true }
         }
 
-        if self.frontier.* == id and d.declared_bound and not d.default_bound {
-            if outcome_cases.forwarding(fc, body, site)! is branches? do {
+        let at_entry = graph.entry_preserved.*;
+        graph.entry_preserved.* = at_entry and read_only_contract(d.ref);
+
+        -- A private draft keeps its inferred behavior and obligations.
+        -- Only an independently registered, matching case contract can
+        -- refine that draft. An opaque default is never evidence.
+        if not d.default_bound and cfg.reachable(id) {
+            let forwarded =
+                outcome_cases.forwarding(fc, body, site, self.guard_facts.as_slice(), at_entry)!;
+            if forwarded is branches? do {
                 var other = graph.copy();
                 let alternate = self.oracle.*.resolve(fc, body.owner.*, site.callee.unwrap())!;
                 self.apply_case(graph, id, site, d, branches.ref.yes, branches.ref.no)!;
@@ -819,7 +887,73 @@ impl Analysis {
                 return;
             }
         }
-        self.apply_call(graph, id, site, d)
+        let result_view =
+            site.callee.is_none()
+                and call_projections
+                    .result_matches(
+                        fc.pool,
+                        body,
+                        graph,
+                        self.output.scoped,
+                        cfg,
+                        id,
+                        site,
+                        self.output.resources.result_views.as_slice(),
+                    )!;
+        self.apply_call(graph, id, site, d, .result_view = result_view)
+    }
+
+    -- The permission travels with the actual value. It never authorizes
+    -- an unrelated effect of the callee or a drop of a sibling argument.
+    fn instantiate_drop(
+        *self,
+        graph: *DependencyGraph,
+        id: ExprId,
+        site: Call,
+        path: Place,
+    ) -> !VerifyErr void {
+        let body = self.body.*;
+        let actual = site.argument(body, path.ordinal.as(usize))!;
+        let resources = self.output.resources;
+        let planned = if self.drop_calls.* is entries? do { entries.lookup(id, path) } else { null }
+        if planned is known? do {
+            return while known.is_empty();
+        }
+        var projected = false;
+        if self.output.scoped.formal_value(body, actual)! is base? do {
+            let mapped = path.rebase(base, id)!;
+            if mapped.root == .param and mapped.indirect == 0u32 and not mapped.carried {
+                let fact = Fact { action: .drop_outcomes, place: mapped }
+                projected = fact.permits(resources.obligations.as_slice());
+                if projected {
+                    resources.record(fact, id)!;
+                }
+            }
+        }
+        let sites? = planned else {
+            return drop_effects
+                .opaque_drop(resources, self.output.calls, id, false, .projected = projected);
+        }
+        let fields = self.drop_calls.*.unwrap().fields.as_slice();
+        for i in 0usize..sites.len() {
+            let cleanup = sites[i].*;
+            let idx? = cleanup.witness else {
+                drop_effects.opaque_drop(resources, self.output.calls, id, false, .projected = projected)!;
+                continue;
+            }
+            implicit_drop(
+                self.fc.*,
+                body,
+                self.oracle.*,
+                resources,
+                graph,
+                self.output.calls,
+                cleanup,
+                idx,
+                fields,
+                .projected = projected,
+            )!;
+        }
     }
 
     fn apply_case(
@@ -841,8 +975,31 @@ impl Analysis {
         var keep = 0usize;
         for i in 0usize..d.facts.len() {
             let f = d.facts.get(i).unwrap();
-            continue while excluded.effects.as_slice().contains(f.ref)
-                and not selected.effects.as_slice().contains(f.ref);
+            if d.declared_bound {
+                continue while excluded.effects.as_slice().contains(f.ref)
+                    and not selected.effects.as_slice().contains(f.ref);
+            } else if
+                (f.action matches .read or .write or .move or .kill or .system_event)
+                    and f.permits(excluded.effects.as_slice())
+            {
+                -- SCC inference may preserve a more specific field, or
+                -- coalesce several observations into an enclosing place.
+                -- Never erase the latter if any selected effect overlaps
+                -- it. A pending callback or drop can also contribute it.
+                var possible = false;
+                for j in 0usize..selected.effects.len() {
+                    let other = selected.effects.get(j).unwrap();
+                    if
+                        (other.action matches .call_outcomes or .drop_outcomes)
+                            or other.covers(f)
+                            or f.covers(other)
+                    {
+                        possible = true;
+                        break;
+                    }
+                }
+                continue while not possible;
+            }
             d.facts.set(keep, f);
             keep += 1usize;
         }
@@ -851,9 +1008,20 @@ impl Analysis {
         bounds.truncate(mark);
     }
 
-    fn apply_call(*self, graph: *DependencyGraph, id: ExprId, site: Call, d: Draft) -> !VerifyErr void {
+    fn apply_call(
+        *self,
+        graph: *DependencyGraph,
+        id: ExprId,
+        site: Call,
+        draft: Draft,
+        .result_view: bool = false,
+    ) -> !VerifyErr void {
         let body = self.body.*;
         let fc = self.fc.*;
+        var d = draft;
+        if site.callee.is_some() {
+            call_projections.instantiate(fc, self.oracle.*, self.output.scoped, body, id, site, d.ref)!;
+        }
         var behavior = d.behavior;
         var flags = behavior.flags;
         flags.has_dynamic_call = flags.has_dynamic_call or site.dynamic or site.callee.is_none();
@@ -864,7 +1032,18 @@ impl Analysis {
 
         if d.default_bound {
             let observe = d.behavior.flags.is_spec;
-            if not observe {
+            let resources = self.output.resources;
+            let projected =
+                site.callee.is_none()
+                    and call_projections
+                        .matches_site(
+                            body,
+                            graph,
+                            self.output.scoped,
+                            site,
+                            resources.obligations.as_slice(),
+                        )!;
+            if not observe and not projected {
                 self
                     .output
                     .resources
@@ -911,6 +1090,8 @@ impl Analysis {
                         site.argument(body, i)!,
                         unknown_contract and not confined and not through_result,
                         infer_result and not confined,
+                        .projected = projected,
+                        .result_view = result_view,
                         .observe = observe,
                     )!;
             }
@@ -955,11 +1136,16 @@ impl Analysis {
             }
             results.push(result);
         }
-        let scalar =
-            d.transports_elements and element_origins.scalar(fc.pool, body.ty_of(id).unwrap().core);
+        let empty_elements =
+            d.transports_elements
+                and element_origins.dependency_free(fc, body.ty_of(id).unwrap(), .transported = true);
         for i in 0usize..d.facts.len() {
             let fact = d.facts.get(i).unwrap();
-            continue while scalar and fact.action == .returned;
+            if fact.action == .drop_outcomes {
+                self.instantiate_drop(graph, id, site, fact.place)!;
+                continue;
+            }
+            continue while empty_elements and fact.action == .returned;
             if not results.is_empty() and d.renewed_results.as_slice().contains(fact.place.ref) {
                 continue while fact.action == .returned;
                 if fact.action == .kill {
@@ -967,7 +1153,16 @@ impl Analysis {
                     continue;
                 }
             }
-            self.relocate(graph, site, id, fact, pending.ref, .elements = d.transports_elements)!;
+            self
+                .relocate(
+                    graph,
+                    site,
+                    id,
+                    fact,
+                    pending.ref,
+                    .elements = d.transports_elements,
+                    .result_view = result_view,
+                )!;
         }
 
         -- Include newly connected dependencies in invalidation.
@@ -1134,6 +1329,7 @@ fn run_region(
     region: Region,
     table: *FlowTable,
     work: *Worklist<>,
+    .projected_drops: Slice<Fact> = Slice<Fact>.empty(),
 ) -> !VerifyErr void {
     let body = ctx.body.*;
     let fc = ctx.fc.*;
@@ -1141,14 +1337,17 @@ fn run_region(
     var bounds = outcome_cases.Bounds {}
 
     if region.closure.is_none() {
-        bounds.ref.prepare(body, cfg, ctx.output.resources.obligations.as_slice(), .pool = fc.pool)!;
+        bounds
+            .ref
+            .prepare(body, cfg, ctx.output.resources.obligations.as_slice(), .pool = fc.pool, .fc = fc)!;
     }
 
-    ctx.frontier.* = bounds.frontier;
     let entry = region.entry.index();
     let budget = 64usize * count + 1024usize;
     var visits = 0usize;
-    table.incoming.set(entry, initial(ctx, region)!);
+    var start = initial(ctx, region)!;
+    start.entry_preserved = bounds.active;
+    table.incoming.set(entry, start);
 
     let _ = work.schedule(entry).unwrap();
     while work.pop() is i? do {
@@ -1157,16 +1356,26 @@ fn run_region(
         return error VerifyErr.MemoryBudgetExceeded(id) while visits > budget;
 
         var state = table.take_state(i)!;
-        bounds.ref.install(body, cfg, id, ctx.output.resources.obligations)!;
+        bounds.ref.install(body, cfg, id, ctx.output.resources.obligations, ctx.guard_facts)!;
+        state.entry_preserved = state.entry_preserved and preserves_entry(body, id);
         ctx.step(state.ref, id, cfg)!;
 
         var cleanup = table.first.get(i).unwrap();
         while cleanup is j? do {
+            state.entry_preserved = false;
             let site = sites[j].*;
             cleanup = table.next.get(j).unwrap();
 
+            var projected = false;
+            if projected_drops.get(j) is permission? do {
+                if permission.action == .drop_outcomes {
+                    projected = true;
+                    ctx.output.resources.record(permission, id, .verified_drop = true)!;
+                }
+            }
             let wi? = site.witness else {
-                drop_effects.opaque_drop(ctx.output.resources, ctx.output.calls, id, true)!;
+                drop_effects
+                    .opaque_drop(ctx.output.resources, ctx.output.calls, id, true, .projected = projected)!;
                 continue;
             }
 
@@ -1180,6 +1389,7 @@ fn run_region(
                 site,
                 wi,
                 paths,
+                .projected = projected,
             )!;
         }
 
@@ -1196,6 +1406,9 @@ fn analyze(
     sites: Slice<CleanupSite>,
     paths: Slice<u32>,
     sig: *Signature,
+    .projected_drops: Slice<Fact> = Slice<Fact>.empty(),
+    .drop_calls: ?*drop_effects.DropCalls = null,
+    .empty_views: ?*pipeline.EmptyViews = null,
 ) -> !VerifyErr MemoryEffects {
     let bounds = declared(body, .pool = fc.pool)!;
     let id = body.owner.*;
@@ -1206,7 +1419,7 @@ fn analyze(
         obligations: bounds,
         explicit: not body.contracts.outcomes_exprs.*.is_empty(),
         interface: boundary(fc, id),
-        explicit_return: not sig.returns.is_empty(),
+        explicit_return: sig.declares_reach.*,
         pure_call: sig.pure_call.*,
         requirement: requirement,
         collect_returns: true,
@@ -1217,12 +1430,13 @@ fn analyze(
     for i in 0usize..resources.obligations.len() {
         let f = resources.obligations.get(i).unwrap();
 
-        if f.action matches .separated or .sub_view {
+        if f.action matches .separated or .sub_view or .capability {
             resources.facts.push(f);
             resources.sites.push(cfg.entry.*);
         }
     }
 
+    resources.result_views.extend_from_slice(sig.views.as_slice());
     for i in 0usize..sig.returns.len() {
         resources.obligations.push(Fact { action: .returned, place: sig.returns.get(i).unwrap() });
     }
@@ -1233,7 +1447,15 @@ fn analyze(
         callsite_behaviors: Vec<u32>.new(),
     }
 
-    var ctx = Analysis { fc: fc, body: body, oracle: oracle, output: output, root: cfg.entry.* }
+    var ctx = Analysis {
+        fc: fc,
+        body: body,
+        oracle: oracle,
+        output: output,
+        root: cfg.entry.*,
+        empty_views: empty_views,
+    }
+    ctx.drop_calls = drop_calls;
     let count = body.expr_count();
     if body.flags.*.has_async_effect or body.ops_slice().contains(RawOp.effect_handle.ref) {
         for _ in 0usize..body.locals_slice().len() {
@@ -1282,8 +1504,9 @@ fn analyze(
         ctx.escaping_exit = false;
         let region = cfg.regions[i].*;
         run_region(ctx.ref, cfg, sites, paths, region, table.ref, work.ref)!;
+        let literal = region.closure.ok_or(VerifyErr.CfgMalformed)!;
+        ctx.output.scoped.save_closure(literal, ctx.output.resources.facts.as_slice(), ctx.output.calls);
         if not callbacks.retains(ctx.output.resources.facts.as_slice(), .allow_result = true) {
-            let literal = region.closure.ok_or(VerifyErr.CfgMalformed)!;
             ctx.output.scoped.result_literals.push(literal);
             if not ctx.escaping_exit and not callbacks.retains(ctx.output.resources.facts.as_slice()) {
                 ctx.output.scoped.literals.push(literal);
@@ -1328,7 +1551,16 @@ fn analyze(
             ctx.scalar_signature = signature;
         }
     }
-    run_region(ctx.ref, cfg, sites, paths, cfg.regions[0usize].*, table.ref, work.ref)!;
+    run_region(
+        ctx.ref,
+        cfg,
+        sites,
+        paths,
+        cfg.regions[0usize].*,
+        table.ref,
+        work.ref,
+        .projected_drops = projected_drops,
+    )!;
     if ctx.output.resources.missing_return is issue? do {
         sig.missing.extend_from_slice(ctx.output.resources.missing.as_slice());
 

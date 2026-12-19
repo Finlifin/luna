@@ -721,6 +721,60 @@ test payload_destructors_follow_optional_presence_and_error_identity {
     std.panic.assert_eq(success.witness, wi);
 }
 
+test optional_projection_drops_the_selected_associated_type {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let iface = fc.decls.add();
+    let member = fc.decls.add();
+    let item = fc.decls.add();
+    let drop = fc.decls.add();
+    std.panic.assert(fc.decls.set_associated(iface, [member].as_slice()));
+
+    let token = typed(fc.pool.alloc_term(RawTermTag.nominal_nullary, item.raw_u32()));
+    var index = luna_fcu.ImplIndexBuilder.new();
+    let slots = index.terms([token.core].as_slice());
+    let entry = luna_fcu.ImplEntry {
+        impl_decl: fc.decls.add(),
+        trait_decl: iface,
+        subject: TermId.ty_u8,
+        phase: .runtime,
+        assoc_types: slots,
+    }
+    std.panic.assert(index.add_for(fc.pool, entry));
+    fc.impl_index.* = index.freeze();
+
+    let data = [iface.raw_u32(), member.raw_u32(), TermId.ty_u8.raw_u32(), 0u32];
+    let projected = fc.pool.intern(RawTermTag.associated_type, 0u32, data.as_slice());
+    let opt = typed(fc.pool.alloc_term(RawTermTag.optional, projected.raw_u32()));
+    var pt = PerThread<unit.ref>.new(0u8);
+    var ov = ImplOverlay<>.new();
+    ov.register(.resource(.drop), drop);
+    ov.push_local_impl(local_impl(token, drop));
+    var b = BodyIrBuilder<>.new(fc.decls.add());
+    let local = b.push_local(param(opt)).unwrap();
+    let wi = b.push_witness(record(token, drop)).unwrap();
+    let root = b.push_expr(RawOp.unit, 0u64, typed(TermId.ty_unit));
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    let plan = verify_affine_cleanup(pt.ref, body.ref, graph.ref, ov.ref).unwrap();
+    std.panic.assert_eq(plan.sites.len(), 1usize);
+    let site = plan.sites.get(0usize).unwrap();
+    std.panic.assert_eq(site.kind, CleanupKind.drop_field { local: local, field_idx: 0u16 });
+    std.panic.assert_eq(site.witness, wi);
+
+    -- A single field index lives in the cleanup kind. Only longer
+    -- paths need an extra slice in the generic certificate.
+    std.panic.assert(site.path.is_empty());
+
+    let concrete = affine_cleanup.concrete_cleanup(pt.ref, ov.ref, opt).unwrap();
+    std.panic.assert_eq(concrete.steps.len(), 1usize);
+    let step = concrete.steps.get(0usize).unwrap();
+    std.panic.assert(step.custom);
+    std.panic.assert_eq(step.ty, token);
+    std.panic.assert_eq(step.path.len, 1u32);
+    std.panic.assert_eq(concrete.paths.get(step.path.start_usize()), 0u32);
+}
+
 test captured_replacement_destroys_the_old_value_and_retains_the_new_one {
     var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;

@@ -98,6 +98,7 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         n: HirNode,
         want: ?TypeRef,
         .infer_context: bool = false,
+        .plain: bool = false,
         .inputs: ?Slice<TypeRef> = null,
     ) -> !ElabErr ExprId {
         let mark = self.unit.*.slots.len();
@@ -225,6 +226,7 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let inferred = fc.pool.subst_term(fn_type, components.as_slice());
         var out = contextual(fc.pool, inferred, context.as_slice());
 
+        var known_plain = false;
         if want is target? do {
             let head = fc.pool.tag_of(target.core);
             if infer_context {
@@ -233,16 +235,18 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 let sig = self.component(target, self.signature_term(target.core, 1usize)!);
                 out = contextual(fc.pool, sig, context.as_slice());
             } else if head != RawTermTag.closure_qualified {
-                return error self
-                    .reject(
-                        .TypeMismatch,
-                        luna_base.diag_codes.E2260,
-                        "a capturing closure cannot coerce to a plain function",
-                        .hint = "accept a closure parameter or pass the captured values explicitly",
-                    ) while not context.is_empty();
+                known_plain = true;
                 out = target;
             }
         }
+
+        return error self
+            .reject(
+                .TypeMismatch,
+                luna_base.diag_codes.E2260,
+                "a capturing closure cannot coerce to a plain function",
+                .hint = "accept a closure parameter or pass the captured values explicitly",
+            ) while (plain or known_plain) and not context.is_empty();
 
         self.unit.*.body.packet_expr(RawOp.closure, .expr(body), packet.as_slice(), out, .span = n.span)! {
             _ => return error ElabErr.InvalidExpression,

@@ -2,11 +2,12 @@ use encoding.data_is_term;
 use pool.SemanticPool;
 use std.collections.HashSet;
 use std.prelude.*;
-use term_ids.{RawTermTag, TermId}
+use term_ids.{RawTermTag, RuntimeEnvId, TermId}
 
 struct ArgumentScope {
     pool: *SemanticPool<>,
     seen: HashSet<u64>,
+    env: RuntimeEnvId = RuntimeEnvId.empty,
 }
 
 impl ArgumentScope {
@@ -22,7 +23,16 @@ impl ArgumentScope {
             let (level, _, _) = pool.bound_parts(id);
             return level < frames;
         }
-        return false while (tag matches .hole or .rigid_runtime or .rigid_type or .rigid_value);
+        if tag == RawTermTag.hole {
+            let data = pool.data_of(id);
+            return false while data / 65_536u32 != 2u32;
+            let atom? = pool.env_atom(self.env.*, data'bitvec[0..16].as(usize)) else { return false; }
+
+            -- A fresh slot is a concrete origin in this body. A quote
+            -- parameter and its fields can still denote the global.
+            return atom.kind == .local_slot;
+        }
+        return false while (tag matches .rigid_runtime or .rigid_type or .rigid_value);
         return false while (tag
             matches .comptime_call or .associated_type or .associated_value or .associated_type_call);
         if data_is_term(tag) {
@@ -42,8 +52,12 @@ impl ArgumentScope {
 
 -- A quote needs only the identity. Unlike an ordinary comptime
 -- argument, a global runtime term need not supply a runtime value.
-pub fn closed_identity(pool: *SemanticPool<>, term: TermId) -> bool {
-    var scope = ArgumentScope { pool: pool, seen: HashSet<u64>.new() }
+pub fn closed_identity(
+    pool: *SemanticPool<>,
+    term: TermId,
+    .env: RuntimeEnvId = RuntimeEnvId.empty,
+) -> bool {
+    var scope = ArgumentScope { pool: pool, seen: HashSet<u64>.new(), env: env }
     scope.ref.closed(term, 0u32, 0u32)
 }
 

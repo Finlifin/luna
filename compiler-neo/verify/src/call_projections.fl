@@ -1,0 +1,375 @@
+{-
+    Match the invocation as a whole. Authorizing each argument separately
+    would lose order, aliases, and the identity of the called function.
+-}
+use calls.Call;
+use graphs.DependencyGraph;
+use luna_body_ir.{BodyIr, ExprId}
+use luna_pool.{RawTermTag, SemanticPool, TermId}
+use oracle.{Draft, Oracle}
+use passes.VerifyErr;
+use places.{Fact, Place}
+use std.prelude.*;
+
+fn declared(fc: *luna_fcu.Fcu<>, id: luna_base.DeclId) -> !VerifyErr bool {
+    let contract = fc.contract_words(id)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    let words? = contract else { return false; }
+    return error VerifyErr.CfgMalformed while words.len() % Fact.WIDTH != 0usize;
+    for i in 0usize..words.len() / Fact.WIDTH {
+        let item = Fact.decode(words.as_slice(), i * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
+        return true while item.action matches .call_outcomes or .drop_outcomes;
+    }
+    false
+}
+
+fn permits(bounds: Slice<Fact>, actual: Slice<Fact>, at: usize) -> bool {
+    let header = actual[at].*;
+    let n = header.target.ordinal.as(usize);
+    return false while n >= actual.len() - at;
+    for i in 0usize..bounds.len() {
+        continue while bounds[i].* != header or n >= bounds.len() - i;
+        var same = true;
+        for j in 1usize..n + 1usize {
+            let arg = actual[at + j].*;
+            same = same and arg.action == .call_argument and bounds[i + j].* == arg;
+        }
+        return true while same;
+    }
+    false
+}
+
+fn operand(
+    body: *BodyIr<>,
+    graph: *DependencyGraph,
+    scoped: *callbacks.ArgumentProofs,
+    value: ExprId,
+) -> !VerifyErr ?Place {
+    if scoped.formal_value(body, value)! is formal? do {
+        return formal;
+    }
+    let origins = graph.origins(.register(value), value)!;
+    return null while origins.len() != 1usize or not graph.intact(.register(value));
+    origins.get(0usize)
+}
+
+fn matches_site(
+    body: *BodyIr<>,
+    graph: *DependencyGraph,
+    scoped: *callbacks.ArgumentProofs,
+    site: Call,
+    facts: Slice<Fact>,
+) -> !VerifyErr bool {
+    return false while facts.is_empty();
+    let callback? = site.function else { return false; }
+    let function? = operand(body, graph, scoped, callback)! else { return false; }
+    for i in 0usize..facts.len() {
+        let header = facts[i].*;
+        continue while header.action != .call_outcomes
+            or header.place != function
+            or header.target.ordinal.as(usize) != site.count();
+        return error VerifyErr.CfgMalformed while site.count() >= facts.len() - i;
+        var same = true;
+        for j in 0usize..site.count() {
+            let item = facts[i + 1usize + j].*;
+            return error VerifyErr.CfgMalformed while item.action != .call_argument
+                or item.place != function;
+            let actual = operand(body, graph, scoped, site.argument(body, j)!)!;
+            same = same and actual == item.target;
+        }
+        return true while same;
+    }
+    false
+}
+
+-- A result may be named by several arms. If a discriminator is still
+-- unknown, both of its alternatives must authorize this same invocation.
+-- The search branches only on selectors present in the matching views.
+fn guards_cover(
+    pool: *SemanticPool<>,
+    views: Slice<TermId>,
+    start: usize,
+    selected: *Vec<Place>,
+    id: ExprId,
+    fuel: *usize,
+    depth: u32,
+) -> !VerifyErr bool {
+    return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
+    var split: ?Place = null;
+    for i in 0usize..views.len() {
+        let view = views[i].*;
+        var missing: ?Place = null;
+        var possible = true;
+        for j in start..pool.extra_slice(view).len_usize() {
+            return error VerifyErr.MemoryBudgetExceeded(id) while fuel.* == 0usize;
+            fuel.* -= 1usize;
+            let guard = signatures.term(pool, view, j)!;
+            let path = signatures.term(pool, guard, 0usize)!;
+            let base = (signatures.return_root(pool, path)!).ok_or(VerifyErr.CfgMalformed)!;
+            let tag = pool.extra_word(guard, 1usize).ok_or(VerifyErr.CfgMalformed)!;
+            if outcome_cases.excluded(selected.as_slice(), base, tag) {
+                possible = false;
+                break;
+            }
+            let want = base.project(tag, id)!;
+            if missing.is_none() and not selected.as_slice().contains(want.ref) {
+                missing = base;
+            }
+        }
+        continue while not possible;
+        return true while missing.is_none();
+        if split.is_none() {
+            split = missing;
+        }
+    }
+    let base? = split else { return false; }
+    for tag in 0u32..2u32 {
+        selected.push(base.project(tag, id)!);
+        let allowed = guards_cover(pool, views, start, selected, id, fuel, depth + 1u32)!;
+        let _ = selected.pop();
+        return false while not allowed;
+    }
+    true
+}
+
+fn result_matches(
+    pool: *SemanticPool<>,
+    body: *BodyIr<>,
+    graph: *DependencyGraph,
+    scoped: *callbacks.ArgumentProofs,
+    control: *cfg.Cfg,
+    id: ExprId,
+    site: Call,
+    views: Slice<TermId>,
+) -> !VerifyErr bool {
+    return false while views.is_empty();
+    let callback? = site.function else { return false; }
+    let function? = operand(body, graph, scoped, callback)! else { return false; }
+    var guarded = Vec<TermId>.new();
+    for i in 0usize..views.len() {
+        let view = views[i].*;
+        continue while pool.tag_of(view) != RawTermTag.call_view
+            or signatures.call_arity(pool, view)! != site.count();
+        let path = signatures.term(pool, view, 0usize)!;
+        continue while signatures.return_root(pool, path)! != function;
+        var same = true;
+        for j in 0usize..site.count() {
+            let arg = signatures.term(pool, view, j + 2usize)!;
+            let actual? = operand(body, graph, scoped, site.argument(body, j)!)! else { return false; }
+            same = same and signatures.return_root(pool, arg)! == actual;
+        }
+        continue while not same;
+        return true while pool.extra_slice(view).len_usize() == site.count() + 2usize;
+        guarded.push(view);
+    }
+    return false while guarded.is_empty();
+    var entry = outcome_cases.Entry { pool: pool }
+    entry.ref.at_site(body, control, id)!;
+    var fuel = 65536usize;
+    guards_cover(pool, guarded.as_slice(), site.count() + 2usize, entry.ref.choices, id, fuel.ref, 0u32)
+}
+
+fn substitute(path: Place, args: Slice<Fact>, function: Place, id: ExprId) -> !VerifyErr Place {
+    -- An environment reference is relative to this closure, never
+    -- relative to the wrapper's runtime parameter list.
+    if path.root == .env_param {
+        return path.rebase(function, id);
+    }
+    return path while path.root != .param;
+    let index = path.ordinal.as(usize);
+    return error VerifyErr.CfgMalformed while index >= args.len();
+    let actual = args[index].target.*;
+    var result = path.rebase(actual, id)!;
+
+    -- Both endpoints are still formals. Keep the carried-view marker
+    -- until relocation can check whether the concrete type has origins.
+    result.carried = result.root == .param and (path.carried or actual.carried);
+    result
+}
+
+fn concrete(
+    fc: *luna_fcu.Fcu<>,
+    oracle: *Oracle,
+    scoped: *callbacks.ArgumentProofs,
+    body: *BodyIr<>,
+    site: Call,
+    function: Place,
+) -> !VerifyErr ?Draft {
+    return null while function.root != .param or function.depth != 0u32;
+    let actual = site.argument(body, function.ordinal.as(usize))!;
+    let source = scoped.initializer(body, actual);
+    if calls.target(body, source) is decl? do {
+        return oracle.resolve(fc, body.owner.*, decl)!;
+    }
+    scoped.closure_draft(source)
+}
+
+-- The return projection and effect projection can refer to different
+-- invocations. Read each recipe in its own formal argument order.
+fn result_roots(
+    fc: *luna_fcu.Fcu<>,
+    oracle: *Oracle,
+    scoped: *callbacks.ArgumentProofs,
+    body: *BodyIr<>,
+    id: ExprId,
+    site: Call,
+    view: TermId,
+    out: *Vec<Fact>,
+) -> !VerifyErr void {
+    let pool = fc.pool;
+    let path = signatures.term(pool, view, 0usize)!;
+    let function = (signatures.return_root(pool, path)!).ok_or(VerifyErr.CfgMalformed)!;
+    let count = signatures.call_arity(pool, view)!;
+    var args = Vec<Fact>.new();
+    for i in 0usize..count {
+        let raw = signatures.term(pool, view, i + 2usize)!;
+        let actual = (signatures.return_root(pool, raw)!).ok_or(VerifyErr.CfgMalformed)!;
+        args.push(Fact { action: .call_argument, place: function, target: actual });
+    }
+    if (concrete(fc, oracle, scoped, body, site, function)!) is summary? do {
+        if summary.callback_views.is_empty() {
+            for i in 0usize..summary.facts.len() {
+                let fact = summary.facts.get(i).unwrap();
+                continue while fact.action != .returned;
+                let source = substitute(fact.place, args.as_slice(), function, id)!;
+                out.push(Fact { action: .returned, place: source });
+            }
+            return;
+        }
+    }
+
+    -- A genuinely unknown callback can return a reference carried by
+    -- its environment or any supplied argument.
+    out.push(Fact { action: .returned, place: function });
+    for i in 0usize..args.len() {
+        out.push(Fact { action: .returned, place: args.get(i).unwrap().target });
+    }
+}
+
+-- Resolve a known actual by its public declaration. Unknown targets
+-- keep the ordinary opaque effect bound, including possible retention.
+fn instantiate(
+    fc: *luna_fcu.Fcu<>,
+    oracle: *Oracle,
+    scoped: *callbacks.ArgumentProofs,
+    body: *BodyIr<>,
+    id: ExprId,
+    site: Call,
+    d: *Draft,
+) -> !VerifyErr void {
+    var projected = false;
+    for i in 0usize..d.facts.len() {
+        let item = d.facts.get(i).unwrap();
+        if item.action matches .call_outcomes or .call_argument {
+            projected = true;
+            break;
+        }
+    }
+
+    -- Leave the common path allocation-free, including ordinary
+    -- signatures that already have concrete return roots.
+    for i in 0usize..d.callback_views.len() {
+        let view = d.callback_views.get(i).unwrap();
+        result_roots(fc, oracle, scoped, body, id, site, view, d.facts)!;
+    }
+    return while not projected;
+    var expanded = Vec<Fact>.new();
+    var i = 0usize;
+    while i < d.facts.len() {
+        let fact = d.facts.get(i).unwrap();
+        i += 1usize;
+        return error VerifyErr.CfgMalformed while fact.action == .call_argument;
+        if fact.action != .call_outcomes {
+            expanded.push(fact);
+            continue;
+        }
+        let count = fact.target.ordinal.as(usize);
+        return error VerifyErr.CfgMalformed while count > d.facts.len() - i or fact.place.root != .param;
+        let start = i;
+        for j in 0usize..count {
+            let arg = d.facts.get(start + j).unwrap();
+            return error VerifyErr.CfgMalformed while arg.action != .call_argument
+                or arg.place != fact.place;
+        }
+        i += count;
+        let nested? = concrete(fc, oracle, scoped, body, site, fact.place)! else {
+            d.default_bound.* = true;
+            d.declared_bound.* = false;
+            continue;
+        }
+        d.behavior.absorb(nested.behavior);
+        if nested.default_bound {
+            d.default_bound.* = true;
+            d.declared_bound.* = false;
+        }
+        let list = d.facts.as_slice();
+        let args = list.slice(start, i).unwrap();
+        for j in 0usize..nested.facts.len() {
+            let access = nested.facts.get(j).unwrap();
+            continue while access.action matches .returned or .empty;
+            if access.action matches .call_outcomes or .call_argument {
+                d.default_bound.* = true;
+                d.declared_bound.* = false;
+                continue;
+            }
+            let p = substitute(access.place, args, fact.place, id)!;
+            let q = substitute(access.target, args, fact.place, id)!;
+            expanded.push(Fact { action: access.action, place: p, target: q });
+        }
+    }
+    d.facts.* = expanded;
+}
+
+test callback_view_selectors_are_neither_arguments_nor_borrow_roots {
+    var pool = SemanticPool<>.new();
+    let p = pool.ref;
+    let subject = p.try_bound(0u32, 0u32, 2u32).unwrap();
+    let function = p.try_bound(0u32, 1u32, 2u32).unwrap();
+    let arg = p.try_bound(0u32, 2u32, 2u32).unwrap();
+    let some = [subject.raw_u32(), 1u32];
+    let selector = p.intern(RawTermTag.runtime_field, 0u32, some.as_slice());
+    let recipe = [function.raw_u32(), 1u32, arg.raw_u32(), selector.raw_u32()];
+    let view = p.intern(RawTermTag.call_view, 0u32, recipe.as_slice());
+    std.panic.assert_eq(signatures.call_arity(p, view).unwrap(), 1usize);
+
+    var sig = signatures.Signature.empty();
+    sig.views.push(view);
+    let inputs = sig.ref.opaque_view_inputs(p).unwrap();
+    std.panic.assert_eq(inputs.len(), 2usize);
+    for i in 0usize..inputs.len() {
+        std.panic.assert(inputs.get(i).unwrap().place.ordinal != 0u32);
+    }
+
+    let malformed = [function.raw_u32(), 0u32, arg.raw_u32()];
+    let invalid = p.intern(RawTermTag.call_view, 0u32, malformed.as_slice());
+    std.panic.assert(signatures.call_arity(p, invalid) matches error VerifyErr.CfgMalformed);
+}
+
+test callback_result_coverage_requires_every_arm_and_a_bounded_search {
+    var pool = SemanticPool<>.new();
+    let p = pool.ref;
+    let subject = p.try_bound(0u32, 0u32, 2u32).unwrap();
+    let function = p.try_bound(0u32, 1u32, 2u32).unwrap();
+    let id = ExprId.new(0u32).unwrap();
+    var views = Vec<TermId>.new();
+    var selected = Vec<Place>.new();
+    var fuel = 64usize;
+    for tag in 0u32..2u32 {
+        let field = [subject.raw_u32(), tag];
+        let selector = p.intern(RawTermTag.runtime_field, 0u32, field.as_slice());
+        let recipe = [function.raw_u32(), 0u32, selector.raw_u32()];
+        views.push(p.intern(RawTermTag.call_view, 0u32, recipe.as_slice()));
+        let proved = guards_cover(p, views.as_slice(), 2usize, selected.ref, id, fuel.ref, 0u32).unwrap();
+        std.panic.assert_eq(proved, tag == 1u32);
+        std.panic.assert(selected.is_empty());
+    }
+
+    fuel = 2usize;
+    std
+        .panic
+        .assert(
+            guards_cover(p, views.as_slice(), 2usize, selected.ref, id, fuel.ref, 0u32)
+                matches error VerifyErr.MemoryBudgetExceeded(_),
+        );
+}

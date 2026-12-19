@@ -116,6 +116,9 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     pub summary: FnVerificationSummary,
+
+    -- Sorted (footprint index, spec member) pairs for local calls.
+    pub effect_members: Vec<u32, .A = A, .allocator = allocator>,
     pub extra_words: Vec<u32, .A = A, .allocator = allocator>,
     pub cleanup_sites: Vec<CleanupSite, .A = A, .allocator = allocator>,
     pub drop_glue_roots: Vec<TermId, .A = A, .allocator = allocator>,

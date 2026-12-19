@@ -1093,10 +1093,10 @@ test checked_rawtermtag_wire_codes {
     for i in 0usize..256usize {
         let code = i.as(u8);
         if RawTermTag.try_from(code) is op? do {
-            std.panic.assert(i < 72usize);
+            std.panic.assert(i < 73usize);
             std.panic.assert_eq(op.code(), code);
         } else {
-            std.panic.assert(i >= 72usize);
+            std.panic.assert(i >= 73usize);
         }
     }
 }

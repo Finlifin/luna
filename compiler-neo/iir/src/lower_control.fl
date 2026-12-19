@@ -4,7 +4,7 @@
     source priority. Cleanup edges follow the verified order verbatim.
 -}
 use lower.{Frame, Lower, Packet}
-use luna_body_ir.{CompactMatchPlan, ControlExpr, DecisionIdx, ExprId, MatchPlanIdx, RawOp, RawPatOp}
+use luna_body_ir.{ControlExpr, DecisionIdx, ExprId, MatchPlanIdx, RawOp, RawPatOp}
 use luna_pool.{RawTermTag, RuntimeEnvId, TermId, TypeId, TypeRef}
 
 use pipeline.IirVerifyErr;
@@ -98,26 +98,82 @@ impl:control Lower {
         self.specialize(TypeRef.pure_core(label))!.core.raw_u32()
     }
 
-    -- BodyIr stores type identities, while a closed runtime error switch
-    -- uses the order of the specialized error row. Success always has tag 0.
-    fn error_case(*self, plan: CompactMatchPlan, domain: u32, raw: u32) -> !IirVerifyErr u32 {
-        let label = self.error_label(raw)!;
-        return label while domain == 0u32;
-        let subject = self.specialize(plan.scrutinee_ty)!.core;
+    fn pattern_subject(*self, t: TypeRef) -> !IirVerifyErr TermId {
         let pool = self.fc.*.pool;
-        let row = if pool.tag_of(subject) == RawTermTag.pointer {
-            TermId.from_raw(pool.data_of(subject)).ok_or(IirVerifyErr.InvalidControlTarget)!
-        } else {
-            subject
-        }
+        return t.core while pool.tag_of(t.core) != RawTermTag.pointer;
+        TermId.from_raw(pool.data_of(t.core)).ok_or(IirVerifyErr.InvalidControlTarget)!
+    }
+
+    -- BodyIr stores type identities. A closed runtime error switch
+    -- uses the order of its own specialized row, with success at tag 0.
+    fn row_tag(*self, row: TermId, label: u32) -> !IirVerifyErr u32 {
+        let pool = self.fc.*.pool;
         return error IirVerifyErr.InvalidControlTarget while pool.tag_of(row) != RawTermTag.error_qualified;
-        let n = pool.extra_slice(row).len_usize();
-        return error IirVerifyErr.InvalidControlTarget while n != domain.as(usize) + 1usize;
         return 0u32 while label == u32.MAX;
-        for i in 2usize..n {
+        for i in 2usize..pool.extra_slice(row).len_usize() {
             return (i - 1usize).as(u32) while pool.extra_word(row, i) == label;
         }
         error IirVerifyErr.InvalidControlTarget
+    }
+
+    fn projected_member(*self, t: TypeRef, part: luna_body_ir.Projection) -> !IirVerifyErr TypeRef {
+        let fc = self.fc.*;
+        let pool = fc.pool;
+        let invalid = IirVerifyErr.InvalidControlTarget;
+        part.op match {
+            .then_op => {
+                let source = ExprId.new(part.owner).ok_or(invalid)!;
+                return self.specialize(self.body.*.ty_of(source).ok_or(invalid)!);
+            },
+            .tuple or .record or .anon_record => {
+                return projection.field_type(fc, t, part.field).ok_or(invalid);
+            },
+            .variant_op => {
+                let payload = projection.field_type(fc, t, part.tag).ok_or(invalid)!;
+                if pool.tag_of(payload.core) == RawTermTag.record {
+                    return projection.field_type(fc, payload, part.field).ok_or(invalid);
+                }
+                return error invalid while part.field != 0u32;
+                return payload;
+            },
+            .optional_present or .error_result => {},
+            _ => return error invalid,
+        }
+        let owner = self.pattern_subject(t)!;
+        let raw = if part.op == RawPatOp.optional_present {
+            return error invalid while pool.tag_of(owner) != RawTermTag.optional;
+            pool.data_of(owner)
+        } else {
+            let label = self.error_label(part.tag)!;
+            let tag = self.row_tag(owner, label)!;
+            if tag == 0u32 { pool.extra_word(owner, 0usize).ok_or(invalid)! } else { label }
+        }
+        let child = TermId.from_raw(raw).ok_or(invalid)!;
+
+        -- A borrowed projection continues at the address of the active
+        -- payload. Preserve its pointer layer even when T itself is *U.
+        let core = if owner == t.core { child } else { pool.alloc_term(RawTermTag.pointer, raw) }
+        pool.try_instantiate(TypeRef.with_env(core, t.env), Slice<TypeRef>.empty()).unwrap()
+    }
+
+    fn projected_error_row(
+        *self,
+        subject: TypeRef,
+        path: luna_base.ExtraSlice,
+        domain: u32,
+    ) -> !IirVerifyErr TermId {
+        var t = self.specialize(subject)!;
+        var at = 0usize;
+        while at < path.len_usize() {
+            let part = self.body.*.projection(path, at).ok_or(IirVerifyErr.InvalidControlTarget)!;
+            t = self.projected_member(t, part)!;
+            at += part.width();
+        }
+        let row = self.pattern_subject(t)!;
+        let pool = self.fc.*.pool;
+        return error IirVerifyErr.InvalidControlTarget while pool.tag_of(row) != RawTermTag.error_qualified
+            or pool.extra_slice(row).len_usize() != domain.as(usize) + 1usize;
+        row
     }
 
     fn decisions(*self, p: *Packet, id: MatchPlanIdx) -> !IirVerifyErr void {
@@ -223,13 +279,18 @@ impl:control Lower {
                     let domain = self.read(start - 1usize)!;
                     let pat = n.pattern.ok_or(IirVerifyErr.InvalidControlTarget)!;
                     let errors = body.pat_op(pat) == RawPatOp.error_result;
+                    var row: ?TermId = null;
+                    if errors and domain != 0u32 {
+                        row = self.projected_error_row(plan.scrutinee_ty, n.path, domain)!;
+                    }
                     p.word(implementation);
                     p.word(domain);
                     p.word(count.as(u32));
 
                     for j in 0usize..count {
                         let label = self.read(start + 2usize * j)!;
-                        p.word(if errors { self.error_case(plan, domain, label)! } else { label });
+                        let key = if errors { self.error_label(label)! } else { label }
+                        p.word(if row is r? do { self.row_tag(r, key)! } else { key });
                         p.word(self.read(start + 2usize * j + 1usize)! - plan.nodes.start);
                     }
                 },
@@ -335,7 +396,7 @@ impl:control Lower {
         }
 
         let ordinal = self.cleanup_sites.len() - 1usize - link;
-        self.bind_target(self.body.*.expr_count() + ordinal, action)!;
+        self.bind_cleanup(ordinal, action)!;
         scope.push(action);
 
         if site.runs_on_unwind {
@@ -345,10 +406,26 @@ impl:control Lower {
 }
 
 test error_switch_uses_the_row_abi_not_term_indices {
+    check_result_switch(false);
+}
+
+test borrowed_nested_error_switch_uses_the_projected_row {
+    check_result_switch(true);
+}
+
+fn check_result_switch(nested: bool) {
     var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
     let labels = [TermId.ty_u32];
-    let input = TypeRef.pure_core(fc.pool.error_result(TermId.ty_i32, labels.as_slice()));
+    let row = fc.pool.error_result(TermId.ty_i32, labels.as_slice());
+    let outer_labels = [TermId.ty_u8];
+    let input = if nested {
+        let optional = fc.pool.alloc_term(RawTermTag.optional, row.raw_u32());
+        let outer = fc.pool.error_result(optional, outer_labels.as_slice());
+        TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, outer.raw_u32()))
+    } else {
+        TypeRef.pure_core(row)
+    }
     let t = TypeRef.pure_core(TermId.ty_i32);
     var b = luna_body_ir.BodyIrBuilder<>.new(owner);
     let local =
@@ -375,12 +452,48 @@ test error_switch_uses_the_row_abi_not_term_indices {
     let success = b.push_pattern(RawPatOp.error_result, luna_body_ir.pack2(wild.raw_u32(), u32.MAX));
     let x = b.push_expr(RawOp.lit_i64, 3u64, t);
     let y = b.push_expr(RawOp.lit_i64, 5u64, t);
-    let arms =
-        [
-            luna_body_ir.MatchArm { pattern: failed, body: x },
-            luna_body_ir.MatchArm { pattern: success, body: y },
-        ];
-    let plan = b.compile_match(input, arms.as_slice(), .errors = labels.as_slice()).unwrap();
+    let plan = if nested {
+        let patterns = [failed, success];
+        let counts = [2u32, 2u32];
+        let cases = luna_body_ir.ErrorPatternDomains {
+            patterns: patterns.as_slice(),
+            tag_counts: counts.as_slice(),
+        }
+        let some_err = b.push_pattern(RawPatOp.optional_present, failed.raw_u32().as(u64));
+        let some_ok = b.push_pattern(RawPatOp.optional_present, success.raw_u32().as(u64));
+        let none = b.push_pattern(RawPatOp.optional_absent, 0u64);
+        let err = b.push_pattern(RawPatOp.error_result, luna_body_ir.pack2(some_err.raw_u32(), u32.MAX));
+        let ok = b.push_pattern(RawPatOp.error_result, luna_body_ir.pack2(some_ok.raw_u32(), u32.MAX));
+        let empty = b.push_pattern(RawPatOp.error_result, luna_body_ir.pack2(none.raw_u32(), u32.MAX));
+        let outside =
+            b
+                .push_pattern(
+                    RawPatOp.error_result,
+                    luna_body_ir.pack2(wild.raw_u32(), outer_labels[0usize].*.raw_u32()),
+                );
+        let arms =
+            [
+                luna_body_ir.MatchArm { pattern: err, body: x },
+                luna_body_ir.MatchArm { pattern: ok, body: y },
+                luna_body_ir.MatchArm { pattern: empty, body: x },
+                luna_body_ir.MatchArm { pattern: outside, body: y },
+            ];
+        b
+            .compile_match(
+                input,
+                arms.as_slice(),
+                .errors = outer_labels.as_slice(),
+                .error_domains = cases,
+            )
+            .unwrap()
+    } else {
+        let arms =
+            [
+                luna_body_ir.MatchArm { pattern: failed, body: x },
+                luna_body_ir.MatchArm { pattern: success, body: y },
+            ];
+        b.compile_match(input, arms.as_slice(), .errors = labels.as_slice()).unwrap()
+    }
     let value = b.match_expr(read, plan, t).unwrap();
     let body = b.finish(value).unwrap();
     let certificate = lower_tests.certificate();
@@ -398,7 +511,18 @@ test error_switch_uses_the_row_abi_not_term_indices {
             .unwrap();
     let root = views.IirInstView<.unit = ir.ref> { id: ir.root.unwrap() }
     let .match_op(dispatch) = root else { std.panic.panic("missing match"); }
-    let node = ir.decision(dispatch, DecisionIdx.new(dispatch.root.as(usize)).unwrap()).unwrap();
+    var node = ir.decision(dispatch, DecisionIdx.new(dispatch.root.as(usize)).unwrap()).unwrap();
+    if nested {
+        for i in 0usize..2usize {
+            let .switch_tag { targets, fallback, ... } = node.action else {
+                std.panic.panic("missing outer switch");
+            }
+            std.panic.assert(fallback.is_none());
+            let head = ir.tag_target(targets, 0usize).unwrap();
+            std.panic.assert_eq(head.tag, i.as(u32));
+            node = ir.decision(dispatch, head.target).unwrap();
+        }
+    }
     let .switch_tag { domain, targets, fallback, ... } = node.action else {
         std.panic.panic("missing switch");
     }

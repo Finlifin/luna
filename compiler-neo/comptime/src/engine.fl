@@ -98,6 +98,9 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     pub owner: DeclId,
+
+    -- Nested methods keep the parent argument prefix at binder depth one.
+    pub impl_prefix: usize = 0usize,
     pub num_regs: u8,
     pub spill_slots: u16,
     pub code: Vec<BcInst, .A = A, .allocator = allocator>,

@@ -168,7 +168,8 @@ impl Builder {
     fn index_items(
         *self,
         ast: *AstTree<map, file>,
-    ) -> !ResolveErr void where quote map: *SourceMap, quote file: FileId {
+    ) -> !ResolveErr usize where quote map: *SourceMap, quote file: FileId {
+        var mounts = 0usize;
         return error ResolveErr.DuplicateName while self.tree.item_range(file).is_some();
         var starts = Vec<TokenId>.new();
         for i in 0usize..ast.len() {
@@ -177,6 +178,9 @@ impl Builder {
             let .item(_) = view else { continue; }
             let first? = ast.first_token(node) else { return error ResolveErr.ParseFailed; }
             starts.push(first);
+            if ast.tag(node) == AstTag.item_impl_use {
+                mounts += 1usize;
+            }
         }
         starts.as_slice().sort_unstable();
         let begin = self.tree.items.len();
@@ -189,6 +193,7 @@ impl Builder {
             self.tree.items.push(SourceItem { first_token: first, canonical: null });
         }
         self.tree.item_ranges.push(ItemRange { file: file, items: range });
+        mounts
     }
 
     fn item(
@@ -272,7 +277,7 @@ impl Builder {
         module: ModuleId,
         .standalone: bool = false,
     ) -> #emit_diag !ResolveErr void where quote map: *SourceMap, quote file: FileId {
-        self.index_items(input.tree)! {
+        var remaining = self.index_items(input.tree)! {
             .ParseFailed => {
                 self
                     .report_error(
@@ -305,6 +310,42 @@ impl Builder {
 
             if input.tree.focus_token(node) is focus? do {
                 name_site = input.tree.token_span(focus).unwrap_or(span);
+            }
+
+            -- Only module items enter the queue. Inspect direct children of
+            -- nominal declarations here without adding their members to it.
+            let tag = input.tree.tag(node);
+            if remaining != 0usize and (tag matches .item_impl_use? or .item_struct? or .item_enum?) {
+                let direct = tag == AstTag.item_impl_use;
+                let parent = if direct {
+                    null
+                } else {
+                    self.tree.decl_for_item(file, input.tree.first_token(node).unwrap())
+                }
+                let count = if direct { 1usize } else { input.tree.child_count(node) }
+                for j in 0usize..count {
+                    let child = if direct { node } else { input.tree.child(node, j).unwrap() }
+                    continue while input.tree.tag(child) != AstTag.item_impl_use;
+                    remaining -= 1usize;
+                    let local = input.tree.rel_span(child).unwrap();
+                    let (at, len) = local.to_file_range(origin).unwrap();
+                    let site = DiagSpan.new(file, at, len, .expansion = local.expansion_id());
+                    collect_import(self.imports, input.tree, scope, child, site, .container = parent)! {
+                        .InvalidPath => {
+                            self
+                                .report_error(
+                                    report(
+                                        diag_codes.E4003,
+                                        site,
+                                        "invalid implementation mount",
+                                        "Use impl use with a named path, without modifiers, aliases or wildcards.",
+                                    ),
+                                )#;
+                            return error ResolveErr.InvalidPath;
+                        },
+                    }
+                }
+                continue while direct;
             }
 
             let key = ExportSlotKey { module: scope, name: input.tree.symbol(node).unwrap_or(SymId.empty) }
@@ -357,6 +398,19 @@ impl Builder {
             for j in 0usize..input.tree.child_count(node) {
                 queue.push((inner, input.tree.child(node, j).unwrap(), origin));
             }
+        }
+
+        if remaining != 0usize {
+            self
+                .report_error(
+                    report(
+                        diag_codes.E4003,
+                        DiagSpan.new(file, 0u32, 0u32),
+                        "invalid implementation mount scope",
+                        "Place impl use at module scope or directly inside a struct or enum.",
+                    ),
+                )#;
+            return error ResolveErr.InvalidPath;
         }
     }
 

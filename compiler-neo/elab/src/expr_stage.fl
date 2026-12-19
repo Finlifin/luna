@@ -42,6 +42,7 @@ fn evaluate(
     budget: *VmBudget,
     events: *Vec<host.Event>,
     input: UnitInput,
+    site: ?Tuple<SymId, u32>,
 ) -> !ComptimeErr CodeWitness
 where
     quote fc: *Fcu,
@@ -50,7 +51,7 @@ where
     quote body: *BodyIr<>,
 {
     let limit = budget.max_synth_defs.*;
-    eval_code(fc.pool, body, args, budget, .root = root)# {
+    eval_code(fc.pool, body, args, budget, .root = root, .implicit_site = site)# {
         comptime_host_observe(req, k) => {
             let response = host.observe<fc, pt, unit, body>(req, input);
             resume response;
@@ -97,6 +98,7 @@ fn open_comptime_call(
     mark: luna_body_ir.BodyMark,
     bindings: *Vec<ExprId>,
     .selector: bool = false,
+    .open_receiver: bool = false,
 ) -> bool {
     -- Track explicit producer edges. A second, unquoted read of the
     -- same slot still requires a runtime value.
@@ -112,7 +114,7 @@ fn open_comptime_call(
         }
     }
 
-    var dependent = false;
+    var dependent = open_receiver;
     var open_quote = false;
     for i in mark.expr_len..body.expr_count() {
         let id = ExprId.new(i.as(u32)).unwrap();
@@ -148,6 +150,9 @@ fn open_comptime_call(
             },
             .constant(.type_value(t) or .comptime_value(t)) => {
                 dependent = dependent or not luna_pool.all_closed(fc.pool, [t.core].as_slice());
+            },
+            .residual(_) if fc.pool.tag_of(body.ty_of(id).unwrap().core) != .lift_op => {
+                dependent = true;
             },
             -- An impl quote is supplied by the receiver. Its bound
             -- identity can occur directly as a term, without a local
@@ -263,6 +268,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         n: HirNode,
         root: ExprId,
         mark: luna_body_ir.BodyMark,
+        .open_receiver: bool = false,
         .failure: luna_base.DiagCode = luna_base.diag_codes.E2501,
         .at: ?luna_base.DiagSpan = null,
     ) -> !ElabErr ExprId {
@@ -271,8 +277,14 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return root while self.checking_inline.*;
         var bindings = Vec<ExprId>.new();
         if
-            open_comptime_call(fc, self.unit.*.body.body, mark, bindings.ref)
-                and not self.fixed_projection(root, mark).unwrap_or(false)
+            open_comptime_call(
+                fc,
+                self.unit.*.body.body,
+                mark,
+                bindings.ref,
+                .open_receiver = open_receiver,
+            )
+                and (open_receiver or not self.fixed_projection(root, mark).unwrap_or(false))
         {
             return self.emit(n, RawOp.residual_comptime, root.raw_u32().as(u64), t);
         }
@@ -289,7 +301,13 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.emit(n, RawOp.comptime_value, term.raw_u32().as(u64), t)
     }
 
-    fn generator(*self, n: HirNode, root: ExprId, mark: luna_body_ir.BodyMark) -> !ElabErr CodeWitness {
+    fn generator(
+        *self,
+        n: HirNode,
+        root: ExprId,
+        mark: luna_body_ir.BodyMark,
+        .implicit_site: ?Tuple<SymId, u32> = null,
+    ) -> !ElabErr CodeWitness {
         -- A generator runs in a fresh VM frame. It may read immutable
         -- values frozen before this quote. Never replay the surrounding
         -- statements or copy an outer runtime local into the frame.
@@ -319,7 +337,11 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let body = unit.body.body;
         var events = Vec<host.Event>.new();
         let answer =
-            evaluate<fc, pt, unit, body>(entry, args.as_slice(), budget.ref, events.ref, self.input.*);
+            evaluate<
+                fc,
+                pt,
+                unit,
+                body>(entry, args.as_slice(), budget.ref, events.ref, self.input.*, implicit_site);
         self.unit.*.budgets.steps.* = budget.max_steps;
         self.record_events(events.ref)!;
         answer! {
@@ -693,6 +715,31 @@ fn copy_fragment(
             or not reflection_projections.deferred(src, saved_root);
     }
     root
+}
+
+-- A staged match is rebuilt with fresh pattern ids. Only switch
+-- pivots own a checked cardinality in the frozen source plan.
+struct RelocatedRows {
+    original: Vec<u32> = Vec<u32>.new(),
+    copied: patterns.ErrorRows = patterns.ErrorRows {},
+}
+
+impl RelocatedRows {
+    -- Decisions arrive in DAG order, not in pattern id order. Index
+    -- source pivots directly, then emit copies in destination postorder.
+    fn register(*self, pat: PatId, count: u32) {
+        while self.original.len() <= pat.index() {
+            self.original.push(0u32);
+        }
+        self.original.set(pat.index(), count);
+    }
+
+    fn relocate(*self, from: PatId, to: PatId) {
+        let count = self.original.get(from.index()).unwrap_or(0u32);
+        if count != 0u32 {
+            self.copied.push(to, count);
+        }
+    }
 }
 
 struct Remap where quote fc: *Fcu, OwnerPhase: Type {
@@ -1294,7 +1341,8 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let subject = self.copy_node(source.raw_u32())!;
         let dest = self.dest.*;
         let actual = dest.body.ty_of(subject).ok_or(ElabErr.InvalidExpression)!;
-        let domains = self.copy_domains(old)!;
+        var rows = RelocatedRows {}
+        let domains = self.copy_domains(old, rows.ref)!;
         var errors = Vec<TermId>.new();
         if fc.pool.tag_of(actual.core) == RawTermTag.error_qualified {
             for i in 2usize..fc.pool.extra_slice(actual.core).len_usize() {
@@ -1305,7 +1353,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var arms = Vec<luna_body_ir.MatchArm>.new();
         for i in old.arms.start_usize()..old.arms.end_usize() {
             let arm = src.arms_slice()[i].*;
-            let pattern = self.copy_pattern(arm.pattern.raw_u32(), 0u32)!;
+            let pattern = self.relocate_pattern(arm.pattern.raw_u32(), 0u32, rows.ref)!;
             var guard: ?ExprId = null;
             if arm.guard is g? do {
                 guard = self.copy_node(g.raw_u32())!;
@@ -1320,6 +1368,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 arms.as_slice(),
                 .domains = domains.as_slice(),
                 .errors = errors.as_slice(),
+                .error_domains = rows.copied.view(),
             )! {
             _ => return error ElabErr.InvalidPattern,
         }
@@ -1331,7 +1380,11 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
     }
 
-    fn copy_domains(*self, old: luna_body_ir.CompactMatchPlan) -> !ElabErr Vec<luna_body_ir.VariantDomain> {
+    fn copy_domains(
+        *self,
+        old: luna_body_ir.CompactMatchPlan,
+        rows: *RelocatedRows,
+    ) -> !ElabErr Vec<luna_body_ir.VariantDomain> {
         let src = self.source.*;
         var domains = Vec<luna_body_ir.VariantDomain>.new();
         for i in old.nodes.start_usize()..old.nodes.end_usize() {
@@ -1339,7 +1392,19 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             continue while step.kind != .switch_tag;
             let pat = step.pattern.ok_or(ElabErr.InvalidPattern)!;
             let op = src.pat_op(pat).ok_or(ElabErr.InvalidPattern)!;
-            continue while not (op matches .variant_unit or .variant_op);
+            continue while not (op matches .variant_unit or .variant_op or .error_result);
+
+            -- The checked switch stores its cardinality just before the
+            -- case table. No decision index is valid in the destination.
+            let first = step.value'bitvec[0..32].as(usize);
+            return error ElabErr.InvalidPattern while first == 0usize;
+            let count = self.extra(first - 1usize)!;
+            if op == RawPatOp.error_result {
+                if count > 0u32 {
+                    rows.register(pat, count);
+                }
+                continue;
+            }
             let data = src.pat_data(pat).ok_or(ElabErr.InvalidPattern)!;
             let decl = DeclId.new(data'bitvec[0..32].as(u32)).ok_or(ElabErr.InvalidPattern)!;
             var seen = false;
@@ -1348,11 +1413,6 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
             continue while seen;
 
-            -- The checked switch stores its cardinality just before the
-            -- case table. No decision index is valid in the destination.
-            let first = step.value'bitvec[0..32].as(usize);
-            return error ElabErr.InvalidPattern while first == 0usize;
-            let count = self.extra(first - 1usize)!;
             var domain = luna_body_ir.VariantDomain { decl: decl, tag_count: count }
             if step.witness is slot? do {
                 let w = src.witness_of(slot).ok_or(ElabErr.InvalidPattern)!;
@@ -1392,6 +1452,11 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn copy_pattern(*self, raw: u32, depth: u32) -> !ElabErr PatId {
+        var rows = RelocatedRows {}
+        self.relocate_pattern(raw, depth, rows.ref)
+    }
+
+    fn relocate_pattern(*self, raw: u32, depth: u32, rows: *RelocatedRows) -> !ElabErr PatId {
         return error ElabErr.BudgetExhausted while depth >= 256u32;
         let id = PatId.new(raw).ok_or(ElabErr.InvalidPattern)!;
         let op = self.source.*.pat_op(id).ok_or(ElabErr.InvalidPattern)!;
@@ -1409,16 +1474,18 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 or .variant_unit) => data,
             (op
                 matches .binding
-                or .observe) => pack2(self.local(lo)!, self.copy_pattern(hi, next)!.raw_u32()),
+                or .observe) => pack2(self.local(lo)!, self.relocate_pattern(hi, next, rows)!.raw_u32()),
             (op
                 matches .optional_present
-                or .error_result) => pack2(self.copy_pattern(lo, next)!.raw_u32(), hi),
-            op == RawPatOp.guard => pack2(self.copy_pattern(lo, next)!.raw_u32(), self.child(hi)!),
+                or .error_result) => pack2(self.relocate_pattern(lo, next, rows)!.raw_u32(), hi),
+            op
+                == RawPatOp.guard =>
+                pack2(self.relocate_pattern(lo, next, rows)!.raw_u32(), self.child(hi)!),
             op == RawPatOp.then_op => {
                 -- The right-hand subject may use bindings from the first pattern.
-                let first = self.copy_pattern(lo, next)!;
+                let first = self.relocate_pattern(lo, next, rows)!;
                 let value = self.copy_node(self.pat_word(hi.as(usize))!)!;
-                let inner = self.copy_pattern(self.pat_word(hi.as(usize) + 1usize)!, next)!;
+                let inner = self.relocate_pattern(self.pat_word(hi.as(usize) + 1usize)!, next, rows)!;
                 return self.dest.*.then_pattern(first, value, inner, .span = self.span.*)! {
                     _ => return error ElabErr.InvalidPattern,
                 }
@@ -1440,7 +1507,7 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     } else {
                         start + j
                     }
-                    let p = self.copy_pattern(self.pat_word(pos)!, next)!;
+                    let p = self.relocate_pattern(self.pat_word(pos)!, next, rows)!;
                     children.push(p);
                 }
 
@@ -1477,7 +1544,11 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             },
             else => return error ElabErr.Unsupported,
         }
-        self.dest.*.push_pattern(op, mapped, .span = self.span.*)
+        let dest = self.dest.*.push_pattern(op, mapped, .span = self.span.*);
+        if op == RawPatOp.error_result {
+            rows.relocate(id, dest);
+        }
+        dest
     }
 }
 
@@ -1642,4 +1713,21 @@ test immediate_quote_splicing_preserves_the_active_fragment_across_rollback {
     std.panic.assert(not expr_tests.contains(ir.ref, RawOp.quote_expr));
     std.panic.assert(not expr_tests.contains(ir.ref, RawOp.splice_expr));
     std.panic.assert_eq(ir.ty_of(ir.root.unwrap()).unwrap(), ty(TermId.ty_i32));
+}
+
+test spliced_match_retains_nested_error_switch_cardinality {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "enum InnerErr { First, } "
+                "comptime fn emit() -> <x:?(!InnerErr i32) |- i32> { "
+                "'(x match { v!? => v, (error _)? => 11, null => 12, }) } "
+                "fn run(y: ?(!InnerErr i32)) -> i32 { ~[x = y]<emit()> }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(body.match_plans_slice().len(), 1usize);
+    let plan = body.match_plans_slice()[0usize].*;
+    std.panic.assert(plan.is_exhaustive and body.validate_plan(plan));
 }

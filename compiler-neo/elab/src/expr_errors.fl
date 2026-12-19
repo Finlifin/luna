@@ -8,10 +8,11 @@
 use closures.Propagation;
 use exprs.{Expressions, ty}
 use luna_base.{DeclId, SymId}
-use luna_body_ir.{BodyOperand, ExprId, LocalIdx, MatchArm, RawOp, VariantDomain, pack2, pack_sub}
+use luna_body_ir.{BodyOperand, ExprId, LocalIdx, MatchArm, RawOp, pack2, pack_sub}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
+use patterns.PatternDomains;
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -58,9 +59,9 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         error ElabErr.BudgetExhausted
     }
 
-    fn cover_branches(
+    fn row_alternatives(
         *self,
-        target: ?TypeRef,
+        members: *Vec<TermId>,
         binder: *sigs.Binder,
         id: HirNodeId,
         recipe: TypeRef,
@@ -77,28 +78,28 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 if count == 1usize
                     and node.flags
                         == 0u16 =>
-                self.cover_branches(target, binder, binder.child(id, 0usize)!, recipe, depth + 1u32)!,
+                self.row_alternatives(members, binder, binder.child(id, 0usize)!, recipe, depth + 1u32)!,
             .if_expr if count == 3usize => {
                 let active = self.row_condition(binder, binder.child(id, 0usize)!, recipe);
                 for i in 1usize..3usize {
                     if active is selected? do {
                         continue while selected != (i == 1usize);
                     }
-                    self.cover_branches(target, binder, binder.child(id, i)!, recipe, depth + 1u32)!;
+                    self.row_alternatives(members, binder, binder.child(id, i)!, recipe, depth + 1u32)!;
                 }
             },
             .list_expr => {
                 var items = Vec<TermId>.new();
                 for i in 0usize..count {
                     let item = binder.resolve(binder.child(id, i)!)!;
-                    return error ElabErr.TypeMismatch while fc.pool.sort(item) != .ty
-                        or not self.accepts_error(target, item);
+                    return error ElabErr.TypeMismatch while fc.pool.sort(item) != .ty;
                     items.push(item);
                 }
 
                 -- Never equate an open variable in the producer with
                 -- the same numeric binder slot in the caller.
                 return error ElabErr.TypeMismatch while not luna_pool.all_closed(fc.pool, items.as_slice());
+                members.extend_from_slice(items.as_slice());
             },
             _ => return error ElabErr.TypeMismatch,
         }
@@ -114,6 +115,14 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
     fn cover_recipe(*self, target: ?TypeRef, recipe: TypeRef) -> !ElabErr void {
         return while self.forwards_recipe(target, recipe)!;
+        var members = Vec<TermId>.new();
+        self.recipe_members(recipe, members.ref)!;
+        for i in 0usize..members.len() {
+            return error ElabErr.TypeMismatch while not self.accepts_error(target, members.get(i).unwrap());
+        }
+    }
+
+    fn recipe_members(*self, recipe: TypeRef, members: *Vec<TermId>) -> !ElabErr void {
         return error ElabErr.TypeMismatch while fc.pool.tag_of(recipe.core) != RawTermTag.comptime_call;
         let raw = fc.pool.extra_word(recipe.core, 0usize).ok_or(ElabErr.InvalidType)!;
         let decl = DeclId.new(raw).ok_or(ElabErr.InvalidDeclaration)!;
@@ -125,7 +134,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var binder = sigs.Binder.open(fc, source, decl)!;
         let actuals = self.recipe_inputs(recipe)!;
         binder.alias_args = actuals.as_slice();
-        self.cover_branches(target, binder.ref, body, recipe, 0u32)
+        self.row_alternatives(members, binder.ref, body, recipe, 0u32)
     }
 
     -- Widening into a postponed row needs a lower bound: every
@@ -253,7 +262,10 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         -- Decide a closed comparison after substituting the producer's
         -- arguments. Open identities still need a caller branch proof.
-        if luna_pool.all_closed(fc.pool, [a.core, c.core].as_slice()) {
+        if
+            luna_pool.closed_identity(fc.pool, a.core, .env = a.env)
+                and luna_pool.closed_identity(fc.pool, c.core, .env = c.env)
+        {
             return a == c == comparison.equal;
         }
         for i in 0usize..self.unit.*.type_tests.len() {
@@ -263,6 +275,113 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
         null
+    }
+
+    -- Row producers remain recipes in generic signatures. Only interpret
+    -- pure, single-expression branches once their identities are fixed.
+    -- Unrecognized bodies and open arguments keep the original recipe.
+    fn selected_row(*self, b: *sigs.Binder, root: HirNodeId, recipe: TypeRef) -> !ElabErr ?HirNodeId {
+        let hir = b.input.hir.*;
+        var current = root;
+        for _ in 0usize..128usize {
+            self.unit.*.budgets.spend(1u64)!;
+            let node = hir.node(current).ok_or(ElabErr.InvalidType)!;
+            let .expr(e) = node.element else { return null; }
+            let count = node.children.len_usize();
+            hir.expr_tag(e).unwrap() match {
+                .list_expr => return current,
+                .block_expr
+                    if count == 1usize and node.flags == 0u16 => current = b.child(current, 0usize)!,
+                .if_expr if count == 3usize => {
+                    let condition = b.child(current, 0usize)!;
+                    let active? = self.row_condition(b, condition, recipe) else { return null; }
+                    current = b.child(current, active.select(1usize, 2usize))!;
+                },
+                _ => return null,
+            }
+        }
+        error ElabErr.BudgetExhausted
+    }
+
+    fn instantiate_row(*self, recipe: TypeRef, success: TermId) -> !ElabErr ?TermId {
+        let pool = fc.pool;
+        return null while pool.tag_of(recipe.core) != .comptime_call;
+        let raw = pool.extra_word(recipe.core, 0usize).ok_or(ElabErr.InvalidType)!;
+        let decl = DeclId.new(raw).ok_or(ElabErr.InvalidDeclaration)!;
+        let source? = self.input.*.for_decl(decl) else { return null; }
+        let owner = source.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        return null while not owner.modifiers.is_pure or not owner.modifiers.is_comptime;
+        let body? = owner.body else { return null; }
+        let args = self.recipe_inputs(recipe)!;
+        for i in 0usize..args.len() {
+            let actual = args.get(i).unwrap();
+            return null while not luna_pool.closed_identity(pool, actual.core, .env = actual.env);
+        }
+        var b = sigs.Binder.open(fc, source, decl)!;
+
+        -- Check preconditions on the caller's substituted values before
+        -- interpreting a body. The binder itself still names formals.
+        if requirements.constrained(source, owner.node) {
+            var values = Vec<TypeRef>.new();
+            for i in 0usize..args.len() {
+                values.push(self.component(recipe, args.get(i).unwrap().core));
+            }
+            requirements.check(self.pt.*, self.unit.*, b.ref, owner.node, values.as_slice())!;
+        }
+        b.alias_args = args.as_slice();
+        let row? = self.selected_row(b.ref, body, recipe)! else { return null; }
+        let count = source.hir.node(row).unwrap().children.len_usize();
+        var members = Vec<TermId>.new();
+        for i in 0usize..count {
+            let item = b.resolve(b.child(row, i)!)!;
+            return error ElabErr.InvalidType while pool.sort(item) != .ty;
+            return null while not luna_pool.closed_identity(pool, item, .env = recipe.env);
+            members.push(item);
+        }
+        pool.error_result(success, members.as_slice())
+    }
+
+    -- Keep the original hole numbering until every enclosing qualifier
+    -- has been rebuilt. Removing a row can discard its last environment
+    -- reference while leaving other holes in the success type.
+    fn call_rows(*self, value: TypeRef, depth: u32) -> !ElabErr TermId {
+        let pool = fc.pool;
+        let core = value.core;
+        let tag = pool.tag_of(core);
+        return core while not (tag
+            matches .error_qualified or .deferred_error_result or .refinement or .effect_qualified);
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        let deferred = tag == RawTermTag.deferred_error_result;
+        let index = deferred.select(1usize, 0usize);
+        let old = self.signature_term(core, index)!;
+        let inner = self.call_rows(TypeRef.with_env(old, value.env), depth + 1u32)!;
+        if deferred {
+            let recipe = TypeRef.with_env(self.signature_term(core, 0usize)!, value.env);
+            if self.instantiate_row(recipe, inner)! is row? do {
+                return row;
+            }
+            return core while old == inner;
+
+            -- A nested row may become concrete while this one remains
+            -- open. Expose known labels in the usual signature order.
+            var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
+            return binder.deferred_errors(recipe.core, inner);
+        }
+        return core while old == inner;
+        let count = pool.extra_slice(core).len_usize();
+        if tag == RawTermTag.error_qualified {
+            var known = Vec<TermId>.new();
+            for i in 2usize..count {
+                known.push(self.signature_term(core, i)!);
+            }
+            return pool.error_result(inner, known.as_slice());
+        }
+        var words = Vec<u32>.new();
+        for i in 0usize..count {
+            words.push(pool.extra_word(core, i).unwrap());
+        }
+        words.set(index, inner.raw_u32());
+        pool.intern(tag, 0u32, words.as_slice())
     }
 
     fn guaranteed_in(
@@ -351,9 +470,8 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn propagates_remainder(*self, value: ExprId) -> bool {
         let body = self.unit.*.body.body;
         let view = luna_body_ir.BodyExprView<.body = body> { id: value }
-        let .error_op(.handle { value: source, handlers, post, ... }) = view else { return false; }
+        let .error_op(.handle { handlers, post, ... }) = view else { return false; }
         return false while post.is_some();
-        return true while self.deferred_tail(self.value_type(source)).is_some();
         let words = body.extra_slice();
         for i in 0usize..handlers.len_usize() / 2usize {
             let raw = words[handlers.start_usize() + i * 2usize + 1usize].*;
@@ -551,7 +669,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         *self,
         root: HirNodeId,
         selected: ErrorCase,
-        domains: *Vec<VariantDomain>,
+        domains: *PatternDomains,
         start: usize,
     ) -> !ElabErr luna_body_ir.PatId {
         let slots = self.unit.*.slots;
@@ -581,7 +699,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         let mark = self.unit.*.slots.len();
         let arm = self.node(at);
-        var domains = Vec<VariantDomain>.new();
+        var domains = PatternDomains {}
         let pat = self.pattern(self.child(arm, 0usize)!, row, domains.ref)!;
         let body = self.check(self.child(arm, 1usize)!, target)!;
         words.push(.pat(pat));
@@ -589,11 +707,39 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.unit.*.slots.truncate(mark);
     }
 
+    -- Build the finite union for checking arms only. The source keeps
+    -- its delayed type and the original numbering of runtime holes.
+    fn handler_domain(*self, source: TypeRef) -> !ElabErr TypeRef {
+        let pool = fc.pool;
+        return source while pool.tag_of(source.core) != .deferred_error_result
+            and self.deferred_tail(source).is_none();
+        var inner = source.core;
+        var members = Vec<TermId>.new();
+        for _ in 0usize..128usize {
+            pool.tag_of(inner) match {
+                .error_qualified => {
+                    for i in 2usize..pool.extra_slice(inner).len_usize() {
+                        members.push(self.signature_term(inner, i)!);
+                    }
+                    inner = self.signature_term(inner, 0usize)!;
+                },
+                .deferred_error_result => {
+                    let recipe = TypeRef.with_env(self.signature_term(inner, 0usize)!, source.env);
+                    self.recipe_members(recipe, members.ref)!;
+                    inner = self.signature_term(inner, 1usize)!;
+                },
+                _ => return TypeRef.with_env(pool.error_result(inner, members.as_slice()), source.env),
+            }
+        }
+        error ElabErr.BudgetExhausted
+    }
+
     fn error_handler(*self, n: HirNode) -> !ElabErr ExprId {
         -- A directly handled operation has a singleton effect row, even
         -- when the enclosing function does not declare that operation.
         let value = self.handled_computation(self.child(n, 0usize)!)!;
-        let row = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!;
+        let source = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!;
+        let row = self.handler_domain(source)!;
 
         if fc.pool.tag_of(row.core) == RawTermTag.effect_qualified {
             return error self
@@ -638,8 +784,8 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         var packet = Vec<BodyOperand>.new();
-        self.catch_arm(before, row, null, packet.ref)!;
-        self.catch_arm(post, row, out, packet.ref)!;
+        self.catch_arm(before, source, null, packet.ref)!;
+        self.catch_arm(post, source, out, packet.ref)!;
 
         let count = fc.pool.extra_slice(row.core).len_usize();
         packet.push(.word((count - 2usize).as(u32)));
@@ -647,7 +793,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let error_type = self.signature_term(row.core, i)!;
             let member = self.component(row, error_type);
             let mark = self.unit.*.slots.len();
-            var domains = Vec<VariantDomain>.new();
+            var domains = PatternDomains {}
             var branches = Vec<MatchArm>.new();
 
             let selected = ErrorCase { row: row, key: error_type }
@@ -683,7 +829,12 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     .unit
                     .*
                     .body
-                    .compile_match(member, branches.as_slice(), .domains = domains.as_slice())! {
+                    .compile_match(
+                        member,
+                        branches.as_slice(),
+                        .domains = domains.variants.as_slice(),
+                        .error_domains = domains.errors.view(),
+                    )! {
                     _ => return error ElabErr.InvalidPattern,
                 }
 
@@ -691,14 +842,14 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 packet.push(.plan(plan));
             }
 
-            return error ElabErr.NotExhaustive while not total
-                and post.is_none()
-                and not self.accepts_member(self.returns.*, self.component(row, error_type));
-        }
-        if post.is_none() {
-            if self.deferred_tail(row) is residual? do {
-                self.accepts_row(self.returns.*, residual)!;
-            }
+            continue while total or post.is_some() or self.accepts_member(self.returns.*, member);
+            return error ElabErr.NotExhaustive while self.accepts_member(source, member);
+
+            -- A delayed label can propagate to the same recipe even if
+            -- that recipe does not always produce it. Check the source
+            -- row, not its union, when proving this relation.
+            let pending = self.deferred_tail(source).unwrap_or(source);
+            self.accepts_row(self.returns.*, pending)!;
         }
         self.packet(n, RawOp.error_elim, .expr(value), packet.as_slice(), out)
     }
@@ -1085,4 +1236,106 @@ test constructing_an_error_requires_a_proven_member_of_the_active_row {
                 );
         std.panic.assert(result matches error ElabErr.TypeMismatch);
     }
+}
+
+test call_rows_compare_quote_origins_after_substitution {
+    let header =
+        "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "enum RetryErr { Busy, } static special:u32=1u32; static other:u32=2u32; "
+        "struct Key where quote token: lift Type.vars.Any {} "
+        "pure comptime fn choices(quote t:lift Type.vars.Any) -> Group<Type> { "
+        "if Key<t> == Key<special.ref> { [] } else { [RetryErr] } } "
+        "fn choose(v:T) -> !choices(t) T where T, quote .t:lift *u32=special.ref { v } "
+        "fn next() -> !choices(t) u32 where quote .t:lift *u32=special.ref {1u32} ";
+    let valid =
+        [
+            "fn run()->u32 { next() }",
+            "fn run()->u32 { choose(7u32) }",
+            "fn run()->u32 { next<.t=other.ref>()! { _ => 0u32, } }",
+            "fn run()->u32 { var x=5u32; next<.t=x.ref>()! { _ => 0u32, } }",
+            "fn run()->!choices(t) u32 where quote t:lift *u32 { next<.t=t>()! }",
+        ];
+    let invalid =
+        [
+            "fn run()->u32 { next<.t=other.ref>() }",
+            "fn run()->u32 { choose<.t=other.ref>(7u32) }",
+            "fn run()->u32 { var x=5u32; next<.t=x.ref>() }",
+            "fn run()->u32 where quote t:lift *u32 { next<.t=t>() }",
+        ];
+    var code = 0u16;
+    for i in 0usize..valid.as_slice().len() {
+        let src = std.fmt.format("{}{}", header, valid[i].*);
+        let _ = expr_tests.program(src.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    }
+    for i in 0usize..invalid.as_slice().len() {
+        let src = std.fmt.format("{}{}", header, invalid[i].*);
+        let bad = expr_tests.program(src.as_str(), code.ref, .builtin_protocols = true);
+        std.panic.assert(bad matches error ElabErr.TypeMismatch);
+    }
+}
+
+test call_rows_merge_concrete_members_and_preserve_the_value_environment {
+    let header =
+        "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "enum RetryErr { Busy, } enum LimitErr { Large, } static special:u32=1u32; "
+        "struct Key where quote token:lift Type.vars.Any {} "
+        "pure comptime fn choices(quote t:lift Type.vars.Any) -> Group<Type> { "
+        "if Key<t> != Key<special.ref> { [RetryErr] } else { [] } } "
+        "fn next()->!choices(t) !LimitErr Key<u> where quote t:lift *u32, quote u:lift *u32 {Key<u> {}} ";
+    let valid =
+        [
+            "fn run() { var x=2u32; let k:!LimitErr Key<x.ref> = next<special.ref,x.ref>(); }",
+            "fn run() { var x=2u32; var y=3u32; let k:![RetryErr,LimitErr] Key<y.ref> = next<x.ref,y.ref>(); }",
+        ];
+    let invalid =
+        [
+            "fn run() { var x=2u32; let k:Key<x.ref> = next<special.ref,x.ref>(); }",
+            "fn run() { var x=2u32; var y=3u32; let k:![RetryErr,LimitErr] Key<x.ref> = next<x.ref,y.ref>(); }",
+        ];
+    var code = 0u16;
+    for i in 0usize..valid.as_slice().len() {
+        let src = std.fmt.format("{}{}", header, valid[i].*);
+        let _ = expr_tests.program(src.as_str(), code.ref, .builtin_protocols = true).unwrap();
+        let wrong = std.fmt.format("{}{}", header, invalid[i].*);
+        let bad = expr_tests.program(wrong.as_str(), code.ref, .builtin_protocols = true);
+        std.panic.assert(bad matches error ElabErr.TypeMismatch);
+    }
+}
+
+test selected_error_rows_require_the_producers_own_constraints {
+    let header =
+        "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "static special:u32=1u32; static other:u32=2u32; "
+        "struct Key where quote token: lift Type.vars.Any {} "
+        "pure comptime fn choices(quote t:lift Type.vars.Any) -> Group<Type> "
+        "where requires Key<t> == Key<special.ref> { [] } "
+        "fn next() -> !choices(t) u32 where quote t:lift *u32 {1u32} ";
+    let valid = "fn run()->u32 { next<special.ref>() }";
+    let invalid = "fn run()->u32 { next<other.ref>() }";
+    var code = 0u16;
+    let good = std.fmt.format("{}{}", header, valid);
+    let _ = expr_tests.program(good.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    let wrong = std.fmt.format("{}{}", header, invalid);
+    let bad = expr_tests.program(wrong.as_str(), code.ref, .builtin_protocols = true);
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
+}
+
+test deferred_handlers_check_every_possible_member {
+    var code = 0u16;
+    let api =
+        "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; enum RetryErr { Busy, } "
+        "enum LimitErr { Large, } pure comptime fn choices(quote t:lift Type.vars.Any) -> Group<Type> "
+        "{ if true { [LimitErr] } else { [RetryErr] } } "
+        "fn next() -> !choices(t) u32 where quote t:lift *u32 { 1u32 } "
+        "fn run() -> u32 where quote t:lift *u32 { next<t>()! { ";
+    let all = std.fmt.format("{}{}", api, "RetryErr.Busy => 7u32, LimitErr.Large => 9u32, } }");
+    let body = expr_tests.program(all.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.error_elim));
+    let some = std.fmt.format("{}{}", api, "RetryErr.Busy => 7u32, } }");
+    std
+        .panic
+        .assert(
+            expr_tests.program(some.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
 }

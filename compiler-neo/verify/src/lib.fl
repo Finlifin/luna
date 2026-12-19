@@ -10,15 +10,23 @@ pub use passes.{
     cleanup_count,
     cleanup_site,
 }
+use call_projections;
 use element_origins;
 use places;
 use quote_origins;
 use tests;
 use view_relations;
 pub use conformance.requirement;
-pub use contracts.{append_view_decision, boundary, checked_public_contract, public_contract}
+pub use contracts.{
+    append_view_decision,
+    boundary,
+    checked_contract_data,
+    checked_public_contract,
+    public_contract,
+}
 pub use drop_effects.drop_method;
 pub use outcome_cases.conditional_effects;
+pub use postconditions.prove_exit;
 pub use scalar_flow.{ScalarFlow, verify_scalar_flow}
 pub use signatures.{append_parametric_roots, append_view_root}
 use graphs;

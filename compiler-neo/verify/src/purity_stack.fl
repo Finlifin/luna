@@ -260,7 +260,7 @@ fn classify(memory: *MemoryEffects, behavior: *Behavior) {
     for i in 0usize..memory.resources.facts.len() {
         let item = memory.resources.facts.get(i).unwrap();
         item.action match {
-            .system_event => {
+            .system_event or .drop_outcomes => {
                 f.no_free = false;
                 f.no_sync = false;
                 f.no_trap_or_unwind = false;
@@ -436,7 +436,7 @@ fn safety(fc: *Fcu<>, body: *BodyIr<>, graph: *Cfg, sig: *Signature) -> !VerifyE
 fn impure_site(body: *BodyIr<>, graph: *Cfg, memory: *MemoryEffects, root: ExprId) -> ExprId {
     for i in 0usize..memory.resources.facts.len() {
         let fact = memory.resources.facts.get(i).unwrap();
-        continue while fact.action matches .returned or .separated or .sub_view or .empty;
+        continue while fact.action matches .returned or .separated or .sub_view or .capability or .empty;
         return memory.resources.sites.get(i).unwrap_or(root);
     }
     for i in 0usize..body.expr_count() {

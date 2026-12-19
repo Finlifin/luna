@@ -23,7 +23,25 @@ fn members(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> !ElabErr void {
     for i in 0usize..hir.node(owner.node).unwrap().children.len_usize() {
         let id = hir.child(owner.node, i).unwrap();
         let .item(member) = hir.element(id).unwrap() else { continue; }
-        ids.push(input.decl(member.index()).ok_or(ElabErr.InvalidDeclaration)!);
+        let slot = input.decl(member.index()).ok_or(ElabErr.InvalidDeclaration)!;
+        ids.push(slot);
+
+        -- A mounted interface has no source owner to consult. Publish
+        -- the effective phase with the associated slot before publishing
+        -- its ordinal, even when this slot has no separate signature job.
+        continue while owner.item_tag != .trait_def;
+        let item = hir.owner(member).unwrap();
+        continue while item.item_tag != .assoc_decl;
+        var staged = owner.modifiers.is_comptime;
+        if not staged and not item.attrs.is_empty() {
+            var child = Binder.open(fc, input, slot)!;
+            staged = infra_attrs.read(child.ref)!.phase;
+        }
+        if staged {
+            return error ElabErr.InvalidDeclaration while not fc
+                .decls
+                .set_call_attributes(slot, null, true);
+        }
     }
 
     -- Collection and the later signature query can request the same
@@ -498,4 +516,33 @@ pub fn elaborate_typealias(
     let o? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
     return error ElabErr.InvalidDeclaration while o.item_tag != .typealias_def;
     elaborate_decl_sig(pt, input, decl)#
+}
+
+test associated_slots_retain_their_phase_after_mount {
+    let path = std.fmt.format("/tmp/luna-slot-phase-{}.flimg", std.process.id());
+    let target = luna_base.TargetSpec.host_x86_64_linux();
+    let (key, runtime, staged) = do {
+        var upstream = Fcu<>.new(target);
+        let file =
+            expr_tests
+                .frontend(
+                    "pub trait Producer { assoc Item:Type; } "
+                    "pub pure comptime trait Generator { assoc Output:Type; }",
+                    upstream.ref.strings,
+                );
+        let input = UnitInput.new(file.ref, ingest.ingest_file(upstream.ref, file.ref)).unwrap();
+        let ordinary = infra_tests.find(upstream.ref, input, "Producer");
+        let pure_iface = infra_tests.find(upstream.ref, input, "Generator");
+        members(upstream.ref, input, ordinary).unwrap();
+        members(upstream.ref, input, pure_iface).unwrap();
+        let digest = upstream.export_flimg(file.pkg, path.as_str()).unwrap();
+        (digest, ordinary, pure_iface)
+    }
+    var reader = Fcu<>.new(target);
+    reader.mount_upstream_flimg(path.as_str(), key).unwrap();
+    let ordinary = reader.associated(runtime, 0usize).unwrap();
+    let other = reader.associated(staged, 0usize).unwrap();
+    std.panic.assert(not reader.metadata(ordinary).unwrap().comptime_phase);
+    std.panic.assert(reader.metadata(other).unwrap().comptime_phase);
+    std.fs.remove_file(path.as_str()).unwrap();
 }

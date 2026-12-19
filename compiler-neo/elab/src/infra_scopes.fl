@@ -11,6 +11,30 @@ use sigs.{Binder, primitive, reference}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
+-- Reading a field of a dereferenced record p.*.field selects the
+-- same value as loading the field pointer p.field.*. This equivalence
+-- only applies to a value projection. A field projected through a loaded
+-- pointer must keep the intervening dereference and its distinct owner.
+fn projected_field(
+    pool: *luna_pool.SemanticPool<>,
+    base: TermId,
+    ordinal: u32,
+    through_pointer: bool,
+) -> TermId {
+    if
+        not through_pointer
+            and pool.tag_of(base) == RawTermTag.runtime_field
+            and pool.extra_word(base, 1usize) == u32.MAX
+    {
+        let field = [pool.extra_word(base, 0usize).unwrap(), ordinal];
+        let address = pool.intern(RawTermTag.runtime_field, 0u32, field.as_slice());
+        let load = [address.raw_u32(), u32.MAX];
+        return pool.intern(RawTermTag.runtime_field, 0u32, load.as_slice());
+    }
+    let field = [base.raw_u32(), ordinal];
+    pool.intern(RawTermTag.runtime_field, 0u32, field.as_slice())
+}
+
 fn child_named(scope: UnitInput, decl: DeclId, name: SymId) -> ?DeclId {
     let owner = scope.owner(decl)?;
     let h = scope.hir;
@@ -41,6 +65,23 @@ fn integer_or_primitive(fc: *luna_fcu.Fcu<>, text: str) -> ?TermId {
     return null while width > u16.MAX.as(u32);
     fc.pool.integer_type(width.as(u16), first == 105u8)
 }
+
+struct ReachBinding {
+    parent: ?*ReachBinding,
+    guard: TermId,
+    payload: ?ReachPayload,
+}
+
+struct ReachPayload {
+    name: SymId,
+    path: TermId,
+
+    -- Abstract Self has no payload type until a method is applied.
+    ty: ?TermId,
+}
+
+derive Clone, Copy for ReachPayload;
+derive Clone, Copy for ReachBinding;
 
 impl:scopes Binder {
     fn intrinsic(*self, sym: SymId) -> !ElabErr TermId {
@@ -98,11 +139,42 @@ impl:scopes Binder {
         null
     }
 
+    -- A projection retains its receiver in HIR. Its own node is not
+    -- a resolved_def, so bare lexical lookup would lose the owner.
+    fn global_member(*self, node: HirNodeId) -> !ElabErr DeclId {
+        let fc = self.fc.*;
+        let file = self.input.*;
+
+        -- A qualified type can itself be projected through a module.
+        -- Resolve the receiver as a type, never as a runtime field.
+        let root = self.child(node, 0usize)!;
+        let .expr(e) = file.hir.element(root).unwrap() else { return error ElabErr.InvalidType; }
+        let kind = file.hir.expr_tag(e).ok_or(ElabErr.InvalidType)!;
+
+        -- The initializer edge strips type arguments for scheduling.
+        -- Validate a generic receiver before taking its member's address.
+        if kind != .nf_call {
+            if sigs.initializer_reference(fc, file, node) is decl? do {
+                return decl;
+            }
+        }
+        return error ElabErr.InvalidType while not (kind
+            matches .projection or .resolved_def or .path or .nf_call);
+        let base = self.resolve(root)!;
+        let head = infra_reflect.head(fc, base).ok_or(ElabErr.InvalidType)!;
+        let name = file.hir.node(node).unwrap().name.ok_or(ElabErr.InvalidType)!;
+        self.member(head, name).ok_or(ElabErr.UnknownName)
+    }
+
     fn address(*self, node: HirNodeId) -> !ElabErr TermId {
         let file = self.input.*;
         let fc = self.fc.*;
         let sym? = file.hir.node(node).unwrap().name else { return error ElabErr.InvalidType; }
+        let .expr(e) = file.hir.element(node).unwrap() else { return error ElabErr.InvalidType; }
         var source = file.resolved(node);
+        if file.hir.expr_tag(e) == .projection {
+            source = self.global_member(node)!;
+        }
         if source.is_none() {
             if self.parent() is parent? do {
                 source = self.member(parent, sym);
@@ -219,6 +291,10 @@ impl:scopes Binder {
             return error ElabErr.InvalidType while tag != RawTermTag.bound
                 and tag != RawTermTag.bound_large;
             let (_, slot, _) = pool.bound_parts(root);
+            if self.reach_signature.* is applied? do {
+                let raw = pool.extra_word(applied, slot.as(usize) + 2usize).ok_or(ElabErr.InvalidType)!;
+                return (root, TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!);
+            }
             let item = self.owner.node.*;
             var index = 0u32;
 
@@ -249,10 +325,8 @@ impl:scopes Binder {
                     TermId
                         .from_raw(pool.extra_word(ty, i * 2usize + 2usize).unwrap())
                         .ok_or(ElabErr.InvalidType)!;
-                let pair = [base.raw_u32(), i.as(u32)];
-
                 return (
-                    pool.intern(RawTermTag.runtime_field, 0u32, pair.as_slice()),
+                    projected_field(pool, base, i.as(u32), indirect),
                     if indirect { pool.alloc_term(RawTermTag.pointer, field.raw_u32()) } else { field },
                 );
             }
@@ -279,8 +353,7 @@ impl:scopes Binder {
 
             if entry.name == key {
                 let field = inner.resolve(inner.child(child, 0usize)!)!;
-                let pair = [base.raw_u32(), position];
-                let path = pool.intern(RawTermTag.runtime_field, 0u32, pair.as_slice());
+                let path = projected_field(pool, base, position, indirect);
                 var args = Vec<luna_pool.TypeRef>.new();
 
                 if tag == RawTermTag.nominal {
@@ -303,9 +376,222 @@ impl:scopes Binder {
         error ElabErr.UnknownName
     }
 
-    -- A comma - separated reach list is the conjunction of its members.
-    -- Preserve the written order in the nested result qualifiers.
-    fn reach_qualified(*self, id: HirNodeId, inner: TermId, depth: u32) -> !ElabErr TermId {
+    fn reach_operand(*self, id: HirNodeId, scope: ?*ReachBinding) -> !ElabErr Tuple<TermId, ?TermId> {
+        let h = self.input.*.hir;
+        let .expr(e)? = h.element(id) else { return error ElabErr.InvalidType; }
+        if h.expr_tag(e) == .resolved_local or h.expr_tag(e) == .path {
+            var cursor = scope;
+            while cursor is binding? do {
+                if binding.payload.* is item? do {
+                    return (item.path, item.ty) while h.node(id).unwrap().name == item.name;
+                }
+                cursor = binding.parent.*;
+            }
+        }
+        let (path, ty) = self.reach_path(id, 0u32)!;
+        (path, ty)
+    }
+
+    fn callback_view(*self, call: HirNodeId, scope: ?*ReachBinding) -> !ElabErr TermId {
+        let h = self.input.*.hir;
+        let pool = self.fc.*.pool;
+        let row = h.node(call).unwrap();
+        let .expr(e) = row.element else { return error ElabErr.InvalidCall; }
+        return error ElabErr.InvalidCall while h.expr_tag(e) != .call or row.children.is_empty();
+        let (callee, ty) = self.reach_operand(self.child(call, 0usize)!, scope)!;
+        var function = ty.ok_or(ElabErr.InvalidCall)!;
+        for _ in 0usize..128usize {
+            let tag = pool.tag_of(function);
+            break while not (tag matches .contextual_closure or .closure_qualified or .refinement);
+            let at = (tag == RawTermTag.contextual_closure).select(1usize, 0usize);
+            let raw = pool.extra_word(function, at).ok_or(ElabErr.InvalidType)!;
+            function = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
+        }
+        let core = pool.function_core(function).ok_or(ElabErr.InvalidCall)!;
+        let count = row.children.len - 1u32;
+        return error ElabErr.InvalidCall while pool.extra_word(core, 1usize) != count;
+        var words = Vec<u32>.new();
+        words.push(callee.raw_u32());
+        words.push(count);
+        for i in 0usize..count.as(usize) {
+            let (path, actual) = self.reach_operand(self.child(call, i + 1usize)!, scope)!;
+
+            -- Parameter types under a nested callable have one more
+            -- binder than the expressions supplied by the enclosing item.
+            if actual is domain? do {
+                let lifted = pool.try_lift_under_binders(domain, 1u32)! {
+                    _ => return error ElabErr.BudgetExhausted,
+                }
+                return error ElabErr.InvalidType while pool.extra_word(core, i + 2usize)
+                    != lifted.raw_u32();
+            }
+            words.push(path.raw_u32());
+        }
+
+        -- Guard paths are evidence for the result, not invocation inputs.
+        -- Keep outer decisions first even when an arm binds no payload.
+        if scope.is_some() {
+            var guards = Vec<TermId>.new();
+            var cursor = scope;
+            while cursor is frame? do {
+                guards.push(frame.guard.*);
+                cursor = frame.parent.*;
+            }
+            while guards.pop() is guard? do {
+                words.push(guard.raw_u32());
+            }
+        }
+        pool.intern(RawTermTag.call_view, 0u32, words.as_slice())
+    }
+
+    fn check_applied_views(*self) -> !ElabErr void {
+        let owner = self.owner.node.*;
+        let h = self.input.*.hir;
+        if self.expression(owner, 0usize) is result? do {
+            self.check_view_node(result, null, 0u32)!;
+        }
+        for i in 0usize..h.node(owner).unwrap().children.len_usize() {
+            let child = self.child(owner, i)!;
+            continue while not (h.element(child) matches .clause(.outcomes_clause)?);
+            self.check_view_node(child, null, 0u32)!;
+        }
+    }
+
+    fn check_view_node(*self, id: HirNodeId, scope: ?*ReachBinding, depth: u32) -> !ElabErr void {
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        let h = self.input.*.hir;
+        let row = h.node(id).unwrap();
+        if row.element is .expr(e) do {
+            let tag = h.expr_tag(e).unwrap();
+            if tag == .match_expr {
+                let subject = self.child(id, 0usize)!;
+                let .expr(source)? = h.element(subject) else { return error ElabErr.InvalidPattern; }
+                if h.expr_tag(source) == .self_value or scope.is_some() {
+                    let first = self.child(self.child(id, 1usize)!, 0usize)!;
+                    let .pattern(p)? = h.element(first) else { return error ElabErr.InvalidPattern; }
+                    if h.pat_tag(p).unwrap() matches .opt_null or .opt_some or .err_ok or .err_err {
+                        let _ = self.reach_arms(id, TermId.ty_void, depth, scope, .replay = true)!;
+                        return;
+                    }
+                }
+            }
+            if
+                tag == .take_view
+                    and scope.is_some()
+                    and (row.view.unwrap().kind matches .take_call_view or .take_call_outcomes)
+            {
+                let _ = self.callback_view(self.child(id, 0usize)!, scope)!;
+                return;
+            }
+        }
+        for i in 0usize..row.children.len_usize() {
+            self.check_view_node(self.child(id, i)!, scope, depth + 1u32)!;
+        }
+    }
+
+    fn reach_arm(
+        *self,
+        value: HirNodeId,
+        inner: TermId,
+        depth: u32,
+        scope: ?*ReachBinding,
+        replay: bool,
+    ) -> !ElabErr TermId {
+        if replay {
+            self.check_view_node(value, scope, depth)!;
+            return inner;
+        }
+        self.reach_qualified(value, inner, depth, .scope = scope)
+    }
+
+    -- The union of branch results is a safe result bound. Payload
+    -- paths keep the discriminant and field, as in the decision plan.
+    fn reach_arms(
+        *self,
+        id: HirNodeId,
+        inner: TermId,
+        depth: u32,
+        scope: ?*ReachBinding,
+        .replay: bool = false,
+    ) -> !ElabErr TermId {
+        let h = self.input.*.hir;
+        let pool = self.fc.*.pool;
+        let subject = self.child(id, 0usize)!;
+        let (base, domain) = self.reach_operand(subject, scope)!;
+        let ty = domain.ok_or(ElabErr.InvalidPattern)!;
+        let tag = pool.tag_of(ty);
+        let .expr(expr)? = h.element(subject) else { return error ElabErr.InvalidPattern; }
+        let deferred =
+            tag == RawTermTag.rigid_type
+                and h.expr_tag(expr) == .self_value
+                and self.reach_signature.*.is_none();
+        var optional = tag == RawTermTag.optional;
+        if deferred {
+            let first = self.child(self.child(id, 1usize)!, 0usize)!;
+            let .pattern(p)? = h.element(first) else { return error ElabErr.InvalidPattern; }
+            optional = h.pat_tag(p).unwrap() matches .opt_null or .opt_some;
+        }
+        return error ElabErr.InvalidPattern while not deferred
+            and not optional
+            and tag != RawTermTag.error_qualified;
+        var seen = [false, false];
+        var result = inner;
+        var i = h.node(id).unwrap().children.len_usize();
+        while i > 1usize {
+            i -= 1usize;
+            let arm = self.child(id, i)!;
+            return error ElabErr.InvalidPattern while h.node(arm).unwrap().children.len != 2u32;
+            let pat = self.child(arm, 0usize)!;
+            let .pattern(p)? = h.element(pat) else { return error ElabErr.InvalidPattern; }
+            let which = h.pat_tag(p).unwrap() match {
+                .opt_null if optional => 0usize,
+                .opt_some if optional => 1usize,
+                .err_ok if not optional => 0usize,
+                .err_err if not optional => 1usize,
+                _ => return error ElabErr.InvalidPattern,
+            }
+            return error ElabErr.InvalidPattern while seen[which].*;
+            seen[which].* = true;
+            let value = self.child(arm, 1usize)!;
+            let arm_words = [base.raw_u32(), which.as(u32)];
+            let prefix = pool.intern(RawTermTag.runtime_field, 0u32, arm_words.as_slice());
+            var binding = ReachBinding { parent: scope, guard: prefix, payload: null }
+            if not optional or which == 1usize {
+                let child = self.child(pat, 0usize)!;
+                let .pattern(q)? = h.element(child) else { return error ElabErr.InvalidPattern; }
+                let kind = h.pat_tag(q).unwrap();
+                return error ElabErr.InvalidPattern while not (kind matches .binding or .wild);
+                if kind == .binding {
+                    let name = h.node(child).unwrap().name.ok_or(ElabErr.InvalidPattern)!;
+                    var payload: ?TermId = null;
+                    if not deferred {
+                        let raw = if optional {
+                            pool.data_of(ty)
+                        } else {
+                            return error ElabErr.InvalidType while which == 1usize
+                                and pool.extra_slice(ty).len != 3u32;
+                            pool.extra_word(ty, 2usize * which).ok_or(ElabErr.InvalidType)!
+                        }
+                        payload = TermId.from_raw(raw).ok_or(ElabErr.InvalidType)!;
+                    }
+                    let field = [prefix.raw_u32(), 0u32];
+                    let path = pool.intern(RawTermTag.runtime_field, 0u32, field.as_slice());
+                    binding.payload = ReachPayload { name: name, path: path, ty: payload }
+                }
+            }
+            result = self.reach_arm(value, result, depth + 1u32, binding.ref, replay)!;
+        }
+        return error ElabErr.NotExhaustive while not seen[0usize].* or not seen[1usize].*;
+        result
+    }
+
+    fn reach_qualified(
+        *self,
+        id: HirNodeId,
+        inner: TermId,
+        depth: u32,
+        .scope: ?*ReachBinding = null,
+    ) -> !ElabErr TermId {
         return error ElabErr.BudgetExhausted while depth >= 128u32;
         let h = self.input.hir.*;
         let row = h.node(id).unwrap();
@@ -316,11 +602,23 @@ impl:scopes Binder {
             return error ElabErr.InvalidType while i == 0usize;
             while i > 0usize {
                 i -= 1usize;
-                result = self.reach_qualified(self.child(id, i)!, result, depth + 1u32)!;
+                result = self.reach_qualified(self.child(id, i)!, result, depth + 1u32, .scope = scope)!;
             }
             return result;
         }
-        let path = self.reach(id)!;
+        if h.expr_tag(e) == .match_expr {
+            return self.reach_arms(id, inner, depth, scope);
+        }
+        let path = when {
+            h.expr_tag(e) == .take_view
+                and row.view.unwrap().kind
+                    == .take_call_view => self.callback_view(self.child(id, 0usize)!, scope)!,
+            h.expr_tag(e) == .take_view and row.view.unwrap().kind == .take_reach and scope.is_some() => {
+                let (source, _) = self.reach_operand(self.child(id, 0usize)!, scope)!;
+                source
+            },
+            else => self.reach(id)!,
+        }
         let words = [inner.raw_u32(), TermId.ty_reachability.raw_u32(), path.raw_u32()];
         self.fc.*.pool.intern(RawTermTag.refinement, 0u32, words.as_slice())
     }
@@ -362,9 +660,6 @@ impl:scopes Binder {
         if kind == .take_view and row.view.unwrap().kind == .take_reach {
             return self.reach(self.child(id, 0usize)!);
         }
-        if kind == .take_view and row.view.unwrap().kind == .take_call_view {
-            return self.recipe(id, true);
-        }
         if kind == .take_view and row.view.unwrap().kind == .take_cell {
             let (parent, _) = self.reach_path(self.child(id, 0usize)!, 0u32)!;
             let pair = [parent.raw_u32(), u32.MAX - 1u32];
@@ -397,4 +692,21 @@ impl:scopes Binder {
         }
         self.resolve(id)
     }
+}
+
+test borrowed_record_fields_keep_loaded_pointer_boundaries {
+    var pool = luna_pool.SemanticPool<>.new();
+    let p = pool.ref;
+    let arg = p.try_bound(0u32, 1u32, 2u32).unwrap();
+    let loaded = p.intern(RawTermTag.runtime_field, 0u32, [arg.raw_u32(), u32.MAX].as_slice());
+    let field = projected_field(p, arg, 3u32, true);
+    let loaded_field = p.intern(RawTermTag.runtime_field, 0u32, [field.raw_u32(), u32.MAX].as_slice());
+    std.panic.assert_eq(projected_field(p, loaded, 3u32, false), loaded_field);
+    std.panic.assert(projected_field(p, loaded, 2u32, false) != loaded_field);
+    std.panic.assert(projected_field(p, loaded, 3u32, true) != loaded_field);
+    std
+        .panic
+        .assert(
+            projected_field(p, loaded_field, 3u32, true) != projected_field(p, loaded_field, 3u32, false),
+        );
 }

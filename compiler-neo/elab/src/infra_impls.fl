@@ -14,15 +14,22 @@ use sigs.{Binder, reference}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
-fn trait_head(b: *Binder, id: HirNodeId, args: *Vec<TermId>, .subject: ?TermId = null) -> !ElabErr DeclId {
-    let input = b.input.*;
+-- Resolve just the declaration when checking which bounds could
+-- introduce a member. Actual arguments may themselves project that name.
+fn trait_target(fc: *Fcu<>, input: UnitInput, id: HirNodeId) -> !ElabErr Tuple<DeclId, bool> {
     let h = input.hir;
     let row = h.node(id).unwrap();
     let .expr(e) = row.element else { return error ElabErr.InvalidType; }
     let call = h.expr_tag(e).unwrap() == .nf_call;
-    let head = if call { b.child(id, 0usize)! } else { id }
+    let head = if call { h.child(id, 0usize).ok_or(ElabErr.InvalidType)! } else { id }
     let name? = h.node(head).unwrap().name else { return error ElabErr.UnknownName; }
-    let decl? = reference(b.fc.*, input, head, name) else { return error ElabErr.UnknownName; }
+    let decl? = reference(fc, input, head, name) else { return error ElabErr.UnknownName; }
+    (decl, call)
+}
+
+fn trait_head(b: *Binder, id: HirNodeId, args: *Vec<TermId>, .subject: ?TermId = null) -> !ElabErr DeclId {
+    let input = b.input.*;
+    let (decl, call) = trait_target(b.fc.*, input, id)!;
     var positional = Vec<TermId>.new();
     var names = Vec<SymId>.new();
     var named = Vec<TermId>.new();
@@ -669,6 +676,84 @@ fn associated_slots(
     filled
 }
 
+-- Locality uses the normalized head, never the lexical module of an
+-- alias or the source location of the implementation fragment.
+fn local_at_mount(b: *Binder, decl: DeclId) -> bool {
+    let source? = b.fc.*.decls.source(decl) else { return false; }
+    let hir = b.input.hir.*;
+    source.pkg == hir.pkg.* and hir.allows_mount(b.owner.*, source.owner.module)
+}
+
+-- For a foreign trait, search the exposed structure in source order.
+-- Null means that this subtree was closed and supplied no local identity.
+-- A free variable before the first local head is a final rejection.
+fn local_identity(b: *Binder, ty: TermId, binders: u32, depth: u32, budget: *u32) -> ?bool {
+    return false while depth >= 128u32 or budget.* == 0u32;
+    budget.* -= 1u32;
+    let pool = b.fc.*.pool;
+    let tag = pool.tag_of(ty);
+    if tag matches .bound or .bound_large {
+        let (d, _, _) = pool.bound_parts(ty);
+        return false while d >= binders;
+        return null;
+    }
+    return false while tag
+        matches .rigid_type or .rigid_value or .comptime_call or .associated_type or .associated_type_call;
+    if luna_resolution.nominal_head(b.fc.*, ty) is head? do {
+        return true while local_at_mount(b, head);
+    }
+    if luna_pool.data_is_term(tag) {
+        let inner = TermId.from_raw(pool.data_of(ty)).unwrap();
+        return local_identity(b, inner, binders, depth + 1u32, budget);
+    }
+    let inner = binders + (tag == RawTermTag.function).select(1u32, 0u32);
+    for i in 0usize..pool.extra_slice(ty).len_usize() {
+        continue while not pool.extra_is_term(ty, i);
+        let child = TermId.from_raw(pool.extra_word(ty, i).unwrap()).unwrap();
+        if local_identity(b, child, inner, depth + 1u32, budget) is result? do {
+            return result;
+        }
+    }
+    null
+}
+
+fn valid_mount(b: *Binder, subject: TermId, trait_id: DeclId, args: Slice<TermId>) -> bool {
+    let row = b.owner.*;
+    let head = luna_resolution.nominal_head(b.fc.*, subject);
+    if row.mount_parent is parent? do {
+        let expected? = b.input.*.relocate(parent) else { return false; }
+        return false while head != expected;
+    }
+
+    if row.item_tag == .impl_def {
+        if head is decl? do {
+            return local_at_mount(b, decl);
+        }
+        return ingest.trusted(b.input.*, b.input.hir.*.pkg.*);
+    }
+
+    if b.fc.*.decls.source(trait_id) is iface? do {
+        if iface.pkg == b.input.hir.*.pkg.* {
+            if local_at_mount(b, trait_id) {
+                return true;
+            }
+            let decl? = head else { return false; }
+            return local_at_mount(b, decl);
+        }
+    }
+
+    var budget = 65536u32;
+    if local_identity(b, subject, 0u32, 0u32, budget.ref) is result? do {
+        return result;
+    }
+    for arg in args {
+        if local_identity(b, arg.*, 0u32, 0u32, budget.ref) is result? do {
+            return result;
+        }
+    }
+    false
+}
+
 fn entry_for(
     b: *Binder,
     builder: *ImplIndexBuilder,
@@ -684,6 +769,15 @@ fn entry_for(
     } else {
         let edge? = b.expression(row.node, 0usize) else { return error ElabErr.InvalidDeclaration; }
         trait_head(b, edge, arguments.ref, .subject = subject)!
+    }
+
+    if row.mount_scopes.len != 0u32 {
+        return error ElabErr.InvalidDeclaration while not valid_mount(
+            b,
+            subject,
+            trait_id,
+            arguments.as_slice(),
+        );
     }
 
     if not inherent and not row.modifiers.is_unsafe {

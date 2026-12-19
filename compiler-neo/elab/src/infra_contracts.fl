@@ -58,7 +58,8 @@ fn is_proposition(
     -- A projected associated type stays in the binder's proof world.
     -- Peel its receiver path, keeping projections of ordinary value
     -- parameters in the program contract.
-    var left = hir.child(id, 0usize).unwrap();
+    let operand = hir.child(id, 0usize).unwrap();
+    var left = operand;
 
     while true {
         let .expr(sub) = hir.element(left).unwrap() else { return false; }
@@ -74,10 +75,45 @@ fn is_proposition(
                 _ => return false,
             }
 
-            let value? = term else { return false; }
-            return fc.pool.sort(value) == .ty;
+            if term is value? do {
+                return fc.pool.sort(value) == .ty;
+            }
         }
 
+        -- A concrete type can lead either side of an equality. Check the
+        -- complete name, not the owner of a value such as Enum.variant.
+        let bare = operand == left and (kind matches .path or .resolved_def);
+        let qualified = if operand == left and kind == .projection {
+            let parent = hir.child(left, 0usize).unwrap();
+            let .expr(base) = hir.element(parent).unwrap() else { return false; }
+            hir.expr_tag(base) == .resolved_module
+        } else {
+            false
+        }
+        if kind == .nf_call or bare or qualified {
+            let head = if kind == .nf_call { hir.child(left, 0usize).unwrap() } else { left }
+            let decl? = sigs.initializer_reference(fc, file, head) else {
+                return false while not bare;
+                let name? = hir.node(left).unwrap().name else { return false; }
+                return sigs.primitive(fc.strings.get(name).unwrap_or("")).is_some();
+            }
+            let scope? = file.for_decl(decl) else { return false; }
+            let target? = scope.owner(decl) else { return false; }
+            return target.item_tag
+                matches .struct_def or .enum_def or .newtype_def or .union_def or .typealias_def;
+        }
+
+        -- A qualified projection and a conversion both contain a cast.
+        -- Only a resolved associated type supplies a type operand here.
+        if kind == .cast_expr and left != operand {
+            var scope = Binder.open(fc, file, owner)! {
+                _ => return false,
+            }
+            let projected = scope.ref.resolve(operand)! {
+                _ => return false,
+            }
+            return fc.pool.sort(projected) == .ty;
+        }
         if kind != .projection {
             return kind
                 matches .resolved_clause_param
@@ -455,6 +491,9 @@ fn bind(
 ) -> !ElabErr void where quote fc: *Fcu {
     return error ElabErr.BudgetExhausted while depth >= 128u32;
     var b = Binder.open(fc, file, decl)!;
+    if b.owner.item_tag matches .fn_def or .fn_decl {
+        b.origins = requirements.OriginScope {}
+    }
     b.evidence = unit;
     b.frames = frames;
 
@@ -591,8 +630,16 @@ fn explicit_cell(
     let m = ty(TermId.ty_memory_view);
 
     if take.kind == .take_reach {
-        let source = state.synth(target, null)!;
+        -- Observation does not move an indirect payload out of its owner.
+        let source = state.check_place(target)!;
         return state.emit(row, RawOp.mem_spec_unary, pack_sub(3u8, source.raw_u32()), m);
+    }
+    if take.kind == .take_drop_outcomes {
+        -- This projection observes a cleanup obligation. It neither invokes
+        -- a callback nor consumes the value being observed.
+        let source = state.check_place(target)!;
+        let packet = pack_sub(6u8, source.raw_u32());
+        return state.emit(row, RawOp.mem_spec_unary, packet, ty(TermId.ty_memory_effect));
     }
     if take.kind matches .take_call_outcomes or .take_call_view {
         return error state
@@ -675,6 +722,52 @@ fn explicit_cell(
     state.emit(row, RawOp.mem_ref_cell_view, pack2(p.raw_u32(), at), m)
 }
 
+-- Recognize the two built-in ghost fields on ordinary values. Neither
+-- observation creates a runtime field, type refinement or memory read.
+fn access_requirement(
+    state: *Expressions<fc, OwnerPhase>,
+    id: HirNodeId,
+) -> !ElabErr ?ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let n = state.node(id);
+    let left = state.child(n, 0usize)!;
+    return null while state.kind(left) != .projection;
+    let field = state.node(left);
+    let selector = state.child(field, 0usize)!;
+    return null while state.kind(selector) != .projection;
+    let prefix = state.node(selector);
+    let key? = prefix.token else { return null; }
+    return null while fc.strings.get(key) != "ghost";
+    let member = fc.strings.get(field.name.ok_or(ElabErr.InvalidExpression)!).unwrap_or("");
+    let actual = state.synth(state.child(prefix, 0usize)!, null)!;
+    let core = state.value_type(actual).core;
+    let pointer = fc.pool.tag_of(core) == luna_pool.RawTermTag.pointer;
+    if not pointer {
+        let slice = ingest.builtin_record(fc, state.input.*, "Slice").ok_or(ElabErr.InvalidType)!;
+        return error ElabErr.InvalidType while state.nominal(core) != slice;
+    }
+    let right = state.child(n, 1usize)!;
+    let rhs = state.node(right);
+    let relation = op<fc>(state.input.*, id);
+    let cap: luna_body_ir.AccessRequirement = when {
+        member == "mutability" and relation == "==" and state.kind(right) == .symbol => {
+            let value = rhs.name.ok_or(ElabErr.InvalidExpression)!;
+            fc.strings.get(value).unwrap_or("") match {
+                "writable" => .writable,
+                "read_only" => .read_only,
+                _ => return error ElabErr.InvalidExpression,
+            }
+        },
+        pointer and member == "alignment" and relation == ">=" and state.kind(right) == .lit => {
+            let value = literals.integer(op<fc>(state.input.*, right))!;
+            return error ElabErr.InvalidExpression while value > u32.MAX.as(u128);
+            .alignment(value.as(u32))
+        },
+        else => return error ElabErr.InvalidExpression,
+    }
+    let data = pack2(actual.raw_u32(), cap.code().ok_or(ElabErr.InvalidExpression)!);
+    state.emit(n, RawOp.mem_capability, data, ty(TermId.ty_bool))
+}
+
 fn predicate_view(
     state: *Expressions<fc, OwnerPhase>,
     id: HirNodeId,
@@ -687,6 +780,11 @@ fn predicate_view(
         let left = predicate_view(state, state.child(n, 0usize)!, depth + 1u32)!;
         let right = predicate_view(state, state.child(n, 1usize)!, depth + 1u32)!;
         return state.emit(n, RawOp.and_op, pack2(left.raw_u32(), right.raw_u32()), expected);
+    }
+    if state.kind(id) == .binary {
+        if (access_requirement(state, id)!) is observation? do {
+            return observation;
+        }
     }
     return state.check(id, expected) while state.kind(id) != .call;
     let head = state.child(n, 0usize)!;
@@ -734,20 +832,6 @@ fn view(
         -- different region and taking its address would expose the slot.
         let source = state.check_place(state.child(row, 1usize)!)!;
         return state.emit(row, RawOp.mem_spec_unary, pack_sub(3u8, source.raw_u32()), m);
-    }
-    if state.kind(id) == .symbol {
-        let key? = row.name else { return error ElabErr.InvalidExpression; }
-        let root = fc.strings.get(key).unwrap_or("") match {
-            "constant" => 0u32,
-            "heap" => 1u32,
-            "local" => 2u32,
-            "global" => 3u32,
-            "tls" => 4u32,
-            "external" => 5u32,
-            "immortal" => 6u32,
-            _ => return error ElabErr.InvalidExpression,
-        }
-        return state.emit(row, RawOp.mem_spec_nullary, pack_sub(0u8, root), m);
     }
     spec_views.referent(state, row, state.check(id, m)!)!
 }
@@ -1010,11 +1094,42 @@ test associated_equalities_are_not_runtime_field_predicates {
             )
             .unwrap();
     std.panic.assert_eq(algebra.contracts.requires_exprs.len, 0u32);
+    let reversed =
+        expr_tests
+            .program(
+                "trait Stream { assoc Item:Type; } struct Token {} "
+                "fn same(a:J.Item) where J :- Stream, requires Token == J.Item {}",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(reversed.contracts.requires_exprs.len, 0u32);
+    let primitive =
+        expr_tests
+            .program(
+                "trait Stream { assoc Item:Type; } "
+                "fn same(a:J.Item) where J :- Stream, requires u32 != J.Item {}",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert_eq(primitive.contracts.requires_exprs.len, 0u32);
+
     let runtime =
         expr_tests
             .program("struct Point { x:u32, } fn bounded(p:Point) where requires p.x == 4u32 {}", code.ref)
             .unwrap();
     std.panic.assert_eq(runtime.contracts.requires_exprs.len, 1u32);
+}
+
+test qualified_associated_names_remain_type_operands {
+    var code = 0u16;
+    let head =
+        "trait Source { assoc Item: Type; } struct Box {} "
+        "impl Source for Box { assoc Item: Type = u32; } "
+        "fn take(x:T) -> T where T, requires Box.as(Source).Item == T { x } ";
+    let good = std.fmt.format("{}{}", head, "fn run() -> u32 { take(1u32) }");
+    let _ = expr_tests.program(good.as_str(), code.ref).unwrap();
+    let bad = std.fmt.format("{}{}", head, "fn run() -> u8 { take(1u8) }");
+    std.panic.assert(expr_tests.program(bad.as_str(), code.ref) matches error ElabErr.TypeMismatch);
 }
 
 test bare_trait_item_evidence_discharges_an_applied_projection {
@@ -1603,4 +1718,39 @@ test only_ordinary_associated_lambdas_prove_their_tail_type {
         .assert(
             expr_tests.program(normal, code.ref, .nested_owner = true) matches error ElabErr.TypeMismatch,
         );
+}
+
+test ghost_access_is_a_proof_operand_without_a_runtime_load {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program(
+                "fn copy(p:*u32) where requires p.ghost.mutability == .read_only and "
+                "p.ghost.alignment >= 4 {}",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.mem_capability));
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.read_ptr));
+    let bad = expr_tests.program("fn f(p:*u32) where requires p.ghost.alignment >= 3 {}", code.ref);
+    std.panic.assert(bad matches error ElabErr.InvalidExpression);
+}
+
+test destructor_projection_retains_its_operand_without_a_runtime_drop {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program("fn discard(value:T) where T, outcomes value'drop_outcomes {}", code.ref)
+            .unwrap();
+    let index = body.contracts.outcomes_exprs.start_usize();
+    let id = ExprId.new(body.extra_slice()[index].*).unwrap();
+    let view = luna_body_ir.BodyExprView<.body = body.ref> { id: id }
+    let .spec_op(.unary { kind: 6u8, operand }) = view else {
+        std.panic.panic("missing destructor projection");
+    }
+    let x = luna_body_ir.BodyExprView<.body = body.ref> { id: operand }
+    std.panic.assert(x matches .local_read(_));
+    let invalid =
+        expr_tests.program("fn project(value:u32) -> MemoryEffect { value'drop_outcomes }", code.ref);
+    std.panic.assert(invalid matches error ElabErr.InvalidExpression);
 }

@@ -153,6 +153,8 @@ impl:forms Reader {
         op match {
             .predicate_op =>
                 .condition_check { role: PredicateRole.decode(self.sub()?)?, condition: self.expr(y)? },
+            .mem_capability =>
+                .capability { value: self.expr(x)?, required: view_types.AccessRequirement.decode(y)? },
             .mem_spec_nullary => .root { empty: x != 0u32, kind: y },
             .mem_spec_unary => .unary { kind: self.sub()?, operand: self.expr(y)? },
             .mem_ref_cell_view => {

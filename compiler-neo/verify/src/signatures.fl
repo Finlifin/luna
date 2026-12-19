@@ -33,31 +33,49 @@ fn term(pool: *SemanticPool<>, id: TermId, index: usize) -> !VerifyErr TermId {
     item
 }
 
-fn return_root(pool: *SemanticPool<>, path: TermId) -> !VerifyErr ?Place {
-    var current = path;
-    var depth = 0u32;
-    var fields = 0u64;
-    var indirect = 0u32;
-    for _ in 0usize..128usize {
-        let tag = pool.tag_of(current);
-        if (tag matches .bound or .bound_large) {
-            let (_, index, _) = pool.bound_parts(current);
-            return Place { root: .param, ordinal: index, depth: depth, path: fields, indirect: indirect }
-        }
-        return null while tag != RawTermTag.runtime_field;
-        let ordinal = pool.extra_word(current, 1usize).ok_or(VerifyErr.CfgMalformed)!;
-        return error VerifyErr.CfgMalformed while depth >= Place.MAX_DEPTH;
-        if ordinal >= u32.MAX - 1u32 {
-            indirect += 1u32.wrapping_shl(depth);
-            fields += (u32.MAX - ordinal).as(u64).wrapping_shl(depth * 8u32);
-        } else {
-            return error VerifyErr.CfgMalformed while ordinal > 255u32;
-            fields += ordinal.as(u64).wrapping_shl(depth * 8u32);
-        }
-        depth += 1u32;
-        current = term(pool, current, 0usize)!;
+-- Decode the leaf first. At the root the final depth is known, so
+-- unwinding uses the same width for every ordinal as Place.project.
+fn return_root(pool: *SemanticPool<>, path: TermId, .offset: u32 = 0u32) -> !VerifyErr ?Place {
+    let tag = pool.tag_of(path);
+    if tag matches .bound or .bound_large {
+        let (_, index, _) = pool.bound_parts(path);
+        return Place { root: .param, ordinal: index, depth: offset }
     }
-    error VerifyErr.CfgMalformed
+    return null while tag != RawTermTag.runtime_field;
+    return error VerifyErr.CfgMalformed while offset >= Place.MAX_DEPTH;
+    let ordinal = pool.extra_word(path, 1usize).ok_or(VerifyErr.CfgMalformed)!;
+    let parent = term(pool, path, 0usize)!;
+    let root? = return_root(pool, parent, .offset = offset + 1u32)! else { return null; }
+    var value = root;
+    let indirect = ordinal >= u32.MAX - 1u32;
+    let index = if indirect { u32.MAX - ordinal } else { ordinal }
+    let width = Place.stride(value.depth);
+    return error VerifyErr.CfgMalformed while index.wrapping_shr(width) != 0u32;
+    value.path += index.as(u64).wrapping_shl(offset * width);
+    if indirect {
+        value.indirect += 1u32.wrapping_shl(offset);
+    }
+    value
+}
+
+-- The argument prefix and the enclosing arm selectors use the same
+-- TermId encoding. Only the former can contribute a return dependency.
+fn call_arity(pool: *SemanticPool<>, view: TermId) -> !VerifyErr usize {
+    let size = pool.extra_slice(view).len_usize();
+    return error VerifyErr.CfgMalformed while pool.tag_of(view) != .call_view or size < 2usize;
+    let count = pool.extra_word(view, 1usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
+    return error VerifyErr.CfgMalformed while count > size - 2usize;
+    let _ = term(pool, view, 0usize)!;
+    for i in 2usize..size {
+        let operand = term(pool, view, i)!;
+        continue while i < count + 2usize;
+        return error VerifyErr.CfgMalformed while pool.tag_of(operand) != .runtime_field
+            or pool.extra_slice(operand).len != 2u32
+            or pool.extra_word(operand, 1usize).ok_or(VerifyErr.CfgMalformed)! > 1u32;
+        let base = term(pool, operand, 0usize)!;
+        return error VerifyErr.CfgMalformed while (return_root(pool, base)!).is_none();
+    }
+    count
 }
 
 -- A projected result depends on a particular interface member at
@@ -190,6 +208,24 @@ fn make_row(pool: *SemanticPool<>, tag: RawTermTag, items: *Vec<u32>) -> TermId 
     pool.intern(tag, 0u32, items.as_slice())
 }
 
+-- A checked AsCell on a record value can project the first field
+-- through the receiver's final load. Match only that one exchange:
+-- p.*.field is p.field.*, never the address p.field or a sibling of p.
+fn direct_projection(bound: Place, actual: Place) -> !VerifyErr bool {
+    return true while bound.covers(actual);
+    return false while bound.depth == 0u32
+        or actual.depth <= bound.depth
+        or bound.indirect'bitvec[0..1].as(u32) == 0u32
+        or bound.field_from_end(0u32) != 0u32;
+
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+    let receiver = bound.prefix(bound.depth - 1u32, site)!;
+    let field = actual.field_from_end(actual.depth - bound.depth);
+    let address = receiver.project(field, site)!;
+    let loaded = address.pointee(site)!;
+    loaded.covers(actual)
+}
+
 impl Signature {
     fn empty() -> Self = Self { returns: Vec<Place>.new() }
 
@@ -296,6 +332,7 @@ impl Signature {
         for i in 0usize..self.views.len() {
             let call = self.views.get(i).unwrap();
             unresolved.push(call);
+            continue while pool.tag_of(call) == RawTermTag.call_view;
             let before = self.returns.len();
             let raw = pool.extra_word(call, 0usize).ok_or(VerifyErr.CfgMalformed)!;
             let view_decl = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
@@ -374,17 +411,46 @@ impl Signature {
                 let _ = unresolved.pop();
             }
         }
-        self.views.* = unresolved;
+
+        -- An opaque unary spec is still the same view when forwarded
+        -- on exactly the same receiver. Preserve its declaration as
+        -- evidence for inclusion only. The underlying receiver remains
+        -- the conservative footprint for aliasing and invalidation.
+        self.views.clear();
+        for i in 0usize..unresolved.len() {
+            let call = unresolved.get(i).unwrap();
+            if
+                pool.tag_of(call) == .comptime_call
+                    and pool.extra_word(call, 1usize) == TermId.ty_memory_view.raw_u32()
+                    and pool.extra_word(call, 2usize) == 0u32
+                    and pool.extra_word(call, 3usize) == 1u32
+            {
+                let arg = term(pool, call, 4usize)!;
+                if (return_root(pool, arg)!) is receiver? do {
+                    let raw = pool.extra_word(call, 0usize).ok_or(VerifyErr.CfgMalformed)!;
+                    var path = receiver;
+                    path.projection = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
+                    self.returns.push(path);
+                    continue;
+                }
+            }
+            self.views.push(call);
+        }
     }
 
     -- An opaque spec can observe any one of its actuals. This upper
     -- bound is solely for callers. Granting these roots while checking
     -- an implementation would incorrectly accept a sibling projection.
-    fn opaque_view_inputs(*self, pool: *SemanticPool<>) -> !VerifyErr Vec<places.Fact> {
+    fn opaque_view_inputs(
+        *self,
+        pool: *SemanticPool<>,
+        .defer_callbacks: bool = false,
+    ) -> !VerifyErr Vec<places.Fact> {
         var out = Vec<places.Fact>.new();
         var pending = Vec<TermId>.new();
         for i in 0usize..self.views.len() {
             let path = self.views.get(i).unwrap();
+            continue while defer_callbacks and pool.tag_of(path) == .call_view;
             if (projection(pool, path, .caller = true)!) is selected? do {
                 out.push(places.Fact { action: .returned, place: selected });
             } else {
@@ -406,6 +472,16 @@ impl Signature {
                 continue;
             }
 
+            if pool.tag_of(path) == RawTermTag.call_view {
+                -- Without a concrete target the callable environment and all
+                -- arguments can contribute to the result at the call site.
+                let count = call_arity(pool, path)!;
+                pending.push(term(pool, path, 0usize)!);
+                for i in 2usize..count + 2usize {
+                    pending.push(term(pool, path, i)!);
+                }
+                continue;
+            }
             continue while pool.tag_of(path) != RawTermTag.comptime_call;
             let types = pool.extra_word(path, 2usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
             let count = pool.extra_word(path, 3usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
@@ -434,7 +510,10 @@ impl Signature {
             return_root(fc.pool, cell)!
         }
         let root = place.ok_or(VerifyErr.CfgMalformed)!;
-        return error VerifyErr.CfgMalformed while not info.returns.get(0usize).unwrap().covers(root);
+        return error VerifyErr.CfgMalformed while not direct_projection(
+            info.returns.get(0usize).unwrap(),
+            root,
+        )!;
         info.returns.set(0usize, root);
         info
     }
@@ -522,8 +601,9 @@ impl Signature {
                     if root is p? do {
                         self.returns.push(p);
                     } else if
-                        pool.tag_of(path) == RawTermTag.comptime_call
-                            and pool.extra_word(path, 1usize) == TermId.ty_memory_view.raw_u32()
+                        pool.tag_of(path) == RawTermTag.call_view
+                            or (pool.tag_of(path) == RawTermTag.comptime_call
+                                and pool.extra_word(path, 1usize) == TermId.ty_memory_view.raw_u32())
                     {
                         self.views.push(path);
                     }
@@ -583,6 +663,49 @@ test result_dereference_is_distinct_from_field_zero_in_frozen_facts {
     var encoded = Vec<u32>.new();
     a.encode(encoded.ref);
     std.panic.assert_eq(Place.decode(encoded.as_slice(), 0usize), a);
+}
+
+test direct_view_preserves_the_loaded_receiver {
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+    let root = Place { root: .param, ordinal: 2u32 }
+    let receiver = root.project(4u32, site).unwrap();
+    let loaded = receiver.pointee(site).unwrap();
+    let address = receiver.project(3u32, site).unwrap();
+    let value = address.pointee(site).unwrap();
+    let sibling = root.project(5u32, site).unwrap();
+    let elsewhere = sibling.pointee(site).unwrap();
+    std.panic.assert(direct_projection(loaded, value).unwrap());
+    std.panic.assert(not direct_projection(loaded, address).unwrap());
+    std.panic.assert(not direct_projection(elsewhere, value).unwrap());
+    std.panic.assert(not direct_projection(loaded, address.project(0u32, site).unwrap()).unwrap());
+}
+
+test result_paths_use_the_same_slot_width_as_summary_places {
+    var pool = SemanticPool<>.new();
+    let p = pool.ref;
+    let arg = p.try_bound(0u32, 0u32, 2u32).unwrap();
+    var term_id = arg;
+    var place = Place { root: .param, ordinal: 0u32 }
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+    for i in 0u32..15u32 {
+        let index = if i == 9u32 { u32.MAX } else { i }
+        term_id = p.intern(RawTermTag.runtime_field, 0u32, [term_id.raw_u32(), index].as_slice());
+        place = if index == u32.MAX {
+            place.pointee(site).unwrap()
+        } else {
+            place.project(index, site).unwrap()
+        }
+        std.panic.assert_eq(return_root(p, term_id).unwrap().unwrap(), place);
+    }
+    let extra = p.intern(RawTermTag.runtime_field, 0u32, [term_id.raw_u32(), 0u32].as_slice());
+    std.panic.assert(return_root(p, extra) matches error VerifyErr.CfgMalformed);
+
+    -- A high field number cannot fit after narrowing a deep path.
+    term_id = p.intern(RawTermTag.runtime_field, 0u32, [arg.raw_u32(), 128u32].as_slice());
+    for _ in 0usize..8usize {
+        term_id = p.intern(RawTermTag.runtime_field, 0u32, [term_id.raw_u32(), 0u32].as_slice());
+    }
+    std.panic.assert(return_root(p, term_id) matches error VerifyErr.CfgMalformed);
 }
 
 -- Only by-value storage can carry the opaque environment back out.

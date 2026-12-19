@@ -146,6 +146,18 @@ where
         self.path_hash(hash, owner.module);
         atom(hash, owner.visibility'tag_name);
 
+        -- Mount location participates in the implementation's canonical
+        -- identity. Use paths, never module or declaration ordinals.
+        if self.resolved.*.tree.mount_of(owner.decl_id) is (site, parent)? do {
+            atom(hash, "implementation-mount");
+            self.path_hash(hash, site);
+            if parent is container? do {
+                let (module, key) = self.resolved.*.tree.canonical_decl(container).unwrap();
+                self.path_hash(hash, module);
+                atom(hash, self.strings.*.get(key).unwrap());
+            }
+        }
+
         var members = Vec<Digest128, .A = A, .allocator = alloc>.new();
         var bodies = Vec<Digest128, .A = A, .allocator = alloc>.new();
         for index in 0usize..node.children.len_usize() {

@@ -22,6 +22,7 @@ struct ResourceGraph {
     requirement: ?luna_base.DeclId = null,
     value_receiver: bool = false,
     indirect_read: bool = false,
+    result_views: Vec<luna_pool.TermId> = Vec<luna_pool.TermId>.new(),
 }
 
 -- The global root preserves the nominal address for call and quote
@@ -43,11 +44,14 @@ impl ResourceGraph {
         id: ExprId,
         .fc: ?*luna_fcu.Fcu<> = null,
         .receiver_read: bool = false,
+        .projected: bool = false,
+        .verified_drop: bool = false,
         .created: ?ExprId = null,
         .local: ?LocalIdx = null,
     ) -> !VerifyErr void {
         let p = fact.place;
         let immutable = immutable_storage(fc, p);
+        let restricted = immutable or view_relations.read_only(self.obligations.as_slice(), p);
         let issue = MemoryIssue {
             id: id,
             fact: fact,
@@ -57,13 +61,17 @@ impl ResourceGraph {
         }
 
         return error VerifyErr
-            .ReadOnlyWrite(issue) while immutable and (fact.action matches .write or .move or .kill);
+            .ReadOnlyWrite(issue) while restricted and (fact.action matches .write or .move or .kill);
         return error VerifyErr.StackEscape(issue) while fact.action == .returned and p.private_storage();
 
         return error VerifyErr
             .StackEscape(
                 issue,
             ) while fact.action == .connect and p.private_storage() and not fact.target.private_storage();
+
+        -- A matched symbolic invocation accounts for its own effects
+        -- only. Stack escape and immutable storage checks above still apply.
+        return while projected;
         return while fact.action == .connect and fact.target.private_storage();
         return while p.private_storage() or (immutable and fact.action == .read);
 
@@ -91,6 +99,7 @@ impl ResourceGraph {
 
         if
             self.explicit.*
+                and not (verified_drop and fact.action == .drop_outcomes)
                 and not (fact.action matches .returned or .separated or .empty)
                 and not fact.permits(self.obligations.as_slice())
         {
@@ -128,6 +137,38 @@ impl ResourceGraph {
         view_relations.separated(self.obligations.as_slice(), a, b)
     }
 
+    fn require_access(
+        *self,
+        fc: *luna_fcu.Fcu<>,
+        body: *luna_body_ir.BodyIr<>,
+        source: Place,
+        encoded: Place,
+        id: ExprId,
+    ) -> !VerifyErr void {
+        let cap = luna_body_ir.AccessRequirement.decode(encoded.ordinal).ok_or(VerifyErr.CfgMalformed)!;
+        let bounds = self.obligations.as_slice();
+        return while view_relations.entails(bounds, source, cap);
+        return while cap == .read_only and immutable_storage(fc, source);
+        if source.root == .stack and source.indirect == 0u32 {
+            let local = body.locals_slice().get(source.ordinal.as(usize)).ok_or(VerifyErr.CfgMalformed)!;
+            return while cap == .read_only;
+            if cap is .writable do {
+                return while local.is_mutable and not view_relations.read_only(bounds, source);
+            }
+            if cap is .alignment(n) do {
+                if source.depth == 0u32 {
+                    let width = fc.target.pointer_bits.*.as(u32) / 8u32;
+                    var world = luna_pool.PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = width);
+                    if purity_stack.layout(fc, world.ref, local.ty.core) is layout? do {
+                        return while layout.align >= n;
+                    }
+                }
+            }
+        }
+        let f = Fact { action: .capability, place: source, target: encoded }
+        return error VerifyErr.SeparationUnproven(MemoryIssue { id: id, fact: f });
+    }
+
     fn require_subset(*self, a: Place, b: Place, id: ExprId) -> !VerifyErr void {
         return while view_relations.contains(self.obligations.as_slice(), a, b);
         let f = Fact { action: .sub_view, place: a, target: b }
@@ -146,8 +187,8 @@ impl ResourceGraph {
         var modifies = false;
         for i in 0usize..self.facts.len() {
             let f = self.facts.get(i).unwrap();
-            continue while f.action matches .returned or .empty or .separated or .sub_view;
-            return 4u8 while f.action == .system_event;
+            continue while f.action matches .returned or .empty or .separated or .sub_view or .capability;
+            return 4u8 while f.action matches .system_event or .drop_outcomes;
             read = true;
             general = general or not (f.place.root matches .param or .env_param);
             modifies = modifies or f.action != .read;
@@ -172,6 +213,8 @@ enum Slot {
 derive Clone, Copy, Eq, Debug for Slot;
 
 struct Link {
+    projected_result: bool = false,
+
     -- A complete formal still has its own field order. A new aggregate
     -- merely inherits its operands' origins, not their field numbering.
     structural: bool = false,
@@ -212,6 +255,9 @@ impl Link {
 }
 
 struct DependencyGraph {
+    -- True only when every incoming path preserves the entry memory
+    -- snapshot used by conditional outcomes. Joins can only lose it.
+    entry_preserved: bool = false,
     edges: Vec<Link> = Vec<Link>.new(),
 }
 
@@ -219,7 +265,7 @@ impl DependencyGraph {
     fn copy(*self) -> Self {
         var edges = Vec<Link>.new();
         edges.extend_from_slice(self.edges.as_slice());
-        Self { edges: edges }
+        Self { edges: edges, entry_preserved: self.entry_preserved.* }
     }
 
     fn insert(*self, link: Link) -> bool {
@@ -230,6 +276,7 @@ impl DependencyGraph {
                 or existing.place != link.place
                 or existing.layout_owner != link.layout_owner;
             var merged = existing;
+            merged.projected_result = existing.projected_result and link.projected_result;
             if
                 existing.killed.is_none()
                     and (link.killed.is_some()
@@ -257,7 +304,8 @@ impl DependencyGraph {
     }
 
     fn join(*self, incoming: *Self) -> bool {
-        var changed = false;
+        var changed = self.entry_preserved.* and not incoming.entry_preserved.*;
+        self.entry_preserved.* = self.entry_preserved.* and incoming.entry_preserved.*;
         for i in 0usize..incoming.edges.len() {
             changed = self.insert(incoming.edges.get(i).unwrap()) or changed;
         }
@@ -279,6 +327,7 @@ impl DependencyGraph {
         slot: Slot,
         place: Place,
         .structural: bool = false,
+        .projected_result: bool = false,
         .layout_owner: ?Place = null,
         .created: ?ExprId = null,
     ) {
@@ -292,11 +341,23 @@ impl DependencyGraph {
                     Link {
                         slot: slot,
                         place: place,
+                        projected_result: projected_result,
                         structural: structural,
                         layout_owner: layout_owner,
                         created: origin,
                     },
                 );
+    }
+
+    fn projected_result(*self, slot: Slot, place: Place) -> bool {
+        var found = false;
+        for i in 0usize..self.edges.len() {
+            let edge = self.edges.get(i).unwrap();
+            continue while edge.slot != slot or edge.place != place;
+            return false while not edge.projected_result;
+            found = true;
+        }
+        found
     }
 
     fn origin(*self, slot: Slot, place: Place) -> ?ExprId {
@@ -339,6 +400,7 @@ impl DependencyGraph {
                 .depend(
                     target,
                     p,
+                    .projected_result = link.projected_result and not fresh and project.is_none(),
                     .structural = preserve and link.structural,
                     .layout_owner = region,
                     .created = if fresh { id } else { link.created },

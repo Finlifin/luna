@@ -80,7 +80,16 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         if extra is param? do {
             inputs.push(param);
         }
-        let sig = self.member_signature(original, record.trait_decl, record.subject, inputs.as_slice())!;
+        let sig =
+            infra_methods
+                .specialize_ref(
+                    fc,
+                    TypeRef.with_env(original, record.subject.env),
+                    record.trait_decl,
+                    record.subject,
+                    inputs.as_slice(),
+                    false,
+                )!;
         let words =
             [
                 BodyOperand.decl(record.trait_decl),
@@ -88,7 +97,7 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
                 BodyOperand.word(0u32),
                 BodyOperand.ty(record.subject),
             ];
-        self.packet(n, RawOp.trait_method, .decl(d), words.as_slice(), ty(sig))
+        self.packet(n, RawOp.trait_method, .decl(d), words.as_slice(), sig)
     }
 
     fn protocol_apply(
@@ -98,18 +107,27 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         method: ExprId,
         args: Slice<ExprId>,
     ) -> !ElabErr ExprId {
-        let sig = self.callable(self.value_type(method).core).ok_or(ElabErr.InvalidCall)!;
+        let signature = self.value_type(method);
+        let sig = self.callable(signature.core).ok_or(ElabErr.InvalidCall)!;
         return error ElabErr.InvalidCall while fc.pool.extra_word(sig, 1usize) != args.len().as(u32);
         var values = Vec<ExprId>.new();
         values.push(method);
         for i in 0usize..args.len() {
             let value = args[i].*;
-            let formal = self.signature_term(sig, 2usize + i)!;
-            return error ElabErr.TypeMismatch while self.value_type(value).core != formal;
+
+            -- A preceding protocol call may carry its own reach paths.
+            -- Compare the underlying values, retaining the original
+            -- argument and its borrow for verification.
+            let term = self.signature_term(sig, 2usize + i)!;
+            let expected =
+                self.value_operand(TypeRef.with_env(term, signature.env)).ok_or(ElabErr.InvalidType)!;
+            let actual = self.value_operand(self.value_type(value)).ok_or(ElabErr.InvalidType)!;
+            return error ElabErr.TypeMismatch while self.component(actual, actual.core)
+                != self.component(expected, expected.core);
             values.push(value);
         }
         let result = self.signature_term(sig, 0usize)!;
-        let out = if result == call.record.subject.core { call.record.subject } else { ty(result) }
+        let out = self.component(signature, result);
         self.unit.*.body.call_witness(call.slot, values.as_slice(), out, .span = n.span)! {
             _ => return error ElabErr.InvalidCall,
         }
@@ -155,9 +173,15 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         self.finish_steps(n, steps.as_slice(), collected)
     }
 
-    fn call_context(*self, n: HirNode, t: TypeRef, d: ?DeclId) -> !ElabErr ExprId {
+    fn call_context(*self, n: HirNode, t: TypeRef, d: ?DeclId, protocol: DeclId) -> !ElabErr ExprId {
         let decl = self.nominal(t.core).ok_or(ElabErr.InvalidType)!;
         let fields = self.field_names(t)!;
+
+        -- Only these synthetic initializers belong to the selected
+        -- protocol. Do not grant its access rights to the caller or to
+        -- user code in a pass implementation.
+        let definition = self.input.*.for_decl(protocol).ok_or(ElabErr.InvalidDeclaration)!;
+        let at = definition.owner(protocol).ok_or(ElabErr.InvalidDeclaration)!.node;
         var packet = Vec<BodyOperand>.new();
         packet.push(.word(fields.len().as(u32)));
         for i in 0usize..fields.len() {
@@ -171,7 +195,10 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
                 name == "callable_name_val" => input.owner(id).unwrap().name,
                 else => return error ElabErr.InvalidCall,
             }
-            return error ElabErr.TypeMismatch while self.field(t, key)!.t != ty(TermId.ty_str);
+            return error ElabErr.TypeMismatch while self
+                .field(t, key, .constructing = true, .scope = protocol, .access = at)!
+                .t
+                != ty(TermId.ty_str);
             packet.push(.expr(self.emit(n, RawOp.lit_str, value.raw_u32().as(u64), ty(TermId.ty_str))));
         }
         self.packet(n, RawOp.record, .decl(decl), packet.as_slice(), t)
@@ -209,12 +236,20 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         let sig = self.callable(self.value_type(member).core).ok_or(ElabErr.InvalidCall)!;
         return error ElabErr.InvalidCall while fc.pool.extra_word(sig, 1usize) != 3u32;
 
-        let caller = self.call_context(n, ty(self.signature_term(sig, 2usize)!), self.unit.*.owner.*)!;
-        let target = self.call_context(n, ty(self.signature_term(sig, 3usize)!), callee)!;
-        let site = self.call_context(n, ty(self.signature_term(sig, 4usize)!), null)!;
+        let protocol = call.record.trait_decl;
+        let caller =
+            self.call_context(n, ty(self.signature_term(sig, 2usize)!), self.unit.*.owner.*, protocol)!;
+        let target = self.call_context(n, ty(self.signature_term(sig, 3usize)!), callee, protocol)!;
+        let site = self.call_context(n, ty(self.signature_term(sig, 4usize)!), null, protocol)!;
         let actuals = [caller, target, site];
         let code = self.protocol_apply(n, call, member, actuals.as_slice())!;
-        let proof = self.generator(n, code, mark)! {
+
+        -- Argument checking can advance the diagnostic cursor. Use the
+        -- call's own head, never the last checked argument or pass body.
+        let file = self.input.*;
+        let start = file.span(self.child(n, 0usize)!).start;
+        let site_info = file.hir.source_position(start);
+        let proof = self.generator(n, code, mark, .implicit_site = site_info)! {
             err =>
                 return error self
                     .reject(

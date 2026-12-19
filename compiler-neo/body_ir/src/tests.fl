@@ -1042,13 +1042,14 @@ test checked_rawop_wire_codes {
     std.panic.assert_eq(RawOp.callback_nonescaping_args.code(), 176u8);
     std.panic.assert_eq(RawOp.callback_returns_only.code(), 177u8);
     std.panic.assert_eq(RawOp.mem_sub_view.code(), 178u8);
+    std.panic.assert_eq(RawOp.mem_capability.code(), 179u8);
     for i in 0usize..256usize {
         let code = i.as(u8);
         if RawOp.try_from(code) is op? do {
-            std.panic.assert(i < 179usize);
+            std.panic.assert(i < 180usize);
             std.panic.assert_eq(op.code(), code);
         } else {
-            std.panic.assert(i >= 179usize);
+            std.panic.assert(i >= 180usize);
         }
     }
 }
@@ -1225,4 +1226,39 @@ test dense_index_debug_preserves_domain_name {
     var out = String<>.new();
     id.as(builtin.fmt.Debug).write_debug(out.ref).unwrap();
     std.panic.assert_eq(out.as_str(), "ExprId(42)");
+}
+
+test access_requirement_wire_values_are_checked {
+    for i in 0u32..34u32 {
+        let req = view_types.AccessRequirement.decode(i).unwrap();
+        std.panic.assert_eq(req.code().unwrap(), i);
+    }
+    std.panic.assert(view_types.AccessRequirement.decode(34u32).is_none());
+    let zero: view_types.AccessRequirement = .alignment(0u32);
+    let odd: view_types.AccessRequirement = .alignment(3u32);
+    std.panic.assert(zero.code().is_none() and odd.code().is_none());
+}
+
+test access_packets_keep_the_operand_distinct_from_the_alignment_code {
+    let boolean = TypeRef.pure_core(TermId.ty_bool);
+    var b = BodyIrBuilder<>.new(owner());
+    let operand = b.push_expr(RawOp.lit_i64, 0u64, num());
+    let bound: view_types.AccessRequirement = .alignment(16u32);
+    let data = pack2(operand.raw_u32(), bound.code().unwrap());
+    let root = b.push_expr(RawOp.mem_capability, data, boolean);
+    let body = b.finish(root).unwrap();
+    let view = BodyExprView<.body = body.ref> { id: root }
+    let .spec_op(.capability { value, required }) = view else { std.panic.panic("missing bound"); }
+    std.panic.assert(value == operand and required == bound);
+    var sink = Words { words: Vec<u32>.new() }
+    body.write_words(sink.ref).unwrap();
+
+    let invalid = [pack2(0u32, 34u32), pack2(1u32, 0u32)];
+    for i in 0usize..2usize {
+        var malformed = BodyIrBuilder<>.new(owner());
+        let _ = malformed.push_expr(RawOp.lit_i64, 0u64, num());
+        let bad = malformed.push_expr(RawOp.mem_capability, invalid[i].*, boolean);
+        let broken = malformed.finish(bad).unwrap();
+        std.panic.assert(broken.write_words(sink.ref) matches error BodyErr.InvalidWireData);
+    }
 }

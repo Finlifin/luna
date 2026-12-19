@@ -1,2 +1,12 @@
--- No prelude declarations are required for these isolated ABI fixtures.
-pub mod prelude {}
+pub const mem_empty_view = .mem_empty_view'builtin;
+pub const mem_empty_effect = .mem_empty_effect'builtin;
+
+pub mod prelude {
+    pub spec fn empty_effect() -> MemoryEffect {
+        mem_empty_effect()
+    }
+
+    pub spec fn empty_view() -> MemoryView {
+        mem_empty_view()
+    }
+}

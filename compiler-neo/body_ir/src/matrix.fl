@@ -9,7 +9,7 @@ use body_ids.{MatchPlanIdx, PatId, RawPatOp, WitnessIdx}
 use builder.{BodyErr, BodyIrBuilder, pack2, room}
 use luna_base.{DeclId, ExtraSlice, deliver_domain_alloc}
 use luna_pool.{TermId, TypeRef}
-use match_plan.{DecisionIdx, DecisionKind, DecisionNode, MatchArm, VariantDomain}
+use match_plan.{DecisionIdx, DecisionKind, DecisionNode, ErrorPatternDomains, MatchArm, VariantDomain}
 use projection.Projection;
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
@@ -61,6 +61,7 @@ struct Matrix where A :- Allocator, quote alloc: lift *A {
     probes: Vec<Probe, .A = A, .allocator = alloc>,
     domains: Slice<VariantDomain>,
     errors: Slice<TermId>,
+    error_domains: ErrorPatternDomains,
     known: Vec<Observation, .A = A, .allocator = alloc>,
     base: usize,
     scope: usize = 0usize,
@@ -225,6 +226,25 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         return branch;
     }
 
+    -- Pattern ids are assigned in postorder. Keep the sparse row
+    -- evidence sorted instead of allocating a column for every pattern.
+    fn error_cardinality(*self, id: PatId) -> u32 {
+        let domains = self.error_domains.*;
+        var lo = 0usize;
+        var hi = domains.patterns.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize;
+            let at = domains.patterns[mid].*;
+            return domains.tag_counts[mid].* while at == id;
+            if at.index() < id.index() {
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
+        }
+        0u32
+    }
+
     fn lower_presence(
         *self,
         initial: Probe,
@@ -250,7 +270,7 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
                 labels.len().as(u32) + 1u32
             } else {
-                0u32
+                self.error_cardinality(initial.pattern.unwrap())
             }
         } else {
             2u32
@@ -395,6 +415,7 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
         arms: Slice<MatchArm>,
         domains: Slice<VariantDomain>,
         errors: Slice<TermId>,
+        error_domains: ErrorPatternDomains,
         fuel: usize,
     ) -> ![AllocErr, BodyErr] MatchPlanIdx {
         return error BodyErr.InvalidPattern while errors.len() >= u32.MAX.as(usize);
@@ -406,10 +427,21 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
             probes: Vec<Probe, .A = A, .allocator = alloc>.new(),
             domains: domains,
             errors: errors,
+            error_domains: error_domains,
             known: Vec<Observation, .A = A, .allocator = alloc>.new(),
             base: base,
             fuel: fuel,
             exhaustive: true,
+        }
+
+        let ids = error_domains.patterns;
+        return error BodyErr.InvalidPattern while ids.len() != error_domains.tag_counts.len();
+        for i in 0usize..ids.len() {
+            let id = ids[i].*;
+            return error BodyErr.InvalidPattern while error_domains.tag_counts[i].* < 2u32
+                or self.body.pat_op(id) != RawPatOp.error_result;
+            return error BodyErr.InvalidPattern while i > 0usize
+                and ids[i - 1usize].*.index() >= id.index();
         }
 
         var rows = Vec<Row, .A = A, .allocator = alloc>.new();
@@ -466,10 +498,11 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
         arms: Slice<MatchArm>,
         domains: Slice<VariantDomain>,
         errors: Slice<TermId>,
+        error_domains: ErrorPatternDomains,
         fuel: usize,
     ) -> ![AllocErr, BodyErr] MatchPlanIdx {
         let mark = self.checkpoint();
-        let result = self.try_compile(subject, arms, domains, errors, fuel);
+        let result = self.try_compile(subject, arms, domains, errors, error_domains, fuel);
         result match {
             _! => {},
             error _ => self.rollback(mark),
@@ -483,16 +516,18 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
         arms: Slice<MatchArm>,
         .domains: Slice<VariantDomain> = Slice<VariantDomain>.empty(),
         .errors: Slice<TermId> = Slice<TermId>.empty(),
+        .error_domains: ErrorPatternDomains = ErrorPatternDomains {},
         .fuel: usize = 1_000_000usize,
     ) -> !DecideAllocErr(alloc) !BodyErr MatchPlanIdx
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and kill(self.body.state_view(), .heap)
-                and read(arms, domains, errors, .heap)
+                and read(arms, domains, errors, error_domains'reach, .heap)
                 and write(.heap)
                 and system(),
     {
-        deliver_domain_alloc<alloc>(BodyErr, self.try_compile_checked(subject, arms, domains, errors, fuel))
+        deliver_domain_alloc<
+            alloc>(BodyErr, self.try_compile_checked(subject, arms, domains, errors, error_domains, fuel))
     }
 }

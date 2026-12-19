@@ -145,10 +145,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             luna_pool.FreezeErr.UnresolvedMeta(m) => {
                 -- An unbound result can be produced by the lambda itself.
                 -- Wait on actual input dependencies, never on that output.
-                if
-                    fc.pool.tag_of(formal) != RawTermTag.contextual_closure
-                        or fc.pool.tag_of(subject) != RawTermTag.function
-                {
+                if fc.pool.tag_of(subject) != RawTermTag.function {
                     return error luna_pool.FreezeErr.UnresolvedMeta(m);
                 }
                 let count = fc.pool.extra_word(subject, 1usize).unwrap().as(usize);
@@ -181,19 +178,24 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         target: ?TypeRef,
         inputs: Slice<TypeRef>,
     ) -> !ElabErr ExprId {
-        return self.check(arg.source, target) while fc.pool.tag_of(formal) != RawTermTag.contextual_closure;
+        let contextual = fc.pool.tag_of(formal) == RawTermTag.contextual_closure;
+        return self.check(arg.source, target) while not contextual and target.is_some();
         self.site.* = arg.source;
         self.unit.*.budgets.spend(1u64)!;
         return error ElabErr.BudgetExhausted while self.depth.* >= 256usize;
         self.depth.* += 1usize;
         let result = if target.is_none() {
-            self.closure(self.node(arg.source), null, .inputs = inputs)
+            self.closure(self.node(arg.source), null, .inputs = inputs, .plain = not contextual)
         } else {
             self.closure(self.node(arg.source), target, .infer_context = true)
         }
         self.depth.* -= 1usize;
         let value = result!;
         let actual = self.value_type(value);
+        if not contextual {
+            self.infer_argument(formal, actual, metas, env)!;
+            return value;
+        }
         let captured = fc.pool.tag_of(actual.core) == RawTermTag.contextual_closure;
         if target.is_none() {
             let signature = if captured {
@@ -603,4 +605,30 @@ test later_arguments_still_constrain_closure_result_literals {
             )
             .unwrap();
     std.panic.assert_eq(b.ty_of(b.root.unwrap()).unwrap().core, TermId.ty_u8);
+}
+
+test plain_callbacks_supply_inferred_result_without_captures {
+    let valid =
+        [
+            "fn apply(x:A,f:fn(A)->R)->R where A,R; "
+            "fn run() { let y=apply(1u32, |x| x); let z:u32=y; }",
+            "fn apply(f:fn(A)->R,x:A)->R where A,R; "
+            "fn run() { let y=apply(|x| x,1u32); let z:u32=y; }",
+            "struct Row where Tag { n:u32, } struct Domain {} "
+            "fn apply(x:A,f:fn(A)->R)->R where A,R; fn run() { "
+            "let y=apply(1u32,|x:u32| -> Row<Domain> { Row<Domain> { n:x } }); let z:u32=y.n; }",
+        ];
+    var code = 0u16;
+    for i in 0usize..valid.len() {
+        let _ = expr_tests.program(valid[i].*, code.ref)! {
+            e => std.panic.panic("plain callback {} failed {} {}", i, code, e'tag_name),
+        }
+    }
+
+    let invalid =
+        "fn apply(x:A,f:fn(A)->R)->R where A,R; "
+        "fn run(y:u32) { let z=apply(1u32,|x| x + y); }";
+    let captured = expr_tests.program(invalid, code.ref);
+    std.panic.assert(captured matches error ElabErr.TypeMismatch);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2260.number);
 }

@@ -9,10 +9,11 @@
 use control.LoopScope;
 use exprs.{Expressions, ty}
 use luna_base.{DeclId, SymId}
-use luna_body_ir.{BodyOperand, ExprId, LocalIdx, MatchArm, PatId, RawOp, RawPatOp, VariantDomain, pack2}
+use luna_body_ir.{BodyOperand, ExprId, LocalIdx, MatchArm, PatId, RawOp, RawPatOp, pack2}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
+use patterns.PatternDomains;
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -287,7 +288,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let .pattern(p) = node.element else { return error ElabErr.InvalidPattern; }
         let guarded = self.input.hir.*.pat_tag(p) == .guard_pat;
         let pattern = if guarded { self.child(node, 0usize)! } else { head }
-        var domains = Vec<VariantDomain>.new();
+        var domains = PatternDomains {}
         let element = self.pattern(pattern, subject, domains.ref)!;
         self.loops.push(LoopScope { name: n.name, label: label, next_step: advance, has_exit: false });
 
@@ -305,7 +306,17 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 MatchArm { pattern: element, guard: guard, body: branch },
                 MatchArm { pattern: wild, body: skip },
             ];
-        let decision = self.finish_match(n, value, arms.as_slice(), domains.as_slice(), void, false)!;
+        let decision =
+            self
+                .finish_match(
+                    n,
+                    value,
+                    arms.as_slice(),
+                    domains.variants.as_slice(),
+                    void,
+                    false,
+                    .error_domains = domains.errors.view(),
+                )!;
         let body = if scope.has_next { self.wrap_exits(n, advance, decision)! } else { decision }
         return (body, scope);
     }
@@ -482,7 +493,7 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let .pattern(p) = pattern.element else { return error ElabErr.InvalidPattern; }
         let kind = self.input.hir.*.pat_tag(p).unwrap();
         let start = self.unit.*.slots.len();
-        var domains = Vec<VariantDomain>.new();
+        var domains = PatternDomains {}
         var decision: ?PatId = null;
         kind match {
             .wild => setup.push(self.emit(n, RawOp.discard_op, element.raw_u32().as(u64), void)),
@@ -532,7 +543,17 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                     MatchArm { pattern: arm, guard: guard, body: branch },
                     MatchArm { pattern: wild, body: skip },
                 ];
-            branch = self.finish_match(n, element, arms.as_slice(), domains.as_slice(), void, false)!;
+            branch =
+                self
+                    .finish_match(
+                        n,
+                        element,
+                        arms.as_slice(),
+                        domains.variants.as_slice(),
+                        void,
+                        false,
+                        .error_domains = domains.errors.view(),
+                    )!;
         } else if guard is test_value? do {
             branch = self.branch(n, test_value, branch, null)!;
         }
@@ -717,11 +738,24 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.finish_steps(n, setup.as_slice(), measured)
     }
 
+    fn pending_range(*self, n: HirNode) -> !ElabErr ExprId {
+        return error ElabErr.UnresolvedMandatoryObligation while self.unit.*.normalized_instance.*;
+        let parent = self.checking_inline.*;
+        self.checking_inline.* = true;
+        let checked = self.checked_iteration(n);
+        self.checking_inline.* = parent;
+        let deferred = checked!;
+        self.emit(n, RawOp.inline_control, deferred.raw_u32().as(u64), self.value_type(deferred))
+    }
+
     fn expand_iteration(*self, n: HirNode) -> !ElabErr ExprId {
         let limits = self.index_range(n)!;
         let mark = self.unit.*.slots.len();
-        var i = self.index_bound(limits.low, limits.domain)!;
-        let end = self.index_bound(limits.high, limits.domain)!;
+        let low = self.fold_selector(limits.low, limits.domain, .failure = luna_base.diag_codes.E2501)!;
+        let high = self.fold_selector(limits.high, limits.domain, .failure = luna_base.diag_codes.E2501)!;
+        return self.pending_range(n) while low.is_none() or high.is_none();
+        var i = integer_value(fc, low.unwrap())!;
+        let end = integer_value(fc, high.unwrap())!;
         let label = self.declare(SymId.empty, ty(TermId.ty_void), false, false)!;
         let slot = self.declare(limits.name, limits.domain, false, true)!;
         var steps = Vec<ExprId>.new();
@@ -768,6 +802,31 @@ impl:iteration Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let body = if exits { self.wrap_exits(n, label, expanded)! } else { expanded }
         self.measured(n, history, body)
     }
+}
+
+test open_inline_ranges_check_the_body_before_instantiation {
+    var code = 0u16;
+    let body =
+        expr_tests
+            .program("fn count(comptime n:usize) { inline for _ in 0usize..n {} }", code.ref)
+            .unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.inline_control));
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(
+                    "fn bad(comptime n:usize) { inline for _ in 0usize..n { let k:u32=true; } }",
+                    code.ref,
+                )
+                matches error _,
+        );
+    std
+        .panic
+        .assert(
+            expr_tests.program("fn runtime(n:usize) { inline for _ in 0usize..n {} }", code.ref)
+                matches error _,
+        );
 }
 
 test inline_ranges_replay_frozen_bounds_in_the_selector_frame {
@@ -1054,4 +1113,22 @@ test tuple_domain_follows_only_required_operands_of_a_boolean_guard {
     let _ = loop_source(neither).unwrap();
     std.panic.assert(loop_source(either) matches error ElabErr.InvalidType);
     std.panic.assert(loop_source(outside) matches error ElabErr.InvalidType);
+}
+
+test static_methods_with_an_open_receiver_are_checked_before_folding {
+    let api =
+        "impl Product<.Es = Es> where Es:Types<Type> { "
+        "pub pure comptime fn width()->usize { 1usize } "
+        "pub pure comptime fn Slot(i:usize)->Type { u8 } } ";
+    let good =
+        "fn read(comptime i:usize)->usize where T:Type, requires Type.predicates.is_tuple(T) "
+        "{ T.width() + Type.size_of(T.Slot(i)) }";
+    let open = loop_source(std.fmt.format("{}{}", api, good).as_str()).unwrap();
+    std.panic.assert(expr_tests.contains(open.ref, RawOp.residual_comptime));
+    let bad =
+        "fn read(i:usize)->usize where T:Type, requires Type.predicates.is_tuple(T) "
+        "{ Type.size_of(T.Slot(i)) }";
+    std.panic.assert(loop_source(std.fmt.format("{}{}", api, bad).as_str()) matches error _);
+    let unknown = "fn read()->usize where T:Type { T.width() }";
+    std.panic.assert(loop_source(std.fmt.format("{}{}", api, unknown).as_str()) matches error _);
 }

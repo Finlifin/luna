@@ -159,6 +159,14 @@ impl:types Binder {
             }
         }
 
+        if (ty matches .self_value or .resolved_param) and not self.owner.modifiers.is_comptime.* {
+            if self.origins.* is scope? do {
+                let name: ?SymId = if ty == .self_value { null } else { node.name }
+                if scope.formal(self, name)! is origin? do {
+                    return origin;
+                }
+            }
+        }
         ty match {
             .refer => {
                 let base = self.child(id, 0usize)!;
@@ -179,8 +187,6 @@ impl:types Binder {
                 }
                 return error ElabErr.InvalidType while not (kind
                     matches .resolved_def or .path or .projection);
-                return error ElabErr.InvalidType while kind == .projection
-                    and input.resolved(base).is_none();
                 self.address(base)
             },
 
@@ -469,6 +475,9 @@ impl:types Binder {
             if not self.nominal_slots() and infra_binders.has(child.flags, 1u16) {
                 if child.name == name {
                     if not (self.owner.item_tag.* matches .impl_def or .impl_trait_def) {
+                        if self.origins.* is scope? do {
+                            return scope.quoted(self, quote_slot)!;
+                        }
                         return self.fc.*.pool.runtime_hole(quote_slot);
                     }
 

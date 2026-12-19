@@ -18,7 +18,7 @@ pub use solver.{
     select_trait_impl,
 }
 
-pub use associated.normalize_assoc_type;
+pub use associated.{normalize_assoc_type, signature_phase}
 pub use precision.structural_precision;
 pub use protocols.{
     PatternOutcome,
@@ -28,7 +28,7 @@ pub use protocols.{
     resolve_capability,
     resolve_pattern_view,
 }
-pub use resources.{ResourceErr, ResourceReport, classify_resource_traits, resource_report}
+pub use resources.{CopyConflict, ResourceErr, ResourceReport, classify_resource_traits, resource_report}
 
 use obligations_tests;
 use protocol_tests;

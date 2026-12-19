@@ -51,6 +51,11 @@ fn formatted(source: str) -> String<> {
     output.text
 }
 
+test drop_outcomes_stays_attached_to_its_operand {
+    let output = formatted("fn observe(value:u32) where outcomes value'drop_outcomes {}");
+    std.panic.assert(output.as_str().contains("outcomes value'drop_outcomes"));
+}
+
 test parentheses_and_aligned_comments {
     let input = "fn f(x:u32)->u32{let a=x; -- one\nlet abc=a; -- two\n(abc + 1u32)}";
     let result = formatted(input);

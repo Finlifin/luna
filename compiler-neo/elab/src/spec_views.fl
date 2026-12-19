@@ -31,7 +31,13 @@ fn contract_origin(b: *sigs.Binder, value: TermId) -> !ElabErr TermId {
 
 -- Rebase the returned field chain of a single-receiver spec on the
 -- caller's receiver. Never transfer a result from an unrelated formal.
-fn on_receiver(fc: *Fcu<>, path: TermId, receiver: TermId, depth: u32) -> ?TermId {
+fn on_receiver(
+    fc: *Fcu<>,
+    path: TermId,
+    receiver: TermId,
+    depth: u32,
+    .value_receiver: bool = false,
+) -> ?TermId {
     if fc.pool.tag_of(path) matches .bound or .bound_large {
         let (_, slot, sort) = fc.pool.bound_parts(path);
         return null while slot != 0u32 or sort != 2u32;
@@ -40,8 +46,20 @@ fn on_receiver(fc: *Fcu<>, path: TermId, receiver: TermId, depth: u32) -> ?TermI
 
     return null while depth >= 4u32 or fc.pool.tag_of(path) != RawTermTag.runtime_field;
     let parent = TermId.from_raw(fc.pool.extra_word(path, 0usize)?)?;
-    let base = on_receiver(fc, parent, receiver, depth + 1u32)?;
-    let pair = [base.raw_u32(), fc.pool.extra_word(path, 1usize)?];
+    let base = on_receiver(fc, parent, receiver, depth + 1u32, .value_receiver = value_receiver)?;
+    let ordinal = fc.pool.extra_word(path, 1usize)?;
+
+    -- A nominal AsCell receives its argument by value. Only its first
+    -- field is known to project that value. Later steps may follow a
+    -- separate pointer and cannot commute with a load.
+    if
+        value_receiver
+            and ordinal < u32.MAX - 1u32
+            and (fc.pool.tag_of(parent) matches .bound or .bound_large)
+    {
+        return infra_scopes.projected_field(fc.pool, base, ordinal, false);
+    }
+    let pair = [base.raw_u32(), ordinal];
     fc.pool.intern(RawTermTag.runtime_field, 0u32, pair.as_slice())
 }
 
@@ -85,7 +103,8 @@ fn cell_view(
     let member = binder.member(selected, name)?;
     let file = input.for_decl(member)?;
     if transparent_path(pt, file, member, fuel) is path? do {
-        return on_receiver(fc, path, actual, 0u32);
+        let nominal = fc.pool.tag_of(ty) matches .nominal or .nominal_nullary;
+        return on_receiver(fc, path, actual, 0u32, .value_receiver = nominal);
     }
 
     -- A selector denotes only a subset of a cell. Never erase it to a
@@ -163,7 +182,12 @@ fn optional_view(b: *sigs.Binder, id: HirNodeId) -> ?TermId {
     let opt = TermId.from_raw(pool.data_of(ty))?;
     return null while pool.tag_of(opt) != RawTermTag.optional;
     let pointer = pool.alloc_term(RawTermTag.pointer, pool.data_of(opt));
-    let words = [root.raw_u32(), 0u32];
+
+    -- Frozen pattern projections carry the variant ordinal first and
+    -- the payload field second, including when reached through a borrow.
+    let present = [root.raw_u32(), 1u32];
+    let selector = pool.intern(RawTermTag.runtime_field, 0u32, present.as_slice());
+    let words = [selector.raw_u32(), 0u32];
     let path = pool.intern(RawTermTag.runtime_field, 0u32, words.as_slice());
     var seen_null = false;
     var result: ?TermId = null;
@@ -534,7 +558,11 @@ pub fn view_decision(
     let root = single_expression(input, owner.body?).unwrap_or(owner.body?);
     let .expr(e)? = input.hir.element(root) else { return null; }
     let kind = input.hir.expr_tag(e)?;
-    return null while not (kind matches .match_expr or .inline_control or .block_expr);
+
+    -- A direct call can resolve to a concrete implementation only when
+    -- checked. Run it through the same typed view analysis as a block
+    -- containing that call. Opaque calls still produce no certificate.
+    return null while not (kind matches .match_expr or .inline_control or .block_expr or .call);
     let sig = sigs.function_core(fc, fc.decls.signature(decl)?.term())?;
     return null while fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_view.raw_u32();
 
@@ -617,6 +645,13 @@ fn transparent_path(
         h.expr_tag(e)? match {
             .block_expr or .return_expr => {},
             .take_view => {
+                if not cell and row.view?.kind == .take_reach {
+                    -- Preserve field and dereference steps in the selected
+                    -- result bound, just as for carried_view(value).
+                    return binder.ref.reach(id)! {
+                        _ => return null,
+                    }
+                }
                 return null while cell or row.view?.kind != .take_ref_cell;
                 cell = true;
             },
@@ -923,25 +958,119 @@ fn scalar_observation(pool: *luna_pool.SemanticPool<>, kind: TermId) -> bool {
     (kind matches .ty_usize or .ty_isize or .ty_bool) or pool.integer_shape(kind).is_some()
 }
 
--- Only transparent scalar projections denote entry observations.
--- Keep computed or abstract specs opaque, even at the same result type.
+-- A scalar method is identified by its declaration and receiver only
+-- if there are no further inputs. In particular, an omitted implicit
+-- argument or a method-specific quote is still part of call identity.
+fn receiver_spec(fc: *Fcu<>, file: UnitInput, owner: HirOwnerRecord) -> bool {
+    let local? = owner.lexical_parent else { return false; }
+    let enclosing? = file.relocate(local) else { return false; }
+    let parent? = file.owner(enclosing) else { return false; }
+    return false while parent.item_tag != .impl_def or not owner.modifiers.is_spec;
+    let h = file.hir;
+    let root? = h.node(owner.node) else { return false; }
+    var receiver = false;
+    for i in 0usize..root.children.len_usize() {
+        let node = h.node(h.child(owner.node, i).unwrap()).unwrap();
+        return false while node.element matches .clause(.clause_parameter);
+        continue while not (node.element matches .clause(.parameter));
+        return false while receiver or (node.name.is_some() and node.name != fc.strings.lookup("self"));
+        receiver = true;
+    }
+    receiver
+}
+
+-- Restrict conditional expansion to the original implementation
+-- binder. Reusing a slot from another generic implementation would
+-- give layout queries an unrelated argument of the same ordinal.
+fn order_choice(fc: *Fcu<>, file: UnitInput, branch: HirNodeId) -> bool {
+    let h = file.hir;
+    let node? = h.node(branch) else { return false; }
+    return false while node.children.len != 3u32;
+    var id = h.child(branch, 0usize).unwrap();
+    let test_node = h.node(id).unwrap();
+    if test_node.token is key? do {
+        if fc.strings.get(key) == "or" {
+            let rhs? = h.child(id, 1usize) else { return false; }
+            id = rhs;
+        }
+    }
+    let cmp = h.node(id).unwrap();
+    let .expr(e) = cmp.element else { return false; }
+    return false while h.expr_tag(e) != .binary;
+    let token? = cmp.token else { return false; }
+    let op = fc.strings.get(token).unwrap_or("");
+    op == ">" or op == "<" or op == ">=" or op == "<="
+}
+
+fn conditional_body(fc: *Fcu<>, file: UnitInput, root: HirNodeId) -> bool {
+    let h = file.hir;
+    let node? = h.node(root) else { return false; }
+    let .expr(e) = node.element else { return false; }
+    if h.expr_tag(e) == .if_expr {
+        return order_choice(fc, file, root);
+    }
+    return false while h.expr_tag(e) != .block_expr or node.children.is_empty();
+    for i in 0usize..node.children.len_usize() {
+        let .expr(child)? = h.element(h.child(root, i).unwrap()) else { return false; }
+        if i + 1usize == node.children.len_usize() {
+            return h.expr_tag(child) == .if_expr and order_choice(fc, file, h.child(root, i).unwrap());
+        }
+        return false while h.expr_tag(child) != .let_stmt;
+    }
+    false
+}
+
+-- Unfold a field or forwarded receiver only in the defining module.
+-- Elsewhere the checked invocation is itself the observation.
 fn observation(
     state: *Expressions<fc, OwnerPhase>,
     value: ExprId,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
-    let call? = invocation(state.unit.*.body.body, value) else { return value; }
+    let body = state.unit.*.body.body;
+    let call? = invocation(body, value) else { return value; }
+    let node = BodyExprView<.body = body> { id: value }
+    return value while node matches .call_witness(_);
+    return value while call.args.len != call.indexed.select(2u32, 1u32);
     let file? = state.input.*.for_decl(call.func) else { return value; }
     let owner? = file.owner(call.func) else { return value; }
-    return value while not owner.modifiers.is_spec or call.implementation.is_some();
+    return value while not receiver_spec(fc, file, owner);
+    if state.scalar_specs.* is list? do {
+        list.push(call.func);
+    }
+    return value while state.abstract_scalars.* or state.spec_depth.* >= 64u32;
+    let decl = state.unit.*.owner.*;
+    let context? = state.input.*.for_decl(decl) else { return value; }
+    let caller? = context.owner(decl) else { return value; }
+    return value while context.hir.pkg.* != file.hir.pkg.* or caller.module != owner.module;
     let root? = owner.body else { return value; }
+    if
+        context.range.start == file.range.start
+            and caller.lexical_parent == owner.lexical_parent
+            and state.spec_depth.* == 0u32
+            and state.value_type(value).core == TermId.ty_usize
+            and conditional_body(fc, file, root)
+    {
+        let actual? = argument(body, call, 0usize) else { return value; }
+        let first = BodyExprView<.body = body> { id: actual }
+        let .local_read(receiver) = first else { return value; }
+        let local? = body.locals_slice().get(receiver.index()) else { return value; }
+        return value while not local.is_param or fc.strings.lookup("self") != local.name;
+        return expand_body(state, file, call, root, value);
+    }
     let id? = single_expression(file, root) else { return value; }
     let h = file.hir;
     let .expr(e)? = h.element(id) else { return value; }
-    return value while h.expr_tag(e) != .deref;
+    let tag? = h.expr_tag(e) else { return value; }
+    return value while not (tag matches .deref or .call);
     var path = Path { steps: Vec<Step>.new() }
-    return value while trace(fc, file, owner, id, path.ref).is_none();
+    return value while trace(fc, file, owner, id, path.ref) != 0usize;
     for i in 0usize..path.steps.len() {
-        return value while not (path.steps.get(i).unwrap() matches .field(_, _, _) or .deref);
+        let step = path.steps.get(i).unwrap();
+        if i == 0usize and tag == .call {
+            return value while not (step matches .forward(_));
+        } else {
+            return value while not (step matches .field(_, _, _) or .deref);
+        }
     }
     expand_body(state, file, call, id, value)
 }
@@ -993,7 +1122,7 @@ fn expand_body(
             id = h.child(id, 0usize).unwrap();
             continue;
         }
-        break while scalar and tag == .deref;
+        break while scalar and (tag matches .deref or .call or .if_expr or .block_expr);
         if kind == TermId.ty_memory_effect {
             return original while not (tag matches .call or .binary or .resolved_param);
             break;
@@ -1041,12 +1170,31 @@ fn referent(
 
     -- An implementation may replace a default spec. At a generic
     -- boundary retain the selected member on the original receiver.
-    if state.freezing_view.* {
+    if state.freezing_view.* or state.checking_contract.* {
         let body = state.unit.*.body.body;
         let site = BodyExprView<.body = body> { id: value }
         if site is .call_witness(w) do {
             let witness = body.witness_of(w.witness).ok_or(ElabErr.InvalidCall)!;
-            return value while witness.kind matches .caller_assumption(_);
+            if witness.kind matches .caller_assumption(_) {
+                return value while state.freezing_view.*;
+
+                -- A quote passed to a receiver-only view is a substitution
+                -- slot. Its selected implementation is unknown until use.
+                if argument(body, call, 0usize) is arg? do {
+                    let actual = BodyExprView<.body = body> { id: arg }
+                    if actual is .local_read(slot) do {
+                        let local = body.locals_slice()[slot.index()].*;
+                        return value while (local.is_param or local.is_env_param)
+                            and state.unit.*.spec_instance.*.is_none();
+                    }
+                    if actual is .constant(.term(t)) do {
+                        if fc.pool.tag_of(t) matches .bound or .bound_large {
+                            let (level, _, sort) = fc.pool.bound_parts(t);
+                            return value while level == 0u32 and sort == 2u32;
+                        }
+                    }
+                }
+            }
         }
     }
     let root? = owner.body else { return value; }
@@ -1134,7 +1282,11 @@ fn referent(
     -- the checked body. Resolve it on the substituted actual exactly once.
     return result while state.value_type(result) == output;
     return error ElabErr.TypeMismatch while output.core != TermId.ty_memory_view;
-    state.coerce(n, result, output)
+    return error ElabErr.BudgetExhausted while state.spec_depth.* >= 64u32;
+    state.spec_depth.* += 1u32;
+    let converted = state.coerce(n, result, output);
+    state.spec_depth.* -= 1u32;
+    converted
 }
 
 test spec_views_follow_bound_addresses_and_fields {
@@ -1167,6 +1319,46 @@ test transparent_spec_results_apply_the_declared_view_conversion {
     let body = expr_tests.program(source, code.ref, .builtin_protocols = true).unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.mem_ref_cell_view));
     std.panic.assert_eq(code, 0u16);
+}
+
+fn assert_selected_cell(body: *BodyIr<>, id: ExprId) {
+    let cell = BodyExprView<.body = body> { id: id }
+    let .spec_op(.cell { target, ... }) = cell else { std.panic.panic("missing cell projection"); }
+    let field = BodyExprView<.body = body> { id: target }
+    std.panic.assert(field matches .aggregate(.field { index: 1u32, ... }));
+}
+
+test implicit_cells_in_forwarded_results_and_match_arms_select_the_same_field {
+    var code = 0u16;
+    let source =
+        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
+        "struct Pair { left:*u8, right:*u8, } "
+        "impl AsCell for Pair { spec fn as_cell(self) -> MemoryView { self.right'refcell } } "
+        "enum Either { a(Pair), b(Pair), } "
+        "spec fn region(x:Pair) -> MemoryView { x } "
+        "spec fn chosen(x:Either) -> MemoryView { x match { .a(p) => p, .b(p) => p, } } "
+        "fn observe(p:Pair, e:Either) where outcomes read(region(p)) and read(chosen(e)) {}";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true).unwrap();
+    let facts = body.contracts.outcomes_exprs;
+    let root = ExprId.new(body.extra_slice()[facts.start_usize()].*).unwrap();
+    let both = BodyExprView<.body = body.ref> { id: root }
+    let .spec_op(.binary { op: .mem_effect_join, left, right }) = both else {
+        std.panic.panic("missing conjunction");
+    }
+    let first = BodyExprView<.body = body.ref> { id: left }
+    let .spec_op(.atomic_effect { view: direct?, ... }) = first else { std.panic.panic("missing read"); }
+    assert_selected_cell(body.ref, direct);
+
+    let second = BodyExprView<.body = body.ref> { id: right }
+    let .spec_op(.atomic_effect { view: selected?, ... }) = second else { std.panic.panic("missing read"); }
+    let choice = BodyExprView<.body = body.ref> { id: selected }
+    let .control_flow(.select_arm { plan, ... }) = choice else { std.panic.panic("missing match"); }
+    let arms = body.plan_of(plan).unwrap().arms;
+    std.panic.assert_eq(arms.len_usize(), 2usize);
+    for i in arms.start_usize()..arms.end_usize() {
+        assert_selected_cell(body.ref, body.arms_slice()[i].body.*);
+    }
 }
 
 test transparent_view_methods_preserve_the_projected_receiver {
@@ -1458,6 +1650,13 @@ test optional_projection_requires_a_borrowed_payload_and_empty_alternative {
     let payload = TermId.from_raw(pool.extra_word(path, 5usize).unwrap()).unwrap();
     std.panic.assert_eq(pool.tag_of(payload), RawTermTag.runtime_field);
     std.panic.assert_eq(pool.extra_word(payload, 1usize), 0u32);
+    let arm = TermId.from_raw(pool.extra_word(payload, 0usize).unwrap()).unwrap();
+    std.panic.assert_eq(pool.tag_of(arm), RawTermTag.runtime_field);
+    std.panic.assert_eq(pool.extra_word(arm, 1usize), 1u32);
+    let formal = TermId.from_raw(pool.extra_word(arm, 0usize).unwrap()).unwrap();
+    let (_, slot, sort) = pool.bound_parts(formal);
+    std.panic.assert_eq(slot, 0u32);
+    std.panic.assert_eq(sort, 2u32);
     let method = infra_tests.find(fc.ref, input, "implicit_view");
     let through_method = transparent_view_roots(pt.ref, input, method);
     std.panic.assert_eq(through_method.len(), 1usize);
@@ -1466,4 +1665,21 @@ test optional_projection_requires_a_borrowed_payload_and_empty_alternative {
     let other = infra_tests.find(fc.ref, input, "other");
     std.panic.assert(transparent_view_roots(pt.ref, input, incomplete).is_empty());
     std.panic.assert(transparent_view_roots(pt.ref, input, other).is_empty());
+}
+
+test forwarded_abstract_cells_keep_the_callers_witness {
+    var code = 0u16;
+    let source =
+        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
+        "spec fn region(x:T) -> MemoryView where T :- AsCell { x } "
+        "fn inspect(x:T) where T :- AsCell, outcomes read(region(x)) {}";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true).unwrap();
+    let facts = body.contracts.outcomes_exprs;
+    let root = ExprId.new(body.extra_slice()[facts.start_usize()].*).unwrap();
+    let item = BodyExprView<.body = body.ref> { id: root }
+    let .spec_op(.atomic_effect { view: cell?, ... }) = item else { std.panic.panic("missing read"); }
+    let view = BodyExprView<.body = body.ref> { id: cell }
+    let .call_witness(call) = view else { std.panic.panic("missing witness"); }
+    std.panic.assert(body.witness_of(call.witness).unwrap().kind matches .caller_assumption(_));
 }

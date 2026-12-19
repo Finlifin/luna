@@ -54,6 +54,9 @@ fn by_cases(
         var scope = Binder.open(fc, file, owner)!;
         scope.evidence = unit;
         scope.frames = level;
+        if scope.owner.item_tag matches .fn_def or .fn_decl {
+            scope.origins = OriginScope {}
+        }
 
         let root = scope.owner.node;
         let phase: StagePhase = if scope.owner.modifiers.is_comptime {
@@ -117,6 +120,115 @@ fn by_cases(
     error ElabErr.BudgetExhausted
 }
 
+-- Requirements can mention the identity of an ordinary argument under
+-- a quote parameter. The declaration's rigid slots follow BodyIr's
+-- order (positional parameters, then quote parameters). At a call use
+-- only the already checked expressions. These terms never enter the ABI.
+struct OriginScope {
+    args: ?Slice<calls.Argument> = null,
+    quotes: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
+}
+
+derive Clone, Copy for OriginScope;
+
+impl OriginScope {
+    fn place(self, b: *Binder, slot: u32, field: ?u32) -> TermId {
+        let pool = b.fc.*.pool;
+        let base = pool.alloc_term(luna_pool.RawTermTag.rigid_runtime, slot);
+        let index? = field else { return base; }
+        let words = [base.raw_u32(), index];
+        pool.intern(luna_pool.RawTermTag.runtime_field, 0u32, words.as_slice())
+    }
+
+    fn argument(self, b: *Binder, value: luna_body_ir.ExprId) -> !ElabErr TermId {
+        let unit = b.evidence.*.ok_or(ElabErr.InvalidType)!;
+        let body = unit.body.body;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: value }
+        let pool = b.fc.*.pool;
+        view match {
+            .local_read(slot) => {
+                return error ElabErr.InvalidType while body.locals_slice()[slot.index()].is_mutable.*;
+                self.place(b, slot.raw_u32(), null)
+            },
+            .memory(
+                .address(decl) or .constant { decl, ... },
+            ) => pool.alloc_term(luna_pool.RawTermTag.runtime_global, decl.raw_u32()),
+            .memory(.unary { op: .address_of, value: source }) => {
+                let base = luna_body_ir.BodyExprView<.body = body> { id: source }
+                let .local_read(slot) = base else { return error ElabErr.InvalidType; }
+                self.place(b, slot.raw_u32(), u32.MAX - 1u32)
+            },
+            .aggregate(.field { op: _, value: source, index }) => {
+                let base = luna_body_ir.BodyExprView<.body = body> { id: source }
+                let .local_read(slot) = base else { return error ElabErr.InvalidType; }
+                return error ElabErr.InvalidType while body.locals_slice()[slot.index()].is_mutable.*;
+                self.place(b, slot.raw_u32(), index)
+            },
+            .constant(.term(t)) if pool.sort(t) == .runtime_val => t,
+            _ => error ElabErr.InvalidType,
+        }
+    }
+
+    fn formal(self, b: *Binder, name: ?luna_base.SymId) -> !ElabErr ?TermId {
+        let h = b.input.hir.*;
+        let owner = b.owner.node.*;
+        var position = 0usize;
+        for i in 0usize..h.node(owner).unwrap().children.len_usize() {
+            let param = h.node(b.child(owner, i)!).unwrap();
+            continue while not (param.element matches .clause(.parameter));
+            let index = position;
+            position += 1usize;
+            continue while param.name != name;
+            return null while b.binds_formal(param.flags);
+            let args? = self.args else { return self.place(b, index.as(u32), null); }
+            for j in 0usize..args.len() {
+                continue while args[j].index.* != index;
+                return self.argument(b, args[j].value.*.ok_or(ElabErr.InvalidCall)!)!;
+            }
+            return error ElabErr.InvalidCall;
+        }
+        null
+    }
+
+    fn quoted(self, b: *Binder, index: u16) -> !ElabErr TermId {
+        if self.args.is_none() {
+            let h = b.input.hir.*;
+            let owner = b.owner.node.*;
+            var count = 0u32;
+            for i in 0usize..h.node(owner).unwrap().children.len_usize() {
+                if h.node(b.child(owner, i)!).unwrap().element matches .clause(.parameter) {
+                    count += 1u32;
+                }
+            }
+            return self.place(b, count + index.as(u32), null);
+        }
+        let unit = b.evidence.*.ok_or(ElabErr.InvalidType)!;
+        let pool = b.fc.*.pool;
+        let atom = pool.env_atom(self.quotes, index.as(usize)).ok_or(ElabErr.InvalidCall)!;
+        atom.kind match {
+            .global_singleton => pool.alloc_term(luna_pool.RawTermTag.runtime_global, atom.payload_a),
+            .local_slot => {
+                let address: ?u32 = if atom.payload_b == 1u32 { u32.MAX - 1u32 } else { null }
+                self.place(b, atom.payload_a, address)
+            },
+            .field_proj => self.place(b, atom.payload_a, atom.payload_b),
+            .rigid_param => {
+                let env = unit.body.body.env_params_slice();
+                let position = atom.payload_b.as(usize);
+                return error ElabErr.InvalidType while atom.payload_a != unit.owner.*.raw_u32()
+                    or position >= env.len();
+                self.place(b, env[position].local.*.raw_u32(), null)
+            },
+            .bound_var => {
+                let slot = atom.inherited_slot().ok_or(ElabErr.UnresolvedMandatoryObligation)!;
+                pool.try_bound(atom.payload_b - 1u32, slot, 2u32)! {
+                    _ => return error ElabErr.BudgetExhausted,
+                }
+            },
+        }
+    }
+}
+
 struct Requirements where quote fc: *Fcu {
     construction: ?*derivation.Construction = null,
     pt: *PerThread<fc>,
@@ -158,7 +270,7 @@ impl Requirements<fc> where quote fc: *Fcu {
 
     fn normalize(*self, term: TypeRef) -> !ElabErr TypeRef {
         return term while fc.pool.tag_of(term.core) != luna_pool.RawTermTag.associated_type;
-        infra_methods.resolve_projection_ref(self.binder.*, self.u.*, term, self.phase.*)
+        infra_methods.resolve_projection_ref(self.binder.*, self.u.*, term)
     }
 
     fn satisfy(*self, subject: TermId, bound: HirNodeId, depth: u32) -> !ElabErr void {
@@ -173,10 +285,11 @@ impl Requirements<fc> where quote fc: *Fcu {
         -- Resolve Self defaults in the same scope as explicit arguments.
         -- Both must cross the callee's binder exactly once.
         let iface = infra_impls.trait_head(b, bound, formal.ref, .subject = subject)!;
-        let actual = self.instantiate(subject)!;
+        let actual = self.normalize(self.instantiate(subject)!)!;
         var args = Vec<TypeRef>.new();
         for i in 0usize..formal.len() {
-            args.push(self.instantiate(formal.get(i).unwrap())!);
+            let argument = self.instantiate(formal.get(i).unwrap())!;
+            args.push(self.normalize(argument)!);
         }
         var query = TraitQuery<fc> { pt: self.pt.*, u: self.u.*, construction: self.construction.* }
         query
@@ -464,6 +577,7 @@ fn call(
     d: DeclId,
     invoke: expr_methods.Invocation,
     metas: Slice<luna_pool.InferTermId>,
+    quotes: luna_pool.RuntimeEnvId,
     args: Slice<calls.Argument>,
 ) -> !ElabErr void
 where
@@ -503,6 +617,7 @@ where
 
         let phase: StagePhase = if owner.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }
         let parent = parent_arguments(binder.ref, u.body.body, invoke)!;
+        binder.origins = OriginScope { args: args, quotes: quotes }
         var req = Requirements<fc> {
             pt: pt,
             u: u,
@@ -691,4 +806,37 @@ test generic_methods_forward_pure_predicates_over_type_and_value_parameters {
                 declarations,
             );
     std.panic.assert(expr_tests.program(invalid.as_str(), code.ref).is_err());
+}
+
+test quoted_constraints_use_the_actual_receiver_and_argument_origins {
+    let header =
+        "struct Owner {} struct Key where quote x:lift Type.vars.Any {} "
+        "struct Ticket where quote t:*Owner {} "
+        "fn check(o:*Owner) where quote t:*Owner, requires Key<t> == Key<o> {} "
+        "impl Owner { "
+        "fn issue(*self) -> Ticket<t> where quote t:*Owner, requires Key<t> == Key<self> { Ticket<t> {} } "
+        "fn consume(*self, x:Ticket<t>) where quote t:*Owner, requires Key<t> == Key<self> {} } "
+        "fn run() { var a=Owner {}; var b=Owner {}; ";
+    let yes = ["check<a.ref>(a.ref); }", "let _=a.issue<a.ref>(); }", "a.consume(Ticket<a.ref> {}); }"];
+    let no = ["check<b.ref>(a.ref); }", "let _=a.issue<b.ref>(); }", "a.consume(Ticket<b.ref> {}); }"];
+    var code = 0u16;
+    for i in 0usize..yes.as_slice().len() {
+        let good = std.fmt.format("{}{}", header, yes[i].*);
+        let _ = expr_tests.program(good.as_str(), code.ref).unwrap();
+        let wrong = std.fmt.format("{}{}", header, no[i].*);
+        let bad = expr_tests.program(wrong.as_str(), code.ref);
+        std.panic.assert(bad matches error ElabErr.TypeMismatch);
+    }
+}
+
+test comptime_requirements_read_runtime_associated_types_without_phase_dispatch {
+    let head =
+        "trait Make { assoc Item: Type; } struct Marker {} "
+        "impl Make for Marker { assoc Item: Type = u32; } "
+        "pure comptime fn take(x:T) -> T where T, requires T == Marker.as(Make).Item { x } ";
+    var code = 0u16;
+    let ok = std.fmt.format("{}{}", head, "pure comptime fn run() -> u32 { take(42u32) }");
+    let _ = expr_tests.program(ok.as_str(), code.ref).unwrap();
+    let wrong = std.fmt.format("{}{}", head, "pure comptime fn run() -> u8 { take(42u8) }");
+    std.panic.assert(expr_tests.program(wrong.as_str(), code.ref) matches error ElabErr.TypeMismatch);
 }

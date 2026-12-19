@@ -1,0 +1,15 @@
+fn next(count: *u32) -> ?i32 {
+    count.* += 1u32;
+    return null while count.* > 1u32;
+    40i32
+}
+
+pub fn main() -> i32 {
+    var count = 0u32;
+    var result = 0i32;
+    while next(count.ref) is value? do {
+        result += value;
+    }
+    return 1i32 while count != 2u32;
+    result + count.as(i32)
+}

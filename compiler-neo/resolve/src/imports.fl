@@ -4,9 +4,19 @@
     inferred reexports. A cycle cannot manufacture a new binding.
 -}
 use diagnostics.{duplicate, inaccessible, label, report}
-use luna_base.{CompilerDiag, DiagSpan, ModuleId, StringPool, SymId, Visibility, diag_codes, emit_diag}
+use luna_base.{
+    CompilerDiag,
+    DeclId,
+    DiagSpan,
+    ModuleId,
+    StringPool,
+    SymId,
+    Visibility,
+    diag_codes,
+    emit_diag,
+}
 use luna_lex.{TokenId, TokenKind}
-use luna_syntax.{AstId, AstTree}
+use luna_syntax.{AstId, AstTag, AstTree}
 use ordered_map.{OrderedMap, OrderedSet}
 use scopes.{BindingTarget, ExportSlotKey, ImportKind, ModuleTree, PathAnchor, ResolveErr, Slot}
 use source_map.{FileId, SourceMap}
@@ -22,6 +32,8 @@ struct Import {
     segments: Vec<DiagSpan>,
     kind: ImportKind,
     alias: ?SymId,
+    mount: bool,
+    container: ?DeclId,
 }
 
 fn path_anchor(
@@ -53,8 +65,14 @@ fn collect_import(
     scope: ModuleId,
     item: AstId,
     span: DiagSpan,
+    .container: ?DeclId = null,
 ) -> !ResolveErr void where quote map: *SourceMap, quote file: FileId {
     let vis = ast.visibility(item);
+    let mount = ast.tag(item) == AstTag.item_impl_use;
+    if mount {
+        let first = ast.first_token(item).ok_or(ResolveErr.InvalidPath)!;
+        return error ResolveErr.InvalidPath while ast.token_kind(first) != TokenKind.kw_impl;
+    }
     let count = ast.child_count(item);
     return error ResolveErr.InvalidPath while count == 0usize;
 
@@ -99,6 +117,7 @@ fn collect_import(
             }
         }
 
+        return error ResolveErr.InvalidPath while mount and alias.is_some();
         if group {
             -- Stack order must yield leaves and their diagnostics in source order.
             for i in 0usize..ast.child_count(node) {
@@ -111,6 +130,7 @@ fn collect_import(
 
         let last = ast.last_token(node).unwrap();
         let glob = ast.token_kind(last) == TokenKind.punct_star;
+        return error ResolveErr.InvalidPath while mount and glob;
         return error ResolveErr.PublicGlobImport while glob and vis == .public;
 
         let kind = when {
@@ -140,6 +160,8 @@ fn collect_import(
                     segments: sites,
                     kind: kind,
                     alias: alias,
+                    mount: mount,
+                    container: container,
                 },
             );
     }
@@ -243,6 +265,52 @@ impl Import {
         ExportSlotKey { module: self.scope.*, name: self.alias.*.unwrap_or(self.names.last().unwrap()) }
     }
 
+    fn install_mount(*self, tree: *ModuleTree<>, slot: Slot) -> #emit_diag !ResolveErr void {
+        let target = slot.entry.target match {
+            .named_impl(id) or .named_derive(id) => id,
+            _ => {
+                report_import(
+                    tree,
+                    report(
+                        diag_codes.E4003,
+                        self.span.*,
+                        "expected a named implementation",
+                        "Mount an impl:name or derive:name from the same package.",
+                    ),
+                )#;
+                return error ResolveErr.InvalidPath;
+            },
+        }
+        let (origin, _)? = tree.canonical_decl(target) else { return error ResolveErr.InvalidPath; }
+        let site = self.scope.*;
+        if slot.entry.decl_vis == .public or tree.get(origin).unwrap().pkg != tree.get(site).unwrap().pkg {
+            report_import(
+                tree,
+                report(
+                    diag_codes.E4003,
+                    self.span.*,
+                    "implementation must be private to the current package",
+                    "Mount a non-public implementation defined in this package.",
+                ),
+            )#;
+            return error ResolveErr.InvalidPath;
+        }
+        if tree.mount_of(target).is_some() {
+            report_import(
+                tree,
+                report(
+                    diag_codes.E4003,
+                    self.span.*,
+                    "implementation is already mounted",
+                    "Keep only one canonical mount for this implementation.",
+                ),
+            )#;
+            return error ResolveErr.DuplicateName;
+        }
+        tree.items[target.index()].mount_scope.* = site;
+        tree.items[target.index()].mount_parent.* = self.container.*;
+    }
+
     -- Return a dependency only when a specific path segment is missing.
     -- A partially linked import is retried after the next successful round.
     fn apply(
@@ -328,6 +396,12 @@ impl Import {
 
                 lexical = false;
                 continue;
+            }
+
+            if self.mount.* {
+                return error ResolveErr.PrivateImport while invalid or slot.recovered;
+                self.install_mount(tree, slot)#!;
+                return null;
             }
 
             let vis = self.vis.*;
@@ -486,6 +560,7 @@ fn link_imports(
 ) -> #emit_diag !ResolveErr void {
     var work = Vec<usize>.new();
     for i in 0usize..pending.len() {
+        continue while pending[i].mount.*;
         work.push(i);
     }
 
@@ -513,5 +588,28 @@ fn link_imports(
         }
 
         work = waiting;
+    }
+
+    -- Mounts depend on the lexical fixed point but never introduce a
+    -- binding themselves. In particular they cannot satisfy a later use.
+    for i in 0usize..pending.len() {
+        let request = pending[i];
+        continue while not request.mount.*;
+        if request.apply(tree, strings, standalone)#! is missing? do {
+            let scope: ?ModuleId = if missing.lexical { null } else { missing.key.module }
+            report_import(
+                tree,
+                tree
+                    .missing_name(
+                        request.scope.*,
+                        scope,
+                        missing.key.name,
+                        missing.site,
+                        strings,
+                        .importing = true,
+                    ),
+            )#;
+            return error ResolveErr.MissingImport;
+        }
     }
 }

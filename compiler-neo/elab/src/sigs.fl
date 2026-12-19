@@ -206,6 +206,10 @@ struct Binder {
     depth: u32,
     failure: ?*?TypeFailure = null,
     trait_subject: ?TermId = null,
+
+    -- The specialized trait signature supplies all parameter domains
+    -- when replaying a reach recipe for a concrete implementation.
+    reach_signature: ?TermId = null,
     pattern_owner: bool = false,
     frames: u32 = 0u32,
     params: Vec<CallableParam>,
@@ -214,6 +218,7 @@ struct Binder {
     quote_captures: ?cmtt.QuoteCaptures = null,
     invocations: ?*infra_invocations.Invocations = null,
     runtime_scope: ?*expr_runtime.RuntimeScope = null,
+    origins: ?requirements.OriginScope = null,
     obligations: ?*Vec<infra_methods.SignatureObligation> = null,
 
     impl use @infra_types.types;

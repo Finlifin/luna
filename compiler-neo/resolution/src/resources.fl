@@ -15,13 +15,23 @@ use solver.{ResourceTraits, SelectOutcome}
 use std.mem.Allocator;
 use std.prelude.*;
 
+pub enum CopyConflict {
+    destructor,
+    field_destructor,
+    affine_field,
+    missing_clone,
+}
+
+derive Clone, Copy, Eq, Debug for CopyConflict;
+
 pub enum ResourceErr {
     LinearConflict,
-    InvalidCopy,
+    InvalidCopy(TypeRef, CopyConflict),
     RecursiveByValue,
     BudgetExceeded,
     MissingLayout,
     Unresolved(TypeRef, ResourceKind, SelectOutcome),
+    UnresolvedProjection(TypeRef, solver.AssocOutcome),
 }
 
 derive Clone, Copy, Eq, Debug for ResourceErr;
@@ -74,6 +84,7 @@ where
     path: Vec<TypeRef>,
     custom_drops: Vec<TypeRef>,
     declared_linear: bool = false,
+    representation: ?TypeRef = null,
 }
 
 impl Classifier<OA, oa, IA, ia, PA, pa>
@@ -128,11 +139,12 @@ where
             -- runtime. A comptime-only witness grants no such permission.
             -- Actual invocations still report the missing winning phase.
             .missing_phase { ... } if key matches .clone or .copy => false,
-            -- Scalar bits and plain code addresses need no owned
-            -- environment. Representation evidence supplies no methods.
+            -- Copy is selected by the ordinary search. A bitwise clone
+            -- requires no method for classification, but this evidence
+            -- cannot dispatch a Clone method.
             .no_matching_impl =>
                 not self.search.world.*.standalone.*
-                    and (key matches .copy or .clone)
+                    and (key matches .clone)
                     and copyable_scalar(self.search.unit.*.pool, subject.core),
             .budget_exceeded => error ResourceErr.BudgetExceeded,
             _ => error ResourceErr.Unresolved(subject, key, result.outcome),
@@ -258,6 +270,7 @@ where
         self.path.clear();
         self.custom_drops.clear();
         self.declared_linear.* = false;
+        self.representation.* = null;
         self.walk(ty)! {
             reason => {
                 let .Unresolved(_, key, .unresolved_requirement(.unprovable)) = reason else {
@@ -270,10 +283,12 @@ where
                 let opposite = ImplRequirement.test_type(t, axis + 0x80000000u32);
                 let yes = self.under_guard(ty, depth + 1u32, gate, reason)!;
                 let linear = self.declared_linear.*;
+                let representation = self.representation.*;
                 var drops = Vec<TypeRef>.new();
                 drops.extend_from_slice(self.custom_drops.as_slice());
                 let no = self.under_guard(ty, depth + 1u32, opposite, reason)!;
                 return error reason while linear != self.declared_linear.*
+                    or representation != self.representation.*
                     or yes.is_linear != no.is_linear
                     or yes.is_once != no.is_once
                     or yes.has_custom_drop != no.has_custom_drop
@@ -302,10 +317,39 @@ where
         -- for evidence lookup. Keep predicate refinements intact.
         let pool = self.search.unit.*.pool;
         var subject = annotated;
-        while has_reach_bound(pool, subject.core) {
+
+        -- The same projection can occur as a field and as a requirement
+        -- of the enclosing type. Resolve it before inspecting either the
+        -- field layout or its ownership evidence. Rigid slots keep their
+        -- own identity and must still prove each capability explicitly.
+        while
+            has_reach_bound(pool, subject.core) or pool.tag_of(subject.core) == RawTermTag.associated_type
+        {
             return error ResourceErr.BudgetExceeded while self.search.fuel.* == 0u32;
             self.search.fuel.* -= 1u32;
-            subject = self.child(subject, 0usize)!;
+            if has_reach_bound(pool, subject.core) {
+                subject = self.child(subject, 0usize)!;
+                continue;
+            }
+            let projected = self.search.normalize_projection(subject, 0u32);
+
+            -- A projection contributes no physical field step. Keep the full
+            -- substituted type used by the witness, including its own env.
+            -- Child projections are handled when that child is expanded.
+            if self.path.is_empty() and subject == annotated {
+                if projected is .normalized(t) or .rigid_projection(t) do {
+                    self.representation.* = t;
+                }
+            }
+            projected match {
+                .normalized(value) => subject = value,
+                .rigid_projection(value) => {
+                    subject = value;
+                    break;
+                },
+                .budget_exceeded => return error ResourceErr.BudgetExceeded,
+                _ => return error ResourceErr.UnresolvedProjection(subject, projected),
+            }
         }
         return error ResourceErr.BudgetExceeded while self.path.len() >= 128usize
             or self.search.fuel.* == 0u32;
@@ -339,8 +383,12 @@ where
         let copy = self.evidence(subject, .copy)!;
         let clone = self.evidence(subject, .clone)!;
         return error ResourceErr.LinearConflict while linear and (custom or copy or clone);
-        return error ResourceErr.InvalidCopy while copy
-            and (custom or fields.drop_fields or not fields.copy or not clone);
+        if copy {
+            return error ResourceErr.InvalidCopy(subject, .destructor) while custom;
+            return error ResourceErr.InvalidCopy(subject, .affine_field) while not fields.copy;
+            return error ResourceErr.InvalidCopy(subject, .field_destructor) while fields.drop_fields;
+            return error ResourceErr.InvalidCopy(subject, .missing_clone) while not clone;
+        }
         let send = self.evidence(subject, .send)!;
         let sync = self.evidence(subject, .sync)!;
         ResourceTraits {
@@ -359,6 +407,7 @@ where
 }
 
 pub struct ResourceReport {
+    pub representation: TypeRef,
     pub traits: ResourceTraits,
     pub declared_linear: bool,
     pub custom_drops: Vec<TypeRef>,
@@ -418,10 +467,119 @@ where
         pa> { search: search, path: Vec<TypeRef>.new(), custom_drops: Vec<TypeRef>.new() }
     let result = classifier.universal(ty, 0u32)!;
     ResourceReport {
+        representation: classifier.representation.unwrap_or(ty),
         traits: result,
         declared_linear: classifier.declared_linear,
         custom_drops: classifier.custom_drops,
     }
+}
+
+test projection_owns_linear_fields_only_under_active_constructor_evidence {
+    var unit = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let table = unit.ref.decls;
+    let iface = table.add();
+    let item = table.add();
+    let ticket = table.add();
+    let pair = table.add();
+    std.panic.assert(table.set_associated(iface, [item].as_slice()));
+
+    let token = TypeRef.pure_core(pool.alloc_term(.nominal_nullary, ticket.raw_u32()));
+    let holder = pool.alloc_term(.nominal_nullary, pair.raw_u32());
+    std.panic.assert(table.set_fields(pair, [token.core].as_slice()));
+    let owner = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let terms = [iface.raw_u32(), item.raw_u32(), owner.raw_u32(), 0u32];
+    let slot = pool.intern(.associated_type, 0u32, terms.as_slice());
+    let t = TypeRef.pure_core(pool.alloc_term(.optional, slot.raw_u32()));
+
+    var pt = PerThread<unit.ref>.new(0u8);
+    var overlay = ImplOverlay<>.new();
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    protocol_tests.bind(overlay.ref, .resource(.linear), table.add(), token);
+    let mark = ptc.checkpoint();
+    ptc.assume(.ty_eq(slot, holder));
+    let owned = classify_resource_traits(pt.ref, t, overlay.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(owned.is_linear);
+    ptc.rollback(mark);
+
+    let open = classify_resource_traits(pt.ref, t, overlay.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(not open.is_linear);
+    ptc.assume(.ty_eq(slot, pool.alloc_term(.pointer, holder.raw_u32())));
+    let pointer = classify_resource_traits(pt.ref, t, overlay.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(not pointer.is_linear);
+}
+
+test dual_candidates_read_the_declared_phase_of_a_projected_payload {
+    use luna_fcu.{ImplEntry, ImplIndexBuilder}
+    var unit = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let table = unit.ref.decls;
+    let provider = table.add();
+    let member = table.add();
+    let runtime = table.add();
+    let staged = table.add();
+    std.panic.assert(table.set_associated(provider, [member].as_slice()));
+
+    let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let optional = pool.alloc_term(.optional, t.raw_u32());
+    var index = ImplIndexBuilder.new();
+    let ordinary = table.add();
+    let tracks = [runtime, staged];
+    for i in 0usize..2usize {
+        let bound = index.requirements([ImplRequirement.satisfies(t, tracks[i].*)].as_slice());
+        let entry = ImplEntry {
+            impl_decl: if i == 0usize { ordinary } else { table.add() },
+            trait_decl: tracks[i].*,
+            phase: if i == 0usize { .runtime } else { .compile_time },
+            subject: optional,
+            params: 1u32,
+            constraints: bound,
+        }
+        std.panic.assert(index.add_for(pool, entry));
+    }
+    unit.ref.impl_index.* = index.freeze();
+
+    let owner = pool.alloc_term(.rigid_type, 41u32);
+    let words = [provider.raw_u32(), member.raw_u32(), owner.raw_u32(), 0u32];
+    let slot = pool.intern(.associated_type, 0u32, words.as_slice());
+    let projected = TypeRef.pure_core(pool.alloc_term(.optional, slot.raw_u32()));
+    let payload = TypeRef.pure_core(pool.alloc_term(.pointer, TermId.ty_u8.raw_u32()));
+
+    var pt = PerThread<unit.ref>.new(0u8);
+    var world = ImplOverlay<>.new();
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    world.register(.comptime_trait(runtime), staged);
+    protocol_tests.bind(world.ref, .resource(.clone), runtime, payload);
+    world
+        .push_assumption(
+            overlay.CallerAssumption {
+                assumption_id: 0u32,
+                trait_decl: provider,
+                subject: TypeRef.pure_core(owner),
+                phase: .runtime_phase,
+            },
+        );
+    ptc.assume(.ty_eq(slot, payload.core));
+    let facts = classify_resource_traits(pt.ref, projected, world.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(facts.is_clone and not facts.is_copy);
+    let empty = Slice<TypeRef>.empty();
+    let choice =
+        solver
+            .select_trait_impl(
+                pt.ref,
+                projected,
+                runtime,
+                empty,
+                .comptime_phase,
+                world.ref,
+                inf.ref,
+                ptc.ref,
+            );
+    std
+        .panic
+        .assert_eq(choice, SelectOutcome.missing_phase { impl_decl: ordinary, expected: .comptime_phase });
 }
 
 test enum_resource_evidence_checks_payloads_without_inventing_record_obligations {
@@ -485,7 +643,7 @@ test enum_resource_evidence_checks_payloads_without_inventing_record_obligations
         .panic
         .assert(
             classify_resource_traits(pt.ref, wrapper, overlay.ref, inf.ref, ptc.ref)
-                matches error ResourceErr.InvalidCopy,
+                matches error ResourceErr.InvalidCopy(_, _),
         );
     overlay.rollback(mark);
     protocol_tests.bind(overlay.ref, .resource(.drop), DeclId.new(44u32).unwrap(), resource);
@@ -539,7 +697,7 @@ test integer_resource_contracts_preserve_phase_and_ownership_checks {
         .panic
         .assert(
             classify_resource_traits(pt.ref, value, overlay.ref, inf.ref, ptc.ref)
-                matches error ResourceErr.InvalidCopy,
+                matches error ResourceErr.InvalidCopy(_, _),
         );
     overlay.rollback(mark);
     std.panic.assert(decls.set_fields(flags, [unsigned, owned.core].as_slice()));
@@ -547,7 +705,7 @@ test integer_resource_contracts_preserve_phase_and_ownership_checks {
         .panic
         .assert(
             classify_resource_traits(pt.ref, value, overlay.ref, inf.ref, ptc.ref)
-                matches error ResourceErr.InvalidCopy,
+                matches error ResourceErr.InvalidCopy(_, _),
         );
     protocol_tests.bind(overlay.ref, .resource(.linear), decls.add(), owned);
     std
@@ -626,4 +784,82 @@ test reach_annotations_neither_grant_nor_hide_copy_evidence {
     protocol_tests.bind(overlay.ref, .resource(.copy), unit.ref.decls.add(), pointer);
     let after = classify_resource_traits(pt.ref, view, overlay.ref, inf.ref, ptc.ref).unwrap();
     std.panic.assert(after.is_copy and after.is_clone and not after.needs_drop);
+}
+
+test copy_marker_follows_resource_evidence_after_explicit_selection {
+    use overlay.LocalImplEntry;
+
+    var unit = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let copy = unit.ref.decls.add();
+    let clone = unit.ref.decls.add();
+    let other = unit.ref.decls.add();
+    var world = ImplOverlay<>.new();
+    world.register(.resource(.copy), copy);
+    world.register(.resource(.clone), clone);
+
+    var pt = PerThread<unit.ref>.new(0u8);
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    let sig = pool.intern(RawTermTag.function, 0u32, [TermId.ty_u32.raw_u32(), 0u32].as_slice());
+    let addr = TypeRef.pure_core(pool.alloc_term(RawTermTag.unsafe_function, sig.raw_u32()));
+    let payload = [sig.raw_u32(), 1u32, TermId.ty_u32.raw_u32()];
+    let closure = TypeRef.pure_core(pool.intern(RawTermTag.closure_qualified, 0u32, payload.as_slice()));
+    let empty = Slice<TypeRef>.empty();
+    let runtime = StagePhase.runtime_phase;
+    let .selected(
+        marker,
+    ) = solver.select_trait_impl(pt.ref, addr, copy, empty, runtime, world.ref, inf.ref, ptc.ref) else {
+        std.panic.panic("missing Copy marker");
+    }
+    std.panic.assert(marker.kind matches .builtin_canonical(_));
+    std.panic.assert_eq(marker.subject, addr);
+    std
+        .panic
+        .assert(
+            solver.select_trait_impl(pt.ref, closure, copy, empty, runtime, world.ref, inf.ref, ptc.ref)
+                matches .no_matching_impl,
+        );
+    std
+        .panic
+        .assert(
+            solver.select_trait_impl(pt.ref, addr, other, empty, runtime, world.ref, inf.ref, ptc.ref)
+                matches .no_matching_impl,
+        );
+    std
+        .panic
+        .assert(
+            solver.select_trait_impl(pt.ref, addr, clone, empty, runtime, world.ref, inf.ref, ptc.ref)
+                matches .no_matching_impl,
+        );
+    std
+        .panic
+        .assert(
+            solver
+                .select_trait_impl(pt.ref, addr, copy, empty, .comptime_phase, world.ref, inf.ref, ptc.ref)
+                matches .no_matching_impl,
+        );
+
+    let mark = world.checkpoint();
+    world
+        .push_local_impl(
+            LocalImplEntry { local_id: 7u32, trait_decl: copy, subject: addr, phase: .comptime_phase },
+        );
+    std
+        .panic
+        .assert(
+            solver.select_trait_impl(pt.ref, addr, copy, empty, runtime, world.ref, inf.ref, ptc.ref)
+                matches .missing_phase { ... },
+        );
+    world.rollback(mark);
+    world
+        .push_local_impl(
+            LocalImplEntry { local_id: 8u32, trait_decl: copy, subject: addr, phase: runtime },
+        );
+    let .selected(
+        explicit,
+    ) = solver.select_trait_impl(pt.ref, addr, copy, empty, runtime, world.ref, inf.ref, ptc.ref) else {
+        std.panic.panic("missing override");
+    }
+    std.panic.assert(explicit.kind matches .local_impl(8u32));
 }

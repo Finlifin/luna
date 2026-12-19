@@ -5,6 +5,7 @@
 -}
 use luna_hir.{HirExprTag, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
+use patterns.PatternDomains;
 use sigs.Binder;
 use std.prelude.*;
 use unit_elab.ElabErr;
@@ -37,7 +38,7 @@ fn contextual_type(binder: *Binder, id: HirNodeId, kind: HirExprTag) -> !ElabErr
 use calls.Argument;
 use exprs.{Expressions, ty}
 use luna_base.{CompilerDiag, DeclId, DiagCode, DiagSpan, SymId, diag_codes}
-use luna_body_ir.{BodyOperand, ExprId, LocalIdx, RawOp, VariantDomain, pack2}
+use luna_body_ir.{BodyOperand, ExprId, LocalIdx, RawOp, pack2}
 use luna_comptime.CodePort;
 use luna_fcu.Fcu;
 use luna_hir.HirNode;
@@ -312,7 +313,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         var context = want;
         let head: BodyOperand = if pattern {
-            var domains = Vec<VariantDomain>.new();
+            var domains = PatternDomains {}
             let p = self.pattern(source, target.unwrap(), domains.ref)!;
             let core = want.unwrap().core;
 

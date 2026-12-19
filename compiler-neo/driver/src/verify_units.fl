@@ -72,14 +72,21 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
     var words = Vec<u32>.new();
     var declared = false;
     var conditions = Vec<u32>.new();
+    var views = Vec<u32>.new();
     var forwarding = Vec<luna_pool.TermId>.new();
+    var proved_empty = false;
     for i in 0usize..h.node(owner.node).unwrap().children.len_usize() {
         let child = h.child(owner.node, i).unwrap();
-        continue while not (h.node(child).unwrap().element
-            matches .clause(.outcomes_clause) or .clause(.requires_clause));
+        let clause = h.node(child).unwrap().element;
+        if clause matches .clause(.ensures_clause) {
+            continue while owner.body.is_none() or owner.modifiers.is_comptime or owner.modifiers.is_spec;
+        } else {
+            continue while not (clause matches .clause(.outcomes_clause) or .clause(.requires_clause));
+        }
         var unit = UnitElab<>.new(id);
         var reported = false;
-        let checked = luna_elab.elaborate_contract(pt, input, unit.ref)# {
+        var methods = Vec<DeclId>.new();
+        let checked = luna_elab.elaborate_contract(pt, input, unit.ref, .scalar_specs = methods.ref)# {
             emit_diag(d) => {
                 if d.severity == .error_sev {
                     reported = true;
@@ -100,7 +107,7 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
         }
 
         var diagnostics = Vec<luna_base.CompilerDiag<>>.new();
-        let encoded = luna_verify.checked_public_contract<fc>(unit.ref.body.body)# {
+        let encoded = luna_verify.checked_contract_data<fc>(unit.ref.body.body)# {
             emit_diag(d) => frontend.record(diagnostics.ref, d),
         }
 
@@ -108,12 +115,28 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
             fc.report(d);
         }
 
-        words = encoded! {
+        let (contract, projections) = encoded! {
             _ => return error DriverErr.CompilationFailed,
         }
 
+        words = contract;
+        views = projections;
         if not owner.modifiers.is_spec {
-            conditions = luna_verify.conditional_effects(fc.pool, unit.ref.body.body)! {
+            -- Keep public scalar calls intact in a separate recipe. The
+            -- ordinary pass above is authoritative for checks and effects.
+            let body = unit.ref.body.body;
+            var abstract_unit = UnitElab<>.new(id);
+            var symbolic: ?*BodyIr<> = null;
+            if not methods.is_empty() and body.contracts.outcomes_exprs.len.* == 1u32 {
+                let replay = luna_elab
+                    .elaborate_contract(pt, input, abstract_unit.ref, .abstract_scalars = true)# {
+                    emit_diag(_) => {},
+                }
+                if replay matches _! {
+                    symbolic = abstract_unit.ref.body.body;
+                }
+            }
+            conditions = luna_verify.conditional_effects(fc.pool, body, methods.as_slice(), symbolic)! {
                 _ => return error DriverErr.CompilationFailed,
             }
             luna_verify.append_parametric_roots(fc, id, unit.ref.ptc, words.ref)! {
@@ -155,9 +178,13 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
         if owner.modifiers.is_spec and paths.is_empty() {
             var unit = UnitElab<>.new(id);
             if luna_elab.view_decision(pt, input, unit.ref) is root? do {
-                forwarding = luna_verify
+                let decision = luna_verify
                     .append_view_decision(fc.pool, unit.ref.body.body, root, words.ref)! {
                     _ => return error DriverErr.CompilationFailed,
+                }
+                if decision is recipes? do {
+                    proved_empty = recipes.is_empty();
+                    forwarding = recipes;
                 }
             }
         }
@@ -185,6 +212,7 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
         not bound.is_empty()
             or declared
             or not words.is_empty()
+            or proved_empty
             or not forwarding.is_empty()
             or direct.is_some()
     {
@@ -194,10 +222,101 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
                 id,
                 words.as_slice(),
                 .forwarding = forwarding.as_slice(),
+                .proved_empty = proved_empty,
                 .direct_view = direct,
                 .trait_bound = bound.as_slice(),
                 .conditions = conditions.as_slice(),
+                .effect_views = views.as_slice(),
             );
+    }
+}
+
+fn exit_candidate(input: UnitInput, decl: DeclId) -> bool {
+    let owner = input.owner(decl).unwrap();
+    return false while owner.modifiers.is_comptime or owner.modifiers.is_spec;
+    let h = input.hir;
+    for i in 0usize..h.node(owner.node).unwrap().children.len_usize() {
+        let child = h.child(owner.node, i).unwrap();
+        return true while h.node(child).unwrap().element matches .clause(.ensures_clause);
+    }
+    false
+}
+
+fn check_exit(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    decl: DeclId,
+) -> !DriverErr ?Vec<u32> where quote fc: *Fcu {
+    let _ = providers.ensure_fn_body(pt, input, decl)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+
+    -- The public replay stops at the first opaque observation. Collect
+    -- inner receiver methods too, as a local wrapper can expand to a
+    -- call on an imported component.
+    var methods = Vec<DeclId>.new();
+    var expanded = UnitElab<>.new(decl);
+    let local = luna_elab.elaborate_contract(pt, input, expanded.ref, .scalar_specs = methods.ref)# {
+        emit_diag(_) => {},
+    }
+    local! {
+        _ => return null,
+    }
+    var abstract_unit = UnitElab<>.new(decl);
+    let replay = luna_elab
+        .elaborate_contract(
+            pt,
+            input,
+            abstract_unit.ref,
+            .abstract_scalars = true,
+            .scalar_specs = methods.ref,
+        )# {
+        emit_diag(_) => {},
+    }
+    replay! {
+        _ => return null,
+    }
+    var diagnostics = Vec<luna_base.CompilerDiag<>>.new();
+    let checked = do {
+        let guard = fc.decls.body(decl).ok_or(DriverErr.CompilationFailed)!;
+        luna_verify
+            .prove_exit(fc, guard.ref.view(), abstract_unit.ref.body.body, methods.as_slice(), input.hir)# {
+            emit_diag(d) => frontend.record(diagnostics.ref, d),
+        }
+    }
+    while diagnostics.pop() is d? do {
+        fc.report(d);
+    }
+    checked! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+}
+
+-- Publish only completed proofs. A dependency on an unpublished relation
+-- can be retried in the next pass, but an SCC cannot establish itself.
+fn certify_exits(
+    pt: *PerThread<fc>,
+    inputs: Slice<UnitInput>,
+    pending: *Vec<Pending>,
+) -> !DriverErr void where quote fc: *Fcu {
+    for _ in 0usize..32usize {
+        let n = pending.len();
+        return while n == 0usize;
+        var keep = 0usize;
+        for i in 0usize..n {
+            let job = pending.get(i).unwrap();
+            let proof = check_exit(pt, inputs[job.source].*, job.decl)!;
+            if proof is words? do {
+                return error DriverErr.CompilationFailed while not fc
+                    .decls
+                    .set_proven_exit(job.decl, words.as_slice());
+            } else {
+                pending.set(keep, job);
+                keep += 1usize;
+            }
+        }
+        return while keep == n;
+        pending.truncate(keep);
     }
 }
 
@@ -292,6 +411,7 @@ fn provide(
                     decl: batch[i].decl.*,
                     summary: result.summary.*,
                     words: result.extra_words.as_slice(),
+                    effect_members: result.effect_members.as_slice(),
                 },
             );
     }

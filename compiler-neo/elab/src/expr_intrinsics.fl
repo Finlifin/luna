@@ -690,6 +690,36 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         return error ElabErr.InvalidCall while spec_bindings.Operation.lookup(name).is_some();
     }
 
+    -- Trusted Context accessors use normal named projections, so the
+    -- value passed to the binding decides between caller and callee.
+    fn implicit_source(*self, n: HirNode, d: DeclId, name: str) -> !ElabErr ExprId {
+        return error ElabErr.InvalidCall while self.phase() != .comptime_phase;
+        let sig = self.staged_signature(n, d, 1usize)!;
+        let domain = ty(self.signature_term(sig, 2usize)!);
+        let out = ty(self.signature_term(sig, 0usize)!);
+        let required = if name == "implicit_line" { TermId.ty_u32 } else { TermId.ty_str }
+        return error ElabErr.InvalidDeclaration while out != ty(required)
+            or self.nominal(domain.core).is_none();
+        let value = self.check(self.child(n, 1usize)!, domain)!;
+
+        if name == "implicit_file" or name == "implicit_line" {
+            return error ElabErr.InvalidDeclaration while not self.field_names(domain)!.is_empty();
+            let selector = if name == "implicit_file" { RawOp.IMPLICIT_FILE } else { RawOp.IMPLICIT_LINE }
+            return self.emit(n, RawOp.reflect_unary, luna_body_ir.pack_sub(selector, value.raw_u32()), out);
+        }
+
+        let field_name = name match {
+            "implicit_caller" => "callable_name_val",
+            "implicit_package" => "package_name_val",
+            "implicit_module" => "module_path_val",
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        let key = fc.strings.lookup(field_name).ok_or(ElabErr.InvalidDeclaration)!;
+        let field = self.field(domain, key)!;
+        return error ElabErr.InvalidDeclaration while field.t != out;
+        self.emit(n, RawOp.field, luna_body_ir.pack2(value.raw_u32(), field.index.as(u32)), out)
+    }
+
     fn plain_call(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         let head = self.child(n, 0usize)!;
         if self.kind(head) == .take_view {
@@ -724,6 +754,11 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         }
         return self.build_structure(n, d) while name == "build_struct";
         name match {
+            "implicit_caller"
+            or "implicit_package"
+            or "implicit_module"
+            or "implicit_file"
+            or "implicit_line" => return self.implicit_source(n, d, name),
             "value_type" => {
                 let sig = self.staged_signature(n, d, 1usize)!;
                 return error ElabErr.InvalidDeclaration while self.signature_term(sig, 2usize)!

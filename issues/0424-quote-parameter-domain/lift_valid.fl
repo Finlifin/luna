@@ -1,0 +1,19 @@
+fn inspect(p: *u32) -> u32 {
+    1u32
+}
+
+struct Slot where quote owner: lift *u32 {
+    index: u32,
+}
+
+impl Slot<owner> where quote owner: lift *u32 {
+    fn inspect_owner(*self) -> u32 {
+        inspect(owner)
+    }
+}
+
+fn probe() -> u32 {
+    var value = 7u32;
+    let slot = Slot<value.ref> { index: 0u32 }
+    slot.inspect_owner()
+}

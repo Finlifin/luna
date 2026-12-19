@@ -33,3 +33,120 @@ pub fn tuple_elem_ptr(ptr: *T, comptime index: usize) -> &ptr *U where T: Type, 
 }
 
 pub typealias BitVec<n: Integer> = .BitVec'builtin<n>;
+
+-- User calls receive this context through the protocol. Its fields
+-- deliberately retain their default package visibility.
+pub struct Context {
+    package_name_val: str,
+    module_path_val: str,
+    callable_name_val: str,
+}
+
+pub struct CallDescription {}
+
+pub trait ImplicitPassing where param_name: Symbol {
+    assoc ArgType: Type;
+
+    pure comptime fn pass(caller: Context, callee: Context, calling: CallDescription) -> < |- ArgType >;
+}
+
+impl ImplicitPassing<.chosen> for u32 {
+    assoc ArgType: Type = u32;
+
+    pure comptime fn pass(caller: Context, callee: Context, calling: CallDescription) -> < |- u32 > {
+        '(27u32)
+    }
+}
+
+-- These five operations are only consumed through the provider. The
+-- operand names intentionally do not match the public arguments.
+const fetch_caller: comptime fn(Context) -> str = .implicit_caller'builtin;
+const fetch_module: comptime fn(Context) -> str = .implicit_module'builtin;
+const fetch_package: comptime fn(Context) -> str = .implicit_package'builtin;
+const fetch_file: comptime fn(CallDescription) -> str = .implicit_file'builtin;
+const fetch_line: comptime fn(CallDescription) -> u32 = .implicit_line'builtin;
+
+pure comptime fn read_caller(metadata: Context) -> str {
+    fetch_caller(metadata)
+}
+
+impl ImplicitPassing<.__caller__> for str {
+    assoc ArgType: Type = str;
+
+    pure comptime fn pass(caller: Context, callee: Context, calling: CallDescription) -> < |- str > {
+        let value = read_caller(caller);
+        '(value)
+    }
+}
+
+pub fn capture_caller(expected: str, implicit __caller__: str) -> bool {
+    expected == __caller__
+}
+
+pure comptime fn read_module(metadata: Context) -> str {
+    fetch_module(metadata)
+}
+
+impl ImplicitPassing<.__module__> for str {
+    assoc ArgType: Type = str;
+
+    pure comptime fn pass(caller: Context, callee: Context, calling: CallDescription) -> < |- str > {
+        let value = read_module(caller);
+        '(value)
+    }
+}
+
+pub fn capture_module(expected: str, implicit __module__: str) -> bool {
+    expected == __module__
+}
+
+pure comptime fn read_package(metadata: Context) -> str {
+    fetch_package(metadata)
+}
+
+impl ImplicitPassing<.__package__> for str {
+    assoc ArgType: Type = str;
+
+    pure comptime fn pass(caller: Context, callee: Context, calling: CallDescription) -> < |- str > {
+        let value = read_package(caller);
+        '(value)
+    }
+}
+
+pub fn capture_package(expected: str, implicit __package__: str) -> bool {
+    expected == __package__
+}
+
+pure comptime fn read_file(metadata: CallDescription) -> str {
+    fetch_file(metadata)
+}
+
+impl ImplicitPassing<.__file__> for str {
+    assoc ArgType: Type = str;
+
+    pure comptime fn pass(caller: Context, callee: Context, calling: CallDescription) -> < |- str > {
+        let value = read_file(calling);
+        '(value)
+    }
+}
+
+pub fn capture_file(expected: str, implicit __file__: str) -> bool {
+    expected == __file__
+}
+
+pure comptime fn read_line(metadata: CallDescription) -> u32 {
+    fetch_line(metadata)
+}
+
+impl ImplicitPassing<.__line__> for u32 {
+    assoc ArgType: Type = u32;
+
+    pure comptime fn pass(caller: Context, callee: Context, calling: CallDescription) -> < |- u32 > {
+        let value = read_line(calling);
+        '(value)
+    }
+}
+
+pub fn capture_line(implicit __line__: u32) -> u32 {
+    __line__
+}

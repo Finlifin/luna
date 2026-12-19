@@ -207,14 +207,14 @@ impl Context {
                 continue;
             }
 
-            let k = p.path.wrapping_shr(depth * 8u32)'bitvec[0..8].as(usize);
+            let k = p.field_from_end(depth).as(usize);
             let entry = self.field(ty, k);
             let (field, next, unary) = entry.unwrap_or((SymId.empty, TermId.ty_any, false));
             if unary and depth != 0u32 {
                 let position = depth - 1u32;
                 if
                     builtin.math.bit_and(p.indirect.wrapping_shr(position), 1u32) == 0u32
-                        and p.path.wrapping_shr(position * 8u32)'bitvec[0..8].as(u32) == 0u32
+                        and p.field_from_end(position) == 0u32
                 {
                     depth = position;
                 }
@@ -242,21 +242,36 @@ impl Context {
 
     fn footprint(self, f: Fact) -> String<> {
         let name = self.path(f.place);
-        f.action match {
-            .read => std.fmt.format("read({})", name.as_str()),
-            .write => std.fmt.format("write({})", name.as_str()),
-            .move => std.fmt.format("move({})", name.as_str()),
-            .kill => std.fmt.format("kill({})", name.as_str()),
-            .system_event => String<>.from_str("system()"),
-            .connect => std.fmt.format("connect({}, {})", name.as_str(), self.path(f.target).as_str()),
-            .sub_view => std.fmt.format("sub_view({}, {})", name.as_str(), self.path(f.target).as_str()),
-            .separated => std.fmt.format("separated({}, {})", name.as_str(), self.path(f.target).as_str()),
-            .nonescaping_args => std.fmt.format("nonescaping_args({})", name.as_str()),
-            .returns_only => std.fmt.format("returns_only({})", name.as_str()),
-            .repeatable => std.fmt.format("repeatable({})", name.as_str()),
-            .returned or .element_source => std.fmt.format("&{}", name.as_str()),
-            .empty => String<>.from_str("empty_effect()"),
+        let operation = f.action match {
+            .read => "read",
+            .write => "write",
+            .move => "move",
+            .kill => "kill",
+            .connect => "connect",
+            .sub_view => "sub_view",
+            .separated => "separated",
+            .nonescaping_args => "nonescaping_args",
+            .returns_only => "returns_only",
+            .repeatable => "repeatable",
+            .capability => {
+                let required = luna_body_ir.AccessRequirement.decode(f.target.ordinal).unwrap();
+                return required match {
+                    .writable => std.fmt.format("{}.ghost.mutability == .writable", name.as_str()),
+                    .read_only => std.fmt.format("{}.ghost.mutability == .read_only", name.as_str()),
+                    .alignment(n) => std.fmt.format("{}.ghost.alignment >= {}", name.as_str(), n),
+                }
+            },
+            .drop_outcomes => return std.fmt.format("{}'drop_outcomes", name.as_str()),
+            .call_argument => "argument",
+            .call_outcomes => return std.fmt.format("{}(...)'call_outcomes", name.as_str()),
+            .returned or .element_source => return std.fmt.format("&{}", name.as_str()),
+            .system_event => return String<>.from_str("system()"),
+            .empty => return String<>.from_str("empty_effect()"),
         }
+        if f.action matches .connect or .sub_view or .separated {
+            return std.fmt.format("{}({}, {})", operation, name.as_str(), self.path(f.target).as_str());
+        }
+        std.fmt.format("{}({})", operation, name.as_str())
     }
 
     fn start(self, code: DiagCode, site: ?ExprId, message: str) -> CompilerDiag<> {
@@ -632,7 +647,7 @@ fn memory_advice(ctx: Context, e: VerifyErr, issue: MemoryIssue, action: str, d:
 
         .UndeclaredReachability(_) => reach(ctx, issue, d),
 
-        .ReadOnlyWrite(_) => help(d, "write to mutable storage instead of the constant"),
+        .ReadOnlyWrite(_) => help(d, "use a writable view of mutable storage"),
 
         .LocalReachability(_) => {
             let hint =
@@ -656,6 +671,15 @@ fn memory_advice(ctx: Context, e: VerifyErr, issue: MemoryIssue, action: str, d:
 
             help(d, "return an owned value or store the data in caller-provided storage");
         },
+
+        .SeparationUnproven(_)
+            if fact.action
+                == .capability =>
+            help(d, "prove the required access permission or alignment at the call site"),
+
+        .SeparationUnproven(_)
+            if fact.action
+                == .sub_view => help(d, "prove containment of the two memory views at the call site"),
 
         .SeparationUnproven(_) => {
             let call = calls.Call.read(ctx.body, issue.id)! {
@@ -726,7 +750,7 @@ fn memory(ctx: Context, e: VerifyErr, issue: MemoryIssue) -> CompilerDiag<> {
 
         .ReadOnlyWrite(
             _,
-        ) => (diag_codes.E7301, std.fmt.format("cannot apply `{}` to constant storage", action)),
+        ) => (diag_codes.E7301, std.fmt.format("cannot apply `{}` to read-only storage", action)),
 
         .LocalReachability(
             _,

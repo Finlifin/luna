@@ -92,7 +92,7 @@ impl HirItemId {
     pub pure fn index(self) -> usize = self.raw_u32().as(usize);
 }
 
--- 全部 13 种源码级 Take View（零通用字符串投影）
+-- 源码级 Take View 使用独立变体，避免通用字符串投影。
 pub enum HirTakeViewKind {
     builtin_sym, -- .sym'builtin（仅 6 内置包绑定层）
     take_reach,
@@ -110,6 +110,7 @@ pub enum HirTakeViewKind {
     type_of,              -- x'type
     multi_deref,          -- p'multi_deref
     dst_deref,            -- p'dst_deref
+    take_drop_outcomes,   -- value'drop_outcomes
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for HirTakeViewKind;
@@ -321,6 +322,11 @@ pub struct HirOwnerRecord {
     pub visibility: Visibility,
     pub modifiers: FnModifiers,
     pub named_impl_or_derive: ?SymId,
+
+    -- A mounted implementation keeps its original lexical module. Only
+    -- the coherence check sees its containing type and allowed scopes.
+    pub mount_parent: ?DeclId,
+    pub mount_scopes: ExtraSlice,
     pub is_transparent_body: bool,
     pub header_hash: Digest128,
     pub body_hash: Digest128,
@@ -356,6 +362,12 @@ where
     pub file: FileId,
     pub module: ModuleId,
     root: ?HirNodeId,
+
+    -- Source snapshots need not outlive HIR. Keep byte offsets in a
+    -- cold column for line-sensitive call metadata, including CRLF.
+    source_name: ?SymId = null,
+    generated_at: ?Tuple<SymId, u32> = null,
+    line_starts: Vec<u32, .A = A, .allocator = allocator>,
 
     -- Candidate spellings are cold metadata for unresolved references.
     -- They never participate in result identity or declaration hashes.
@@ -395,6 +407,7 @@ where
             file: file,
             module: module,
             root: null,
+            line_starts: Vec<u32, .A = A, .allocator = alloc>.new(),
             spellings: Vec<Tuple<ModuleId, SymId>, .A = A, .allocator = alloc>.new(),
             unresolved: Vec<Tuple<HirNodeId, ModuleId>, .A = A, .allocator = alloc>.new(),
             origins: Vec<Tuple<usize, u32>, .A = A, .allocator = alloc>.new(),
@@ -431,6 +444,22 @@ where
         pool.lookup(candidates[index].*)
     }
 
+    pub fn source_position(*self, offset: u32) -> ?Tuple<SymId, u32> {
+        let name? = self.source_name.* else { return self.generated_at.*; }
+        var low = 0usize;
+        var high = self.line_starts.len();
+        while low < high {
+            let mid = low + (high - low) / 2usize;
+            if self.line_starts[mid].* <= offset {
+                low = mid + 1usize;
+            } else {
+                high = mid;
+            }
+        }
+        return null while low == 0usize;
+        (name, low.as(u32))
+    }
+
     pub fn diag_span(*self, id: HirNodeId) -> ?DiagSpan {
         let rel = self.node(id)?.span;
         var lo = 0usize;
@@ -454,6 +483,14 @@ where
         }
         let (start, length) = rel.to_file_range(origin)?;
         DiagSpan.new(self.file.*, start, length)
+    }
+
+    pub fn allows_mount(*self, owner: HirOwnerRecord, defining: ModuleId) -> bool {
+        let scopes = owner.mount_scopes;
+        for i in scopes.start_usize()..scopes.end_usize() {
+            return true while self.extra.get(i) == defining.raw_u32();
+        }
+        false
     }
 
     pub fn owner_count(*self) -> usize = self.owners.len();
@@ -528,6 +565,7 @@ impl HirTakeViewKind {
             .take_reach => 13u8,
             .take_call_outcomes => 14u8,
             .take_call_view => 15u8,
+            .take_drop_outcomes => 16u8,
         }
     }
 }

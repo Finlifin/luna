@@ -236,6 +236,69 @@ python3 -B compiler-neo/tests/ariadne_parity.py --cache target/release
 
 ## Wave 7 自举实测
 
+### 完整 sysroot 复测（`667cd02f4`）
+
+在 Linux x86-64 上用 Stage-0 的默认构建配置和 `-j 12` 生成 Stage-1。
+Stage-0 格式检查通过，冷缓存工作区检查 17/17 包通过，复用构建缓存的工作区测试
+17/17 包通过，1,482 项通过，0 失败，0 过滤，耗时 137.20 秒。
+Stage-1 使用下方[真自举复现](#真自举复现)的 `hello_std.fl`，以 `-j 20` 检查完整六包。
+两套源码分别从空缓存开始。耗时为单次命令墙钟秒数，峰值为子进程最大常驻集。
+
+| Stage-1 检查输入 | 退出码 | 秒 | 峰值 RSS（KiB） | 诊断 |
+| --- | ---: | ---: | ---: | --- |
+| 仓库原样的 `library` | 1 | 44.361 | 139,724 | E7308 × 19、E7306 × 1、E7302 × 2 |
+| 应用四份库补丁的隔离副本 | 0 | 81.516 | 144,824 | 0 错误、0 警告 |
+| 同一副本复用上一行缓存 | 0 | 0.881 | 23,244 | 0 错误、0 警告 |
+
+**M1 尚未通过。** 隔离副本用于确认迁移范围。Stage-0 仍在
+[错误结果原位借用](../issues/0419-borrow-error-result/README.md)、
+[析构效果投影](../issues/0422-drop-outcomes/README.md) 和
+[空携带视图分离](../issues/0423-empty-carried-record/README.md)
+的最小复现中分别报 E2236、E5001 和 E7307。四份补丁仅应用于独立源码副本，
+保留原有 `Vec.push_raw` 实现。可以从仓库根目录复现这一对照。
+
+```sh
+study=$(mktemp -d /tmp/luna-sysroot.XXXXXXXX) || exit 1
+cp -R library "$study/" || exit 1
+printf '%s\n' 'use std.prelude.*;' 'pub fn main() -> u32 { 42u32 }' >"$study/hello_std.fl"
+for change in issues/0419-borrow-error-result/library.patch \
+              issues/0422-drop-outcomes/library.patch \
+              issues/0423-empty-carried-record/vec-contract.patch \
+              issues/0423-empty-carried-record/deque-contract.patch
+do
+    patch -d "$study" -p1 --fuzz=0 --no-backup-if-mismatch <"$change" || exit 1
+done
+for root in library "$study/library" "$study/library"
+do
+    cache="$study/migrated"
+    if [ "$root" = library ]; then cache="$study/original"; fi
+    /tmp/luna-stage1 check "$study/hello_std.fl" --sysroot "$root" --cache-dir "$cache" \
+        -j 20 --max-diagnostics 500 --format json || [ "$root" = library ] || exit 1
+done
+```
+
+用相同的四份库补丁和仓库原样的 `packages`、`ecosystem` 继续定位 M2。
+Stage-1 对每个包单独运行 `test`，使用独立空缓存、`-j 16` 和最多 500 条诊断。
+六包均在进入用例前失败，诊断未截断。下表仅用于定位后续阻塞。
+
+| 包 | 秒 | 峰值 RSS（KiB） | 错误数 |
+| --- | ---: | ---: | ---: |
+| `index_vec` | 44.366 | 149,656 | 4 |
+| `hash_kit` | 47.878 | 161,648 | 1 |
+| `source_map` | 45.410 | 148,712 | 6 |
+| `soa_kit` | 45.090 | 150,736 | 51 |
+| `diagnostic` | 45.996 | 152,704 | 13 |
+| `llvm_kit` | 55.604 | 154,812 | 33 |
+
+| 产物 | SHA-256 |
+| --- | --- |
+| Stage-0 | `592c07fe84a0375f5ee5fd3b733552c19fae6ecd270607cebdb8742a76a44df9` |
+| Stage-1（47,260,272 字节） | `f06766bfa1533f08b875e65b63c84325bee2f5cfa9a0993b62da9c1bfd908f62` |
+
+本次没有生成 Stage-2 或 Stage-3，尚无固定点哈希。
+
+### 历史基线（`0345d19a9`）
+
 在 Linux x86-64 的 `dev` 提交 `0345d19a9` 上使用完整六包 `library`。
 Stage-0 能构建 Stage-1。Stage-1 检查 sysroot 时失败，未生成 Stage-2。
 各次工作区检查和测试使用独立空缓存。构建 Stage-2 复用 Stage-1 检查使用的缓存。

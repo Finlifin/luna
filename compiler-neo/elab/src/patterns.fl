@@ -3,6 +3,7 @@ use literals.{character, int_info, integer}
 use luna_base.{DeclId, SymId}
 use luna_body_ir.{
     BodyOperand,
+    ErrorPatternDomains,
     ExprId,
     LocalIdx,
     MatchArm,
@@ -20,6 +21,30 @@ use luna_pool.{RawTermTag, TermId, TypeRef}
 use luna_resolution.{normalize_assoc_type, observe_pattern_view}
 use std.prelude.*;
 use unit_elab.ElabErr;
+
+-- Closed domains belong to one matrix construction, never to the
+-- frozen body. Variant views share a declaration. Error rows belong to
+-- the precise occurrence because adjacent projections can disagree.
+struct PatternDomains {
+    variants: Vec<VariantDomain> = Vec<VariantDomain>.new(),
+    errors: ErrorRows = ErrorRows {},
+}
+
+struct ErrorRows {
+    ids: Vec<PatId> = Vec<PatId>.new(),
+    counts: Vec<u32> = Vec<u32>.new(),
+}
+
+impl ErrorRows {
+    fn push(*self, pattern: PatId, count: u32) {
+        self.ids.push(pattern);
+        self.counts.push(count);
+    }
+
+    fn view(*self) -> &self ErrorPatternDomains {
+        ErrorPatternDomains { patterns: self.ids.as_slice(), tag_counts: self.counts.as_slice() }
+    }
+}
 
 -- The first alternative owns the locals. Later alternatives rebind
 -- those slots in their own lexical order and must use each exactly once.
@@ -59,7 +84,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         *self,
         n: HirNode,
         subject: TypeRef,
-        domains: *Vec<VariantDomain>,
+        domains: *PatternDomains,
         selected: ?expr_errors.ErrorCase,
     ) -> !ElabErr PatId {
         let u = self.unit.*;
@@ -198,7 +223,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     fn variant_domain(
         *self,
         subject: TypeRef,
-        domains: *Vec<VariantDomain>,
+        domains: *PatternDomains,
     ) -> !ElabErr Tuple<TypeRef, ?WitnessIdx, bool> {
         if self.nominal(subject.core) is decl? do {
             if self.input.*.for_decl(decl) is source? do {
@@ -209,8 +234,8 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
 
         let u = self.unit.*;
-        for i in 0usize..domains.len() {
-            let d = domains.get(i).unwrap();
+        for i in 0usize..domains.variants.len() {
+            let d = domains.variants.get(i).unwrap();
             let slot? = d.witness else { continue; }
             let w = u.body.body.witness_of(slot).unwrap();
 
@@ -243,7 +268,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         n: HirNode,
         kind: HirPatTag,
         subject: TypeRef,
-        domains: *Vec<VariantDomain>,
+        domains: *PatternDomains,
     ) -> !ElabErr PatId {
         let head = if kind == .symbol { n } else { self.node(self.child(n, 0usize)!) }
         let name? = head.name else { return error ElabErr.InvalidPattern; }
@@ -259,15 +284,17 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
 
         var found = false;
-        for i in 0usize..domains.len() {
-            let domain = domains.get(i).unwrap();
+        for i in 0usize..domains.variants.len() {
+            let domain = domains.variants.get(i).unwrap();
             continue while domain.decl != decl;
             return error ElabErr.InvalidPattern while domain.witness != witness;
             found = true;
         }
 
         if not found {
-            domains.push(VariantDomain { decl: decl, tag_count: count, witness: witness, stable: stable });
+            domains
+                .variants
+                .push(VariantDomain { decl: decl, tag_count: count, witness: witness, stable: stable });
         }
 
         let named = kind == .app_struct;
@@ -316,12 +343,34 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
     }
 
+    fn result_pattern(
+        *self,
+        n: HirNode,
+        row: TermId,
+        inner: PatId,
+        label: u32,
+        domains: *PatternDomains,
+    ) -> PatId {
+        let id =
+            self
+                .unit
+                .*
+                .body
+                .push_pattern(RawPatOp.error_result, pack2(inner.raw_u32(), label), .span = n.span);
+
+        -- [success type, label count, labels...] has one more word
+        -- than the number of alternatives including success.
+        let count = fc.pool.extra_slice(row).len - 1u32;
+        domains.errors.push(id, count);
+        id
+    }
+
     fn error_pattern(
         *self,
         n: HirNode,
         input_type: TypeRef,
         success: bool,
-        domains: *Vec<VariantDomain>,
+        domains: *PatternDomains,
     ) -> !ElabErr PatId {
         let borrowed = self.pointee(input_type);
         return error self
@@ -336,11 +385,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let value = if borrowed.is_some() { self.pointer_to(payload) } else { payload }
             let inner = self.pattern(child, value, domains)!;
 
-            return self
-                .unit
-                .*
-                .body
-                .push_pattern(RawPatOp.error_result, pack2(inner.raw_u32(), u32.MAX), .span = n.span);
+            return self.result_pattern(n, subject.core, inner, u32.MAX, domains);
         }
 
         let outer = self.alternatives.*;
@@ -366,18 +411,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 return error ElabErr.InvalidPattern while slots.len() - end != end - start;
                 slots.truncate(end);
             }
-            alternatives
-                .push(
-                    self
-                        .unit
-                        .*
-                        .body
-                        .push_pattern(
-                            RawPatOp.error_result,
-                            pack2(inner.raw_u32(), label.raw_u32()),
-                            .span = n.span,
-                        ),
-                );
+            alternatives.push(self.result_pattern(n, subject.core, inner, label.raw_u32(), domains));
         }
 
         return error ElabErr.InvalidPattern while alternatives.is_empty();
@@ -387,12 +421,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
     }
 
-    fn tuple_pattern(
-        *self,
-        node: HirNode,
-        subject: TypeRef,
-        domains: *Vec<VariantDomain>,
-    ) -> !ElabErr PatId {
+    fn tuple_pattern(*self, node: HirNode, subject: TypeRef, domains: *PatternDomains) -> !ElabErr PatId {
         let shape = self.shape(subject)!;
         return error ElabErr.InvalidPattern while shape.element.is_some()
             or shape.len != node.children.len_usize();
@@ -408,7 +437,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
     -- Resolve bindings in source order, then arrange the projected children
     -- by physical field ordinal. A field name is never a layout index.
-    fn head_pattern(*self, n: HirNode, subject: TypeRef, domains: *Vec<VariantDomain>) -> !ElabErr PatId {
+    fn head_pattern(*self, n: HirNode, subject: TypeRef, domains: *PatternDomains) -> !ElabErr PatId {
         return error ElabErr.InvalidPattern while subject.core != TermId.ty_type
             or self.phase() != .comptime_phase;
         let head = self.child(n, 0usize)!;
@@ -448,7 +477,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         node: HirNode,
         subject: TypeRef,
         named: bool,
-        domains: *Vec<VariantDomain>,
+        domains: *PatternDomains,
     ) -> !ElabErr PatId {
         let decl = self.nominal(subject.core);
         if named {
@@ -667,7 +696,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let mark = self.unit.*.slots.len();
         let alternatives = self.alternatives.*;
         self.alternatives.* = null;
-        var domains = Vec<VariantDomain>.new();
+        var domains = PatternDomains {}
         let probe = self.pattern(self.child(n, 0usize)!, t, domains.ref);
         self.alternatives.* = alternatives;
         self.unit.*.slots.truncate(mark);
@@ -677,7 +706,17 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let yes = self.emit(n, RawOp.lit_bool, 0u64, boolean);
         let no = self.emit(n, RawOp.lit_bool, 1u64, boolean);
         let arms = [MatchArm { pattern: probe, body: yes }, MatchArm { pattern: wild, body: no }];
-        let condition = self.finish_match(n, value, arms.as_slice(), domains.as_slice(), boolean, false)!;
+        let condition =
+            self
+                .finish_match(
+                    n,
+                    value,
+                    arms.as_slice(),
+                    domains.variants.as_slice(),
+                    boolean,
+                    false,
+                    .error_domains = domains.errors.view(),
+                )!;
         self
             .unit
             .*
@@ -689,7 +728,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         *self,
         id: HirNodeId,
         subject: TypeRef,
-        domains: *Vec<VariantDomain>,
+        domains: *PatternDomains,
         .selected: ?expr_errors.ErrorCase = null,
     ) -> !ElabErr PatId {
         self.unit.*.budgets.spend(1u64)!;
@@ -839,7 +878,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         value: ExprId,
         otherwise: ?ExprId,
     ) -> !ElabErr ExprId {
-        var domains = Vec<VariantDomain>.new();
+        var domains = PatternDomains {}
         let p = self.pattern(pattern, self.value_type(value), domains.ref)!;
         let items = [BodyOperand.expr(value), BodyOperand.absent, BodyOperand.word(encoded(otherwise))];
         self
@@ -1006,9 +1045,11 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         domains: Slice<VariantDomain>,
         out: TypeRef,
         warn: bool,
+        .contract_shape: ?TypeRef = null,
+        .error_domains: ErrorPatternDomains = ErrorPatternDomains {},
     ) -> !ElabErr ExprId {
         let actual = self.value_type(value);
-        let shape = self.pointee(actual).unwrap_or(actual);
+        let shape = contract_shape.unwrap_or(self.pointee(actual).unwrap_or(actual));
         let t = self.value_operand(shape).ok_or(ElabErr.InvalidType)!;
         var errors = Vec<TermId>.new();
         if fc.pool.tag_of(t.core) == RawTermTag.error_qualified {
@@ -1021,7 +1062,13 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             .unit
             .*
             .body
-            .compile_match(actual, arms, .domains = domains, .errors = errors.as_slice())! {
+            .compile_match(
+                actual,
+                arms,
+                .domains = domains,
+                .errors = errors.as_slice(),
+                .error_domains = error_domains,
+            )! {
             _ => return error ElabErr.InvalidPattern,
         }
 
@@ -1076,14 +1123,16 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
     -- Pattern selection observes a delivered value. Route any
     -- computation once, before evaluating a candidate or its guard.
-    fn pattern_if(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+    fn pattern_if(*self, n: HirNode, want: ?TypeRef, .exit: ?LocalIdx = null) -> !ElabErr ExprId {
         let value = self.check(self.child(n, 0usize)!, null, .deliver_value = true)!;
         let mark = self.unit.*.slots.len();
-        var domains = Vec<VariantDomain>.new();
+        var domains = PatternDomains {}
         let p = self.pattern(self.child(n, 1usize)!, self.value_type(value), domains.ref)!;
         let yes = self.check(self.child(n, 2usize)!, want)!;
         self.unit.*.slots.truncate(mark);
-        let no = if n.children.len == 4u32 {
+        let no = if exit is label? do {
+            self.emit(n, RawOp.break_op, label.raw_u32().as(u64), ty(TermId.ty_noreturn))
+        } else if n.children.len == 4u32 {
             self.check(self.child(n, 3usize)!, want)!
         } else {
             self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void))
@@ -1091,7 +1140,89 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let out = self.joined(yes, no)!;
         let wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
         let arms = [MatchArm { pattern: p, body: yes }, MatchArm { pattern: wild, body: no }];
-        self.finish_match(n, value, arms.as_slice(), domains.as_slice(), out, false)
+        self
+            .finish_match(
+                n,
+                value,
+                arms.as_slice(),
+                domains.variants.as_slice(),
+                out,
+                false,
+                .error_domains = domains.errors.view(),
+            )
+    }
+
+    -- A trait contract may destructure Self before its representation is
+    -- known. A projected invocation constrains the payload by the callable
+    -- parameter domain. Implementations must satisfy this constraint when
+    -- the receiver is substituted (Binder.check_applied_views).
+    fn payload_domain(*self, id: HirNodeId, name: SymId, depth: u32) -> !ElabErr ?TermId {
+        return error ElabErr.BudgetExhausted while depth >= 128u32;
+        let row = self.node(id);
+        if row.view is view? do {
+            if view.kind matches .take_call_outcomes or .take_call_view {
+                let call = self.node(self.child(row, 0usize)!);
+                let head = self.node(self.child(call, 0usize)!);
+                let key = head.name.ok_or(ElabErr.InvalidCall)!;
+                let slot = self.local(key).ok_or(ElabErr.InvalidCall)!;
+                let ty = self.unit.*.body.body.locals_slice()[slot.index()].ty.*;
+                let sig = self.callable(ty.core).ok_or(ElabErr.InvalidCall)!;
+                for i in 1usize..call.children.len_usize() {
+                    let actual = self.child(call, i)!;
+                    continue while self.node(actual).name != name
+                        or not (self.kind(actual) matches .resolved_local or .path);
+                    let formal = self.signature_term(sig, 1usize + i)!;
+                    return self.open_slot(formal, 0u32, .consume = true)!;
+                }
+                return null;
+            }
+        }
+        for i in 0usize..row.children.len_usize() {
+            let child = self.child(row, i)!;
+            if (self.payload_domain(child, name, depth + 1u32)!) is domain? do {
+                return domain;
+            }
+        }
+        null
+    }
+
+    -- The symbolic shape is local to pattern checking. Keep the original
+    -- Self operand and formal slot in the frozen graph for relocation.
+    fn receiver_shape(*self, n: HirNode, base: TermId) -> !ElabErr ?TypeRef {
+        let hir = self.input.*.hir;
+        let first = self.node(self.child(n, 1usize)!);
+        let .pattern(p) = self.node(self.child(first, 0usize)!).element else { return null; }
+        let kind = hir.pat_tag(p).unwrap();
+        return null while not (kind matches .opt_some or .opt_null or .err_ok or .err_err);
+        let optional = kind matches .opt_some or .opt_null;
+        var values = [TermId.val_int_0, TermId.val_int_1];
+        for i in 0usize..2usize {
+            let args = [base.raw_u32(), values[i].*.raw_u32(), TermId.val_int_0.raw_u32()];
+            values[i].* = fc.pool.intern(RawTermTag.variant_field_type, 0u32, args.as_slice());
+        }
+        for i in 1usize..n.children.len_usize() {
+            let arm = self.node(self.child(n, i)!);
+            let pat = self.node(self.child(arm, 0usize)!);
+            let .pattern(q) = pat.element else { return error ElabErr.InvalidPattern; }
+            let index = hir.pat_tag(q).unwrap() match {
+                .opt_null if optional => continue,
+                .opt_some if optional => 1usize,
+                .err_ok if not optional => 0usize,
+                .err_err if not optional => 1usize,
+                _ => return error ElabErr.InvalidPattern,
+            }
+            let binding = self.node(self.child(pat, 0usize)!);
+            let key? = binding.name else { continue; }
+            let body = self.child(arm, 1usize)!;
+            if (self.payload_domain(body, key, 0u32)!) is domain? do {
+                values[index].* = domain;
+            }
+        }
+        if optional {
+            return ty(fc.pool.alloc_term(RawTermTag.optional, values[1usize].*.raw_u32()));
+        }
+        let errors = [values[1usize].*];
+        ty(fc.pool.error_result(values[0usize].*, errors.as_slice()))
     }
 
     fn match_node(*self, n: HirNode, tag: HirExprTag, want: ?TypeRef) -> !ElabErr ExprId {
@@ -1123,13 +1254,24 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         value: ExprId,
         observing: bool,
     ) -> !ElabErr ExprId {
-        let subject = self.value_type(value);
+        var subject = self.value_type(value);
+        var contract_shape: ?TypeRef = null;
+        let effect_bound = self.checking_contract.* and want == ty(TermId.ty_memory_effect);
+        if
+            effect_bound
+                and tag == .match_expr
+                and fc.pool.tag_of(subject.core) == .rigid_type
+                and self.kind(self.child(n, 0usize)!) == .self_value
+        {
+            contract_shape = self.receiver_shape(n, subject.core)!;
+            subject = contract_shape.unwrap_or(subject);
+        }
         let shape = self.value_operand(subject).ok_or(ElabErr.InvalidType)!;
         return error ElabErr.TypeMismatch while tag == .opt_handle
             and fc.pool.tag_of(shape.core) != RawTermTag.optional;
         let mark = self.unit.*.slots.len();
         var arms = Vec<MatchArm>.new();
-        var domains = Vec<VariantDomain>.new();
+        var domains = PatternDomains {}
 
         if tag == .matches_expr {
             let p = self.pattern(self.child(n, 1usize)!, subject, domains.ref)!;
@@ -1142,7 +1284,15 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             arms.push(MatchArm { pattern: wild, body: no });
 
             return self
-                .finish_match(n, value, arms.as_slice(), domains.as_slice(), ty(TermId.ty_bool), false);
+                .finish_match(
+                    n,
+                    value,
+                    arms.as_slice(),
+                    domains.variants.as_slice(),
+                    ty(TermId.ty_bool),
+                    false,
+                    .error_domains = domains.errors.view(),
+                );
         }
 
         var result = want;
@@ -1154,7 +1304,12 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             let checked = self.pattern(pattern_id, subject, domains.ref);
             self.observing_pattern.* = previous;
             let p = checked!;
-            let body = self.check(self.child(arm, 1usize)!, result)!;
+            let value_id = self.child(arm, 1usize)!;
+            let body = if effect_bound {
+                infra_contracts.effect_word(self, value_id, 0u32)!
+            } else {
+                self.check(value_id, result)!
+            }
             let t = self.value_type(body);
 
             if result.is_none() and t.core != TermId.ty_noreturn {
@@ -1170,9 +1325,11 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 n,
                 value,
                 arms.as_slice(),
-                domains.as_slice(),
+                domains.variants.as_slice(),
                 result.unwrap_or(ty(TermId.ty_noreturn)),
                 true,
+                .contract_shape = contract_shape,
+                .error_domains = domains.errors.view(),
             )
     }
 }
@@ -1436,4 +1593,77 @@ test observing_a_match_for_a_view_does_not_grant_payload_ownership {
         std.panic.assert(result matches error ElabErr.InvalidExpression);
         std.panic.assert_eq(code, luna_base.diag_codes.E2225.number);
     }
+}
+
+test borrowed_native_sums_expose_payload_pointers_without_moving_values {
+    var code = 0u16;
+    let definitions = "enum ReadErr { Missing, } struct Payload { value:u32, } ";
+    let borrow =
+        [
+            "fn ok(p:*(!ReadErr Payload)) -> &p ?*Payload { p match { v! => v, error _ => null, } }",
+            "fn err(p:*(!ReadErr Payload)) -> &p ?*ReadErr { p match { _! => null, error e => e, } }",
+            "fn some(p:*?Payload) -> &p ?*Payload { p match { v? => v, null => null, } }",
+        ];
+    for i in 0usize..borrow.as_slice().len() {
+        let text = std.fmt.format("{}{}", definitions, borrow[i].*);
+        let body = expr_tests.program(text.as_str(), code.ref).unwrap();
+        std.panic.assert(expr_tests.contains(body.ref, RawOp.match_op));
+        std.panic.assert(not expr_tests.contains(body.ref, RawOp.read_ptr));
+    }
+    let take =
+        [
+            "fn take(p:*(!ReadErr Payload)) -> Payload { "
+            "p match { v! => v.*, error _ => Payload { value:0u32 }, } }",
+            "fn take(p:*?Payload) -> Payload { p match { v? => v.*, null => Payload { value:0u32 }, } }",
+        ];
+    for i in 0usize..take.as_slice().len() {
+        let text = std.fmt.format("{}{}", definitions, take[i].*);
+        std.panic.assert(expr_tests.program(text.as_str(), code.ref) matches error _);
+        std.panic.assert_eq(code, luna_base.diag_codes.E2225.number);
+    }
+}
+
+test nested_result_coverage_uses_the_domain_of_each_projection {
+    var code = 0u16;
+    let borrowed =
+        expr_tests
+            .program(
+                "enum MissingErr { Missing, } fn run(x: *?(!MissingErr i32)) -> i32 { "
+                "x match { v!? => v.*, (error _)? => 1, null => 2, } }",
+                code.ref,
+            )
+            .unwrap();
+    let plan = borrowed.match_plans_slice()[0usize].*;
+    std.panic.assert(plan.is_exhaustive and borrowed.validate_plan(plan));
+
+    let complete =
+        expr_tests
+            .program(
+                "enum OuterErr { First, } enum InnerErr { First, } "
+                "fn run(x: !OuterErr ?(!InnerErr i32)) -> i32 { x match { v!?! => v, "
+                "(error InnerErr.First)?! => 1, null! => 2, error OuterErr.First => 3, } }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(complete.match_plans_slice()[0usize].is_exhaustive.*);
+
+    let missing =
+        expr_tests
+            .program(
+                "enum OuterErr { First, } enum InnerErr { First, } "
+                "fn run(x: !OuterErr ?(!InnerErr i32)) -> i32 { x match { v!?! => v, "
+                "null! => 2, error OuterErr.First => 3, } }",
+                code.ref,
+            );
+    std.panic.assert(missing matches error ElabErr.NotExhaustive);
+
+    let foreign =
+        expr_tests
+            .program(
+                "enum OuterErr { First, } enum InnerErr { First, } "
+                "fn run(x: !OuterErr ?(!InnerErr i32)) -> i32 { x match { v!?! => v, "
+                "(error OuterErr.First)?! => 1, null! => 2, error OuterErr.First => 3, } }",
+                code.ref,
+            );
+    std.panic.assert(foreign matches error ElabErr.InvalidPattern);
 }

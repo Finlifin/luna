@@ -23,7 +23,8 @@ fn operation(fc: *Fcu<>, symbol: str, t: TermId) -> !ElabErr RawOp {
                 or t == TermId.ty_bool
                 or t == TermId.ty_char
                 or t == TermId.ty_str
-                or t == TermId.ty_symbol => RawOp.scalar_eq,
+                or t == TermId.ty_symbol
+                or fc.pool.tag_of(t) == RawTermTag.pointer => RawOp.scalar_eq,
         "==" or "!=" if t == TermId.ty_type => RawOp.type_equal,
         "<" if numeric or t == TermId.ty_char => if integral { RawOp.int_lt } else { RawOp.scalar_lt },
         ">" if numeric or t == TermId.ty_char => if integral { RawOp.int_gt } else { RawOp.scalar_gt },
@@ -125,7 +126,10 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     -- equality. Only the non-literal operand is evaluated.
     fn compare_null(*self, n: HirNode, id: HirNodeId, equal: bool) -> !ElabErr ExprId {
         let source = self.check(id, null)!;
-        let t = self.value_type(source);
+
+        -- Observe the tag through reachability but keep the original scrutinee
+        -- and its provenance on the match plan.
+        let t = self.value_operand(self.value_type(source)).ok_or(ElabErr.InvalidType)!;
         return error ElabErr.TypeMismatch while fc.pool.tag_of(t.core) != RawTermTag.optional;
         let out = ty(TermId.ty_bool);
         let none = self.unit.*.body.push_pattern(RawPatOp.optional_absent, 0u64, .span = n.span);
@@ -237,6 +241,11 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
 
         if (symbol matches "==" or "!=") and t == self.value_type(b) {
+            -- Pointer identity observes the two representations, never the
+            -- pointees. The full TypeRef check above includes runtime origins.
+            if fc.pool.tag_of(t.core) == RawTermTag.pointer {
+                return error self.pointer_at_comptime() while self.phase() == .comptime_phase;
+            }
             if self.compare_tags(n, a, b, symbol == "==")! is result? do {
                 return result;
             }
@@ -701,6 +710,23 @@ test negative_literals_use_the_other_operand_without_erasing_suffixes {
     std.panic.assert(mismatch matches error _);
 }
 
+test runtime_pointer_equality_observes_addresses_without_reading_the_pointee {
+    var code = 0u16;
+    let same = "struct Item { x:u32, } fn same(a:*Item,b:*Item)->bool { a == b }";
+    let eq = expr_tests.program(same, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(eq.ref, RawOp.scalar_eq));
+    std.panic.assert(not expr_tests.contains(eq.ref, RawOp.read_ptr));
+    let generic = "fn apart(a:*T,b:*T)->bool where T { a != b }";
+    let ne = expr_tests.program(generic, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(ne.ref, RawOp.scalar_eq));
+    std.panic.assert(expr_tests.contains(ne.ref, RawOp.not_op));
+
+    let mixed = "fn bad(a:*u32,b:*i32)->bool { a == b }";
+    std.panic.assert(expr_tests.program(mixed, code.ref) matches error ElabErr.TypeMismatch);
+    let order = "fn bad(a:*u32,b:*u32)->bool { a < b }";
+    std.panic.assert(expr_tests.program(order, code.ref) matches error ElabErr.TypeMismatch);
+}
+
 test equality_on_unit_variants_compares_values_and_preserves_user_evidence {
     var code = 0u16;
     let plain = "enum State { idle, busy, done, } comptime fn same(a:State,b:State) -> bool { a == b }";
@@ -759,6 +785,35 @@ test equality_to_null_needs_only_the_optional_tag {
             expr_tests.program("fn bad(x:?u32,y:?u32) -> bool { x == y }", code.ref)
                 matches error ElabErr.TypeMismatch,
         );
+}
+
+test null_comparison_observes_the_optional_tag_through_reachability {
+    var code = 0u16;
+    let forward =
+        expr_tests
+            .program("fn read(p:str) -> &p ?str { p } fn run(p:str) -> bool { read(p) == null }", code.ref)
+            .unwrap();
+    std.panic.assert(expr_tests.contains(forward.ref, RawOp.match_op));
+    let ops = forward.ops_slice();
+    var calls = 0usize;
+    for i in 0usize..ops.len() {
+        if ops[i].* == RawOp.call_simple {
+            calls += 1usize;
+        }
+    }
+    std.panic.assert_eq(calls, 1usize);
+
+    let reversed =
+        expr_tests
+            .program(
+                "fn borrow(p:*u8) -> &p ?*u8 { p } fn run(p:*u8) -> bool { null != borrow(p) }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(reversed.ref, RawOp.match_op));
+
+    let invalid = "fn borrow(p:*u8) -> &p *u8 { p } fn run(p:*u8) -> bool { borrow(p) == null }";
+    std.panic.assert(expr_tests.program(invalid, code.ref) matches error ElabErr.TypeMismatch);
 }
 
 test scalar_operators_use_local_equality_without_converting_other_operands {

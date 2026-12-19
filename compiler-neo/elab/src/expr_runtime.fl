@@ -125,6 +125,31 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         fc.pool.try_instantiate(TypeRef.with_env(core, env), Slice<TypeRef>.empty()).unwrap()
     }
 
+    -- The method binder owns local clause arguments. Specialize only its
+    -- enclosing interface or impl here, using the same selected inputs as
+    -- the signature and requires clauses, before inferring method metas.
+    fn carrier_domain(
+        *self,
+        decl: DeclId,
+        input: UnitInput,
+        id: HirNodeId,
+        previous: Slice<RuntimeAtom>,
+        invocation: ?expr_methods.Invocation,
+    ) -> !ElabErr TypeRef {
+        var binder = sigs.Binder.open(fc, input, decl)!;
+        let core = binder.ref.resolve(id)!;
+        let domain = TypeRef.with_env(core, fc.pool.intern_env(previous));
+        let invoke? = invocation else { return domain; }
+        let receiver? = invoke.subject else { return domain; }
+        let parent? = binder.ref.parent() else { return domain; }
+        let inputs = requirements.parent_arguments(binder.ref, self.unit.*.body.body, invoke)!;
+        let level = binder.ref.has_method_frame().select(1u32, 0u32);
+        fc
+            .pool
+            .try_instantiate(domain, inputs.as_slice(), .receiver = (parent, receiver), .under = level)
+            .unwrap()
+    }
+
     fn runtime_identity(
         *self,
         decl: DeclId,
@@ -133,11 +158,13 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         source: HirNodeId,
         defaulted: bool,
         previous: Slice<RuntimeAtom>,
+        invocation: ?expr_methods.Invocation,
     ) -> !ElabErr RuntimeAtom {
         let hole = previous.len().as(u16);
         let input = clauses.input.*;
         let id = input.hir.child(param, 0usize).ok_or(ElabErr.InvalidType)!;
-        let formal = sigs.resolve_type(fc, input, decl, id)!;
+        let domain = self.carrier_domain(decl, input, id, previous, invocation)!;
+        let formal = domain.core;
         let lifted = fc.pool.tag_of(formal) == RawTermTag.lift_op;
         let inner = if lifted { TermId.from_raw(fc.pool.data_of(formal)).unwrap() } else { formal }
 
@@ -151,7 +178,11 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 n
             }
 
-            if owner.name is key? do {
+            -- For Owner.item.ref, item names a member of Owner. A local
+            -- named item is unrelated to the receiver of this address.
+            let selected = form == .refer and self.kind(self.child(n, 0usize)!) == .projection;
+            let local_name: ?SymId = if selected { null } else { owner.name }
+            if local_name is key? do {
                 if self.local(key) is local? do {
                     let info = self.unit.*.body.body.locals_slice()[local.index()].*;
                     return error ElabErr.InvalidCall while info.is_comptime
@@ -200,7 +231,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                     }
                     let actual = self.value_type(value);
                     if not any_carrier {
-                        self.check_carrier(inner, actual, clauses, previous)!;
+                        self.check_carrier(inner, actual, clauses, domain.env)!;
                     }
 
                     let _ = self
@@ -233,7 +264,7 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             let value = self.check(source, null)!;
             let actual = self.value_type(value);
             if not any_carrier {
-                self.check_carrier(inner, actual, clauses, previous)!;
+                self.check_carrier(inner, actual, clauses, domain.env)!;
             }
             clauses.values.push(value);
             return RuntimeAtom.inherited(level, index);
@@ -243,20 +274,23 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let global = GlobalRuntimeId.new(fc.pool.data_of(core)).ok_or(ElabErr.InvalidType)!;
         let storage = DeclId.new(global.raw_u32()).ok_or(ElabErr.InvalidType)!;
         if not any_carrier {
-            let base = self.signature(storage)!;
             let scope = if defaulted { input } else { self.input.* }
             let hir = scope.hir;
             let .expr(e) = hir.element(source).unwrap() else { return error ElabErr.InvalidType; }
             let actual = if hir.expr_tag(e) == .refer {
+                let base = self.signature(storage)!;
                 fc.pool.alloc_term(RawTermTag.pointer, base.raw_u32())
+            } else if hir.expr_tag(e) == .projection {
+                let owner = if defaulted { decl } else { self.source_owner() }
+                var binder = sigs.Binder.open(fc, scope, owner)!;
+                self.signature(binder.global_member(source)!)!
             } else {
-                -- A named constant can carry the address of a static.
-                -- Its declared domain survives folding to storage identity.
-                let name = hir.node(source).unwrap().name.unwrap_or(SymId.empty);
-                let declaration = sigs.reference(fc, scope, source, name).unwrap_or(storage);
+                -- Folding a named address retains the identity of its storage,
+                -- but the carrier has the type of the referenced constant.
+                let declaration = sigs.initializer_reference(fc, scope, source).unwrap_or(storage);
                 self.signature(declaration)!
             }
-            self.check_carrier(inner, ty(actual), clauses, previous)!;
+            self.check_carrier(inner, ty(actual), clauses, domain.env)!;
         }
         RuntimeAtom.global(global)
     }
@@ -269,13 +303,13 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         inner: TermId,
         actual: TypeRef,
         clauses: *Clauses,
-        previous: Slice<RuntimeAtom>,
+        env: RuntimeEnvId,
     ) -> !ElabErr void {
         var carrier = actual;
         if fc.pool.tag_of(carrier.core) == RawTermTag.lift_op {
             carrier.core = TermId.from_raw(fc.pool.data_of(carrier.core)).ok_or(ElabErr.InvalidType)!;
         }
-        self.infer_argument(inner, carrier, clauses.metas.as_slice(), fc.pool.intern_env(previous))
+        self.infer_argument(inner, carrier, clauses.metas.as_slice(), env)
     }
 
     fn quote_local(*self, local: LocalIdx, parameter: bool) -> !ElabErr RuntimeAtom {
@@ -483,7 +517,13 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         env
     }
 
-    fn call_parameters(*self, d: DeclId, explicit: ?HirNode, clauses: *Clauses) -> !ElabErr void {
+    fn call_parameters(
+        *self,
+        d: DeclId,
+        explicit: ?HirNode,
+        clauses: *Clauses,
+        .invocation: ?expr_methods.Invocation = null,
+    ) -> !ElabErr void {
         let input? = self.input.*.for_decl(d) else { return; }
         clauses.input.* = input;
         clauses.input.default_owner.* = d;
@@ -562,7 +602,8 @@ impl:runtime Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                         );
                     continue;
                 }
-                let a = self.runtime_identity(d, clauses, id, src, defaulted, atoms.as_slice())!;
+                let a =
+                    self.runtime_identity(d, clauses, id, src, defaulted, atoms.as_slice(), invocation)!;
                 atoms.push(a);
                 continue;
             }
@@ -749,4 +790,91 @@ test implicit_quotes_retain_global_identity_without_delivery {
             )
             .unwrap();
     std.panic.assert(body.deliveries_slice().is_empty());
+}
+
+test quote_carrier_uses_the_selected_constant_signature {
+    let declarations =
+        "const chosen:bool=false; "
+        "struct Origin { const storage:Origin=Origin {} pub const chosen:*Origin=storage.ref; } "
+        "typealias Alias=Origin; ";
+    var code = 0u16;
+    let ok =
+        "fn target() where quote .key:lift *Origin=Alias.chosen {} "
+        "fn run() { target(); target<.key=Origin.chosen>(); }";
+    let body = expr_tests.program(std.fmt.format("{}{}", declarations, ok).as_str(), code.ref).unwrap();
+    std.panic.assert(body.deliveries_slice().is_empty());
+
+    let invalid =
+        "fn target() where quote .key:lift Origin=Origin.chosen {} "
+        "fn run() { target(); }";
+    let rejected = expr_tests.program(std.fmt.format("{}{}", declarations, invalid).as_str(), code.ref);
+    std.panic.assert(rejected matches error ElabErr.TypeMismatch);
+}
+
+test closure_inputs_share_the_global_quote_default_of_the_call {
+    let source =
+        "struct Origin { const storage:Origin=Origin {} pub const chosen:*Origin=storage.ref; } "
+        "struct Slot where .A:Type=Origin, quote .key:lift *A=Origin.chosen {} "
+        "enum ReadErr { Failed, } "
+        "fn invoke(f:%c fn(*Slot<.A=A,.key=key>) -> !ReadErr R) -> R "
+        "where R, c:Type.vars.Closure, .A:Type=Origin, quote .key:lift *A=Origin.chosen; "
+        "fn run() -> i32 { invoke(|p:*Slot| -> !ReadErr i32 { 7i32 }) }";
+    var code = 0u16;
+    let body = expr_tests.program(source, code.ref).unwrap();
+    std.panic.assert(body.deliveries_slice().is_empty());
+}
+
+test projected_addresses_do_not_capture_a_local_with_the_member_name {
+    let src =
+        "const slot:u32=1u32; "
+        "struct Origin { pub const slot:Origin=Origin {} } "
+        "typealias Alias=Origin; "
+        "fn select() where quote .key:lift *Origin=Alias.slot.ref {} "
+        "fn run(slot:u16) { select(); select<.key=Origin.slot.ref>(); }";
+    var code = 0u16;
+    let body = expr_tests.program(src, code.ref).unwrap();
+    std.panic.assert(body.deliveries_slice().is_empty());
+}
+
+test global_member_addresses_preserve_storage_identity {
+    let header =
+        "struct Origin { pub const slot:Origin=Origin {} pub const other:Origin=Origin {} "
+        "pub const handle:*Origin=slot.ref; } "
+        "struct Cell where quote .key:lift *Origin=Origin.slot.ref {} ";
+    let same = "fn run(x:Cell<.key=Origin.handle>) -> Cell { x }";
+    let different = "fn run(x:Cell<.key=Origin.other.ref>) -> Cell { x }";
+    var code = 0u16;
+    let body = expr_tests.program(std.fmt.format("{}{}", header, same).as_str(), code.ref).unwrap();
+    std.panic.assert(body.deliveries_slice().is_empty());
+    let bad = expr_tests.program(std.fmt.format("{}{}", header, different).as_str(), code.ref);
+    std.panic.assert(bad matches error ElabErr.TypeMismatch);
+}
+
+test member_addresses_validate_the_receiver_type_arguments {
+    let header =
+        "struct Origin where T { pub const seed:u32=0u32; } "
+        "fn take() where quote .key:lift *u32=Origin<u32>.seed.ref {} ";
+    let same = "fn run() { take(); }";
+    let extra = "fn run() { take<.key=Origin<u32, u8>.seed.ref>(); }";
+    var code = 0u16;
+    let body = expr_tests.program(std.fmt.format("{}{}", header, same).as_str(), code.ref).unwrap();
+    std.panic.assert(body.deliveries_slice().is_empty());
+    let bad = expr_tests.program(std.fmt.format("{}{}", header, extra).as_str(), code.ref);
+    std.panic.assert(bad matches error ElabErr.InvalidCall);
+}
+
+test method_quote_domain_retains_receiver_inputs_and_runtime_identity {
+    let source =
+        "struct Cell where A, quote p:lift *A { item:u32, } "
+        "impl Cell<A,p> where A, quote p:lift *A { "
+        "fn pin(*self, value:T) -> T where T, quote source:*Cell<A,p> { value } } "
+        "fn run() -> u8 { var owner=0u32; let x=Cell<u32,owner.ref>{item:2u32} ";
+    var code = 0u16;
+    let ok = std.fmt.format("{}{}", source, "x.pin<u8,x.ref>(42u8) }");
+    let _ = expr_tests.program(ok.as_str(), code.ref).unwrap();
+    let other =
+        std
+            .fmt
+            .format("{}{}", source, "var p=0u32; let y=Cell<u32,p.ref>{item:3u32} x.pin<u8,y.ref>(42u8) }");
+    std.panic.assert(expr_tests.program(other.as_str(), code.ref) matches error ElabErr.TypeMismatch);
 }

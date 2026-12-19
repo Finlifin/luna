@@ -161,6 +161,33 @@ fn check_bounds(resources: *ResourceGraph, contract: *Draft, root: ExprId) -> !V
     let required = contract.facts.as_slice();
     for i in 0usize..resources.obligations.len() {
         let obligation = resources.obligations.get(i).unwrap();
+        if obligation.action == .drop_outcomes {
+            return error VerifyErr
+                .TraitContract(
+                    passes.MemoryIssue { id: root, fact: obligation, declaration: resources.requirement.* },
+                ) while not contract.default_bound.* and not obligation.permits(required);
+            continue;
+        }
+        if obligation.action == .call_outcomes {
+            let actual = resources.obligations.as_slice();
+            return error VerifyErr
+                .TraitContract(
+                    passes.MemoryIssue { id: root, fact: obligation, declaration: resources.requirement.* },
+                ) while not contract.default_bound.* and not call_projections.permits(required, actual, i);
+            continue;
+        }
+        if obligation.action == .capability {
+            let need =
+                luna_body_ir
+                    .AccessRequirement
+                    .decode(obligation.target.ordinal)
+                    .ok_or(VerifyErr.CfgMalformed)!;
+            return error VerifyErr
+                .TraitContract(
+                    passes.MemoryIssue { id: root, fact: obligation, declaration: resources.requirement.* },
+                ) while not view_relations.entails(required, obligation.place, need);
+            continue;
+        }
         if obligation.action == .sub_view {
             return error VerifyErr
                 .TraitContract(
@@ -170,15 +197,15 @@ fn check_bounds(resources: *ResourceGraph, contract: *Draft, root: ExprId) -> !V
         }
         continue while obligation.action != .separated;
 
-        let reverse = Fact { action: .separated, place: obligation.target, target: obligation.place }
         return error VerifyErr
             .TraitContract(
                 passes.MemoryIssue { id: root, fact: obligation, declaration: resources.requirement.* },
-            ) while not obligation.permits(required) and not reverse.permits(required);
+            ) while not view_relations.separated(required, obligation.place, obligation.target);
     }
 
     for i in 0usize..resources.facts.len() {
         let access = resources.facts.get(i).unwrap();
+        continue while access.action matches .separated or .sub_view or .capability;
         if access.action == .returned {
             continue while not (access.place.root matches .param or .env_param or .impl_quote);
         } else {

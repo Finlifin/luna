@@ -252,6 +252,10 @@ fn defer_use(
 fn retains(facts: Slice<places.Fact>, .allow_result: bool = false) -> bool {
     for i in 0usize..facts.len() {
         let f = facts[i].*;
+
+        -- An uninstantiated callback may retain an argument independently
+        -- of whether the wrapper itself declares any connect operation.
+        return true while f.action == .call_argument and f.target.root == .param;
         return true while f.place.root == .param
             and (f.action == .connect or (not allow_result and f.action == .returned));
     }
@@ -259,6 +263,10 @@ fn retains(facts: Slice<places.Fact>, .allow_result: bool = false) -> bool {
 }
 
 struct ArgumentProofs {
+    value_paths: Vec<contracts.Binding> = Vec<contracts.Binding>.new(),
+    initializers: HashMap<LocalIdx, ExprId> = HashMap<LocalIdx, ExprId>.new(),
+    closure_ids: Vec<ExprId> = Vec<ExprId>.new(),
+    closure_drafts: Vec<oracle.Draft> = Vec<oracle.Draft>.new(),
     captured: HashMap<ExprId, LocalIdx> = HashMap<ExprId, LocalIdx>.new(),
     result_literals: Vec<ExprId> = Vec<ExprId>.new(),
     result_bindings: Vec<LocalIdx> = Vec<LocalIdx>.new(),
@@ -282,6 +290,78 @@ impl ArgumentProofs {
         self.captured.get(actual)
     }
 
+    -- Follow only immutable value identities established by the local
+    -- dataflow. No closure evidence is shared across sibling regions.
+    fn initializer(*self, body: *BodyIr<>, value: ExprId) -> ExprId {
+        var current = value;
+        for _ in 0usize..body.expr_count() {
+            let local? = self.source(body, current) else { break; }
+            let next? = self.initializers.get(local) else { break; }
+            current = next;
+        }
+        current
+    }
+
+    -- Scalar payloads do not create memory origins. Keep their invocation
+    -- identity separate from reachability, using the same arm/field path
+    -- as the contract. A local shared by alternatives must agree on every
+    -- incoming path. Once ambiguous, it stays ambiguous.
+    fn bind_value(
+        *self,
+        body: *BodyIr<>,
+        local: LocalIdx,
+        source: ExprId,
+        component: ?Place,
+    ) -> !VerifyErr void {
+        return while body.locals_slice()[local.index()].is_mutable.*;
+        var origin: ?Place = null;
+        if component is path? do {
+            if self.formal_value(body, source)! is base? do {
+                origin = path.rebase(base, source)!;
+            }
+        }
+        for i in 0usize..self.value_paths.len() {
+            let prev = self.value_paths.get(i).unwrap();
+            continue while prev.local != local;
+            if prev.origin != origin {
+                self.value_paths.set(i, contracts.Binding { local: local, origin: null });
+            }
+            return;
+        }
+        self.value_paths.push(contracts.Binding { local: local, origin: origin });
+    }
+
+    fn formal_value(*self, body: *BodyIr<>, value: ExprId) -> !VerifyErr ?Place {
+        let node = BodyExprView<.body = body> { id: self.initializer(body, value) }
+        let .local_read(local) = node else { return null; }
+        let meta = body.locals_slice()[local.index()].*;
+        return null while meta.is_mutable;
+        return Place.local(body, local)! while meta.is_param;
+        for i in 0usize..self.value_paths.len() {
+            let item = self.value_paths.get(i).unwrap();
+            return item.origin while item.local == local;
+        }
+        null
+    }
+
+    fn save_closure(*self, literal: ExprId, facts: Slice<places.Fact>, behavior: oracle.Behavior) {
+        var summary = oracle.Draft { behavior: behavior, declared_bound: true }
+        summary.facts.extend_from_slice(facts);
+        self.closure_ids.push(literal);
+        self.closure_drafts.push(summary);
+    }
+
+    fn closure_draft(*self, literal: ExprId) -> ?oracle.Draft {
+        for i in 0usize..self.closure_ids.len() {
+            continue while self.closure_ids.get(i) != literal;
+            let stored = self.closure_drafts.get_ref(i).unwrap();
+            var summary = oracle.Draft { behavior: stored.behavior.*, declared_bound: true }
+            summary.facts.extend_from_slice(stored.facts.as_slice());
+            return summary;
+        }
+        null
+    }
+
     fn contains(*self, body: *BodyIr<>, actual: ExprId, .allow_result: bool = false) -> bool {
         if self.source(body, actual) is local? do {
             return self.bindings.as_slice().contains(local.ref)
@@ -293,6 +373,18 @@ impl ArgumentProofs {
 
     fn bind(*self, body: *BodyIr<>, local: LocalIdx, value: ExprId) {
         return while body.locals_slice()[local.index()].is_mutable.*;
+        let view = BodyExprView<.body = body> { id: value }
+        if
+            view
+                matches .closure(_)
+                or .local_read(_)
+                or .capture(.load(_))
+                or .constant(.function(_))
+                or .call(.function { ... })
+                or .call(.method { ... })
+        {
+            let _ = self.initializers.insert(local, value);
+        }
         if self.contains(body, value) and not self.bindings.as_slice().contains(local.ref) {
             self.bindings.push(local);
         }
@@ -318,9 +410,10 @@ fn proven(
     return true while fc.pool.callback_guarantee(ty.core, kind);
     if kind != .repeatable {
         let allow_result = kind == .returns_only;
-        if calls.target(body, actual) is decl? do {
+        if calls.target(body, scoped.initializer(body, actual)) is decl? do {
             let d = oracle.resolve(fc, body.owner.*, decl)!;
             return not (d.default_bound and not d.declared_bound)
+                and (allow_result or d.callback_views.is_empty())
                 and not retains(d.facts.as_slice(), .allow_result = allow_result);
         }
         return scoped.contains(body, actual, .allow_result = allow_result);

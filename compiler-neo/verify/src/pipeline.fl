@@ -31,6 +31,7 @@ struct LocalEvidence {
     text: TextFlow,
     cleanup: CleanupPlan,
     sig: Signature,
+    empty_views: EmptyViews,
 }
 
 struct Certified {
@@ -54,7 +55,8 @@ fn prepare(
     let cleanup =
         affine_cleanup
             .check_locals(pt, body, graph.ref, overlay, private_group, .assumptions = assumptions)!;
-    LocalEvidence { cfg: graph, scalar: scalar, text: text, cleanup: cleanup, sig: sig }
+    let views = select_empty_views(pt, body, overlay)!;
+    LocalEvidence { cfg: graph, scalar: scalar, text: text, cleanup: cleanup, sig: sig, empty_views: views }
 }
 
 fn solve(
@@ -74,6 +76,9 @@ fn solve(
             proof.cleanup.sites.as_slice(),
             proof.cleanup.paths.as_slice(),
             proof.sig,
+            .projected_drops = proof.cleanup.projected_drops.as_slice(),
+            .drop_calls = proof.cleanup.drop_calls,
+            .empty_views = proof.empty_views,
         )!;
     let required =
         callbacks
@@ -103,11 +108,24 @@ fn append_words(words: *Vec<u32>, data: Slice<u32>) -> !VerifyErr ExtraSlice {
     ExtraSlice.new(start.as(u32), data.len().as(u32)).ok_or(VerifyErr.CfgMalformed)
 }
 
-fn encoded_facts(out: *Vec<u32>, facts: Slice<Fact>, reach: bool) -> !VerifyErr ExtraSlice {
+fn encoded_facts(
+    out: *Vec<u32>,
+    facts: Slice<Fact>,
+    reach: bool,
+    .members: ?*Vec<u32> = null,
+) -> !VerifyErr ExtraSlice {
     let start = out.len();
     for i in 0usize..facts.len() {
         let item = facts[i].*;
         if item.action == .returned == reach {
+            if members is projections? do {
+                if item.place.projection is member? do {
+                    if item.action matches .read or .write or .kill {
+                        projections.push(((out.len() - start) / Fact.WIDTH).as(u32));
+                        projections.push(member.raw_u32());
+                    }
+                }
+            }
             item.encode(out);
         }
     }
@@ -176,7 +194,8 @@ fn publish(
 
     let facts = result.memory.resources.facts.as_slice();
     var words = Vec<u32>.new();
-    header.footprint = encoded_facts(words.ref, facts, false)!;
+    var projections = Vec<u32>.new();
+    header.footprint = encoded_facts(words.ref, facts, false, .members = projections.ref)!;
     header.reachability = encoded_facts(words.ref, facts, true)!;
 
     var parameters = params(body, facts, f.has_dynamic_call or f.conservative_fallback);
@@ -222,7 +241,13 @@ fn publish(
 
     var roots = Vec<TermId>.new();
     roots.extend_from_slice(proof.cleanup.drop_glue_roots.as_slice());
-    VerifyOutput<> { summary: sealed, extra_words: words, cleanup_sites: sites, drop_glue_roots: roots }
+    VerifyOutput<> {
+        summary: sealed,
+        effect_members: projections,
+        extra_words: words,
+        cleanup_sites: sites,
+        drop_glue_roots: roots,
+    }
 }
 
 pub fn verify_fn_unit(
@@ -368,4 +393,122 @@ pub fn verify_group(
         outputs.push(out);
     }
     outputs
+}
+
+-- These proofs are local to a call and never cross a publication
+-- boundary. A missing, imported or unresolved selector retains the
+-- entire receiver footprint, including the usual read-only checks.
+struct EmptyViews {
+    sites: Vec<ExprId> = Vec<ExprId>.new(),
+    receivers: Vec<places.Place> = Vec<places.Place>.new(),
+    members: Vec<DeclId> = Vec<DeclId>.new(),
+}
+
+impl EmptyViews {
+    fn add(*self, site: ExprId, place: places.Place, member: DeclId) {
+        return while self.includes(site, place, member);
+        self.receivers.push(place);
+        self.sites.push(site);
+        self.members.push(member);
+    }
+
+    fn includes(*self, site: ExprId, place: places.Place, member: DeclId) -> bool {
+        return false while place.depth != 0u32;
+        for i in 0usize..self.sites.len() {
+            return true while self.sites.get(i) == site
+                and self.receivers.get(i) == place
+                and self.members.get(i) == member;
+        }
+        false
+    }
+}
+
+fn empty_override(
+    pt: *PerThread<fc>,
+    overlay: *ImplOverlay<>,
+    subject: luna_pool.TypeRef,
+    iface: DeclId,
+    member: DeclId,
+) -> !VerifyErr bool where quote fc: *Fcu {
+    var inf = luna_pool.InferenceArena<>.new();
+    var solver = luna_resolution.PtcSolver<>.new();
+    let choice =
+        luna_resolution
+            .select_trait_impl(
+                pt,
+                subject,
+                iface,
+                Slice<luna_pool.TypeRef>.empty(),
+                .runtime_phase,
+                overlay,
+                inf.ref,
+                solver.ref,
+            );
+    let .selected(witness) = choice else { return false; }
+    let owner = witness.kind match {
+        .frozen_impl(d) or .mounted_named_impl(d) => d,
+        _ => return false,
+    }
+    let implementation = fc.metadata(owner)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    for j in 0usize..implementation.associated.len_usize() {
+        let candidate = fc.associated(owner, j)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        continue while conformance.member_for(fc, owner, iface, candidate)! != member;
+        let paths? = fc.decls.forwarded_views(candidate) else { return false; }
+        let selected? = signatures.selected_projections(fc, paths.as_slice())! else { return false; }
+        return selected.is_empty();
+    }
+    false
+}
+
+fn select_empty_views(
+    pt: *PerThread<fc>,
+    body: *BodyIr<>,
+    overlay: *ImplOverlay<>,
+) -> !VerifyErr EmptyViews where quote fc: *Fcu {
+    var result = EmptyViews {}
+    for i in 0usize..body.expr_count() {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        let site? = calls.Call.read(body, id)! else { continue; }
+        let callee? = site.callee else { continue; }
+        let views? = fc.decls.effect_views(callee) else { continue; }
+        let words = fc.decls.contract_words(callee).ok_or(VerifyErr.CfgMalformed)!;
+        let args = site.instance_args(body)!;
+        for j in 0usize..views.len() / 3usize {
+            let index = views.get(3usize * j).unwrap().as(usize);
+            let fact = Fact.decode(words.as_slice(), index * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
+
+            -- An impl argument and a positional quote can both occupy
+            -- slot zero. Consult the matching substitution for each root.
+            continue while fact.place.depth != 0u32;
+            let slot = fact.place.ordinal.as(usize);
+            let global = fact.place.root match {
+                .impl_quote => {
+                    let actual? = args.get(body.extra_slice(), slot) else { continue; }
+                    continue while fc.pool.tag_of(actual.core) != luna_pool.RawTermTag.runtime_global;
+                    fc.pool.data_of(actual.core)
+                },
+                .env_param => {
+                    let atom? = fc.pool.env_atom(site.runtime, slot) else { continue; }
+                    continue while atom.kind != .global_singleton;
+                    atom.payload_a
+                },
+                _ => continue,
+            }
+            let decl = DeclId.new(global).ok_or(VerifyErr.CfgMalformed)!;
+            let ty? = fc.decls.signature(decl) else { continue; }
+            let member = DeclId.new(views.get(3usize * j + 1usize).unwrap()).ok_or(VerifyErr.CfgMalformed)!;
+            let iface = DeclId.new(views.get(3usize * j + 2usize).unwrap()).ok_or(VerifyErr.CfgMalformed)!;
+            let subject = luna_pool.TypeRef.pure_core(ty.term());
+            if (empty_override(pt, overlay, subject, iface, member)!) {
+                var receiver = fact.place;
+                receiver.projection = member;
+                result.ref.add(id, receiver, member);
+            }
+        }
+    }
+    result
 }

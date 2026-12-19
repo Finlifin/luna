@@ -1916,3 +1916,887 @@ test inherited_projection_steps_keep_their_defining_scope {
         assemble(cell, proxy, "pub fn consume(c:*proxy.Wrapper) where outcomes read(c.cell.region()) {}");
     repair(2271u16, direct.as_str(), relay.as_str());
 }
+
+test transitive_view_bound_requires_a_path_to_the_requested_target {
+    repair(
+        7307u16,
+        "pub fn target(x:*u32,y:*u32) where requires sub_view(x,y) {} "
+        "pub fn forward(a:*u32,b:*u32,c:*u32) where requires sub_view(a,b), "
+        "requires sub_view(b,a) { target(a,c); }",
+        "pub fn target(x:*u32,y:*u32) where requires sub_view(x,y) {} "
+        "pub fn forward(a:*u32,b:*u32,c:*u32) where requires sub_view(a,b), "
+        "requires sub_view(b,c) { target(a,c); }",
+    );
+}
+
+test projected_outcomes_do_not_authorize_a_wrapper_write {
+    repair(
+        7301u16,
+        "pub fn apply(p:*u32,f:fn(*u32)) where outcomes f(p)'call_outcomes { p.* = 1u32; f(p); }",
+        "pub fn apply(p:*u32,f:fn(*u32)) where outcomes f(p)'call_outcomes { f(p); }",
+    );
+}
+
+test projected_outcomes_keep_argument_order {
+    repair(
+        7301u16,
+        "pub fn apply(p:*u32,q:*u32,f:fn(*u32,*u32)) where outcomes f(p,q)'call_outcomes { f(q,p); }",
+        "pub fn apply(p:*u32,q:*u32,f:fn(*u32,*u32)) where outcomes f(p,q)'call_outcomes { f(p,q); }",
+    );
+}
+
+test callback_result_bound_requires_the_callback_result {
+    repair(
+        7304u16,
+        "pub fn apply(p:*u32,f:fn(*u32)->*u32) -> &f(p)'call_view *u32 "
+        "where outcomes f(p)'call_outcomes { p }",
+        "pub fn apply(p:*u32,f:fn(*u32)->*u32) -> &f(p)'call_view *u32 "
+        "where outcomes f(p)'call_outcomes { f(p) }",
+    );
+}
+
+test projected_call_survives_private_summary_publication {
+    repair(
+        7301u16,
+        "fn wrap(p:*u32,f:fn(*u32)) where outcomes f(p)'call_outcomes { f(p); } "
+        "pub fn touch(p:*u32) where outcomes write(p) { p.* = 1u32; } "
+        "pub fn run(p:*u32) where outcomes read(p) { wrap(p,touch); }",
+        "fn wrap(p:*u32,f:fn(*u32)) where outcomes f(p)'call_outcomes { f(p); } "
+        "pub fn touch(p:*u32) where outcomes write(p) { p.* = 1u32; } "
+        "pub fn run(p:*u32) where outcomes write(p) { wrap(p,touch); }",
+    );
+}
+
+test projected_callback_result_follows_the_named_formal_not_all_actuals {
+    let wrapper =
+        "pub fn wrap(a:*u32,b:*u32,f:fn(x:*u32,y:*u32)->&x *u32) -> &f(b,a)'call_view *u32 "
+        "where outcomes f(b,a)'call_outcomes { f(b,a) } "
+        "pub fn first(x:*u32,y:*u32) -> &x *u32 where outcomes read(x) { x } "
+        "pub fn relay(a:*u32,b:*u32) -> ";
+    let body = " *u32 where outcomes read(b) { wrap(a,b,first) }";
+    let bad = assemble(wrapper, "&a", body);
+    let good = assemble(wrapper, "&b", body);
+    repair(7304u16, bad.as_str(), good.as_str());
+}
+
+test projected_callback_effects_follow_immutable_bindings {
+    let wrapper =
+        "pub fn wrap(p:*u32,f:fn(*u32)) where outcomes f(p)'call_outcomes { f(p); } "
+        "pub fn touch(q:*u32) where outcomes write(q) { q.* = 1u32; } "
+        "pub fn caller(p:*u32) where outcomes ";
+    let body = "(p) { let cb = touch; let next = cb; wrap(p,next); }";
+    let bad = assemble(wrapper, "read", body);
+    let good = assemble(wrapper, "write", body);
+    repair(7301u16, bad.as_str(), good.as_str());
+}
+
+test projected_closure_effects_keep_the_environment_separate_from_arguments {
+    let wrapper =
+        "pub fn wrap(p:*u32,f:%c fn(*u32)) where c:Type.vars.Closure, "
+        "outcomes f(p)'call_outcomes { f(p); } "
+        "pub fn relay(p:*u32,v:*u32) where outcomes write(";
+    let argument = ") { wrap(p, |q:*u32| { q.* = 1u32; }); }";
+    let capture = ") { wrap(p, |q:*u32| { v.* = 1u32; }); }";
+    let arg_bad = assemble(wrapper, "v", argument);
+    let arg_ok = assemble(wrapper, "p", argument);
+    repair(7301u16, arg_bad.as_str(), arg_ok.as_str());
+    let env_bad = assemble(wrapper, "p", capture);
+    let env_ok = assemble(wrapper, "v", capture);
+    repair(7301u16, env_bad.as_str(), env_ok.as_str());
+}
+
+test projected_closure_result_uses_its_checked_region {
+    let wrapper =
+        "pub fn wrap(a:*u32,b:*u32,f:%c fn(*u32,*u32)->*u32) -> &f(b,a)'call_view *u32 "
+        "where c:Type.vars.Closure, outcomes f(b,a)'call_outcomes { f(b,a) } "
+        "pub fn relay(a:*u32,b:*u32) -> ";
+    let body = " *u32 where outcomes read(b) { wrap(a,b,|x:*u32,y:*u32| -> *u32 { x }) }";
+    let bad = assemble(wrapper, "&a", body);
+    let good = assemble(wrapper, "&b", body);
+    repair(7304u16, bad.as_str(), good.as_str());
+}
+
+test projected_callback_formal_alias_preserves_both_recipes {
+    let head =
+        "pub fn wrap(p:*u32,q:*u32,f:fn(*u32)->*u32) -> &f(p)'call_view *u32 "
+        "where outcomes f(p)'call_outcomes { let cb = f; cb(";
+    let bad = assemble(head, "q", ") }");
+    let good = assemble(head, "p", ") }");
+    repair(7301u16, bad.as_str(), good.as_str());
+}
+
+test projected_callback_precondition_preserves_carried_formals {
+    repair(
+        7307u16,
+        "pub fn wrap(x:*u32,p:*u32,f:fn(*u32,*u32)) where outcomes f(x,p)'call_outcomes { f(x,p); } "
+        "pub fn touch(x:*u32,p:*u32) where requires separated(carried_view(x),p), outcomes write(p) {} "
+        "pub fn relay(p:*u32) where outcomes write(p) { wrap(p,p,touch); }",
+        "pub fn wrap(x:u32,p:*u32,f:fn(u32,*u32)) where outcomes f(x,p)'call_outcomes { f(x,p); } "
+        "pub fn touch(x:u32,p:*u32) where requires separated(carried_view(x),p), outcomes write(p) {} "
+        "pub fn relay(x:u32,p:*u32) where outcomes write(p) { wrap(x,p,touch); }",
+    );
+}
+
+test projected_scalar_payload_keeps_its_arm_and_formal {
+    let contract =
+        "pub fn apply(p:?u32,q:u32,f:fn(u32,u32)->u32) -> u32 "
+        "where outcomes p match { v? => f(v,q)'call_outcomes, null => empty_effect(), } "
+        "{ p match { v? => ";
+    let end = ", null => q, } }";
+    let swapped = assemble(contract, "f(q,v)", end);
+    let alias = assemble(contract, "{ let x = v; f(x,q) }", end);
+    repair(7301u16, swapped.as_str(), alias.as_str());
+    let rebound = assemble(contract, "{ var x = v; x = q; f(x,q) }", end);
+    let direct = assemble(contract, "f(v,q)", end);
+    repair(7301u16, rebound.as_str(), direct.as_str());
+    let joined = assemble(contract, "f(if q == 0u32 { q } else { v },q)", end);
+    repair(7301u16, joined.as_str(), direct.as_str());
+}
+
+test required_access_keeps_permission_alignment_and_footprint_independent {
+    let head =
+        "pub fn set(p:*u32) where requires p.ghost.mutability == .writable and "
+        "p.ghost.alignment >= 4, outcomes write(p) { p.* = 1u32; } "
+        "pub fn relay(p:*u32) where requires p.ghost.mutability == ";
+    let tail = ", outcomes write(p) { set(p); }";
+    let weak = assemble(head, ".writable and p.ghost.alignment >= 2", tail);
+    let read = assemble(head, ".read_only and p.ghost.alignment >= 8", tail);
+    let write = assemble(head, ".writable and p.ghost.alignment >= 8", tail);
+    repair(7307u16, weak.as_str(), write.as_str());
+    repair(7307u16, read.as_str(), write.as_str());
+
+    repair(
+        7301u16,
+        "pub fn set(p:*u32) where requires p.ghost.mutability == .read_only, outcomes write(p) "
+        "{ p.* = 1u32; }",
+        "pub fn set(p:*u32) where requires p.ghost.mutability == .writable, outcomes write(p) "
+        "{ p.* = 1u32; }",
+    );
+    repair(
+        7301u16,
+        "pub fn peek(p:*u32) -> u32 where requires p.ghost.mutability == .read_only, "
+        "outcomes empty() { p.* }",
+        "pub fn peek(p:*u32) -> u32 where requires p.ghost.mutability == .read_only, "
+        "outcomes read(p) { p.* }",
+    );
+}
+
+test callback_permissions_follow_the_selected_sum_arm {
+    let head =
+        "pub fn apply(p:?u32,q:u32,f:fn(u32)->u32) -> u32 "
+        "where outcomes p match { v? => f(v)'call_outcomes, null => f(q)'call_outcomes, } "
+        "{ p match { null => f(q), x? => ";
+    let wrong = assemble(head, "f(q)", ", } }");
+    let right = assemble(head, "f(x)", ", } }");
+    repair(7301u16, wrong.as_str(), right.as_str());
+}
+
+test unknown_discriminant_intersects_complete_callback_invocations {
+    let head =
+        "pub fn apply(p:?u32,a:u32,b:u32,f:fn(u32,u32)) "
+        "where outcomes p match { _? => f(a,b)'call_outcomes, null => ";
+    let tail = "'call_outcomes, } { f(a,b); }";
+    let swapped = assemble(head, "f(b,a)", tail);
+    let same = assemble(head, "f(a,b)", tail);
+    repair(7301u16, swapped.as_str(), same.as_str());
+}
+
+test inherited_reach_observes_the_declared_field_without_moving_it {
+    let head =
+        "trait Source { spec fn region(*self) -> MemoryView; "
+        "fn get(*self) -> &Self.as(Source).region(self) *u32; } "
+        "struct Pair { a:*u32,b:*u32, } impl Source for Pair { "
+        "spec fn region(*self) -> MemoryView { self.a.*'reach } fn get(*self) -> *u32 { self.";
+    let other = assemble(head, "b", ".* } }");
+    let selected = assemble(head, "a", ".* } }");
+    repair(7304u16, other.as_str(), selected.as_str());
+}
+
+test callback_result_selection_is_independent_of_effect_permissions {
+    let head =
+        "pub fn wrap(p:?u32,a:*u32,b:*u32,f:fn(*u32)->*u32) -> &(p match { "
+        "_? => f(a)'call_view, null => f(b)'call_view, }) *u32 "
+        "where outcomes f(a)'call_outcomes, outcomes f(b)'call_outcomes "
+        "{ p match { null => f(b), _? => ";
+    let bad = assemble(head, "f(b)", ", } }");
+    let good = assemble(head, "f(a)", ", } }");
+    repair(7304u16, bad.as_str(), good.as_str());
+}
+
+test unselected_callback_results_require_coverage_of_all_arms {
+    let head =
+        "pub fn wrap(p:?u32,a:*u32,b:*u32,f:fn(*u32)->*u32) -> &(p match { "
+        "_? => f(a)'call_view, null => ";
+    let end = "'call_view, }) *u32 where outcomes f(a)'call_outcomes { f(a) }";
+    let bad = assemble(head, "f(b)", end);
+    let good = assemble(head, "f(a)", end);
+    repair(7304u16, bad.as_str(), good.as_str());
+}
+
+test carried_separation_survives_forwarding_without_authorizing_an_alias {
+    let head =
+        "pub fn distinct(p:*u32,q:*u32) where requires separated(p,q'reach) {} "
+        "pub fn relay(p:*u32,q:*u32) where requires separated(p,q'reach) { distinct(p,";
+    let bad = assemble(head, "p", "); }");
+    let good = assemble(head, "q", "); }");
+    repair(7307u16, bad.as_str(), good.as_str());
+}
+
+test declared_destructor_effects_require_the_owned_value {
+    repair(
+        7301u16,
+        "pub fn discard(x:T) where T, outcomes empty_effect() {}",
+        "pub fn discard(x:T) where T, outcomes x'drop_outcomes {}",
+    );
+    let start = "pub fn io() where outcomes system() {} pub fn discard(x:T) where T, outcomes ";
+    let bad = assemble(start, "x'drop_outcomes", " { io(); }");
+    let good = assemble(start, "x'drop_outcomes and system()", " { io(); }");
+    repair(7301u16, bad.as_str(), good.as_str());
+}
+
+test projected_destructor_instantiates_at_the_call {
+    let decl = "pub fn discard(x:T) where T, outcomes x'drop_outcomes {} ";
+    let wrapper = "pub fn relay(y:T) where T, outcomes ";
+    let bad = assemble(decl, wrapper, "empty_effect() { discard(y); }");
+    let good = assemble(decl, wrapper, "y'drop_outcomes { discard(y); }");
+    let inert = assemble(decl, "pub fn bounded() where outcomes empty_effect() ", "{ discard(1u32); }");
+    repair(7301u16, bad.as_str(), good.as_str());
+    repair(7301u16, bad.as_str(), inert.as_str());
+}
+
+test error_payloads_require_distinct_drop_permissions {
+    let head = "pub fn inspect(p:!E T) -> bool where T, E, outcomes p match { ";
+    let tail = " } { p match { _! => true, error _ => false, } }";
+    let both = assemble(head, "v! => v'drop_outcomes, error e => e'drop_outcomes,", tail);
+    let no_ok = assemble(head, "_! => empty_effect(), error e => e'drop_outcomes,", tail);
+    let no_err = assemble(head, "v! => v'drop_outcomes, error _ => empty_effect(),", tail);
+    repair(7301u16, no_ok.as_str(), both.as_str());
+    repair(7301u16, no_err.as_str(), both.as_str());
+}
+
+test cleanup_after_a_join_requires_the_live_predecessors_permission {
+    let head =
+        "pub fn choose(p:?T, q:T) -> &(p match {v? => v'reach, null => q'reach,}) T "
+        "where T, outcomes p match { ";
+    let tail = " } { p match { v? => v, null => q, } }";
+    let bad = assemble(head, "null => q'drop_outcomes, _? => empty_effect(),", tail);
+    let good = assemble(head, "null => empty_effect(), _? => q'drop_outcomes,", tail);
+    repair(7301u16, bad.as_str(), good.as_str());
+}
+
+test calling_a_callback_does_not_project_the_cleanup_of_an_unused_callback {
+    let head = "pub fn run(p:?T,f:%c fn(T)->bool) -> bool where T,c:Type.vars.Closure, outcomes p match { ";
+    let tail = " } { p match { v? => f(v), null => false, } }";
+    let bad = assemble(head, "v? => f(v)'call_outcomes and f'drop_outcomes, null => empty_effect(),", tail);
+    let good = assemble(head, "v? => f(v)'call_outcomes, null => f'drop_outcomes,", tail);
+    repair(7301u16, bad.as_str(), good.as_str());
+}
+
+test cleanup_tracks_outer_bindings_across_nested_matches {
+    let head =
+        "pub fn run(p:?T,other:?T,f:%c fn(T,T)->bool) -> bool where T,c:Type.vars.Closure, "
+        "outcomes p match { left? => other match {right? => f(left,right)'call_outcomes, null => ";
+    let tail =
+        ", }, null => other'drop_outcomes and f'drop_outcomes, } "
+        "{ p match { left? => other match {right? => f(left,right),null => false,},null => false, } }";
+    let bad = assemble(head, "f'drop_outcomes", tail);
+    let good = assemble(head, "left'drop_outcomes and f'drop_outcomes", tail);
+    repair(7301u16, bad.as_str(), good.as_str());
+}
+
+test borrowed_optional_views_preserve_selector_field_and_method_identity {
+    let root = "compiler-neo/driver/fixtures/wave5/sysroot";
+    let api =
+        "trait Access { spec fn view(*self) -> MemoryView; spec fn other(*self) -> MemoryView; "
+        "fn read(*self) -> &Self.as(Access).view(self) ?*u32; } "
+        "impl Access for ?T where T :- Access { spec fn view(*self) -> MemoryView { "
+        "self match { value? => T.as(Access).";
+    let tail =
+        "(value), null => empty_view(), } } "
+        "spec fn other(*self) -> MemoryView { self'refcell } "
+        "fn read(*self) -> ?*u32 { self match { value? => T.as(Access).read(value), null => null, } } } ";
+    let mismatch = assemble(api, "other", tail);
+    let matched = assemble(api, "view", tail);
+    repair(7304u16, mismatch.as_str(), matched.as_str(), .detail = "self.1.0", .sysroot = root);
+
+    let wrapper =
+        "struct Outer where T { left:?T, right:?T, } impl Outer<T> where T :- Access { "
+        "spec fn storage(*self) -> MemoryView { self.left match { "
+        "v? => T.as(Access).view(v), null => empty_view(), } } "
+        "pub fn get(*self) -> &self.storage() ?*u32 { self.";
+    let wrong = assemble(matched.as_str(), wrapper, "right.read() } }");
+    let ok = assemble(matched.as_str(), wrapper, "left.read() } }");
+    repair(7304u16, wrong.as_str(), ok.as_str(), .detail = "self.right.1.0", .sysroot = root);
+}
+
+test borrowed_error_results_distinguish_views_on_the_same_payload {
+    let api =
+        "trait Cloning { spec fn clone_view(*self) -> MemoryView; "
+        "spec fn unrelated(*self) -> MemoryView; "
+        "fn clone(*self) -> &Self.as(Cloning).clone_view(self) Self; } "
+        "impl Cloning for !E T where T :- Cloning, E :- Cloning { "
+        "spec fn unrelated(*self) -> MemoryView { self'refcell } "
+        "spec fn clone_view(*self) -> MemoryView { self match { value! => T.as(Cloning).";
+    let tail =
+        "(value), error err => E.as(Cloning).clone_view(err), } } "
+        "fn clone(*self) -> Self { self match { value! => T.as(Cloning).clone(value), "
+        "error failure => error E.as(Cloning).clone(failure), } } }";
+    let wrong = assemble(api, "unrelated", tail);
+    let ok = assemble(api, "clone_view", tail);
+    repair(7304u16, wrong.as_str(), ok.as_str(), .detail = "self.0.0");
+}
+
+test separation_distinguishes_empty_record_reach_from_an_embedded_alias {
+    let accept =
+        "fn accept(p:*u32, value:Item) where requires separated(p,value'reach) {} "
+        "pub fn store(p:*u32, n:u32) { let value = Item { index:";
+    let bad = assemble("struct Item { index:*u32, } ", accept, "p } accept(p,value); }");
+    let good = assemble("struct Item { index:u32, } ", accept, "n } accept(p,value); }");
+    repair(7307u16, bad.as_str(), good.as_str());
+}
+
+test concrete_drop_projection_uses_the_selected_destructor_contract {
+    let head = "use builtin.Drop; struct Token {} impl Drop for Token { fn drop(*self) where outcomes ";
+    let tail =
+        " {} } pub fn discard(value:T) where T, outcomes value'drop_outcomes {} "
+        "pub fn check() where outcomes empty_effect() { discard(Token {}); }";
+    let effectful = assemble(head, "system()", tail);
+    let inert = assemble(head, "empty_effect()", tail);
+    repair(
+        7301u16,
+        effectful.as_str(),
+        inert.as_str(),
+        .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot",
+    );
+}
+
+test immutable_moves_keep_their_cleanup_origin {
+    let head = "pub fn discard(x:T,y:T) where T, outcomes x'drop_outcomes";
+    let tail = " { let a=x; let b=a; let c=y; }";
+    let bad = assemble(head, "", tail);
+    let good = assemble(head, " and y'drop_outcomes", tail);
+    repair(7301u16, bad.as_str(), good.as_str());
+}
+
+test every_owned_field_contributes_its_destructor_contract {
+    let root = "compiler-neo/driver/fixtures/wave5/sysroot";
+    let head =
+        "use builtin.Drop; struct A {} struct B {} struct Pair { left:A, right:B, } "
+        "impl Drop for A { fn drop(*self) where outcomes ";
+    let second = " {} } impl Drop for B { fn drop(*self) where outcomes ";
+    let tail =
+        " {} } pub fn discard(x:T) where T, outcomes x'drop_outcomes {} "
+        "pub fn observe(p:*u32, pair:Pair) where outcomes read(p'refcell) { discard(pair); }";
+    let read = assemble(head, "read(self'refcell)", second);
+    let system = assemble(head, "system()", second);
+    let good = assemble(read.as_str(), "read(self'refcell)", tail);
+    let left = assemble(system.as_str(), "read(self'refcell)", tail);
+    let right = assemble(read.as_str(), "system()", tail);
+    repair(7301u16, left.as_str(), good.as_str(), .sysroot = root);
+    repair(7301u16, right.as_str(), good.as_str(), .sysroot = root);
+}
+
+test borrowed_payload_read_crosses_the_byte_path_boundary {
+    let head =
+        "struct Leaf { payload:i32, } struct N0 { next:?Leaf, } "
+        "struct N1 { inner:N0, } struct N2 { inner:N1, } struct N3 { inner:N2, } "
+        "struct N4 { inner:N3, } struct N5 { inner:N4, } "
+        "pub fn val(p:*N5)->i32 where outcomes ";
+    let tail = " { p.inner.inner.inner.inner.inner.next match { x? => x.payload.*, null => 0i32, } }";
+    let bad = assemble(head, "empty_effect()", tail);
+    let good = assemble(head, "read(p)", tail);
+    repair(7301u16, bad.as_str(), good.as_str());
+}
+
+test case_forwarding_requires_the_same_field_and_an_unchanged_entry_snapshot {
+    let first =
+        "struct Segment { used:usize, room:usize, } impl Segment { "
+        "spec fn size(*self) -> usize = self.used.*; "
+        "spec fn cap(*self) -> usize = self.room.*; "
+        "pub fn grow(*self, n:usize) where outcomes "
+        "case self.size() <= self.cap() and n <= self.cap() - self.size() => modify(self), "
+        "case else => modify(self) and system(), {} } "
+        "struct Pair { a:Segment, b:Segment, } impl Pair { "
+        "pub fn inspect(*self) -> usize where outcomes read(self), { self.a.used.* } "
+        "pub fn forward(*self,n:usize) where outcomes "
+        "case self.a.size() <= self.a.cap() and n <= self.a.cap() - self.a.size() => modify(self), "
+        "case else => modify(self) and system(), { return while n > self.inspect(); ";
+    let tail = "self.a.grow(n) } }";
+    let good = assemble(first, "", tail);
+    let sibling = assemble(first, "self.b.grow(n)", " } }");
+    let changed = assemble(first, "self.a.used.* = n; ", tail);
+    let joined = assemble(first, "if n < 4usize { self.a.used.* = n; } ", tail);
+    repair(7301u16, sibling.as_str(), good.as_str());
+    repair(7301u16, changed.as_str(), good.as_str());
+    repair(7301u16, joined.as_str(), good.as_str());
+}
+
+test scalar_forwarding_respects_private_modules_and_spec_identity {
+    let header =
+        "pub mod provider { pub struct Segment { private used:usize, private room:usize, } "
+        "impl Segment { pub spec fn size(*self) -> usize = self.used.*; "
+        "pub spec fn alias(*self) -> usize = self.used.*; "
+        "pub spec fn cap(*self) -> usize = self.room.*; "
+        "pub fn grow(*self, n:usize) where outcomes "
+        "case self.size() <= self.cap() and n <= self.cap() - self.size() => modify(self), "
+        "case else => modify(self) and system(), {} } } "
+        "struct Pair { a:provider.Segment, b:provider.Segment, } impl Pair { "
+        "pub spec fn size(*self) -> usize = self.a.size(); "
+        "pub spec fn cap(*self) -> usize = self.a.cap(); "
+        "pub fn forward(*self,n:usize) where outcomes ";
+    let tail = " => modify(self), case else => modify(self) and system(), { self.a.grow(n) } }";
+    let good = assemble(header, "case self.size() <= self.cap() and n <= self.cap() - self.size()", tail);
+    let hidden =
+        assemble(
+            header,
+            "case self.a.alias() <= self.a.cap() and n <= self.a.cap() - self.a.alias()",
+            tail,
+        );
+    let sibling =
+        assemble(header, "case self.b.size() <= self.b.cap() and n <= self.b.cap() - self.b.size()", tail);
+    repair(7301u16, hidden.as_str(), good.as_str());
+    repair(7301u16, sibling.as_str(), good.as_str());
+}
+
+test scalar_calls_with_extra_implicit_arguments_do_not_alias {
+    let first =
+        "struct Cell { raw:usize, } impl Cell { "
+        "spec fn size(*self, implicit bias:usize) -> usize = self.raw.* + bias; "
+        "pub fn change(*self) where outcomes case self.size(.bias = 1usize) > 4usize => read(self), "
+        "case else => modify(self) and system(), {} "
+        "pub fn forward(*self) where outcomes case self.size(.bias = 2usize) > 4usize => ";
+    let tail = ", case else => modify(self) and system(), { self.change() } }";
+    let bad = assemble(first, "read(self)", tail);
+    let good = assemble(first, "modify(self) and system()", tail);
+    repair(7301u16, bad.as_str(), good.as_str());
+}
+
+test guard_facts_follow_only_reaching_paths_and_actual_parameters {
+    let first =
+        "pub fn slow(b:bool,n:usize) where outcomes case b => empty_effect(), case else => system() {} "
+        "pub fn forward(b:bool,n:usize) where outcomes "
+        "case b or n == 0usize => empty_effect(), case else => system() { ";
+    let good = assemble(first, "if n != 0usize { slow(b,n + 1usize); }", " }");
+    let early = assemble(first, "if n == 0usize { return; } slow(b,n + 1usize);", " }");
+    let wrong = assemble(first, "if n == 0usize { slow(b,n + 1usize); }", " }");
+    let mismatch = assemble(first, "if n != 0usize { slow(not b,n + 1usize); }", " }");
+    repair(7301u16, wrong.as_str(), good.as_str());
+    repair(7301u16, mismatch.as_str(), early.as_str());
+}
+
+test layout_guard_retains_its_operation_and_polarity {
+    let first =
+        "pub fn event() where outcomes system() {} pub fn slow() "
+        "where T, outcomes case Type.size_of(T) == 0usize => empty_effect(), case else => system(), "
+        "{ if ";
+    let tail = " { event(); } }";
+    let good = assemble(first, "Type.size_of(T) != 0usize", tail);
+    let wrong = assemble(first, "Type.align_of(T) != 0usize", tail);
+    let reversed = assemble(first, "Type.size_of(T) == 0usize", tail);
+    repair(7301u16, wrong.as_str(), good.as_str());
+    repair(7301u16, reversed.as_str(), good.as_str());
+}
+
+test implicit_receiver_borrows_static_storage_only_for_a_static_place {
+    let head =
+        "struct Cell { data:u32, } impl Cell { pub fn get(*self)->&self *u32 "
+        "where outcomes empty_effect() { self.data } } "
+        "static item:Cell = Cell {data:42u32} pub fn inspect()->*u32 { ";
+    let bad = assemble(head, "Cell {data:42u32}", ".get() }");
+    let good = assemble(head, "item", ".get() }");
+    repair(7306u16, bad.as_str(), good.as_str());
+}
+
+test static_reads_require_runtime_but_field_borrows_do_not_load_storage {
+    let head = "struct Data { x:u32, } static global:Data = Data { x:42u32 } ";
+    let read = assemble(head, "pub fn get()->u32 where outcomes empty_effect() { ", "global.x }");
+    let addr = assemble(head, "pub fn addr()->*u32 where outcomes empty_effect() { ", "global.x.ref }");
+    repair(7301u16, read.as_str(), addr.as_str());
+    repair(
+        2503u16,
+        "static slot:u32=42u32; const copy:u32=slot;",
+        "const slot:u32=42u32; const copy:u32=slot;",
+    );
+}
+
+test checked_empty_view_accumulators_release_the_receiver {
+    let root = "compiler-neo/driver/fixtures/wave5/sysroot";
+    let head =
+        "trait Access { spec fn region(*self)->MemoryView; "
+        "fn dup(*self) -> &Self.as(Access).region(self) Self; } "
+        "enum State { idle, busy, } impl Access for State { "
+        "spec fn region(*self) -> MemoryView { var view: MemoryView=";
+    let tail =
+        "; view } fn dup(*self) -> Self { State.idle } } "
+        "struct Wrap { a:State, } pub fn expose(w:*Wrap) -> State { State.as(Access).dup(w.a) }";
+    let bad = assemble(head, "self'refcell", tail);
+    let good = assemble(head, "empty_view()", tail);
+    repair(7304u16, bad.as_str(), good.as_str(), .detail = "w.a", .sysroot = root);
+}
+
+test direct_concrete_trait_views_retain_the_selected_receiver {
+    let root = "compiler-neo/driver/fixtures/wave5/sysroot";
+    let head =
+        "struct Unit { x:u32, } trait Read { spec fn region(*self)->MemoryView; "
+        "fn get(*self)-> &Self.as(Read).region(self) *u32; } impl Read for Unit { "
+        "spec fn region(*self)->MemoryView { self.x'refcell } fn get(*self)->*u32 { self.x } } "
+        "struct Outer { a:Unit, b:Unit, } impl Read for Outer { "
+        "spec fn region(*self)->MemoryView { Unit.as(Read).region(self.a) } "
+        "fn get(*self)->*u32 { Unit.as(Read).get(self.";
+    let bad = assemble(head, "b", ") } }");
+    let good = assemble(head, "a", ") } }");
+    repair(7304u16, bad.as_str(), good.as_str(), .detail = "self.b.x", .sysroot = root);
+}
+
+test guard_implication_only_restricts_the_positive_case {
+    let header =
+        "pub fn operation(a:bool,b:bool) where outcomes "
+        "case a => empty_effect(), case else => system(), {} "
+        "pub fn f(a:bool,b:bool) where outcomes case ";
+    let tail = " => empty_effect(), case else => system(), { operation(a,b) }";
+    let stronger = assemble(header, "b and a", tail);
+    let weaker = assemble(header, "a or b", tail);
+    repair(7301u16, weaker.as_str(), stronger.as_str());
+
+    -- a=true, b=false still enters the system-effect arm of operation.
+    let fallback =
+        "pub fn operation(a:bool,b:bool) where outcomes "
+        "case a => system(), case else => empty_effect(), {} "
+        "pub fn f(a:bool,b:bool) where outcomes case a and b => system(), case else => ";
+    let missing = assemble(fallback, "empty_effect()", ", { operation(a,b) }");
+    let covered = assemble(fallback, "system()", ", { operation(a,b) }");
+    repair(7301u16, missing.as_str(), covered.as_str());
+}
+
+test whole_guard_equality_precedes_local_simplification {
+    let header =
+        "pub fn operation(a:bool,b:bool) where outcomes "
+        "case a or b => empty_effect(), case else => system(), {} "
+        "pub fn f(a:bool,b:bool) where outcomes case a or b => empty_effect(), "
+        "case else => system(), { if not b { operation(";
+    let good = assemble(header, "a", ",b); } }");
+    let changed = assemble(header, "not a", ",b); } }");
+    repair(7301u16, changed.as_str(), good.as_str());
+}
+
+test frozen_integer_guard_limits_retain_their_identity {
+    let header =
+        "const TOP:usize = 41usize; const OTHER:usize = 42usize; "
+        "pub fn operation(n:usize) where outcomes case n < TOP => empty_effect(), case else => system(), {} "
+        "pub fn f(n:usize) where outcomes case n < ";
+    let tail = " => empty_effect(), case else => system(), { operation(n) }";
+    let good = assemble(header, "TOP", tail);
+    let changed = assemble(header, "OTHER", tail);
+    repair(7301u16, changed.as_str(), good.as_str());
+}
+
+test local_guards_compare_frozen_limits_without_losing_high_bits {
+    let header =
+        "const TOP:u64 = 18446744073709551615u64; "
+        "pub fn signal() where outcomes system(), {} "
+        "pub fn step(n:u64) where outcomes case n < TOP => empty_effect(), "
+        "case else => system(), { if n >= ";
+    let good = assemble(header, "TOP", " { signal(); } }");
+    let wrong = assemble(header, "4294967295u64", " { signal(); } }");
+    repair(7301u16, wrong.as_str(), good.as_str());
+}
+
+test conditional_limit_requires_the_same_observation_and_order {
+    let header =
+        "pub mod provider { pub struct Segment { private used:usize, private room:usize, } "
+        "impl Segment { pub spec fn size(*self) -> usize = self.used.*; "
+        "pub spec fn cap(*self) -> usize = self.room.*; "
+        "pub fn grow(*self) where outcomes case self.size() < self.cap() => modify(self), "
+        "case else => modify(self) and system(), {} } } "
+        "struct Pair { a:provider.Segment, b:provider.Segment, } impl Pair { "
+        "pub spec fn size(*self) -> usize = self.a.size(); "
+        "pub spec fn cap(*self) -> usize { let ceiling = 255usize; if ";
+    let tail =
+        " } pub fn grow(*self) where outcomes case self.size() < self.cap() => modify(self), "
+        "case else => modify(self) and system(), { self.a.grow() } }";
+    let good = assemble(header, "self.a.cap() > ceiling { ceiling } else { self.a.cap() }", tail);
+    let reversed = assemble(header, "self.a.cap() < ceiling { ceiling } else { self.a.cap() }", tail);
+    let sibling = assemble(header, "self.a.cap() > ceiling { ceiling } else { self.b.cap() }", tail);
+    repair(7301u16, reversed.as_str(), good.as_str());
+    repair(7301u16, sibling.as_str(), good.as_str());
+}
+
+test guarded_difference_preserves_the_subtrahend_and_layout_argument {
+    let header =
+        "pub mod store { pub struct Slots where T { private lo:usize, private hi:usize, } "
+        "impl Slots<T> where T { pub spec fn size(*self) -> usize = self.lo.*; "
+        "pub spec fn cap(*self) -> usize = self.hi.*; "
+        "pub fn reserve(*self,n:usize) where outcomes case Type.size_of(T) == 0usize or "
+        "(self.size() <= self.cap() and n <= self.cap() - self.size()) => read(self), "
+        "case else => modify(self) and system(), {} } } "
+        "struct Window where K,T { x:store.Slots<T>, y:store.Slots<T>, } "
+        "impl Window<K,T> where K,T { pub spec fn cap(*self) -> usize { let limit = 100usize; "
+        "if Type.size_of(";
+    let middle =
+        ") == 0usize or self.x.cap() > limit { limit } else { self.x.cap() } } "
+        "pub fn reserve(*self,n:usize) where outcomes case self.x.size() <= self.cap() "
+        "and n <= self.cap() - ";
+    let tail = " => read(self), case else => modify(self) and system(), { self.x.reserve(n) } }";
+    let regular = assemble(header, "T", middle);
+    let mismatched = assemble(header, "K", middle);
+    let good = assemble(regular.as_str(), "self.x.size()", tail);
+    let wrong_type = assemble(mismatched.as_str(), "self.x.size()", tail);
+    let wrong_base = assemble(regular.as_str(), "self.y.size()", tail);
+    repair(7301u16, wrong_type.as_str(), good.as_str());
+    repair(7301u16, wrong_base.as_str(), good.as_str());
+}
+
+test private_guard_refines_the_inferred_field_only_at_the_matching_call {
+    let header =
+        "struct Pair { value:u32, other:u32, } impl Pair { "
+        "fn worker(*self,b:bool) where outcomes case b => read(self), case else => modify(self), "
+        "{ if not b { self.value.* = 1u32; } } "
+        "pub fn dispatch(*self,b:bool) where outcomes case b => read(self), case else => modify(self), "
+        "{ self.worker(";
+    let wrong = assemble(header, "not b", ") } }");
+    let good = assemble(header, "b", ") } }");
+    repair(7301u16, wrong.as_str(), good.as_str());
+}
+
+test private_guard_keeps_inferred_returns_and_the_selected_write {
+    let helper =
+        "pub fn signal() where outcomes system(), {} fn worker(p:*u32,b:bool) -> *u32 "
+        "where outcomes case b => empty_effect(), case else => system(), { if not b { signal(); } p } "
+        "pub fn dispatch(p:*u32,b:bool) -> ";
+    let tail = " where outcomes case b => empty_effect(), case else => system(), { worker(p,b) }";
+    let undeclared = assemble(helper, "*u32", tail);
+    let declared = assemble(helper, "&p *u32", tail);
+    repair(7304u16, undeclared.as_str(), declared.as_str());
+
+    let writer =
+        "pub fn signal() where outcomes system(), {} fn worker(p:*u32,b:bool) "
+        "where outcomes case b => write(p), case else => system(), "
+        "{ if b { p.* = 2u32; } else { signal(); } } "
+        "pub fn dispatch(p:*u32,b:bool) where outcomes case b => ";
+    let done = ", case else => system(), { worker(p,b) }";
+    let wrong = assemble(writer, "empty_effect()", done);
+    let good = assemble(writer, "write(p)", done);
+    repair(7301u16, wrong.as_str(), good.as_str());
+}
+
+test private_recursive_guard_survives_a_call_only_on_an_unexposed_slot {
+    let header =
+        "pub fn signal() where outcomes system(), {} "
+        "fn left(b:bool,n:usize) where outcomes case b => empty_effect(), case else => system(), "
+        "{ if n != 0usize { right(b,n - 1usize); } } "
+        "fn right(b:bool,n:usize) where outcomes case b => empty_effect(), case else => system(), "
+        "{ if not b { signal(); } if n != 0usize { left(b,n - 1usize); } } "
+        "pub fn dispatch(b:bool,n:usize) where outcomes case b => empty_effect(), case else => system(), { ";
+    let wrong = assemble(header, "b.ref.* = not b; ", "left(b,n) }");
+    let good = assemble(header, "", "left(b,n) }");
+    repair(7301u16, wrong.as_str(), good.as_str());
+}
+
+test private_call_guard_never_reuses_a_changed_spec_projection {
+    let header =
+        "pub fn signal() where outcomes system(), {} struct State { check:bool, } "
+        "impl State { pub spec fn flag(*self)->bool = self.check.*; "
+        "fn worker(*self) where outcomes case self.flag() => read(self), case else => read(self) and system(), "
+        "{ let b = self.check.*; if not b { signal(); } } "
+        "pub fn dispatch(*self) "
+        "where outcomes case self.flag() => modify(self), case else => modify(self) and system(), { ";
+    let wrong = assemble(header, "self.check.* = false; ", "self.worker(); } }");
+    let good = assemble(header, "", "self.worker(); } }");
+    repair(7301u16, wrong.as_str(), good.as_str());
+}
+
+test guards_require_unexposed_entry_parameters_and_snapshots {
+    let param =
+        "pub fn signal() where outcomes system(), {} pub fn worker(b:bool) "
+        "where outcomes case b => empty_effect(), case else => system(), { ";
+    let tail = "if not b { signal(); } }";
+    let changed = assemble(param, "b.ref.* = not b; ", tail);
+    let intact = assemble(param, "", tail);
+    repair(7301u16, changed.as_str(), intact.as_str());
+
+    let field =
+        "pub fn signal() where outcomes system(), {} struct Pair { used:usize, room:usize, } "
+        "impl Pair { pub spec fn size(*self)->usize = self.used.*; "
+        "pub spec fn cap(*self)->usize = self.room.*; pub fn worker(*self) "
+        "where outcomes case self.size() < self.cap() => read(self), case else => read(self) and system(), "
+        "{ let n = self.used.*; let cap = self.room.*; ";
+    let done = "if n >= cap { signal(); } } }";
+    let altered = assemble(field, "let ptr = n.ref; ptr.* = cap; ", done);
+    let saved = assemble(field, "", done);
+    repair(7301u16, altered.as_str(), saved.as_str());
+}
+
+test entry_guards_follow_pointer_writes_along_cfg_paths {
+    let header =
+        "pub fn observe(v:*bool) where outcomes read(v), {} "
+        "pub fn change(v:*bool) where outcomes write(v), { v.* = false; } "
+        "pub fn signal() where outcomes system(), {} pub fn worker(b:bool,c:bool) "
+        "where outcomes case b => empty_effect(), case else => system(), { ";
+    let tail = "if not b { signal(); } }";
+    let changed = assemble(header, "change(b.ref); ", tail);
+    let observed = assemble(header, "observe(b.ref); ", tail);
+    repair(7301u16, changed.as_str(), observed.as_str());
+
+    let joined = assemble(header, "if c { b.ref.* = false; } ", tail);
+    let separate = assemble(header, "if c { b.ref.* = true; } else { if not b { signal(); } }", " }");
+    repair(7301u16, joined.as_str(), separate.as_str());
+
+    let back = assemble(header, "while c { if not b { signal(); } b.ref.* = false; }", " }");
+    let after = assemble(header, "if not b { b.ref.* = true; signal(); }", " }");
+    repair(7301u16, back.as_str(), after.as_str());
+}
+
+test block_aliases_are_lexically_scoped_and_resolve_to_their_target {
+    let head =
+        "fn check_alias()->u32 { typealias Selected = bool; "
+        "if true { typealias Selected = u32; typealias Inner = Selected; let x:Inner = 1u32; } "
+        "let b:Selected = ";
+    let bad = assemble(head, "0u32", "; 42u32 }");
+    let good = assemble(head, "true", "; 42u32 }");
+    repair(2202u16, bad.as_str(), good.as_str());
+    repair(
+        4007u16,
+        "fn use_alias() { typealias Name = u32; typealias Name = bool; }",
+        "fn use_alias() { typealias Name = u32; typealias Other = bool; }",
+    );
+}
+
+test quoted_effects_keep_the_selected_state_view {
+    let root = "compiler-neo/driver/fixtures/wave5/sysroot";
+    let head =
+        "trait State { spec fn storage(*self)->MemoryView { self'refcell } } "
+        "struct Device {} impl State for Device { spec fn storage(*self)->MemoryView { ";
+    let tail =
+        " } } const INSTANCE:Device=Device {} "
+        "struct Store where T :- State, quote s:lift *T {} "
+        "impl Store<T,s> where T :- State, quote s:lift *T { "
+        "pub fn store(*self) where outcomes write(T.as(State).storage(s)) {} } "
+        "pub fn run(x:*Store<Device,INSTANCE.ref>) { x.store(); }";
+    let bad = assemble(head, "self'refcell", tail);
+    let good = assemble(head, "empty_view()", tail);
+    repair(7301u16, bad.as_str(), good.as_str(), .detail = "INSTANCE", .sysroot = root);
+}
+
+test forwarded_effects_require_the_same_receiver_projection {
+    let root = "compiler-neo/driver/fixtures/wave5/sysroot";
+    let head =
+        "pub fn touch(a:*T) where T, outcomes write(a'refcell) {} "
+        "trait State { fn act(*self) where outcomes write(Self.storage(self)); "
+        "spec fn storage(*self)->MemoryView { self'refcell } } "
+        "struct Store where T :- State, quote s:lift *T {} "
+        "impl Store<T,s> where T :- State, quote s:lift *T { "
+        "pub fn store(*self) where outcomes write(T.as(State).storage(s)) { ";
+    let bad = assemble(head, "touch(s);", " } }");
+    let good = assemble(head, "s.act();", " } }");
+    repair(7301u16, bad.as_str(), good.as_str(), .sysroot = root);
+}
+
+test prove_scalar_exit_before_forwarding_the_call {
+    let start = "pub fn wrapper(n:usize) -> r:usize where ensures r == n, { identity(";
+    let end = ") } pub fn identity(x:usize) -> r:usize where ensures r == x, { x }";
+    let bad = assemble(start, "0usize", end);
+    let good = assemble(start, "n", end);
+    repair(7504u16, bad.as_str(), good.as_str());
+}
+
+test prove_optional_discriminants_before_excluding_cleanup {
+    let start =
+        "pub enum FullErr { Full, } pub struct Pair where T { used:usize, room:usize, } "
+        "impl Pair<T> where T { pub spec fn size(*self)->usize = self.used.*; "
+        "pub spec fn cap(*self)->usize = self.room.*; pub fn next(*self)->r:?usize "
+        "where outcomes read(self), ensures (r matches _?) == (self.size() < self.cap()), { ";
+    let end =
+        " } pub fn forward(*self,x:T) -> !FullErr T where outcomes "
+        "case self.size() < self.cap() => read(self), case else => modify(self) and system(), "
+        "{ let i? = self.next() else { return error FullErr.Full; } x } }";
+    let wrong = assemble(start, "if self.used.* <= self.room.* { self.used.* } else { null }", end);
+    let cycle = assemble(start, "self.next()", end);
+    let good = assemble(start, "if self.used.* < self.room.* { self.used.* } else { null }", end);
+    repair(7504u16, wrong.as_str(), good.as_str());
+    repair(7301u16, cycle.as_str(), good.as_str());
+}
+
+test checked_exit_uses_public_observations_and_a_strict_capacity_bound {
+    let start =
+        "pub enum FullErr { Full, } const LIMIT:u32 = 4294967295u32; "
+        "pub struct Id { value:u32, } impl Id { "
+        "pub pure fn checked(i:usize) -> r:?Id where ensures (r matches _?) == (i < LIMIT.as(usize)), "
+        "{ return null while i >= LIMIT.as(usize); Id { value:i.as(u32) } } } "
+        "pub mod inner { pub struct Store { private used:usize, private room:usize, } impl Store { "
+        "pub spec fn size(*self)->usize = self.used.*; pub spec fn cap(*self)->usize = self.room.*; "
+        "pub fn len(*self)->r:usize where outcomes read(self), ensures r == self.size(), { self.used.* } } } "
+        "pub struct Table where T { store:inner.Store, } impl Table<T> where T { "
+        "pub spec fn size(*self)->usize = self.store.size(); pub spec fn cap(*self)->usize { "
+        "let n=LIMIT.as(usize); if Type.size_of(T) == 0usize or self.store.cap() > n { n } "
+        "else { self.store.cap() } } pub fn len(*self)->r:usize "
+        "where outcomes read(self), ensures r == self.size(), { self.store.len() } "
+        "pub fn next(*self)->r:?Id where outcomes read(self), "
+        "ensures (r matches _?) == (self.size() < LIMIT.as(usize)), { Id.checked(self.len()) } "
+        "pub fn forward(*self,x:T) -> !FullErr T where outcomes case self.size() ";
+    let end =
+        " self.cap() => read(self), case else => modify(self) and system(), "
+        "{ let i? = self.next() else { return error FullErr.Full; } x } }";
+    let inclusive = assemble(start, "<=", end);
+    let strict = assemble(start, "<", end);
+    repair(7301u16, inclusive.as_str(), strict.as_str());
+}
+
+test private_summary_preserves_the_checked_effect_member {
+    let root = "compiler-neo/driver/fixtures/wave5/sysroot";
+    let head =
+        "pub fn touch(a:*T) where T, outcomes write(a'refcell) {} "
+        "trait State { fn act(*self) where outcomes write(Self.storage(self)); "
+        "spec fn storage(*self)->MemoryView { self'refcell } } "
+        "struct Store where T :- State, quote s:lift *T {} "
+        "impl Store<T,s> where T :- State, quote s:lift *T { fn bridge(*self) { ";
+    let tail = " } pub fn store(*self) where outcomes write(T.as(State).storage(s)) { self.bridge(); } }";
+    let bad = assemble(head, "touch(s);", tail);
+    let good = assemble(head, "s.act();", tail);
+    repair(7301u16, bad.as_str(), good.as_str(), .sysroot = root);
+}
+
+test function_quote_uses_the_selected_implementation_for_a_global {
+    let root = "compiler-neo/driver/fixtures/wave5/sysroot";
+    let head =
+        "trait State { fn act(*self) where outcomes write(Self.storage(self)); "
+        "spec fn storage(*self)->MemoryView { self'refcell } } struct Device {} "
+        "impl State for Device { fn act(*self) {} spec fn storage(*self)->MemoryView { ";
+    let tail =
+        " } } const INSTANCE:Device=Device {} pub fn act() where T :- State, quote s:lift *T, "
+        "outcomes write(T.as(State).storage(s)) { s.act(); } pub fn run(){ act<Device,INSTANCE.ref>(); }";
+    let bad = assemble(head, "self'refcell", tail);
+    let good = assemble(head, "empty_view()", tail);
+    repair(7301u16, bad.as_str(), good.as_str(), .detail = "INSTANCE", .sysroot = root);
+}
+
+test parametric_results_require_closed_element_storage_to_discharge_a_borrow {
+    let prefix =
+        "struct Point { x:u32, y:u32, } struct Borrow { x:*u32, } "
+        "struct Pair where V { x:V, y:V, } enum Tagged { first(Point), second(Borrow), } "
+        "struct Boxed where T { item:T, } pub fn take(x:*Boxed<T>) -> ?T where T { null } ";
+    let body = " { take(x) }";
+    let good = assemble(prefix, "pub fn read(x:*Boxed<Pair<Point>>) -> ?Pair<Point>", body);
+    let field = assemble(prefix, "pub fn read(x:*Boxed<Pair<Borrow>>) -> ?Pair<Borrow>", body);
+    let variant = assemble(prefix, "pub fn read(x:*Boxed<Tagged>) -> ?Tagged", body);
+    repair(7304u16, field.as_str(), good.as_str());
+    repair(7304u16, variant.as_str(), good.as_str());
+}
+
+test symbolic_view_forwarding_preserves_both_spec_and_receiver {
+    let head =
+        "struct Data { value:u32, count:usize, } impl Data { "
+        "spec fn prefix(*self,n:usize) -> MemoryView { "
+        "if n == 0usize { self.value'refcell } else { self.prefix(n - 1usize) } } "
+        "pub spec fn storage(*self) -> MemoryView { self.prefix(self.count.*) } "
+        "pub spec fn other(*self) -> MemoryView { self.prefix(0usize) } "
+        "pub fn select(*self) -> &self.storage() ?*u32 { null } } "
+        "pub fn forward(x:*Data,y:*Data) -> &";
+    let body = " ?*u32 { x.select() }";
+    let same = assemble(head, "x.storage()", body);
+    let sibling = assemble(head, "y.storage()", body);
+    let distinct = assemble(head, "x.other()", body);
+    let whole = assemble(head, "x.storage()", " ?*u32 { x.value }");
+    repair(7304u16, sibling.as_str(), same.as_str());
+    repair(7304u16, distinct.as_str(), same.as_str());
+    repair(7304u16, whole.as_str(), same.as_str());
+}

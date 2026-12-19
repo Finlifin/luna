@@ -19,6 +19,7 @@ use std.prelude.*;
 use val.ComptimeVal;
 
 struct Frame {
+    impl_prefix: usize = 0usize,
     instance: ?TermId = null,
     closure: ComptimeVal = ComptimeVal.UNINIT,
     base: usize,
@@ -37,6 +38,7 @@ struct Vm {
     depth: u32 = 0u32,
     spent: u64 = 0u64,
     staged: Vec<reflection.Staged>,
+    implicit_site: ?Tuple<SymId, u32> = null,
     session: ?*meta_session.MetaSession = null,
     saved: ?meta_session.Mark = null,
     projected: Vec<receivers.Loan> = Vec<receivers.Loan>.new(),
@@ -295,7 +297,18 @@ impl Vm {
             return error ComptimeErr.InvalidBody while not pool.contains(t);
             args.push(TypeRef.pure_core(t));
         }
-        let actual = pool.subst_term(term, args.as_slice());
+
+        -- The lexical impl and the method both number their first
+        -- parameter zero. Instantiate each at its own binder depth.
+        let actual = if f.impl_prefix == 0usize {
+            pool.subst_term(term, args.as_slice())
+        } else {
+            let all = args.as_slice();
+            let parent = all.slice(0usize, f.impl_prefix).ok_or(ComptimeErr.InvalidBody)!;
+            let local = all.slice(f.impl_prefix, n).ok_or(ComptimeErr.InvalidBody)!;
+            let inner = pool.try_instantiate(TypeRef.pure_core(term), parent, .under = 1u32).unwrap();
+            pool.try_instantiate(inner, local).unwrap()
+        }
         return error ComptimeErr.EscapingReference while actual.has_runtime_env();
         actual.core
     }
@@ -306,12 +319,20 @@ impl Vm {
     fn bound_operand(*self, f: Frame, term: TermId) -> !ComptimeErr TermId {
         let pool = self.pool.*;
         let (depth, index, sort) = pool.bound_parts(term);
-        return error ComptimeErr.InvalidBody while depth != 0u32 or sort > 1u32;
+        return error ComptimeErr.InvalidBody while depth > 1u32 or sort > 1u32;
         var position = index.as(usize);
         if f.instance is instance? do {
             let count = pool.extra_word(instance, 1usize).ok_or(ComptimeErr.InvalidBody)!.as(usize);
-            return self.specialize(f, term) while position < count;
-            position -= count;
+            return error ComptimeErr.InvalidBody while count < f.impl_prefix;
+            if depth == 1u32 {
+                return error ComptimeErr.InvalidBody while position >= f.impl_prefix;
+                return self.specialize(f, term);
+            }
+            let local = count - f.impl_prefix;
+            return self.specialize(f, term) while position < local;
+            position -= local;
+        } else {
+            return error ComptimeErr.InvalidBody while depth != 0u32;
         }
         let at = f.base + position;
         let cell = self.slots.cells.get(at).ok_or(ComptimeErr.InvalidBody)!;

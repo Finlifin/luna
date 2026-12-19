@@ -1,6 +1,7 @@
 {-
     Each recursive component reads the previous round's drafts. A private
-    callee outside this table is consulted only within its own module.
+    callee in another module is available to interface checks only after
+    the package's private verification groups have sealed.
     Public, imported and method declarations use signature data alone.
 -}
 use contracts.boundary;
@@ -64,6 +65,10 @@ impl Behavior {
 struct Draft {
     behavior: Behavior,
     facts: Vec<Fact> = Vec<Fact>.new(),
+
+    -- A declaration may project the result of a callback. Its argument
+    -- paths remain symbolic until the caller supplies a concrete target.
+    callback_views: Vec<luna_pool.TermId> = Vec<luna_pool.TermId>.new(),
     default_bound: bool = false,
     declared_bound: bool = false,
     parametric_returns: bool = false,
@@ -94,10 +99,23 @@ impl Draft {
         changed
     }
 
-    fn decode(*self, words: Slice<u32>, .spec_projection: bool = false) -> !VerifyErr void {
+    fn decode(
+        *self,
+        words: Slice<u32>,
+        .spec_projection: bool = false,
+        .views: ?*Vec<u32> = null,
+    ) -> !VerifyErr void {
         return error VerifyErr.CfgMalformed while words.len() % Fact.WIDTH != 0usize;
+        var at = 0usize;
         for i in 0usize..words.len() / Fact.WIDTH {
-            let fact = Fact.decode(words, i * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
+            var fact = Fact.decode(words, i * Fact.WIDTH).ok_or(VerifyErr.CfgMalformed)!;
+            if views is list? do {
+                if list.get(at) == i.as(u32) {
+                    let raw = list.get(at + 1usize).ok_or(VerifyErr.CfgMalformed)!;
+                    fact.place.projection = DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)!;
+                    at += spec_projection.select(3usize, 2usize);
+                }
+            }
 
             -- A MemoryView template describes the storage a spec denotes.
             -- It is not a runtime borrow of the spec result itself.
@@ -122,6 +140,9 @@ impl Draft {
             }
             continue while spec_projection and fact.action == .returned;
             self.facts.push(fact);
+        }
+        if views is list? do {
+            return error VerifyErr.CfgMalformed while at != list.len();
         }
     }
 
@@ -149,7 +170,7 @@ impl Draft {
     fn has_outcomes(*self) -> bool {
         for i in 0usize..self.facts.len() {
             return true while not (self.facts.get(i).unwrap().action
-                matches .sub_view or .separated or .returned);
+                matches .sub_view or .separated or .capability or .returned);
         }
         false
     }
@@ -170,7 +191,15 @@ impl Draft {
         let method_bound = implementation.is_some();
         var d = Self { behavior: Behavior { purity: sig.pure_call.select(4u8, 0u8), stack: null } }
         if not method_bound and not sig.views.is_empty() {
-            let inputs = sig.opaque_view_inputs(fc.pool)!;
+            if declaration.is_some() {
+                for i in 0usize..sig.views.len() {
+                    let view = sig.views.get(i).unwrap();
+                    if fc.pool.tag_of(view) == .call_view {
+                        d.callback_views.push(view);
+                    }
+                }
+            }
+            let inputs = sig.opaque_view_inputs(fc.pool, .defer_callbacks = declaration.is_some())!;
             d.facts.extend_from_slice(inputs.as_slice());
         }
         let id? = declaration else {
@@ -202,7 +231,12 @@ impl Draft {
 
             -- Projection templates belong to signature resolution.
             -- Never widen an explicit implementation return constraint.
-            d.decode(words.as_slice(), .spec_projection = true)!;
+            let views: ?Vec<u32> = if method_bound { null } else { fc.decls.effect_views(id) }
+            if views is list? do {
+                d.decode(words.as_slice(), .spec_projection = true, .views = list.ref)!;
+            } else {
+                d.decode(words.as_slice(), .spec_projection = true)!;
+            }
         }
 
         -- A concrete member without its own outcomes is still bound
@@ -215,7 +249,7 @@ impl Draft {
                 applied.decode(bound.as_slice(), .spec_projection = true)!;
                 for i in 0usize..applied.facts.len() {
                     let fact = applied.facts.get(i).unwrap();
-                    continue while fact.action matches .separated or .sub_view;
+                    continue while fact.action matches .separated or .sub_view or .capability;
                     d.facts.push(fact);
                 }
             }
@@ -320,8 +354,25 @@ struct Oracle {
     table: Vec<Draft> = Vec<Draft>.new(),
 }
 
+-- Never make a private fixed point depend on which other module ran
+-- first. Interface bodies run after the private publication barrier.
+fn published_scope(fc: *Fcu<>, caller: DeclId, callee: DeclId) -> !VerifyErr bool {
+    let a = fc.decls.metadata(caller).ok_or(VerifyErr.CfgMalformed)!;
+    let b = fc.decls.metadata(callee).ok_or(VerifyErr.CfgMalformed)!;
+    let same = a.module == b.module;
+    let owner? = fc.decls.source(caller) else { return same; }
+    let target? = fc.decls.source(callee) else { return same; }
+    owner.pkg == target.pkg and (same or boundary(fc, caller))
+}
+
 impl Oracle {
     fn resolve(*self, fc: *Fcu<>, caller: DeclId, id: DeclId) -> !VerifyErr Draft {
+        -- An SCC draft contains concrete effects, not ordered callback
+        -- recipes. A private wrapper still exports its symbolic invocation
+        -- to local callers, including while the component is being solved.
+        if not boundary(fc, id) and (call_projections.declared(fc, id)!) {
+            return Draft.from_declaration(fc, id);
+        }
         if self.indices.get(id) is idx? do {
             let item = self.table.get_ref(idx).ok_or(VerifyErr.CfgMalformed)!;
             var d = Draft { behavior: item.behavior.* }
@@ -329,9 +380,7 @@ impl Oracle {
             return d;
         }
         if not boundary(fc, id) {
-            let a = fc.decls.metadata(caller).ok_or(VerifyErr.CfgMalformed)!;
-            let b = fc.decls.metadata(id).ok_or(VerifyErr.CfgMalformed)!;
-            if a.module == b.module {
+            if (published_scope(fc, caller, id)!) {
                 let cert = fc.certificate(id)! {
                     _ => return error VerifyErr.CfgMalformed,
                 }
@@ -339,7 +388,8 @@ impl Oracle {
                     let s = value.summary;
                     let bytes: ?u32 = if s.stack_bound_kind != 0u8 { s.stack_bytes } else { null }
                     var d = Draft { behavior: Behavior { purity: s.purity, flags: s.flags, stack: bytes } }
-                    d.decode(s.words(value.words.as_slice(), 0usize).ok_or(VerifyErr.CfgMalformed)!)!;
+                    let physical = s.words(value.words.as_slice(), 0usize).ok_or(VerifyErr.CfgMalformed)!;
+                    d.decode(physical, .views = value.ref.effect_members)!;
                     d.decode(s.words(value.words.as_slice(), 1usize).ok_or(VerifyErr.CfgMalformed)!)!;
                     if s.contract_boundary == 0u8 and s.reachability.len != 0u32 {
                         d.restore_projection(fc, id)!;

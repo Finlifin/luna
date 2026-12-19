@@ -269,7 +269,44 @@ impl PredicateRole {
     }
 }
 
+-- The disk code for alignment is the base-two exponent plus two.
+-- Codes 0 and 1 denote permissions, never alignment values.
+pub enum AccessRequirement {
+    read_only,
+    writable,
+    alignment(u32),
+}
+
+derive Clone, Copy, Eq for AccessRequirement;
+
+impl AccessRequirement {
+    pub fn decode(code: u32) -> ?Self {
+        return null while code > 33u32;
+        code match {
+            0u32 => .read_only,
+            1u32 => .writable,
+            _ => .alignment(1u32.wrapping_shl(code - 2u32)),
+        }
+    }
+
+    pub fn code(self) -> ?u32 {
+        self match {
+            .read_only => 0u32,
+            .writable => 1u32,
+            .alignment(n) => {
+                return null while n == 0u32 or builtin.math.bit_and(n, n - 1u32) != 0u32;
+                var power = 0u32;
+                while n.wrapping_shr(power) > 1u32 {
+                    power += 1u32;
+                }
+                2u32 + power
+            },
+        }
+    }
+}
+
 pub enum SpecExpr {
+    capability { value: ExprId, required: AccessRequirement },
     condition_check { role: PredicateRole, condition: ExprId },
     root { empty: bool, kind: u32 },
     unary { kind: u8, operand: ExprId },

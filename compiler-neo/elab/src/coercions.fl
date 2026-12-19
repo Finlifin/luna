@@ -20,10 +20,14 @@ fn spec_member(fc: *Fcu<>, d: DeclId) -> !ElabErr bool {
 
 -- A pointer specialization can specify a different region. Only inline
 -- the builtin implementation when its entire result is self'refcell.
-fn direct_referent(input: UnitInput, member: DeclId) -> bool {
+fn direct_referent(input: UnitInput, iface: DeclId, member: DeclId) -> bool {
     let file? = input.for_decl(member) else { return false; }
     let h = file.hir;
-    return false while ingest.builtin_package(input) != h.pkg.*;
+
+    -- The protocol and its primitive pointer implementation move together.
+    -- A downstream specialization must keep its own selected view.
+    let provider? = input.for_decl(iface) else { return false; }
+    return false while provider.hir.pkg.* != h.pkg.*;
     let owner = file.owner(member).unwrap();
     let body? = owner.body else { return false; }
     let block = h.node(body).unwrap();
@@ -79,13 +83,31 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let out = self.component(signature, self.signature_term(sig, 0usize)!);
         return error ElabErr.TypeMismatch while receiver != t or out != ty(TermId.ty_memory_view);
 
-        if pointer and direct_referent(self.input.*, member) {
+        if pointer and direct_referent(self.input.*, iface, member) {
             body.rollback(mark);
             return self.pointer_cell(n, value);
         }
 
         let args = [calls.Argument { source: self.site.*, index: 0usize, value: value }];
-        self.emit_call(n, invoke, args.as_slice(), Slice<ExprId>.empty(), out, luna_pool.RuntimeEnvId.empty)
+        let call =
+            self
+                .emit_call(
+                    n,
+                    invoke,
+                    args.as_slice(),
+                    Slice<ExprId>.empty(),
+                    out,
+                    luna_pool.RuntimeEnvId.empty,
+                )!;
+
+        -- Inside an expanded spec, match arms and forwarded results need
+        -- their selected projection too. Generic evidence stays symbolic.
+        return call while self.spec_depth.* == 0u32;
+        let slot? = invoke.witness else { return call; }
+        let selected = body.body.witness_of(slot).ok_or(ElabErr.InvalidCall)!;
+        return call while not (selected.kind
+            matches .frozen_impl(_) or .local_impl(_) or .mounted_named_impl(_));
+        spec_views.referent(self, n, call)
     }
 
     -- Reachability constrains the origin of a returned value. The
