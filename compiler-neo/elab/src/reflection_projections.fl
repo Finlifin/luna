@@ -184,7 +184,19 @@ fn argument(args: Slice<Argument>, index: usize) -> !ElabErr ExprId {
 }
 
 fn constant(fc: *Fcu<>, body: *luna_body_ir.BodyIr<>, id: ExprId, expected: RawTermTag) -> ?u32 {
-    let view = BodyExprView<.body = body> { id: id }
+    -- Each immutable local is initialized before the read. Moving to an
+    -- earlier initializer also bounds alias chains and excludes later writes.
+    var current = id;
+    while true {
+        let source = BodyExprView<.body = body> { id: current }
+        let .local_read(slot) = source else { break; }
+        let local = body.locals_slice()[slot.index()].*;
+        return null while local.is_mutable or local.is_param or not local.is_comptime;
+        let (_, value) = expr_stage.local_binding(body, slot, current.index())?;
+        return null while value.index() >= current.index();
+        current = value;
+    }
+    let view = BodyExprView<.body = body> { id: current }
     let value = view match {
         .constant(.unsigned(n))
             if expected == RawTermTag.val_int and n < u32.MAX.as(u64) => return n.as(u32),
@@ -387,6 +399,15 @@ fn position(
         },
     }
     let result = state.operand_type(out).ok_or(ElabErr.InvalidType)!;
+
+    -- The observation uses a symbolic alias shared with the method
+    -- signature. Revisit the projection in the selected branch, where
+    -- the same field must pass the exact pointee check below.
+    if state.observing_inline.* {
+        if state.pointee(result) is target? do {
+            return null while state.observed_types.contains(target.core);
+        }
+    }
     return error ElabErr.TypeMismatch while state.pointee(result) != field;
     index
 }

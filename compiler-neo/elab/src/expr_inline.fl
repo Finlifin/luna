@@ -102,26 +102,36 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let body = self.unit.*.body.body;
         let view = luna_body_ir.BodyExprView<.body = body> { id: id }
         let .reflection(.binary { op: .type_has_field, left, right }) = view else { return false; }
+        self.field_operands(left, right, mark).is_some()
+    }
+
+    fn field_operands(
+        *self,
+        left: ExprId,
+        right: ExprId,
+        mark: luna_body_ir.BodyMark,
+    ) -> ?Tuple<TermId, TermId> {
+        let body = self.unit.*.body.body;
         let subject = luna_body_ir.BodyExprView<.body = body> { id: left }
-        let .constant(.type_value(t)) = subject else { return false; }
-        return false while t.has_runtime_env() or not (fc.pool.tag_of(t.core) matches .nominal or .record);
+        let .constant(.type_value(t)) = subject else { return null; }
+        return null while t.has_runtime_env() or not (fc.pool.tag_of(t.core) matches .nominal or .record);
         let key = luna_body_ir.BodyExprView<.body = body> { id: right }
         var expr = right;
         if key is .local_read(slot) do {
             let local = body.locals_slice()[slot.index()].*;
-            return false while local.is_param or local.is_mutable or not local.is_comptime;
-            let (_, value)? = expr_stage.local_binding(body, slot, mark.expr_len) else { return false; }
+            return null while local.is_param or local.is_mutable or not local.is_comptime;
+            let (_, value)? = expr_stage.local_binding(body, slot, mark.expr_len) else { return null; }
             expr = value;
         }
         let symbol = luna_body_ir.BodyExprView<.body = body> { id: expr }
-        symbol match {
-            .constant(.symbol(_)) => true,
-            .constant(
-                .comptime_value(v),
-            ) => not v.has_runtime_env() and fc.pool.tag_of(v.core) == .val_symbol,
-            .constant(.term(v)) => fc.pool.tag_of(v) == .val_symbol,
-            _ => false,
+        let term = symbol match {
+            .constant(.symbol(sym)) => fc.pool.alloc_term(.val_symbol, sym.raw_u32()),
+            .constant(.comptime_value(v)) if not v.has_runtime_env() => v.core,
+            .constant(.term(v)) => v,
+            _ => return null,
         }
+        return null while fc.pool.tag_of(term) != .val_symbol;
+        (t.core, term)
     }
 
     fn fold_selector(

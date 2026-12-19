@@ -1,0 +1,48 @@
+trait Compare {
+    fn same(*self, other: *Self) -> bool;
+}
+
+derive fn by_kind for Compare
+where
+    requires Type.predicates.is_struct(Self),
+{
+    fn same(*self, other: *Self) -> bool {
+        const names = meta.names(Self);
+        inline for i in 0..names.len() {
+            const key: Symbol = names[i];
+            inline if Type.predicates.has_field(Self, key) {
+                let a = meta.field_ptr(self, key);
+                let b = meta.field_ptr(other, key);
+                if not a.as(Compare).same(b) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+struct Cell where T {
+    item: T,
+}
+
+derive Compare.use(by_kind) for Cell<T> where T :- Compare;
+
+struct Word {
+    x: u32,
+}
+
+impl Compare for Word {
+    fn same(*self, other: *Self) -> bool {
+        self.x.* == other.x.*
+    }
+}
+
+pub fn main() -> u32 {
+    let a = Cell<Word> { item: Word { x: 8u32 } }
+    let b = Cell<Word> { item: Word { x: 9u32 } }
+    if a.ref.as(Compare).same(b.ref) {
+        return 10u32;
+    }
+    if a.ref.as(Compare).same(a.ref) { 42u32 } else { 11u32 }
+}

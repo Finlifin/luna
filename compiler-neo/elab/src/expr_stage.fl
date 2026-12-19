@@ -224,20 +224,29 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         selector
     }
 
-    -- Only the names depend on the outer descriptor alone. Feed the
-    -- original expression to the VM so observations and budgets still
-    -- belong to the ordinary evaluation, including for a forwarding call.
-    fn fixed_names(*self, id: ExprId, mark: luna_body_ir.BodyMark) -> ?bool {
+    -- A shape determines its names. A shape and a known symbol can
+    -- also determine an open field type. Evaluate the original expression
+    -- in the VM so forwarding calls record observations and spend fuel.
+    fn fixed_projection(*self, id: ExprId, mark: luna_body_ir.BodyMark) -> ?bool {
         let body = self.unit.*.body.body;
         let view = BodyExprView<.body = body> { id: id }
         let (sel, argument) = view match {
             .reflection(.query { op: .reflect_unary, selector, operand }) => (selector, operand),
             .call(.simple { callee, arguments }) => {
-                return null while arguments.len != 1u32;
+                return null while arguments.len == 0u32 or arguments.len > 2u32;
                 let target = BodyExprView<.body = body> { id: callee }
                 let .constant(.function(d)) = target else { return null; }
-                let index = body.extra_slice()[arguments.start_usize()].*;
-                (self.field_names_query(d)?, ExprId.new(index)?)
+                let first = arguments.start_usize();
+                let arg = ExprId.new(body.extra_slice()[first].*)?;
+                if arguments.len == 2u32 {
+                    let key = ExprId.new(body.extra_slice()[first + 1usize].*)?;
+                    let (subject, sym) = self.field_operands(arg, key, mark)?;
+                    let src = fc.decls.source(d)?;
+                    return null while not src.owner.modifiers.is_pure
+                        or not src.owner.modifiers.is_comptime;
+                    return self.open_field_query(d, [subject, sym].as_slice());
+                }
+                (self.field_names_query(d)?, arg)
             },
             _ => return null,
         }
@@ -263,7 +272,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         var bindings = Vec<ExprId>.new();
         if
             open_comptime_call(fc, self.unit.*.body.body, mark, bindings.ref)
-                and not self.fixed_names(root, mark).unwrap_or(false)
+                and not self.fixed_projection(root, mark).unwrap_or(false)
         {
             return self.emit(n, RawOp.residual_comptime, root.raw_u32().as(u64), t);
         }
