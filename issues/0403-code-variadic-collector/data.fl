@@ -1,0 +1,11 @@
+pure comptime fn last(first: T, ...tail: meta.List<T>) -> T where T {
+    tail.last() match {
+        value? => value,
+        null => first,
+    }
+}
+
+pub fn main() -> i32 {
+    const k: i32 = last(42i32);
+    k
+}

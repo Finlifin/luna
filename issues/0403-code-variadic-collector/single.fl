@@ -1,0 +1,8 @@
+pure comptime fn pick(first: < |- i32 >) -> < |- i32 > {
+    first
+}
+
+pub fn main() -> i32 {
+    const result = pick('(42i32));
+    ~<result>
+}

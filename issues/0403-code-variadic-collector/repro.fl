@@ -1,0 +1,11 @@
+pure comptime fn pick(first: < |- i32 >, ...rest: meta.List< < |- i32 > >) -> < |- i32 > {
+    rest.last() match {
+        code? => code,
+        null => first,
+    }
+}
+
+pub fn main() -> i32 {
+    const result = pick('(42i32));
+    ~<result>
+}
