@@ -136,7 +136,7 @@ impl Graph {
     }
 
     fn load_sysroot(*self, dir: str) -> !ManifestErr void {
-        let names = ["attrs", "builtin", "meta", "build", "std", "verification"];
+        let names = ["attrs", "verification", "builtin", "meta", "build", "std"];
         for i in 0usize..names.len() {
             let path = join_paths(dir, names[i].*);
             let root = canonical(path.as_str())! {

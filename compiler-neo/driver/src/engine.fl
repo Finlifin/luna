@@ -61,7 +61,7 @@ where
         outcomes
             modify(self)
                 and kill(self.fs)
-                and builtin.read(path, text, .heap, .external)
+                and verification.read(path, text, .heap, .external)
                 and write(.heap, .external)
                 and kill(.heap, .external)
                 and system(),
@@ -77,7 +77,7 @@ where
         outcomes
             modify(self)
                 and kill(self.fs)
-                and builtin.read(path, .heap, .external)
+                and verification.read(path, .heap, .external)
                 and write(.heap, .external)
                 and kill(.heap, .external)
                 and system(),

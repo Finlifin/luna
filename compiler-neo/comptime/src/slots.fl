@@ -35,7 +35,7 @@ impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(.heap)
+                and verification.read(.heap)
                 and write(.heap)
                 and kill(self.cells.buffer(), .heap)
                 and system(),
@@ -116,7 +116,7 @@ impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
     where
         outcomes
             modify(self, arena, pool, A.as(Allocator).alloc_state_view(alloc))
-                and builtin.read(path, .heap, .external)
+                and verification.read(path, .heap, .external)
                 and write(.heap, .external)
                 and kill(arena.storage(), .heap, .external)
                 and system(),

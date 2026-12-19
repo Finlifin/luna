@@ -127,7 +127,7 @@ test forbid_public_glob {
 test implicit_preludes_skip_self_and_std {
     var sources = SourceMap<>.new();
     var strings = StringPool<>.new();
-    let names = ["attrs", "builtin", "meta", "build", "verification", "std"];
+    let names = ["attrs", "verification", "builtin", "meta", "build", "std"];
     let fields = ["a", "b", "c", "d", "e", "f"];
     var inputs = Vec<PackageSources>.new();
     for i in 0usize..names.len() {

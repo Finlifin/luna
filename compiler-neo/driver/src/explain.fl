@@ -23,8 +23,8 @@ struct Entry {
 derive Clone, Copy for Entry;
 
 impl AsCell for Entry {
-    spec fn as_cell(self) -> builtin.MemoryView =
-        builtin
+    spec fn as_cell(self) -> verification.MemoryView =
+        verification
             .union_view(
                 self.stage,
                 self.name,
