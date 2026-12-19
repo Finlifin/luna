@@ -6,6 +6,9 @@
 #include "viewporter.h"
 #include "xdg-decoration-unstable-v1.h"
 #include "xdg-shell.h"
+#include "xdg-foreign-unstable-v2.h"
+#include "xdg-dialog-v1.h"
+#include <libportal/portal.h>
 #include <glib.h>
 #include <pthread.h>
 #include <signal.h>
@@ -55,6 +58,15 @@ typedef struct {
 } Transfer;
 
 typedef struct Window {
+  struct Picker *picker;
+  struct zxdg_exporter_v2 *exporter;
+  struct zxdg_importer_v2 *importer;
+  struct zxdg_exported_v2 *exported;
+  struct zxdg_imported_v2 *imported;
+  struct xdg_wm_dialog_v1 *dialogs;
+  struct xdg_dialog_v1 *dialog;
+  char *export_handle;
+  bool accessibility;
   Transfer transfers[TRANSFERS];
   int paste_token;
   const char *pending_text, *text_type;
@@ -974,6 +986,7 @@ static const struct zwp_text_input_v3_listener input_listener = {
     .delete_surrounding_text = delete_text,
     .done = done};
 #include "transfer.h"
+#include "services.h"
 static void shm_format(void *d, struct wl_shm *shm, uint32_t format) {
 #if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
   // RGBA bytes already match XBGR on little-endian displays.
@@ -1002,6 +1015,9 @@ static void global(void *d, struct wl_registry *r, uint32_t name,
     wp_presentation_add_listener(w->timing, &time_listener, w);
     return;
   }
+  BIND(exporter, zxdg_exporter_v2, 1, 1)
+  BIND(importer, zxdg_importer_v2, 1, 1)
+  BIND(dialogs, xdg_wm_dialog_v1, 1, 1)
   BIND(compositor, wl_compositor, 4, 6)
   BIND(caption.manager, wl_subcompositor, 1, 1)
   if (!w->shm && v >= 1 && !strcmp(type, "wl_shm")) {
@@ -1052,6 +1068,14 @@ void sw_close(Window *w) {
 #define DROP(field, iface)                                                     \
   if (w->field)                                                                \
   iface##_destroy(w->field)
+  stop_picker(w);
+  free(w->export_handle);
+  DROP(dialog, xdg_dialog_v1);
+  DROP(dialogs, xdg_wm_dialog_v1);
+  DROP(imported, zxdg_imported_v2);
+  DROP(exported, zxdg_exported_v2);
+  DROP(exporter, zxdg_exporter_v2);
+  DROP(importer, zxdg_importer_v2);
   free(w->caption.title);
   for (int i = 0; i < 3; ++i) discard(&w->caption.buffers[i]);
   DROP(caption.view, wp_viewport);
@@ -1193,61 +1217,51 @@ int sw_take_feed(Window *w) {
 }
 
 int sw_wake_fd(Window *w) { return w->wake_fd; }
-void sw_wait(Window *w, int ms) {
+enum { WINDOW_FDS = 3 + TRANSFERS };
+static bool prepare_window(Window *w, struct pollfd *p, int *ms) {
   if (w->count || w->closed)
-    return;
+    return false;
   if (w->repeat_at) {
     int64_t left = (int64_t)w->repeat_at - (int64_t)sw_now();
     if (left <= 0) {
       key_event(w, w->repeat_key);
       w->repeat_at = sw_now() + w->repeat_ms;
-      return;
+      return false;
     }
-    if (ms < 0 || ms > left)
-      ms = left;
+    if (*ms < 0 || *ms > left)
+      *ms = left;
   }
-  struct pollfd p[3 + TRANSFERS] = {{wl_display_get_fd(w->display), POLLIN, 0},
-                        {w->wake_fd, POLLIN, 0},
-                        {w->feed ? w->feed->ready : -1, POLLIN, 0}};
-  nfds_t count = w->feed ? 3 : 2;
+  p[0] = (struct pollfd){wl_display_get_fd(w->display), POLLIN, 0};
+  p[1] = (struct pollfd){w->wake_fd, POLLIN, 0};
+  p[2] = (struct pollfd){w->feed ? w->feed->ready : -1, POLLIN, 0};
   for (int i = 0; i < TRANSFERS; i++) {
     Transfer *t = &w->transfers[i];
     p[i + 3] = (struct pollfd){t->fd, t->event ? POLLIN : POLLOUT, 0};
-    if (t->fd >= 0) count = i + 4;
   }
-  // The WSI implementation has its own event queue on this display. It
-  // may already have read our frame callback. Dispatch before sleeping,
-  // and pair every successful prepare with exactly one read or cancel.
   if (wl_display_prepare_read(w->display) < 0) {
     if (wl_display_dispatch_pending(w->display) < 0)
       w->closed = true;
-    return;
+    return false;
   }
   if (wl_display_flush(w->display) < 0) {
     if (errno != EAGAIN) {
       wl_display_cancel_read(w->display);
       w->closed = true;
-      return;
+      return false;
     }
     p[0].events |= POLLOUT;
   }
-  int rc;
-  if (w->wait_deadline && ms != 0) {
-    uint64_t now = sw_now_ns();
-    uint64_t left = w->wait_deadline > now ? w->wait_deadline - now : 0;
-    if (ms > 0 && left > (uint64_t)ms * 1000000)
-      left = (uint64_t)ms * 1000000;
-    struct timespec span = {left / 1000000000, left % 1000000000};
-    rc = ppoll(p, count, &span, NULL);
-  } else
-    rc = poll(p, count, ms);
+  return true;
+}
+
+static void finish_window(Window *w, struct pollfd *p, int rc, int err) {
   if (rc > 0 && (p[0].revents & (POLLIN | POLLERR | POLLHUP))) {
     if (wl_display_read_events(w->display) < 0 ||
         wl_display_dispatch_pending(w->display) < 0)
       w->closed = true;
   } else {
     wl_display_cancel_read(w->display);
-    if (rc < 0 && errno != EINTR)
+    if (rc < 0 && err != EINTR)
       w->closed = true;
   }
   for (int i = 0; rc > 0 && i < TRANSFERS; i++)
@@ -1260,6 +1274,71 @@ void sw_wait(Window *w, int ms) {
     (void)read(w->wake_fd, &completed, sizeof completed);
   }
 }
+
+// Merge the default GLib context with all prepared Wayland connections.
+// Dispatch callbacks only after each read has been completed or cancelled.
+void sw_wait_many(Window **windows, size_t n, int ms) {
+  if (!n || n > INT32_MAX / WINDOW_FDS)
+    return;
+  bool services = false;
+  for (size_t i = 0; i < n; i++) {
+    if (windows[i]->picker || windows[i]->accessibility)
+      services = true;
+    if (windows[i]->count || windows[i]->closed)
+      return;
+  }
+  GMainContext *ctx = g_main_context_default();
+  int priority = G_MAXINT, timeout = -1, extra = 0;
+  services = services && g_main_context_acquire(ctx);
+  if (services) {
+    if (g_main_context_prepare(ctx, &priority))
+      ms = 0;
+    extra = g_main_context_query(ctx, priority, &timeout, NULL, 0);
+  }
+  struct pollfd local[WINDOW_FDS + 16];
+  size_t count = n * WINDOW_FDS + extra;
+  struct pollfd *fds =
+      count <= G_N_ELEMENTS(local) ? local : g_new(struct pollfd, count);
+  GPollFD *other = (GPollFD *)(fds + n * WINDOW_FDS);
+  G_STATIC_ASSERT(sizeof(GPollFD) == sizeof(struct pollfd));
+  if (services) {
+    int needed = g_main_context_query(ctx, priority, &timeout, other, extra);
+    if (needed > extra)
+      goto out;
+    extra = needed;
+    count = n * WINDOW_FDS + extra;
+    if (timeout >= 0 && (ms < 0 || timeout < ms))
+      ms = timeout;
+  }
+  for (size_t i = 0; i < n; i++) {
+    if (!prepare_window(windows[i], fds + i * WINDOW_FDS, &ms)) {
+      for (size_t j = 0; j < i; j++)
+        wl_display_cancel_read(windows[j]->display);
+      goto out;
+    }
+  }
+  int rc;
+  if (n == 1 && windows[0]->wait_deadline && ms != 0) {
+    uint64_t now = sw_now_ns(), deadline = windows[0]->wait_deadline;
+    uint64_t left = deadline > now ? deadline - now : 0;
+    if (ms > 0 && left > (uint64_t)ms * 1000000)
+      left = (uint64_t)ms * 1000000;
+    struct timespec span = {left / 1000000000, left % 1000000000};
+    rc = ppoll(fds, count, &span, NULL);
+  } else
+    rc = poll(fds, count, ms);
+  int err = errno;
+  for (size_t i = 0; i < n; i++)
+    finish_window(windows[i], fds + i * WINDOW_FDS, rc, err);
+  if (services && rc >= 0 && g_main_context_check(ctx, priority, other, extra))
+    g_main_context_dispatch(ctx);
+out:
+  if (fds != local)
+    g_free(fds);
+  if (services)
+    g_main_context_release(ctx);
+}
+void sw_wait(Window *w, int ms) { sw_wait_many(&w, 1, ms); }
 void sw_wait_until(Window *w, uint64_t deadline) {
   w->wait_deadline = deadline;
   sw_wait(w, -1);

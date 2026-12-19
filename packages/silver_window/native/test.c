@@ -94,6 +94,25 @@ static void test_transfers(void) {
 
 int main(void) {
   test_transfers();
+  Window sample = {0};
+  GVariantBuilder b;
+  g_variant_builder_init(&b, G_VARIANT_TYPE_VARDICT);
+  const char *uris[] = {"file://remote/tmp/no", "file:///tmp/a%20b.svg", NULL};
+  g_variant_builder_add(&b, "{sv}", "uris", g_variant_new_strv(uris, -1));
+  GVariant *reply = g_variant_ref_sink(g_variant_builder_end(&b));
+  portal_response(&sample, reply, NULL, false);
+  portal_response(&sample, reply, NULL, true);
+  g_variant_unref(reply);
+  GError *cancel = g_error_new_literal(G_IO_ERROR, G_IO_ERROR_CANCELLED, "cancelled");
+  portal_response(&sample, NULL, cancel, false);
+  g_error_free(cancel);
+  portal_response(&sample, NULL, NULL, false);
+  assert(sample.count == 4 && sample.queue[0].kind == FILE_READY);
+  assert(!strcmp(sample.queue[0].text, "/tmp/a b.svg"));
+  assert(sample.queue[1].kind == SAVE_READY && sample.queue[2].kind == FILE_CANCELLED);
+  assert(sample.queue[3].kind == FILE_FAILED);
+  free(sample.queue[0].text);
+  free(sample.queue[1].text);
   Window ime = {0};
   preedit(&ime, NULL, "候选", 3, 6);
   commit(&ime, NULL, "已");
@@ -108,6 +127,21 @@ int main(void) {
   test_caption_surface();
   Window *w = sw_open("Silver native test", 484, 728);
   assert(w && !w->caption.surface);
+  Window *other = sw_open("Silver child", 320, 180);
+  assert(other && !sw_parent(w, w, 0));
+  if (w->exporter && other->importer)
+    assert(sw_parent(other, w, other->dialogs != NULL));
+  Window *pair[] = {w, other};
+  Event ignored;
+  while (sw_poll(w, &ignored)) {}
+  while (sw_poll(other, &ignored)) {}
+  uint64_t wake = 1;
+  assert(write(other->wake_fd, &wake, sizeof wake) == sizeof wake);
+  sw_wait_many(pair, 2, 50);
+  assert(!w->closed && !other->closed);
+  assert(read(other->wake_fd, &wake, sizeof wake) == -1 && errno == EAGAIN);
+  assert(sw_parent(other, NULL, 0));
+  sw_close(other);
   assert(cursor_size(NULL) == 24 && cursor_size("") == 24);
   assert(cursor_size("48") == 48 && cursor_size("0") == 24);
   assert(cursor_size("42px") == 24 && cursor_size("-1") == 24);

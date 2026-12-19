@@ -649,6 +649,12 @@ where
                         queue.post(root, WidgetEvent.clipboard_ready(id.*, ok.*));
                         break;
                     },
+                    .file_failed => queue.post(root, WidgetEvent.file_failed),
+                    .file_cancelled => queue.post(root, WidgetEvent.file_cancelled),
+                    .save_file(_) => {
+                        queue.post(root, WidgetEvent.save_file);
+                        break;
+                    },
                     .open_file(_) => {
                         queue.post(root, WidgetEvent.open_file);
                         break;

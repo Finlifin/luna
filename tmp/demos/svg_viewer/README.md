@@ -17,7 +17,8 @@ tmp/demos/svg_viewer/run.sh "art/my drawing.svg"
 ```
 
 The first command opens the bundled valley illustration. Relative paths
-resolve from the caller's directory. **Open SVG** uses KDialog or Zenity.
+resolve from the caller's directory. **Open SVG** opens the desktop portal asynchronously.
+KDialog or Zenity is used if the portal fails.
 A path argument also works without a file picker. Cancelling the picker
 or opening an invalid file leaves the current document in place.
 

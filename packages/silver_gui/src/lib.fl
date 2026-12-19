@@ -16,9 +16,13 @@
 pub use silver_draw.{Ease, Motion, Pose, Transition}
 
 pub mod overlay;
+
 pub use overlay.Overlay;
+
 pub mod interaction;
+
 pub use interaction.{Action, ActionGroup, Interaction, KeyResponse, Phase, Role, SemanticNode, Shortcut}
+
 pub mod app;
 pub mod fixed;
 pub mod mounting;
@@ -42,7 +46,7 @@ mod controls;
 pub mod desktop;
 mod window_frame;
 
-pub use silver_window.native.WindowDecoration;
+pub use silver_window.native.{FileDialog, WindowDecoration}
 
 pub mod viewport;
 pub mod scroll;
@@ -158,7 +162,9 @@ pub use silver_window.{KeyCode, KeyModifiers, PlatformKind, PointerButton, Windo
 pub use wgpu_kit.LinearColor;
 
 pub mod workspace;
+
 pub use workspace.{PageStack, Splitter}
 
 pub mod model;
+
 pub use model.{ColumnHeader, EditableModel, Expansion, ItemModel, Record, RowMap, Select, SelectionModel, SortColumn}

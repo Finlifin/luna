@@ -2,7 +2,11 @@
 
 导入 `silver_window.native.DesktopWindow` 可单独运行原生窗口。原来的 `silver_desktop` 包重新导出接口。`WindowManager` 仍提供逻辑状态、模拟输入和无窗口测试。原生窗口只由显式的 `DesktopWindow.open` 创建。
 
-从仓库根运行 `packages/silver_window/native/build.sh`，将 `packages/silver_window/target/native/libsilver_window.so` 复制到应用可执行文件的目录。Linux 加载器先检查可执行文件所在目录，再按系统动态库搜索路径查找。生成代码和库只写入 target。依赖 Linux、Wayland 客户端及光标库、xkbcommon、GLib 2、wayland-protocols、wayland-scanner、pkg-config 和 C11 编译器。
+从仓库根运行 `packages/silver_window/native/build.sh`，将 `packages/silver_window/target/native/libsilver_window.so` 复制到应用可执行文件的目录。Linux 加载器先检查可执行文件所在目录，再按系统动态库搜索路径查找。生成代码和库只写入 target。依赖 Linux、Wayland 客户端及光标库、xkbcommon、GLib 2、libportal、提供 xdg-dialog-v1 及 xdg-foreign-v2 的 wayland-protocols、wayland-scanner、pkg-config 和 C11 编译器。
+
+多窗口应用在同一 UI 线程对每个窗口排空事件并绘制，然后调用 `DesktopWindow.wait_many(windows)` 一次等待。子窗口可用 `set_parent(parent.ref, .modal=true)` 请求模态，缺少相应合成器协议时返回 false，传 null 解除关系。
+
+`choose_file(.open, "Open", .pattern="*.svg")` 通过桌面 Portal 异步选择本地文件。每个窗口同时只显示一个选择器，重复请求合并。支持 .multiple、.folder 和 .save，事件分别交付 open_file、save_file、file_cancelled 或 file_failed。一次多选受窗口事件队列容量限制。UI 线程应拥有 GLib 默认上下文。
 
 1. 使用逻辑尺寸打开窗口。应用持有窗口，Drop 按顺序释放资源。平台层使用 xdg-shell、wl_shm、每窗口独立的连接和至多三块共享缓冲区。
 2. 调用 poll_event 排空事件。指针和 resized 都采用物理像素。收到 resized 后重建绘制目标。支持 fractional-scale-v1 和 viewporter，缺失时按合成器支持的整数缩放处理。

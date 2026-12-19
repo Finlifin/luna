@@ -73,6 +73,8 @@ impl CanvasFrame {
 }
 
 pub trait CanvasView {
+    fn window_requests(*self, win: *DesktopWindow) -> bool = false;
+    fn file_dialog_failed(*self) -> bool = false;
     fn open_file(*self, path: str) -> bool = false;
 
     -- Called once before composing a dirty frame, including the first frame.
@@ -261,6 +263,11 @@ impl CanvasSurface {
                     .key_down(key, _) if key.* == DesktopKey.escape => {
                         return;
                     },
+                    .file_failed => {
+                        if view.file_dialog_failed() {
+                            surface.request_repaint();
+                        }
+                    },
                     .open_file(path) => {
                         if view.open_file(path.as_str()) {
                             surface.request_repaint();
@@ -272,6 +279,9 @@ impl CanvasSurface {
                     },
                     _ => surface.input(view, event.ref),
                 }
+            }
+            if view.window_requests(win) {
+                surface.request_repaint();
             }
             frame.update(win, config.theme)!;
             if (resize or surface.dirty or pending) and win.frame_ready() {
@@ -306,6 +316,7 @@ pub struct Image {
 
 impl Image {
     pub fn size(*self) -> Size = Size.new(self.width.*.as(f32), self.height.*.as(f32));
+
     pub fn rgba(width: u32, height: u32, pixels: Vec<u8>) -> &pixels ?Self {
         return null while width == 0u32 or height == 0u32;
         let n? = builtin.mem.checked_mul_usize(width.as(usize), height.as(usize)) else { return null; }

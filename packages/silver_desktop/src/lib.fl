@@ -5,6 +5,7 @@ pub use silver_window.native.{
     DesktopEvent,
     DesktopKey,
     DesktopWindow,
+    FileDialog,
     GPU_ATLAS_DIM,
     GpuRect,
     GpuVertex,

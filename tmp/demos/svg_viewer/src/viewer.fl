@@ -1,5 +1,5 @@
 use files.{Document, OpenErr, choose}
-use silver_desktop.{DesktopKey, KeyMod}
+use silver_desktop.{DesktopKey, DesktopWindow, KeyMod}
 use silver_gui.style.linear_rgb;
 use silver_gui.{
     AlignItems,
@@ -51,6 +51,7 @@ struct Viewer {
     doc: Document,
     camera: Viewport,
     status: str = "",
+    choose_pending: bool = false,
     render_failed: bool = false,
     grid: bool = true,
     hover: ?u32 = null,
@@ -224,7 +225,9 @@ impl Viewer {
     fn action(*self, tag: u32) -> bool {
         let center = self.camera.stage.*.center();
         when {
-            tag == OPEN => self.pick(),
+            tag == OPEN => {
+                self.choose_pending.* = true;
+            },
             tag == OUT => self.camera.zoom_at(center, self.camera.zoom.* / 1.25f32),
             tag == IN => self.camera.zoom_at(center, self.camera.zoom.* * 1.25f32),
             tag == ACTUAL => self.camera.zoom_at(center, 1.0f32),
@@ -263,10 +266,23 @@ impl Viewer {
 }
 
 impl CanvasView for Viewer {
+    fn window_requests(*self, win: *DesktopWindow) -> bool {
+        return false while not self.choose_pending.*;
+        self.choose_pending.* = false;
+        return false while win.choose_file(.open, "Open SVG", .pattern = "*.[sS][vV][gG]");
+        self.file_dialog_failed()
+    }
+
+    fn file_dialog_failed(*self) -> bool {
+        self.pick();
+        true
+    }
+
     fn open_file(*self, path: str) -> bool {
         self.open(path);
         true
     }
+
     fn prepare(*self, size: Size) {
         if self.render_failed.* {
             self.status.* = "";

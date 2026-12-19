@@ -78,6 +78,15 @@ pub enum DesktopErr {
 
 derive Clone, Copy, Eq, Debug for DesktopErr;
 
+pub enum FileDialog {
+    open,
+    save,
+    multiple,
+    folder,
+}
+
+derive Clone, Copy, Eq for FileDialog;
+
 pub enum DesktopEvent {
     quit,
     backend_failed,
@@ -92,6 +101,9 @@ pub enum DesktopEvent {
     focus_lost,
     clipboard_ready(u32, bool),
     open_file(String),
+    save_file(String),
+    file_cancelled,
+    file_failed,
     preedit(String, i32, i32),
     delete_surrounding(u32, u32),
 }
@@ -134,6 +146,9 @@ const Native: Type = DynamicLink {
     sw_refresh: fn(usize) -> u64,
     sw_motion_ns: fn(usize) -> u64,
     sw_now: fn() -> u64,
+    sw_parent: fn(usize, usize, i32) -> i32,
+    sw_wait_many: fn(usize, usize, i32) -> void,
+    sw_choose: fn(usize, usize, i32, usize) -> i32,
     sw_wait: fn(usize, i32) -> void,
     sw_poll: fn(usize, usize) -> i32,
 } match {
@@ -380,6 +395,50 @@ impl DesktopWindow {
 
     pub fn dpi_scale(*self) -> f32 = unsafe { self.lib.sw_scale(self.handle.*) }.as(f32) / 120.0f32;
 
+    pub fn wait_many(windows: Slice<DesktopWindow>, .timeout_ms: i32 = -1i32) {
+        if windows.len() == 0usize {
+            return;
+        }
+        var raw_windows = Vec<usize>.new();
+        for i in 0usize..windows.len() {
+            raw_windows.push(windows[i].handle.*);
+        }
+        unsafe {
+            windows[0usize].lib.sw_wait_many(raw_windows.as_addr(), raw_windows.len(), timeout_ms);
+        }
+    }
+
+    pub fn set_parent(*self, parent: ?*DesktopWindow, .modal: bool = false) -> bool {
+        let h = parent match {
+            p? => p.handle.*,
+            null => 0usize,
+        }
+        unsafe { self.lib.sw_parent(self.handle.*, h, modal.select(1i32, 0i32)) } != 0i32
+    }
+
+    pub fn choose_file(*self, mode: FileDialog, title: str, .pattern: str = "") -> bool {
+        let api = self.lib;
+        let h = self.handle.*;
+        let kind = mode match {
+            .open => 0i32,
+            .save => 1i32,
+            .multiple => 2i32,
+            .folder => 3i32,
+        }
+        let ok = with_cstr(
+            title,
+            |p| {
+                let name = unsafe { p.addr() }
+                with_cstr(pattern, |q| unsafe { api.sw_choose(h, name, kind, q.addr()) })! {
+                    _ => 0i32,
+                }
+            },
+        )! {
+            _ => return false,
+        }
+        ok != 0i32
+    }
+
     pub fn set_title(*self, title: str) {
         let api = self.lib;
         let h = self.handle.*;
@@ -516,6 +575,9 @@ impl DesktopWindow {
             12 => return DesktopEvent.backend_failed,
             13 => return DesktopEvent.clipboard_ready(y.as(u32), x != 0i32),
             14 => return DesktopEvent.open_file(read_string(addr)),
+            15 => return DesktopEvent.file_cancelled,
+            16 => return DesktopEvent.file_failed,
+            17 => return DesktopEvent.save_file(read_string(addr)),
             2 => return DesktopEvent.resized(x.as(u32), y.as(u32)),
             3 => return DesktopEvent.key_down(DesktopKey.from_xkb(x), KeyMod.from_xkb(y.as(u16))),
             4 => return DesktopEvent.text_input(read_string(addr)),
