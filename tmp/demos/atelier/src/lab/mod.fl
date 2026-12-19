@@ -150,6 +150,8 @@ impl Lab {
                 self.sport.* = glass.Sport {}
             }
         } else if id >= 10u32 and id < 14u32 {
+            self.rules.rows.clear();
+            self.project.rows.clear();
             self.page.* = (id - 10u32).as(usize);
         } else {
             if self.page.* == 0usize {
@@ -193,7 +195,22 @@ impl MountableView<usize, u32> for Lab {
         }
     }
 
-    fn tick(*self, dt: f32) -> bool = false;
+    fn tick(*self, dt: f32) -> bool {
+        if self.page.* == 1usize {
+            return self.project.rows.advance(self.project.tree, dt);
+        }
+        if self.page.* == 0usize {
+            return self.rules.rows.advance(self.rules.tree, dt);
+        }
+        false
+    }
+
+    fn sample_inputs(*self, dt: f32, scope: *Scope) -> bool {
+        if self.tick(dt) {
+            scope.refresh();
+        }
+        self.rules.rows.direction.* != 0i32 or self.project.rows.direction.* != 0i32
+    }
 
     fn receive(*self, event: WidgetEvent, win: *DesktopWindow, s: *Scope) -> bool {
         if self.page.* == 1usize and self.project.editing.* {
@@ -233,6 +250,7 @@ impl MountableView<usize, u32> for Lab {
             },
             .wheel(n) if self.page.* == 1usize => {
                 self.project.rows.scroll(n, self.project.tree.visible().len());
+                self.project.rows.aim(self.project.tree);
                 s.refresh();
             },
             .press_tag(id) => {
@@ -249,6 +267,7 @@ impl MountableView<usize, u32> for Lab {
             },
             .wheel(n) if self.page.* == 0usize => {
                 self.rules.rows.scroll(n, self.rules.tree.visible().len());
+                self.rules.rows.aim(self.rules.tree);
                 s.refresh();
             },
             .pointer_move(p) or .pointer_up(p) if self.held.* >= 1000u32 => {
