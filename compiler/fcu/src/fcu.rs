@@ -1227,6 +1227,31 @@ impl Fcu {
         res
     }
 
+    /// Resolve a matching trait implementation for concrete type `ty` with explicit positional
+    /// `trait_args` (e.g. `Index<usize>` for `Array<T, N>`).
+    pub fn find_matching_trait_impl_with_args(
+        &self,
+        trait_decl: DeclId,
+        ty: TermId,
+        trait_args: &[TermId],
+        proven_copy_rigids: &[TermId],
+        proven_linear_rigids: &[TermId],
+    ) -> Option<DeclId> {
+        let arg_bindings: smallvec::SmallVec<[EnvBinding<'_>; 4]> =
+            trait_args.iter().copied().map(EnvBinding::Closed).collect();
+        let mut visited = smallvec::SmallVec::<[(DeclId, DeclId); 8]>::new();
+        self.resolve_trait_impl_rec(
+            trait_decl,
+            EnvBinding::Closed(ty),
+            &arg_bindings,
+            proven_copy_rigids,
+            proven_linear_rigids,
+            0,
+            &mut visited,
+        )
+        .map(|(decl, _)| decl)
+    }
+
     /// Resolve a matching trait `impl` for closed concrete/generic type `ty` and return
     /// both the matched `impl` declaration and its positional parameter bindings from
     /// matching `hdr.subject` against `ty`.

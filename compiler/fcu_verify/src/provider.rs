@@ -564,6 +564,189 @@ fn term_contains_type_var(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
     }
 }
 
+/// Fail-closed check whether `ty` is completely ground (contains no type variables, holes,
+/// domain markers, or unevaluated projections) so static trait dispatch to a concrete impl
+/// cannot be overridden by a specialization at monomorphization time.
+pub(crate) fn term_is_ground_for_trait_dispatch(fcu: &Fcu, ty: TermId, depth: u32) -> bool {
+    if depth > 12 || ty == TermId::ANY_TYPE || ty == TermId::VOID {
+        return false;
+    }
+    match fcu.pool.view(ty) {
+        TermData::Primitive(_)
+        | TermData::ValUnit
+        | TermData::ValBool(_)
+        | TermData::ValChar(_)
+        | TermData::ValFloat16(_)
+        | TermData::ValBFloat16(_)
+        | TermData::ValFloat32(_)
+        | TermData::ValFloat64(_)
+        | TermData::ValInt(_)
+        | TermData::ValDecimal(_)
+        | TermData::ValBitVec(_)
+        | TermData::ValString(_)
+        | TermData::ValSymbol(_)
+        | TermData::RuntimeGlobal(_) => true,
+        TermData::Pointer(inner)
+        | TermData::Optional(inner)
+        | TermData::Lift(inner)
+        | TermData::ComptimeFunction(inner)
+        | TermData::UnsafeFunction(inner)
+        | TermData::PureFunction(inner)
+        | TermData::AbiFunction { inner, .. }
+        | TermData::NormalFormFunction { inner, .. }
+        | TermData::RefinedCallback { base: inner, .. } => {
+            term_is_ground_for_trait_dispatch(fcu, inner, depth + 1)
+        }
+        TermData::Nominal { args, .. }
+        | TermData::NormalForm { args, .. }
+        | TermData::TraitObject { args, .. } => args
+            .iter()
+            .all(|&a| term_is_ground_for_trait_dispatch(fcu, a, depth + 1)),
+        TermData::RefinedTrait { base, args, .. } => {
+            term_is_ground_for_trait_dispatch(fcu, base, depth + 1)
+                && args
+                    .iter()
+                    .all(|&a| term_is_ground_for_trait_dispatch(fcu, a, depth + 1))
+        }
+        TermData::Tuple(elems) | TermData::ValTuple(elems) => elems
+            .iter()
+            .all(|&e| term_is_ground_for_trait_dispatch(fcu, e, depth + 1)),
+        TermData::Record(fields) | TermData::ValRecord(fields) => fields
+            .iter()
+            .all(|&(_, ft)| term_is_ground_for_trait_dispatch(fcu, ft, depth + 1)),
+        TermData::ValNominal { ty, fields, .. } => {
+            term_is_ground_for_trait_dispatch(fcu, ty, depth + 1)
+                && fields
+                    .iter()
+                    .all(|&f| term_is_ground_for_trait_dispatch(fcu, f, depth + 1))
+        }
+        TermData::ValListConcat { ty, parts } => {
+            term_is_ground_for_trait_dispatch(fcu, ty, depth + 1)
+                && parts
+                    .iter()
+                    .all(|&p| term_is_ground_for_trait_dispatch(fcu, p, depth + 1))
+        }
+        TermData::ValOptional { ty, value } => {
+            term_is_ground_for_trait_dispatch(fcu, ty, depth + 1)
+                && value.is_none_or(|v| term_is_ground_for_trait_dispatch(fcu, v, depth + 1))
+        }
+        TermData::ErrorResult { errors, result } => {
+            term_is_ground_for_trait_dispatch(fcu, result, depth + 1)
+                && errors
+                    .iter()
+                    .all(|&e| term_is_ground_for_trait_dispatch(fcu, e, depth + 1))
+        }
+        TermData::Function { params, result } => {
+            term_is_ground_for_trait_dispatch(fcu, result, depth + 1)
+                && params
+                    .iter()
+                    .all(|p| term_is_ground_for_trait_dispatch(fcu, p.ty, depth + 1))
+        }
+        TermData::TypeCore { holes, body } => {
+            holes.is_empty() && term_is_ground_for_trait_dispatch(fcu, body, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+/// Returns `true` when `callee_expr` is a fully ground `FunctionInstance` calling a method of a
+/// parameterized trait `impl` (e.g. `impl Index<usize> for Array<T, N>` instantiated at
+/// `Array<u32, 4>`). At such ground call sites, the impl method's own declared interface contract
+/// (`DeclSig` / `ContractData`, e.g. `where outcomes read(self)`) is authoritative and need not
+/// be downgraded to the unannotated trait declaration.
+pub(crate) fn callee_callsite_is_ground_trait_impl(
+    fcu: &Fcu,
+    body: BodyIrRef<'_>,
+    callee_expr: ExprId,
+    callee_decl: DeclId,
+) -> bool {
+    if callee_expr.is_none() || callee_expr.index() >= body.node_count() {
+        return false;
+    }
+    let Some(meta) = fcu.decls.meta(callee_decl).copied() else {
+        return false;
+    };
+    if meta.boundary == ContractBoundary::TraitMethod {
+        return false;
+    }
+    if overridable_trait_impl_method_target(fcu, callee_decl, Some(meta)).is_none() {
+        return false;
+    }
+    match body.expr_view(callee_expr) {
+        ExprView::FunctionInstance {
+            declaration,
+            arguments,
+        } if declaration == callee_decl => {
+            let args = fcu.pool.term_slice(arguments);
+            !args.is_empty()
+                && args
+                    .iter()
+                    .all(|&a| term_is_ground_for_trait_dispatch(fcu, a, 0))
+        }
+        _ => false,
+    }
+}
+
+/// If `callee_expr` is an `ExprView::TraitMethod` whose subject and interface/method arguments are
+/// all ground, resolve the most specific matching trait `impl` method declaration so verification
+/// can consult that concrete impl method's declared interface contract.
+pub(crate) fn resolve_ground_trait_method_impl(
+    fcu: &Fcu,
+    body: BodyIrRef<'_>,
+    callee_expr: ExprId,
+) -> Option<DeclId> {
+    if callee_expr.is_none() || callee_expr.index() >= body.node_count() {
+        return None;
+    }
+    let ExprView::TraitMethod {
+        interface,
+        member,
+        interface_arguments,
+        method_arguments,
+        subject,
+    } = body.expr_view(callee_expr)
+    else {
+        return None;
+    };
+    if !term_is_ground_for_trait_dispatch(fcu, subject.core, 0) {
+        return None;
+    }
+    let iface_args = fcu.pool.term_slice(interface_arguments);
+    if !iface_args
+        .iter()
+        .all(|&a| term_is_ground_for_trait_dispatch(fcu, a, 0))
+    {
+        return None;
+    }
+    let meth_args = fcu.pool.term_slice(method_arguments);
+    if !meth_args
+        .iter()
+        .all(|&a| term_is_ground_for_trait_dispatch(fcu, a, 0))
+    {
+        return None;
+    }
+    let imp_decl = fcu.find_matching_trait_impl_with_args(
+        interface,
+        subject.core,
+        &iface_args,
+        &[],
+        &[],
+    )?;
+    let member_name = fcu.decls.meta(member)?.name;
+    let imp = fcu.decls.impls.get(imp_decl.0)?;
+    for &w in fcu.pool.extra_slice(imp.methods) {
+        let override_decl = DeclId(w);
+        if fcu
+            .decls
+            .meta(override_decl)
+            .is_some_and(|m| m.name == member_name)
+        {
+            return Some(override_decl);
+        }
+    }
+    None
+}
+
 /// Returns `true` if `ty` (or a directly-pointed nominal) itself carries nominal-level
 /// `^attrs.mem.volatile` (`DeclFlags::VOLATILE` or `nominal_volatile`).
 pub(crate) fn is_nominal_volatile_ty(fcu: &Fcu, mut ty: TermId) -> bool {
@@ -853,6 +1036,18 @@ pub trait CalleeOracle {
         caller_module: fcu::ModuleId,
         callee: DeclId,
     ) -> Result<CalleeContractView, DiagId>;
+
+    /// Resolve the declared interface contract (`DeclSig` / `ContractData`) of a concrete trait
+    /// `impl` method dispatched at a fully ground call site, without weakening it against an
+    /// unannotated trait declaration and without inlining any private body summary.
+    fn resolve_concrete_trait_impl_callee(
+        &mut self,
+        pt: &mut PerThread<'_>,
+        caller_module: fcu::ModuleId,
+        callee: DeclId,
+    ) -> Result<CalleeContractView, DiagId> {
+        self.resolve_callee(pt, caller_module, callee)
+    }
 
     /// Verify or fetch the `DropGlue(ty)` summary for a non-Copy type requiring cleanup.
     fn resolve_drop_glue(

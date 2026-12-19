@@ -9980,10 +9980,25 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             self.output.clears_terminates = true;
         }
 
-        let contract = match self
-            .oracle
-            .resolve_callee(self.pt, self.caller_module, callee_decl)
-        {
+        let ground_impl_decl =
+            crate::provider::resolve_ground_trait_method_impl(self.pt.fcu, self.body, callee_expr)
+                .or_else(|| {
+                    crate::provider::callee_callsite_is_ground_trait_impl(
+                        self.pt.fcu,
+                        self.body,
+                        callee_expr,
+                        callee_decl,
+                    )
+                    .then_some(callee_decl)
+                });
+        let callee_decl = ground_impl_decl.unwrap_or(callee_decl);
+        let contract = match if ground_impl_decl.is_some() {
+            self.oracle
+                .resolve_concrete_trait_impl_callee(self.pt, self.caller_module, callee_decl)
+        } else {
+            self.oracle
+                .resolve_callee(self.pt, self.caller_module, callee_decl)
+        } {
             Ok(c) => c,
             Err(diag) => {
                 if self.output.first_error.is_none() {

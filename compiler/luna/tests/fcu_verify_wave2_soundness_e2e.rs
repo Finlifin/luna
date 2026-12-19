@@ -1789,3 +1789,90 @@ fn main() -> i32 {
         );
     }
 }
+
+#[test]
+fn dr_0016_ground_static_array_indexing_preserves_impl_readonly_outcomes() {
+    let dir = TempDir::new("luna_dr0016_static_array_index");
+
+    // Positive + O0/O2 native run:
+    // Ground indexing `LUT[i]` and 2D `LUT2D[r][c]` on immutable `static Array`s resolves to
+    // `impl Index<usize> for Array<T, N>::index` (`where outcomes read(self)`), so verification
+    // must NOT downgrade it to the unannotated `Index.index` trait declaration or emit E7305.
+    let good_static_index = r#"
+static LUT: Array<i32, 4> = [10, 20, 30, 40];
+static LUT2D: Array<Array<u8, 4>, 2> = [
+    [1u8, 2u8, 3u8, 4u8],
+    [5u8, 6u8, 7u8, 8u8],
+];
+
+fn lookup_1d(i: usize) -> i32 {
+    LUT[i].*
+}
+
+fn lookup_2d(r: usize, c: usize) -> u8 {
+    LUT2D[r][c].*
+}
+
+fn main() -> i32 {
+    let a = lookup_1d(2usize);
+    let b = lookup_2d(1usize, 3usize).as(i32);
+    if a == 30 and b == 8 {
+        return 0;
+    }
+    1
+}
+"#;
+    let (errs, diags) = check_case(&dir, "good_static_index", good_static_index);
+    assert_eq!(
+        errs, 0,
+        "DR-0016: ground 1D/2D indexing on immutable static Array must pass without E7305, got:\n{diags}"
+    );
+    for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let rc = build_and_run_case(&dir, "good_static_index", good_static_index, opt);
+        assert_eq!(
+            rc, 0,
+            "DR-0016 ground static array index runtime ({opt:?}) expected exit 0, got {rc}"
+        );
+    }
+
+    // Negative 1: an unannotated generic trait impl method (lacking `where outcomes read(self)`)
+    // called on an immutable `static` MUST still fail E7305 (interface-only contract, no private
+    // body summary inlining).
+    let bad_unannotated_impl = r#"
+static LUT: Array<i32, 4> = [10, 20, 30, 40];
+
+trait Probe {
+    fn touch(*self) -> i32;
+}
+
+impl Probe for Array<T, N> where T, N: usize {
+    fn touch(*self) -> i32 { 1 }
+}
+
+fn main() -> i32 {
+    LUT.touch()
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_unannotated_impl", bad_unannotated_impl);
+    assert!(
+        errs > 0 && diags.contains("E7305"),
+        "DR-0016: unannotated generic trait impl method on immutable static must still fail E7305, got errs={errs}:\n{diags}"
+    );
+
+    // Negative 2: writing through the pointer returned by `LUT[i]` on an immutable `static`
+    // MUST still fail E7305 (return reachability still tracks back to `LUT`).
+    let bad_write_via_index = r#"
+static LUT: Array<i32, 4> = [10, 20, 30, 40];
+
+fn main() -> i32 {
+    let p = LUT[1usize];
+    p.* = 99;
+    LUT[1usize].*
+}
+"#;
+    let (errs, diags) = check_case(&dir, "bad_write_via_index", bad_write_via_index);
+    assert!(
+        errs > 0 && diags.contains("E7305"),
+        "DR-0016: mutating through pointer returned by LUT[i] must still fail E7305, got errs={errs}:\n{diags}"
+    );
+}
