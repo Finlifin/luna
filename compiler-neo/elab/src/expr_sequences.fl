@@ -278,10 +278,24 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
     }
 
+    -- A sequence literal constructs the innermost value. Leave all
+    -- injections to coerce so a present empty product stays distinct
+    -- from absence, and a successful result stays distinct from an error.
+    fn sequence_context(*self, want: ?TypeRef) -> !ElabErr ?TypeRef {
+        let initial? = want else { return null; }
+        var target = initial;
+        for _ in 0usize..128usize {
+            let payload = self.operand_type(target).ok_or(ElabErr.InvalidType)!;
+            return payload while payload == target;
+            target = payload;
+        }
+        error ElabErr.BudgetExhausted
+    }
+
     -- Parentheses can denote the empty product in a product context.
     -- Keep a statement's void result distinct from the nominal carrier.
     fn empty_literal(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
-        if self.operand_type(want) is expected? do {
+        if self.sequence_context(want)! is expected? do {
             let domain = self.sequence_hint(expected);
             if self.product_fields(domain)! is shape? do {
                 return error ElabErr.TypeMismatch while shape.len != 0usize;
@@ -293,7 +307,7 @@ impl:sequences Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
     fn sequence_literal(*self, n: HirNode, array: bool, want: ?TypeRef) -> !ElabErr ExprId {
         var expected = Sequence { len: 0usize, fields: Vec<TypeRef>.new() }
-        let target = self.operand_type(want);
+        let target = self.sequence_context(want)!;
         var list: ?TypeRef = null;
 
         if target is t? do {

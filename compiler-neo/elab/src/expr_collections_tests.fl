@@ -192,3 +192,29 @@ test quote_inputs_preserve_the_carrier_and_defer_open_identity_tests {
             .unwrap();
     std.panic.assert(pending.flags.has_residual_comptime);
 }
+
+test nested_success_and_presence_preserve_sequence_element_hints {
+    var code = 0u16;
+    let defs =
+        "struct List where T {} pub const Array: pure comptime fn<T: Type, N: usize> -> Type = "
+        ".Array'builtin; pub const Tuple: pure comptime fn<...Es: List<Type>> -> Type = "
+        ".Tuple'builtin; enum FetchErr { Missing, } ";
+    let cases =
+        [
+            "fn pair(x:u8) -> !FetchErr ?Tuple<u8,u8> { (x,40) }",
+            "fn array() -> !FetchErr ?Array<u16,2> { [1,2] }",
+            "fn empty() -> !FetchErr ?Tuple<> { () }",
+        ];
+    for i in 0usize..cases.as_slice().len() {
+        let source = std.fmt.format("{}{}", defs, cases[i].*);
+        let body = program(source.as_str(), code.ref, .builtin_protocols = true).unwrap();
+        std.panic.assert(contains(body.ref, RawOp.optional_present));
+        std.panic.assert(contains(body.ref, RawOp.error_convert));
+    }
+    let wrong = std.fmt.format("{}{}", defs, "fn pair() -> !FetchErr ?Tuple<u8,u8> { (1,true) }");
+    std
+        .panic
+        .assert(
+            program(wrong.as_str(), code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch,
+        );
+}
