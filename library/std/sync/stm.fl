@@ -230,7 +230,7 @@ where
         quote ta: lift *TA,
         outcomes
             builtin.modify(self)
-                and builtin.modify(tx)
+                and builtin.modify(tx, TA.as(Allocator).alloc_state_view(ta))
                 and builtin.read(.heap)
                 and builtin.write(.heap)
                 and builtin.read(.external)
@@ -250,7 +250,7 @@ where
         quote ta: lift *TA,
         outcomes
             builtin.modify(self)
-                and builtin.modify(tx)
+                and builtin.modify(tx, TA.as(Allocator).alloc_state_view(ta))
                 and builtin.read(.heap)
                 and builtin.write(.heap)
                 and builtin.read(.external)
@@ -271,7 +271,7 @@ where
         c: Type.vars.Closure,
         outcomes
             builtin.modify(self)
-                and builtin.modify(tx)
+                and builtin.modify(tx, TA.as(Allocator).alloc_state_view(ta))
                 and builtin.read(.heap)
                 and builtin.write(.heap)
                 and builtin.read(.external)
@@ -469,7 +469,7 @@ where
         requires VA :- Allocator + Sync,
         quote va: lift *VA,
         outcomes
-            builtin.modify(self)
+            builtin.modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and builtin.modify(tv)
                 and builtin.read(.heap)
                 and builtin.write(.heap)
@@ -529,7 +529,7 @@ where
         requires VA :- Allocator + Sync,
         quote va: lift *VA,
         outcomes
-            builtin.modify(self)
+            builtin.modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and builtin.modify(tv)
                 and builtin.read(.heap)
                 and builtin.write(.heap)
@@ -591,7 +591,7 @@ where
         quote va: lift *VA,
         c: Type.vars.Closure,
         outcomes
-            builtin.modify(self)
+            builtin.modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and builtin.modify(tv)
                 and builtin.read(.heap)
                 and builtin.write(.heap)
@@ -674,7 +674,7 @@ where
         c1: Type.vars.Closure,
         c2: Type.vars.Closure,
         outcomes
-            builtin.modify(self)
+            builtin.modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and builtin.read(.heap)
                 and builtin.write(.heap)
                 and builtin.read(.external)
@@ -887,7 +887,7 @@ where
     c1: Type.vars.Closure,
     c2: Type.vars.Closure,
     outcomes
-        builtin.modify(tx)
+        builtin.modify(tx, A.as(Allocator).alloc_state_view(alloc))
             and builtin.read(.heap)
             and builtin.write(.heap)
             and builtin.read(.external)
