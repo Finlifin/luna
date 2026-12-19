@@ -2,9 +2,13 @@ pub const PACKAGE = {
     namespace: "lang.flurry.demos",
     name: "player",
     version: "0.1.0",
+    license: "MPL-2.0",
+    authors: ["Finlifin"],
     entry: "src/main.fl",
     implicit_prelude: false,
     dependencies: {
+        demo_controls: { namespace: "lang.flurry.demos", version: "^0.1.0", path: "../shared/controls" },
+        silver_widgets: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_widgets" },
         std: { namespace: "lang.flurry" },
         silver_gui: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_gui" },
         silver_desktop: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_desktop" },

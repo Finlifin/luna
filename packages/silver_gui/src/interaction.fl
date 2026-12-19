@@ -1,0 +1,154 @@
+-- Declarations survive a diff. The focus cursor lives on the mounted tree.
+use silver_layout.{NodeId, Rect}
+use silver_window.native.{DesktopKey, KeyMod}
+use std.prelude.*;
+
+pub enum Role {
+    automatic,
+    group,
+    button,
+    checkbox,
+    radio,
+    switch_control,
+    text_field,
+    slider,
+    progress,
+    list,
+    list_item,
+    table,
+    row,
+    tree,
+    tab,
+    menu,
+    menu_item,
+    dialog,
+    image,
+    label,
+    scroll_area,
+    separator,
+}
+
+impl Role {
+    fn native_role(self) -> u32 {
+        self match {
+            .automatic or .group => 0u32,
+            .button => 1u32,
+            .checkbox => 2u32,
+            .radio => 3u32,
+            .switch_control => 4u32,
+            .text_field => 5u32,
+            .slider => 6u32,
+            .progress => 7u32,
+            .list => 8u32,
+            .list_item => 9u32,
+            .table => 10u32,
+            .row => 11u32,
+            .tree => 12u32,
+            .tab => 13u32,
+            .menu => 14u32,
+            .menu_item => 15u32,
+            .dialog => 16u32,
+            .image => 17u32,
+            .label => 18u32,
+            .scroll_area => 19u32,
+            .separator => 20u32,
+        }
+    }
+
+    fn activatable(self) -> bool {
+        self matches .button or .checkbox or .radio or .switch_control or .list_item or .row or .tab or .menu_item
+    }
+}
+
+pub enum Phase {
+    capture,
+    target,
+    bubble,
+}
+
+derive Clone, Copy, Eq, Debug for Role;
+derive Clone, Copy, Eq, Debug for Phase;
+
+pub struct Shortcut {
+    pub key: DesktopKey,
+    pub modifiers: KeyMod,
+}
+
+derive Clone, Copy, Eq, Debug for Shortcut;
+
+impl Shortcut {
+    pub pure fn new(key: DesktopKey, .ctrl: bool = false, .shift: bool = false, .alt: bool = false) -> Self {
+        Shortcut { key: key, modifiers: KeyMod { ctrl: ctrl, shift: shift, alt: alt } }
+    }
+
+    pub pure fn matches_key(self, key: DesktopKey, mods: KeyMod) -> bool {
+        return false while self.modifiers != mods;
+        if self.key is .char(a) do {
+            let .char(b) = key else { return false; }
+            return a == b or (a >= 65u8 and a <= 90u8 and b == a + 32u8) or (b >= 65u8 and b <= 90u8 and a == b + 32u8);
+        }
+        self.key == key
+    }
+}
+
+pub struct Action {
+    pub id: u32,
+    pub shortcut: ?Shortcut = null,
+    pub enabled: bool = true,
+    pub checked: bool = false,
+}
+
+derive Clone, Copy, Eq for Action;
+
+pub struct ActionGroup {
+    pub selected: ?u32 = null,
+    pub optional: bool = false,
+}
+
+impl ActionGroup {
+    pub fn activate(*self, action: Action) -> bool {
+        return false while not action.enabled;
+        if self.selected.*.contains(action.id) {
+            return false while not self.optional.*;
+            self.selected.* = null;
+        } else {
+            self.selected.* = action.id;
+        }
+        true
+    }
+}
+
+pub struct Interaction {
+    pub role: Role = .automatic,
+    pub disabled: bool = false,
+    pub checked: bool = false,
+    pub focusable: ?bool = null,
+    pub shortcut: ?Shortcut = null,
+    pub phase: Phase = .target,
+    pub scope: bool = false,
+}
+
+derive Clone, Copy, Eq for Interaction;
+
+pub struct SemanticNode {
+    pub id: NodeId,
+    pub parent: ?NodeId,
+    pub bounds: Rect,
+    pub role: Role,
+    pub name: String,
+    pub tag: ?u32,
+    pub disabled: bool,
+    pub focused: bool,
+    pub focusable: bool,
+    pub checked: bool,
+    pub value: f32,
+}
+
+pub enum KeyResponse {
+    unhandled,
+    consumed,
+    focus(?u32),
+    activate(u32),
+}
+
+derive Clone, Copy, Eq, Debug for KeyResponse;

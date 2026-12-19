@@ -829,12 +829,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "silver_charts"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "silver_charts"
+entry = "src/lib.fl"
+checksum = "sha256:d270fdb93c7984b3340ca39e2d565d2bd613e884fe84b485629f7b5235e60c51"
+dependencies = [
+  "silver_gui = silver_gui 0.1.0 (silver_gui)",
+  "std = std (sysroot)",
+]
+
+[[package]]
 name = "silver_draw"
 namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "silver_draw"
 entry = "src/lib.fl"
-checksum = "sha256:17688370ab96e4476166974eb3a35716d926095837997990e65396f4c080837b"
+checksum = "sha256:fa6b3253ee045b783990a47dfca4b9e946f3d766d7f11cb82ac1c164e2efb34e"
 dependencies = [
   "silver_layout = silver_layout 0.1.0 (silver_layout)",
   "silver_raster = silver_raster 0.1.0 (silver_raster)",
@@ -850,13 +862,14 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "silver_gui"
 entry = "src/lib.fl"
-checksum = "sha256:be0d2d1b43fecedf3673b534607485a9511c5d51a2e35f4667dca17e544f789f"
+checksum = "sha256:d54b1f23e47df03fcb8422bd9d7db4ded160c44123973a98d70def75d1d455bd"
 dependencies = [
   "async_rt = async_rt 0.1.0 (async_rt)",
   "silver_draw = silver_draw 0.1.0 (silver_draw)",
   "silver_i18n = silver_i18n 0.1.0 (silver_i18n)",
   "silver_layout = silver_layout 0.1.0 (silver_layout)",
   "silver_raster = silver_raster 0.1.0 (silver_raster)",
+  "silver_svg = silver_svg 0.1.0 (silver_svg)",
   "silver_text = silver_text 0.1.0 (silver_text)",
   "silver_window = silver_window 0.1.0 (silver_window)",
   "std = std (sysroot)",
@@ -869,7 +882,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "silver_i18n"
 entry = "src/lib.fl"
-checksum = "sha256:b4633e8d221ba9484dbf7bafb8c7b42a8860a240cef4a9cfb027ce59191272d4"
+checksum = "sha256:358c8927e339f567c67205dfcd415d028fa287aad72ac2216e282dbd5afedebd"
 dependencies = [
   "std = std (sysroot)",
 ]
@@ -880,7 +893,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "silver_layout"
 entry = "src/lib.fl"
-checksum = "sha256:46d24f0526ed39ed8e48a4965ac60ee4b53f1e770707ff9fa9ae27ae0cc3c015"
+checksum = "sha256:8de82338fc4f88e77e9a21063ad34d823e4109dd879d750c7bcb36ba97c20737"
 dependencies = [
   "silver_i18n = silver_i18n 0.1.0 (silver_i18n)",
   "soa_kit = soa_kit 0.1.0 (soa_kit)",
@@ -893,10 +906,24 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "silver_raster"
 entry = "src/lib.fl"
-checksum = "sha256:a253ee0774c677238ff15cbf12c611bf145209e1da67f539402a5bbc715c84f7"
+checksum = "sha256:a7569760bfbe50dc04b32953f0899f7b5151313e7d7294d2e15d54bbe2020891"
 dependencies = [
   "silver_layout = silver_layout 0.1.0 (silver_layout)",
   "silver_text = silver_text 0.1.0 (silver_text)",
+  "std = std (sysroot)",
+  "wgpu_kit = wgpu_kit 0.1.0 (wgpu_kit)",
+]
+
+[[package]]
+name = "silver_svg"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "silver_svg"
+entry = "src/lib.fl"
+checksum = "sha256:a10652bddd4136f4c5b3087d9da2872ae87dbb46fd14e4ae77b87098510ff374"
+dependencies = [
+  "silver_layout = silver_layout 0.1.0 (silver_layout)",
+  "silver_raster = silver_raster 0.1.0 (silver_raster)",
   "std = std (sysroot)",
   "wgpu_kit = wgpu_kit 0.1.0 (wgpu_kit)",
 ]
@@ -907,10 +934,25 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "silver_text"
 entry = "src/lib.fl"
-checksum = "sha256:9fe136e3a1dada0e332a22f1202d6522380905b15257e512f0bc9a4a4d3f3476"
+checksum = "sha256:76c45ffa0ef3dbe407b3829a4322ea0a3cb73c916f4d967b3b9490b46add92a4"
 dependencies = [
   "silver_i18n = silver_i18n 0.1.0 (silver_i18n)",
   "silver_layout = silver_layout 0.1.0 (silver_layout)",
+  "std = std (sysroot)",
+]
+
+[[package]]
+name = "silver_widgets"
+namespace = "lang.flurry.packages"
+version = "0.1.0"
+path = "silver_widgets"
+entry = "src/lib.fl"
+checksum = "sha256:f0371a4ced1540b672e6b03e2395cbb17f113c4e0f1b58153f43cd0bb8b4281f"
+dependencies = [
+  "silver_gui = silver_gui 0.1.0 (silver_gui)",
+  "silver_layout = silver_layout 0.1.0 (silver_layout)",
+  "silver_text = silver_text 0.1.0 (silver_text)",
+  "silver_window = silver_window 0.1.0 (silver_window)",
   "std = std (sysroot)",
 ]
 
@@ -920,7 +962,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "silver_window"
 entry = "src/lib.fl"
-checksum = "sha256:e772051d360b158da43001f000a3ddac8c72402c917f59be59924df3f64f34ce"
+checksum = "sha256:b40329c11416c9e408cffabc9c1835cd129a883c462c7c93c663816ecdcf3550"
 dependencies = [
   "silver_layout = silver_layout 0.1.0 (silver_layout)",
   "std = std (sysroot)",
@@ -1141,7 +1183,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "wgpu_kit"
 entry = "src/lib.fl"
-checksum = "sha256:5db322801c8dc89f380f703449116a3031e25ef9fe4dfb9a6501a321b353478d"
+checksum = "sha256:baba3136f10b8007c0ed5f49d71ce0e3a8d50839648d0ca39c20662ab54da8c5"
 dependencies = [
   "std = std (sysroot)",
   "vk_kit = vk_kit 0.1.0 (vk_kit)",

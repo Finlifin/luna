@@ -20,7 +20,7 @@ struct Motion {
 impl Motion {
     fn new() -> Self {
         Motion {
-            keys: InteractionSprings.new(KEY_COUNT, .hover_value = 0.32f32, .stiffness = 385.0f32, .damping = 25.0f32),
+            keys: InteractionSprings.new(KEY_COUNT, .hover_value = 0.0f32, .stiffness = demo_style.PRESS_K, .damping = demo_style.PRESS_D),
             intro: SpringState.at_rest(1.0f32),
             roll: SpringState.at_rest(0.0f32),
             reduced: false,
@@ -34,7 +34,7 @@ impl Motion {
             self.roll.* = SpringState.at_rest(0.0f32);
             return false;
         }
-        let opening = self.intro.advance(0.0f32, 124.0f32, 18.0f32, dt);
+        let opening = self.intro.advance(0.0f32, demo_style.NOTICE_K, demo_style.NOTICE_D, dt);
         let moving = self.roll.advance(0.0f32, 265.0f32, 23.0f32, dt);
         opening or moving or keys
     }

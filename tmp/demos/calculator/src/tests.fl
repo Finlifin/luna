@@ -1,4 +1,5 @@
 use animation.Motion;
+use silver_gui.MountableView;
 use interaction.{Interaction, Target}
 use layout.{Change, Mounted}
 use layout.{Orbit, hit, mount}
@@ -170,14 +171,18 @@ test orbit_render {
     assert(hit(app.ref, 490i32, 150i32) matches Target.copy?);
     assert(hit(app.ref, 90i32, 230i32) matches null);
     let dark = app.pixel_srgb(0u32, 0u32);
-    assert_eq(dark[0usize].*, 19u8);
+    assert_eq(dark[0usize].*, 24u8);
+    assert_eq(dark[1usize].*, 28u8);
+    assert_eq(dark[2usize].*, 30u8);
     let passes = app.layout_passes();
     orbit.set_light(true);
     let _ = app.render_component(orbit.ref)! {
         _ => builtin.control.runtime_abort(),
     }
     let bright = app.pixel_srgb(0u32, 0u32);
-    assert_eq(bright[0usize].*, 245u8);
+    assert_eq(bright[0usize].*, 242u8);
+    assert_eq(bright[1usize].*, 241u8);
+    assert_eq(bright[2usize].*, 236u8);
     assert_eq(app.layout_passes(), passes);
     let patches = app.incremental_patches();
     orbit.motion.impulse(Target.key(32usize));
@@ -302,4 +307,13 @@ test static_sections_survive_history_and_refresh {
     assert_eq(app.full_rebuilds(), 1u64);
     assert(app.theme().colors() == next);
     assert(not app.theme().use_squircle);
+}
+
+test copy_feedback_expires {
+    var orbit = Mounted.new(Orbit.new());
+    orbit.model.input.copied = true;
+    orbit.model.copied_remaining = 1.5f32;
+    assert(orbit.model.sample_inputs(0.25f32, orbit.scope.ref) and orbit.model.input.copied);
+    let _ = orbit.model.sample_inputs(1.25f32, orbit.scope.ref);
+    assert(not orbit.model.input.copied);
 }

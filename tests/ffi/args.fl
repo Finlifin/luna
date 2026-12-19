@@ -1,0 +1,14 @@
+-- Pass the same four arguments on the host and under Wine.
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let argv = std.env.args()! {
+        _ => return 1i32,
+    }
+    return 2i32 while argv.len() != 5usize;
+    return 3i32 while not argv[1usize].equals_str("--gpu-test");
+    return 4i32 while not argv[2usize].equals_str("水 file");
+    return 5i32 while not argv[3usize].is_empty();
+    return 6i32 while not argv[4usize].equals_str("a\"b");
+    0i32
+}

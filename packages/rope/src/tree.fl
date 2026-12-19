@@ -1,5 +1,22 @@
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
 use std.prelude.*;
+use std.sync.atomics.static_atomic_u64;
+use std.sync.{AtomicOrdering, AtomicU64}
+
+-- Roots are offsets into an append-only pool, not pointers. A compacted
+-- pool must reject all old roots even if the allocator reuses its address.
+static next_pool: AtomicU64 = static_atomic_u64(1u64);
+
+fn new_pool() -> u64 {
+    next_pool.fetch_update(AtomicOrdering.relaxed, AtomicOrdering.relaxed, |id| id.checked_add(1u64)).expect("rope identity space exhausted")
+}
+
+pub struct Checkpoint {
+    owner: u64,
+    tree: Tree,
+}
+
+derive Clone, Copy for Checkpoint;
 
 pub enum EditErr {
     InvalidRange,
@@ -24,6 +41,7 @@ struct Tree {
     root: ?usize = null,
     bytes: usize = 0usize,
     scalars: usize = 0usize,
+    breaks: usize = 0usize,
     height: usize = 0usize,
 }
 
@@ -36,13 +54,17 @@ enum Node {
 
 derive Clone, Copy for Node;
 
-fn count(text: str) -> usize {
+fn summary(text: str) -> Tuple<usize, usize> {
+    var breaks = 0usize;
     var n = 0usize;
     var it = text.chars();
     while it.next() is ch? do {
         n += 1usize;
+        if ch.as(u32) == 10u32 {
+            breaks += 1usize;
+        }
     }
-    n
+    (n, breaks)
 }
 
 pub struct Rope
@@ -54,6 +76,7 @@ where
     sources: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
     nodes: Vec<Node, .A = A, .allocator = allocator>,
     tree: Tree,
+    owner: u64,
 }
 
 impl Rope<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
@@ -62,6 +85,7 @@ impl Rope<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
             sources: Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
             nodes: Vec<Node, .A = A, .allocator = alloc>.new(),
             tree: Tree {},
+            owner: new_pool(),
         }
     }
 
@@ -70,12 +94,82 @@ impl Rope<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
     pub fn height(*self) -> usize = self.tree.height.*;
     pub fn is_empty(*self) -> bool = self.byte_len() == 0usize;
 
+    pub fn checkpoint(*self) -> Checkpoint = Checkpoint { owner: self.owner.*, tree: self.tree.* }
+
+    pub fn restore(*self, checkpoint: Checkpoint) -> bool {
+        return false while checkpoint.owner != self.owner.*;
+        self.tree.* = checkpoint.tree;
+        true
+    }
+
+    pub fn line_count(*self) -> usize = self.tree.breaks.* + 1usize;
+
+    pub fn line_start(*self, line: usize) -> ?usize {
+        return 0usize while line == 0usize;
+        return null while line >= self.line_count();
+        var tree = self.tree.*;
+        var left_to_find = line;
+        var base = 0usize;
+        while tree.root is id? do {
+            self.nodes[id].* match {
+                .branch { left, right } => {
+                    if left_to_find <= left.breaks {
+                        tree = left;
+                    } else {
+                        base += left.bytes;
+                        left_to_find -= left.breaks;
+                        tree = right;
+                    }
+                },
+                .leaf { source, start } => {
+                    let text = self.sources[source].as_str();
+                    for i in 0usize..tree.bytes {
+                        if text.byte((start + i).as(u64)) == 10u8 {
+                            left_to_find -= 1usize;
+                            return base + i + 1usize while left_to_find == 0usize;
+                        }
+                    }
+                    break;
+                },
+            }
+        }
+        null
+    }
+
+    pub fn line_at(*self, offset: usize) -> ?usize {
+        return null while offset > self.byte_len();
+        var tree = self.tree.*;
+        var pos = offset;
+        var line = 0usize;
+        while tree.root is id? do {
+            self.nodes[id].* match {
+                .branch { left, right } => {
+                    if pos < left.bytes {
+                        tree = left;
+                    } else {
+                        pos -= left.bytes;
+                        line += left.breaks;
+                        tree = right;
+                    }
+                },
+                .leaf { source, start } => {
+                    let text = self.sources[source].as_str();
+                    return null while not text.is_char_boundary((start + pos).as(u64));
+                    let prefix? = text.slice(start.as(u64), (start + pos).as(u64)) else { return null; }
+                    let (_, n) = summary(prefix);
+                    return line + n;
+                },
+            }
+        }
+        line
+    }
+
     fn leaf(*self, source: usize, start: usize, size: usize) -> !AllocErr Tree {
         let span = self.sources[source].as_str().slice(start.as(u64), (start + size).as(u64)).unwrap();
-        let scalars = count(span);
+        let (scalars, breaks) = summary(span);
         let id = self.nodes.len();
         self.nodes.try_push(.leaf { source: source, start: start })!;
-        Tree { root: id, bytes: size, scalars: scalars, height: 1usize }
+        Tree { root: id, bytes: size, scalars: scalars, breaks: breaks, height: 1usize }
     }
 
     fn branch(*self, left: Tree, right: Tree) -> !AllocErr Tree {
@@ -84,7 +178,13 @@ impl Rope<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
         let id = self.nodes.len();
         let height = if left.height > right.height { left.height } else { right.height }
         self.nodes.try_push(.branch { left: left, right: right })!;
-        Tree { root: id, bytes: left.bytes + right.bytes, scalars: left.scalars + right.scalars, height: height + 1usize }
+        Tree {
+            root: id,
+            bytes: left.bytes + right.bytes,
+            scalars: left.scalars + right.scalars,
+            breaks: left.breaks + right.breaks,
+            height: height + 1usize,
+        }
     }
 
     fn children(*self, tree: Tree) -> Tuple<Tree, Tree> {
@@ -156,6 +256,19 @@ impl Rope<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
         self.build(id, 0usize, text.len())
     }
 
+    -- Adopt already-owned input without a second full-size text allocation.
+    fn adopt(text: String<.A = A, .allocator = alloc>) -> !AllocErr Self {
+        var value = Self.new();
+        let len = text.len();
+        if len != 0usize {
+            value.sources.try_push(text)!;
+            value.tree = value.build(0usize, 0usize, len)!;
+        }
+        value
+    }
+
+    pub fn from_string(text: String<.A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.adopt(text));
+
     pub fn try_from_str(text: str) -> !AllocErr Self {
         var value = Self.new();
         value.tree = value.append_source(text)!;
@@ -182,7 +295,8 @@ impl Rope<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
                 if by_byte {
                     return null while not text.is_char_boundary((start + offset).as(u64));
                     let prefix? = text.slice(start.as(u64), (start + offset).as(u64)) else { return null; }
-                    return count(prefix);
+                    let (scalars, _) = summary(prefix);
+                    return scalars;
                 }
                 var it = text.slice(start.as(u64), (start + tree.bytes).as(u64)).unwrap().chars();
                 var pos = 0usize;
@@ -195,6 +309,28 @@ impl Rope<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A
     }
 
     pub fn char_to_byte(*self, index: usize) -> ?usize = self.translate(self.tree.*, index, false);
+
+    -- Raw lookups may point to continuation bytes, unlike scalar offsets.
+    pub fn byte_at(*self, offset: usize) -> ?u8 {
+        return null while offset >= self.byte_len();
+        var tree = self.tree.*;
+        var at = offset;
+        while tree.root is id? do {
+            self.nodes[id].* match {
+                .leaf { source, start } => return self.sources[source].as_str().byte((start + at).as(u64)),
+                .branch { left, right } => {
+                    if at < left.bytes {
+                        tree = left;
+                    } else {
+                        at -= left.bytes;
+                        tree = right;
+                    }
+                },
+            }
+        }
+        null
+    }
+
     pub fn byte_to_char(*self, offset: usize) -> ?usize = self.translate(self.tree.*, offset, true);
 
     fn check(*self, lo: usize, hi: usize) -> !EditErr void {

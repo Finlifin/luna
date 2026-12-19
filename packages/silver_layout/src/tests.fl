@@ -428,3 +428,45 @@ test percentage_measure_keeps_subpixel_constraints {
         check_near(measured.height, 40.0f32 - delta * 0.5f32, 0.0001f32);
     }
 }
+
+test overlapping_wrapping_and_baseline_placement {
+    var scene = LayoutScene.new();
+    var style = LayoutStyle.row();
+    style.mode = .stack;
+    style.gap = 4.0f32;
+    style.row_gap = 3.0f32;
+    let root = scene.add_node(style);
+    let a = scene.add_node(layout_style { width: 50px, height: 24px, baseline: 16.0f32 });
+    let b = scene.add_node(layout_style { width: 50px, height: 12px, baseline: 10.0f32 });
+    scene.append_child(root, a)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    scene.append_child(root, b)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    scene.compute_layout(root, 100.0f32, 48.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(scene.computed_rect(b).unwrap().x == 0.0f32 and scene.computed_rect(b).unwrap().y == 0.0f32);
+    style.mode = .flow;
+    scene.set_style(root, style)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    scene.compute_layout(root, 100.0f32, 48.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(scene.computed_rect(b).unwrap().y == 27.0f32);
+    scene.compute_layout(root, 104.0f32, 48.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(scene.computed_rect(b).unwrap().x == 54.0f32 and scene.computed_rect(b).unwrap().y == 0.0f32);
+    style.mode = .flex;
+    style.align_items = .baseline;
+    scene.set_style(root, style)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    scene.compute_layout(root, 104.0f32, 48.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(scene.computed_rect(b).unwrap().y == 6.0f32);
+}

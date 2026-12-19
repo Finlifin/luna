@@ -14,7 +14,7 @@ if [ ! -f "$sdk/webgpu.h" ]; then
 fi
 src=../../silver_draw/native
 sed 's/^/"/;s/$/\\n"/' "$src/silver.vert.wgsl" >"$out/web.vert.inc"
-glslc --target-env=vulkan1.0 -DSILVER_WEBGPU -O -mfmt=c "$src/silver.frag" -o "$out/web.frag.inc"
+glslc --target-env=vulkan1.0 -DSILVER_WEBGPU -DSILVER_GLASS -O -mfmt=c "$src/silver.frag" -o "$out/web.frag.inc"
 install -m755 "$sdk/libwgpu_native-release.so" "$out/libwgpu_native-release.so.tmp"
 mv "$out/libwgpu_native-release.so.tmp" "$out/libwgpu_native-release.so"
 cc -std=c11 -O2 -fPIC -shared -Wall -Wextra -Werror -Wno-unused-parameter -I"$out" -I"$sdk" "$src/webgpu.c" \

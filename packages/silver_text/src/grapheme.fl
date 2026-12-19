@@ -1,0 +1,64 @@
+-- utf8proc carries the regional indicator and extended pictographic state
+-- between adjacent scalars. A minimal installation can still navigate UTF-8.
+use std.ffi.c.DynamicLink;
+use std.prelude.*;
+
+const Unicode: Type = DynamicLink { utf8proc_grapheme_break_stateful: fn(i32, i32, usize) -> u8 } match {
+    t! => t,
+    error _ => builtin.compiler.compile_error("invalid Unicode segmentation descriptor"),
+}
+
+pub struct Graphemes {
+    unicode: ?Unicode,
+}
+
+impl Graphemes {
+    pub fn new() -> Self {
+        let table = Unicode.instantiate("libutf8proc.so.3")! {
+            _ =>
+                Unicode.instantiate("libutf8proc.so.2")! {
+                    _ => return Graphemes { unicode: null },
+                },
+        }
+        Graphemes { unicode: table }
+    }
+
+    pub fn available(*self) -> bool = self.unicode matches _?;
+
+    pub fn next(*self, text: str, at: usize) -> usize {
+        let n = text.byte_length().as(usize);
+        return n while at >= n;
+        let (initial, after)? = builtin.text.decode_utf8_char(text, at.as(u64)) else { return at; }
+        var i = after;
+        let api? = self.unicode else { return i.as(usize); }
+        var prior = initial;
+        var state = 0i32;
+        while i < text.byte_length() {
+            let (ch, end)? = builtin.text.decode_utf8_char(text, i) else { break; }
+
+            -- The library only updates this local segmentation state during the call.
+            let boundary = unsafe { api.utf8proc_grapheme_break_stateful(prior.as(i32), ch.as(i32), builtin.mem.ptr_addr(state.ref)) }
+            break while boundary != 0u8;
+            prior = ch;
+            i = end;
+        }
+        i.as(usize)
+    }
+
+    pub fn previous(*self, text: str, at: usize) -> usize {
+        let end = at.min(text.byte_length().as(usize));
+        return 0usize while end == 0usize;
+        var pos = end - 1usize;
+
+        -- A line boundary resets the grapheme state. Scan forwards from it.
+        while pos > 0usize and text.byte((pos - 1usize).as(u64)) != 10u8 {
+            pos -= 1usize;
+        }
+        while pos < end {
+            let next = self.next(text, pos);
+            return pos while next >= end or next == pos;
+            pos = next;
+        }
+        pos
+    }
+}

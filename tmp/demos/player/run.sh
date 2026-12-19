@@ -12,7 +12,8 @@ packages/silver_window/native/build.sh
 "$demo/native/build.sh"
 install -m755 packages/silver_window/target/native/libsilver_window.so "$out/libsilver_window.so.tmp"
 mv "$out/libsilver_window.so.tmp" "$out/libsilver_window.so"
-target/cargo/debug/luna build "$demo" --release
+compiler=$(sh tmp/demos/compiler.sh)
+"$compiler" build "$demo" --sysroot library --release --cache-dir target/silver-demos
 if [ "$#" -eq 0 ]; then
   cd "$out"
   film="Fractal Drift.mp4"

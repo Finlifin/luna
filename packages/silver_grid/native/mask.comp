@@ -1,0 +1,27 @@
+#version 430 core
+// Each invocation integrates horizontal coverage on eight vertical samples.
+// The signed lengths add on the interior and cancel at holes.
+layout(local_size_x=8,local_size_y=8) in;
+layout(std430,binding=1) readonly buffer Edges { vec4 edges[]; };
+layout(std430,binding=2) readonly buffer Jobs { uvec4 jobs[]; };
+layout(r8,binding=0) writeonly uniform image2D atlas;
+layout(location=0) uniform int tile;
+void main() {
+    ivec2 p=ivec2(gl_GlobalInvocationID.xy);
+    if(any(greaterThanEqual(p,ivec2(tile)))) return;
+    uvec4 job=jobs[gl_GlobalInvocationID.z];
+    float total=0.;
+    for(int i=0;i<8;i++) {
+        float y=float(p.y)+(float(i)+.5)/8.;
+        float sum=0.;
+        for(uint k=job.x;k<job.y;k++) {
+            vec4 e=edges[k];
+            if ((y<e.y)==(y<e.w)) continue;
+            float x=e.x+(e.z-e.x)*(y-e.y)/(e.w-e.y);
+            sum+=sign(e.w-e.y)*clamp(x-float(p.x),0.,1.);
+        }
+        total+=min(1.,abs(sum));
+    }
+    ivec2 slot=ivec2(job.z%64u,job.z/64u);
+    imageStore(atlas,slot*tile+p,vec4(total/8.));
+}

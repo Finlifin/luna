@@ -1,0 +1,426 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use lab.tag;
+use lab.{BG, DIM, Icons, MINT, PANEL, PEACH}
+use silver_gui.Action;
+use silver_gui.style.linear_rgb;
+use silver_gui.{AlignItems, LogicalInsets, Rect, Size, UiChildren, UiNode, Vec2, hbox, svg_image, theme_ctx, vbox}
+use silver_widgets.TreeView;
+use silver_widgets.compact;
+use silver_widgets.widgets.px;
+use silver_widgets.{EditBuffer, Palette}
+use silver_widgets.{Menu, TreeRow}
+use silver_widgets.{Outline}
+use std.prelude.*;
+
+const METHODS: Array<str, 4> = ["GET", "POST", "HEAD", "PUT"];
+const SIDE: u32 = 0x221F21u32;
+
+struct Endpoint {
+    title: usize,
+    method: usize,
+    status: u32,
+    runs: usize = 0usize,
+}
+
+derive Clone, Copy for Endpoint;
+
+struct Project {
+    panes: silver_gui.MasterDetail = silver_gui.MasterDetail {
+        split: silver_gui.Splitter.new(.horizontal, .minimum = 384.0f32, .ratio = 0.42f32),
+        responsive: silver_gui.ResponsiveLayout { breakpoint: 820.0f32 },
+    },
+    tree: Outline<Endpoint>,
+    titles: Vec<String>,
+    rows: TreeView,
+    active: usize = 0usize,
+    edit: EditBuffer,
+    editing: bool = false,
+    menu: ?Vec2 = null,
+}
+
+fn tone(status: u32) -> u32 {
+    if status == 0u32 {
+        DIM
+    } else if status < 300u32 {
+        MINT
+    } else if status < 500u32 {
+        0xFFC075u32
+    } else {
+        PEACH
+    }
+}
+
+impl Project {
+    fn new() -> Self {
+        var p = Project {
+            tree: Outline<Endpoint>.new(),
+            titles: Vec<String>.new(),
+            edit: EditBuffer.new(.text, .limit = 36usize),
+            rows: TreeView { reflow: silver_gui.Reflow.new(), area: Rect.new(36.0f32, 164.0f32, 352.0f32, 546.0f32), count: 13usize },
+        }
+        let _ = p.insert(null, "Auth", false, 1usize, 200u32);
+        p.panes.split.trailing_minimum = 510.0f32;
+        let m = p.insert(null, "Missions", true, 0usize, 0u32);
+        let _ = p.insert(m, "Pre-mission test", false, 1usize, 201u32);
+        let _ = p.insert(m, "Ongoing", true, 0usize, 0u32);
+        let ok = p.insert(m, "Successful", true, 0usize, 0u32);
+        let _ = p.insert(ok, "To Mars", false, 1usize, 201u32);
+        let v = p.insert(ok, "To Venus", false, 2usize, 200u32);
+        let _ = p.insert(ok, "To Venus", false, 0usize, 200u32);
+        let part = p.insert(m, "Partial", true, 0usize, 0u32);
+        let _ = p.insert(part, "To Mercury", false, 1usize, 404u32);
+        let bad = p.insert(m, "Failed", true, 0usize, 0u32);
+        let _ = p.insert(bad, "To Jupiter", false, 3usize, 503u32);
+        let _ = p.insert(null, "Get user data", false, 0usize, 200u32);
+        let build = p.insert(null, "Construction", true, 0usize, 0u32);
+        let _ = p.insert(build, "Hangar 0", true, 0usize, 0u32);
+        let _ = p.insert(build, "Hangar 1", true, 0usize, 0u32);
+        let _ = p.insert(build, "Falcon 1", false, 3usize, 404u32);
+        p.active = v;
+        p
+    }
+
+    fn insert(*self, parent: ?usize, name: str, folder: bool, method: usize, status: u32) -> usize {
+        let id = self.titles.len();
+        self.titles.push(String.from_str(name));
+        self.tree.append(parent, Endpoint { title: id, method: method, status: status }, .folder = folder).unwrap()
+    }
+
+    fn select(*self, key: usize) {
+        let row? = self.tree.find(key) else { return; }
+        self.active.* = key;
+        self.panes.detail.* = not row.folder;
+        self.editing.* = false;
+        if row.folder {
+            let _ = self.tree.toggle(key);
+            self.rows.reveal(self.tree, key);
+        }
+    }
+
+    fn start_edit(*self) {
+        let r? = self.tree.find(self.active.*) else { return; }
+        self.edit.* = EditBuffer.new(.text, .limit = 36usize);
+        let _ = self.edit.paste(self.titles[r.data.title].as_str());
+        let _ = self.edit.select(0usize, self.edit.cursor());
+        self.panes.detail.* = true;
+        self.editing.* = true;
+    }
+
+    fn action(*self, id: u32) {
+        self.menu.* = null;
+        if id >= 1000u32 {
+            self.select(((id - 1000u32) / 32u32).as(usize));
+            return;
+        }
+        if id == 301u32 or id == 302u32 or id == 308u32 {
+            let current = self.tree.find(self.active.*);
+            let parent: ?usize = current match {
+                r? if r.folder and id != 308u32 => r.key,
+                _ => null,
+            }
+            let key = self.insert(parent, if id == 301u32 { "New request" } else { "New folder" }, id != 301u32, 0usize, 0u32);
+            self.active.* = key;
+            self.rows.reveal(self.tree, key);
+            self.start_edit();
+            return;
+        }
+        let k = self.active.*;
+        let r? = self.tree.find(k) else { return; }
+        if id == 303u32 {
+            let first = self.tree.index(k).unwrap();
+            for j in first..self.tree.end_index(first) {
+                self.titles[self.tree.row(j).unwrap().data.title].* = String.new();
+            }
+            let _ = self.tree.erase(k);
+            self.panes.detail.* = false;
+            self.active.* = self.tree.row(0usize) match {
+                item? => item.key,
+                null => 0usize,
+            }
+            self.rows.scroll(0i32, self.tree.visible().len());
+            self.editing.* = false;
+        }
+        if id == 311u32 {
+            self.panes.detail.* = false;
+            self.editing.* = false;
+        }
+        if id == 304u32 {
+            self.start_edit();
+        }
+        if id == 305u32 and not self.edit.text().is_empty() {
+            self.titles[r.data.title].* = String.from_str(self.edit.text());
+            self.editing.* = false;
+        }
+        if id == 306u32 and not r.folder {
+            var updated = r.data;
+            updated.runs += 1usize;
+            updated.status = if updated.runs % 4usize == 0usize { 404u32 } else { 200u32 }
+            let _ = self.tree.set(k, updated);
+        }
+        if id == 307u32 {
+            let _ = self.tree.toggle(k);
+            self.rows.reveal(self.tree, k);
+        }
+        if id == 309u32 and not r.folder {
+            var updated = r.data;
+            updated.method = (updated.method + 1usize) % 4usize;
+            let _ = self.tree.set(k, updated);
+        }
+    }
+
+    fn popup(*self, base: UiNode) -> #[theme_ctx] &base UiNode {
+        let p? = self.menu.* else { return base; }
+        var palette = Palette.current()#;
+        palette.surface = PANEL;
+        palette.metrics.height = 38.0f32;
+        var menu = Menu.new(palette, 190.0f32);
+        menu.item("Add request", Action { id: 301u32 })#;
+        menu.item("Add folder", Action { id: 302u32 })#;
+        menu.item("Rename", Action { id: 304u32 })#;
+        menu.item("Delete", Action { id: 303u32 }, .danger = true)#;
+        menu.popup(base, Size.new(1040.0f32, 760.0f32), Rect.new(p.x, p.y, 1.0f32, 1.0f32), 300u32)
+    }
+
+    fn row(*self, i: usize, icons: Icons) -> #[theme_ctx] UiNode {
+        let r = self.tree.row(i).unwrap();
+        let data = r.data;
+        let d = r.depth.min(6usize);
+        let color = if d == 1usize { MINT } else { 0xAE9B85u32 }
+        let w = self.rows.area.width.* - d.as(f32) * 20.0f32;
+        let name = self.titles[data.title].as_str();
+        let shade = if self.rows.dragging.* and self.rows.source.* == r.key {
+            0x34443Cu32
+        } else if self.active.* == r.key {
+            0x393537u32
+        } else {
+            SIDE
+        }
+        let icon = if r.folder {
+            hbox {
+                width: 64px,
+                height: 38px,
+                align_items: AlignItems.center,
+                compact.caption(if r.expanded { "⌄" } else { "›" }, 24.0f32, 36.0f32, .align = 0.5f32, .color = DIM)#,
+                svg_image(icons.folder),
+            }
+        } else {
+            compact
+                .caption(
+                    METHODS[data.method].*,
+                    64.0f32,
+                    38.0f32,
+                    .size = 11u16,
+                    .color = if data.method == 2usize { 0xFFB179u32 } else { DIM },
+                    .align = 0.5f32,
+                )#
+        }
+        let status = if r.folder {
+            std.fmt.format("{}", self.tree.end_index(i) - i - 1usize)
+        } else if data.status == 0u32 {
+            String.from_str("–")
+        } else {
+            std.fmt.format("{}", data.status)
+        }
+        let row =
+            hbox {
+                width: px(w),
+                height: 38px,
+                tag: tag(r.key, 0u32),
+                bg: linear_rgb(shade).with_alpha(if shade == SIDE { 0.0f32 } else { 1.0f32 }),
+                radius: 10.0f32,
+                align_items: AlignItems.center,
+                icon,
+                compact.caption(name, w - 118.0f32, 38.0f32, .size = 16u16, .ellipsis = true)#,
+                compact.status_badge(status.as_str(), 40.0f32, 38.0f32, tone(data.status))#,
+            }
+                .named(name);
+        let layout = TreeRow { width: self.rows.area.width.*, height: 38.0f32, pitch: 42.0f32, indent: 20.0f32, accent: color }
+        layout.wrap(self.tree, i, d, self.rows.hint(r.key), row)
+    }
+
+    fn details(*self) -> #[theme_ctx] UiNode {
+        let r? = self.tree.find(self.active.*) else { return compact.action(308u32, "+ New folder", 220.0f32)#; }
+        let item = r.data;
+        let name = self.titles[item.title].as_str();
+        var body = UiChildren.new();
+        if self.editing.* {
+            body
+                .push(
+                    hbox {
+                        width: 510px,
+                        height: 52px,
+                        gap: 16.0f32,
+                        align_items: AlignItems.center,
+                        self.edit.field(Palette.current()#, "Name", true, 376.0f32)#.action(Action { id: 310u32 }),
+                        compact.action(305u32, "Save", 104.0f32, .ink = MINT)#,
+                    },
+                );
+        } else {
+            body.push(compact.caption(name, 510.0f32, 62.0f32, .size = 32u16)#);
+        }
+        if r.folder {
+            let index = self.tree.index(r.key).unwrap();
+            let count = std.fmt.format("{} items in this folder", self.tree.end_index(index) - index - 1usize);
+            body.push(compact.caption(count.as_str(), 510.0f32, 48.0f32, .color = DIM)#);
+            body
+                .push(
+                    hbox {
+                        width: 510px,
+                        height: 42px,
+                        gap: 12.0f32,
+                        compact.action(301u32, "+ Request", 130.0f32)#,
+                        compact.action(302u32, "+ Folder", 124.0f32)#,
+                        compact.action(307u32, if r.expanded { "Collapse" } else { "Expand" }, 116.0f32)#,
+                    },
+                );
+        } else {
+            let method = std.fmt.format("{}   ⌄", METHODS[item.method].*);
+            let path = std.fmt.format("/requests/{}", item.title + 1usize);
+            let status = if item.status == 0u32 { String.from_str("Unsent") } else { std.fmt.format("{}", item.status) }
+            let time = std.fmt.format("{} ms", duration(item, 23usize));
+            body
+                .push(
+                    hbox {
+                        width: 510px,
+                        height: 54px,
+                        align_items: AlignItems.center,
+                        gap: 14.0f32,
+                        compact.action(309u32, method.as_str(), 102.0f32, .ink = MINT)#,
+                        compact.caption(path.as_str(), 238.0f32, 40.0f32, .color = DIM)#,
+                        compact.action(306u32, "Run sample  →", 142.0f32, .bg = 0xA0E9BFu32, .ink = BG)#,
+                    },
+                );
+            body.push(hbox { height: 30px });
+            var data = Array<f32, 24>.from_repeat(0.0f32);
+            for i in 0usize..24usize {
+                data[i].* = duration(item, i).as(f32);
+            }
+            let bars = silver_charts.SparkBars {
+                size: Size.new(454.0f32, 130.0f32),
+                gap: 7.2f32,
+                scale: silver_charts.Scale { min: 0.0f32, max: 130.0f32 },
+                ink: linear_rgb(0x48454Au32),
+                highlight: linear_rgb(tone(item.status)),
+            }
+            body
+                .push(
+                    vbox {
+                        width: 510px,
+                        height: 288px,
+                        padding: 28.0f32,
+                        radius: 23.0f32,
+                        bg: linear_rgb(SIDE),
+                        hbox {
+                            width: 454px,
+                            height: 28px,
+                            compact.caption("Response", 228.0f32, 28.0f32, .color = DIM)#,
+                            compact.caption("Latency", 226.0f32, 28.0f32, .color = DIM, .align = 1.0f32)#,
+                        },
+                        hbox {
+                            width: 454px,
+                            height: 54px,
+                            compact.caption(status.as_str(), 228.0f32, 54.0f32, .size = 28u16, .color = tone(item.status))#,
+                            compact.caption(time.as_str(), 226.0f32, 54.0f32, .align = 1.0f32, .size = 28u16)#,
+                        },
+                        hbox { height: 20px },
+                        bars.view(data.as_slice(), 23usize),
+                    },
+                );
+            body.push(compact.caption("Local sample   ·   Last 24 responses", 510.0f32, 40.0f32, .color = DIM, .size = 13u16)#);
+        }
+        vbox {
+            width: 510px,
+            height: 620px,
+            gap: 12.0f32,
+            hbox {
+                width: 510px,
+                height: 40px,
+                align_items: AlignItems.center,
+                compact.caption(if r.folder { "FOLDER" } else { "REQUEST" }, 306.0f32, 34.0f32, .size = 13u16, .color = DIM)#,
+                compact.action(304u32, "Rename", 102.0f32, .bg = BG, .ink = DIM)#,
+                compact.action(303u32, "Delete", 102.0f32, .bg = BG, .ink = PEACH)#,
+            },
+            body,
+        }
+    }
+
+    fn view(*self, icons: Icons) -> #[theme_ctx] UiNode {
+        let size = Size.new(1000.0f32, 660.0f32);
+        let narrow = self.panes.responsive.narrow.*;
+        let extent = if narrow { size.width } else { self.panes.split.*.extent(size) }
+        let width = extent - 32.0f32;
+        self.rows.area.width.* = width;
+        let vis = self.tree.visible();
+        var rows = UiChildren.new();
+        for j in self.rows.first.*..(self.rows.first.* + 13usize).min(vis.len()) {
+            let index = vis[j].*;
+            let key = self.tree.row(index).unwrap().key;
+            let row = self.row(index, icons)#;
+            rows.push(self.rows.place(key, j, row));
+        }
+        let hint = std.fmt.format("{} / {}", (self.rows.first.* + 13usize).min(vis.len()), vis.len());
+        let sidebar = vbox {
+            width: px(extent),
+            height: 660px,
+            padding: LogicalInsets.symmetric(16.0f32, 0.0f32),
+            bg: linear_rgb(SIDE),
+            radius: 22.0f32,
+            hbox {
+                width: px(width),
+                height: 80px,
+                align_items: AlignItems.center,
+                compact.caption("  Orbital project", width - 134.0f32, 44.0f32, .size = 19u16)#,
+                compact.action(301u32, "+ Request", 98.0f32, .bg = SIDE, .ink = MINT)#,
+                compact.action(308u32, "+", 36.0f32, .bg = 0x363234u32, .size = 19u16)#.named("New root folder"),
+            },
+            self.rows.view(rows),
+            hbox {
+                width: px(width),
+                height: 34px,
+                compact.caption("  Drag to move  ·  Right-click for actions", width - 67.0f32, 28.0f32, .size = 12u16, .color = DIM)#,
+                compact.caption(hint.as_str(), 58.0f32, 28.0f32, .align = 1.0f32, .size = 12u16, .color = DIM)#,
+            },
+        }
+        let back = if narrow { compact.action(311u32, "‹  Project", 128.0f32)# } else { hbox { height: 28px } }
+        let details = vbox {
+            width: px(if narrow { size.width } else { size.width - extent - self.panes.split.thickness.* }),
+            height: 660px,
+            align_items: AlignItems.center,
+            back,
+            self.details()#,
+        }
+        let panes = self.panes.*.view(312u32, size, linear_rgb(0x252527u32), sidebar, details);
+        hbox { width: 1040px, height: 692px, padding: LogicalInsets.symmetric(20.0f32, 16.0f32), panes }
+    }
+}
+
+fn duration(e: Endpoint, i: usize) -> usize = 22usize + ((e.title * 29usize + (i + e.runs) * 31usize) % 89usize);
+
+test project_folder_drop_and_rename {
+    var p = Project.new();
+    let k = p.active;
+    assert(p.tree.relocate(k, 4usize, .inside));
+    p.action(306u32);
+    assert(p.tree.find(k).unwrap().data.runs == 1usize);
+    p.action(304u32);
+    assert(p.edit.paste("Launch"));
+    p.action(305u32);
+    assert(p.titles[p.tree.find(k).unwrap().data.title].as_str() == "Launch");
+    p.select(4usize);
+    p.action(303u32);
+    assert(p.tree.find(k) matches null);
+}
+
+test narrow_project_exposes_edits_and_returns_to_tree {
+    var p = Project.new();
+    p.panes.responsive.narrow = true;
+    p.action(308u32);
+    assert(p.panes.detail and p.editing);
+    p.action(311u32);
+    assert(not p.panes.detail and not p.editing);
+    p.action(304u32);
+    assert(p.editing and p.panes.detail);
+    p.action(303u32);
+    assert(not p.editing and not p.panes.detail);
+}

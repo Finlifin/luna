@@ -1,0 +1,182 @@
+use silver_editor.Editor;
+use silver_vterm.{TermGrid, VtParser}
+use std.prelude.*;
+
+fn report(label: str, start: std.time.Instant) {
+    inline if build.target.is_windows() {
+        return;
+    }
+    let us = start.elapsed().as_micros();
+    let _ = std.fmt.println("{} {} us", label, us);
+}
+
+fn repeat(unit: str, n: usize) -> String {
+    var block = String.new();
+    for _ in 0usize..1000usize {
+        block.push_str(unit);
+    }
+    var data = String.new();
+    data.reserve(n * unit.len());
+    for _ in 0usize..(n / 1000usize) {
+        data.push_str(block.as_str());
+    }
+    for _ in 0usize..(n % 1000usize) {
+        data.push_str(unit);
+    }
+    data
+}
+
+fn load(data: String) -> Editor {
+    let start = std.time.Instant.now();
+    let doc = Editor.from_string(data);
+    report("index", start);
+    doc
+}
+
+fn lines() -> Editor {
+    var data = repeat("0123456789abcde\n", 9999999usize);
+    data.push_str("LAST");
+    load(data)
+}
+
+fn many(doc: *Editor) -> i32 {
+    assert(doc.line_count() == 10000000usize);
+    assert(doc.line(9999999usize).unwrap().equals_str("LAST"));
+    let start = std.time.Instant.now();
+    for i in 0usize..10000usize {
+        let row = i * 7919usize % 10000000usize;
+        let pos = doc.hit(row, 3usize);
+        assert(pos == row * 16usize + 3usize);
+        assert(doc.move_to(pos, false));
+        assert(doc.cursor_line() == row);
+    }
+    report("random_10000", start);
+    let edits = std.time.Instant.now();
+    for i in 0usize..1000usize {
+        let row = i * 7919usize % 10000000usize;
+        assert(doc.move_to(row * 16usize + 2usize, false));
+        doc.insert("水\n")! {
+            _ => return 71i32,
+        }
+        assert(doc.line_count() == 10000001usize and doc.line(row).unwrap().equals_str("01水"));
+        assert(doc.undo() and doc.redo() and doc.undo());
+        assert(doc.line_count() == 10000000usize);
+    }
+    report("edit_history_1000", edits);
+    doc.navigate(.last);
+    var view = silver_grid.EditorView {}
+    view.reveal(doc, 40usize, 120usize);
+    assert(view.first == 9999960usize);
+    assert(view.hit(doc, 10usize, 39usize) == 159999984usize);
+    0i32
+}
+
+fn long_line(doc: *Editor, mixed: bool) -> i32 {
+    let width = mixed.select(1200000usize, 1000000usize);
+    let size = mixed.select(2200000usize, 1000000usize);
+    assert(doc.byte_len() == size and doc.line_count() == 1usize);
+    let start = std.time.Instant.now();
+    doc.navigate(.last);
+    assert(doc.position().column == width);
+    report("end", start);
+    let timing = std.time.Instant.now();
+    var view = silver_grid.EditorView {}
+    for _ in 0usize..20usize {
+        view.reveal(doc, 40usize, 120usize);
+        assert(view.hit(doc, 119usize, 0usize) == size);
+        doc.navigate(.left);
+        assert(doc.selection().caret == size - mixed.select(3usize, 1usize));
+        doc.navigate(.right);
+        assert(doc.selection().caret == size);
+    }
+    report("viewport_motion_20", timing);
+    let edits = std.time.Instant.now();
+    for _ in 0usize..10usize {
+        doc.insert("水")! {
+            _ => return 72i32,
+        }
+        assert(doc.position().column == width + 2usize);
+        doc.erase()! {
+            _ => return 73i32,
+        }
+        assert(doc.undo() and doc.redo());
+        assert(doc.byte_len() == size);
+    }
+    report("edit_history_10", edits);
+    0i32
+}
+
+fn terminal() -> i32 {
+    var term = TermGrid.new(120u16, 40u16, 2048usize)! {
+        _ => return 74i32,
+    }
+    var parser = VtParser.new();
+    let batch = repeat("0123456789abcd\r\n", 1000usize);
+    let tail = repeat("xyz\r\n", 1000usize);
+    let start = std.time.Instant.now();
+    for _ in 0usize..9999usize {
+        parser.feed_bytes(batch.as_bytes(), term.ref);
+    }
+    parser.feed_bytes(tail.as_bytes(), term.ref);
+    report("stream_10000000", start);
+    assert(term.history_len() == 2048usize);
+    assert(term.row_text(38u16).equals_str("xyz") and term.row_text(39u16).is_empty());
+    term.set_scroll_offset(2048usize);
+    assert(term.visible_cell(0u16, 0u16).ch == 48u32);
+    term.set_scroll_offset(962usize);
+    assert(term.visible_cell(0u16, 0u16).ch == 48u32 and term.visible_cell(0u16, 1u16).ch == 120u32);
+    0i32
+}
+
+fn render(doc: *Editor, surface: *silver_grid.Surface) -> i32 {
+    var view = silver_grid.EditorView {}
+    doc.navigate(.last);
+    let rows = surface.rows() - 1usize;
+    view.reveal(doc, rows, surface.cols());
+    surface.label(0usize, 0usize, "Silver stress", 0xffffffu32, 0u32);
+    view.paint(doc, surface, 1usize, rows, true);
+    if doc.line_count() > 1usize {
+        assert(surface.cell_at(0usize, rows).unwrap().code == 49u32);
+        assert(surface.cell_at(10usize, rows).unwrap().code == 76u32);
+        assert(surface.cell_at(14usize, rows).unwrap().flags == 64u32);
+    } else {
+        let pen = surface.cols() - 1usize;
+        assert(surface.cell_at(pen - 1usize, 1usize).unwrap().mark == 769u32);
+        assert(surface.cell_at(pen, 1usize).unwrap().flags == 64u32);
+    }
+    surface.present(.verify = true)! {
+        _ => return 76i32,
+    }
+    0i32
+}
+
+fn render_stress() -> i32 {
+    var surface = silver_grid.Surface.open("Silver stress")! {
+        _ => return 75i32,
+    }
+    return 75i32 while not surface.is_gpu();
+    var doc = lines();
+    let rc = render(doc.ref, surface.ref);
+    return rc while rc != 0i32;
+    doc = load(repeat("a水😀é", 200000usize));
+    render(doc.ref, surface.ref)
+}
+
+pub fn run(arg: str) -> i32 {
+    if arg == "--stress-gpu" {
+        return render_stress();
+    }
+    if arg == "--stress-lines" {
+        var doc = lines();
+        return many(doc.ref);
+    }
+    if arg == "--stress-ascii" or arg == "--stress-unicode" {
+        let mixed = arg == "--stress-unicode";
+        var doc = load(if mixed { repeat("a水😀é", 200000usize) } else { repeat("a", 1000000usize) });
+        return long_line(doc.ref, mixed);
+    }
+    if arg == "--stress-vterm" {
+        return terminal();
+    }
+    30i32
+}

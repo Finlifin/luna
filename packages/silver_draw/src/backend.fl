@@ -172,14 +172,14 @@ fn patch_bitmap(dst: *Vec<u8>, src: Slice<u8>, width: u32, channels: usize, regi
     let stride = width.as(usize) * channels;
     let bytes = region.w.as(usize) * channels;
     assert(region.x <= width and region.w <= width - region.x);
-    assert(src.len() == dst.len() and region.y.as(usize) + region.h.as(usize) <= src.len() / stride);
+    assert(src.len() >= dst.len() and region.y.as(usize) + region.h.as(usize) <= dst.len() / stride);
     let start = region.y.as(usize) * stride + region.x.as(usize) * channels;
     let target = dst.as_addr();
     let source = src.as_addr();
     for row in 0usize..region.h.as(usize) {
         let off = start + row * stride;
 
-        -- Distinct owners. Both spans contain the entire plane.
+        -- Distinct owners. Both spans contain this glyph and have the same stride.
         unsafe { builtin.mem.copy_bytes_nonoverlapping(target + off, source + off, bytes) }
     }
 }
@@ -223,6 +223,7 @@ impl Sample {
 -- pointers into the UI scene survive capture. Atlas bytes are immutable
 -- until this slot is retired, including during autonomous resampling.
 pub struct FrameArena {
+    compact_atlas: bool,
     batch: SdfInstanceBatch,
     atlas_id: u64,
     regions: Vec<AtlasRegion>,
@@ -239,9 +240,21 @@ pub struct FrameArena {
     color_h: u32,
 }
 
+-- Prefix snapshots keep texture coordinates and row pitch unchanged.
+-- Grow geometrically to amortize descriptor changes in the native queues.
+fn atlas_rows(current: u32, required: u32, maximum: u32) -> u32 {
+    assert(required <= maximum);
+    var rows = current.max(4u32).min(maximum);
+    while rows < required {
+        rows = rows.saturating_mul(2u32).min(maximum);
+    }
+    rows
+}
+
 impl FrameArena {
-    pub fn new() -> Self {
+    pub fn new(.compact_atlas: bool = false) -> Self {
         FrameArena {
+            compact_atlas: compact_atlas,
             batch: SdfInstanceBatch.new(),
             atlas_id: 0u64,
             regions: Vec<AtlasRegion>.new(),
@@ -278,7 +291,18 @@ impl FrameArena {
     {
         self.commands.* = stream.command_count();
         self.scale.* = scale;
-        let _ = self.batch.compile_stream(stream, width, height, null, 0u64);
+        let _ =
+            self
+                .batch
+                .compile_stream(
+                    stream,
+                    width,
+                    height,
+                    null,
+                    0u64,
+                    .mask_owner = atlas.identity(),
+                    .pinned_bytes = atlas.pinned_mask_rows().as(u64) * atlas.r8_width().as(u64),
+                );
         unsafe {
             self.tracks.set_len(0usize);
         }
@@ -296,22 +320,51 @@ impl FrameArena {
             self.atlas_id.* = atlas.identity();
             self.generation.* = atlas.generation();
             self.mask_w.* = atlas.r8_width();
-            self.mask_h.* = atlas.r8_height();
             self.color_w.* = atlas.rgba_width();
-            self.color_h.* = atlas.rgba_height();
-            self.mask.clear();
-            self.color.clear();
-            self.mask.extend_from_slice(atlas.mask_bytes());
-            self.color.extend_from_slice(atlas.color_bytes());
+            self.mask_h.* = if self.compact_atlas.* { 0u32 } else { atlas.r8_height() }
+            self.color_h.* = if self.compact_atlas.* { 0u32 } else { atlas.rgba_height() }
         }
-        for i in self.regions.len()..atlas.entry_count() {
+        let first = self.regions.len();
+        if not full and first == atlas.entry_count() {
+            return;
+        }
+        var mask_rows = self.mask_h.*.max(atlas.pinned_mask_rows());
+        var color_rows = self.color_h.*;
+        for i in first..atlas.entry_count() {
             let e = atlas.entry_at(i).expect("missing atlas entry");
             let region = AtlasRegion { x: e.atlas_x, y: e.atlas_y, w: e.width, h: e.height, color: if e.flags.is_color { 1u32 } else { 0u32 } }
             self.regions.push(region);
-            if not full {
-                if e.flags.is_color {
-                    patch_bitmap(self.color, atlas.color_bytes(), self.color_w.*, 4usize, region);
-                } else {
+            continue while region.w == 0u32 or region.h == 0u32;
+            if e.flags.is_color {
+                color_rows = color_rows.max(region.y + region.h);
+            } else {
+                mask_rows = mask_rows.max(region.y + region.h);
+            }
+        }
+        let mh = atlas_rows(self.mask_h.*, mask_rows, atlas.r8_height());
+        let ch = atlas_rows(self.color_h.*, color_rows, atlas.rgba_height());
+        let reload_mask = full or mh != self.mask_h.*;
+        let reload_color = full or ch != self.color_h.*;
+        if reload_mask {
+            self.mask_h.* = mh;
+            self.mask.clear();
+            let n = mh.as(usize) * self.mask_w.*.as(usize);
+            self.mask.extend_from_slice(atlas.mask_bytes().slice(0usize, n).unwrap());
+        }
+        if reload_color {
+            self.color_h.* = ch;
+            self.color.clear();
+            let n = ch.as(usize) * self.color_w.*.as(usize) * 4usize;
+            self.color.extend_from_slice(atlas.color_bytes().slice(0usize, n).unwrap());
+        }
+        if not reload_mask or not reload_color {
+            for i in first..self.regions.len() {
+                let region = self.regions[i].*;
+                if region.color != 0u32 {
+                    if not reload_color {
+                        patch_bitmap(self.color, atlas.color_bytes(), self.color_w.*, 4usize, region);
+                    }
+                } else if not reload_mask {
                     patch_bitmap(self.mask, atlas.mask_bytes(), self.mask_w.*, 1usize, region);
                 }
             }
@@ -685,7 +738,18 @@ impl DualRenderBackend {
         let next_frame = self.frame_counter.* + 1u64;
 
         -- 2. Compile PrimitiveStream into single-pass std430 Instanced Analytic-SDF SSBO batch
-        let sdf_plan = self.sdf_batch.compile_stream(stream, self.canvas.width(), self.canvas.height(), damage_rect, next_frame);
+        let sdf_plan =
+            self
+                .sdf_batch
+                .compile_stream(
+                    stream,
+                    self.canvas.width(),
+                    self.canvas.height(),
+                    damage_rect,
+                    next_frame,
+                    .mask_owner = atlas.identity(),
+                    .pinned_bytes = atlas.pinned_mask_rows().as(u64) * atlas.r8_width().as(u64),
+                );
 
         -- Software and headless submissions never claim GPU execution.
         var enc = CommandEncoder.new();
@@ -723,6 +787,9 @@ impl DualRenderBackend {
                     if not qf.occluded {
                         let pres = stream.presentation_for_slot(q.spring_slot, next_frame);
                         let moved = pres.transform_rect(q.bounds);
+                        if q.backdrop is filter? do {
+                            self.canvas.filter_backdrop(moved, q.radii, filter, qf.use_squircle);
+                        }
                         self
                             .canvas
                             .fill_rounded_rect(
@@ -739,6 +806,8 @@ impl DualRenderBackend {
                     let tl = stream.text_run_at(run_idx);
                     self.canvas.blit_text_layout(atlas, tl, origin, color, .offset_y = stream.text_offset_y(run_idx));
                 },
+                .luma(rect, radius, paint) => self.canvas.blit_luma(atlas, rect, radius, paint),
+                .bitmap(rect, ax, ay) => self.canvas.blit_bitmap(atlas, rect, ax, ay),
                 .bezier(bz) => {
                     self.canvas.stroke_quad_bezier(bz.a, bz.b, bz.c, bz.stroke_width, bz.color);
                 },

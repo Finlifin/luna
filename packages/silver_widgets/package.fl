@@ -2,12 +2,15 @@ pub const PACKAGE = {
     namespace: "lang.flurry.packages",
     name: "silver_widgets",
     version: "0.1.0",
+    license: "MPL-2.0",
+    authors: ["Finlifin"],
     entry: "src/lib.fl",
     implicit_prelude: false,
     dependencies: {
         std: { namespace: "lang.flurry" },
         silver_window: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_window" },
         silver_gui: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_gui" },
+        silver_text: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_text" },
         silver_layout: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../silver_layout" },
     },
 }

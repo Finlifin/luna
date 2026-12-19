@@ -19,6 +19,12 @@ tmp/demos/markdown_viewer/run.sh --cpu
 ./tmp/demos/markdown_viewer/target/luna/markdown_viewer --window-snapshot /tmp/reading.ppm --scale 1.4
 ```
 
+Use `--bench-window --scale 1.4` for the full reader UI on the CPU backend.
+After 12 warm-up frames it prints `frame <direction> <microseconds>` for 60
+downward (0) and 60 upward (1) scrolls on the stress document. This includes
+tree construction, mounting and rasterization. The separate `--bench` path
+measures parsing, document layout and building the visible SDF batch.
+
 ## Features
 
 - Switch between **Markdown guide**, **Architecture (中文)**, and **Long document (300 blocks)**.

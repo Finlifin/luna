@@ -1,0 +1,71 @@
+use dsl.{UiNode, stack, vbox}
+use silver_layout.{AlignItems, Dimension, LogicalInsets, Rect, Size, Vec2}
+use silver_raster.FillStyle;
+use std.prelude.*;
+use wgpu_kit.LinearColor;
+
+enum Policy {
+    passive,
+    modal(u32),
+}
+
+derive Clone, Copy, Eq, Debug for Policy;
+
+-- The anchor and viewport use content coordinates, independent of window DPI.
+pub struct Overlay {
+    pub viewport: Size,
+    pub bounds: Rect,
+    policy: Policy,
+}
+
+derive Clone, Copy for Overlay;
+
+impl Overlay {
+    pub pure fn anchored(viewport: Size, anchor: Rect, desired: Size, .dismiss: ?u32 = null) -> Self {
+        let w = desired.width.min(viewport.width).max(0.0f32);
+        let h = desired.height.min(viewport.height).max(0.0f32);
+        let below = viewport.height - anchor.bottom();
+        let y = if below >= h or below >= anchor.y { anchor.bottom() } else { anchor.y - h }
+        let rect = Rect.new(anchor.x.min(viewport.width - w).max(0.0f32), y.min(viewport.height - h).max(0.0f32), w, h);
+        Overlay {
+            viewport: viewport,
+            bounds: rect,
+            policy: dismiss match {
+                id? => Policy.modal(id),
+                null => Policy.passive,
+            },
+        }
+    }
+
+    pub pure fn dialog(viewport: Size, desired: Size, dismiss: u32) -> Self {
+        let w = desired.width.min(viewport.width).max(0.0f32);
+        let h = desired.height.min(viewport.height).max(0.0f32);
+        Overlay { viewport: viewport, bounds: Rect.new((viewport.width - w) * 0.5f32, (viewport.height - h) * 0.5f32, w, h), policy: .modal(dismiss) }
+    }
+
+    pub fn wrap(self, content: UiNode, floating: UiNode, .scrim: ?LinearColor = null) -> &content &floating UiNode {
+        let r = self.bounds;
+        let w = Dimension.px(self.viewport.width);
+        let h = Dimension.px(self.viewport.height);
+        let dismiss: ?u32 = self.policy match {
+            .modal(tag) => tag,
+            .passive => null,
+        }
+        var barrier = vbox { width: w, height: h, tag: dismiss }
+        if scrim is color? do {
+            barrier.props.fill = FillStyle.solid(color);
+        }
+        barrier.props.interaction.focusable = false;
+        let panel = vbox {
+            width: Dimension.px(r.width),
+            height: Dimension.px(r.height),
+            flex_shrink: 0.0f32,
+            clip: true,
+            margin: LogicalInsets.new(r.x, r.y, 0.0f32, 0.0f32),
+            floating,
+        }
+        var root = stack { width: w, height: h, clip: true, content, barrier, panel }
+        root.props.overlay = self.policy;
+        root
+    }
+}

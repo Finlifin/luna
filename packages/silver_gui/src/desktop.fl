@@ -22,6 +22,10 @@ fn report(stage: str, err: GuiErr) -> i32 {
         .DuplicateKey(_) => "duplicate child key",
         .MissingBinding(_) => "binding is not mounted",
         .InvalidBinding(_) => "invalid label binding",
+        .InvalidIcon => "invalid icon handle",
+        .InvalidImage => "invalid image source",
+        .IconReadFailed => "cannot read SVG file",
+        .SvgFailed(_) => "cannot render SVG",
         .NotMounted => "scene is not mounted",
         .InvalidFixedContainer => "fixed children require an empty, unbound container",
         .WindowFailed(_) => "window metrics unavailable",
@@ -198,6 +202,7 @@ pub struct DesktopSession where T: Type {
     app: SilverApp,
     view: T,
     state: DriverState,
+    keyboard_navigation: bool = false,
     confirm_close: bool,
     renderer: ?silver_draw.BackendKind,
     factories: HashMap<u64, fn(*T, *SilverApp) -> #widget_wait CoroutineStep>,
@@ -239,6 +244,10 @@ where
 
     pub fn handle_close_requests(*self) {
         self.confirm_close.* = true;
+    }
+
+    pub fn enable_navigation(*self) {
+        self.keyboard_navigation.* = true;
     }
 
     pub fn run(*self) -> i32
@@ -456,6 +465,8 @@ where
                         app.fit_surface(width.*, height.*)! {
                             _ => return driver.finish_session(3i32)#,
                         }
+                        let dpi = win.dpi_scale().max(0.01f32);
+                        queue.post(root, WidgetEvent.viewport_changed(silver_layout.Size.new(width.*.as(f32) / dpi, height.*.as(f32) / dpi)));
                         present = true;
                     },
                     .exposed => {
@@ -491,9 +502,17 @@ where
                         }
                         samples.push_sample(PointerSample { pos: raw, timestamp_ns: win.motion_ns(), pressure: 1.0f32 });
                         let (pos, velocity)? = samples.predict(clock.target(win.now_ns()), clock.interval_ns()) else { continue; }
-                        let tag = app.surface_hit(pos);
+
+                        -- Predicted motion can cross a narrow edge after the pointer
+                        -- has stopped. Only use it for continuous drag samples.
+                        let tag = app.surface_hit(raw);
                         hover = tag;
                         if capture is down? do {
+                            if self.keyboard_navigation.* {
+                                if app.editor_offset(point) is offset? do {
+                                    queue.post(root, WidgetEvent.caret_at(offset, true));
+                                }
+                            }
                             if app.slider_at(down, app.surface_point(raw)) is value? do {
                                 if value != drag_value.unwrap_or(-1.0f32) {
                                     drag_value = value;
@@ -507,6 +526,11 @@ where
                         queue.post(routes.target(queue.ref, tag), WidgetEvent.hover_tag(tag));
                     },
                     .mouse_down(x, y, b) => {
+                        if b.* == 3u8 {
+                            let at = app.surface_point(Vec2.new(x.*.as(f32), y.*.as(f32)));
+                            queue.post(root, WidgetEvent.context_menu(app.hit_test_tag(at), at));
+                            continue;
+                        }
                         blink_at = 0u64;
                         app.show_caret(true);
                         if b.* == 1u8 {
@@ -523,9 +547,17 @@ where
                             }
                             capture = app.hit_test_tag(point);
                             app.focus_tag(capture);
+                            if self.keyboard_navigation.* {
+                                queue.post(root, WidgetEvent.focus_changed(app.focused_tag()));
+                            }
                             hover = capture;
                             queue.post(routes.target(queue.ref, capture), WidgetEvent.press_tag(capture));
                             queue.post(routes.target(queue.ref, capture), WidgetEvent.pointer_down(point));
+                            if self.keyboard_navigation.* {
+                                if app.editor_offset(point) is offset? do {
+                                    queue.post(root, WidgetEvent.caret_at(offset, win.button_modifiers().shift));
+                                }
+                            }
                             if capture is tag? do {
                                 drag_value = app.slider_at(tag, point);
                                 if drag_value is value? do {
@@ -565,6 +597,7 @@ where
                         }
                     },
                     .mouse_wheel(amount) => {
+                        continue while app.dismissed_by.* matches _?;
                         continue while scroll_pointer.held matches _?;
                         if scroll_pointer.point is point? do {
                             var chain = WheelChain.at(app, point, -amount.*.as(f32) * 56.0f32);
@@ -581,7 +614,22 @@ where
                     .key_down(key, mods) => {
                         blink_at = 0u64;
                         app.show_caret(true);
-                        if mods.ctrl.* or mods.alt.* {
+                        if self.keyboard_navigation.* or (app.dismissed_by.* matches _?) {
+                            app.route_key(key.*, mods.*) match {
+                                .activate(tag) => {
+                                    queue.post(routes.target(queue.ref, tag), WidgetEvent.action(tag));
+                                    continue;
+                                },
+                                .focus(tag) => {
+                                    queue.post(root, WidgetEvent.focus_changed(tag));
+                                    present = true;
+                                    continue;
+                                },
+                                .consumed => continue,
+                                .unhandled => {},
+                            }
+                        }
+                        if mods.ctrl.* or mods.alt.* or app.editing_focus() {
                             queue.post(root, WidgetEvent.desktop_key(key.*, mods.*));
                             continue;
                         }
@@ -597,14 +645,72 @@ where
                         }
                         queue.post(root, WidgetEvent.desktop_key(key.*, mods.*));
                     },
+                    -- Payloads in the native event record live until the next poll.
+                    -- Yield the batch here so consumers can copy them exactly once.
+                    .preedit(_, start, end) => {
+                        continue while (app.dismissed_by.* matches _?) and not app.editing_focus();
+                        queue.post(root, WidgetEvent.preedit(start.*, end.*));
+                        break;
+                    },
+                    .delete_surrounding(before, after) => {
+                        continue while (app.dismissed_by.* matches _?) and not app.editing_focus();
+                        queue.post(root, WidgetEvent.delete_surrounding(before.*, after.*));
+                    },
+                    .clipboard_ready(id, ok) => {
+                        queue.post(root, WidgetEvent.clipboard_ready(id.*, ok.*));
+                        break;
+                    },
+                    .drag_done(ok) => {
+                        capture = null;
+                        drag_value = null;
+                        scroll_pointer.cancel(queue.ref, routes.ref);
+                        queue.post(root, WidgetEvent.press_tag(null));
+                        queue.post(root, WidgetEvent.drag_done(ok.*));
+                    },
+                    .drop_text(x, y, _) => {
+                        let point = app.surface_point(Vec2.new(x.*.as(f32), y.*.as(f32)));
+                        let target = app.hit_test_tag(point);
+                        if self.keyboard_navigation.* and (target matches _?) {
+                            app.focus_tag(target);
+                            queue.post(root, WidgetEvent.focus_changed(app.focused_tag()));
+                            if app.focused_tag() == target {
+                                if app.editor_offset(point) is pos? do {
+                                    queue.post(root, WidgetEvent.caret_at(pos, false));
+                                    queue.post(root, WidgetEvent.commit_text);
+                                    break;
+                                }
+                            }
+                        }
+                        queue.post(root, WidgetEvent.drop_text(target, point));
+                        break;
+                    },
+                    .accessible_action(id, tag) => {
+                        if app.accepts_activation(id.*, tag.*) {
+                            queue.post(routes.target(queue.ref, tag.*), WidgetEvent.action(tag.*));
+                        }
+                    },
+                    .file_failed => queue.post(root, WidgetEvent.file_failed),
+                    .file_cancelled => queue.post(root, WidgetEvent.file_cancelled),
+                    .save_file(_) => {
+                        queue.post(root, WidgetEvent.save_file);
+                        break;
+                    },
+                    .open_file(_) => {
+                        queue.post(root, WidgetEvent.open_file);
+                        break;
+                    },
                     .text_input(s) => {
+                        continue while (app.dismissed_by.* matches _?) and not app.editing_focus();
                         blink_at = 0u64;
                         app.show_caret(true);
+                        if self.keyboard_navigation.* and app.editing_focus() {
+                            queue.post(root, WidgetEvent.commit_text);
+                            break;
+                        }
                         for ch in s.as_str().chars() {
                             queue.post(root, WidgetEvent.text_char(ch));
                         }
                     },
-                    _ => {},
                 }
             }
             app.set_motion_input(hover, capture);
@@ -676,6 +782,7 @@ where
             }
             if
                 not present
+                    and app.feedback.len() == 0usize
                     and app.widths.len() == 0usize
                     and not queue.needs_frame()
                     and driver.vsync_waiter_count() == 0usize
@@ -708,13 +815,20 @@ where
                 return driver.finish_session(report("binding update", err))#;
             }
             return driver.finish_session(0i32)# while state.exiting.*;
+            app.step_feedback(dt);
             let _ = app.step_layout(dt)! {
                 err => return driver.finish_session(report("layout transition", err))#,
             }
             app.queue_frame(view, present or state.sampled.* or driver.listening.*)! {
                 err => return driver.finish_session(report("presentation", err))#,
             }
+            app.publish_semantics(win);
             state.sampled.* = false;
+            if app.caret_node.* matches _? {
+                if app.ime_caret.* is r? do {
+                    win.caret(r.x.as(i32), r.y.as(i32), r.height.as(i32));
+                }
+            }
             present = false;
             if not app.raster.busy.* and not app.raster.gpu.* {
                 present = not win.present_bytes(app.rgba_bytes());

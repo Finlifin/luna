@@ -1,0 +1,201 @@
+use silver_window.native.{DesktopEvent, DesktopKey, KeyMod}
+use std.ffi.c.DynamicLink;
+use std.ffi.with_cstr;
+use std.prelude.*;
+
+pub enum GridErr {
+    Unavailable,
+    HardwareRequired,
+    InvalidGeometry,
+    PresentFailed,
+}
+
+derive Clone, Copy, Eq, Debug for GridErr;
+
+const Native: Type = DynamicLink {
+    sg_open_mode: fn(usize, i32) -> usize,
+    sg_ready: fn(usize) -> i32,
+    sg_is_gpu: fn(usize) -> i32,
+    sg_close: fn(usize) -> void,
+    sg_poll: fn(usize, usize) -> i32,
+    sg_size: fn(usize, i32) -> i32,
+    sg_frame: fn(usize, usize, i32, i32, i32, i32) -> i32,
+    sg_wait: fn(usize, i32) -> void,
+    sg_copy: fn(usize, usize) -> i32,
+    sg_paste: fn(usize) -> usize,
+} match {
+    t! => t,
+    error _ => builtin.compiler.compile_error("invalid grid ABI"),
+}
+
+^attrs.packed.byte
+struct Input {
+    kind: i32,
+    x: i32,
+    y: i32,
+    detail: i32,
+    text: usize,
+}
+
+derive Default for Input;
+
+fn from_c(ptr: usize) -> String {
+    return String.new() while ptr == 0usize;
+
+    -- Borrowed from the platform until the next poll or clipboard operation.
+    let view = unsafe { std.ffi.CStr.from_ptr(builtin.mem.raw_ptr(u8, ptr)) }
+    String.from_utf8_lossy(view.to_bytes())
+}
+
+^attrs.packed.byte
+pub struct Cell {
+    pub code: u32,
+    pub fg: u32,
+    pub bg: u32,
+    pub flags: u32 = 0u32,
+    pub mark: u32 = 0u32,
+}
+
+derive Clone, Copy for Cell;
+
+pub struct Surface {
+    api: Native,
+    handle: usize,
+    width: usize,
+    height: usize,
+    unit: usize,
+    cells: Vec<Cell>,
+}
+
+fn open_handle(port: *Native, title: str, decorated: bool) -> usize =
+    with_cstr(title, |s| unsafe { port.sg_open_mode(s.addr(), decorated.select(1i32, 0i32)) })! {
+        _ => 0usize,
+    }
+
+impl Surface {
+    pub fn ready(*self) -> bool = unsafe { self.api.sg_ready(self.handle.*) != 0i32 };
+    pub fn is_gpu(*self) -> bool = unsafe { self.api.sg_is_gpu(self.handle.*) != 0i32 }
+
+    pub fn open(title: str, .decorated: bool = true) -> !GridErr Self {
+        assert(Type.size_of(Cell) == 20usize and Type.size_of(Input) == 24usize);
+        let path = inline if build.target.is_windows() { "silver_grid.dll" } else { "\$ORIGIN/libsilver_grid.so" }
+        let api = Native.instantiate(path)! {
+            _ => return error GridErr.Unavailable,
+        }
+        let handle = open_handle(api.ref, title, decorated);
+        return error GridErr.Unavailable while handle == 0usize;
+        var surface = Surface { api: api, handle: handle, width: 0usize, height: 0usize, unit: 0usize, cells: Vec<Cell>.new() }
+        surface.resize()!;
+        surface
+    }
+
+    pub fn resize(*self) -> !GridErr void
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.cells.buffer()) and kill(.heap) and system(),
+    {
+        let w = unsafe { self.api.sg_size(self.handle.*, 0i32) }
+        let h = unsafe { self.api.sg_size(self.handle.*, 1i32) }
+        let px = unsafe { self.api.sg_size(self.handle.*, 2i32) }
+        return error GridErr.InvalidGeometry while w <= 0i32 or h <= 0i32 or px < 4i32 or px > 64i32;
+        let cols = ((w - 1i32) / px + 1i32).as(usize);
+        let rows = ((h - 1i32) / (px * 2i32) + 1i32).as(usize);
+        return error GridErr.InvalidGeometry while cols > 4096usize or rows > 4096usize or rows * cols > 2000000usize;
+        self.width.* = cols;
+        self.height.* = rows;
+        self.unit.* = px.as(usize);
+        self.cells.clear();
+        self.cells.reserve(cols * rows);
+        for _ in 0usize..(cols * rows) {
+            self.cells.push(Cell { code: 32u32, fg: 0u32, bg: 0u32 });
+        }
+    }
+
+    pub fn cols(*self) -> usize = self.width.*;
+    pub fn rows(*self) -> usize = self.height.*;
+    pub fn pixel_y(*self, row: usize) -> i32 = (row.min(self.height.*) * 2usize * self.unit.*).as(i32);
+    pub fn at(*self, x: i32, y: i32) -> Tuple<usize, usize> = (x.max(0i32).as(usize) / self.unit.*, y.max(0i32).as(usize) / (2usize * self.unit.*));
+
+    pub fn cell_at(*self, x: usize, y: usize) -> ?Cell {
+        return null while x >= self.width.* or y >= self.height.*;
+        self.cells[y * self.width.* + x].*
+    }
+
+    pub fn put(*self, x: usize, y: usize, cell: Cell) {
+        return while x >= self.width.* or y >= self.height.*;
+        self.cells[y * self.width.* + x].* = cell;
+    }
+
+    pub fn band(*self, y: usize, bg: u32) {
+        for x in 0usize..self.width.* {
+            self.put(x, y, Cell { code: 32u32, fg: 0u32, bg: bg });
+        }
+    }
+
+    pub fn label(*self, x: usize, y: usize, text: str, fg: u32, bg: u32, .flags: u32 = 0u32) {
+        var at = x;
+        var it = text.chars();
+        while it.next() is ch? do {
+            break while at >= self.width.*;
+            self.put(at, y, Cell { code: ch.as(u32), fg: fg, bg: bg, flags: flags });
+            at += 1usize;
+        }
+    }
+
+    pub fn present(*self, .verify: bool = false) -> !GridErr void {
+        -- Native submission consumes this packed array synchronously.
+        let ok = unsafe {
+            self
+                .api
+                .sg_frame(
+                    self.handle.*,
+                    self.cells.as_addr(),
+                    self.width.*.as(i32),
+                    self.height.*.as(i32),
+                    self.unit.*.as(i32),
+                    verify.select(1i32, 0i32),
+                )
+        }
+        return error GridErr.PresentFailed while ok == 0i32;
+    }
+
+    pub fn wait(*self, ms: i32) {
+        unsafe {
+            self.api.sg_wait(self.handle.*, ms);
+        }
+    }
+
+    pub fn copy(*self, text: str) -> bool {
+        with_cstr(text, |p| unsafe { self.api.sg_copy(self.handle.*, p.addr()) != 0i32 })! {
+            _ => false,
+        }
+    }
+
+    pub fn paste(*self) -> String = from_c(unsafe { self.api.sg_paste(self.handle.*) });
+
+    pub fn poll(*self) -> ?DesktopEvent {
+        var event = Input.default();
+        let kind = unsafe { self.api.sg_poll(self.handle.*, builtin.mem.ptr_addr(event.ref)) }
+        kind match {
+            0i32 => null,
+            1i32 => DesktopEvent.quit,
+            2i32 => DesktopEvent.resized(event.x.max(0i32).as(u32), event.y.max(0i32).as(u32)),
+            3i32 => DesktopEvent.key_down(DesktopKey.from_xkb(event.x), KeyMod.from_xkb(event.y.as(u16))),
+            4i32 => DesktopEvent.text_input(from_c(event.text)),
+            5i32 => DesktopEvent.mouse_down(event.x, event.y, (event.detail % 256i32).as(u8)),
+            6i32 => DesktopEvent.mouse_move(event.x, event.y),
+            7i32 => DesktopEvent.mouse_up(event.x, event.y, (event.detail % 256i32).as(u8)),
+            8i32 => DesktopEvent.mouse_wheel(event.x),
+            9i32 => DesktopEvent.focus_lost,
+            12i32 => DesktopEvent.backend_failed,
+            _ => DesktopEvent.exposed,
+        }
+    }
+}
+
+impl Drop for Surface {
+    fn drop(*self) {
+        unsafe {
+            self.api.sg_close(self.handle.*);
+        }
+    }
+}

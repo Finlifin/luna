@@ -230,6 +230,15 @@ test silver_text_6stage_pipeline_bidi_kinsoku_and_cluster_hit_test {
     check(rtl_tl.glyph_at(0usize).byte_offset == 1usize);
     check(rtl_tl.glyph_at(1usize).byte_offset == 0usize);
 
+    -- Empty lines must not carry visual indices into the next mixed run.
+    let mixed = shaper.layout_text(atlas.ref, "Aאב\n\nגדהZ", style, 200.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(mixed.line_count() == 3usize and mixed.glyph_count() == 7usize);
+    check(mixed.glyph_at(1usize).byte_offset == 3usize);
+    check(mixed.glyph_at(3usize).byte_offset == 11usize);
+    check(mixed.glyph_at(6usize).byte_offset == 13usize);
+
     -- CJK Kinsoku line breaking: closing '。' must not start line 2
     let cjk_tl = shaper.layout_text(atlas.ref, "你好世界。继续", style, 58.0f32)! {
         _ => {
@@ -594,4 +603,86 @@ test raster_scale_preserves_wrap_and_caret_geometry {
             check(device.hit_test_caret(x * scale, y * scale) == logical.hit_test_caret(x, y));
         }
     }
+}
+
+test empty_lines_keep_caret_byte_positions {
+    var atlas = GlyphAtlas.new(512u32, 512u32, 32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var shaper = TextShaper.new(64usize)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var layout = shaper.layout_text(atlas.ref, "A\n\n你\n", TextStyle.new(16u16), 200.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(layout.line_count() == 4usize);
+    for byte in [2usize, 7usize] {
+        let caret = layout.caret_rect(byte);
+        check(caret.x == 0.0f32 and layout.hit_test_caret(15.0f32, caret.y + 1.0f32) == byte);
+    }
+}
+
+test grapheme_navigation_preserves_emoji_and_accents {
+    var cursor = grapheme.Graphemes.new();
+    let text = "á👩‍💻Z";
+    if cursor.available() {
+        check(cursor.next(text, 0usize) == 3usize);
+        check(cursor.next(text, 3usize) == 14usize);
+        check(cursor.previous(text, 14usize) == 3usize);
+    }
+    check(cursor.next(text, 14usize) == 15usize);
+    check(cursor.previous(text, 15usize) == 14usize);
+}
+
+test color_bitmap_does_not_alias_text_on_index_growth {
+    var atlas = GlyphAtlas.new(512u32, 256u32, 64u32, 64u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let bytes = [5u8, 8u8, 12u8, 230u8];
+    let invalid = atlas.insert_bitmap(2u32, 1u32, bytes.as_slice()) match {
+        error FontErr.TruncatedTable => true,
+        error _ => false,
+        _! => false,
+    }
+    check(invalid and atlas.entry_count() == 0usize);
+    let image = atlas.insert_bitmap(1u32, 1u32, bytes.as_slice())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    for cp in 32u32..120u32 {
+        let _ = atlas.get_or_rasterize(cp, 12u16, 0u8)! {
+            _ => builtin.control.runtime_abort(),
+        }
+    }
+    let zero = atlas.get_or_rasterize(0u32, 0u16, 0u8)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(not zero.flags.is_color);
+    let pixel = atlas.sample_rgba(image.atlas_x, image.atlas_y);
+    check(pixel[0usize].* == 5u8 and pixel[3usize].* == 230u8);
+}
+
+test bounded_single_line_and_digit_metrics {
+    var shaper = TextShaper.new(32usize)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var atlas = GlyphAtlas.new(512u32, 512u32, 64u32, 64u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let style = TextStyle.new(16u16).with_tabular_digits(true);
+    let a = shaper.layout_text(atlas.ref, "111", style, 0.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let b = shaper.layout_text(atlas.ref, "890", style, 0.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(a.bounds().width == b.bounds().width);
+    let c = shaper.layout_text(atlas.ref, "中文 very long label", style.ellipsize(56.0f32), 0.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(c.bounds().width <= 56.0f32 and c.glyph_count() > 0usize);
+    check(c.glyph_at(c.glyph_count() - 1usize).entry.codepoint == 8230u32);
+    let empty = shaper.layout_text(atlas.ref, "abc", style.ellipsize(0.0f32), 0.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(empty.glyph_count() == 0usize);
 }

@@ -1,3 +1,6 @@
+// Copyright (c) 2026 Finlifin
+// SPDX-License-Identifier: MPL-2.0
+
 #include "common.h"
 #include <gtk/gtk.h>
 static PangoLayout *line(PangoContext *ctx, const Case &c,
@@ -36,9 +39,9 @@ static void cpu(PangoFontDescription *f) {
   double dy = 18 - pango_layout_get_baseline(lines[0]) / double(PANGO_SCALE);
   for (int j = 0; j < 105; j++) {
     auto t = Clock::now();
-    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_set_source_rgb(cr, 24. / 255, 28. / 255, 30. / 255);
     cairo_paint(cr);
-    cairo_set_source_rgb(cr, 32. / 255, 48. / 255, 64. / 255);
+    cairo_set_source_rgb(cr, 228. / 255, 229. / 255, 223. / 255);
     for (int i = 0; i < 128; i++) {
       cairo_move_to(cr, i % 4 * 300 + 12 + j % 32, i / 4 * 25 + dy);
       pango_cairo_show_layout(cr, lines[i]);
@@ -64,9 +67,9 @@ static void grid_init(Grid *) {}
 static void grid_class_init(GridClass *k) {
   k->snapshot = [](GtkWidget *widget, GtkSnapshot *snap) {
     auto g = (Grid *)widget;
-    GdkRGBA white{1, 1, 1, 1};
+    GdkRGBA canvas{24.f / 255, 28.f / 255, 30.f / 255, 1};
     graphene_rect_t rect = GRAPHENE_RECT_INIT(0, 0, 1200, 800);
-    gtk_snapshot_append_color(snap, &white, &rect);
+    gtk_snapshot_append_color(snap, &canvas, &rect);
     graphene_point_t pos = GRAPHENE_POINT_INIT(float(offset(g->phase)), 0);
     gtk_snapshot_translate(snap, &pos);
     gtk_snapshot_append_node(snap, g->grid);
@@ -91,7 +94,7 @@ int main(int argc, char **) {
   auto ctx = gtk_widget_get_pango_context(GTK_WIDGET(g));
   auto l = line(ctx, cases[0], f);
   auto snap = gtk_snapshot_new();
-  GdkRGBA ink{32.f / 255, 48.f / 255, 64.f / 255, 1};
+  GdkRGBA ink{228.f / 255, 229.f / 255, 223.f / 255, 1};
   for (int i = 0; i < 128; i++) {
     gtk_snapshot_save(snap);
     graphene_point_t pos = GRAPHENE_POINT_INIT(

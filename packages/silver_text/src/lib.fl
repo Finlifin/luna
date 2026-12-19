@@ -1,3 +1,6 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+
 {-
     `silver_text` — Independent typography, SFNT parsing, glyph atlas,
     6-stage BiDi/Kinsoku shaping, and viewport Rope buffer package.
@@ -24,3 +27,6 @@ mod fonts;
 pub mod selection;
 
 pub use selection.{RunRange, SelectionRun, SelectionSource, TextAnchor, TextPos, TextSelection}
+
+mod grapheme;
+pub use grapheme.Graphemes;

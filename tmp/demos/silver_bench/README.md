@@ -3,7 +3,10 @@
 Run from the repository root with a built Luna, Qt6 Quick, GTK4, DejaVu Sans,
 YRDZST, ImageMagick, grim, Sway and a Vulkan capable Linux render node.
 The AMD graphics counter requires DRM fdinfo access. The reference executables
-are separate processes. No Qt, GTK, Pango or Cairo code is linked into Silver.
+are separate processes. Silver draws the benchmark scene using its own renderer.
+The Wayland window library uses PangoCairo for native menus and its default title
+bar. Right-click the GPU window to copy frame statistics or stop a run (exit 130).
+Leave the menu closed for timing comparisons.
 
 ```bash
 set -eu
@@ -11,7 +14,7 @@ d=tmp/demos/silver_bench
 out=$(mktemp -d)
 echo "$out"
 SILVER_WEBGPU=1 packages/silver_window/native/build.sh
-target/cargo/debug/luna build "$d" --release --cache-dir "$out/cache"
+target/release/luna build "$d" --release --cache-dir "$out/cache"
 cp "$d/target/luna/silver_bench" "$out/"
 cp packages/silver_window/target/native/{libsilver_window,libsilver_webgpu,libwgpu_native-release}.so "$out/"
 bash "$d/build.sh" "$out"

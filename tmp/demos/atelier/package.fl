@@ -1,0 +1,18 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+pub const PACKAGE = {
+    namespace: "lang.flurry.demos",
+    name: "atelier",
+    version: "0.1.0",
+    license: "MPL-2.0",
+    authors: ["Finlifin"],
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        silver_gui: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_gui" },
+        silver_charts: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_charts" },
+        silver_widgets: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_widgets" },
+        silver_desktop: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_desktop" },
+    },
+}

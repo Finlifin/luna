@@ -31,7 +31,8 @@ derive Clone, Copy, Eq for Mode;
 derive Clone, Copy, Eq for Tool;
 
 struct Editor {
-    query: String,
+    query: silver_widgets.EditBuffer,
+    feedback: demo_controls.Feedback,
     layout: Layout,
     dock_scroll: i32,
     drawer: i32,
@@ -64,7 +65,8 @@ struct Editor {
 impl Editor {
     fn new() -> Self =
         Editor {
-            query: String.new(),
+            query: silver_widgets.EditBuffer.new(.text),
+            feedback: demo_controls.Feedback.new(),
             layout: Layout.new(1, 1),
             dock_scroll: 0,
             drawer: 0,

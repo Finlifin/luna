@@ -7,7 +7,7 @@ timeout 900 python3 -B development/cargo.py build -p luna
 tmp/demos/calculator/run.sh
 ```
 
-需要 Linux Wayland 会话、C 编译器、pkg-config、wayland-scanner、wayland-protocols、wayland-client、wayland-cursor、xkbcommon 及 DejaVu Sans TTF。首次运行请使用上面的脚本，它将平台库安装到计算器可执行文件所在目录。之后可以直接运行 `tmp/demos/calculator/target/luna/calculator` 或在仓库根目录执行 `target/cargo/debug/luna run tmp/demos/calculator`。移动时保留同目录的 `libsilver_window.so`。
+需要 Linux Wayland 会话、C 编译器、pkg-config、wayland-scanner、wayland-protocols、wayland-client、wayland-cursor、xkbcommon 及 DejaVu Sans TTF。首次运行请使用上面的脚本，它将平台库安装到计算器可执行文件所在目录。之后可以直接运行 `tmp/demos/calculator/target/luna/calculator` 或在仓库根目录执行 `target/release/luna run tmp/demos/calculator`。移动时保留同目录的 `libsilver_window.so`。
 
 ## 操作
 
@@ -34,7 +34,7 @@ tmp/demos/calculator/run.sh
 - main.fl 实现 DesktopController。Silver 的 DesktopSession 按 watch 分派交互和状态更新，等待 Wayland 帧回调，空闲时阻塞。详见 [Silver 调度说明](../../../packages/silver_gui/SCHEDULING.md)。
 
 ```bash
-target/cargo/debug/luna test tmp/demos/calculator
+target/release/luna test tmp/demos/calculator
 SILVER_WINDOW_TEST=1 packages/silver_window/native/build.sh
 ```
 

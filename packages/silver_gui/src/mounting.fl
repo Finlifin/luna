@@ -44,7 +44,7 @@ where
             theme_ctx() => theme,
         }
         scope.set_root(root.ref);
-        scope.present_parts(app, root, ())
+        scope.present_parts(app, root, Tuple<>.default())
     }
 
     fn receive(*self, event: WidgetEvent, win: *DesktopWindow, scope: *BindingSet<Self, S, A>) -> bool;
@@ -138,6 +138,7 @@ pub struct BindingSet where M, S, A {
     cells: Vec<usize>,
     root: u64,
     rebuild: bool,
+    next_reduced: ?bool = null,
     next_colors: ?colors.ColorScheme,
     patch_target: ?silver_layout.NodeId,
     pending: bool,
@@ -171,6 +172,7 @@ where
     pub fn fresh(*self) -> Self {
         var next = Self.new();
         next.patch_target = self.patch_target.*;
+        next.next_reduced = self.next_reduced.*;
         next
     }
 
@@ -497,6 +499,13 @@ where
     }
 
     -- Resolve defaults and bound children against the same theme in one flush.
+    pub fn reduced_motion(*self) -> bool = self.next_reduced.*.unwrap_or(false);
+
+    pub fn set_reduced_motion(*self, reduced: bool) {
+        self.next_reduced.* = reduced;
+        self.refresh();
+    }
+
     pub fn set_colors(*self, scheme: colors.ColorScheme) {
         self.next_colors.* = scheme;
         self.refresh();
@@ -606,11 +615,15 @@ where
     {
         if self.scope.rebuild.* {
             let target? = app.bindings.get(self.scope.root.*) else { return error GuiErr.NotMounted; }
+            if self.scope.next_reduced.* is reduced? do {
+                app.set_reduced_motion(reduced);
+            }
             if self.scope.next_colors.* is scheme? do {
                 let next = app.theme().with_colors(scheme);
                 app.set_theme(next);
             }
-            self.scope.* = BindingSet<M, S, A>.new();
+            let fresh = self.scope.fresh();
+            self.scope.* = fresh;
             self.scope.patch_target.* = target;
             let _ = self.model.present_view(self.scope, app, self.slots)!;
         } else {

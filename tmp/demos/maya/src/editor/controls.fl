@@ -49,9 +49,9 @@ impl Editor {
             let k = radial_action(dx, dy);
             let u = x + dx;
             let w = y + dy;
-            c.line(x, y, u, w, if active == k { 0xffffffu32 } else { 0x999999u32 });
-            c.rect(u - 44, w - 14, 91, 32, 0x16191b);
-            c.rect(u - 43, w - 13, 88, 28, if active == k { 0x303030u32 } else { 0x232323u32 });
+            c.line(x, y, u, w, if active == k { demo_style.ACCENT } else { demo_style.MUTED });
+            c.rect(u - 44, w - 14, 91, 32, demo_style.CANVAS);
+            c.rect(u - 43, w - 13, 88, 28, if active == k { demo_style.TINT } else { demo_style.SURFACE });
             c.text(u - action(k).len().as(i32) * 7 / 2, w + 6, action(k), TXT);
         }
         c.ellipse(x, y, 9, 9, TXT);
@@ -252,17 +252,8 @@ impl Editor {
         }
         return while self.drag.* != 0;
         if self.menu.* == 11 {
-            key match {
-                .enter => self.run_action(self.result_at(0)),
-                .backspace => {
-                    let _ = self.query.pop_char();
-                },
-                .char(code) => {
-                    if self.query.len() < 13usize {
-                        self.query.push_char(char.from_u32(code.as(u32)).unwrap());
-                    }
-                },
-                _ => {},
+            if key == DesktopKey.enter {
+                self.run_action(self.result_at(0));
             }
             return;
         }

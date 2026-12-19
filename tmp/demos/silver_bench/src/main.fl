@@ -1,3 +1,6 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+
 use silver_draw.{Compositor, DualRenderBackend, FrameArena, Motion, Pose, PrimitiveStream, Transition}
 use silver_layout.{Rect, Vec2}
 use silver_raster.RasterCanvas;
@@ -32,8 +35,8 @@ fn shape(atlas: *GlyphAtlas, shaper: *TextShaper, name: str, text: str, width: f
 
 fn scene(stream: *PrimitiveStream, atlas: *GlyphAtlas, shaper: *TextShaper, phase: usize, .layer: bool = false) {
     stream.clear_commands();
-    stream.emit_clear(LinearColor.from_hex(0xffffffu32, 1.0f32));
-    let ink = LinearColor.from_hex(0x203040u32, 1.0f32);
+    stream.emit_clear(LinearColor.from_hex(demo_style.CANVAS, 1.0f32));
+    let ink = LinearColor.from_hex(demo_style.INK, 1.0f32);
     if layer {
         stream.begin_layer(0u32, Rect.new(0.0f32, 0.0f32, 1200.0f32, 800.0f32));
     }
@@ -54,6 +57,8 @@ fn scene(stream: *PrimitiveStream, atlas: *GlyphAtlas, shaper: *TextShaper, phas
 }
 
 fn gpu_run(win: *DesktopWindow, choice: QueueChoice, atlas: *GlyphAtlas, shaper: *TextShaper) -> i32 {
+    let _ = win.menu_key("Copy frame statistics", .char(99u8), .ctrl = true);
+    let _ = win.menu_key("Stop benchmark", .escape);
     let device = win.gpu_queue(.choice = choice);
     let gpu = device.ref;
     return 4i32 while not gpu.available();
@@ -69,7 +74,17 @@ fn gpu_run(win: *DesktopWindow, choice: QueueChoice, atlas: *GlyphAtlas, shaper:
     scene(stream.ref, atlas, shaper, 0usize, .layer = true);
     let start = std.time.Instant.now();
     for i in 0usize..1200usize {
-        while win.poll_event() matches _? {}
+        while win.poll_event() is event? do {
+            event match {
+                .quit or .key_down(.escape, _) => return 130i32,
+                .backend_failed => return 7i32,
+                .key_down(.char(c), mods) if mods.ctrl and (c == 99u8 or c == 67u8) => {
+                    let stats = std.fmt.format("{} frames in {} ms", i, start.elapsed().as_millis().as(u64));
+                    let _ = win.set_clipboard(stats.as_str());
+                },
+                _ => {},
+            }
+        }
         if i % 32usize == 0usize {
             let target = if i % 64usize == 0usize { 32.0f32 } else { 0.0f32 }
             stream.update_motion(slot, Pose.new(.x = target), transition, 0.0f32);
@@ -114,8 +129,8 @@ pub fn main() -> i32 {
     var canvas = RasterCanvas.new(1200u32, 800u32)! {
         _ => return 9i32,
     }
-    let ink = LinearColor.from_hex(0x203040u32, 1.0f32);
-    let bg = LinearColor.from_hex(0xffffffu32, 1.0f32);
+    let ink = LinearColor.from_hex(demo_style.INK, 1.0f32);
+    let bg = LinearColor.from_hex(demo_style.CANVAS, 1.0f32);
     for phase in 0usize..105usize {
         let prep = std.time.Instant.now();
         scene(stream.ref, atlas.ref, shaper.ref, phase);

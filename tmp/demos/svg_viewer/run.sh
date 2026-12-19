@@ -6,7 +6,8 @@ out="$demo/target/luna"
 (
   cd "$root"
   packages/silver_window/native/build.sh
-  ./target/release/luna build tmp/demos/svg_viewer --sysroot library --release --cache-dir "$demo/target/cache"
+  compiler=$(sh tmp/demos/compiler.sh)
+  "$compiler" build tmp/demos/svg_viewer --sysroot library --release --cache-dir "$demo/target/cache"
   install -m755 packages/silver_window/target/native/libsilver_window.so "$out/libsilver_window.so.tmp"
   mv "$out/libsilver_window.so.tmp" "$out/libsilver_window.so"
 )
@@ -14,6 +15,8 @@ out="$demo/target/luna"
 sample="$root/packages/silver_svg/examples/landscape/valley.svg"
 if [ "$#" -eq 0 ]; then
   set -- "$sample"
+elif [ "$1" = --bench ] && [ "$#" -eq 1 ]; then
+  set -- "$@" "$sample"
 elif [ "$1" = --snapshot ] && [ "$#" -eq 2 ]; then
   set -- "$@" "$sample"
 fi

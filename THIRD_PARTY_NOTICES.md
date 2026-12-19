@@ -21,7 +21,8 @@ Flurry's compiler, standard library, and infrastructure packages stand on decade
 | [`packages/unicode_kit`](packages/unicode_kit/) | Character property & normalization tables generated from Unicode Character Database (UCD) 16.0.0 by Unicode, Inc. | `Unicode-3.0` | [packages/unicode_kit/LICENSE-UNICODE](packages/unicode_kit/LICENSE-UNICODE) |
 | [`packages/vk_kit`](packages/vk_kit/) | C-ABI structures, constants, and dynamic `libvulkan` loader matching Khronos Vulkan 1.3+ Specification / [Vulkan-Headers](https://github.com/KhronosGroup/Vulkan-Headers) by The Khronos Group Inc. | `Apache-2.0 OR MIT` (upstream headers) | — |
 | [`packages/wgpu_kit`](packages/wgpu_kit/) | Portable GPU types & concepts following the [W3C WebGPU Specification](https://www.w3.org/TR/webgpu/) by W3C GPU for the Web Community Group, bridged to Khronos Vulkan 1.3 | `W3C` / `Apache-2.0 OR MIT` (specs) | — |
-| [`packages/silver_desktop`](packages/silver_desktop/) | Dynamic `libSDL2-2.0.so.0` C-ABI bindings for [Simple DirectMedia Layer 2 (SDL2)](https://www.libsdl.org/) by Sam Lantinga & contributors | `Zlib` (runtime library) | — |
+| [`packages/silver_grid`](packages/silver_grid/) | [Khronos OpenGL headers](https://github.com/KhronosGroup/OpenGL-Registry) and [EGL platform definitions](https://github.com/KhronosGroup/EGL-Registry) by The Khronos Group Inc. | MIT-style header notices | See [Studio notices](tmp/demos/studio/NOTICE.txt) |
+| [`packages/silver_editor`](packages/silver_editor/) | Column widths through `source_map`, generated from `unicode-width` 0.1.14 by The Rust Project Developers | MIT | [packages/source_map/LICENSE-width](packages/source_map/LICENSE-width) |
 | [`packages/silver_window`](packages/silver_window/) | Dynamic `libwayland-client.so.0` C-ABI bindings for [Wayland](https://wayland.freedesktop.org/) by Kristian Høgsberg & contributors | `MIT` (runtime library / protocol) | — |
 | [`packages/uring_rt`](packages/uring_rt/) | Linux `uapi/linux/io_uring.h`, `epoll`, and `eventfd` kernel ABI definitions by Jens Axboe & Linux kernel contributors | `GPL-2.0-only WITH Linux-syscall-note` (kernel UAPI) | — |
 | [`packages/llvm_kit`](packages/llvm_kit/) & [`compiler/luna/src/host/`](compiler/luna/src/host/) | Dynamic `libLLVM` / LLVM-C API bindings for the [LLVM Project](https://llvm.org/) | `Apache-2.0 WITH LLVM-exception` (runtime library) | — |
@@ -163,9 +164,25 @@ The `luna` compiler workspace ([Cargo.toml](Cargo.toml)) depends on the followin
 | `web_kit` | Compressed Radix / Prefix HTTP Router & SSE Engine | Donald R. Morrison (PATRICIA / Radix Tree, *JACM* 1968); WHATWG Server-Sent Events | Academic paper / Public spec |
 | `vk_kit` | Vulkan 1.3+ C-ABI Structs, Dynamic Rendering, Sync2 & Dynamic Loader | The Khronos Group Inc. (Vulkan 1.3 Specification & Vulkan-Headers) | `Apache-2.0 OR MIT` (Vulkan-Headers) |
 | `wgpu_kit` | Portable WebGPU Abstraction & RenderGraph Barrier Synthesis | W3C GPU for the Web Community Group ([WebGPU Specification](https://www.w3.org/TR/webgpu/)); FrameGraph concept popularized by Yuriy O'Donnell (GDC 2017) | `W3C` (WebGPU spec) |
-| `silver_desktop` | Interactive Desktop Window, HiDPI, Clipboard & GPU Presenter via `libSDL2` | Simple DirectMedia Layer 2 (Sam Lantinga & SDL contributors) | `Zlib` (SDL2) |
+| `silver_desktop` | Desktop API facade over `silver_window` | Wayland contributors | See `silver_window` |
+| `silver_draw` | GPU rendering and shader interfaces | Khronos Group Vulkan and W3C GPU for the Web Community Group WebGPU | [Vulkan](https://registry.khronos.org/vulkan/) and [WebGPU](https://www.w3.org/TR/webgpu/) specifications |
+| `silver_editor` | Persistent AVL rope and indexed text viewports | Boehm, Atkinson and Plass, and the AVL authors credited under `rope` above. Width data credited under `source_map`. | [MIT notice for width data](packages/source_map/LICENSE-width) |
+| `silver_grid` | Glyph outlines and instanced text rendering | [FreeType](https://freetype.org/), [Fontconfig](https://fontconfig.org/), Microsoft GDI and Khronos OpenGL, EGL and WGL | Platform APIs and system libraries |
+| `silver_gui` | GUI composition and event handling | Silver drawing, windowing, layout and text components credited here | See component notices |
 | `silver_i18n` | BCP-47 Locale Tags & Unicode CLDR Plural Rules | A. Phillips & M. Davis (RFC 5646 / BCP 47); Unicode Consortium (CLDR) | IETF RFC 5646 / `Unicode-3.0` |
 | `silver_layout` | Flexbox & 2D CSS Grid Constraint Layout Solver | W3C CSS Flexible Box & CSS Grid Layout specifications | W3C specifications |
 | `silver_raster` | Analytic 2D SDFs, Oklab/Oklch Perceptual Color & Linear-Light Compositing | Björn Ottosson ([Oklab / Oklch](https://bottosson.github.io/posts/oklab/), 2020); Inigo Quilez ([2D Distance Functions](https://iquilezles.org/articles/distfunctions2d/)); Thomas Porter & Tom Duff (*Compositing Digital Images*, SIGGRAPH 1984) | `MIT` / Public domain (Oklab) / `MIT` (Inigo Quilez) |
 | `silver_text` | SFNT/OpenType Font Parsing, BiDi Ordering (UAX #9), JIS X 4051 Kinsoku & Shelf Glyph Atlas | Microsoft / Apple (OpenType / SFNT spec); Unicode Consortium (UAX #9 BiDi); W3C JLREQ / JIS X 4051; Jukka Jylänki (*A Thousand Ways to Pack the Bin*, 2010) | Public specifications / paper |
-| `silver_window` | Wayland Dynamic Client Loader (`libwayland-client.so.0`) | Kristian Høgsberg & Wayland contributors | `MIT` (Wayland) |
+| `silver_markdown` | Markdown parsing and layout | John MacFarlane and contributors, GitHub | [CommonMark 0.31.2](https://spec.commonmark.org/0.31.2/) and [GFM](https://github.github.com/gfm/) specifications |
+| `silver_svg` | SVG path, paint and transform handling | W3C SVG Working Group | [SVG 2](https://www.w3.org/TR/SVG2/) |
+| `silver_vterm` | Streaming terminal state machine and control sequences | Paul Williams, *A parser for DEC's ANSI-compatible video terminals*, Digital Equipment Corporation, Thomas E. Dickey and xterm contributors | [VT100 manual](https://vt100.net/docs/vt100-ug/) and [XTerm Control Sequences](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html) |
+| `silver_widgets` | Widget roles and keyboard interaction | W3C Accessible Rich Internet Applications Working Group | [WAI-ARIA Authoring Practices](https://www.w3.org/WAI/ARIA/apg/) |
+| `silver_window` | Native Wayland surfaces, input, services and accessibility | Kristian Høgsberg and Wayland contributors, xkbcommon, Pango, Cairo, libportal and ATK contributors | [Wayland protocols](https://wayland.freedesktop.org/) and system libraries |
+
+### Silver Studio and demos
+
+Silver packages and demos are copyright (c) 2026 Finlifin and use the repository [MPL-2.0 license](LICENSE). Third-party data and programs retain their own notices.
+
+[Studio](tmp/demos/studio/) can launch the user's [OpenSSH](https://www.openssh.com/) or [PuTTY Plink](https://www.chiark.greenend.org.uk/~sgtatham/putty/) process. PuTTY's Windows console and Plink implementations informed the standard-handle compatibility work. Neither client is linked into Studio or supplied in its distribution. See [PuTTY's licence](https://www.chiark.greenend.org.uk/~sgtatham/putty/licence.html), [OpenSSH's licences](https://www.openssh.com/permit.html) and the [Studio distribution notice](tmp/demos/studio/NOTICE.txt).
+
+The [comparison harnesses](tmp/demos/silver_bench/) use Qt and GTK as separate benchmark programs. The [media player](tmp/demos/player/) uses FFmpeg, VA-API and PulseAudio system libraries. These are separate from Studio.

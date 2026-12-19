@@ -113,3 +113,23 @@ test translated_viewport_preserves_clip_and_intrinsic_units {
     assert(at(canvas.ref, 39u32, 49u32, 3usize) == 255u8);
     assert(at(canvas.ref, 40u32, 49u32, 3usize) == 0u8);
 }
+
+test sparse_coverage_crosses_word_and_band_boundaries {
+    let source =
+        "<svg><path fill-rule='evenodd' d='M0 0H193V48H0Z M63.5 0H127.5V48H63.5Z M64 16H127V32H64Z M128 16H192V32H128Z M2 16H4V32H2Z'/></svg>";
+    var canvas = render_svg(source, 193u32, 48u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    for y in 0u32..48u32 {
+        let middle = y >= 16u32 and y < 32u32;
+        for x in 0u32..193u32 {
+            let expected = when {
+                x == 63u32 or x == 127u32 => 128u8,
+                x >= 64u32 and x < 127u32 => if middle { 255u8 } else { 0u8 },
+                middle and ((x >= 128u32 and x < 192u32) or x == 2u32 or x == 3u32) => 0u8,
+                else => 255u8,
+            }
+            assert(at(canvas.ref, x, y, 3usize) == expected);
+        }
+    }
+}

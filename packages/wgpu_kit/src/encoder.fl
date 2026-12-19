@@ -88,6 +88,8 @@ derive Clone, Copy for BlendEntry;
 
 pub struct Framebuffer {
     blends: Vec<BlendEntry>,
+    solid: BlendEntry,
+    alternate: BlendEntry,
     decode: Array<f32, 256>,
     width: u32,
     height: u32,
@@ -122,6 +124,8 @@ impl Framebuffer {
         }
         Framebuffer {
             blends: blends,
+            solid: BlendEntry { src: LinearColor.transparent(), dst: 0u32, result: 0u32 },
+            alternate: BlendEntry { src: LinearColor.transparent(), dst: 0u32, result: 0u32 },
             decode: decode,
             width: width,
             height: height,
@@ -142,6 +146,11 @@ impl Framebuffer {
         self.scissor.* = rect;
     }
 
+    pub fn full_scissor(*self) -> bool {
+        let sc = self.scissor.*;
+        sc.x <= 0i32 and sc.y <= 0i32 and sc.right() >= self.width.*.as(i64) and sc.bottom() >= self.height.*.as(i64)
+    }
+
     pub fn reset_scissor(*self) {
         self.scissor.* = ScissorRect { x: 0i32, y: 0i32, width: self.width.*, height: self.height.* }
     }
@@ -152,6 +161,20 @@ impl Framebuffer {
         self.pixels[base + 1].* = g;
         self.pixels[base + 2].* = b;
         self.pixels[base + 3].* = a;
+    }
+
+    -- Clear colors recur on adjacent scanlines and alternating tiles. Keep
+    -- the native byte representation, including the RGB of zero-alpha clears.
+    fn solid_pixel(*self, base: usize, src: LinearColor) -> u32 {
+        let a = self.solid.*;
+        return a.result while a.src.r == src.r and a.src.g == src.g and a.src.b == src.b and a.src.a == src.a;
+        let b = self.alternate.*;
+        return b.result while b.src.r == src.r and b.src.g == src.g and b.src.b == src.b and b.src.a == src.a;
+        self.write(base, src.to_srgb_u8());
+        let result = unsafe { builtin.mem.raw_read_unaligned(u32, self.pixels.as_addr() + base) }
+        self.alternate.* = a;
+        self.solid.* = BlendEntry { src: src, dst: 0u32, result: result }
+        result
     }
 
     pub fn clear(*self, color: LinearColor) {
@@ -168,11 +191,11 @@ impl Framebuffer {
         let stride = self.width.*.as(usize) * 4usize;
         let offset = y.as(usize) * stride + x.as(usize) * 4usize;
         let bytes = cols * 4usize;
-        self.write(offset, color.to_srgb_u8());
+        let pixel = self.solid_pixel(offset, color);
 
-        -- Seed one scanline by doubling the initialized prefix. Clipping above
-        -- guarantees bytes <= stride and disjoint, in-bounds row copies.
+        -- The clipped first row is initialized and contains cols RGBA pixels.
         let first = self.pixels.as_addr() + offset;
+        unsafe { builtin.mem.raw_write_unaligned(first, pixel) }
         var filled = 4usize;
         while filled < bytes {
             let n = filled.min(bytes - filled);
@@ -201,6 +224,25 @@ impl Framebuffer {
         }
     }
 
+    -- Copy complete, precomposited RGBA texels with the same scissor as draws.
+    pub fn write_rgba_span(*self, x: u32, y: u32, source: Slice<u8>) {
+        let sc = self.scissor.*;
+        return while x >= self.width.* or y >= self.height.* or y.as(i64) < sc.y.as(i64) or y.as(i64) >= sc.bottom();
+        let start = x.max(sc.x.max(0i32).as(u32));
+        let stop = self.width.*.as(i64).min(sc.right()).min(x.as(i64) + (source.len() / 4usize).as(i64));
+        return while stop <= start.as(i64);
+        let dest = (y.as(usize) * self.width.*.as(usize) + start.as(usize)) * 4usize;
+        let offset = (start - x).as(usize) * 4usize;
+        let length = (stop.as(usize) - start.as(usize)) * 4usize;
+        unsafe { builtin.mem.copy_bytes_nonoverlapping(self.pixels.as_addr() + dest, source.as_addr() + offset, length) }
+    }
+
+    -- Already encoded opaque texels need no transfer function round trip.
+    pub fn write_srgb(*self, x: u32, y: u32, r: u8, g: u8, b: u8) {
+        return while x >= self.width.* or y >= self.height.* or not self.scissor.*.contains(x.as(i32), y.as(i32));
+        self.write((y.as(usize) * self.width.*.as(usize) + x.as(usize)) * 4usize, (r, g, b, 255u8));
+    }
+
     pub fn blend_pixel(*self, x: i32, y: i32, src: LinearColor) {
         return while x < 0 or y < 0 or not self.scissor.*.contains(x, y);
         return while x.as(u32) >= self.width.* or y.as(u32) >= self.height.*;
@@ -215,6 +257,11 @@ impl Framebuffer {
         let left = start.max(sc.x.max(0i32).as(u32));
         let right = end.min(self.width.*).as(i64).min(sc.right());
         return while left.as(i64) >= right;
+        return while src.a <= 0.0f32;
+        if src.a >= 1.0f32 {
+            self.clear_rect(left, y, right.as(u32) - left, 1u32, src);
+            return;
+        }
         let row = y.as(usize) * self.width.*.as(usize);
         let first = (row + left.as(usize)) * 4usize;
         let limit = (row + right.as(usize)) * 4usize;
@@ -237,6 +284,32 @@ impl Framebuffer {
         }
     }
 
+    -- An unshifted glyph mask has just 256 distinct coverages per ink.
+    -- Clip once and spread adjacent coverage values over adjacent cache
+    -- slots without changing the floating-point compositing operation.
+    pub fn blend_mask(*self, x: u32, y: u32, coverage: Slice<u8>, ink: LinearColor) {
+        let sc = self.scissor.*;
+        return while ink.a <= 0.0f32 or x >= self.width.* or y >= self.height.* or y.as(i64) < sc.y.as(i64) or y.as(i64) >= sc.bottom();
+        let first = x.max(sc.x.max(0i32).as(u32));
+        let end = self.width.*.as(i64).min(sc.right());
+        return while first.as(i64) >= end;
+        let row = (y.as(usize) * self.width.*.as(usize) + x.as(usize)) * 4usize;
+        let count = (end.as(usize) - x.as(usize)).min(coverage.len());
+        let ptr = self.pixels.as_addr();
+        let seed = ink.r.to_bits().wrapping_mul(0xc2b2ae3du32).wrapping_add(ink.g.to_bits().wrapping_mul(0x9e3779b1u32));
+        for i in (first - x).as(usize)..count {
+            let mask = coverage[i].*;
+            continue while mask == 0u8;
+            let base = row + i * 4usize;
+            let addr = ptr + base;
+            let bg = unsafe { builtin.mem.raw_read_unaligned(u32, addr) }
+            let hash = seed.wrapping_add(bg.wrapping_mul(0x85ebca77u32)).wrapping_shr(21u32);
+            let bin = ((hash + mask.as(u32)) % 2048u32).as(usize);
+            let src = ink.with_alpha(mask.as(f32) / 255.0f32 * ink.a);
+            self.cached_pixel(base, src, clamp01(src.a), addr, bg, bin);
+        }
+    }
+
     fn blend(*self, base: usize, src: LinearColor) {
         let sa = clamp01(src.a);
         return while sa <= 0.0f32;
@@ -255,6 +328,11 @@ impl Framebuffer {
                 .wrapping_add(background.wrapping_mul(0x85ebca77u32))
                 .wrapping_add(src.r.to_bits().wrapping_mul(0xc2b2ae3du32));
         let bin = key.wrapping_shr(21u32).as(usize);
+        self.cached_pixel(base, src, sa, addr, background, bin);
+    }
+
+    ^attrs.compilation.inline_always
+    fn cached_pixel(*self, base: usize, src: LinearColor, sa: f32, addr: usize, background: u32, bin: usize) {
         let entry = self.blends[bin].*;
         if entry.dst == background and entry.src.r == src.r and entry.src.g == src.g and entry.src.b == src.b and entry.src.a == src.a {
             unsafe { builtin.mem.raw_write_unaligned(addr, entry.result) }

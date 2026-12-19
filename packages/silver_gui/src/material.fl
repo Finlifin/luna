@@ -1,0 +1,143 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+use dsl.{UiNode, positioned}
+use silver_layout.{Rect, Size, Vec2}
+use silver_raster.{BackdropFilter, FillStyle, MeshGradient, Monochrome}
+use std.prelude.*;
+
+pub enum Material {
+    ocean,
+    sunset,
+    twilight,
+    custom(MeshGradient),
+}
+
+derive Clone, Copy for Material;
+
+impl Material {
+    pub fn fill(self) -> FillStyle {
+        let i = self match {
+            .ocean => 0usize,
+            .sunset => 1usize,
+            .twilight => 2usize,
+            .custom(m) => return FillStyle.mesh(m),
+        }
+        let colors =
+            [
+                MeshGradient {
+                    top_left: 0x101C30u32,
+                    top_right: 0x14182Bu32,
+                    bottom_left: 0x266073u32,
+                    bottom_right: 0x936B8Bu32,
+                    glow: 0x68E7F2u32,
+                    grain: 0.40f32,
+                    white_grain: 0.036f32,
+                    halo: 0.67f32,
+                },
+                MeshGradient {
+                    top_left: 0x953795u32,
+                    top_right: 0xEA539Au32,
+                    bottom_left: 0xFF9B6Au32,
+                    bottom_right: 0xA64061u32,
+                    glow: 0x513F3Bu32,
+                    grain: 0.31f32,
+                    white_grain: 0.054f32,
+                    halo: 0.78f32,
+                },
+                MeshGradient {
+                    top_left: 0x292E53u32,
+                    top_right: 0x423886u32,
+                    bottom_left: 0x86CBE4u32,
+                    bottom_right: 0xD397E2u32,
+                    glow: 0x5C7BCFu32,
+                    grain: 0.31f32,
+                    white_grain: 0.054f32,
+                    halo: 0.78f32,
+                },
+            ];
+        FillStyle.mesh(colors[i].*)
+    }
+}
+
+pub struct ImageBackground {
+    pub image: Monochrome,
+    pub area: Rect,
+    pub crop: Rect,
+    pub dark: u32 = 0u32,
+    pub light: u32 = 0xFFFFFFu32,
+}
+
+derive Clone, Copy for ImageBackground;
+
+impl ImageBackground {
+    pub pure fn region(self, rect: Rect) -> Rect {
+        let sx = self.crop.width / self.area.width.max(0.001f32);
+        let sy = self.crop.height / self.area.height.max(0.001f32);
+        Rect.new(self.crop.x + sx * (rect.x - self.area.x), self.crop.y + sy * (rect.y - self.area.y), rect.width * sx, rect.height * sy)
+    }
+
+    pub fn apply(self, node: UiNode) -> &node UiNode {
+        node.monochrome(self.image.paint(self.crop, .dark = self.dark, .light = self.light))
+    }
+}
+
+pub struct GlassPanel {
+    pub filter: BackdropFilter,
+    pub dark: u32 = 0x151619u32,
+    pub light: u32 = 0xACAFB6u32,
+}
+
+impl GlassPanel {
+    -- A known opaque image permits direct sampling without capturing the
+    -- frame. Without an image the live scene supplies the backdrop.
+    pub fn apply(self, node: UiNode, rect: Rect, .background: ?ImageBackground = null) -> &node UiNode {
+        if background is photo? do {
+            return node
+                .monochrome(
+                    photo
+                        .image
+                        .paint(
+                            photo.region(rect),
+                            .radius = self.filter.blur,
+                            .bend = self.filter.refraction,
+                            .dark = self.dark,
+                            .light = self.light,
+                        ),
+                );
+        }
+        node.glass(self.filter)
+    }
+}
+
+pub struct FloatingPanel {
+    pub area: Rect,
+    pub size: Size,
+    pub snap: f32 = 0.0f32,
+}
+
+derive Clone, Copy for FloatingPanel;
+
+impl FloatingPanel {
+    pure fn constrain(self, v: f32, start: f32, end: f32) -> f32 {
+        return start while v <= start + self.snap or end <= start;
+        return end while v >= end - self.snap;
+        v
+    }
+
+    pub pure fn position(self, point: Vec2) -> Rect {
+        let x = self.constrain(point.x, self.area.x, self.area.right() - self.size.width);
+        let y = self.constrain(point.y, self.area.y, self.area.bottom() - self.size.height);
+        Rect.new(x, y, self.size.width, self.size.height)
+    }
+
+    pub fn view(self, point: Vec2, child: UiNode) -> &child UiNode {
+        let r = self.position(point);
+        positioned(r.x, r.y, r.width, r.height, child)
+    }
+}
+
+test bounded_and_snapped_floating_panel {
+    let panel = FloatingPanel { area: Rect.new(1.0f32, 1.0f32, 120.0f32, 100.0f32), size: Size.new(32.0f32, 48.0f32), snap: 4.0f32 }
+    let r = panel.position(Vec2.new(86.0f32, -12.0f32));
+    assert(r.x == 89.0f32 and r.y == 1.0f32);
+}

@@ -10,5 +10,6 @@ trap 'rm -f "$lib"' EXIT
 install -m 755 packages/silver_window/target/native/libsilver_window.so "$lib"
 mv -f "$lib" "$out/libsilver_window.so"
 echo 'Orbit: building the calculator...' >&2
-target/cargo/debug/luna build tmp/demos/calculator --release
+compiler=$(sh tmp/demos/compiler.sh)
+"$compiler" build tmp/demos/calculator --sysroot library --release --cache-dir target/silver-demos
 exec "$out/calculator"

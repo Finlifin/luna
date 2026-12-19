@@ -1,5 +1,5 @@
 use silver_gui.colors.readable;
-use silver_gui.style.{HOVER, PRESSED, SELECTED, Selector}
+use silver_gui.style.{SELECTED, Selector}
 use silver_gui.{Appearance, StyleSheet}
 use silver_gui.{ColorScheme, SchemeMode}
 use std.prelude.*;
@@ -37,12 +37,11 @@ derive Clone, Copy for Palette;
 
 impl Palette {
     fn scheme(light: bool) -> ColorScheme {
-        ColorScheme.new(if light { SchemeMode.light } else { SchemeMode.dark }, .accent = .teal)
+        demo_controls.scheme(.mode = if light { SchemeMode.light } else { SchemeMode.dark })
     }
 
     fn new(light: bool) -> Self {
         let p = Self.scheme(light);
-        let secondary = ColorScheme.new(p.mode);
         Palette {
             surface: p.canvas,
             panel: p.subtle,
@@ -50,8 +49,8 @@ impl Palette {
             text: p.ink,
             muted: p.muted,
             accent: p.accent,
-            secondary: secondary.on_tint,
-            operator: secondary.tint,
+            secondary: p.on_tint,
+            operator: p.tint,
             danger: p.negative_tint,
             warning: readable(p.negative, p.negative_tint),
             inverse: p.on_accent,
@@ -62,7 +61,7 @@ impl Palette {
     fn keys(self) -> KeyStyles {
         var sheet = KeyStyles.new();
         let p = Appearance.empty();
-        sheet.add(KeySelector.any(), p.fill(self.panel).ink(self.text).rounded(18.0f32).type_size(20u16));
+        sheet.add(KeySelector.any(), p.fill(self.panel).ink(self.text).rounded(demo_style.RADIUS).type_size(20u16));
         sheet.add(KeySelector.for_role(KeyRole.memory), p.ink(self.accent).type_size(16u16));
         sheet.add(KeySelector.for_role(KeyRole.number), p.fill(self.raised).type_size(25u16));
         sheet.add(KeySelector.for_role(KeyRole.operator), p.fill(self.operator).ink(self.secondary).type_size(31u16));
@@ -73,8 +72,6 @@ impl Palette {
                 KeySelector.for_role(KeyRole.operator).requiring(SELECTED).in_layer(1u8),
                 p.fill(self.secondary).ink(silver_gui.colors.foreground(self.secondary)),
             );
-        sheet.add(KeySelector.any().requiring(HOVER).excluding(PRESSED).in_layer(1u8), p.border(self.muted, 1.0f32));
-        sheet.add(KeySelector.any().requiring(PRESSED).in_layer(1u8), p.border(self.accent, 1.5f32));
         sheet
     }
 }

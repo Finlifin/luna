@@ -282,3 +282,208 @@ test solid_spans_match_per_pixel_compositing {
         }
     }
 }
+
+test glass_samples_prior_scene_and_respects_clip {
+    var c = RasterCanvas.new(64u32, 48u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    c.clear(LinearColor.new(0.0f32, 0.0f32, 0.0f32, 1.0f32));
+    c.framebuffer().clear_rect(32u32, 0u32, 32u32, 48u32, LinearColor.new(1.0f32, 1.0f32, 1.0f32, 1.0f32));
+    c.push_clip(Rect.new(0.0f32, 12.0f32, 64.0f32, 36.0f32));
+    c.filter_backdrop(Rect.new(5.0f32, 0.0f32, 54.0f32, 48.0f32), CornerRadii.uniform(14.0f32), rasterizer.BackdropFilter { blur: 10.0f32 }, false);
+    c.pop_clip();
+    let mid = c.pixel_srgb(31u32, 22u32);
+    assert(mid[0usize].* > 10u8 and mid[0usize].* < 250u8);
+    assert(c.pixel_srgb(31u32, 11u32)[0usize].* == 0u8);
+    c.framebuffer().clear_rect(0u32, 0u32, 32u32, 48u32, LinearColor.new(0.0f32, 0.0f32, 0.0f32, 1.0f32));
+    c.framebuffer().clear_rect(32u32, 0u32, 32u32, 48u32, LinearColor.new(1.0f32, 1.0f32, 1.0f32, 1.0f32));
+    c
+        .filter_backdrop(
+            Rect.new(30.0f32, 0.0f32, 30.0f32, 48.0f32),
+            CornerRadii.uniform(8.0f32),
+            rasterizer.BackdropFilter { refraction: 9.0f32 },
+            false,
+        );
+    assert(c.pixel_srgb(30u32, 8u32)[0usize].* == 255u8);
+    assert(c.pixel_srgb(30u32, 0u32)[0usize].* == 0u8);
+}
+
+test mesh_highlights_follow_the_shape_and_survive_translation {
+    var canvas = RasterCanvas.new(204u32, 100u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let black = LinearColor.from_hex(0u32, 1.0f32);
+    canvas.clear(black);
+    let fill =
+        FillStyle
+            .mesh(color.MeshGradient { top_left: 0u32, top_right: 0u32, bottom_left: 0u32, bottom_right: 0u32, white_grain: 0.055f32, halo: 0.8f32 });
+    for x in [0.0f32, 104.0f32] {
+        canvas.fill_rounded_rect(Rect.new(x, 0.0f32, 100.0f32, 100.0f32), CornerRadii.uniform(24.0f32), fill, 0.0f32, black, false);
+    }
+    check(canvas.pixel_srgb(0u32, 0u32)[0].* == 0u8);
+    check(canvas.pixel_srgb(7u32, 7u32)[0].* > 100u8);
+    check(canvas.pixel_srgb(50u32, 0u32)[0].* > canvas.pixel_srgb(50u32, 6u32)[0].*);
+    var bright = 0usize;
+    for x in 24u32..76u32 {
+        let sample = canvas.pixel_srgb(x, 50u32);
+        check(sample[0].* == sample[1].* and sample[1].* == sample[2].*);
+        check(sample[0].* == canvas.pixel_srgb(x + 104u32, 50u32)[0].*);
+        if sample[0].* > 35u8 {
+            bright += 1usize;
+        }
+    }
+    check(bright > 0usize and bright < 26usize);
+}
+
+test monochrome_odd_levels_damage_and_tint {
+    var atlas = GlyphAtlas.new(8u32, 64u32, 32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var bytes = Vec<u8>.new();
+    for b in [0u8, 100u8, 200u8, 100u8, 200u8, 240u8] {
+        bytes.push(b);
+    }
+    check(monochrome.Monochrome.load(atlas.ref, 2u32, 2u32, bytes.as_slice()) matches error silver_text.FontErr.TruncatedTable);
+    let image = monochrome.Monochrome.load(atlas.ref, 3u32, 2u32, bytes.as_slice())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let uv = Rect.new(0.0f32, 0.0f32, 1.0f32, 1.0f32);
+    let soft = image.paint(uv, .radius = 1.0f32);
+    check(soft.source.width == 2u32 and soft.source.height == 1u32);
+    check_near(soft.source.sample(atlas.mask_bytes(), 0.0f32, 0.5f32), 100.0f32, 0.01f32);
+    check_near(soft.source.sample(atlas.mask_bytes(), 1.0f32, 0.5f32), 220.0f32, 0.01f32);
+    let last = image.paint(uv, .radius = 100.0f32);
+    check(last.source.width == 1u32 and last.blend == 0.0f32);
+    check_near(last.source.sample(atlas.mask_bytes(), 1.0f32, 0.5f32), 160.0f32, 0.01f32);
+    var canvas = RasterCanvas.new(6u32, 4u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let rect = Rect.new(1.0f32, 1.0f32, 3.0f32, 2.0f32);
+    canvas.blit_luma(atlas.ref, rect, 0.0f32, image.paint(uv));
+    check(canvas.pixel_srgb(3u32, 2u32)[0].* == 240u8);
+    canvas.clear(LinearColor.from_hex(0u32, 1.0f32));
+    canvas.set_damage_rect(Rect.new(2.0f32, 1.0f32, 1.0f32, 1.0f32));
+    canvas.blit_luma(atlas.ref, rect, 0.0f32, image.paint(uv));
+    check(canvas.pixel_srgb(2u32, 1u32)[0].* == 100u8 and canvas.pixel_srgb(3u32, 2u32)[0].* == 0u8);
+    canvas.clear_damage_rect();
+    canvas.blit_luma(atlas.ref, rect, 0.0f32, image.paint(uv, .light = 0xFF0000u32));
+    check(canvas.pixel_srgb(3u32, 2u32)[0].* == 240u8 and canvas.pixel_srgb(3u32, 2u32)[1].* == 0u8);
+}
+
+test custom_mesh_grain_and_halo {
+    let gradient = color.MeshGradient {
+        top_left: 0u32,
+        top_right: 0u32,
+        bottom_left: 0u32,
+        bottom_right: 0u32,
+        halo: 1.0f32,
+        halo_color: 0xFF0000u32,
+        white_grain: 0.12f32,
+        grain_px: 3u8,
+    }
+    let a = gradient.prepare();
+    let edge = a.sample_edge(0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.0f32);
+    check(edge.r > 0.99f32 and edge.g < 0.001f32 and edge.b < 0.001f32);
+    let near = a.sample_edge(0.5f32, 0.5f32, 1.5f32, 1.5f32, 0.05f32);
+    let same = a.sample_edge(0.5f32, 0.5f32, 2.5f32, 2.5f32, 0.05f32);
+    check(near.r == same.r and near.r < edge.r);
+    var wide = gradient;
+    wide.halo_width = 32u8;
+    check(wide.prepare().sample_edge(0.5f32, 0.5f32, 1.5f32, 1.5f32, 0.05f32).r > near.r);
+}
+
+test cached_mesh_preserves_damage_and_corner_background {
+    var canvas = RasterCanvas.new(128u32, 96u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var reference = RasterCanvas.new(128u32, 96u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let black = LinearColor.from_hex(0u32, 1.0f32);
+    let white = LinearColor.from_hex(0xFFFFFFu32, 1.0f32);
+    let fill =
+        FillStyle
+            .mesh(
+                color.MeshGradient {
+                    top_left: 0xF41920u32,
+                    top_right: 0x49321Cu32,
+                    bottom_left: 0xABCDEFu32,
+                    bottom_right: 0x101010u32,
+                    halo: 0.58f32,
+                    grain: 0.15f32,
+                },
+            );
+    let corners = CornerRadii.uniform(20.0f32);
+    canvas.clear(black);
+    canvas.fill_rounded_rect(Rect.new(0.0f32, 0.0f32, 88.0f32, 74.0f32), corners, fill, 0.0f32, black, false);
+    canvas.clear(white);
+    reference.clear(white);
+    let rect = Rect.new(19.0f32, 8.0f32, 88.0f32, 74.0f32);
+    let dirty = Rect.new(20.0f32, 9.0f32, 63.0f32, 58.0f32);
+    reference.set_damage_rect(dirty);
+    canvas.set_damage_rect(dirty);
+    reference.fill_rounded_rect(rect, corners, fill, 0.0f32, black, false);
+    canvas.fill_rounded_rect(rect, corners, fill, 0.0f32, black, false);
+    for y in 0u32..96u32 {
+        for x in 0u32..128u32 {
+            let a = canvas.pixel_srgb(x, y);
+            let b = reference.pixel_srgb(x, y);
+            for i in 0usize..4usize {
+                check(a[i].* == b[i].*);
+            }
+        }
+    }
+}
+
+test thick_strokes_match_transposed_capsule_with_fractional_edges {
+    var canvas = RasterCanvas.new(48u32, 48u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var reference = RasterCanvas.new(48u32, 48u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    for alpha in [1.0f32, 0.47f32] {
+        let bg = LinearColor.from_hex(0x4B2462u32, 1.0f32);
+        let ink = LinearColor.from_hex(0x87ABF2u32, alpha);
+        canvas.clear(bg);
+        reference.clear(bg);
+        let a = Vec2.new(19.25f32, 36.5f32);
+        let c = Vec2.new(19.25f32, 9.125f32);
+        canvas.stroke_quad_bezier(a, Vec2.new(a.x, 13.0f32), c, 12.5f32, ink);
+        reference.stroke_capsule(Vec2.new(a.y, a.x), Vec2.new(c.y, c.x), 6.25f32, ink);
+        for y in 0u32..48u32 {
+            for x in 0u32..48u32 {
+                let pixel = canvas.pixel_srgb(x, y);
+                let expected = reference.pixel_srgb(y, x);
+                for i in 0usize..4usize {
+                    check(pixel[i].* == expected[i].*);
+                }
+            }
+        }
+    }
+}
+
+test luma_interior_matches_unbent_image_at_fractional_level {
+    var atlas = GlyphAtlas.new(8u32, 64u32, 32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let bytes = [0u8, 55u8, 245u8, 112u8, 65u8, 81u8];
+    let image = monochrome.Monochrome.load(atlas.ref, 3u32, 2u32, bytes.as_slice())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let uv = Rect.new(0.0f32, 0.0f32, 1.0f32, 1.0f32);
+    let paint = image.paint(uv, .radius = 0.5f32, .bend = 6.0f32);
+    var canvas = RasterCanvas.new(32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    canvas.blit_luma(atlas.ref, Rect.new(0.0f32, 0.0f32, 32.0f32, 32.0f32), 5.0f32, paint);
+    for y in 5u32..27u32 {
+        for x in 5u32..27u32 {
+            let u = (x.as(f32) + 0.5f32) / 32.0f32;
+            let v = (y.as(f32) + 0.5f32) / 32.0f32;
+            let a = paint.source.sample(atlas.mask_bytes(), u, v);
+            let b = paint.source.next().sample(atlas.mask_bytes(), u, v);
+            check(canvas.pixel_srgb(x, y)[0].* == (a + (b - a) * 0.5f32 + 0.5f32).as(u8));
+        }
+    }
+}

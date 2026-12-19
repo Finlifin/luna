@@ -1,7 +1,6 @@
-use interaction.{Interaction, Target}
 use model.{Action, Binary, Memory, Unary}
 use silver_gui.Visual;
-use silver_gui.style.{HOVER, PRESSED, SELECTED}
+use silver_gui.style.SELECTED;
 use silver_gui.{Appearance, Component, UiNode, button, theme_ctx}
 use std.prelude.*;
 use styles.{KeyRole, KeyStyles}
@@ -81,18 +80,12 @@ impl KeySpec {
             _ => KeyRole.function,
         }
 
-    fn appearance(self, sheet: *KeyStyles, input: Interaction, pending: ?Binary) -> Appearance {
-        let target = Target.key(self.slot);
-        let pointer = when {
-            input.pressed(target) => PRESSED,
-            input.hovered(target) => HOVER,
-            else => 0u64,
-        }
+    fn appearance(self, sheet: *KeyStyles, pending: ?Binary) -> Appearance {
         let selected = pending match {
             op? if self.action == Action.binary(op) => SELECTED,
             _ => 0u64,
         }
-        sheet.resolve(self.role(), builtin.math.bit_or(pointer, selected), Appearance.empty())
+        sheet.resolve(self.role(), selected, Appearance.empty())
     }
 }
 

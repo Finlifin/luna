@@ -58,12 +58,7 @@ impl Editor {
                 self.note(if ok { "Copied cell" } else { "Clipboard unavailable" });
             },
             'v' => {
-                let value = win.get_clipboard();
-                return while value.is_empty();
-                if self.mode.* == Mode.browse {
-                    self.begin(false);
-                }
-                self.draft.left.push_str(value.as_str());
+                self.paste_token.* = win.request_paste();
             },
             _ => {},
         }
@@ -101,33 +96,17 @@ impl Editor {
                     self.motion.flash();
                 }
             },
-            .left => {
-                if browse {
-                    self.move_by(0i32, -1i32);
-                } else {
-                    self.draft.backward();
+            .left => self.move_by(0i32, -1i32),
+            .right => self.move_by(0i32, 1i32),
+            .backspace if browse => {
+                self.begin(true);
+                if self.mode.* == Mode.edit {
+                    let _ = self.draft.apply(.backspace);
                 }
             },
-            .right => {
-                if browse {
-                    self.move_by(0i32, 1i32);
-                } else {
-                    self.draft.forward();
-                }
-            },
-            .backspace => {
-                if browse {
-                    self.begin(true);
-                }
-                let _ = self.draft.left.pop_char();
-            },
-            .delete => {
-                if browse {
-                    self.begin(false);
-                    let _ = self.finish();
-                } else {
-                    let _ = self.draft.right.pop();
-                }
+            .delete if browse => {
+                self.begin(false);
+                let _ = self.finish();
             },
             _ => {},
         }
@@ -164,27 +143,68 @@ impl MountableView<Change, Command> for Editor {
             },
             _ => {},
         }
+        if not (event matches .clipboard_ready(_, _)) {
+            self.paste_token.* = null;
+        }
         let row = self.sheet.row.*;
         let col = self.sheet.col.*;
         let panel = self.panel.*;
         let saved = self.sheet.saved.*;
         self.notice.clear();
         self.closing.* = false;
-        event match {
-            .desktop_key(k, m) => self.key(k, m, win),
-            .action(tag) => {
-                if pending.message(tag) is command? do {
-                    self.activate(command);
-                }
-            },
-            .wheel(n) => self.scroll(-n * 3i32),
-            .text_char(ch) => {
-                if self.mode.* == Mode.browse {
+
+        -- In a draft, the field owns text, composition, selection, and
+        -- clipboard callbacks. Sheet navigation still commits the draft.
+        if self.mode.* == Mode.browse and (event matches .text_char(_) or .commit_text or .preedit(_, _)) {
+            if event matches .preedit(_, _) or .commit_text {
+                return true while win.event_text().is_empty();
+            }
+            self.begin(false);
+        }
+        let field_event = self.mode.* != Mode.browse
+            and event match {
+                .desktop_key(
+                    key,
+                    mods,
+                ) =>
+                    key match {
+                        .left or .right or .backspace or .delete or .home or .end => true,
+                        .enter => mods.shift,
+                        .char(code) => mods.ctrl and code != 115u8 and code != 103u8,
+                        _ => false,
+                    },
+                .clipboard_ready(_, _) => self.paste_token.* == null,
+                .text_char(_) or .commit_text or .preedit(_, _) or .delete_surrounding(_, _) or .caret_at(_, _) => true,
+                _ => false,
+            }
+        if field_event {
+            let _ = self.draft.input(event, win);
+        } else {
+            event match {
+                .clipboard_ready(id, ok) => {
+                    return true while not self.paste_token.*.contains(id);
+                    self.paste_token.* = null;
+                    return true while not ok;
+                    let value = win.event_text();
+                    return true while value.is_empty();
                     self.begin(false);
-                }
-                self.draft.insert(ch);
-            },
-            _ => return true,
+                    if not self.draft.paste(value.as_str()) {
+                        self.mode.* = Mode.browse;
+                        self.note("Unsupported clipboard text");
+                    }
+                },
+                .desktop_key(k, mods) => self.key(k, mods, win),
+                .action(tag) => {
+                    if pending.message(tag) is command? do {
+                        self.activate(command);
+                    }
+                },
+                .wheel(n) => self.scroll(-n * 3i32),
+                _ => return true,
+            }
+        }
+        if self.mode.* != Mode.browse {
+            self.draft.sync_context(win);
         }
         if saved != self.sheet.saved.* {
             pending.publish(Change.revision);

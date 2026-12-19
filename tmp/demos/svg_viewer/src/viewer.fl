@@ -1,5 +1,5 @@
 use files.{Document, OpenErr, choose}
-use silver_desktop.{DesktopKey, KeyMod}
+use silver_desktop.{DesktopKey, DesktopWindow, KeyMod}
 use silver_gui.style.linear_rgb;
 use silver_gui.{
     AlignItems,
@@ -9,13 +9,14 @@ use silver_gui.{
     CanvasView,
     Component,
     Dimension,
+    DocumentTabs,
+    Interaction,
     Rect,
     Size,
-    Theme,
+    UiChildren,
     UiNode,
     Vec2,
     Viewport,
-    button,
     canvas,
     hbox,
     label,
@@ -27,7 +28,7 @@ use silver_raster.RasterCanvas;
 use silver_svg.{SvgErr, render_in}
 use std.prelude.*;
 
-const STAGE_BG: u32 = 0x10141du32;
+const STAGE_BG: u32 = demo_style.CANVAS;
 const BAR: f32 = 64.0f32;
 const FOOT: f32 = 34.0f32;
 const OPEN: u32 = 1u32;
@@ -38,21 +39,33 @@ const ACTUAL: u32 = 5u32;
 const GRID: u32 = 6u32;
 
 const STAGE: u32 = 7u32;
+const PREV: u32 = 8u32;
+const NEXT: u32 = 9u32;
+const CLOSE: u32 = 10u32;
+const FILE_NAME: u32 = 11u32;
+const TAB: u32 = 100u32;
+const STRIP: f32 = 44.0f32;
 
 fn config() -> CanvasConfig {
-    CanvasConfig { tag: STAGE, minimum: Size.new(500.0f32, 240.0f32), theme: Theme.silver_dark() }
+    CanvasConfig { tag: STAGE, minimum: Size.new(500.0f32, 240.0f32), theme: demo_controls.theme() }
 }
 
 fn stage(size: Size) -> Rect {
     Rect.new(0.0f32, BAR, size.width, (size.height - BAR - FOOT).max(1.0f32))
 }
 
-struct Viewer {
+struct Sheet {
     doc: Document,
     camera: Viewport,
-    status: str = "",
-    render_failed: bool = false,
     grid: bool = true,
+}
+
+struct Viewer {
+    tabs: DocumentTabs<Sheet>,
+    status: str = "",
+    choose_pending: bool = false,
+    render_failed: bool = false,
+    feedback: demo_controls.Feedback = demo_controls.Feedback.new(),
     hover: ?u32 = null,
     pressed: ?u32 = null,
 }
@@ -71,10 +84,14 @@ fn px(v: f32) -> Dimension = Dimension.px(v.max(0.0f32));
 impl Viewer {
     fn new() -> Self {
         let size = Size.new(300.0f32, 150.0f32);
-        Viewer { doc: Document { path: String.new(), source: String.new(), size: size }, camera: Viewport.new(size, Rect.zero()) }
+        let empty = Sheet { doc: Document { path: String.new(), source: String.new(), size: size }, camera: Viewport.new(size, Rect.zero()) }
+        Viewer { tabs: DocumentTabs<Sheet>.new(empty) }
     }
 
-    fn open(*self, path: str) {
+    fn open(*self, path: str)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(.heap) and kill(self) and system(),
+    {
         self.render_failed.* = false;
         let doc = Document.read(path)! {
             OpenErr.Invalid(e) => {
@@ -86,9 +103,46 @@ impl Viewer {
                 return;
             },
         }
-        self.camera.* = Viewport.new(doc.size, self.camera.stage.*);
-        self.doc.* = doc;
+        self.add(doc);
+    }
+
+    fn add(*self, doc: Document) {
+        let size = doc.size;
+        let page = Sheet { camera: Viewport.new(size, self.tabs.current().camera.stage.*), doc: doc }
+        if self.tabs.current().doc.source.is_empty() {
+            self.tabs.current().* = page;
+        } else {
+            self.tabs.open(page);
+        }
         self.status.* = "";
+    }
+
+    fn strip(*self, width: f32) -> #[theme_ctx] UiNode {
+        if self.tabs.len() == 1usize {
+            return hbox { width: px(width), height: 0px }
+        }
+        let room = (width - 146.0f32).max(80.0f32);
+        let count = (room / 134.0f32).as(usize).max(1usize).min(self.tabs.len());
+        let start = self.tabs.visible_start(count);
+        var items = UiChildren.new();
+        for i in start..(start + count) {
+            let page? = self.tabs.at(i) else { continue; }
+            let selected = i == self.tabs.index();
+            let tab = self.control(TAB + i.as(u32), page.doc.name(), room / count.as(f32) - 4.0f32, selected)#;
+            items.push(tab.interactive(Interaction { role: .tab, checked: selected }));
+        }
+        hbox {
+            width: px(width),
+            height: px(STRIP),
+            gap: 4.0f32,
+            padding: 5.0f32,
+            align_items: AlignItems.center,
+            bg: linear_rgb(demo_style.CANVAS),
+            (self.control(PREV, "‹", 34.0f32, false)#).named("Previous document"),
+            items,
+            (self.control(NEXT, "›", 34.0f32, false)#).named("Next document"),
+            (self.control(CLOSE, "×", 34.0f32, false)#).named("Close document"),
+        }
     }
 
     fn pick(*self) {
@@ -110,47 +164,43 @@ impl Viewer {
     fn control(*self, tag: u32, text: str, width: f32, active: bool) -> #[theme_ctx] UiNode {
         let hot = self.hover.* == tag;
         let down = self.pressed.* == tag;
-        let bg = when {
-            down => 0x456288u32,
-            tag == OPEN => if hot { 0x88e3d0u32 } else { 0x60cfb9u32 },
-            hot => 0x354154u32,
-            active => 0x233e41u32,
-            else => 0x252d3au32,
+        var p = silver_widgets.Palette.current()#;
+        p.metrics.height = 34.0f32;
+        p.metrics.font = if tag == OUT or tag == IN { 21u16 } else { 14u16 }
+        let colors = theme_ctx()#.colors();
+        if tag == OPEN {
+            if down or hot {
+                p.accent = silver_gui.colors.mix(p.accent, if down { p.on_accent } else { p.ink }, 0.16f32);
+                p.accent = self.feedback.tint(p.accent, p.ink);
+            }
+            return p.action(text, .primary, width, .tag = tag)#;
         }
-        let fg = if tag == OPEN and not down {
-            0x0b2927u32
+        if down or hot {
+            p.surface = self.feedback.tint(if down { colors.pressed } else { colors.hover }, p.accent);
+            if active {
+                p.ink = p.on_tint;
+            }
         } else if active {
-            0x83e7d2u32
+            return p.action(text, .secondary, width, .tag = tag)#;
         } else {
-            0xe3eaf5u32
+            p.surface = p.subtle;
         }
-        button {
-            text,
-            tag: tag,
-            width: px(width),
-            height: 34px,
-            bg: linear_rgb(bg),
-            color: linear_rgb(fg),
-            radius: 8.0f32,
-            padding: 2.0f32,
-            single_line: true,
-            text_align: 0.5f32,
-            font_px: if tag == OUT or tag == IN { 21u16 } else { 14u16 },
-        }#
+        p.action(text, .plain, width, .tag = tag)#
     }
 }
 
 impl Component for Viewer {
     fn view(*self) -> #[theme_ctx] UiNode {
-        let stage = self.camera.stage.*;
+        let stage = self.tabs.current().camera.stage.*;
         let w = stage.width;
-        let name = if self.doc.source.is_empty() { "Silver SVG" } else { self.doc.name() }
-        let percent = (self.camera.zoom.* * 100.0f32).round().min(1000000000.0f32).as(u32);
+        let name = if self.tabs.current().doc.source.is_empty() { "Silver SVG" } else { self.tabs.current().doc.name() }
+        let percent = (self.tabs.current().camera.zoom.* * 100.0f32).round().min(1000000000.0f32).as(u32);
         let zoom = std.fmt.format("{}%", percent);
-        let dimensions = std.fmt.format("{} × {} px", self.doc.size.width.*.round().as(u32), self.doc.size.height.*.round().as(u32));
+        let dimensions =
+            std.fmt.format("{} × {} px", self.tabs.current().doc.size.width.*.round().as(u32), self.tabs.current().doc.size.height.*.round().as(u32));
         let message = when {
             not self.status.*.is_empty() => self.status.*,
-            self.doc.source.is_empty() => "Open an SVG to begin",
+            self.tabs.current().doc.source.is_empty() => "Open an SVG to begin",
             w < 760.0f32 => "Scroll to zoom   /   Drag to pan",
             else => "Scroll to zoom     ·     Drag to pan     ·     F to fit     ·     Ctrl+O to open",
         }
@@ -160,16 +210,18 @@ impl Component for Viewer {
             padding: 15.0f32,
             gap: 8.0f32,
             align_items: AlignItems.center,
-            bg: linear_rgb(0x181e29u32),
+            bg: linear_rgb(demo_style.SURFACE),
             self.control(OPEN, "Open SVG", 100.0f32, false)#,
             label {
                 name,
+                tag: FILE_NAME,
+                interaction: Interaction { role: .label, focusable: false },
                 width: px(w - 496.0f32),
                 height: 30px,
                 font_px: 15u16,
                 padding: 4.0f32,
                 single_line: true,
-                color: linear_rgb(0xe1e7f1u32),
+                color: linear_rgb(demo_style.INK),
             }#,
             self.control(OUT, "−", 36.0f32, false)#,
             label {
@@ -179,25 +231,25 @@ impl Component for Viewer {
                 font_px: 14u16,
                 text_align: 0.5f32,
                 single_line: true,
-                color: linear_rgb(0xe1e7f1u32),
+                color: linear_rgb(demo_style.INK),
             }#,
             self.control(IN, "+", 36.0f32, false)#,
-            self.control(FIT, "Fit", 52.0f32, self.camera.fitting.*)#,
-            self.control(ACTUAL, "1:1", 52.0f32, self.camera.zoom.* == 1.0f32)#,
-            self.control(GRID, "Grid", 64.0f32, self.grid.*)#,
+            self.control(FIT, "Fit", 52.0f32, self.tabs.current().camera.fitting.*)#,
+            self.control(ACTUAL, "1:1", 52.0f32, self.tabs.current().camera.zoom.* == 1.0f32)#,
+            self.control(GRID, "Grid", 64.0f32, self.tabs.current().grid.*)#,
         }
         let footer = hbox {
             width: px(w),
             height: px(FOOT),
             align_items: AlignItems.center,
-            bg: linear_rgb(0x181e29u32),
+            bg: linear_rgb(demo_style.SURFACE),
             label {
-                if self.doc.source.is_empty() { "" } else { dimensions.as_str() },
+                if self.tabs.current().doc.source.is_empty() { "" } else { dimensions.as_str() },
                 width: 154px,
                 height: 24px,
                 text_align: 0.5f32,
                 font_px: 13u16,
-                color: linear_rgb(0xaab8cfu32),
+                color: linear_rgb(demo_style.MUTED),
                 single_line: true,
             }#,
             label {
@@ -206,15 +258,18 @@ impl Component for Viewer {
                 height: 24px,
                 text_align: 1.0f32,
                 font_px: 13u16,
-                color: linear_rgb(if self.status.*.is_empty() { 0xaab8cfu32 } else { 0xffb599u32 }),
+                color: linear_rgb(if self.status.*.is_empty() { demo_style.MUTED } else { 0xffb599u32 }),
                 single_line: true,
             }#,
         }
         vbox {
             width: px(w),
-            height: px(stage.height + BAR + FOOT),
+            height: px(stage.height + stage.y + FOOT),
             bar,
-            canvas { tag: STAGE, width: px(w), height: px(stage.height), bg: linear_rgb(STAGE_BG) },
+            self.strip(w)#,
+            (canvas { tag: STAGE, width: px(w), height: px(stage.height), bg: linear_rgb(STAGE_BG) })
+                .interactive(Interaction { role: .image, focusable: false })
+                .named(name),
             footer,
         }
     }
@@ -222,15 +277,26 @@ impl Component for Viewer {
 
 impl Viewer {
     fn action(*self, tag: u32) -> bool {
-        let center = self.camera.stage.*.center();
+        let center = self.tabs.current().camera.stage.*.center();
         when {
-            tag == OPEN => self.pick(),
-            tag == OUT => self.camera.zoom_at(center, self.camera.zoom.* / 1.25f32),
-            tag == IN => self.camera.zoom_at(center, self.camera.zoom.* * 1.25f32),
-            tag == ACTUAL => self.camera.zoom_at(center, 1.0f32),
-            tag == FIT => self.camera.fit(),
+            tag >= TAB or tag == PREV or tag == NEXT or tag == CLOSE => {
+                let changed = when {
+                    tag == CLOSE => self.tabs.close(self.tabs.index()) matches _?,
+                    tag >= TAB => self.tabs.select((tag - TAB).as(usize)),
+                    else => self.tabs.cycle(tag == PREV),
+                }
+                return false while not changed;
+                self.status.* = "";
+            },
+            tag == OPEN => {
+                self.choose_pending.* = true;
+            },
+            tag == OUT => self.tabs.current().camera.zoom_at(center, self.tabs.current().camera.zoom.* / 1.25f32),
+            tag == IN => self.tabs.current().camera.zoom_at(center, self.tabs.current().camera.zoom.* * 1.25f32),
+            tag == ACTUAL => self.tabs.current().camera.zoom_at(center, 1.0f32),
+            tag == FIT => self.tabs.current().camera.fit(),
             tag == GRID => {
-                self.grid.* = not self.grid.*;
+                self.tabs.current().grid.* = not self.tabs.current().grid.*;
             },
             else => return false,
         }
@@ -240,13 +306,15 @@ impl Viewer {
     fn keyboard(*self, key: DesktopKey, mods: KeyMod) -> bool {
         let step = if mods.shift { 120.0f32 } else { 36.0f32 }
         key match {
-            .left => self.camera.translate(Vec2.new(-step, 0.0f32)),
-            .right => self.camera.translate(Vec2.new(step, 0.0f32)),
-            .up => self.camera.translate(Vec2.new(0.0f32, -step)),
-            .down => self.camera.translate(Vec2.new(0.0f32, step)),
-            .home => self.camera.fit(),
+            .tab if mods.ctrl => return self.action(if mods.shift { PREV } else { NEXT }),
+            .left => self.tabs.current().camera.translate(Vec2.new(-step, 0.0f32)),
+            .right => self.tabs.current().camera.translate(Vec2.new(step, 0.0f32)),
+            .up => self.tabs.current().camera.translate(Vec2.new(0.0f32, -step)),
+            .down => self.tabs.current().camera.translate(Vec2.new(0.0f32, step)),
+            .home => self.tabs.current().camera.fit(),
             .char(c) => {
                 return c match {
+                    87u8 or 119u8 if mods.ctrl => self.action(CLOSE),
                     79u8 or 111u8 => self.action(OPEN),
                     43u8 or 61u8 => self.action(IN),
                     45u8 or 95u8 => self.action(OUT),
@@ -263,18 +331,53 @@ impl Viewer {
 }
 
 impl CanvasView for Viewer {
+    fn drag_start(*self, tag: u32, win: *DesktopWindow) -> bool {
+        if tag == FILE_NAME {
+            return win.start_drag(self.tabs.current().doc.path.as_str(), .file = true);
+        }
+        return false while tag < TAB;
+        let page? = self.tabs.at((tag - TAB).as(usize)) else { return false; }
+        win.start_drag(page.doc.path.as_str(), .file = true)
+    }
+
+    fn window_requests(*self, win: *DesktopWindow) -> bool {
+        let repaint = self.feedback.tick(win.now_ns());
+        return repaint while not self.choose_pending.*;
+        self.choose_pending.* = false;
+        return repaint while win.choose_file(.multiple, "Open SVG", .pattern = "*.[sS][vV][gG]");
+        self.file_dialog_failed()
+    }
+
+    fn file_dialog_failed(*self) -> bool {
+        self.pick();
+        true
+    }
+
+    fn open_file(*self, path: str) -> bool {
+        self.open(path);
+        true
+    }
+
     fn prepare(*self, size: Size) {
         if self.render_failed.* {
             self.status.* = "";
             self.render_failed.* = false;
         }
-        self.camera.resize(stage(size));
+        var area = stage(size);
+        if self.tabs.len() > 1usize {
+            area.y = area.y + STRIP;
+            area.height = (area.height - STRIP).max(1.0f32);
+        }
+        self.tabs.current().camera.resize(area);
     }
 
     fn canvas_event(*self, event: CanvasEvent) -> bool {
         event match {
             .controls(hover, pressed) => {
                 let changed = self.hover.* != hover or self.pressed.* != pressed;
+                if self.pressed.* != pressed and pressed != null {
+                    self.feedback.flash();
+                }
                 self.hover.* = hover;
                 self.pressed.* = pressed;
                 changed
@@ -282,22 +385,22 @@ impl CanvasView for Viewer {
             .activate(tag) => self.action(tag),
             .key(key, mods) => self.keyboard(key, mods),
             .wheel(point, steps) => {
-                self.camera.wheel(point, steps);
+                self.tabs.current().camera.wheel(point, steps);
                 true
             },
             .drag(delta) => {
-                self.camera.translate(delta);
+                self.tabs.current().camera.translate(delta);
                 true
             },
         }
     }
 
     fn paint(*self, target: *RasterCanvas, frame: CanvasFrame) -> bool {
-        return true while self.doc.source.is_empty();
-        let viewport = frame.pixels(self.camera.bounds());
-        let gray: ?u32 = if self.grid.* { 0xe5e8edu32 } else { null }
+        return true while self.tabs.current().doc.source.is_empty();
+        let viewport = frame.pixels(self.tabs.current().camera.bounds());
+        let gray: ?u32 = if self.tabs.current().grid.* { 0xe5e8edu32 } else { null }
         frame.backdrop(target, viewport, 0xffffffu32, .alternate = gray);
-        render_in(self.doc.source.as_str(), target, viewport)! {
+        render_in(self.tabs.current().doc.source.as_str(), target, viewport)! {
             e => {
                 self.status.* = svg_message(e);
                 self.render_failed.* = true;

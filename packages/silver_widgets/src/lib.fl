@@ -1,9 +1,43 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+
+{-
+    Uses Silver layout, text and input. See the W3C WAI-ARIA Authoring
+    Practices Guide for related widget interaction patterns.
+    See THIRD_PARTY_NOTICES.md for sources and credits.
+-}
 pub mod widgets;
 pub mod forms;
 pub mod calendar;
 pub mod data;
 
 pub use calendar.{Date, Month}
-pub use data.{Bars, Viewport}
+pub use data.{Bars, ItemView, ViewKind, Viewport}
 pub use forms.{Edit, EditBuffer, FieldKind}
-pub use widgets.{ActionStyle, Mark, Metrics, Palette, SegmentStyle, Tone}
+pub use widgets.{ActionStyle, Icon, Mark, Metrics, Palette, SegmentStyle, Tone}
+
+pub mod popups;
+
+pub use popups.{ComboBox, Menu}
+
+pub mod outline;
+
+pub use outline.{Branch, Outline, Placement, Rule}
+
+pub mod compact;
+pub mod tree;
+
+pub use tree.TreeView;
+
+pub mod editing;
+
+pub use editing.{ActionRow, ConditionEditor, InlineEdit, InlineSelect, MultiSelect, RuleBuilder, RuleChange, TagInput}
+pub use tree.{ReorderableList, TreeRow}
+
+pub mod week;
+
+pub use week.{WeekPicker, WeekRange, date_range_navigator}
+
+pub mod metrics;
+
+pub use metrics.{MetricCard, MetricGroup, RulerSlider, comparison}

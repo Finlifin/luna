@@ -12,7 +12,7 @@ use sdf_pipeline.{
 }
 use silver_layout.{CornerRadii, Rect, Vec2, f32_abs}
 use silver_raster.{FillStyle, OklchColor}
-use silver_text.{GlyphAtlas, TextShaper, TextStyle}
+use silver_text.{GlyphAtlas, InkSpans, TextShaper, TextStyle}
 use std.prelude.*;
 use wgpu_kit.LinearColor;
 
@@ -521,4 +521,151 @@ test opaque_backdrop_keeps_repaint_edges_and_respects_clips {
     layers.emit_quad(panel);
     let kept = arena.batch.compile_stream(layers.ref, 200u32, 120u32, null, 0u64);
     check(kept.instance_count() == 4u32);
+}
+
+fn verify_compact(arena: *FrameArena, atlas: *GlyphAtlas) {
+    var stream = PrimitiveStream.new();
+    arena.capture(stream.ref, atlas, 220u32, 120u32, 1.0f32);
+    check(arena.mask_w.* == atlas.r8_width() and arena.color_w.* == atlas.rgba_width());
+    let masks = atlas.mask_bytes();
+    let mask = masks.slice(0usize, arena.mask.len()).unwrap();
+    let colors = atlas.color_bytes();
+    let color = colors.slice(0usize, arena.color.len()).unwrap();
+    check(arena.mask.as_slice().eq(mask.ref) and arena.color.as_slice().eq(color.ref));
+    for i in 0usize..arena.regions.len() {
+        let region = arena.regions[i].*;
+        if region.w != 0u32 and region.h != 0u32 {
+            let rows = if region.color != 0u32 { arena.color_h.* } else { arena.mask_h.* }
+            check(region.y + region.h <= rows);
+        }
+    }
+}
+
+test compact_atlas_keeps_all_glyphs_on_growth_and_reset {
+    var a = FrameArena.new(.compact_atlas = true);
+    var b = FrameArena.new(.compact_atlas = true);
+    var atlas = GlyphAtlas.new(128u32, 256u32, 64u32, 64u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    verify_compact(a.ref, atlas.ref);
+    let empty = a.mask.len();
+    check(empty < atlas.mask_bytes().len());
+    for i in 33u32..120u32 {
+        add_glyph(atlas.ref, i);
+        if i % 4u32 == 0u32 {
+            verify_compact(a.ref, atlas.ref);
+        }
+        if i % 9u32 == 0u32 {
+            verify_compact(b.ref, atlas.ref);
+        }
+    }
+    check(a.mask.len() > empty);
+    add_glyph(atlas.ref, 0x1F680u32);
+    verify_compact(a.ref, atlas.ref);
+    verify_compact(b.ref, atlas.ref);
+    atlas.reset();
+    verify_compact(b.ref, atlas.ref);
+    check(b.mask.len() == empty);
+    add_glyph(atlas.ref, 75u32);
+    verify_compact(a.ref, atlas.ref);
+}
+
+test shaped_stream_reuses_shifted_text_and_invalidates_geometry {
+    var stream = PrimitiveStream.new();
+    var atlas = GlyphAtlas.new(256u32, 256u32, 32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var shaper = TextShaper.new(64usize)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var plain = InkSpans.new();
+    var tinted = InkSpans.new();
+    check(tinted.push(0usize, 2usize, 0xabcd12u32));
+    let style = TextStyle.new(16u16);
+    let white = LinearColor.new(1.0f32, 1.0f32, 1.0f32, 1.0f32);
+    let pos = Vec2.new(8.0f32, 6.0f32);
+    stream.emit_shaped(shaper.ref, atlas.ref, "A", style, 0.0f32, tinted.ref, pos, white)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    stream.emit_shaped(shaper.ref, atlas.ref, "BCDE", style, 0.0f32, plain.ref, pos, white)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let before = shaper.cache_hits() + shaper.cache_misses();
+    stream.clear_commands();
+    stream.emit_shaped(shaper.ref, atlas.ref, "BCDE", style, 0.0f32, tinted.ref, Vec2.new(3.0f32, 4.0f32), white)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    stream.emit_shaped(shaper.ref, atlas.ref, "A", style, 0.0f32, plain.ref, pos, white)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(shaper.cache_hits() + shaper.cache_misses() == before);
+    check(stream.text_run_at(0usize).glyph_count() == 4usize);
+    check(stream.text_run_at(0usize).ink_at(0usize).unwrap() == 0xabcd12u32);
+    check(stream.text_run_at(1usize).ink_at(0usize) matches null);
+    stream.command_at(0usize) match {
+        .text_run(i, origin, _) => check(i == 0usize and origin.y == 4.0f32),
+        _ => check(false),
+    }
+    stream.clear_commands();
+    stream.emit_shaped(shaper.ref, atlas.ref, "BCDE", style, 1.0f32, plain.ref, pos, white)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(stream.text_run_at(0usize).line_count() == 4usize);
+    let height = stream.text_run_at(0usize).bounds().height;
+    stream.clear_commands();
+    stream.emit_shaped(shaper.ref, atlas.ref, "BCDE", style, 1.0f32, plain.ref, pos, white, .raster_scale = 2.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check_near(stream.text_run_at(0usize).bounds().height, height * 2.0f32, 0.01f32);
+    stream.clear_commands();
+    atlas.reset();
+    stream.emit_shaped(shaper.ref, atlas.ref, "BCDE", style, 1.0f32, plain.ref, pos, white, .raster_scale = 2.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(atlas.entry_count() >= 4usize);
+}
+
+test pinned_images_survive_atlas_reset_and_compact_snapshots {
+    var atlas = GlyphAtlas.new(32u32, 128u32, 32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    var source = Vec<u8>.new();
+    for i in 0u32..169u32 {
+        source.push(i.as(u8));
+    }
+    let first = silver_raster.Monochrome.load(atlas.ref, 13u32, 13u32, source.as_slice())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let second = silver_raster.Monochrome.load(atlas.ref, 13u32, 13u32, source.as_slice())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let uv = Rect.new(0.0f32, 0.0f32, 1.0f32, 1.0f32);
+    let paint = second.paint(uv, .radius = 0.5f32);
+    check(paint.source.base > 168u32 and first.paint(uv).source.base == 0u32);
+    var stream = PrimitiveStream.new();
+    stream.emit_luma(Rect.new(0.0f32, 0.0f32, 24.0f32, 24.0f32), 4.0f32, paint);
+    var frame = FrameArena.new(.compact_atlas = true);
+    for i in 0usize..3usize {
+        if i == 1usize {
+            add_glyph(atlas.ref, 65u32);
+            check(atlas.entry_at(0usize).unwrap().atlas_y > atlas.pinned_mask_rows());
+            check(atlas.pin_mask(source.as_slice()) matches error silver_text.FontErr.AtlasFull);
+        }
+        if i == 2usize {
+            atlas.reset();
+        }
+        frame.capture(stream.ref, atlas.ref, 24u32, 24u32, 1.0f32);
+        check(frame.mask[168usize].* == 168u8 and frame.mask[paint.source.base.as(usize) + 168usize].* == 168u8);
+        let q = frame.batch.instance_at(0usize);
+        check(q.meta[0usize].* == sdf_pipeline.SDF_KIND_LUMA and q.meta[2usize].* == paint.source.base);
+        check(q.params[0usize].* == 0.5f32 and q.params[2usize].* == 13.0f32);
+    }
+    var other = GlyphAtlas.new(32u32, 128u32, 32u32, 32u32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let _ = other.pin_mask(atlas.mask_bytes())! {
+        _ => builtin.control.runtime_abort(),
+    }
+    frame.capture(stream.ref, other.ref, 24u32, 24u32, 1.0f32);
+    check(frame.batch.instance_count() == 0usize);
 }

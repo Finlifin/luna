@@ -1,0 +1,124 @@
+use silver_vterm.TermGrid;
+use silver_window.native.{DesktopKey, KeyMod}
+use std.prelude.*;
+
+-- A key press and its text commit are separate events. Only encode ASCII
+-- here when the platform suppresses the commit for Ctrl or Alt.
+fn control(c: u8) -> u8 {
+    c match {
+        32u8 or 50u8 => 0u8,
+        51u8..=55u8 => c - 24u8,
+        56u8 or 63u8 => 127u8,
+        47u8 => 31u8,
+        64u8..=95u8 => c - 64u8,
+        97u8..=122u8 => c - 96u8,
+        _ => c,
+    }
+}
+
+fn modified(prefix: str, suffix: str, param: u8) -> String {
+    if param == 1u8 {
+        return std.fmt.format("\x{1b}[{}{}", prefix, suffix);
+    }
+    std.fmt.format("\x{1b}[{};{}{}", prefix, param, suffix)
+}
+
+fn special(final_byte: str, application: bool, param: u8) -> String {
+    if param == 1u8 {
+        return std.fmt.format("\x{1b}{}{}", if application { "O" } else { "[" }, final_byte);
+    }
+    modified("1", final_byte, param)
+}
+
+fn function_key(n: u8, param: u8) -> String {
+    let code = n match {
+        1u8 => return special("P", true, param),
+        2u8 => return special("Q", true, param),
+        3u8 => return special("R", true, param),
+        4u8 => return special("S", true, param),
+        5u8 => "15",
+        6u8 => "17",
+        7u8 => "18",
+        8u8 => "19",
+        9u8 => "20",
+        10u8 => "21",
+        11u8 => "23",
+        12u8 => "24",
+        _ => return String.new(),
+    }
+    modified(code, "~", param)
+}
+
+-- Emit one complete VT sequence per key, including any Meta prefix. Splitting
+-- ESC and its payload across event-loop ticks can trigger a shell's ESC timer.
+pub fn terminal_key(term: *TermGrid, key: DesktopKey, mods: KeyMod) -> String {
+    let param = 1u8 + mods.shift.select(1u8, 0u8) + mods.alt.select(2u8, 0u8) + mods.ctrl.select(4u8, 0u8);
+    let app = term.application_cursor();
+    var out = String.new();
+    let bytes = key match {
+        .char(c) => {
+            return out while not mods.alt and not mods.ctrl;
+            if mods.alt {
+                out.push_char(27u8.as(char));
+            }
+            let code = if mods.ctrl { control(c) } else { c }
+            out.push_char(code.as(char));
+            return out;
+        },
+        .enter => term.enter(),
+        .backspace => if mods.ctrl { "\x{08}" } else { "\x{7f}" },
+        .escape => "\x{1b}",
+        .tab => if mods.shift { "\x{1b}[Z" } else { "\t" },
+        .up => return special("A", app, param),
+        .down => return special("B", app, param),
+        .right => return special("C", app, param),
+        .left => return special("D", app, param),
+        .home => return special("H", app, param),
+        .end => return special("F", app, param),
+        .delete => return modified("3", "~", param),
+        .page_up => return modified("5", "~", param),
+        .page_down => return modified("6", "~", param),
+        .fn_key(n) => return function_key(n, param),
+        .unknown => return out,
+    }
+    if mods.alt {
+        out.push_char(27u8.as(char));
+    }
+    out.push_str(bytes);
+    out
+}
+
+test terminal_controls {
+    var term = TermGrid.new(24u16, 2u16, 0usize)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let plain = KeyMod.default();
+    let ctrl = KeyMod.from_xkb(2u16);
+    let alt = KeyMod.from_xkb(4u16);
+    let back = DesktopKey.from_xkb(0xff08i32);
+    assert(terminal_key(term.ref, back, plain).equals_str("\x{7f}"));
+    assert(terminal_key(term.ref, back, alt).equals_str("\x{1b}\x{7f}"));
+    assert(terminal_key(term.ref, back, ctrl).equals_str("\x{8}"));
+    assert(terminal_key(term.ref, .char(98u8), alt).equals_str("\x{1b}b"));
+    assert(terminal_key(term.ref, .char(98u8), plain).is_empty());
+    assert(terminal_key(term.ref, .char(99u8), ctrl).equals_str("\x{03}"));
+    assert(terminal_key(term.ref, .char(32u8), ctrl).equals_str("\0"));
+    assert(terminal_key(term.ref, .char(47u8), ctrl).equals_str("\x{1f}"));
+    assert(terminal_key(term.ref, .char(66u8), KeyMod.from_xkb(6u16)).equals_str("\x{1b}\x{02}"));
+}
+
+test modified_navigation {
+    var term = TermGrid.new(24u16, 2u16, 0usize)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    let ctrl = KeyMod.from_xkb(2u16);
+    let alt_shift = KeyMod.from_xkb(5u16);
+    assert(terminal_key(term.ref, .left, ctrl).equals_str("\x{1b}[1;5D"));
+    assert(terminal_key(term.ref, .delete, alt_shift).equals_str("\x{1b}[3;4~"));
+    assert(terminal_key(term.ref, .fn_key(6u8), ctrl).equals_str("\x{1b}[17;5~"));
+    var parser = silver_vterm.VtParser.new();
+    let data = String.from_str("\x{1b}[?1h");
+    parser.feed_bytes(data.as_bytes(), term.ref);
+    assert(terminal_key(term.ref, .left, KeyMod.default()).equals_str("\x{1b}OD"));
+    assert(terminal_key(term.ref, .left, ctrl).equals_str("\x{1b}[1;5D"));
+}

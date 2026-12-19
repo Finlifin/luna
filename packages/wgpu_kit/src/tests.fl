@@ -181,3 +181,48 @@ test framebuffer_preserves_the_scalar_srgb_transfer {
         check(r == red and g == green and b == blue and a == opacity);
     }
 }
+
+test clipped_opaque_spans_over_mixed_pixels_and_transparent_clears {
+    var row = Framebuffer.new(451u32, 4u32);
+    let clip = ScissorRect { x: 7i32, y: 1i32, width: 423u32, height: 2u32 }
+    row.set_scissor(clip);
+    for i in 0u32..451u32 {
+        row.clear_rect(i, 0u32, 1u32, 4u32, LinearColor.from_hex(i, 0.5f32));
+    }
+    let ink = LinearColor.from_hex(0xfabe00u32, 1.0f32);
+    for y in 0u32..4u32 {
+        row.blend_span(0u32, u32.MAX, y, ink);
+        for x in 0u32..451u32 {
+            let expected = if clip.contains(x.as(i32), y.as(i32)) { ink } else { LinearColor.from_hex(x, 0.5f32) }
+            let (r, g, b, a) = row.pixel_rgba(x, y);
+            let (er, eg, eb, ea) = expected.to_srgb_u8();
+            check(r == er and g == eg and b == eb and a == ea);
+        }
+    }
+    row.clear(ink.with_alpha(0.0f32));
+    let (r, g, b, a) = row.pixel_rgba(450u32, 3u32);
+    check(r == 250u8 and g == 190u8 and b == 0u8 and a == 0u8);
+}
+
+test coverage_rows_match_individual_clipped_blends {
+    var fast = Framebuffer.new(270u32, 4u32);
+    var scalar = Framebuffer.new(270u32, 4u32);
+    var mask = Vec<u8>.new();
+    for i in 0usize..256usize {
+        mask.push(i.as(u8));
+    }
+    let clip = ScissorRect { x: 6i32, y: 1i32, width: 258u32, height: 3u32 }
+    fast.set_scissor(clip);
+    scalar.set_scissor(clip);
+    for x in [4u32, 7u32, 121u32, 7u32, 1u32] {
+        for y in 0u32..4u32 {
+            let ink = LinearColor.from_hex(0x12bbffu32 + y * 500u32, if x == 7u32 { 1.0f32 } else { 0.43f32 });
+            fast.blend_mask(x, y, mask.as_slice(), ink);
+            for i in 0usize..mask.len() {
+                scalar.blend_pixel(x.as(i32) + i.as(i32), y.as(i32), ink.with_alpha(mask[i].*.as(f32) / 255.0f32 * ink.a));
+            }
+            let expected = scalar.rgba_bytes();
+            check(fast.rgba_bytes().eq(expected.ref));
+        }
+    }
+}

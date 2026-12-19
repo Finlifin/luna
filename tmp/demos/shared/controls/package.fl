@@ -1,0 +1,17 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+
+pub const PACKAGE = {
+    namespace: "lang.flurry.demos",
+    name: "demo_controls",
+    version: "0.1.0",
+    license: "MPL-2.0",
+    authors: ["Finlifin"],
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        demo_style: { namespace: "lang.flurry.demos", version: "^0.1.0", path: "../style" },
+        silver_gui: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../../packages/silver_gui" },
+    },
+}

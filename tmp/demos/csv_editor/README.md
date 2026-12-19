@@ -17,7 +17,9 @@ tmp/demos/csv_editor/run.sh --bench
 | 选择 | 点击、方向键、Tab。左右移动可查看第六列以后的字段 |
 | 翻页、首尾行、跳到指定行 | Page Up / Page Down、Home / End、Ctrl G |
 | 修改 | 直接输入替换，Enter、F2 或再点已选单元格保留原值编辑 |
-| 编辑中 | 左右移动光标，Backspace / Delete 删除，Enter 确认，Esc 取消 |
+| 草稿 | 左右移动，按住 Shift 扩选，Ctrl A 全选，Ctrl X / C / V 剪切、复制、粘贴 |
+| 多行单元格 | Shift Enter 换行，Enter 确认，Esc 取消 |
+| 草稿内撤销、重做 | Ctrl Z、Ctrl Y 或 Ctrl Shift Z |
 | 复制当前单元格、粘贴文本 | Ctrl C、Ctrl V |
 | 撤销、重做已确认的修改 | Ctrl Z、Ctrl Y |
 | 另存副本 | Ctrl S 或 Save copy |
@@ -30,4 +32,4 @@ tmp/demos/csv_editor/run.sh --bench
 - controller.fl 处理事件，bindings.fl 合并行更新。表格复用 16 × 6 个单元格。滚动刷新可视区域，单格编辑只刷新变化的单元格和关联信息。选中高亮、按压、保存提示沿用 Silver 自绘后端。
 - 文件整体读入内存，保存同步执行。数据区和撤销记录会随编辑累积。可见组件数量有界，文件和历史记录的内存开销仍与数据量有关。
 - --bench 无需窗口。每组 120 帧，输出 frame、组号、离屏耗时（微秒）。0 为跨页滚动，1 为单格修改，2 为侧栏布局动画，3 为选中高亮。统计不含窗口提交、垂直同步和文件读写。滚动和编辑阶段检查槽位、重建和布局计数保持不变。
-- 运行 target/cargo/debug/luna test tmp/demos/csv_editor 可验证布局动画反向与命中、历史分支、CSV 往返、跳行、中文光标、宽表与独占保存。
+- 运行 target/release/luna test tmp/demos/csv_editor 可验证布局动画反向与命中、历史分支、CSV 往返、跳行、中文光标、宽表与独占保存。

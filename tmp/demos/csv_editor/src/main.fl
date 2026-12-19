@@ -1,3 +1,6 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+
 use std.prelude.*;
 
 mod data;
@@ -44,9 +47,17 @@ pub fn main() -> i32 {
         sample(50000usize)
     }
     let sheet? = Sheet.open(text.as_str()) else { return fail("Empty or invalid CSV"); }
-    let win = DesktopWindow.open("Ledger  /  CSV", W, H)! {
+    var win = DesktopWindow.open("Ledger  /  CSV", W, H)! {
         _ => return fail("Cannot open Wayland window. Start with run.sh in a Wayland session."),
     }
+    win.accept_text(true);
+    let _ = win.menu_key("Edit cell", .fn_key(2u8));
+    let _ = win.menu_key("Copy cell", .char(99u8), .ctrl = true);
+    let _ = win.menu_key("Paste", .char(118u8), .ctrl = true);
+    let _ = win.menu_key("Undo", .char(122u8), .ctrl = true);
+    let _ = win.menu_key("Redo", .char(121u8), .ctrl = true);
+    let _ = win.menu_key("Jump to row", .char(103u8), .ctrl = true);
+    let _ = win.menu_key("Save", .char(115u8), .ctrl = true);
     var session = DesktopSession<Mounted>.new(win, mount(), Mounted.new(Editor.new(sheet, name)));
     session.handle_close_requests();
     session.run()

@@ -1,0 +1,171 @@
+use grid.TermGrid;
+use parser.VtParser;
+use std.ffi.c.DynamicLink;
+use std.prelude.*;
+
+const Port: Type = DynamicLink {
+    sv_start: fn(i32, i32) -> usize,
+    sv_remote: fn(i32, i32, i32, usize, i32) -> usize,
+    sv_end: fn(usize) -> void,
+    sv_read: fn(usize, usize, u32) -> i32,
+    sv_write: fn(usize, usize, u32) -> i32,
+    sv_resize: fn(usize, i32, i32) -> i32,
+} match {
+    t! => t,
+    error _ => builtin.compiler.compile_error("invalid session ABI"),
+}
+
+pub enum Client {
+    shell,
+    ssh,
+    plink,
+}
+
+derive Clone, Copy, Eq for Client;
+
+impl Client {
+    pub fn local_input(self) -> bool = build.target.is_windows() and self == Client.shell;
+}
+
+pub enum SessionErr {
+    InvalidDestination,
+    Unavailable,
+    SpawnFailed,
+    IoFailed,
+    QueueFull,
+    InvalidGeometry,
+}
+
+derive Clone, Copy, Eq, Debug for SessionErr;
+
+pub enum Activity {
+    idle,
+    updated,
+    closed,
+}
+
+derive Clone, Copy, Eq for Activity;
+
+pub struct Session {
+    api: Port,
+    handle: usize,
+    parser: VtParser,
+    read_buf: Vec<u8>,
+    outgoing: Vec<u8>,
+    sent: usize = 0usize,
+}
+
+fn start(api: *Port, cols: i32, rows: i32, client: Client, destination: str, port: u16) -> !SessionErr usize {
+    if client == Client.shell {
+        unsafe { api.sv_start(cols, rows) }
+    } else {
+        let kind = if client == Client.ssh { 1i32 } else { 2i32 }
+        std.ffi.with_cstr(destination, |s| unsafe { api.sv_remote(cols, rows, kind, s.addr(), port.as(i32)) })! {
+            _ => return error SessionErr.InvalidDestination,
+        }
+    }
+}
+
+impl Session {
+    pub fn open(grid: *TermGrid, .client: Client = Client.shell, .destination: str = "", .port: u16 = 0u16) -> !SessionErr Self {
+        return error SessionErr.InvalidDestination while (client == Client.shell and not destination.is_empty())
+            or (client != Client.shell and destination.is_empty())
+            or (client == Client.shell and port != 0u16)
+            or destination.len() > 512usize
+            or destination.starts_with("-");
+        let path = inline if build.target.is_windows() { "silver_session.dll" } else { "\$ORIGIN/libsilver_session.so" }
+        let api = Port.instantiate(path)! {
+            _ => return error SessionErr.Unavailable,
+        }
+        let cols = grid.cols().as(i32);
+        let rows = grid.rows().as(i32);
+        let handle = start(api.ref, cols, rows, client, destination, port)!;
+        return error SessionErr.SpawnFailed while handle == 0usize;
+        Session { api: api, handle: handle, parser: VtParser.new(), read_buf: Vec<u8>.with_capacity(65536usize), outgoing: Vec<u8>.new() }
+    }
+
+    pub fn resize(*self, grid: *TermGrid, cols: u16, rows: u16) -> !SessionErr void
+    where
+        outcomes
+            modify(self, grid)
+                and read(.heap)
+                and write(.heap)
+                and kill(grid.ring.buffer())
+                and kill(grid.tabs.buffer())
+                and kill(grid.alt_cells.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        grid.resize(cols, rows)! {
+            _ => return error SessionErr.InvalidGeometry,
+        }
+        let status = unsafe { self.api.sv_resize(self.handle.*, cols.as(i32), rows.as(i32)) }
+        return error SessionErr.IoFailed while status < 0i32;
+    }
+
+    pub fn send(*self, text: str) -> !SessionErr void
+    where
+        outcomes modify(self) and read(text, .heap) and write(.heap) and kill(self.outgoing.buffer()) and kill(.heap) and system(),
+    {
+        return error SessionErr.QueueFull while text.len() > 1048576usize - self.outgoing.len();
+        var bytes = text.bytes();
+        while bytes.next() is b? do {
+            self.outgoing.push(b);
+        }
+    }
+
+    fn flush(*self) -> !SessionErr void {
+        let left = self.outgoing.len() - self.sent.*;
+        return while left == 0usize;
+
+        -- The platform copies at most the queued suffix. A partial write is
+        -- resumed on the next tick, never replayed from offset zero.
+        let n = unsafe { self.api.sv_write(self.handle.*, self.outgoing.as_addr() + self.sent.*, left.as(u32)) }
+        return error SessionErr.IoFailed while n < 0i32 or n.as(usize) > left;
+        self.sent.* += n.as(usize);
+        if self.sent.* == self.outgoing.len() {
+            self.outgoing.clear();
+            self.sent.* = 0usize;
+        }
+    }
+
+    pub fn pump(*self, grid: *TermGrid) -> !SessionErr Activity
+    where
+        outcomes
+            modify(self, grid)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.outgoing.buffer())
+                and kill(self.read_buf.buffer())
+                and kill(self.parser)
+                and kill(grid.title.buffer())
+                and kill(grid.pending_reply.buffer())
+                and kill(.heap)
+                and system(),
+    {
+        self.flush()!;
+
+        -- One bounded read per pump keeps keyboard and window events live.
+        let n = unsafe { self.api.sv_read(self.handle.*, self.read_buf.as_addr(), 65536u32) }
+        return Activity.closed while n == -1i32;
+        return Activity.idle while n == 0i32;
+        return error SessionErr.IoFailed while n < 0i32 or n > 65536i32;
+
+        -- sv_read initialized exactly this prefix of the reserved storage.
+        unsafe {
+            self.read_buf.set_len(n.as(usize));
+        }
+        self.parser.feed_bytes(self.read_buf.as_slice(), grid);
+        return error SessionErr.QueueFull while grid.pending_reply.len() > 1048576usize - self.outgoing.len();
+        let _ = grid.drain_replies(self.outgoing);
+        Activity.updated
+    }
+}
+
+impl Drop for Session {
+    fn drop(*self) {
+        unsafe {
+            self.api.sv_end(self.handle.*);
+        }
+    }
+}

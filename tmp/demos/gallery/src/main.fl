@@ -1,3 +1,5 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
 use silver_desktop.DesktopWindow;
 use silver_gui.{
     Animator,
@@ -18,6 +20,7 @@ use silver_widgets.{Date, Edit, EditBuffer, FieldKind, Mark, Month, Palette, Vie
 use std.prelude.*;
 
 mod model;
+mod mobile;
 
 use model.{Gallery, Mounted}
 
@@ -27,9 +30,20 @@ pub fn main() -> i32 {
     }
     var backend: ?BackendKind = null;
     var trace = false;
+    var compact = false;
+    var icon_path = String.new();
     for i in 1usize..args.len() {
         let arg = args[i].as_str();
-        if arg == "--wgpu" {
+        if arg == "--bench" {
+            return model.bench();
+        }
+        if arg.starts_with("--icon=") {
+            icon_path = String.from_str(arg.slice(7u64, arg.byte_length()).unwrap());
+            return 2i32 while icon_path.is_empty();
+            compact = true;
+        } else if arg == "--mobile" {
+            compact = true;
+        } else if arg == "--wgpu" {
             backend = BackendKind.wgpu_native;
         } else if arg == "--cpu" {
             backend = BackendKind.wgpu_fallback;
@@ -41,23 +55,25 @@ pub fn main() -> i32 {
             return 2i32;
         }
     }
-    let win = DesktopWindow.open("Silver Gallery", 1200u32, 800u32)! {
+    if compact {
+        return mobile.run(backend, trace, icon_path.as_str());
+    }
+    var win = DesktopWindow.open("Silver Gallery", 1200u32, 800u32)! {
         _ => return 3i32,
     }
+    let _ = win.menu_key("Previous component", .up);
+    let _ = win.menu_key("Next component", .down);
+    let _ = win.menu_key("Next field", .tab);
+    win.accept_text(true);
     let cfg = window_config { title: "Silver Gallery", width: 1200u32, height: 800u32, target_hz: 240u32 }
-    let app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_light())! {
+    let app = SilverApp.new_wgpu_fallback(cfg, demo_controls.theme())! {
         _ => return 4i32,
     }
-    let name = backend match {
-        .vulkan_native? => "Vulkan",
-        .wgpu_native? => "WebGPU",
-        .wgpu_fallback? => "CPU",
-        null => "Auto",
-    }
-    var ui = DesktopSession<Mounted>.new(win, app, Mounted.new(Gallery.new(name)));
+    var ui = DesktopSession<Mounted>.new(win, app, Mounted.new(Gallery.new(backend)));
     if backend is choice? do {
         ui.use_renderer(choice);
     }
+    ui.enable_navigation();
     ui.profile_renderer(trace);
     ui.run()
 }

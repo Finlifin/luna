@@ -43,6 +43,7 @@ pub const SDF_KIND_SQUIRCLE: u32 = 1u32;
 pub const SDF_KIND_SHADOW: u32 = 2u32;
 pub const SDF_KIND_GLYPH: u32 = 3u32;
 pub const SDF_KIND_DMA: u32 = 5u32;
+pub const SDF_KIND_LUMA: u32 = 6u32;
 pub const SDF_KIND_BEZIER: u32 = 4u32;
 
 pub const SDF_FLAG_HAS_BORDER: u32 = 1u32;
@@ -50,6 +51,8 @@ pub const SDF_FLAG_LINEAR_GRADIENT: u32 = 2u32;
 pub const SDF_FLAG_OKLCH_GRADIENT: u32 = 4u32;
 pub const SDF_FLAG_HDR_BLOOM: u32 = 8u32;
 pub const SDF_FLAG_TRACK1_SPRING: u32 = 16u32;
+pub const SDF_FLAG_MESH: u32 = 128u32;
+pub const SDF_FLAG_BACKDROP: u32 = 64u32;
 pub const SDF_FLAG_COLOR_GLYPH: u32 = 32u32;
 
 {-
@@ -167,6 +170,10 @@ impl Backdrop {
     }
 }
 
+pure fn encoded_rgb(rgb: u32) -> Array<f32, 4> {
+    [rgb'bitvec[16..24].as(u8).as(f32) / 255.0f32, rgb'bitvec[8..16].as(u8).as(f32) / 255.0f32, rgb'bitvec[0..8].as(u8).as(f32) / 255.0f32, 1.0f32]
+}
+
 pure fn color_to_vec4(c: LinearColor) -> Array<f32, 4> {
     [c.r, c.g, c.b, c.a]
 }
@@ -275,6 +282,25 @@ pub struct SdfInstanceBatch {
 }
 
 impl SdfInstanceBatch {
+    fn atlas_quad(*self, rect: Rect, cur_clip: Rect, ax: u32, ay: u32, color: bool, col4: Array<f32, 4>) {
+        let gflags = if color { SDF_FLAG_COLOR_GLYPH } else { 0u32 }
+        self
+            .instances
+            .push(
+                SdfInstance {
+                    bounds: [rect.x, rect.y, rect.width, rect.height],
+                    radii: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                    color_a: col4,
+                    color_b: col4,
+                    border_color: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                    clip_rect: [cur_clip.x, cur_clip.y, cur_clip.right(), cur_clip.bottom()],
+                    grad_pts: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                    params: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
+                    meta: [SDF_KIND_GLYPH, gflags, pack_u16_pair(ax, ay), pack_u16_pair(rect.width.as(u32), rect.height.as(u32))],
+                },
+            );
+    }
+
     pub fn new() -> Self {
         SdfInstanceBatch { layers: Vec<LayerSpec>.new(), instances: Vec<SdfInstance>.new(), clip_stack: Vec<Rect>.new(), last_plan: null }
     }
@@ -324,7 +350,16 @@ impl SdfInstanceBatch {
         Compile `stream` into a flat std430 `SdfInstance` SSBO batch and a
         Vulkan 1.3 Dynamic Rendering single-pass draw plan.
     -}
-    pub fn compile_stream(*self, stream: *PrimitiveStream, viewport_w: u32, viewport_h: u32, damage_rect: ?Rect, frame_number: u64) -> SdfPassPlan
+    pub fn compile_stream(
+        *self,
+        stream: *PrimitiveStream,
+        viewport_w: u32,
+        viewport_h: u32,
+        damage_rect: ?Rect,
+        frame_number: u64,
+        .mask_owner: u64 = 0u64,
+        .pinned_bytes: u64 = 0u64,
+    ) -> SdfPassPlan
     where
         outcomes
             modify(self)
@@ -437,6 +472,10 @@ impl SdfInstanceBatch {
                                 SDF_KIND_QUAD
                             }
                             var flags: u32 = 0u32;
+                            let filter = q.backdrop.unwrap_or(silver_raster.BackdropFilter {}).scaled(1.0f32);
+                            if (q.backdrop matches _?) and not qf.dma_surface {
+                                flags = bit_or(flags, SDF_FLAG_BACKDROP);
+                            }
                             if qf.has_border {
                                 flags = bit_or(flags, SDF_FLAG_HAS_BORDER);
                             }
@@ -452,7 +491,30 @@ impl SdfInstanceBatch {
                             var ca = [0.0f32, 0.0f32, 0.0f32, 0.0f32];
                             var cb = [0.0f32, 0.0f32, 0.0f32, 0.0f32];
                             var gp = [0.0f32, 0.0f32, 0.0f32, 0.0f32];
+                            var material = pres.opacity;
+                            var bottom = 0u32;
+                            var glow = 0u32;
                             q.fill match {
+                                .mesh(m) => {
+                                    flags = bit_or(flags, SDF_FLAG_MESH);
+
+                                    -- Opaque mesh fills use the three spare alpha lanes for surface effects.
+                                    ca = color_to_vec4(LinearColor.from_hex(m.top_left, m.white_grain));
+                                    cb = color_to_vec4(LinearColor.from_hex(m.top_right, m.halo));
+                                    gp = color_to_vec4(LinearColor.from_hex(m.bottom_left, m.grain));
+
+                                    -- The high bytes are unused by the two RGB colors.
+                                    -- Preserve the 144-byte instance and both filter lanes.
+                                    let grain = (m.grain_px.max(1u8).min(8u8) - 1u8).as(u32);
+                                    let tail = m.halo_tail.min(50u8).as(u32);
+                                    let width = m.halo_width.max(1u8).min(63u8).as(u32);
+                                    bottom = builtin.math.bit_and(m.bottom_right, 0xFFFFFFu32) + width * 16777216u32 + grain % 4u32 * 1073741824u32;
+                                    glow = tail * 16777216u32 + grain / 4u32 * 1073741824u32;
+                                    if m.glow is rgb? do {
+                                        glow += 2147483648u32 + builtin.math.bit_and(rgb, 0xFFFFFFu32);
+                                    }
+                                    material = builtin.math.bit_and(m.halo_color, 0xFFFFFFu32).as(f32);
+                                },
                                 .solid(c) => {
                                     if layer == 0u32 and flags == 0u32 and not qf.dma_surface and c.a == 1.0f32 and pres.opacity == 1.0f32 {
                                         if
@@ -507,8 +569,8 @@ impl SdfInstanceBatch {
                                         border_color: color_to_vec4(q.border_color),
                                         clip_rect: clip,
                                         grad_pts: gp,
-                                        params: [if qf.has_border { q.border_width } else { 0.0f32 }, 0.0f32, 0.0f32, pres.opacity],
-                                        meta: [kind, flags, 0u32, 0u32],
+                                        params: [if qf.has_border { q.border_width } else { 0.0f32 }, filter.blur, filter.refraction, material],
+                                        meta: [kind, flags, bottom, glow],
                                     },
                                 );
                         }
@@ -536,28 +598,39 @@ impl SdfInstanceBatch {
                             culled = culled + 1usize;
                         } else {
                             backdrop.include(grect);
-                            let gflags = if pg.entry.flags.is_color { SDF_FLAG_COLOR_GLYPH } else { 0u32 }
-                            self
-                                .instances
-                                .push(
-                                    SdfInstance {
-                                        bounds: [gx, gy, gw, gh],
-                                        radii: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
-                                        color_a: col4,
-                                        color_b: col4,
-                                        border_color: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
-                                        clip_rect: [cur_clip.x, cur_clip.y, cur_clip.right(), cur_clip.bottom()],
-                                        grad_pts: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
-                                        params: [0.0f32, 0.0f32, 0.0f32, 1.0f32],
-                                        meta: [
-                                            SDF_KIND_GLYPH,
-                                            gflags,
-                                            pack_u16_pair(pg.entry.atlas_x, pg.entry.atlas_y),
-                                            pack_u16_pair(pg.entry.width, pg.entry.height),
-                                        ],
-                                    },
-                                );
+                            self.atlas_quad(grect, cur_clip, pg.entry.atlas_x, pg.entry.atlas_y, pg.entry.flags.is_color, col4);
                         }
+                    }
+                },
+                .luma(rect, radius, paint) => {
+                    -- Raw streams may outlive their original atlas.
+                    if not paint.valid(mask_owner, pinned_bytes) or (layer == 0u32 and not rects_overlap(rect, cur_clip)) {
+                        culled += 1usize;
+                    } else {
+                        backdrop.include(rect);
+                        self
+                            .instances
+                            .push(
+                                SdfInstance {
+                                    bounds: [rect.x, rect.y, rect.width, rect.height],
+                                    radii: [radius, radius, radius, radius],
+                                    color_a: encoded_rgb(paint.dark),
+                                    color_b: encoded_rgb(paint.light),
+                                    border_color: [0.0f32, 0.0f32, 0.0f32, 0.0f32],
+                                    clip_rect: [cur_clip.x, cur_clip.y, cur_clip.right(), cur_clip.bottom()],
+                                    grad_pts: [paint.x, paint.y, paint.w, paint.h],
+                                    params: [paint.blend, paint.bend, paint.source.width.as(f32), paint.source.height.as(f32)],
+                                    meta: [SDF_KIND_LUMA, 0u32, paint.source.base, 0u32],
+                                },
+                            );
+                    }
+                },
+                .bitmap(rect, ax, ay) => {
+                    if layer == 0u32 and not rects_overlap(rect, cur_clip) {
+                        culled += 1usize;
+                    } else {
+                        backdrop.include(rect);
+                        self.atlas_quad(rect, cur_clip, ax, ay, true, [1.0f32, 1.0f32, 1.0f32, 1.0f32]);
                     }
                 },
                 .bezier(bz) => {

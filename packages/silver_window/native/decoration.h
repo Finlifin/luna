@@ -14,6 +14,6 @@ typedef struct {
   int mode, height, over, down;
   uint32_t click_time, edge;
   int click_x, click_y;
-  bool client, dirty, inside, touching, activated, maximized, fullscreen;
+  bool managed, client, dirty, inside, touching, activated, maximized, fullscreen;
   bool next_maximized, next_fullscreen, next_activated;
 } Caption;

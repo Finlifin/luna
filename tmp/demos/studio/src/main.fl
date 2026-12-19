@@ -1,0 +1,155 @@
+-- Copyright (c) 2026 Finlifin
+-- SPDX-License-Identifier: MPL-2.0
+mod app;
+mod stress;
+
+use silver_editor.Editor;
+use silver_vterm.{Activity, Client, Session, TermColor, TermGrid, VtParser}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let args = std.env.args()! {
+        _ => return 31i32,
+    }
+    if args.len() == 2usize and args[1usize].as_str() == "--version" {
+        std.fmt.println("Silver Studio 0.1.0\nCopyright (c) 2026 Finlifin\nMPL-2.0  |  See NOTICE.txt for third-party credits.")! {
+            _ => return 31i32,
+        }
+        return 0i32;
+    }
+    if args.len() == 2usize and args[1usize].as_str().starts_with("--stress-") {
+        return stress.run(args[1usize].as_str());
+    }
+    if args.len() > 1usize and (args[1usize].as_str() == "--gpu-test" or args[1usize].as_str() == "--render-test") {
+        var window = silver_grid.Surface.open("Silver Grid")! {
+            _ => return 33i32,
+        }
+        return 33i32 while args[1usize].as_str() == "--gpu-test" and not window.is_gpu();
+        var editor = Editor.new("pub fn sample() -> i32 {\n    42i32\n}");
+        var editor_view = silver_grid.EditorView {}
+        editor_view.paint(editor.ref, window.ref, 1usize, 4usize, true);
+        var term = TermGrid.new(48u16, 4u16, 8usize)! {
+            _ => return 32i32,
+        }
+        var vt = VtParser.new();
+        let text = String.from_str("\x{1b}[1;38;2;88;220;194mFlurry 水\x{1b}[0m\r\n> ");
+        vt.feed_bytes(text.as_bytes(), term.ref);
+        var term_view = silver_grid.TerminalView.new();
+        term_view.paint(term.ref, window.ref, 5usize, true);
+        window.label(0usize, 0usize, "Silver Grid 1234", 0xffffffu32, 0u32);
+        window.present(.verify = true)! {
+            _ => return 34i32,
+        }
+        -- A Wayland callback may arrive behind the initial configure events.
+        for _ in 0usize..250usize {
+            break while window.ready();
+            if window.poll() matches null {
+                window.wait(5i32);
+            }
+        }
+        return 35i32 while not window.ready();
+        window.present(.verify = true)! {
+            _ => return 35i32,
+        }
+        return 0i32;
+    }
+    if args.len() > 1usize and args[1usize].as_str() == "--self-test" {
+        return self_test();
+    }
+    var mode = app.Mode.both;
+    var file = String.new();
+    var client = Client.shell;
+    var port = 0u16;
+    var replay = false;
+    var decorated = true;
+    for i in 1usize..args.len() {
+        let arg = args[i].as_str();
+        when {
+            arg == "--no-decoration" => decorated = false,
+            arg == "--ssh" or arg == "--plink" => {
+                return 30i32 while client != Client.shell;
+                client = if arg == "--ssh" { Client.ssh } else { Client.plink }
+            },
+            arg.starts_with("--port=") => {
+                return 30i32 while port != 0u16;
+                let n? = parse_port(arg.slice(7u64, arg.byte_length()).unwrap()) else { return 30i32; }
+                port = n;
+            },
+            arg == "--terminal" => mode = app.Mode.terminal,
+            arg == "--editor" => mode = app.Mode.editor,
+            arg == "--replay" => replay = true,
+            arg.starts_with("-") or not file.is_empty() => return 30i32,
+            else => file.push_str(arg),
+        }
+    }
+    if client != Client.shell {
+        return 30i32 while file.is_empty() or mode == app.Mode.editor or replay;
+        return app.run(app.Mode.terminal, "", false, decorated, client, file.as_str(), port);
+    }
+    return 30i32 while port != 0u16 or (mode == app.Mode.terminal and not file.is_empty());
+    return 30i32 while replay and (mode != app.Mode.both or not file.is_empty());
+    app.run(mode, file.as_str(), replay, decorated, client, "", port)
+}
+
+fn parse_port(text: str) -> ?u16 {
+    var n = 0u32;
+    var iter = text.bytes();
+    while iter.next() is ch? do {
+        return null while ch < 48u8 or ch > 57u8;
+        n = n * 10u32 + (ch - 48u8).as(u32);
+        return null while n > 65535u32;
+    }
+    return null while n == 0u32;
+    n.as(u16)
+}
+
+test remote_port {
+    assert(parse_port("22") == 22u16 and parse_port("65535") == 65535u16);
+    assert(parse_port("65536") == null and parse_port("0") == null);
+    assert(parse_port("-1") == null and parse_port("22 -v") == null);
+}
+
+fn self_test() -> i32 {
+    var e = Editor.new("hello\n水");
+    e.navigate(.last);
+    e.erase()! {
+        _ => return 20i32,
+    }
+    return 21i32 while not e.undo() or not e.contents().equals_str("hello\n水");
+    var grid = TermGrid.new(96u16, 24u16, 200usize)! {
+        _ => return 1i32,
+    }
+    var parser = VtParser.new();
+    let data = String.from_str("\x{1b}[31mA\x{1b}[?1049hX\x{1b}[?1049l");
+    parser.feed_bytes(data.as_bytes(), grid.ref);
+    return 2i32 while grid.cell_at(0u16, 0u16).fg != TermColor.indexed(1u8);
+    var session = Session.open(grid.ref)! {
+        _ => return 3i32,
+    }
+    session.resize(grid.ref, 100u16, 30u16)! {
+        _ => return 4i32,
+    }
+    let command = inline if build.target.is_windows() { "set STEST=PASS\r\necho SILVER-%STEST%\r\nexit\r\n" } else { "echo SILVER-\"PASS\"; exit\n" }
+    session.send(command)! {
+        _ => return 5i32,
+    }
+    for _ in 0usize..500usize {
+        let state = session.pump(grid.ref)! {
+            _ => return 6i32,
+        }
+        if state == Activity.updated {
+            for r in 0u16..grid.rows() {
+                let line = grid.row_text(r);
+                if line.as_str().find("SILVER-PASS") != null {
+                    std.fmt.println("Silver VT, child I/O and editor history passed")! {
+                        _ => return 7i32,
+                    }
+                    return 0i32;
+                }
+            }
+        }
+        break while state == Activity.closed;
+        std.time.sleep(std.time.Duration.from_millis(5u64));
+    }
+    8i32
+}

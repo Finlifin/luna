@@ -1,0 +1,42 @@
+-- Run in a temporary directory containing a UTF-8 fixture 水🌐.txt with 银 and LF.
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let contents = std.fs.read_to_string("水🌐.txt")! {
+        _ => return 1i32,
+    }
+    return 2i32 while not contents.equals_str("银\n");
+    std.fs.create_dir("测试 🌐")! {
+        _ => return 3i32,
+    }
+    std.fs.write_str("测试 🌐/源.fl", contents.as_str())! {
+        _ => return 4i32,
+    }
+    std.fs.rename("测试 🌐/源.fl", "测试 🌐/结果.fl")! {
+        _ => return 5i32,
+    }
+    let saved = std.fs.read_to_string("测试 🌐/结果.fl")! {
+        _ => return 6i32,
+    }
+    return 7i32 while not saved.equals_str("银\n");
+    std.fs.remove_file("测试 🌐/结果.fl")! {
+        _ => return 8i32,
+    }
+    std.env.set_current_dir("测试 🌐")! {
+        _ => return 10i32,
+    }
+    let dir = std.env.current_dir()! {
+        _ => return 11i32,
+    }
+    return 12i32 while not dir.as_str().ends_with("测试 🌐");
+    std.env.set_current_dir("..")! {
+        _ => return 13i32,
+    }
+    inline if build.target.is_windows() {
+        return 14i32 while not (std.fs.open_str("水🌐.txt\0bad") matches error _);
+    }
+    std.fs.remove_dir("测试 🌐")! {
+        _ => return 9i32,
+    }
+    0i32
+}

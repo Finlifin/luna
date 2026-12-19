@@ -38,6 +38,8 @@ pub struct TextRunFlags {
 derive Clone, Copy, Eq for TextRunFlags;
 
 pub struct TextStyle {
+    tabular: bool = false,
+    ellipsis_width: ?f32 = null,
     font_px: u16,
     line_height_mul: f32,
     letter_spacing: f32,
@@ -45,7 +47,7 @@ pub struct TextStyle {
     flags: TextRunFlags,
 }
 
-derive Clone, Copy, Debug for TextStyle;
+derive Clone, Copy, Eq, Debug for TextStyle;
 
 impl TextStyle {
     pub pure fn new(font_px: u16) -> Self {
@@ -56,6 +58,18 @@ impl TextStyle {
             base_direction: Direction.ltr,
             flags: TextRunFlags { is_rtl: false, has_combining: false, cjk_kinsoku: true, monospace: false, bold: false, italic: false },
         }
+    }
+
+    pub pure fn with_tabular_digits(self, enabled: bool) -> Self {
+        var next = self;
+        next.tabular = enabled;
+        next
+    }
+
+    pub pure fn ellipsize(self, width: f32) -> Self {
+        var next = self;
+        next.ellipsis_width = width.max(0.0f32);
+        next
     }
 
     pub pure fn with_direction(self, dir: Direction) -> Self {
@@ -137,6 +151,8 @@ pub struct ClusterEntry {
 derive Clone, Copy, Debug for ClusterEntry;
 
 pub struct TextLineMetrics {
+    pub byte_start: usize,
+    pub byte_end: usize,
     line_index: u32,
     y: f32,
     pub baseline_y: f32,
@@ -266,7 +282,7 @@ impl TextLayout {
         offset using the laid-out `ClusterMap` (respecting RTL cluster polarity).
     -}
     pub fn hit_test_caret(*self, x: f32, y: f32) -> usize {
-        if self.clusters.len() == 0usize {
+        if self.lines.len() == 0usize {
             return 0usize;
         }
         let lh = f32_max(1.0f32, self.line_height.*);
@@ -274,7 +290,7 @@ impl TextLayout {
         let max_line = if self.lines.len() == 0usize { 0usize } else { self.lines.len() - 1usize }
         let target_line = if raw_line > max_line { max_line } else { raw_line }
 
-        var best_offset: usize = 0usize;
+        var best_offset = self.lines[target_line].byte_start.*;
         var best_dist: f32 = 1.0e30f32;
         for i in 0usize..self.clusters.len() {
             let c = self.clusters[i].*;
@@ -301,6 +317,12 @@ impl TextLayout {
     -}
     pub fn caret_rect(*self, byte_offset: usize) -> Rect {
         let lh = self.line_height.*;
+        for i in 0usize..self.lines.len() {
+            let line = self.lines[i].*;
+            if line.byte_start == byte_offset and line.byte_end == byte_offset {
+                return Rect.new(0.0f32, line.y, 2.0f32, lh);
+            }
+        }
         for i in 0usize..self.clusters.len() {
             let c = self.clusters[i].*;
             if byte_offset <= c.byte_start {
@@ -367,6 +389,8 @@ where
         }
     }
 
+    pub spec fn advance_view(*self) -> MemoryView = self.advance_cache.buffer();
+
     pub fn cache_hits(*self) -> u64 {
         self.cache_hits.*
     }
@@ -376,7 +400,9 @@ where
     }
 
     fn measure_advance(*self, atlas: *GlyphAtlas, cp: u32, style: TextStyle) -> !FontErr f32 {
-        let key = (cp.as(u64) * 131072u64) + style.font_px.as(u64) * 2u64 + if style.flags.monospace { 1u64 } else { 0u64 }
+        let digit = style.tabular and cp >= 48u32 and cp <= 57u32;
+        let scalar = if digit { 1114112u32 } else { cp }
+        let key = (scalar.as(u64) * 131072u64) + style.font_px.as(u64) * 2u64 + if style.flags.monospace { 1u64 } else { 0u64 }
         self.advance_cache.get(key) match {
             cached? => {
                 self.cache_hits.* = self.cache_hits.* + 1u64;
@@ -386,7 +412,13 @@ where
         }
         self.cache_misses.* = self.cache_misses.* + 1u64;
         let entry = atlas.get_or_rasterize(cp, style.font_px, 0u8)!;
-        let adv = if style.flags.monospace { f32_max(6.0f32, style.font_px.as(f32)) * 0.62f32 } else { entry.advance }
+        var adv = if style.flags.monospace { f32_max(6.0f32, style.font_px.as(f32)) * 0.62f32 } else { entry.advance }
+        if digit and not style.flags.monospace {
+            for i in 48u32..58u32 {
+                let entry = atlas.get_or_rasterize(i, style.font_px, 0u8)!;
+                adv = adv.max(entry.advance);
+            }
+        }
         if self.advance_cache.len() >= self.cache_capacity.* {
             self.advance_cache.clear();
         }
@@ -430,8 +462,12 @@ where
         let baseline_offset = f32_max(6.0f32, style.font_px.as(f32)) * 0.82f32 * scale;
 
         -- Stage 1-4: UTF-8 decode + BiDi level assignment + cached advance lookup
-        var items = Vec<DecodedCluster>.new();
         let total = text.byte_length();
+
+        -- Bound the initial estimate for multibyte and long input.
+        var items = Vec<DecodedCluster>.with_capacity(total.min(256u64).as(usize));
+        var reorder = base_level != 0u8;
+        var line_width = 0.0f32;
         var pos: u64 = 0u64;
         while pos < total {
             let pair = builtin.text.decode_utf8_char(text, pos) match {
@@ -453,7 +489,34 @@ where
             } else {
                 0u8
             }
+            reorder = reorder or level != 0u8;
             let adv = if is_nl { 0.0f32 } else { self.measure_advance(atlas, cp, style)! }
+            if style.ellipsis_width is limit? do {
+                if is_nl or line_width + adv > limit {
+                    let dots = self.measure_advance(atlas, 8230u32, style)!;
+                    while items.len() > 0usize and line_width + dots > limit {
+                        let removed = items.pop().unwrap();
+                        pos = removed.byte_start.as(u64);
+                        line_width -= removed.advance;
+                    }
+                    if dots <= limit {
+                        items
+                            .push(
+                                DecodedCluster {
+                                    cp: 8230u32,
+                                    byte_start: pos.as(usize),
+                                    byte_end: total.as(usize),
+                                    bidi_level: base_level,
+                                    advance: dots,
+                                    is_break_space: false,
+                                    is_newline: false,
+                                },
+                            );
+                    }
+                    break;
+                }
+                line_width += adv;
+            }
             items
                 .push(
                     DecodedCluster {
@@ -473,6 +536,7 @@ where
         var line_starts = Vec<usize>.new();
         var line_ends = Vec<usize>.new();
         let n = items.len();
+        var drawable = n;
         var line_start: usize = 0usize;
         var cur_w: f32 = 0.0f32;
         var last_break_idx: ?usize = null;
@@ -481,6 +545,7 @@ where
         while i < n {
             let it = items[i].*;
             if it.is_newline {
+                drawable -= 1usize;
                 line_starts.push(line_start);
                 line_ends.push(i);
                 i = i + 1usize;
@@ -535,15 +600,16 @@ where
             }
             i = i + 1usize;
         }
-        if line_start < n or line_starts.len() == 0usize {
+        if line_start < n or line_starts.len() == 0usize or (n > 0usize and items[n - 1usize].is_newline.*) {
             line_starts.push(line_start);
             line_ends.push(n);
         }
 
         -- Stage 6: BiDi visual run reordering per line + subpixel glyph rasterization
-        var glyphs = Vec<PositionedGlyph>.new();
-        var clusters = Vec<ClusterEntry>.new();
-        var lines = Vec<TextLineMetrics>.new();
+        var glyphs = Vec<PositionedGlyph>.with_capacity(drawable);
+        var clusters = Vec<ClusterEntry>.with_capacity(drawable);
+        var lines = Vec<TextLineMetrics>.with_capacity(line_starts.len());
+        var vis = Vec<usize>.new();
         var max_line_w: f32 = 0.0f32;
 
         for li in 0usize..line_starts.len() {
@@ -553,14 +619,14 @@ where
             let glyph_start = glyphs.len();
 
             -- Build visual order indices for this line (reversing odd BiDi runs & RTL base)
-            var vis = Vec<usize>.new();
+            vis.clear();
             if style.base_direction.is_rtl() {
                 var k = le;
                 while k > ls {
                     k = k - 1usize;
                     vis.push(k);
                 }
-            } else {
+            } else if reorder {
                 -- Partition into contiguous BiDi level runs; reverse odd-level (RTL) runs
                 var k = ls;
                 while k < le {
@@ -585,8 +651,9 @@ where
             }
 
             var pen_x: f32 = 0.0f32;
-            for vi in 0usize..vis.len() {
-                let item = items[vis[vi].*].*;
+            for vi in 0usize..(le - ls) {
+                let idx = if reorder { vis[vi].* } else { ls + vi }
+                let item = items[idx].*;
                 let device_x = pen_x * scale;
                 let sub_phase = quantize_subpixel_x(device_x);
                 let entry = atlas.get_or_rasterize(item.cp, glyph_px, sub_phase)!;
@@ -622,6 +689,8 @@ where
             lines
                 .push(
                     TextLineMetrics {
+                        byte_start: if ls < n { items[ls].byte_start.* } else { total.as(usize) },
+                        byte_end: if le < n { items[le].byte_start.* } else { total.as(usize) },
                         line_index: li.as(u32),
                         y: line_y,
                         baseline_y: line_y + baseline_offset,

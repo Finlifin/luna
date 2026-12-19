@@ -2,9 +2,12 @@ pub const PACKAGE = {
     namespace: "lang.flurry.demos",
     name: "silver_bench",
     version: "0.1.0",
+    license: "MPL-2.0",
+    authors: ["Finlifin"],
     entry: "src/main.fl",
     implicit_prelude: false,
     dependencies: {
+        demo_style: { namespace: "lang.flurry.demos", version: "^0.1.0", path: "../shared/style" },
         std: { namespace: "lang.flurry" },
         silver_text: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_text" },
         silver_draw: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../../../packages/silver_draw" },
