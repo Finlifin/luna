@@ -1,0 +1,5 @@
+pub fn main() -> i32 {
+    const n: Integer = meta.count_exprs<i32>();
+    const c = meta.last_expr('(42i32));
+    if n == 0 { ~<c> } else { 1i32 }
+}

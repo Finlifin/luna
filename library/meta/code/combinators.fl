@@ -1,7 +1,7 @@
 use List;
 use ast.span.SourceSpan;
 use bindings;
-use builtin.{Any, Integer, Symbol, Type, bool, void}
+use builtin.{Any, Integer, Symbol, Type, bool, usize, void}
 use code.types.{ArmCode, CodeContext, CodeErr, CodeWitness, ContextEntry, ExprCode, PatternCode}
 
 {- Forward any code or comptime witness while preserving its recovered evidence. -}
@@ -14,37 +14,62 @@ pub comptime fn select_any(flag: bool, when_true: Any, when_false: Any) -> Any {
     if flag { when_true } else { when_false }
 }
 
+typealias ClosedExpr<T: Type> = < |- T >;
+
 {- Forward a typed closed expression code witness. -}
-pub pure comptime fn keep_expr(code: < |- T >) -> < |- T > where T {
+pub pure comptime fn keep_expr(code: ClosedExpr<T>) -> ClosedExpr<T> where T {
     code
 }
 
 {- Select one of two closed expression code witnesses at comptime. -}
-pub pure comptime fn select_expr(flag: bool, when_true: < |- T >, when_false: < |- T >) -> < |- T > where T {
+pub pure comptime fn select_expr(flag: bool, when_true: ClosedExpr<T>, when_false: ClosedExpr<T>) -> ClosedExpr<T> where T {
     if flag { when_true } else { when_false }
 }
 
+pure comptime fn closed_pack(Pack: Type, Element: Type) -> bool {
+    let count? = builtin.compiler.tuple_len(Pack) else { return false; }
+    var i = 0usize;
+    while i < count {
+        let current? = builtin.compiler.tuple_elem(Pack, i) else { return false; }
+        if current != Element {
+            return false;
+        }
+        i += 1usize;
+    }
+    true
+}
+
 {- Return the first closed expression code element from a non-empty variadic sequence. -}
-pub pure comptime fn first_expr(head: < |- T >, ...tail: < |- T >) -> < |- T > where T {
+pub pure comptime fn first_expr(head: ClosedExpr<T>, ...tail: Pack) -> ClosedExpr<T>
+where
+    T,
+    Pack,
+    requires Type.predicates.is_tuple(Pack),
+    requires closed_pack(Pack, ClosedExpr<T>),
+{
     head
 }
 
 {- Return the final closed expression code element from a non-empty variadic sequence. -}
-pub pure comptime fn last_expr(head: < |- T >, ...tail: < |- T >) -> < |- T > where T {
-    var current: < |- T > = head;
+pub pure comptime fn last_expr(head: ClosedExpr<T>, ...tail: Pack) -> ClosedExpr<T>
+where
+    T,
+    Pack,
+    requires Type.predicates.is_tuple(Pack),
+    requires closed_pack(Pack, ClosedExpr<T>),
+{
+    var current = head;
     for elem in tail'tuple_enumerate {
-        current = elem;
+        if elem'type == ClosedExpr<T> {
+            current = elem;
+        }
     }
     current
 }
 
 {- Count the number of expression code witnesses supplied to a variadic code call. -}
-pub pure comptime fn count_exprs(...items: < |- T >) -> Integer where T {
-    var count: Integer = 0;
-    for _ in items'tuple_enumerate {
-        count += 1;
-    }
-    count
+pub pure comptime fn count_exprs(...items: List<ClosedExpr<T>>) -> Integer where T {
+    items.len()
 }
 
 {- Extract the result or subject type carried by a CMTT `CodeWitness`. -}
