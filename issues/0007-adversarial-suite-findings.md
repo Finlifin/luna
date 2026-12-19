@@ -1,5 +1,6 @@
 # Issue 0007: 独立对抗测试集（健壮性 / 完备性 / 鲁棒性 / 通用性）缺陷汇总
 
+- **Status**: Resolved — closed per triage #490 (completed/superseded legacy tracker; no open scope remains)
 - **日期**：2026-12-10
 - **被测基线**：`dev@e85d38ae`（独立 release 快照二进制 `/home/fin/luna/tmp/adversarial/bin/luna`，sha256 `3a0c92888e76e518`，sysroot 快照 `/home/fin/luna/tmp/adversarial/library`）
 - **独立测试集与工具链**：`/home/fin/luna/tmp/adversarial/`（`464` 个标准化自校验用例，`0` lint 错误，含 `256` 回归守卫 + `208` 已知缺陷 XFAIL）

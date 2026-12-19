@@ -1,7 +1,7 @@
 # Issue 0291: `comptime_vm` `PrimitiveConvert` (`.as(T)`) Rejects Valid Truncating/Sign-Converting Integer Casts and All Float/Bool/Char-to-Int Casts (Comptime-vs-Runtime Divergence)
 
 - **Severity**: Sev-1 (Pervasive comptime-vs-runtime semantic divergence: valid Flurry `.as(T)` casts that succeed cleanly at runtime fail with `E2503` during `const`/`comptime` evaluation)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `52709122`. Originally: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
 - **Affected Subsystem**:
   - `compiler/comptime_vm/src/val_ops.rs:1544-1561` (`eval_unary_conv_val` lumps `UnaryConvOp::PrimitiveConvert` with checked `TryIntegerConvert` / `ComptimeIntegerConvert`)
   - `compiler/comptime_vm/src/ops_kernel.rs:991-996` (`eval_unary_conv` delegates `PrimitiveConvert` to checked `to_machine_int`, which rejects out-of-range ints AND fails with `TypeMismatch` on `ValFloat32`/`ValFloat64`/`ValBool`/`ValChar`)

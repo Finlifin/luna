@@ -1,5 +1,7 @@
 # 0356 Stage-0 对 SourceMap 视图的 E7302 取决于缓存状态
 
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `8df016d2`
+
 在 dev 4e6436d5d，target/release/luna 0.1.0，从仓库根目录执行。
 以下复现与 compiler-neo 的词法实现无关。
 

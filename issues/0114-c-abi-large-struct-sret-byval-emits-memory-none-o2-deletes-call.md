@@ -1,7 +1,7 @@
 # Issue 0114: `^attrs.abi(.c)` Large Struct (>16B) `sret`/`byval` Functions Emit LLVM `memory(none)`, Causing `-O2` to Delete the Call and Return Uninitialized Stack Garbage (`O0=42 | O2=232`)
 
 - **Severity**: Sev-0 (Catastrophic O0-vs-O2 miscompilation & uninitialized stack read on EVERY pure/side-effect-free `^attrs.abi(.c)` function returning a >16-byte struct via `sret` or taking >16-byte structs via `byval`)
-- **Status**: Open on `dev@84a05d05` and verified open on `luna-s1-w34` (`sound/fixes@24530a89`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open on `dev@84a05d05` and verified open on `luna-s1-w34` (`sound/fixes@24530a89`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/llvm_emit.rs:3493-3498` (`attach_certified_fn_attrs` emits `LlvmMemoryAttr::from_memory_effect(b.memory_effect)` without accounting for hidden C ABI `sret` writes or `byval` reads!)
 

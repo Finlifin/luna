@@ -1,7 +1,7 @@
 # Issue 0338: BitVec Typed Pattern Segment `0b(x: T)` (`OwnedBitSegment::Typed`) Emits Unchecked `BitConvert` to Arbitrary Types — 100% Safe `*i32` / `str` `SIGSEGV`, `Linear` Forgery, and Invalid `char`
 
 - **Severity**: Sev-0 (3-line 100%-safe raw-bit transmutation into ANY arbitrary type `*i32`, `str`, `Linear Ticket`, or invalid Unicode surrogate `char` via `let 0b(p: *i32) = bv else { ... };`!)
-- **Status**: Open on `dev@c0029b89` (`luna-s1-perf2`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f9e2bf73`. Originally: Open on `dev@c0029b89` (`luna-s1-perf2`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/patterns.rs:2851-2901` (`OwnedBitSegment::Typed` falls into `_ => { pa_exact = false; bit_pos }` for ANY non-primitive type (`*i32`, `Linear`, `str`, structs, `dyn Trait`, etc.), consumes all remaining bits, and blindly emits `UnaryConvOp::BitConvert` to `seg_ty` in safe code — and also bit-converts arbitrary invalid 32-bit values directly into `char`!)
 

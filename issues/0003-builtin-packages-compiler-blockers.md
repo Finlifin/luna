@@ -1,5 +1,6 @@
 # 0003: Six Builtin Packages (`builtin`, `meta`, `build`, `attrs`, `std`, `verification`) Compiler Blockers
 
+- **Status**: Resolved — obsolete — tracker for retired pre-FCU compiler blockers, superseded by the FCU pipeline
 - **Purpose**: Track compiler gaps exposed by writing the six builtin packages in target-design Flurry (`AGENTS.md`), separating frontend/comptime work (Astra) from mid/low-level work (Neon).
 
 ## Track Split Summary

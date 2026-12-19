@@ -1,7 +1,7 @@
 # Issue 0138: Parameterized Non-Blanket Trait Specialization (`Wrap<T>` vs `Wrap<u64>`) Prematurely Reduces `assoc Out` During `luna check`, Crashing Monomorphization (Second-Order Bypass of `0120` Defect C)
 
 - **Severity**: **High (Generic Type-Checking Unsoundness & Post-Check Monomorphization Crash — Second-Order Bypass of `0120` Defect C)**
-- **Status**: `Open` on `sound/fixes@f43fa7a2` (`luna-s1-w6`, `--sysroot library-s1-w6`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` on `sound/fixes@f43fa7a2` (`luna-s1-w6`, `--sysroot library-s1-w6`)
 - **Affected Subsystem**:
   - `compiler/fcu_tyres/src/associated.rs` (`is_impl_overridable_for_subject` / `project_associated_inner`)
   - `compiler/fcu_elab/src/sigs.rs` (`normalize_associated_type_term`)

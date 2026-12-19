@@ -2,7 +2,7 @@
 
 - **Priority**: **P0 — Urgent / Prioritize for `astra`** (blocks full E2E runs and exhausts `/tmp` / tmpfs RAM-backed storage, consuming 13+ GB per run and triggering OOM / `ENOSPC` / `cargo-cache` RAM aborts)
 - **Severity**: High (Test Infrastructure & Disk/Memory Hygiene)
-- **Status**: Open on `dev@39b391dd`
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `52709122`. Originally: Open on `dev@39b391dd`
 - **Affected Subsystem**:
   - `compiler/luna/tests/*.rs` (75 integration test binaries using `std::env::temp_dir()`)
   - Specifically:

@@ -1,7 +1,7 @@
 # Issue 0351 · Contract predicates (`asserts`, `assumes`, `invariant`, `requires`, `ensures`) discard condition types without unifying against `bool`, silently accepting non-`bool` contracts and crashing LLVM verifier
 
 - **Severity**: Sev-1 (Type-checker false accept on contract predicates + LLVM pre-opt verifier ICE on `asserts`/`assumes` + silent non-bool `requires`/`ensures`)
-- **Status**: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `e8c9a978`. Originally: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:3478-3534` (`OwnedExprKind::Assumes`, `Asserts`, `Invariant`)
   - `compiler/fcu_elab/src/executor.rs:3425-3432, 3495-3505` (`OwnedClauseConstraintKind::Requires`, `Ensures`)

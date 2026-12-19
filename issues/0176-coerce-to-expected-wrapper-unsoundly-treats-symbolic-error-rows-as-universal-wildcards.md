@@ -1,7 +1,7 @@
 # Issue 0176: `coerce_to_expected_wrapper` unsoundly treats symbolic error-row parameters (`Rigid`/`Bound`/assoc) as universal wildcards, allowing arbitrary error-type forgery in `luna check` and comptime evaluation
 
 - **Severity**: **Sev-1** (definition-site type-system unsoundness: `luna check` accepts completely ill-typed generic functions coercing `![AErr] T` -> `![E] T`, `![A] T` -> `![B] T`, and `![E] T` -> `![BErr] T` with 0 errors; comptime evaluator executes the forged coercion and triggers runtime field-owner type confusion)
-- **Status**: Open (reproduced on `luna-s1-wave15`, `sound/fixes@3cfbb86c`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `luna-s1-wave15`, `sound/fixes@3cfbb86c`)
 - **Affected Subsystem**: `compiler/fcu_elab/src/exprs.rs:616-660` (`coerce_to_expected_wrapper`)
 
 ## Authoritative `docs/` Citations

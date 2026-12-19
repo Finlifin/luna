@@ -1,7 +1,7 @@
 # Issue 0093: `ListPatternView` Has Safe Unchecked `list_pattern_view_get_element` OOB/NULL `SIGSEGV` and Drops `rest_view` Reachability Causing 100%-Safe `[_, ...rest]` Heap UAF
 
 - **Severity**: Sev-0 (100%-Safe Arbitrary OOB/NULL Dereference + 100%-Safe `match [_, ...rest]` Heap Use-After-Free)
-- **Status**: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
 - **Affected Subsystem**:
   - **Part A (Safe unchecked `list_pattern_view_get_element`)**:
     - `library/std/collections/vec.fl:881-883` (`impl ListPatternView for Vec`)

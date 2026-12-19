@@ -1,7 +1,7 @@
 # Issue 0221: `digit_chunk_emit.rs` Pins Index Cursor to Concrete `0` (Silently Skipping `i == 4` / `i > 0` Breaks) and Omits Big-Endian `bswap`
 
 - **Severity**: Sev-0 (Silent miscompilation of decimal-parsing loops at **both `-O0` and `-O2`**; reversed digit accumulation on big-endian targets)
-- **Status**: Open on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f3f11dc9`, `7bbd8996`. Originally: Open on `dev@ba924ba9` (`luna-s1-wave18`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/digit_chunk_emit.rs`:
     - lines 1559–1570 (`analyze_digit_chunk_loop`: initializes `DigitCursorKind::Index` cursor `c` to concrete `DVal::Int { bits: 0 }` instead of a symbolic index value)

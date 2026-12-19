@@ -1,7 +1,7 @@
 # Issue 0063: `std.sync.marker` Grants `Send` and `Sync` to `Copy` + Safe-Mutable `Slice<T>` (Safe Data Race UB)
 
 - **Severity**: Critical (Concurrency Memory Safety — Unsynchronized Data Race in 100% Safe Flurry)
-- **Status**: Open (`dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (`dev@84a05d05`)
 - **Affected Subsystem**:
   - `library/std/sync/marker.fl` (L130-131: `impl Send for Slice<T> where T :- Sync {}`, `impl Sync for Slice<T> where T :- Sync {}`)
   - `library/builtin/mem/slice.fl` (L82: `impl Copy for Slice<T> where T {}`, L431 `ptr() -> *T`, L446 `get_ref() -> ?*T`, L743 `swap`, L811 `fill`, L841 `copy_from_slice`, L971 `sort_unstable`)

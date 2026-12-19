@@ -1,5 +1,6 @@
 # Issue 0046: `^attrs.layout.discrete_tag` Skips Overlap/Duplicate Checks on Comptime Encodings and Rejects `width`-Only Fixed-Bit Enums in `^attrs.packed.bit`
 
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
 - **Severity**: High (Silent Variant Encoding Collisions on Comptime Enum Values + False Rejection of Valid Fixed-Bit Enums in `packed.bit`)
 - **Category**: Enum Representation Validation (`nominals.rs`) / Comptime Evaluation / Bit-Packed Layout
 - **Baseline Binary**: `/home/fin/luna/tmp/formals/row-layout-consistency/temp/luna`

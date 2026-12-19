@@ -1,7 +1,7 @@
 # Issue 0304: Comptime Tier-1 JIT Executes 57-Bit Unsigned Arithmetic on `IntDomain::Usize` Regardless of Target Pointer Width, Silently Overflowing 32-Bit `usize` (`wasm32`)
 
 - **Severity**: Sev-0 (Default-on comptime JIT silently violates target `usize` range on 32-bit targets like `wasm32-unknown-unknown`, diverging from `LUNA_COMPTIME_JIT=off` and producing impossible `usize > u32::MAX` comptime values)
-- **Status**: Open on `luna-s1-upstream1` (`dev@6db02240`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f9e2bf73`. Originally: Open on `luna-s1-upstream1` (`dev@6db02240`)
 - **Affected Subsystem**:
   - `compiler/comptime_vm/src/jit/tier1.rs:167-173, 491-528` (`unsigned_small_tag` maps `IntDomain::Usize` to `IMM_USIZE_SMALL_TAG`, and `INT_ADD`/`INT_SUB`/`INT_MUL` perform 57-bit unsigned arithmetic without checking `target.pointer_bits == 64` or tainting `target_sensitive`)
   - `compiler/comptime_vm/src/jit/tier1.rs:162-164` (`is_signed_small_domain` similarly includes `IntDomain::Isize` without checking target pointer width)

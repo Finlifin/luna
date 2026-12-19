@@ -1,7 +1,7 @@
 # Issue 0103: Generic Type Parameters (`Rigid`/`Bound`) Treated as View-Free (`type_may_carry_view == false`), Allowing 2-Line Safe Higher-Order Closure Stack & Heap UAF (`with_inner`, `pass_through`, `call_thunk`, `Box.with_ref`, `Rc.with_ref`, `Arc.with_view`)
 
 - **Severity**: Sev-0 (100%-safe stack and heap use-after-free + O0-vs-O2 miscompilation divergence in core Flurry with zero `unsafe` and zero `std`, plus 100%-safe heap UAF in `std.mem.{Box, Rc, Arc}`)
-- **Status**: Open on `dev@84a05d05` / `luna-s1-w12` (`sound/fixes@5992ce01`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open on `dev@84a05d05` / `luna-s1-w12` (`sound/fixes@5992ce01`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:5407-5429` (`eval_call` indirect/closure return provenance gate)
   - `compiler/fcu_verify/src/memory_effects.rs:4299-4325` (`ExprView::EffectRequest` return provenance gate)

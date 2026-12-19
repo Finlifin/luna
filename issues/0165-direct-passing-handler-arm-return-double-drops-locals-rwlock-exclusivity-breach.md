@@ -1,7 +1,7 @@
 # Issue 0165: Non-Local `return` Inside Direct-Passing Effect Handler Arms Double-Drops All Arm Locals — 100% Safe `RwLock` Exclusivity Breach & Universal Double-Drop
 
 - **Severity**: **Sev-0 (Universal Double-Drop of Handler-Arm Locals & 100% Safe `RwLock` Mutual-Exclusion Breach)**
-- **Status**: Open (verified on `sound/fixes@77e1eeba` / `luna-s1-wave12` with `--sysroot library-s1-wave12`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `sound/fixes@77e1eeba` / `luna-s1-wave12` with `--sysroot library-s1-wave12`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/llvm_emit.rs`:
     - `IirInstView::Return` (`early_return_target` branch, `L5303–5362`, specifically `L5336–5349`)

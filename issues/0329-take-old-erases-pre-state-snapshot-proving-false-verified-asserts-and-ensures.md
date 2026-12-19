@@ -1,7 +1,7 @@
 # Issue 0329: `'old` (`OwnedExprKind::TakeOld`) Completely Erases Pre-State Snapshot and Scope Check — Falsely Proves Mutated `x == x'old` and Elides `asserts` in `verified fn`
 
 - **Severity**: Sev-0 (Complete verification soundness collapse — `verified fn` statically proves false post-mutation invariants `x == x'old` / `x'old == 999` and elides runtime `asserts`; `'old` also silently accepted in arbitrary runtime code)
-- **Status**: Open on `dev@c0029b89` (`luna-s1-perf2`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f9e2bf73`. Originally: Open on `dev@c0029b89` (`luna-s1-perf2`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:3580` (`OwnedExprKind::TakeOld(inner) => elaborate_expr(exec, elab, file, *inner, expected)`)
   - `compiler/fcu_verify/src/flow_behavior.rs` (receives plain current-state local read instead of an entry-state snapshot expression, so `arith_prover` proves `x == x` tautologically after `x` is mutated!)

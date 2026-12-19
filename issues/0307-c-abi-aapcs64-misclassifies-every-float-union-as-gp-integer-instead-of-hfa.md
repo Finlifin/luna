@@ -1,7 +1,7 @@
 # Issue 0307: AArch64 AAPCS64 C ABI Misclassifies Every Floating-Point `union` as GP Integer (`i32`/`i64` in `w0`/`x0`) Instead of HFA (`[N x float/double]` in `s0`/`d0`) — Silent ARM64 FFI Corruption
 
 - **Severity**: Sev-0 (Silent ARM64/AAPCS64 C FFI ABI mismatch: Flurry passes and returns all C-compatible floating-point `union`s in general-purpose registers `w0`/`x0` while C/Clang passes and returns them in SIMD/FP registers `s0`/`d0`/`s0, s1`)
-- **Status**: Open on `luna-s1-upstream1` (`dev@6db02240`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `a68d3be2`. Originally: Open on `luna-s1-upstream1` (`dev@6db02240`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/c_abi.rs:441-464` (`detect_aapcs64_hfa` assumes strictly non-overlapping struct leaves: `total_size == leaves.len() * elem_size` and `leaf.offset == idx * elem_size`)
   - `compiler/fcu_iir/src/c_abi.rs:694-726` (`classify_c_abi_type` for `DeclKind::Union` flattens all overlapping variants at offset `0` into a single `leaves` vec and delegates directly to `classify_leaves_aggregate` -> `detect_aapcs64_hfa`, which rejects every multi-variant float union)

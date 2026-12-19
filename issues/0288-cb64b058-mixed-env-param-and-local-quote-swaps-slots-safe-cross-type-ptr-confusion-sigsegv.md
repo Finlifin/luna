@@ -1,7 +1,7 @@
 # Issue 0288: `runtime_env_for_type_inputs` (`cb64b058`) Misaligns Mixed `ENV_PARAM` + Local `quote` Arguments — Safe Cross-Type Pointer Type Confusion `SIGSEGV`
 
 - **Severity**: Sev-0 (100%-safe cross-type pointer type confusion `SIGSEGV` at both `-O0` and `-O2`, plus silent runtime-dependent argument swap; regression/edge-case in `cb64b058`)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `52709122`. Originally: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:19007-19044` (`runtime_env_for_type_inputs` introduced in `cb64b058`)
 

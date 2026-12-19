@@ -1,7 +1,7 @@
 # Issue 0345 · `elaborate_error_handle_expr` (`expr! { ... }` / `after => ...`) never unifies catch-arm body types against `result_ty`, enabling 100%-safe universal enum transmute `SIGSEGV`, `Linear` forgery, and LLVM PHI ICEs
 
 - **Severity**: Sev-0 (100%-safe universal type confusion / `SIGSEGV` at both `-O0` and `-O2`, 100%-safe `Linear` resource forgery, and LLVM pre-opt verifier ICEs)
-- **Status**: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `e8c9a978`. Originally: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73`)
 - **Affected Subsystem**: `compiler/fcu_elab/src/exprs.rs:8765-8771, 8980-9049, 9263-9271` (`elaborate_error_handle_expr`)
 - **Authoritative Spec**:
   - `docs/algebraic-effect-and-delimited-continuation/error-handling.md`: error handler (`expr! { ... }` / `before` / `after`) catch arms that recover from an error must produce values whose type matches the success result type `T` (or a new error in the output error row).

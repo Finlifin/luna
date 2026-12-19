@@ -1,5 +1,6 @@
 # Issue 0047: Valid `match` Destructuring of `?Linear`, `!E Linear`, and `enum` Holding `Linear` Falsely Rejected with `E7409`
 
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
 - **Severity**: High (False Rejection Blocking All `match` Consumption of `?Linear`, `!E Linear`, and `enum { some(Linear), none }`)
 - **Category**: Resource Verification (`affine_cleanup`) / Linear Type Pattern Matching
 - **Tested Binary**: `/home/fin/luna/tmp/formals/deep-audit/luna-wave1` (Post-Wave-1 `dev`)

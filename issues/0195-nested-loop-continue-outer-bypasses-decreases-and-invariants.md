@@ -1,7 +1,7 @@
 # Issue 0195: Inner-Loop Probe Short-Circuit Drops Labeled `continue outer` Back-Edges, Falsely Certifying `willreturn`/`P5`, Loop Invariants, and `verified fn` Postconditions
 
 - **Severity**: Sev-0 (Unsound formal verification, silent `-O0` vs `-O2` miscompilation deleting infinite loops as UB, and runtime division-by-zero crash inside a statically `verified fn`)
-- **Status**: `Open` (reproduced on `luna-s1-wave17` / `sound/fixes@caae69a5`, still present in `sound/fixes@1450dae1` and `dev@5d7e15bf`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `6c5555a0`. Originally: `Open` (reproduced on `luna-s1-wave17` / `sound/fixes@caae69a5`, still present in `sound/fixes@1450dae1` and `dev@5d7e15bf`)
 - **Affected Subsystem**: `compiler/fcu_verify/src/flow_behavior.rs` (`verify_loop` at lines 1784–1810, `probe_loop_back_edges` at lines 1697–1734, Houdini invariant & `decreases` verification at lines 1830–2000)
 
 ## Authoritative `docs/` Citations

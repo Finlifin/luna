@@ -1,7 +1,7 @@
 # Issue 0062: Struct Field Package-Private Visibility Unenforced Across Packages (Safe `Vec`/`Box` Memory Corruption & Sealed IIR Bypass) + Inline `mod` `private` Field Bypass
 
 - **Severity**: Critical (Complete Memory Safety & Encapsulation Break — Arbitrary Memory Read/Write/Free in 4 Lines of Safe Flurry; Complete Bypass of `std` Invariants and `meta.compilation.IIR` Sealing)
-- **Status**: Open (`dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (`dev@84a05d05`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs` (`check_struct_field_visibility` L19504-19540)
   - `compiler/fcu_elab/src/ingest.rs` (inline `mod` item `ModuleId` assignment L204, L481, L495)

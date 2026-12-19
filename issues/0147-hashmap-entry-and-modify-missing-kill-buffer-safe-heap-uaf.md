@@ -1,7 +1,7 @@
 # Issue 0147: `HashMap` `Entry.and_modify` Missing `outcomes kill(self.buffer())` — 100%-Safe Heap UAF (Second-Order Bypass of `0133`)
 
 - **Severity**: **Sev-0 (Critical Memory-Safety Soundness Bug — Safe Heap UAF)**
-- **Status**: `Open` on `sound/fixes@90d3e8f2` (`luna-s1-w7`, `--sysroot library-s1-w7`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` on `sound/fixes@90d3e8f2` (`luna-s1-w7`, `--sysroot library-s1-w7`)
 - **Affected Subsystem**:
   - `library/std/collections/hash_map.fl:1048–1056` (`Entry.and_modify(self, f: %c fn(*V) -> void) -> &self Self`)
 

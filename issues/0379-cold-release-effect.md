@@ -1,5 +1,7 @@
 # 0379 冷缓存 release 构建报告的连接效应随重试消失
 
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `2844f1d1`
+
 在 Linux x86-64 的 dev 90f22134c 上，从仓库根目录使用现有 Stage-0。
 不需要预先运行工作区检查或测试。以下两次调用之间不改源码或参数。
 

@@ -1,7 +1,7 @@
 # Issue 0094: Match Decision DAG Serves Stale `view_caches` Across Mutating Guards (`SIGSEGV` / O0-vs-O2 Miscompilation / Tag Confusion) & `NoReturn` Variant PHI LLVM ICE
 
 - **Severity**: Sev-0 (100%-Safe `SIGSEGV`, O0-vs-O2 Miscompilation, Tag/Payload Confusion, Heap UAF + LLVM Verifier ICE)
-- **Status**: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/match_dag_emit.rs:126-150, 217-243, 1327-1380, 1722-2090` (`view_caches` allocated once per match, never invalidated on `GuardCheck::on_fail`, and `Switch` commits before `GuardCheck`)
   - `compiler/fcu_elab/src/patterns.rs:4967-4975` (`ListObservationMode::StableProtocol` / `StableVariantPatternView` DAG compilation with arbitrary side-effecting guards)

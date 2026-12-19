@@ -1,7 +1,7 @@
 # Issue 0086: Public / Cross-Boundary Mutual Recursion Bypasses SCC Termination & Stack-Bound Verification — Non-Terminating `^attrs.purity.p5` `verified fn` Crashes at O0 (`SIGSEGV`) and Is Deleted at O2 (`rc=42`)
 
 - **Severity**: Critical (Soundness Violation in Formal Termination Verification, P5 Purity, Stack Bounds & O0-vs-O2 Miscompilation)
-- **Status**: Open (verified on `sound/fixes@5992ce01` / `luna-s1-w12`, second-order bypass of Issue 0058)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `sound/fixes@5992ce01` / `luna-s1-w12`, second-order bypass of Issue 0058)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/driver.rs` (`SingleFlightOracle::resolve_callee` `L604–619`, `is_in_cyclic_scc` `L653–655`)
   - `compiler/fcu_verify/src/scc.rs` (`PrivateScc` only discovers same-module `ContractBoundary::Private` cycles)

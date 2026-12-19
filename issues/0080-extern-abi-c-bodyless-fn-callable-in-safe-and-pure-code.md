@@ -1,7 +1,7 @@
 # Issue 0080: Bodyless External C ABI Declarations (`^attrs.abi(.c) fn ...;`) Are Treated as `Safe` (and Trusted `pure`) — Arbitrary C FFI Callable Without `unsafe`
 
 - **Severity**: Critical (Sev-0 Complete Safety & Purity Boundary Bypass)
-- **Status**: Open (verified on `dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `dev@84a05d05`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/sigs.rs` (`L1031–1059`: `safety_level` and `PureFunction` wrapping ignore whether the function is an external bodyless FFI declaration)
   - `compiler/fcu_elab/src/exprs.rs` (`L13242–13250`: call-site `unsafe` check relies only on `sig_data.safety_level` / `DeclFlags::IS_UNSAFE`)

@@ -1,7 +1,7 @@
 # Issue 0077: `memory_effects.rs` Evaluates Short-Circuit `And`/`Or` Sequentially — One Line (`false and do { return ... }`) Disables All Reachability, Stack-Escape (`E7306`), and UAF (`E7302`) Checks for the Rest of the Function
 
 - **Severity**: Critical (Sev-0 Complete Memory-Safety Verifier Bypass)
-- **Status**: Open (verified on `dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `dev@84a05d05`)
 - **Affected Subsystem**: `compiler/fcu_verify/src/memory_effects.rs` (`ExprView::And` / `ExprView::Or`, `L5028–5035`)
 - **Authoritative Spec Citations**:
   - `docs/resource-management/reachability.md` & `docs/resource-management/pointers.md` (local stack addresses must never escape their function; dangling pointers must never be dereferenced in safe code)

@@ -1,7 +1,7 @@
 # Issue 0091: Nominal `Copy`/`Linear`/`Drop` Predicate Lookups Ignore Type Arguments & `where` Bounds (`std.cmp.Reverse<Vec<i32>>` Safe Double-Drop & Heap UAF)
 
 - **Severity**: Sev-0 (Complete Safe-Code Bypass of Affine Ownership / Move Checking via Standard Library)
-- **Status**: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/provider.rs:899-912` (`default_is_copy_rec`)
   - `compiler/fcu_verify/src/provider.rs:972-981` (`default_is_linear_rec`)

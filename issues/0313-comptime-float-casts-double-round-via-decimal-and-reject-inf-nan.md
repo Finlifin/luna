@@ -1,7 +1,7 @@
 # Issue 0313: Comptime Float-to-Float Casts Route Through `format!("{f:?}") -> DecimalValue`, Causing IEEE-754 Double-Rounding Corruption and False Rejection of `Inf`/`NaN`
 
 - **Severity**: Sev-0 (Silent IEEE-754 comptime-vs-runtime divergence on basic finite casts like `(1.0f64 + 1.0f64 / 16777216.0f64).as(f32)` and `f32::MAX + 0.5 ULP` -> finite vs `+inf`, plus false comptime `E2503` rejection of every `Inf`/`NaN` float cast)
-- **Status**: Open on `luna-s1-upstream1` (`dev@6db02240`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f9e2bf73`. Originally: Open on `luna-s1-upstream1` (`dev@6db02240`)
 - **Affected Subsystem**:
   - `compiler/comptime_vm/src/ops_kernel.rs:1002-1021` (`eval_unary_conv` for `PrimitiveConvert` to `F16`/`Bf16`/`F32`/`F64` unconditionally converts through `to_decimal_for_conv`)
   - `compiler/comptime_vm/src/ops_kernel.rs:1101-1134` (`to_decimal_for_conv` rejects `!f.is_finite()` with `VmError::IntegerOverflow` and converts finite `f32`/`f64` via `format!("{f:?}")` -> `DecimalValue::parse_literal`)

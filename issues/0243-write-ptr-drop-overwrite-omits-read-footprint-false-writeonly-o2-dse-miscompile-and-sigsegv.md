@@ -1,7 +1,7 @@
 # Issue 0243 · `ExprView::WritePtr` on `Drop`-owning pointees omits `FootprintKind::Read` -> false LLVM `ptr writeonly` -> live `-O2` DSE miscompilation (`O0=42 | O2=0`) and 100%-safe `SIGSEGV` (`O0=50 | O2=139`)
 
 - **Severity**: **Sev-0** (100%-safe silent `-O2` miscompilation, dead-store elimination of live object fields, and live `-O2` `SIGSEGV` on uninitialized stack pointers; affects plain `Drop` structs, struct fields, `Drop` enums, and `std.collections.Vec<T>`)
-- **Status**: `Open` (reproduced on `luna-s1-wave18` / `dev@ba924ba9` with `--sysroot library-s1-wave18`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `84964898`. Originally: `Open` (reproduced on `luna-s1-wave18` / `dev@ba924ba9` with `--sysroot library-s1-wave18`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:4345-4456` (`ExprView::WritePtr`)
   - `compiler/fcu_iir/src/llvm_emit.rs` (LLVM parameter attribute emission deriving `ptr writeonly` from `param_written && !param_read`)

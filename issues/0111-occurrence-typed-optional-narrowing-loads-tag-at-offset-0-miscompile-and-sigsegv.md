@@ -1,7 +1,7 @@
 # Issue 0111: Occurrence-Typed `?T` Narrowing (`if x != null`) Loads Tag Byte at Offset 0 Instead of Unwrapping Payload — Silent Miscompilation (`42 + 1 == 2`) and Guaranteed `SIGSEGV (-11)` on Valid `?*T`
 
 - **Severity**: Sev-0 (Catastrophic codegen miscompilation & uninitialized-padding read / `SIGSEGV (-11)` on completely valid, idiomatic 100%-safe occurrence-typed Flurry code at both `-O0` and `-O2`)
-- **Status**: Open on `dev@84a05d05` and verified open on `luna-s1-w34` (`sound/fixes@24530a89`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open on `dev@84a05d05` and verified open on `luna-s1-w34` (`sound/fixes@24530a89`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/lower.rs:3743-3762` (`ExprView::Local(l)` lowers `IirOp::Local` using the occurrence-narrowed `ty` instead of checking `body.locals[l].ty` and emitting `OptionalUnwrap` / payload extraction!)
   - `compiler/fcu_elab/src/exprs.rs` / `unit_elab.rs:664-680` (occurrence-typing emits `ExprView::Local(l)` with narrowed expression type `T` while `body.locals[l].ty` remains `?T`)

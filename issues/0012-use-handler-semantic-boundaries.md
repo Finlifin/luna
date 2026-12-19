@@ -1,5 +1,6 @@
 # Issue 0012: `.use(handler)` 全维度语义边界测试与缺陷报告
 
+- **Status**: Resolved — closed per triage #490 (completed/superseded legacy tracker; no open scope remains)
 - **日期**：2026-12-13
 - **被测基线**：`dev@8ed04491-dirty`（`tmp/adversarial/bin/luna` + `tmp/adversarial/library`）
 - **权威语义依据**：

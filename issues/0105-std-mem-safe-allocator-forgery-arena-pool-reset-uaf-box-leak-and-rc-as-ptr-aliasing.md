@@ -1,7 +1,7 @@
 # Issue 0105: `std.mem` Safe Allocator Forgery (`ScratchAllocator`/`FixedBufferAllocator`/`RawBlock`/`Allocator`), Safe Bulk-Reset UAF (`ArenaAllocator`/`PoolAllocator`), `Box.leak` Local-Allocator UAF, and `Rc.as_ptr` Safe Mutable Aliasing UAF
 
 - **Severity**: Sev-0 (100%-safe arbitrary address `SIGSEGV`, arbitrary heap memory overwrite / type confusion, bulk-reset heap UAF, local-allocator leak UAF, and single-threaded `Rc` mutable aliasing UAF)
-- **Status**: Open on `dev@84a05d05` / `luna-s1-w12` (`sound/fixes@5992ce01`)
+- **Status**: Partial — allocator contract and bulk-reset gates landed (`782ce37a`: `unsafe trait Allocator`, `unsafe` reset/rewind, `Box.leak`/`into_raw` `&alloc *T`; `Rc`/`Arc` aliasing via `fc32081f`); remaining: DR-0012 B1 HO-DOSL `outcomes kill(self.alloc_state_view())` wiring to replace the interim `unsafe fn` reset gates. Originally: Open on `dev@84a05d05` / `luna-s1-w12` (`sound/fixes@5992ce01`)
 - **Affected Subsystem**:
   - `library/std/mem/scratch.fl:25, 37, 61, 67, 102` (`ScratchAllocator.{from_raw_parts, from_raw_block, rewind, reset, alloc_bytes}`)
   - `library/std/mem/arena.fl:65, 107, 114, 455, 502, 574` (`FixedBufferAllocator.{from_raw_block, rewind, reset}`, `ArenaAllocator.{rewind, reset_retain, reset}`)

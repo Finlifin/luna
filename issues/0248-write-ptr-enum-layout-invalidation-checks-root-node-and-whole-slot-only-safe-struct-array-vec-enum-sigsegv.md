@@ -1,7 +1,7 @@
 # Issue 0248 · `ExprView::WritePtr` enum layout invalidation checks only root container `n.is_enum && field == WHOLE_SLOT`, bypassing `E7303`/`E7403` for enums inside structs, `Array`, and `Vec` -> 100%-safe enum type-confusion `SIGSEGV` (`O0=139 | O2=139`)
 
 - **Severity**: **Sev-0** (100%-safe enum variant type confusion & arbitrary pointer forgery `SIGSEGV` across structs, `Array`, `Vec`, and structs transitively containing enums — zero `unsafe`)
-- **Status**: `Open` (reproduced on `luna-s1-wave18` / `dev@ba924ba9` with `--sysroot library-s1-wave18`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `b965adfe`. Originally: `Open` (reproduced on `luna-s1-wave18` / `dev@ba924ba9` with `--sysroot library-s1-wave18`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:4379-4426` (`ExprView::WritePtr` enum layout invalidation)
 

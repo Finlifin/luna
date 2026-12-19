@@ -1,7 +1,7 @@
 # Issue 0070: `std.sync` Locks (`Mutex`, `RwLock`, `OnceLock`, `LazyLock`) Permit Safe Use-After-Unlock, Lockless Mutation, Heap UAF, and `!Send` Closure Escape
 
 - **Severity**: Critical
-- **Status**: Open (verified on `dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `dev@84a05d05`)
 - **Affected Subsystem**: `library/std/sync/locks.fl`
   - `Mutex.get_mut` (`L121–123`), `Mutex.unlock_raw` (`L125–129`), `MutexGuard.as_ptr` (`L137–140`)
   - `RwLock.get_mut` (`L311–313`), `RwLockReadGuard.as_ptr` (`L321–324`), `RwLockWriteGuard.as_ptr` (`L346–349`)

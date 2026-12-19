@@ -1,7 +1,7 @@
 # Issue 0087: `async effect` Handler Arms Wrapped in `ExprView::Closure` Hide Buffer Kills & Concurrent Write Conflicts — Safe `Vec`/`Slice` Heap UAF and Concurrent `Vec`/`Rc` Data Races
 
 - **Severity**: Critical (Sev-0 Heap UAF & Concurrent Data Race)
-- **Status**: Open (verified on `sound/fixes@5992ce01` / `luna-s1-w12`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `sound/fixes@5992ce01` / `luna-s1-w12`)
 - **Affected Subsystem**: `compiler/fcu_verify/src/memory_effects.rs` (`ExprView::EffectHandle` `L4366–4609`, `ExprView::Closure` `L4900–5002`)
 - **Authoritative Spec Citations**:
   - `docs/algebraic-effect-and-delimited-continuation/async-algebraic-effect.md` (`L45`: "handler 的捕获可能被多个子工作访问。共享、复制、所有权转交或串行执行必须满足实际对象契约；不能因为它们来自同一个 handler，就复制 `Once` 资源或允许冲突写入。")

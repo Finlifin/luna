@@ -1,7 +1,7 @@
 # Issue 0054: `^attrs.mem.volatile` / `^attrs.volatile` 未发射 LLVM `volatile` 访存且未降级纯度，导致 O2 删除/合并 MMIO 读写
 
 - **严重度**: High（MMIO / 硬件寄存器易失访存静默错码：O2 删除连续写、合并连续读、错误附着 `nosync`/`memory(none)`/`memory(read)`；且未拦截与 `packed` 混用）
-- **状态**: Open（在 Wave 2 基线 `dev@3f3dca1e` 上稳定复现）
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `885c261d`, `b82b1467`. Originally: Open（在 Wave 2 基线 `dev@3f3dca1e` 上稳定复现）
 - **影响子系统**:
   - `compiler/fcu_elab/src/ingest.rs`（第 271–305 行：忽略字段级 `volatile` 属性）
   - `compiler/fcu_verify/src/memory_effects.rs`（第 2797–2808 行：仅检查 `StaticAddress` 且未降级 `PurityTier::P0` / `MemoryEffect::Unknown`）

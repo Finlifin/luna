@@ -1,7 +1,7 @@
 # Issue 0056: 间接调用路径（闭包 `|x: Any| -> Any` 与函数指针 `fn(Any) -> Any`）绕过 Issue `0039` 修复，构成安全区通用 `transmute`、`Drop` 跳过与 `Linear` 擦除
 
 - **严重度**: Critical（安全区内任意类型 `transmute<A, B>` 伪造指针 SIGSEGV、跳过 `Drop`、擦除 `Linear` 责任）
-- **状态**: Open（在 Wave 3 基线 `dev@a33f4340` 上稳定复现；该基线已合入 Issue `0039` 修复）
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open（在 Wave 3 基线 `dev@a33f4340` 上稳定复现；该基线已合入 Issue `0039` 修复）
 - **影响子系统**: `compiler/fcu_elab/src/exprs.rs`（`elaborate_call_expr` 间接调用路径 第 12085–12137 行；以及运行时闭包/函数指针类型允许 `Any` 参数/返回值）
 - **关联议题**: [0039-any-gradual-transmute-and-bitvec-stack-overflow.md](0039-any-gradual-transmute-and-bitvec-stack-overflow.md)
 

@@ -1,7 +1,7 @@
 # Issue 0055: CMTT 引用 `break` 触发编译器 ICE Panic、隐式 `quote fn` 绕过单洞规则、且代码值可逃逸至运行时 `let` / `Any`
 
 - **严重度**: High（编译器 ICE 崩溃；违反 CMTT 单洞与两阶段隔离核心不变量）
-- **状态**: Open（在 Wave 2 基线 `dev@3f3dca1e` 上稳定复现）
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open（在 Wave 2 基线 `dev@3f3dca1e` 上稳定复现）
 - **影响子系统**:
   - `compiler/body_ir/src/builder.rs`（第 2379 行 `map_local` 越界 panic）
   - `compiler/parse/src/cmtt.rs`（第 304–316 行：单洞计数仅存在于词法/语法阶段）

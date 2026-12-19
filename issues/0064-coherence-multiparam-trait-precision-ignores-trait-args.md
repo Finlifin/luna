@@ -1,7 +1,7 @@
 # Issue 0064: `fcu_tyres` Multi-Parameter Trait Coherence & Precision Ignores `trait_args` (Both False Reject of Valid Specialization and False Accept of Overlap)
 
 - **Severity**: High (Trait Coherence Soundness Violation — Accepts Equal-Precision Overlapping Impls AND Rejects Valid Multi-Parameter Specializations)
-- **Status**: Open (`dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (`dev@84a05d05`)
 - **Affected Subsystem**:
   - `compiler/fcu_tyres/src/coherence.rs` (`check_bucket_coherence` L587-593, L618-624, L705-760)
   - `compiler/fcu_tyres/src/impl_select.rs` (candidate structural precision ranking for multi-parameter traits)

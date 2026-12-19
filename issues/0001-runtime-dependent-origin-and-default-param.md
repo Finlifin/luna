@@ -2,7 +2,7 @@
 
 - **Owner**: Codex (Astra) — `compiler/elaboration/`, `compiler/nir/`, `compiler/comptime_*`
 - **Reporter**: Neon
-- **Status**: Open (carried over from Phase 2A triage; intentionally left for Astra after Phase 2A Commit 1)
+- **Status**: Resolved — obsolete — targets retired pre-FCU crates (`compiler/elaboration`, `compiler/nir`); superseded by the FCU pipeline. Originally: Open (carried over from Phase 2A triage; intentionally left for Astra after Phase 2A Commit 1)
 
 ## Context
 

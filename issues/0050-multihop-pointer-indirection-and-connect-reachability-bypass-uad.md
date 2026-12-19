@@ -1,7 +1,7 @@
 # Issue 0050: 多跳指针间接访问（`>= 2` 跳解引用）与 `Connect` 传播截断在安全区内绕过 `E7302`/`E7306`，导致 Use-After-Drop 与跨函数栈 Use-After-Return
 
 - **严重度**: Critical（安全区内任意 Use-After-Drop / 跨函数栈 Use-After-Return）
-- **状态**: Open（在 Wave 2 基线 `dev@3f3dca1e` 上稳定复现；该基线已合入 Issue `0022` 修复）
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open（在 Wave 2 基线 `dev@3f3dca1e` 上稳定复现；该基线已合入 Issue `0022` 修复）
 - **影响子系统**: `compiler/fcu_verify/src/memory_effects.rs`（`ExprView::ReadPtr` 依赖追踪、`eval_call` 中 `FootprintKind::Connect` 重定位）
 - **关联议题**: [0022-call-site-connect-effect-bypass-uad.md](0022-call-site-connect-effect-bypass-uad.md)（1 跳 / 2 跳已封堵，本问题为多跳间接层面的系统性绕过）
 

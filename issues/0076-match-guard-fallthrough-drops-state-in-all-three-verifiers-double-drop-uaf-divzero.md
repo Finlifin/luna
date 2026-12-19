@@ -1,7 +1,7 @@
 # Issue 0076: `ExprView::Match` Ignores Match-Guard Fallthrough State Across All Three `fcu_verify` Passes — 100% Safe Double-Drop, Heap UAF, `Linear` Double-Consumption, and `verified fn` Div-by-Zero
 
 - **Severity**: Critical (Sev-0 Memory Safety, Linearity Violation & Formal Verification Unsoundness)
-- **Status**: Open (verified on `dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `dev@84a05d05`)
 - **Affected Subsystem**: `compiler/fcu_verify/src/`
   - `affine_cleanup.rs` (`ExprView::Match`, `L1290–1350`)
   - `memory_effects.rs` (`ExprView::Match`, `L2955–3007`)

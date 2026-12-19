@@ -1,7 +1,7 @@
 # Issue 0164: Early Exits (`return`, `break`, `continue`, `!`) Inside `match` Arm Bodies or Guards Skip Dropping Rvalue Scrutinees and Wildcard Fields — Permanent `Mutex` Deadlock & Heap Leak
 
 - **Severity**: **Sev-0 (Universal Resource Leak, Heap Memory Leak, and Permanent `Mutex` Deadlock in 100% Safe Idiomatic Flurry)**
-- **Status**: Open (verified on `sound/fixes@77e1eeba` / `luna-s1-wave12` with `--sysroot library-s1-wave12`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `sound/fixes@77e1eeba` / `luna-s1-wave12` with `--sysroot library-s1-wave12`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/llvm_emit.rs`:
     - `IirInstView::Return` (`L5363–5405`)

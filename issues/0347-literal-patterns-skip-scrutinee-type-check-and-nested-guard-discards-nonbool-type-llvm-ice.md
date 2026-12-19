@@ -1,7 +1,7 @@
 # Issue 0347 · Literal patterns (`OwnedPatternKind::Const`) skip scrutinee type checks in `let ... else` and nested `OwnedPatternKind::Guard` discards non-`bool` guard types, causing wrong matches and LLVM verifier ICEs
 
 - **Severity**: Sev-1 (Type soundness violation in pattern matching: `bool` literal matches `i32`, integer literal compares against raw `*i32` pointer in safe code, and `str` literal / non-`bool` nested guard pass `luna check` and crash LLVM's pre-opt verifier)
-- **Status**: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `e8c9a978`. Originally: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/patterns.rs:746-974` (`OwnedPatternKind::Const` literal arms: `Bool`, `Char`, `Integer`, `Float`, `String`)
   - `compiler/fcu_elab/src/patterns.rs:3103-3116` (`OwnedPatternKind::Guard`)

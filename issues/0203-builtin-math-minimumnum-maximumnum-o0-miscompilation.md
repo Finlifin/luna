@@ -1,7 +1,7 @@
 # Issue 0203: `builtin.math.minimumnum` / `maximumnum` Miscompile at `-O0` (Returning Wrong Operand Across `f64`/`f32`/`f16`/`bf16`)
 
 - **Severity**: Sev-0 (Silent `-O0` vs `-O2` miscompilation in core `builtin.math` intrinsics)
-- **Status**: Open on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `1039d44e`. Originally: Open on `dev@ba924ba9` (`luna-s1-wave18`)
 - **Affected Subsystem**:
   - `compiler/luna/src/host/llvm_capi_builder.rs:6505-6512` (direct emission of `@llvm.minimumnum.*` / `@llvm.maximumnum.*`)
   - `library/builtin/numeric/math_intrinsics.fl:442-468` (`minimumnum`, `maximumnum`)

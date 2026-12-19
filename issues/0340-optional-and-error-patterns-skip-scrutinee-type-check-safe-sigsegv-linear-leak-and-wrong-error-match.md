@@ -1,7 +1,7 @@
 # Issue 0340 · `OptionSome` (`v?`), `OptionNull` (`null`), `ErrorOk` (`v!`), and `ErrorErr` (`error ...`) patterns skip scrutinee type & error-row membership checks, causing 100%-safe `SIGSEGV`, silent `Linear` leak, skipped `Drop`, LLVM verifier ICEs, and wrong-error-type matching
 
 - **Severity**: Sev-0 (100%-safe memory corruption / `SIGSEGV` at `-O0` & UB at `-O2`, silent `Linear` resource leak, silent `Drop` skip, wrong error-row arm matching, and LLVM pre-opt verifier ICEs)
-- **Status**: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73` and `luna-s1-perf2` / `dev@c0029b89`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `e8c9a978`. Originally: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73` and `luna-s1-perf2` / `dev@c0029b89`)
 - **Affected Subsystem**: `compiler/fcu_elab/src/patterns.rs:480-706` (`OwnedPatternKind::OptionNull`, `OptionSome`, `ErrorOk`, `ErrorErr`)
 - **Authoritative Spec**:
   - `docs/control-flow/pattern-matching/index.md` §Intro (L7): "`pat?` 对偶于 option 的消除/传播，`pat!` 对偶于错误成功值一侧，`error pat` 对偶于 `error expr` 构造。"

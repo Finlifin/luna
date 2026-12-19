@@ -1,7 +1,7 @@
 # Issue 0068: `^attrs.effects.direct_passing` Second-Order Resource Bypass — Loop `break`/`continue` Bypasses `Linear`, Early Return Leaks `Drop`, and Multi-Arm Diverging Handler Triggers LLVM Verifier ICE
 
 - **Severity**: Critical (Resource Soundness — `Linear` Obligation Bypass via `break`/`continue`, `Drop` Resource Leak on Early Exit, and LLVM Verifier ICE)
-- **Status**: Open (`dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (`dev@84a05d05`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/affine_cleanup.rs` (`ExprView::Break` / `ExprView::Continue` missing `active_linear_dp_ops` check; `ExprView::EffectHandle` L2368-2474)
   - `compiler/fcu_iir/src/lower.rs` & `compiler/fcu_iir/src/llvm_emit.rs` (cleanup of eagerly-evaluated `DirectPassing` slots on early return/break/error propagation and diverging multi-arm handlers)

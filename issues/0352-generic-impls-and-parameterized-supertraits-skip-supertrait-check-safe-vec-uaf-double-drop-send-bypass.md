@@ -1,7 +1,7 @@
 # Issue 0352: Generic `impl`s and Parameterized Supertraits Completely Skip Supertrait Verification — 100%-Safe `Vec` Heap Use-After-Free, Double-Drop, `Send` Bypass, and LLVM Codegen ICE
 
 - **Severity**: **Sev-0** (100%-safe heap use-after-free & double-drop, `Send`/`Sync` concurrency soundness bypass, and LLVM codegen crash via `missing linked callee 0`)
-- **Status**: `Open` on `luna-s1-astra4` (`dev@f9e2bf73`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `a68d3be2`. Originally: `Open` on `luna-s1-astra4` (`dev@f9e2bf73`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/pipeline.rs:588-670` (`validate_impl_coherence_and_conformance` step 2: `is_concrete_subj` gates out every generic `impl`, and `super_args_closed` skips every parameterized supertrait before substituting `effective_trait_args`)
 

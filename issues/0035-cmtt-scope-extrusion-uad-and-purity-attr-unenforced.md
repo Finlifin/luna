@@ -1,6 +1,8 @@
 # Issue 0035 · CMTT 代码引用跨作用域逃逸导致安全代码 Use-After-Drop，且 `^attrs.purity.{p4,p5}` 纯度约束未接通验证
 
-**待修复 · 严重度：Critical（Safe Soundness / CMTT Scope Extrusion UAD & Unenforced Purity Attributes）。** 审计 CMTT 阶段边界与运行时纯度金字塔发现两项直接违背正式规范的缺陷：
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
+
+**已修复（原报告标注：待修复）· 严重度：Critical（Safe Soundness / CMTT Scope Extrusion UAD & Unenforced Purity Attributes）。** 审计 CMTT 阶段边界与运行时纯度金字塔发现两项直接违背正式规范的缺陷：
 1. **CMTT `'(local.v)` 跨 `do` 块逃逸导致确定性 Use-After-Drop（S35-A，Critical）**：在 `do { let local = Boxed { v: 7 }; '(local.v) }` 中构造引用局部变量 `local` 的代码值并逃逸到 `do` 块之外，随后在 `local` 已被析构之后执行 `~<escaped>`，`check` 零报错通过，O0 与 O2 均读出已析构对象的写入值 **99**。
 2. **`^attrs.purity.{p4,p5}` 官方纯度属性完全未执行检查（S35-B，High）**：按[运行时纯度](../docs/resource-management/runtime-purity.md#正式定义)与[官方属性键集中规范](../docs/comptime/official-attribute-keys.md#L34)，`^attrs.purity.p4` 禁止外部指针写入、`^attrs.purity.p5` 要求有界终止且无 trap / 无 volatile 访问。实测 `^attrs.purity.p4` 放行 `p.* = 1i32`，`^attrs.purity.p5` 放行 `while true {}`、无界递归 `rec(n + 1)`、可能除零的 `a / b` 及 `^attrs.volatile` 字段读取。
 

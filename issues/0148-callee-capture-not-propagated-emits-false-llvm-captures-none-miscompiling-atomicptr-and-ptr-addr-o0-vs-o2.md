@@ -1,7 +1,7 @@
 # Issue 0148: Callee Pointer Capture Not Propagated (`!NOCAPTURE` Dropped Across Calls) — Emits False LLVM `captures(none)` & `noalias`, Silently Miscompiling `std.sync.atomics.AtomicPtr` and `builtin.mem.ptr_addr` at `-O2` (`O0=42 | O2=10`)
 
 - **Severity**: **Sev-0** (Silent `-O0` vs `-O2` miscompilation affecting real `std.sync.atomics.AtomicPtr` and any caller of `builtin.mem.ptr_addr` / `ptr_cast` / capturing callees)
-- **Status**: `Open` (reproduced on `sound/fixes@90d3e8f2` / `luna-s1-w7`, `--sysroot library-s1-w7`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` (reproduced on `sound/fixes@90d3e8f2` / `luna-s1-w7`, `--sysroot library-s1-w7`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:4874-4877, 5162-5164` (`is_ptr_escape` sets `param_captured` inside `ptr_addr`, but records no propagated capture/connect summary)
   - `compiler/fcu_verify/src/memory_effects.rs:7330-8025` (call-site handling of `CalleeOracle` summaries never checks `!callee.param_contracts[k].ptr_attrs.contains(PointerParamAttrs::NOCAPTURE)` to propagate `self.param_captured[caller_src] = true`)

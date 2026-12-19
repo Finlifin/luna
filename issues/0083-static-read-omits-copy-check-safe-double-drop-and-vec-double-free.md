@@ -1,7 +1,7 @@
 # Issue 0083: Reading a `static` Variable Omits the `Copy` Pointee Check (`E2225`) — 100% Safe Double-`Drop` and `Vec` Heap UAF + Double-Free
 
 - **Severity**: Critical (Sev-0 Memory Safety & Double-Free)
-- **Status**: Open (verified on `dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `dev@84a05d05`)
 - **Affected Subsystem**: `compiler/fcu_elab/src/exprs.rs` (`DeclKind::Static`, `L19472–19482`)
 - **Authoritative Spec Citations**:
   - `docs/resource-management/once-clone-copy.md` (non-`Copy` values must be moved at most once; `Drop` must run at most once)

@@ -1,6 +1,8 @@
 # Issue 0020 · 错误载荷逃逸局部栈指针与闭包，绕过 E7306/E7304 并在安全代码产生 UAF 与 `ret undef`
 
-**待修复 · 严重度：Critical（Safe Soundness / Stack Use-After-Return & Use-After-Drop）。** 在纯安全代码（零 `unsafe`）中，当函数返回类型是错误限定类型 `!E T`（如 `!PtrErr i32`、`![OtherErr, PtrErr] i32`）且成功分支 `T` 为非视图标量（如 `i32`）时，通过 `error` 分支返回的局部变量指针、已析构对象指针或捕获局部指针的闭包完全绕过 `E7306`（局部地址逃逸）和 `E7304`（公开接口未声明返回可达性）。前端 `check` 零报错通过；原生构建后 O0 与 O2 行为分歧，O2 直接将 `main` 折叠为 `ret i32 undef`。
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
+
+**已修复（原报告标注：待修复）· 严重度：Critical（Safe Soundness / Stack Use-After-Return & Use-After-Drop）。** 在纯安全代码（零 `unsafe`）中，当函数返回类型是错误限定类型 `!E T`（如 `!PtrErr i32`、`![OtherErr, PtrErr] i32`）且成功分支 `T` 为非视图标量（如 `i32`）时，通过 `error` 分支返回的局部变量指针、已析构对象指针或捕获局部指针的闭包完全绕过 `E7306`（局部地址逃逸）和 `E7304`（公开接口未声明返回可达性）。前端 `check` 零报错通过；原生构建后 O0 与 O2 行为分歧，O2 直接将 `main` 折叠为 `ret i32 undef`。
 
 ## 最小原生复现
 

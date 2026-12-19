@@ -1,7 +1,7 @@
 # Issue 0179: `f16` / `bf16` Literals, Constants, Statics & Match Patterns (and `static f32 = <int>`) Silently Corrupted by `f64` Bit-Truncation
 
 - **Severity**: **Sev-0 (Silent Data Corruption across Elaboration, Comptime VM, Pattern Matching, Globals & LLVM Codegen)**
-- **Status**: Open (verified on `sound/fixes@3cfbb86c`, `luna-s1-wave15`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `sound/fixes@3cfbb86c`, `luna-s1-wave15`)
 - **Affected Subsystems**:
   - `compiler/fcu_elab/src/exprs.rs:944-968` (`OwnedExprKind::SuffixedLit` — integer literal with float suffix falls through to `emit_lit_f64` for `f16`/`bf16`)
   - `compiler/fcu_elab/src/exprs.rs:3975-3994` (`OwnedLit::Float` — float literal with `f16`/`bf16` type falls through to `emit_lit_f64`, NEVER emits `emit_lit_f16` / `emit_lit_bf16`)

@@ -1,7 +1,7 @@
 # Issue 0344 · `elaborate_expr_guarded` catch-all `_ => emit_unit(expected)` lets `_`, `%{} fn()`, `< x: i32 |- i32 >`, and `< i32 -| x: i32 >` forge any type (`*i32` `SIGSEGV`, `Linear`) in 2 lines of 100%-safe code
 
 - **Severity**: Sev-0 (2-line, 1-character `_` universal type forgery causing 100%-safe `SIGSEGV` at `-O0`, UB at `-O2`, and arbitrary `Linear` resource forgery)
-- **Status**: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `e8c9a978`. Originally: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73`)
 - **Affected Subsystem**: `compiler/fcu_elab/src/exprs.rs:4174-4178` (`elaborate_expr_guarded` catch-all arm for unhandled `OwnedExprKind` variants: `TyPlaceholder`, `TyClosure`, `TyClosureEnvironment`, `ContextualExprType`, `ContextualPatternType`, `ResolvedLoopLabel`, `PostLambdaBody`, `Invalid`)
 - **Authoritative Spec**:
   - `docs/program-verification/safety.md` & `docs/resource-management/once-clone-copy.md` §Linear (L111): safe Flurry code must never fabricate uninitialized values of arbitrary types (`*T`, `Linear`, `str`, `dyn Trait`), and type-only / placeholder syntax (`_`, closure types, CMTT code types) is invalid in value expression position.

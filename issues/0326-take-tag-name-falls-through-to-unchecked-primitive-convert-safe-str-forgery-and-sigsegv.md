@@ -1,7 +1,7 @@
 # Issue 0326: `'tag_name` (`OwnedExprKind::TakeTagName`) Falls Through to Unchecked `PrimitiveConvert` to `str` for Arbitrary Non-Enum Types (100%-Safe Arbitrary-Address `str` Forgery & `SIGSEGV`)
 
 - **Severity**: Sev-0 (Critical Memory-Safety & Type-System Soundness Breach)
-- **Status**: Open on `dev@c0029b89` (`luna-s1-perf2`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `e8c9a978`. Originally: Open on `dev@c0029b89` (`luna-s1-perf2`)
 - **Affected Subsystem**: `compiler/fcu_elab/src/exprs.rs:3510-3568` (`OwnedExprKind::TakeTagName`)
 
 ## Authoritative `docs/` Citations

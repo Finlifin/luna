@@ -1,7 +1,7 @@
 # Issue 0159: Dropping a Returned Multi-Allocator `Tuple` (or `!Err Tuple`) from a `quote`-Parameterized Function Crashes `fcu_iir` With `(iir-error unresolved-hole "drop_glue[0].ty" (index 0) (sort runtime))`
 
 - **Severity**: **High** (Compiler backend ICE on valid, well-typed multi-allocator runtime-dependent code returning a `Tuple` or `!AllocErr Tuple` — follow-up to Issue `0144`)
-- **Status**: `Open` (reproduced on `sound/fixes@f3d83c0b` / `luna-s1-w9`, `--sysroot library-s1-w9`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` (reproduced on `sound/fixes@f3d83c0b` / `luna-s1-w9`, `--sysroot library-s1-w9`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/lower.rs` (call-return `TypeRef` / `RuntimeEnvId` propagation into `DropGlueRoot.env_shape` when dropping a returned multi-allocator `Tuple` directly or unwrapping `!AllocErr Tuple` in `match`)
   - `compiler/fcu_iir/src/verify.rs:476-484` (`drop_glues` verification sees `dg.ty` containing `Hole(0)` / `Hole(1)` while `dg.env_shape` has `shape_slots == 0`)

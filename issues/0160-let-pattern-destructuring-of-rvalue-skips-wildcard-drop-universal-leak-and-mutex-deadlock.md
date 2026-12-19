@@ -1,7 +1,7 @@
 # Issue 0160: `let` Destructuring of Any Rvalue With Wildcard Sub-Patterns (`let (_, x2) = rvalue;`, `let Pair { a: _, b } = rvalue;`) Silently Never Drops `_` — Universal Resource Leak & Permanent `Mutex` Deadlock (`O0/O2=99`)
 
 - **Severity**: **Sev-0** (Universal silent drop elision on everyday idiomatic Flurry `let` destructuring — permanently deadlocks `Mutex`, leaks `Box`/`Vec`/`String`/`File` and multi-allocator allocations, and skips custom `Drop` destructors!)
-- **Status**: `Open` (reproduced on `sound/fixes@80d2b68e` / `luna-s1-w11`, `--sysroot library-s1-w11`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` (reproduced on `sound/fixes@80d2b68e` / `luna-s1-w11`, `--sysroot library-s1-w11`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/lower.rs:4890-4997` (`ExprView::LetPattern` never calls `self.register_pat_wild_drop_glues(pattern, v_ty, false)` for aggregate patterns with wildcard sub-patterns!)
   - `compiler/fcu_iir/src/llvm_emit.rs:4936-4988` (`IirInstView::LetPattern` never calls `self.emit_wild_drop_cleanups(...)` on rvalue scrutinees, unlike `IirInstView::Match`!)

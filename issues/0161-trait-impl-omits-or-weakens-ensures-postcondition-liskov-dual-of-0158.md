@@ -1,7 +1,7 @@
 # Issue 0161: Liskov Dual of `0158` — Trait `impl` Can Silently Omit or Weaken `ensures` Postconditions Declared on a `trait` Method (`O0/O2=99`)
 
 - **Severity**: **High** (Behavioral subtyping / Liskov substitution violation on trait `ensures` postconditions — an `impl` of a `verified fn` trait method declaring `where ensures result > 0` compiles with exit code `0` while returning `-5` or `0`!)
-- **Status**: `Open` (reproduced on `sound/fixes@80d2b68e` / `luna-s1-w11`, `--sysroot library-s1-w11`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` (reproduced on `sound/fixes@80d2b68e` / `luna-s1-w11`, `--sysroot library-s1-w11`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/pipeline.rs` (Wave 10 `0158` Step 2b checks `requires` behavioral subtyping `trait_requires => impl_requires`, but omits `ensures` behavioral subtyping `impl_ensures => trait_ensures`!)
   - `compiler/fcu_verify/src/flow_behavior.rs` (`verify_fn_body` checks only the `impl` method's own `contracts.postconditions`, never inheriting or verifying the trait declaration's `ensures` postconditions!)

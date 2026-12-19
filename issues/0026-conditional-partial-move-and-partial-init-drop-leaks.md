@@ -1,6 +1,8 @@
 # Issue 0026 · 条件部分移出与部分求值错误传播路径静默泄漏 `Drop` 资源
 
-**待修复 · 严重度：High（Resource Cleanup / Silent Drop Leak）。** 按[自动清理](../docs/resource-management/drop-elaboration.md#局部责任)与[聚合责任](../docs/resource-management/drop-elaboration.md#聚合责任)：“退出词法作用域时，程序按局部绑定的声明逆序清理仍持有的值……部分初始化失败只清理已成功建立的责任；由于没有构造完成的整个对象，编译器不调用其完整对象 Drop。”实测发现在两类高频控制流场景中，验证器与清理规划器会**静默跳过仍存活值的 `Drop`**：
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
+
+**已修复（原报告标注：待修复）· 严重度：High（Resource Cleanup / Silent Drop Leak）。** 按[自动清理](../docs/resource-management/drop-elaboration.md#局部责任)与[聚合责任](../docs/resource-management/drop-elaboration.md#聚合责任)：“退出词法作用域时，程序按局部绑定的声明逆序清理仍持有的值……部分初始化失败只清理已成功建立的责任；由于没有构造完成的整个对象，编译器不调用其完整对象 Drop。”实测发现在两类高频控制流场景中，验证器与清理规划器会**静默跳过仍存活值的 `Drop`**：
 1. **条件部分移出泄漏未移出路径上的字段（D26-A）**：`if flag { eat(p.a); }` 在 `flag == false` 分支退出时静默跳过 `p.a` 的 `Drop`（仅析构 `p.b`），直接泄漏字段资源（对照：整变量条件移出 `if flag { eat(t); }` 已正确生成动态 drop flag 并通过）。
 2. **复合表达式与函数调用部分求值遭遇 `!` 错误传播时泄漏已求值前序操作数（D26-B）**：在结构体字面量 `Bundle { first: mk(1)!, second: mk(2)! }`、元组 `(mk(1)!, mk(2)!)`、数组 `[mk(1)!, mk(2)!]` 及函数调用 `take2(mk(1)!, mk(2)!)` 中，当第二个子表达式触发 `!` 提前错误返回时，已经成功构造的第一个 `Trace` 的 `Drop` 被完全跳过。
 

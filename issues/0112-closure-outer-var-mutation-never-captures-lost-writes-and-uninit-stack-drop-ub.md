@@ -1,7 +1,7 @@
 # Issue 0112: Closures Assigning to Outer `var` Locals Never Capture the Variable — Lost Mutations (`O0/O2=10`) and Uninitialized-Stack `Drop` UB (`Box.drop` on Uninit Alloca, `O0=0 | O2=10`)
 
 - **Severity**: Sev-0 (Catastrophic memory safety UB — calling `Drop` on uninitialized stack memory inside closures + O0-vs-O2 divergence + silent loss of all outer-`var` mutations across `=`, `+=`, `n = n + 1`, and `p.a = ...`)
-- **Status**: Open on `dev@84a05d05` and verified open on `luna-s1-w34` (`sound/fixes@24530a89`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open on `dev@84a05d05` and verified open on `luna-s1-w34` (`sound/fixes@24530a89`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:19582-19623` (`resolve_assign_place_inner` resolves `OwnedExprKind::ResolvedLocal` directly to outer `LocalIdx` without capturing it into `elab.captures`)
   - `compiler/fcu_elab/src/exprs.rs:20286-20312` (`commit_assign_place` emits `Assign(outer_local, rhs)` inside closure body without pointer capture or `mark_local_address_taken`)

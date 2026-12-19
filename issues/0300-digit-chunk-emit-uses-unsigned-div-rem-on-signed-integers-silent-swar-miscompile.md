@@ -1,7 +1,7 @@
 # Issue 0300: `digit_chunk_emit.rs` Evaluates Signed `DivideTrunc` / `RemainderTrunc` as Unsigned (`ua / ub`, `ua % ub`), Silently Miscompiling Decimal Loops at `-O0` and `-O2`
 
 - **Severity**: **Sev-0** (100%-safe silent wrong-code miscompilation at **both `-O0` and `-O2`**; inputs of length `< 8` execute the scalar loop and return `0`, while inputs of length `>= 8` take the lifted SWAR pre-loop and silently skip unconditional `break` guards or `INT_MIN / -1` traps)
-- **Status**: `Open` (reproduced on `luna-s1-astra3` / `dev@d4ad5121` with `--sysroot library-s1-astra3`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f9e2bf73`. Originally: `Open` (reproduced on `luna-s1-astra3` / `dev@d4ad5121` with `--sysroot library-s1-astra3`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/digit_chunk_emit.rs:1008-1027` (`DigitLoopEval::eval_int_binop`: `IntegerOp::DivideTrunc | IntegerOp::WrappingDivideTrunc` and `IntegerOp::RemainderTrunc` ignore the operand signedness flag `sa`)
 

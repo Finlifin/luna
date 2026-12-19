@@ -1,7 +1,7 @@
 # Issue 0336: Typed Pattern `(p: T)` (`OwnedPatternKind::Typed`) Never Unifies `T` with Scrutinee Type — 3-Line 100% Safe Universal `transmute<A, B>` (`SIGSEGV` and `Linear` Forgery)
 
 - **Severity**: Sev-0 (Catastrophic 3-line 100%-safe universal `transmute<A, B>` — reinterprets ANY `u64` / `i32` / struct into `*i32`, `str`, `dyn Trait`, or `Linear` resource with zero `unsafe`, zero casts, and zero diagnostics!)
-- **Status**: Open on `dev@c0029b89` (`luna-s1-perf2`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f9e2bf73`. Originally: Open on `dev@c0029b89` (`luna-s1-perf2`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/patterns.rs:2581-2596` (`OwnedPatternKind::Typed(inner_id, ty_expr)` evaluates `target_ty` and passes it straight to `elaborate_pattern(..., inner_id, target_ty, mutable)` WITHOUT unifying `target_ty` against `scrutinee_ty`!)
 

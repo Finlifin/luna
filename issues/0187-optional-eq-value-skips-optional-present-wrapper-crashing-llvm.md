@@ -1,7 +1,7 @@
 # Issue 0187: Comparing `?T == T` or `?T != T` Passes `luna check` Without Wrapping RHS in `OptionalPresent`, Crashing LLVM Verification
 
 - **Severity**: Sev-1 (Compiler ICE / LLVM Module Verification Failure on typechecked safe Flurry code)
-- **Status**: Open (verified on `sound/fixes@caae69a5`, `luna-s1-wave17`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `839e4c46`. Originally: Open (verified on `sound/fixes@caae69a5`, `luna-s1-wave17`)
 - **Affected Subsystems**:
   - `compiler/fcu_elab/src/exprs.rs:23070-23076, 23414-23438, 23712` (`elaborate_binary_expr` & `check_binary_op_types`)
   - `compiler/fcu_iir/src/llvm_emit.rs:7750-7770, 9726-9777` (`emit_term_eq` for `TermData::Optional`)

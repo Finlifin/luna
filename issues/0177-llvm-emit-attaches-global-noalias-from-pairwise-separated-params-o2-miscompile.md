@@ -1,7 +1,7 @@
 # Issue 0177: `llvm_emit` attaches global LLVM `noalias` whenever a parameter appears in ANY pairwise `separated(a, b)` entry, silently miscompiling 100%-safe code at `-O2`
 
 - **Severity**: **Sev-0** (100%-safe silent `-O2` miscompilation: stale load forwarding & dead-store elimination; also bypasses Issue `0171` & Issue `0162` guards whenever ANY two other parameters are `separated`)
-- **Status**: Open (reproduced on `luna-s1-wave15`, `sound/fixes@3cfbb86c`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `luna-s1-wave15`, `sound/fixes@3cfbb86c`)
 - **Affected Subsystem**: `compiler/fcu_iir/src/llvm_emit.rs:3850-3856` (`attach_certified_param_attrs`)
 
 ## Authoritative `docs/` & LLVM LangRef Citations

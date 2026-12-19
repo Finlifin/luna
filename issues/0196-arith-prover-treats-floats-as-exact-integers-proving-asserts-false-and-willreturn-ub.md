@@ -1,7 +1,7 @@
 # Issue 0196: `arith_prover` Applies Integer Interval/Linear/Trichotomy Reasoning to Floating-Point Values (`PrimitiveConvert` & `ScalarCmp`), Proving `asserts false` and Causing `willreturn` UB Miscompilation
 
 - **Severity**: Sev-0 (Complete soundness break of `verified fn` proving `asserts false` / false `ensures`, division-by-zero in verified code, and `-O0` infinite loop vs `-O2` UB miscompilation via `willreturn`)
-- **Status**: `Open` (reproduced on `luna-s1-wave17` / `sound/fixes@caae69a5`, still present in `sound/fixes@1450dae1` and `dev@5d7e15bf`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `6a5e5ea9`. Originally: `Open` (reproduced on `luna-s1-wave17` / `sound/fixes@caae69a5`, still present in `sound/fixes@1450dae1` and `dev@5d7e15bf`)
 - **Affected Subsystem**: `compiler/fcu_verify/src/arith_prover.rs` (`eval_expr_arith_mapped` lines 1653–1655 & 1902–1922, `extract_cmp` lines 1986–1990, `eval_cmp_predicate_mapped` lines 2068–2211, `refine_env_with_expr_mapped` lines 2270–2345)
 
 ## Authoritative `docs/` Citations

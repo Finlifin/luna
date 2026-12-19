@@ -1,7 +1,7 @@
 # Issue 0225: Comptime Nominal Type Application Discards Named-Arg Labels (Silent Transposition), Omits Default Params (Type-Identity Split-Brain & Layout Crash), and Bypasses Arity/`requires` Validation
 
 - **Severity**: **Sev-0 (100%-Safe Silent Type-Argument Transposition / Type-Identity Split-Brain / Arity & Bound Bypass)**
-- **Status**: `Open` on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `652734f3`. Originally: `Open` on `dev@ba924ba9` (`luna-s1-wave18`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:13438-13488` (comptime branch of nominal type / normal-form head application)
   - `compiler/comptime_vm/src/vm.rs:2931-2954` (`ExprView::NominalType` evaluation)

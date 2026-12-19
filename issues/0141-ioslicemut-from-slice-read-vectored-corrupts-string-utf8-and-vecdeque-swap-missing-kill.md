@@ -1,7 +1,7 @@
 # Issue 0141: `IoSliceMut.from_slice(Slice<u8>)` + `File.read_vectored` Mutates Immutable `Slice<u8>` (Safe `String` UTF-8 & `CString` Corruption) and `VecDeque.swap` Missing `kill(self.buffer())`
 
 - **Severity**: **Sev-0 (Critical Memory-Safety & Invariant Soundness Bug — Safe `String` UTF-8 Corruption)**
-- **Status**: `Open` on `sound/fixes@f43fa7a2` (`luna-s1-w6`, `--sysroot library-s1-w6`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` on `sound/fixes@f43fa7a2` (`luna-s1-w6`, `--sysroot library-s1-w6`)
 - **Affected Subsystem**:
   - `library/std/io/vectored.fl:118–120` (`IoSliceMut.from_slice(slice: Slice<u8>) -> &slice Self`)
   - `library/std/fs/file.fl:160–162` (`File.read_vectored(*self, bufs: Slice<IoSliceMut>)`)

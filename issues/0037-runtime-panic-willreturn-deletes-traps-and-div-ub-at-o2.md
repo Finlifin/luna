@@ -1,6 +1,8 @@
 # Issue 0037 · `builtin.control.runtime_panic` 被误标 LLVM `willreturn` 导致 O2 删除 panic trap，且整数除法缺失零除/`MIN / -1` 守卫在 O2 产生 `ret poison`
 
-**待修复 · 严重度：Critical（O0 vs O2 Trap Elimination & Safe-Code LLVM Poison UB）。** 两项底层代码生成/属性缺陷导致纯安全代码在 O0 与 O2 下出现严重的 panic 消失与未定义行为：
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
+
+**已修复（原报告标注：待修复）· 严重度：Critical（O0 vs O2 Trap Elimination & Safe-Code LLVM Poison UB）。** 两项底层代码生成/属性缺陷导致纯安全代码在 O0 与 O2 下出现严重的 panic 消失与未定义行为：
 1. **`builtin.control.runtime_panic` 被错误标注 LLVM `willreturn`，O2 删除全部必然触发的 panic trap（T37-A）**：`1i32 << 33u32` 在 O0 中正确触发 `runtime_panic`（`SIGILL / -4`），但在 O2 下因 `runtime_panic` 同时具备 `willreturn` 与 `llvm.trap() + unreachable`（`noreturn`）自相矛盾，LLVM 合法地将整个调用折叠为 UB `unreachable`，**直接删除了 `@llvm.trap()` 并静默退出 `0`**！该缺陷影响全语言所有调用 `runtime_panic` 的路径（移位越界、`unwrap`、`assumes`、用户 panic）。
 2. **整数除法缺少除数为 0 与 `MIN / -1` 的安全守卫，O2 折叠为 `ret i32 poison`（T37-B）**：`10i32 / 0i32` 与 `i32.MIN / -1i32` 在 O0 触发硬件 `SIGFPE (-8)`，在 O2 直接被 LLVM 常量折叠为 `ret i32 poison`（静默退出码 `232`）。
 

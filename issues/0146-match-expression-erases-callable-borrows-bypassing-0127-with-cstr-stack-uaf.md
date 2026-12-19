@@ -1,7 +1,7 @@
 # Issue 0146: `match` Expression Returning Parameter-Borrowing Function Pointer Erases `callable_borrows_of_expr` — Safe `with_cstr` Stack UAF Bypass of `0127` & `0103`
 
 - **Severity**: **Sev-0 (Critical Memory-Safety Soundness Bug — Second-Order Bypass of `0127` & `0103` Option (a))**
-- **Status**: `Open` on `sound/fixes@90d3e8f2` (`luna-s1-w7`, `--sysroot library-s1-w7`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` on `sound/fixes@90d3e8f2` (`luna-s1-w7`, `--sysroot library-s1-w7`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:1418–1491` (`callable_borrows_of_expr` omits `ExprView::Match`, `ExprView::EffectHandle`, and loop/break value expressions!)
 

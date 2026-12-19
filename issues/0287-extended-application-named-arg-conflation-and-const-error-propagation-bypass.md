@@ -2,7 +2,7 @@
 
 - **Priority**: **P0 — Urgent / Prioritize for `astra`** (author-flagged grammar & semantic corruption allowing completely illegal syntax like `const Cairo: Type = DynamicLink(.cairo_create = fn(usize) -> usize, ...)!;` to compile cleanly)
 - **Severity**: Sev-0 (Language Syntax & Semantic Soundness Breach)
-- **Status**: Open on `dev@b6ea094a`
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `52709122`. Originally: Open on `dev@b6ea094a`
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/hir_repr.rs:1520-1532, 1602-1605` (erases `hir::ExprKind::ExtendedApplication` into `OwnedExprKind::Application` and flattens brace property `name: expr` into `OwnedArg::Named`)
   - `compiler/fcu_elab/src/exprs.rs:15580-15591` (silently forwards unknown `.name = expr` named arguments from parenthesized `(...)` calls into extended variadic property collectors `...symbols: meta.Map<Symbol, Any>`)

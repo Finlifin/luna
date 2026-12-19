@@ -1,7 +1,7 @@
 # Issue 0184: `fcu_iir/src/lower.rs` Never Emits Runtime `RuntimeCheck` Guards for Unproven `ensures` Postconditions on Safe Functions and Methods
 
 - **Severity**: **Sev-1 (Unchecked Executable `ensures` Postconditions in Runtime Safe Code at Both `-O0` and `-O2`)**
-- **Status**: Open (verified on `sound/fixes@5836c08d`, `luna-s1-wave16`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `sound/fixes@5836c08d`, `luna-s1-wave16`)
 - **Affected Subsystems**:
   - `compiler/fcu_iir/src/lower.rs` (`body.contracts.postconditions_slice(body.extra)` is never read or lowered anywhere in `lower.rs` — unlike `preconditions_slice` at `L7969` and `ExprView::Predicate` at `L6545`)
 

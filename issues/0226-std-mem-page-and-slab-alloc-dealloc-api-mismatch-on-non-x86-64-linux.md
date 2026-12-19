@@ -1,7 +1,7 @@
 # Issue 0226: `std.mem.page` and `std.mem.slab` (`MimAllocator`) Allocate via `posix_memalign`/`HeapAlloc` but Free via `munmap`/`VirtualFree` on Every Non-Linux-x86_64 Target (Plus Windows `VirtualFree` Partial-Unmap Violation)
 
 - **Severity**: **Sev-0 (Cross-Allocator Heap Corruption / SIGSEGV / Memory Leak on AArch64 Linux, i686 Linux, macOS, and Windows)**
-- **Status**: `Open` on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `9239923e`. Originally: `Open` on `dev@ba924ba9` (`luna-s1-wave18`)
 - **Affected Subsystem**:
   - `library/std/mem/page.fl:53-92` (`map_aligned_region`), `library/std/mem/page.fl:161-172` (`page_deallocate`), `library/std/mem/page.fl:231` (`page_reallocate`)
   - `library/std/mem/slab.fl:377` (`acquire_slab_page` — 2 MiB aligned segments), `library/std/mem/slab.fl:452` (`release_slab_page`), `library/std/mem/slab.fl:498-608, 706-711` (`LargeCache` split/coalesce/in-place shrink)

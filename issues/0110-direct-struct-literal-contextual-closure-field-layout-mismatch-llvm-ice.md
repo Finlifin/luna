@@ -1,7 +1,7 @@
 # Issue 0110: Second-Order Gap of Issue 0072 — Direct Struct Literal with Capturing Contextual Closure (`Holder { f: |x| x + base }`) Crashes LLVM Pre-Opt Verifier (`Invalid InsertValueInst operands!`)
 
 - **Severity**: High (Valid safe Flurry program passes `luna check` and crashes LLVM backend verification; second-order gap in the Wave 3+4 fix for Issue `0072`)
-- **Status**: Open on `luna-s1-w34` (`sound/fixes@24530a89`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open on `luna-s1-w34` (`sound/fixes@24530a89`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs` (struct literal generic inference for `c: Type.vars.Closure` parameter on direct `Holder { f: ... }`)
   - `compiler/fcu_iir/src/lower.rs` / `compiler/fcu_iir/src/llvm_emit.rs` (field layout `{ ptr }` vs closure value `{ ptr, i32 }`)

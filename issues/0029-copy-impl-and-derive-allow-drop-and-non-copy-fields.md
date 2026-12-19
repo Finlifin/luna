@@ -1,6 +1,8 @@
 # Issue 0029 · `impl Copy` 与 `derive Copy` 未检查字段可复制性与传递 `Drop`，安全代码可直接双重释放任意 `Drop` 资源并复制仿射值
 
-**待修复 · 严重度：Critical（Safe Soundness / Double-Free of `Drop` Resources & Affine `Once` Violation）。** 在纯安全代码（零 `unsafe`）中，只要将任意带 `Drop` 的类型（如 `String`、`Vec`、`Box` 或用户自定义析构类型 `Inner`）或任意非 `Copy` 仿射类型包装进一层 `struct Wrap { inner: Inner }`，即可通过 **`impl Copy for Wrap {}`** 或 **`derive Copy for Wrap;`** 静默通过检查：
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
+
+**已修复（原报告标注：待修复）· 严重度：Critical（Safe Soundness / Double-Free of `Drop` Resources & Affine `Once` Violation）。** 在纯安全代码（零 `unsafe`）中，只要将任意带 `Drop` 的类型（如 `String`、`Vec`、`Box` 或用户自定义析构类型 `Inner`）或任意非 `Copy` 仿射类型包装进一层 `struct Wrap { inner: Inner }`，即可通过 **`impl Copy for Wrap {}`** 或 **`derive Copy for Wrap;`** 静默通过检查：
 1. **安全代码双重释放（Double-Free）**：`let b = a;` 按位复制 `Wrap` 后再分别取出 `let x = a.inner; let y = b.inner;`，两个独立持有的 `Inner` 副本都会触发 `Inner.drop()`（实测 `drops == 2`）。
 2. **静默抑制字段析构（Resource Leak）**：若不手动解出 `a.inner`，因 `Wrap` 被标记为 `Copy`，清理规划器直接跳过整个 `Wrap` 的析构，导致 `Inner.drop()` 一次都不执行（实测 `drops == 0`）。
 3. **违反 `Once` 仿射契约**：对包含非 `Copy` 仿射字段 `Ticket` 的 `Wrap` 执行 `derive Copy for Wrap;`，`check` 通过且允许将同一份 `Ticket` 消费两次（`eat(a.t) + eat(b.t) == 14`）。

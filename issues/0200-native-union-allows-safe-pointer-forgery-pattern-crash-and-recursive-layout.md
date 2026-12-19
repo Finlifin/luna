@@ -1,7 +1,7 @@
 # Issue 0200: Native `union` Allows 100%-Safe Pointer Forgery (`u.ref.f.*`, `u.ptr.* = v`, `u.ptr.x = v`), Safe Pattern Compiler Crash (`SIGSEGV`), Safe `==`, and Unchecked Recursive-by-Value Unions
 
 - **Severity**: Sev-0 (100%-safe arbitrary pointer forgery `usize <-> *T` and arbitrary memory read/write with zero `unsafe`, compiler `SIGSEGV` on union pattern destructuring, safe `==` on raw union storage, and infinite-size recursive union accepted)
-- **Status**: `Open` (reproduced on `luna-s1-wave18` / `dev@ba924ba9`)
+- **Status**: Partial — field/deref/assign forgery (`1f9a4e81`), union struct-pattern `E2272` gate (`a1e9f7a6`) and union codegen/pattern crash (`cac142b4`) fixed on `dev@f165f6d4`; not re-verified and still open: Repro 3 (safe `==` on `union` without `Eq`/`unsafe`) and Repro 4 (unreferenced recursive-by-value `union` accepted). Originally: `Open` (reproduced on `luna-s1-wave18` / `dev@ba924ba9`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:2179-2190` (`OwnedExprKind::Deref` passes `allow_packed_ptr = true` to `elaborate_projection_inner`)
   - `compiler/fcu_elab/src/exprs.rs:18600-18620` (`is_union && !allow_packed_ptr` reuses packed-struct flag to bypass union `unsafe` gate!)

@@ -1,7 +1,7 @@
 # Issue 0173: Moving `match` Arm Leaves Scrutinee Temporary Live in OSDCU `DropFrame` — 100%-Safe Heap Double-Free & `RwLock` Exclusivity Breach on Continuation Abort
 
 - **Severity**: **Sev-0** (100%-Safe Heap Double-Free & `RwLock` Exclusivity Breach on Capturing Effect Abort at Both `-O0` and `-O2`; Exposed as Regression on `w42_35e` after Wave 14 `13f002f9`)
-- **Status**: `Open` on `sound/fixes@13f002f9` (`luna-s1-wave14`, `--sysroot library-s1-wave14`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` on `sound/fixes@13f002f9` (`luna-s1-wave14`, `--sysroot library-s1-wave14`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/lower.rs:5115-5205` (`ExprView::Match` `per_arm_temp_drop` creates synthetic temporary `tmp` with `DropCall(tmp)` only on non-moving arms)
   - `compiler/fcu_iir/src/match_dag_emit.rs:296-326` (`try_emit_match_dag`) & `compiler/fcu_iir/src/llvm_emit.rs` (`emit_pattern_match` / `IirInstView::Match` / `IirInstView::ErrorElim`) — when an arm pattern **moves** a non-`Copy` payload out of a local/temporary scrutinee `Local(src_loc)` (e.g., `v! => v`, `v? => v`, `.Some(v) => v`), codegen marks the arm's new bindings live in OSDCU (`emit_osdc_set_local_live`) **WITHOUT clearing `src_loc`'s OSDCU live bit (`emit_osdc_set_local_dead(ctx, src_loc)`)**!

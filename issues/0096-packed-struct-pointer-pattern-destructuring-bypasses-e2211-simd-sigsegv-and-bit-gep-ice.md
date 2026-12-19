@@ -1,7 +1,7 @@
 # Issue 0096: Pattern Destructuring of `*PackedStruct` Bypasses `E2211` (`^attrs.packed.byte` → Safe Hardware `SIGSEGV` on `*Simd<u64, 4>` & Misaligned `*AtomicU64`/`*Box<i32>`; `^attrs.packed.bit` → LLVM GEP Verifier ICE)
 
 - **Severity**: Sev-0 (100%-Safe Hardware `SIGSEGV` at O0 vs `42` at O2, Misaligned Atomics/Pointers, and LLVM Verifier ICE)
-- **Status**: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/patterns.rs:1484-1708` (`OwnedPatternKind::Struct` destructuring on `TermData::Pointer(pointee)` pointing to `^attrs.packed.byte` / `^attrs.packed.bit` structs)
 - **Formal Z3 Proof**: `tmp/formals/deep-audit/round-84a05d05/verify_w12_soundness.py` (`0096-buggy` SAT / `0096-fixed` UNSAT)

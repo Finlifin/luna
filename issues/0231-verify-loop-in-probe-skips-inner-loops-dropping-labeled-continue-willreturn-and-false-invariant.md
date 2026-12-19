@@ -1,7 +1,7 @@
 # Issue 0231 · `verify_loop` under `in_probe` skips inner loops and drops labeled `continue outer` back-edges -> `P5`/`verified` infinite loop deleted at `-O2` (`willreturn`) & false Houdini `invariant` crashes with trap
 
 - **Severity**: Sev-0 (Soundness Breach — O0-vs-O2 Miscompilation deleting an infinite loop via LLVM `willreturn memory(none)` + false inductive `invariant` eliding runtime checks and accepting 100%-safe `verified fn` div-by-zero trap)
-- **Status**: Open (reproduced on `luna-s1-wave18` / `dev@ba924ba9`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `6c5555a0`. Originally: Open (reproduced on `luna-s1-wave18` / `dev@ba924ba9`)
 - **Affected Subsystem**: `compiler/fcu_verify/src/flow_behavior.rs:1790-1810, 1853, 1907, 1990`
 - **Authoritative Spec**:
   - `docs/control-flow/basic.md` §标签 (L60, L173): `while:name` + `continue name` transfers control directly to the next iteration of the named outer loop.

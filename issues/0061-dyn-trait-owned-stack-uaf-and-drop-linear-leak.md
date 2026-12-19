@@ -1,7 +1,7 @@
 # Issue 0061: Owned By-Value `x.dyn(Trait)` Causes Stack Use-After-Return, Loop Slot Aliasing Corruption, and Silent `Drop`/`Linear` Resource Leaks
 
 - **Severity**: Critical (Memory Safety — Stack Use-After-Return, Silent Heap/Stack Corruption Across Loop Iterations, and Complete `Drop` / `Linear` Obligation Bypass in Safe Flurry)
-- **Status**: Open (`dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (`dev@84a05d05`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/llvm_emit.rs` (`IirInstView::DynCast` L5876-5930, `IirInstView::DropTraitObject` L8135-8169)
   - `compiler/fcu_verify/src/memory_effects.rs` (`ExprView::DynCast` L5004-5006)

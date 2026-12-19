@@ -1,6 +1,8 @@
 # Issue 0030 · `Type.needs_drop`、`Type.has_niche` 与 `Type.variant_tag_offset_of` 在 `comptime_vm` 中硬编码返回 `false`/`0`，与 runtime 查询结果直接矛盾
 
-**待修复 · 严重度：High（Comptime vs Runtime Reflection/ABI Inconsistency）。** 按[类型反射与布局](../docs/type/reflection-and-layout.md)，同一目标上对同一类型查询 `Type.needs_drop(T)`、`Type.has_niche(T)` 与 `Type.variant_tag_offset_of(T)` 在编译期常量求值与运行时表达式求值中必须给出完全一致的真实结果。实测发现在 `const` / `comptime` 求值路径中，`Type.needs_drop(HasDrop)`、`Type.has_niche(bool)` 与 `Type.has_niche(*i32)` **全部错误返回 `false`**，而同一源文件的 `main()` 运行时查询返回 `true`！
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
+
+**已修复（原报告标注：待修复）· 严重度：High（Comptime vs Runtime Reflection/ABI Inconsistency）。** 按[类型反射与布局](../docs/type/reflection-and-layout.md)，同一目标上对同一类型查询 `Type.needs_drop(T)`、`Type.has_niche(T)` 与 `Type.variant_tag_offset_of(T)` 在编译期常量求值与运行时表达式求值中必须给出完全一致的真实结果。实测发现在 `const` / `comptime` 求值路径中，`Type.needs_drop(HasDrop)`、`Type.has_niche(bool)` 与 `Type.has_niche(*i32)` **全部错误返回 `false`**，而同一源文件的 `main()` 运行时查询返回 `true`！
 
 ## 最小原生复现
 

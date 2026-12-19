@@ -1,7 +1,7 @@
 # Issue 0180: `ExprView::DynCall` Completely Skips `verify_separated` (`E7307`), Enabling 100%-Safe `-O2` `noalias` Miscompilation on Both `(p_i, p_j)` and `(self, p_i)`
 
 - **Severity**: **Sev-0 (Live 100%-Safe `-O2` Miscompilation — Survives Wave 16 `0177` + `0178`!)**
-- **Status**: Open (verified on `sound/fixes@3cfbb86c`, `luna-s1-wave15`; root cause confirmed present in `tmp/soundness-wt/compiler/fcu_verify/src/memory_effects.rs:4745-4960`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `sound/fixes@3cfbb86c`, `luna-s1-wave15`; root cause confirmed present in `tmp/soundness-wt/compiler/fcu_verify/src/memory_effects.rs:4745-4960`)
 - **Affected Subsystems**:
   - `compiler/fcu_verify/src/memory_effects.rs:4745-4960` (`ExprView::DynCall` never loads `member`'s `separated_pairs` contract and never calls `self.verify_separated(...)`)
 

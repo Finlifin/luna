@@ -1,7 +1,7 @@
 # Issue 0331: Index Assignment (`p[i] = v`, `b[i] = v`) and Compound Assignment (`x += v`) Skip `check_local_initialized` (`E2269`) — 100% Safe Uninitialized-Pointer `SIGSEGV` and `undefined` Laundering
 
 - **Severity**: Sev-0 (100% safe dereference of uninitialized stack garbage via `p[0] = 42` / `b[0] = 42` -> `SIGSEGV` at `-O0` and LLVM `undef` dead-store divergence at `-O2`; plus `x += 1` silently reads uninitialized `undefined` storage and launders `x` into "definitely initialized"!)
-- **Status**: Open on `dev@c0029b89` (`luna-s1-perf2`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f9e2bf73`. Originally: Open on `dev@c0029b89` (`luna-s1-perf2`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:21969-21985` (`resolve_assign_place_inner` index-assignment path calls `emit_local_place_value` / `emit_local_place_ptr` on `root` without calling `elab.check_local_initialized(root, lhs_span)?`)
   - `compiler/fcu_elab/src/exprs.rs:24132-24158` (`elaborate_assign_op_expr` reads `root` via `emit_local_place_value` without calling `elab.check_local_initialized(*root, lhs_span)?`, and then calls `commit_assign_place` at line `22110` which removes `root` from `elab.uninit_locals`!)

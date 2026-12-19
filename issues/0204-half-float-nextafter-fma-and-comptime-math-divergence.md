@@ -1,7 +1,7 @@
 # Issue 0204: `builtin.math` Half-Float (`f16`/`bf16`) `nextafter` Broken, `fma` Double-Rounds, and Comptime Math Diverges from Runtime
 
 - **Severity**: Sev-1 (Silent IEEE-754 arithmetic corruption + Z3-proven FMA double-rounding + comptime-vs-runtime divergence)
-- **Status**: Open on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `e79036ea`, `b07626f2`. Originally: Open on `dev@ba924ba9` (`luna-s1-wave18`)
 - **Affected Subsystem**:
   - `compiler/luna/src/host/llvm_capi_builder.rs:6693-6736` (`nextafter` promotes `f16`/`bf16` to `f32` and calls `nextafterf`)
   - `library/builtin/numeric/math_intrinsics.fl:95-105` (`fma` widens `f16`/`bf16` through `f32`)

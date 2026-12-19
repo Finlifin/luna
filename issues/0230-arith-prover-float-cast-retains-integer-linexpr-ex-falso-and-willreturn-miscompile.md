@@ -1,7 +1,7 @@
 # Issue 0230 · `arith_prover` `UnaryConvOp::PrimitiveConvert` to float/non-integer falls back to `Interval::TOP`, retaining exact integer `LinExpr` -> `ex falso` (`asserts false`, `ensures`, div-by-0, `willreturn` O2 infinite-loop deletion)
 
 - **Severity**: Sev-0 (Soundness Breach — `verified fn` proves `false`, elides `asserts false` & `ensures`, accepts 100%-safe div-by-zero traps, and emits contradictory `noreturn` + `willreturn memory(none)` deleting an infinite loop at `-O2`)
-- **Status**: Open (reproduced on `luna-s1-wave18` / `dev@ba924ba9`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `6a5e5ea9`. Originally: Open (reproduced on `luna-s1-wave18` / `dev@ba924ba9`)
 - **Affected Subsystem**: `compiler/fcu_verify/src/arith_prover.rs:1653-1655, 1902-1922, 1986-1990, 2081-2142`
 - **Authoritative Spec**:
   - `docs/program-verification/safety.md` §`verified` (L48-65): verified functions must discharge `asserts`, `ensures`, `decreases`, and arithmetic safety soundly.

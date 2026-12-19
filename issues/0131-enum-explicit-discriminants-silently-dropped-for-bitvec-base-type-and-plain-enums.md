@@ -1,7 +1,7 @@
 # Issue 0131: Explicit Enum Discriminants Silently Dropped for `^attrs.layout.base_type(BitVec<N>)` (Bypassing `E2105` Overlap Check & Encoding `0, 1`) and for Plain Enums (`enum Status { ok = 10, err = 20 }` Encodes `0, 1`)
 
 - **Severity**: High (Silent Runtime Miscompilation & Missing `E2105` Duplicate-Encoding Rejection)
-- **Status**: Open (reproduced on `sound/fixes@99431fc7` / `luna-s1-w5` + `library-s1-w5`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `sound/fixes@99431fc7` / `luna-s1-w5` + `library-s1-w5`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/nominals.rs:451-527` (`OwnedVariantKind::Value` only populates `pattern_checks` and `pattern_variant_specs` when `base_int_info` is `Some(...)`; silently drops explicit discriminants when `base_type` is `BitVec<N>` or absent!)
 

@@ -1,7 +1,7 @@
 # Issue 0074: `std.mem` Allocators (`ArenaAllocator`, `FixedBufferAllocator`, `PoolAllocator`) Permit 100% Safe Type Confusion, Arbitrary Pointer Forgery (`0x1234`), and Heap UAF via `reset`/`reset_retain`/`rewind`, `RawBlock.from_raw_parts`, and Safe `trait Allocator`
 
 - **Severity**: Critical (Sev-0 Arbitrary Pointer Forgery & Heap UAF)
-- **Status**: Open (verified on `dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `dev@84a05d05`)
 - **Affected Subsystem**:
   - `library/std/mem/arena.fl` (`FixedBufferAllocator.from_raw_block` `L65`, `rewind` `L107`, `reset` `L114`; `ArenaAllocator.reset_retain` `L502`, `reset` `L574`, `rewind`)
   - `library/std/mem/pool.fl` (`PoolAllocator.reset_retain` `L127`, `reset` `L168`)

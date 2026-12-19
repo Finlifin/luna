@@ -1,7 +1,7 @@
 # Issue 0060: `fcu_iir` `dyn Trait` Vtable Thunk Passes `NULL` Effect Evidence and `exec_ctx` (SIGSEGV on Effectful Trait Methods)
 
 - **Severity**: Critical (Memory Safety — Null Pointer Dereference / `SIGSEGV` in Safe Flurry)
-- **Status**: Open (`dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (`dev@84a05d05`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/llvm_emit.rs` (`IirInstView::DynCall` L5931-5984, `vtable_method_thunk_sig` L11736-11803, `emit_vtable_thunk` L11921-12008)
   - `compiler/fcu_iir/src/lower.rs` (`ExprView::DynCall` L4892-4918, `ExprView::DynCast` L4850-4866)

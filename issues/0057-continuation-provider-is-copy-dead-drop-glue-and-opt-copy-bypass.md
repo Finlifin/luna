@@ -1,7 +1,7 @@
 # Issue 0057: `provider.rs` 将 `Primitive::Continuation` 误判为 `Copy`，导致 `?builtin.Continuation` 可在安全区被复制且逃逸 `Continuation` 析构胶水永远不触发（泄漏挂起帧 `Drop`）
 
 - **严重度**: Critical（安全区内 `?builtin.Continuation` 违反仿射单次消费被复制；`default_needs_drop_rec` 对 `Continuation` 成死代码，所有逃逸/保存的 `Continuation` 离开作用域时均不调用 `flurry_cont_abort`，静默泄漏挂起栈与挂起帧 `Drop`）
-- **状态**: Open（在 Wave 3 基线 `dev@a33f4340` 上稳定复现；该基线已合入 Issue `0043` 全栈修复）
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open（在 Wave 3 基线 `dev@a33f4340` 上稳定复现；该基线已合入 Issue `0043` 全栈修复）
 - **影响子系统**: `compiler/fcu_verify/src/provider.rs`（`default_is_copy_rec` 第 729 行、`default_needs_drop_rec` 第 945–949 行）、`compiler/fcu_verify/src/affine_cleanup.rs`（`is_copy_with_proven_rigids` 第 4892 行）
 - **关联议题**: [0043-continuation-tail-resume-drop-leak-and-escape-soundness.md](0043-continuation-tail-resume-drop-leak-and-escape-soundness.md)
 

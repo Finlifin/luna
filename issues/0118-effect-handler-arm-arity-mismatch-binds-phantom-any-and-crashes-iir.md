@@ -1,7 +1,7 @@
 # Issue 0118: Effect Handler Arm Parameter Arity Mismatch Silently Accepted by `luna check`, Binding Phantom `DomainMarker(Any)` Locals and Crashing `fcu_iir` Backend
 
 - **Severity**: High (Elaboration false accept on arity-mismatched effect handler arms, introducing untyped `DomainMarker(Any)` phantom bindings that crash `fcu_iir` emission)
-- **Status**: Open on `dev@84a05d05` and verified open on `luna-s1-w34` (`sound/fixes@24530a89`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open on `dev@84a05d05` and verified open on `luna-s1-w34` (`sound/fixes@24530a89`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs` (effect handler arm elaboration fails to validate handler arm pattern parameter count against the effect operation's declared parameter arity)
 

@@ -1,7 +1,7 @@
 # Issue 0172: `comptime_vm` Never Checks `ensures` Postconditions (Tier 0 & Tier 1) and Silently Swallows Evaluation Errors in `requires` Preconditions
 
 - **Severity**: **Sev-1** (Comptime Contract & PTC Soundness Breach: Official Spec Counterexample `BrokenStorageType(.real)` Silently Accepted; Div-by-Zero in `requires` Silently Treated as Satisfied)
-- **Status**: `Open` on `sound/fixes@24b55826` (`luna-s1-wave13`, `--sysroot library-s1-wave13`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` on `sound/fixes@24b55826` (`luna-s1-wave13`, `--sysroot library-s1-wave13`)
 - **Affected Subsystem**:
   - `compiler/comptime_vm/src/vm.rs`:
     - `eval_body_tier0_val_with_captures` (`lines 1505-1530`) — calls `check_body_preconditions(body)` on entry, but **NEVER checks `body.contracts.postconditions` (`ensures`)** on return!

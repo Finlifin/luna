@@ -1,6 +1,8 @@
 # Issue 0033 · 读取嵌套结构体中的 `Copy` 子字段（`w.inner.id`）误将非 `Copy` 中间字段标为已移出，导致静默泄漏 `Drop` 与误报 `E7408`
 
-**待修复 · 严重度：Critical（Silent Resource Leak & False Positive `E7408` on Everyday Nested Field Reads）。** 在包含带 `Drop`（或非 `Copy`）嵌套结构体字段的聚合中，仅仅读取最内层的 `Copy` 标量字段（例如 `let id = w.inner.id;` 其中 `id: i32`、`w.inner: Trace`）会触发严重的验证器与清理规划错误：
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
+
+**已修复（原报告标注：待修复）· 严重度：Critical（Silent Resource Leak & False Positive `E7408` on Everyday Nested Field Reads）。** 在包含带 `Drop`（或非 `Copy`）嵌套结构体字段的聚合中，仅仅读取最内层的 `Copy` 标量字段（例如 `let id = w.inner.id;` 其中 `id: i32`、`w.inner: Trace`）会触发严重的验证器与清理规划错误：
 1. **静默泄漏 `Drop`（N33-A）**：读取 `w.inner.id` 后退出作用域时，`w.inner` 的 `Trace.drop()` 被完全跳过（`log == 0` 而非 `7`）；在三字段结构 `Triple { a, b, c }` 中仅读取 `s.a.id`，退出时只析构 `c`、`b` 而静默泄漏 `a`（`32` 而非 `321`）。
 2. **误拒合法后续使用（N33-B）**：读取 `let id = w.inner.id;` 后再按值消费整个 `w`（`eat(w)`）被误报 `[E7408] Error: use of partially moved local w`。
 

@@ -1,7 +1,7 @@
 # Issue 0162: Unsound LLVM `ptr readonly` and `ptr writeonly` Parameter Certification on Captured, Dynamic-Call (`fn`/`%c fn`/`dyn Trait`), and Effect-Passed Pointers Causes Live `-O2` Miscompilations
 
 - **Severity**: **Sev-0 (Silent `-O2` Miscompilation — Dead-Store Elimination & Stale-Load Folding)**
-- **Status**: Open (verified on `sound/fixes@77e1eeba` / `luna-s1-wave12` with `--sysroot library-s1-wave12`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `sound/fixes@77e1eeba` / `luna-s1-wave12` with `--sysroot library-s1-wave12`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs`:
     - `finalize_param_contracts` (`L10257–10308`, specifically `L10275–10286`)

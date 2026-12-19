@@ -1,7 +1,7 @@
 # Issue 0301: `scan_loop_emit.rs` Evaluates Signed `saturating_sub` / `saturating_add` as Unsigned, Silently Miscompiling Both SIMD and Scalar-Tail Byte-Scan Loops at `-O0` and `-O2`
 
 - **Severity**: **Sev-0** (100%-safe silent wrong-code miscompilation at **both `-O0` and `-O2`** across **every input length**, because `all_stops_pure_break` replaces BOTH the `<16 x i8>` SIMD loop AND the scalar tail with the inverted `stop_set`)
-- **Status**: `Open` (reproduced on `luna-s1-astra3` / `dev@d4ad5121` with `--sysroot library-s1-astra3`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f9e2bf73`. Originally: `Open` (reproduced on `luna-s1-astra3` / `dev@d4ad5121` with `--sysroot library-s1-astra3`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/scan_loop_emit.rs:1227-1261` (`ScanIirEval::eval_intrinsic`: `"sub_sat" | "saturating_sub" | "add_sat" | "saturating_add"` ignore signedness `rs`)
 

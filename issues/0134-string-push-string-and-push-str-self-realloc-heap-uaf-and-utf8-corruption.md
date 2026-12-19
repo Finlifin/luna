@@ -1,7 +1,7 @@
 # Issue 0134: `String.push_string(s.ref)` and `String.push_str(s.as_str())` Self-Reallocation Heap UAF & UTF-8 Invariant Corruption
 
 - **Severity**: **Sev-0 (Critical Memory-Safety & UTF-8 Invariant Soundness Bug)**
-- **Status**: `Open` on `sound/fixes@99431fc7` (`luna-s1-w5`, `--sysroot library-s1-w5`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` on `sound/fixes@99431fc7` (`luna-s1-w5`, `--sysroot library-s1-w5`)
 - **Affected Subsystem**:
   - `library/std/string/string.fl` (`String.try_push_str` L281–293, `String.push_str` L295–307, `String.try_push_string` L309–328, `String.push_string` L330–345)
   - `library/std/collections/vec.fl` (`Vec<u8>.extend_from_raw` L580–599, `Vec<u8>.try_extend_from_str` L605–620)

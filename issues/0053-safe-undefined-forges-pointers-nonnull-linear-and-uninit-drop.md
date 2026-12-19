@@ -1,7 +1,7 @@
 # Issue 0053: 安全区 `undefined` 无 `unsafe` 门禁与未初始化追踪，可任意伪造空指针、`NonNull<T>`、`Linear` 凭证、未初始化 `Drop` 对象与私有字段容器
 
 - **严重度**: Critical（安全区内任意空指针解引用 SIGSEGV / O2 UB 错码、破坏 `NonNull<T>`/`Linear`/私有字段不变量、对未初始化内存执行 `Drop`）
-- **状态**: Open（在 Wave 2 基线 `dev@3f3dca1e` 上稳定复现）
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open（在 Wave 2 基线 `dev@3f3dca1e` 上稳定复现）
 - **影响子系统**: `compiler/fcu_elab/src/exprs.rs`（`OwnedExprKind::Undefined` 第 591–595 行）、`compiler/fcu_verify/src/affine_cleanup.rs` & `memory_effects.rs`（未初始化槽位与读取/析构检查）
 
 ## 1. 问题概述

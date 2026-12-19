@@ -1,7 +1,7 @@
 # Issue 0346 · Value-level `recv.as(Trait).method(...)` and type-level `T.as(Trait).method(...)` skip trait-implementation checking for all concrete types, executing default trait methods on non-implementing types (forging private `Linear` tokens) and crashing LLVM on required methods
 
 - **Severity**: Sev-0 (Arbitrary concrete types bypass trait conformance to execute default trait methods — forging cross-module private `Linear` tokens in 100%-safe code — and pass `luna check` before crashing LLVM emission with `missing linked callee`)
-- **Status**: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `e8c9a978`. Originally: Open (reproduced on `luna-s1-astra4` / `dev@f9e2bf73`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/exprs.rs:12645-12705` (value-level `recv.as(Trait).method(...)`)
   - `compiler/fcu_elab/src/exprs.rs:11214-11260` (type-level `T.as(Trait).method(...)`)

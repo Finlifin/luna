@@ -1,7 +1,7 @@
 # Issue 0142: Unannotated `pub fn` Calling `Vec.push` / `String.push_str` / Container Mutators Hides `kill(param.buffer())` from Callers — 5-Line Universal Safe Heap UAF
 
 - **Severity**: **Sev-0 (Catastrophic Universal Memory-Safety Soundness Bug — 5-Line Safe Heap UAF via Adding `pub` to Any Helper!)**
-- **Status**: `Open` on `sound/fixes@f43fa7a2` (`luna-s1-w6`, `--sysroot library-s1-w6`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` on `sound/fixes@f43fa7a2` (`luna-s1-w6`, `--sysroot library-s1-w6`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:9573–9655` (unannotated `pub fn` boundary verification checks only `FootprintKind::Connect` and direct `write_ptr_param_kills`, omitting ALL `FootprintKind::Kill` on `FootprintRootKind::Param` from method calls like `v.push(...)` / `s.push_str(...)` / `m.insert(...)`!)
   - `compiler/fcu_verify/src/provider.rs` / `memory_effects.rs` (caller-side mechanical default upper bound for unannotated `pub fn` omits `kill(p.buffer())` for `*T` parameters owning reallocatable resources!)

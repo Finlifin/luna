@@ -1,7 +1,7 @@
 # Issue 0150: `std.sync.thread` (`spawn`, `spawn_with`, `ThreadBuilder`, `ThreadScope`, `thread.scope`) Allows Local Memory Views to Escape Across OS Threads — 100% Safe Cross-Thread Heap Use-After-Free (`O0=88 | O2=88`)
 
 - **Severity**: **Sev-0** (100% safe cross-thread heap use-after-free across **every** safe thread-spawning API in `std.sync.thread`)
-- **Status**: `Open` (reproduced on `sound/fixes@90d3e8f2` / `luna-s1-w7`, `--sysroot library-s1-w7`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` (reproduced on `sound/fixes@90d3e8f2` / `luna-s1-w7`, `--sysroot library-s1-w7`)
 - **Affected Subsystem**:
   - `library/std/sync/thread.fl:731-755` (`ThreadBuilder.spawn`, `ThreadBuilder.spawn_with`)
   - `library/std/sync/thread.fl:982-1006` (`ThreadScope.new`, `ThreadScope.spawn`, `ThreadScope.spawn_with`)

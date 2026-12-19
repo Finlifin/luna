@@ -1,7 +1,7 @@
 # Issue 0181: OSDCU Capturing Continuation Abort Silently Leaks Live Temporary `Drop` Values (Match Scrutinee in Guard, Call Args, Tuple/Struct/Array Temporaries) and Permanently Deadlocks `std.sync.Mutex`
 
 - **Severity**: **Sev-0 (Silent Resource Leak & Permanent `std.sync.Mutex` Deadlock in 100%-Safe Code on Capturing Effect Abort)**
-- **Status**: Open (verified on `sound/fixes@5836c08d`, `luna-s1-wave16`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `sound/fixes@5836c08d`, `luna-s1-wave16`)
 - **Affected Subsystems**:
   - `compiler/fcu_iir/src/lower.rs` (call arguments, tuple elements, record/struct fields, array elements, variant fields, and match temp scrutinees with `needs_drop`)
   - `compiler/fcu_iir/src/llvm_emit.rs:13140-13245` (`osdc_frame` item collection & `by_local` registration)

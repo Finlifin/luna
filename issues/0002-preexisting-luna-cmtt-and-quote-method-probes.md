@@ -1,6 +1,6 @@
 # 0002: Pre-Existing `luna` Test Baseline & Synthetic Fixture Gaps
 
-- **Status**: Triage record (unrelated to Phase 2A changes; observed during pre-handoff verification)
+- **Status**: Resolved — obsolete — pre-FCU baseline triage record, superseded by the FCU pipeline. Originally: Triage record (unrelated to Phase 2A changes; observed during pre-handoff verification)
 - **Baseline reference**: `dev` prior to Phase 2A (`3c166f8b` / `e42f7f4a`)
 
 ## 1. Synthetic Fixtures in `compiler/luna/tests/builtin_implementations.rs`

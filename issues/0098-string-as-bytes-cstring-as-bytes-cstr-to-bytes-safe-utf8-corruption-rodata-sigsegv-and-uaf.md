@@ -1,7 +1,7 @@
 # Issue 0098: `String.as_bytes()`, `CString.as_bytes()`, `CStr.to_bytes*()`, & `Reader.read_slice()` Permit 100%-Safe UTF-8 Corruption, `.rodata` `SIGSEGV`, Interior-NUL Corruption, and `CString` Heap UAF
 
 - **Severity**: Sev-0 (100%-Safe `.rodata` `SIGSEGV`, `CString` Heap UAF, UTF-8 Invariant Corruption, and Interior/Trailing-NUL Corruption)
-- **Status**: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
+- **Status**: Partial — `CString.as_bytes` now carries `&self.bytes.buffer()` and raw `as_ptr`/`ptr` gates landed (`8c985efe`); remaining: `String.as_bytes`, `CString.as_bytes`, `CStr.to_bytes*` and `Reader.read_slice` still hand out writable `Slice<u8>` until DR-0009 read-only slice views (`ghost { mutability }`) exist. Originally: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
 - **Affected Subsystem**:
   - `library/std/string/string.fl:195` (`String.as_bytes(*self) -> &self.buffer() Slice<u8>`)
   - `library/std/ffi/c_str.fl:89, 93, 181` (`CStr.to_bytes`, `CStr.to_bytes_with_nul`, `CString.as_bytes`)

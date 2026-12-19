@@ -1,7 +1,7 @@
 # Issue 0170: `str_match_emit` `if not matched and s == "..."` Run Lifter Ignores Prior Alias, Composite `AddressOf`, and Closure Mutation — Silent Control-Flow Miscompilation
 
 - **Severity**: **Sev-0** (Silent Control-Flow Miscompilation in 100%-Safe Code at Both `-O0` and `-O2`)
-- **Status**: `Open` on `sound/fixes@24b55826` (`luna-s1-wave13`, `--sysroot library-s1-wave13`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` on `sound/fixes@24b55826` (`luna-s1-wave13`, `--sysroot library-s1-wave13`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/str_match_emit.rs`:
     - `extract_matched_str_if_item_rec` (`lines 1292-1300`) — only checks `self.subtree_takes_address_of(unit, then_br, matched_local)` on `then_br` alone, completely ignoring whether `matched_local` (or `key_local`) had its address taken **earlier in the function** (or was captured by a closure) before the `if not matched` run!

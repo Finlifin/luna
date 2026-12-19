@@ -1,6 +1,8 @@
 # Issue 0025 · Trait 两相一致性、缺相禁回退、`pure comptime trait` 实现相检查与闭包主体禁令四项规范违背
 
-**待修复 · 严重度：High（Trait Coherence / Resolution & Subject Eligibility Soundness）。** 对[Trait 的 comptime/runtime 两相](../docs/comptime/the-comptime-phases-of-traits.md)与[闭包环境限定](../docs/type/qualified-types/closure-type.md)的专项审计发现 4 项编译器实现直接违背正式规范的行为：
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
+
+**已修复（原报告标注：待修复）· 严重度：High（Trait Coherence / Resolution & Subject Eligibility Soundness）。** 对[Trait 的 comptime/runtime 两相](../docs/comptime/the-comptime-phases-of-traits.md)与[闭包环境限定](../docs/type/qualified-types/closure-type.md)的专项审计发现 4 项编译器实现直接违背正式规范的行为：
 1. **跨相重叠冲突被放行（C25-A）**：同一 trait 的 `impl`（runtime phase）与 `comptime impl`（comptime phase）在同精度头重叠时被当成互不相交的独立域跳过检查，直接违背两相共享 coherence 规则。
 2. **特化实现缺相时错误回退到通配 `comptime impl`（C25-B）**：当更精确的实现关系（如 `impl Dual for i32`）未提供 comptime phase 时，编译器未报缺相错误，反而静默回退选择了精度更粗的通配实现 `comptime impl Dual for T`。
 3. **`pure comptime trait` 接受普通 runtime `impl`（C25-C）**：对 `pure comptime trait` 编写不带 `comptime` 修饰的普通 `impl` 未被拒绝。

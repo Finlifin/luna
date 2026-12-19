@@ -1,7 +1,7 @@
 # Issue 0079: `HashMap.entry()` Survives `clear()` / `remove()` / Rehash — 100% Safe Double-`Drop` and Corrupted-Slot UAF
 
 - **Severity**: Critical (Sev-0 Double-Free / Heap UAF)
-- **Status**: Open (verified on `dev@84a05d05`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (verified on `dev@84a05d05`)
 - **Affected Subsystem**: `library/std/collections/hash_map.fl`
   - `HashMap.entry` (`L724–737`)
   - `impl AsCell for OccupiedEntry` (`L755–768`), `VacantEntry` (`L836`), `Entry` (`L898`)

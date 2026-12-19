@@ -1,7 +1,7 @@
 # Issue 0124: `std.collections.{Vec, BinaryHeap}` Safe Double-Free via `v.append(v.ref)`, Missing `outcomes kill(self.buffer())` Across 14+ Mutators, Self-Realloc `extend_from_slice` UAF, and `with_ref` Provenance Erasure
 
 - **Severity**: Sev-0 (100% Safe Heap Double-Free / Double-Drop of Non-`Copy` Types + Universal Safe Heap UAF Across Core `Vec` & `BinaryHeap` Mutators)
-- **Status**: Open (reproduced on `sound/fixes@24530a89` / `luna-s1-w34` + `library-s1-w34`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `sound/fixes@24530a89` / `luna-s1-w34` + `library-s1-w34`)
 - **Affected Subsystem**:
   - `library/std/collections/vec.fl:473-504` (`try_append` / `append`: self-aliasing `v.append(v.ref)` duplicates raw bytes of non-`Copy` elements like `Box<T>` → double-free / double-drop; also omits `outcomes kill(self.buffer())` and `kill(other.buffer())`)
   - `library/std/collections/vec.fl:175, 240, 261, 297, 316, 325, 350, 354, 373, 405, 418, 428, 473, 497, 551, 569` (`ensure_spare`, `try_shrink_to_fit`, `shrink_to_fit`, `try_push`, `pop`, `try_insert`, `insert`, `remove`, `swap_remove`, `replace`, `set`, `truncate`, `try_append`, `append`, `try_extend_from_slice`, `extend_from_slice` all omit `outcomes kill(self.buffer())`!)

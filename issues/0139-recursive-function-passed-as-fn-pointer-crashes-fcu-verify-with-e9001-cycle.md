@@ -1,7 +1,7 @@
 # Issue 0139: Recursive / Mutually Recursive Function Passed as `fn` Pointer Crashes Verification Driver with `error[E9001]: cyclic dependency detected`
 
 - **Severity**: **High (Verification Driver Crash / False Reject on Valid Recursive Function-Pointer Programs)**
-- **Status**: `Open` on `sound/fixes@f43fa7a2` (`luna-s1-w6`, `--sysroot library-s1-w6`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` on `sound/fixes@f43fa7a2` (`luna-s1-w6`, `--sysroot library-s1-w6`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/provider.rs:1540–1556` (`collect_direct_callees`)
   - `compiler/fcu_verify/src/scc.rs:83–105` (Tarjan private-SCC discovery)

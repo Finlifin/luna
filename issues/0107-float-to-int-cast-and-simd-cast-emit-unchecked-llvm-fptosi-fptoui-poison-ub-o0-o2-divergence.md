@@ -1,7 +1,7 @@
 # Issue 0107: Safe Float-to-Int `.as(Int)` and `Simd.cast` Emit Unchecked LLVM `fptosi`/`fptoui`, Triggering Immediate `poison` UB and O0-vs-O2 Miscompilation (`O0=22 | O2=232`)
 
 - **Severity**: Sev-0 (100%-safe LLVM Undefined Behavior / `poison` miscompilation with O0-vs-O2 divergence across scalar `f32`/`f64` `.as(i*/u*)` casts and `Simd<f32/f64, N>.cast(i*/u*)`)
-- **Status**: Open on `dev@84a05d05` and verified still open on `luna-s1-w34` (`sound/fixes@24530a89`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open on `dev@84a05d05` and verified still open on `luna-s1-w34` (`sound/fixes@24530a89`)
 - **Affected Subsystem**:
   - `compiler/luna/src/host/llvm_capi_builder.rs:4788-4798` (scalar float-to-int `LLVMBuildFPToUI` / `LLVMBuildFPToSI`)
   - `compiler/luna/src/host/llvm_capi_builder.rs:7760-7780` (`simd_cast` float-to-int `LLVMBuildFPToUI` / `LLVMBuildFPToSI`)

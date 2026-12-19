@@ -1,7 +1,7 @@
 # Issue 0109: Second-Order Bypass of Issues 0073/0082 — `std.path.PathBuf.{push, pop}` Omit `outcomes kill(self.buffer())`, Enabling 100%-Safe Heap UAF on `PathBuf.as_path()` and `PathBuf.as_str()`
 
 - **Severity**: Sev-0 (100%-safe heap use-after-free in `std.path.PathBuf` at both `-O0` and `-O2`)
-- **Status**: Open on `luna-s1-w34` (`sound/fixes@24530a89`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open on `luna-s1-w34` (`sound/fixes@24530a89`)
 - **Affected Subsystem**:
   - `library/std/path/path.fl:412-414` (`PathBuf.push(*self, part: str)` omits `where outcomes modify(self) and kill(self.buffer())`)
   - `library/std/path/path.fl:440-450` (`PathBuf.pop(*self)` mutates/truncates `self.inner` without `outcomes kill(self.buffer())`)

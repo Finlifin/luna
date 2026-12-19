@@ -1,7 +1,7 @@
 # Issue 0151: All Four `std.sync` Channel Types (`oneshot`, `mpsc`, `mpmc`, `broadcast`) Allow Local Memory Views to Outlive Their Owners — 100% Safe Single-Threaded Heap Use-After-Free (`O0=88 | O2=88`)
 
 - **Severity**: **Sev-0** (100% safe single-threaded AND cross-thread heap use-after-free across ALL four `std.sync` channels: `oneshot`, `mpsc`, `mpmc`, `broadcast`)
-- **Status**: `Open` (reproduced on `sound/fixes@90d3e8f2` / `luna-s1-w7`, `--sysroot library-s1-w7`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` (reproduced on `sound/fixes@90d3e8f2` / `luna-s1-w7`, `--sysroot library-s1-w7`)
 - **Affected Subsystem**:
   - `library/std/sync/channel.fl:468` (`MpscSender.send`, plus `try_send`)
   - `library/std/sync/channel.fl:826` (`MpmcSender.send`, plus `try_send`)

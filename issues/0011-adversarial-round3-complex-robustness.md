@@ -1,5 +1,6 @@
 # Issue 0011: 对抗测试集第三轮强化报告——近期提交（`e8cd72a9..36671795`）复杂多特性交叉脆弱性审计
 
+- **Status**: Resolved — closed per triage #490 (completed/superseded legacy tracker; no open scope remains)
 - **日期**：2026-12-11
 - **被测基线**：`dev@36671795`（独立 release 快照 `/home/fin/luna/tmp/adversarial/bin/luna` 及 `bin/luna-36671795`，配套 sysroot 快照 `/home/fin/luna/tmp/adversarial/library`；历史快照 `bin/luna-9384fa67`、`bin/luna-e8cd72a9`、`bin/luna-e85d38ae` 均完整保留）
 - **存量守卫升级**：Round-1 与 Round-2 原有 599 个用例中，此前标记 `@known` 的 **264 个用例在 `dev@36671795` 上已全部修复（`XPASS`）**，已同步升级 `^attrs.layout.{base_type,width,discrete_tag}` / `builtin.mem.size_of(T)` 最新语法并剥离已解决的 `@known`，使全部 **599 个存量用例升级为主动 `PASS` 回归守卫**。

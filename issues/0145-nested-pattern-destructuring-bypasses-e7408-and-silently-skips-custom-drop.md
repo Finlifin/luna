@@ -1,7 +1,7 @@
 # Issue 0145: Nested Pattern Destructuring `let (Guard { b, tag: _ }, _) = (g, 0);` Bypasses `E7408` and Silently Skips Custom `Drop.drop(*self)` (Second-Order Bypass of `0097`)
 
 - **Severity**: **Sev-0 (Resource-Safety / RAII Soundness Bypass — Second-Order Bypass of `0097`)**
-- **Status**: `Open` on `sound/fixes@90d3e8f2` (`luna-s1-w7`, `--sysroot library-s1-w7`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: `Open` on `sound/fixes@90d3e8f2` (`luna-s1-w7`, `--sysroot library-s1-w7`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/affine_cleanup.rs` (`ExprView::LetPattern` / `ExprView::Match` only checks custom-`Drop` destructuring at the top-level pattern, ignoring nested `Record` / `Tuple` sub-patterns like `let (Guard { b, tag: _ }, _) = (g, 0);`!)
 

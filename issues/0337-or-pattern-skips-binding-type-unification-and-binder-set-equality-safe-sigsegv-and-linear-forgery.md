@@ -1,7 +1,7 @@
 # Issue 0337: `or`-Patterns (`p1 or p2`) Skip Binding Type Unification and Identical Binder-Set Verification — 100% Safe `u64 -> *i32` `SIGSEGV`, `Linear` Forgery, and Uninitialized-Stack Dereference
 
 - **Severity**: Sev-0 (100% safe arbitrary type confusion across `or`-pattern alternatives — `u64 -> *i32` `SIGSEGV`, `i32 -> Linear Ticket` forgery, AND uninitialized-stack `*i32` dereference `SIGSEGV` when one alternative omits a binder!)
-- **Status**: Open on `dev@c0029b89` (`luna-s1-perf2`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `f9e2bf73`. Originally: Open on `dev@c0029b89` (`luna-s1-perf2`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/patterns.rs:455-472` (`OwnedPatternKind::Binding` reuses `existing: LocalIdx` from `elab.or_pat_bindings` WITHOUT unifying `bind_ty` against `elab.current_local_ty(existing)`!)
   - `compiler/fcu_elab/src/patterns.rs:2942-2975` (`OwnedPatternKind::Or(alts)` collects all bindings into a single flat `BTreeMap` without verifying that EVERY alternative binds the exact same set of variable names with compatible types and mutability!)

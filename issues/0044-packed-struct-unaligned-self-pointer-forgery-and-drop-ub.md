@@ -1,5 +1,6 @@
 # Issue 0044: Method Auto-Ref & `Drop` Glue on `^attrs.packed.{byte,bit}` Forge Unaligned `*T` Pointers (LLVM UB) and Crash Codegen
 
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
 - **Severity**: High (Safe Unaligned `*T` Pointer Forgery -> LLVM `align 8` UB + `packed.bit` LLVM Crash)
 - **Category**: Packed Layout Safety (`E2211`) / Receiver Auto-Ref / Drop Glue Lowering
 - **Baseline Binary**: `/home/fin/luna/tmp/formals/row-layout-consistency/temp/luna`

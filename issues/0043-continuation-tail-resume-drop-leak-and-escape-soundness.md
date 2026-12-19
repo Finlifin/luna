@@ -1,5 +1,6 @@
 # Issue 0043: Capturing Effect `resume` Leaks Handler-Arm `Drop` Locals; Escaped `builtin.Continuation` Leaks Suspended Resources and Escapes Dead Stack Locals
 
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490)
 - **Severity**: Critical (Silent Resource/Memory Leaks on Tail `resume` & Escaped Continuations + Safe Stack/Scope Escape Bypass of `E7306`)
 - **Category**: Delimited Continuations (`builtin.Continuation`) / OSDCU Cleanup / Reachability (`memory_effects`)
 - **Baseline Binary**: `/home/fin/luna/tmp/formals/row-layout-consistency/temp/luna`

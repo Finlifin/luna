@@ -1,7 +1,7 @@
 # Issue 0095: `builtin.Continuation` Escapes Enclosing Effect Handler Frame Without `E7306` (Second-Order Bypass of `0043C` → Dead-Frame `SIGILL`)
 
 - **Severity**: Sev-0 (Escaped Continuation Outliving Destroyed Enclosing Effect Handler Stack Frame)
-- **Status**: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
 - **Affected Subsystem**:
   - `compiler/fcu_verify/src/memory_effects.rs:4631-4705` (`ExprView::EffectHandle` `Capturing` continuation dependency propagation)
 - **Formal Z3 Proof**: `tmp/formals/deep-audit/round-84a05d05/verify_w12_soundness.py` (`0095-buggy` SAT / `0095-fixed` UNSAT)

@@ -1,7 +1,7 @@
 # Issue 0242: `std.task.Future.complete_with` Unconditionally Overwrites `MaybeUninit` — Silent `Drop` Leak, `cancel()` Resurrection, and Non-Atomic State Transition
 
 - **Severity**: **Sev-1 (Resource-Safety / Concurrency Soundness in `std.task`)**
-- **Status**: `Open` on `luna-s1-wave18` (`dev@ba924ba9`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `05d36995`. Originally: `Open` on `luna-s1-wave18` (`dev@ba924ba9`)
 - **Affected Subsystem**:
   - `library/std/runtime/task.fl:361-371` (`Future.complete_with`)
   - `library/std/runtime/task.fl:373-411` (`Future.cancel`, `Future.try_take`)

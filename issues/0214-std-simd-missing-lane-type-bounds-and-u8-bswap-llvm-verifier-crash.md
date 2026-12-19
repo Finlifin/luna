@@ -1,7 +1,7 @@
 # Issue 0214: `std.simd.Simd<T, N>` Missing Lane-Type Bounds & `u8` `swap_bytes()` Emit Invalid LLVM IR (False Accept -> Verifier Crash)
 
 - **Severity**: Sev-1 (100%-safe `std.simd` API passes `luna check` and crashes `luna build` with LLVM module verifier errors)
-- **Status**: Open on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490) via `0fc107cc`. Originally: Open on `dev@ba924ba9` (`luna-s1-wave18`)
 - **Affected Subsystem**:
   - `library/std/simd/vec.fl`:
     - lines 91–457 (`impl Simd<T, N>` places integer-only and float-only methods under a single `requires is_simd_lane(T)` block without `requires is_int_lane(T)` / `requires is_float_lane(T)`)

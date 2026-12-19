@@ -1,7 +1,7 @@
 # Issue 0099: Trait-Impl Method Conformance Omits `unsafe`, `pure`, & `where` Bounds (`dyn Trait` Safe Arbitrary `raw_read`/`raw_write` `SIGSEGV` + `pure fn` Global `static` Mutation)
 
 - **Severity**: Sev-0 (Complete Safe-Code Bypass of `unsafe` via `dyn Trait` Vtable + Complete Bypass of `pure fn` P4 Purity)
-- **Status**: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
+- **Status**: Resolved — confirmed fixed on `dev@f165f6d4` (issue-closer audit vs. triage #486/#490). Originally: Open (reproduced on `sound/fixes@5992ce01`, `luna-s1-w12`, `--sysroot tmp/formals/deep-audit/library-s1-w12`)
 - **Affected Subsystem**:
   - `compiler/fcu_elab/src/pipeline.rs:1240-1311` (trait-impl method conformance check strips `UnsafeFunction`/`PureFunction` via `unwrap_fn_sig` and never validates safety, purity, reachability guarantees, or extra `where` bounds)
 - **Formal Z3 Proof**: `tmp/formals/deep-audit/round-84a05d05/verify_w13_soundness.py` (`0099A-buggy` SAT / `0099A-fixed` UNSAT; `0099B-buggy` SAT / `0099B-fixed` UNSAT)
