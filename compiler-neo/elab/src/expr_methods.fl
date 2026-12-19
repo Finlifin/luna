@@ -798,6 +798,15 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         var t = subject;
         let static_call = receiver.is_none();
         for _ in 0usize..128usize {
+            -- Use a family equation only in its proving scope. The
+            -- projection remains the receiver's stored type, and receiver
+            -- adaptation checks equality under the same substitution.
+            let tag = fc.pool.tag_of(t.core);
+            if tag matches .associated_type_call or .associated_type {
+                if self.unit.*.ptc.proven_constructor(fc.pool, t.core) is head? do {
+                    t = TypeRef.with_env(head, t.env);
+                }
+            }
             let arguments = if qualified is iface? do {
                 let target = self.child(self.node(base), 1usize)!;
                 self.trait_arguments(iface, t, target)!.ok_or(ElabErr.InvalidCall)!
@@ -1146,4 +1155,21 @@ test dual_trait_receiver_uses_one_corresponding_instance {
     let body = expr_tests.program(types, code.ref, .builtin_protocols = true).unwrap();
     std.panic.assert_eq(body.witnesses_slice().len(), 1usize);
     std.panic.assert_eq(body.witnesses_slice()[0usize].phase.*, StagePhase.runtime_phase);
+}
+
+test method_lookup_uses_an_active_associated_type_equation {
+    let defs =
+        "trait Build { assoc Slot: pure comptime fn(Type) -> Type; "
+        "fn act(x:*Slot(S)) -> u32 where S; } "
+        "struct Holder where T { value:T, } impl Holder<T> where T { fn get(*self) -> u32 { 42u32 } } "
+        "struct Key {} impl Build for Key { assoc Slot: pure comptime fn(Type) -> Type = "
+        "|s:Type| -> Type { ";
+    let tail = " } fn act(x:*Slot(S)) -> u32 where S { x.get() } }";
+    let holder = std.fmt.format("{}Holder<s>{}", defs, tail);
+    let scalar = std.fmt.format("{}u32{}", defs, tail);
+    var code = 0u16;
+    let _ = expr_tests.program(holder.as_str(), code.ref, .nested_owner = true).unwrap();
+    let missing = expr_tests.program(scalar.as_str(), code.ref, .nested_owner = true);
+    std.panic.assert(missing.is_err());
+    std.panic.assert_eq(code, 2201u16);
 }
