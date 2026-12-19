@@ -1270,7 +1270,17 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.unit.*.scheduler.rollback(region);
 
         if target_decl is d? do {
-            requirements.call(self.pt.*, self.unit.*, clauses.input, d, invoke, metas, args.as_slice())!;
+            requirements
+                .call(
+                    self.pt.*,
+                    self.unit.*,
+                    clauses.input,
+                    d,
+                    invoke,
+                    metas,
+                    clauses.env,
+                    args.as_slice(),
+                )!;
         }
 
         -- Let ordinary arguments solve the collector and implicit target types first.

@@ -218,6 +218,7 @@ struct Binder {
     quote_captures: ?cmtt.QuoteCaptures = null,
     invocations: ?*infra_invocations.Invocations = null,
     runtime_scope: ?*expr_runtime.RuntimeScope = null,
+    origins: ?requirements.OriginScope = null,
     obligations: ?*Vec<infra_methods.SignatureObligation> = null,
 
     impl use @infra_types.types;

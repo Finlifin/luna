@@ -78,6 +78,14 @@ fn is_proposition(
             return fc.pool.sort(value) == .ty;
         }
 
+        if kind == .nf_call {
+            let head? = hir.child(left, 0usize) else { return false; }
+            let decl? = sigs.initializer_reference(fc, file, head) else { return false; }
+            let scope? = file.for_decl(decl) else { return false; }
+            let target? = scope.owner(decl) else { return false; }
+            return target.item_tag
+                matches .struct_def or .enum_def or .newtype_def or .union_def or .typealias_def;
+        }
         if kind != .projection {
             return kind
                 matches .resolved_clause_param
@@ -455,6 +463,9 @@ fn bind(
 ) -> !ElabErr void where quote fc: *Fcu {
     return error ElabErr.BudgetExhausted while depth >= 128u32;
     var b = Binder.open(fc, file, decl)!;
+    if b.owner.item_tag matches .fn_def or .fn_decl {
+        b.origins = requirements.OriginScope {}
+    }
     b.evidence = unit;
     b.frames = frames;
 
