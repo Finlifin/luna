@@ -1304,3 +1304,12 @@ test projection_union_preserves_each_receiver_and_excludes_siblings {
     repair(7304u16, bad.as_str(), last.as_str());
     repair(7304u16, incomplete.as_str(), last.as_str());
 }
+
+test default_effects_do_not_add_borrows_to_closed_interface_inputs {
+    let relay = "pub fn parse(s:str) -> T where T :- Decode { T.as(Decode).decode(s) }";
+    let independent = "trait Decode { fn decode(input:str) -> Self; } ";
+    let borrowed = "trait Decode { fn decode(input:str) -> &input Self; } ";
+    let valid = std.fmt.format("{}{}", independent, relay);
+    let invalid = std.fmt.format("{}{}", borrowed, relay);
+    repair(7304u16, invalid.as_str(), valid.as_str());
+}

@@ -1,0 +1,57 @@
+use encoding.data_is_term;
+use pool.SemanticPool;
+use std.collections.HashSet;
+use std.prelude.*;
+use term_ids.{RawTermTag, TermId}
+
+struct ArgumentScope {
+    pool: *SemanticPool<>,
+    seen: HashSet<u64>,
+}
+
+impl ArgumentScope {
+    -- A nested function's own parameters are closed at the call site.
+    -- An occurrence outside those binders must wait for substitution.
+    fn closed(*self, id: TermId, frames: u32, depth: u32) -> bool {
+        let pool = self.pool.*;
+        return false while depth >= 128u32;
+        let key = (frames'bitvec ++ id.raw_u32()'bitvec).as(u64);
+        return true while self.seen.contains(key);
+        let tag = pool.tag_of(id);
+        if (tag matches .bound or .bound_large) {
+            let (level, _, _) = pool.bound_parts(id);
+            return level < frames;
+        }
+        return false while (tag matches .hole or .rigid_runtime or .rigid_type or .rigid_value);
+        return false while (tag
+            matches .comptime_call or .associated_type or .associated_value or .associated_type_call);
+        if data_is_term(tag) {
+            return false while not self
+                .closed(TermId.from_raw(pool.data_of(id)).unwrap(), frames, depth + 1u32);
+        }
+        let inner = frames + (tag == RawTermTag.function).select(1u32, 0u32);
+        for i in 0usize..pool.extra_slice(id).len_usize() {
+            continue while not pool.extra_is_term(id, i);
+            let term = TermId.from_raw(pool.extra_word(id, i).unwrap()).unwrap();
+            return false while not self.closed(term, inner, depth + 1u32);
+        }
+        let _ = self.seen.insert(key);
+        true
+    }
+}
+
+-- A quote needs only the identity. Unlike an ordinary comptime
+-- argument, a global runtime term need not supply a runtime value.
+pub fn closed_identity(pool: *SemanticPool<>, term: TermId) -> bool {
+    var scope = ArgumentScope { pool: pool, seen: HashSet<u64>.new() }
+    scope.ref.closed(term, 0u32, 0u32)
+}
+
+pub fn all_closed(pool: *SemanticPool<>, terms: Slice<TermId>) -> bool {
+    var scope = ArgumentScope { pool: pool, seen: HashSet<u64>.new() }
+    for i in 0usize..terms.len() {
+        return false while pool.sort(terms[i].*) == .runtime_val
+            or not scope.ref.closed(terms[i].*, 0u32, 0u32);
+    }
+    true
+}

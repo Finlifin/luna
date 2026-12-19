@@ -94,8 +94,7 @@ fn merged(pt: *PerThread<fc>, input: UnitInput, target: Target) -> !ElabErr Term
             return error ElabErr.InvalidType while pool.sort(subject) != .ty;
 
             let head? = luna_resolution.nominal_head(fc, subject) else {
-                return error ElabErr.InvalidType while not infra_rows
-                    .all_closed(pool, [subject].as_slice());
+                return error ElabErr.InvalidType while not luna_pool.all_closed(pool, [subject].as_slice());
                 return result.ref.freeze(fc);
             }
 

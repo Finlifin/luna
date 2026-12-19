@@ -60,7 +60,7 @@ fn closed_type(b: *Binder, id: HirNodeId) -> ?TermId {
     return null while not (tag matches .path or .resolved_def or .nf_call);
     let t = b.resolve(id).ok()?;
     let pool = b.fc.*.pool;
-    return null while pool.sort(t) != .ty or not infra_rows.all_closed(pool, [t].as_slice());
+    return null while pool.sort(t) != .ty or not luna_pool.all_closed(pool, [t].as_slice());
     t
 }
 
@@ -147,7 +147,7 @@ fn routes(
     let scope = b.input.owner(parent)?;
     return null while not (scope.item_tag matches .impl_def or .impl_trait_def);
     let receiver = b.ref.receiver().ok()?;
-    return null while not infra_rows.all_closed(fc.pool, [receiver].as_slice());
+    return null while not luna_pool.all_closed(fc.pool, [receiver].as_slice());
 
     let h = b.input.hir;
     let count = n.children.len_usize();

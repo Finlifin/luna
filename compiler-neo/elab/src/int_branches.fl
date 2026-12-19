@@ -183,7 +183,7 @@ fn function(b: *Binder, decl: DeclId, subject: TermId) -> ?Vec<Piece> {
         continue while leaf == .call and terminal(def.ref, tail);
         return null while not (leaf matches .path or .resolved_def);
         let result = def.ref.resolve(tail).ok()?;
-        return null while pool.sort(result) != .ty or not infra_rows.all_closed(pool, [result].as_slice());
+        return null while pool.sort(result) != .ty or not luna_pool.all_closed(pool, [result].as_slice());
         pieces.push(Piece { domain: bands.get(i)?, value: result });
     }
     pieces

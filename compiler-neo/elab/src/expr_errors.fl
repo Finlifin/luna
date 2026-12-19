@@ -98,8 +98,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
                 -- Never equate an open variable in the producer with
                 -- the same numeric binder slot in the caller.
-                return error ElabErr.TypeMismatch while not infra_rows
-                    .all_closed(fc.pool, items.as_slice());
+                return error ElabErr.TypeMismatch while not luna_pool.all_closed(fc.pool, items.as_slice());
             },
             _ => return error ElabErr.TypeMismatch,
         }
@@ -254,7 +253,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         -- Decide a closed comparison after substituting the producer's
         -- arguments. Open identities still need a caller branch proof.
-        if infra_rows.all_closed(fc.pool, [a.core, c.core].as_slice()) {
+        if luna_pool.all_closed(fc.pool, [a.core, c.core].as_slice()) {
             return a == c == comparison.equal;
         }
         for i in 0usize..self.unit.*.type_tests.len() {

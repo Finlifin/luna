@@ -246,7 +246,7 @@ pub fn validate_layouts(
             } else {
                 continue while meta.kind != .packed_bit
                     or not (reason matches .UnsizedType or .LayoutOverflow);
-                continue while not infra_rows.all_closed(fc.pool, [core].as_slice());
+                continue while not luna_pool.all_closed(fc.pool, [core].as_slice());
 
                 var d =
                     CompilerDiag<>

@@ -350,7 +350,7 @@ fn parameter_storage(fc: *Fcu<>, unit: *UnitElab<>, original: TypeRef) -> TypeRe
     return original while original.has_runtime_env()
         or not (tag matches .associated_type or .bound or .bound_large or .rigid_type);
     let concrete? = unit.ptc.proven_constructor(fc.pool, original.core) else { return original; }
-    return original while not infra_rows.all_closed(fc.pool, [concrete].as_slice());
+    return original while not luna_pool.all_closed(fc.pool, [concrete].as_slice());
     TypeRef.pure_core(concrete)
 }
 

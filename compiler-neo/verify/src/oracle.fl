@@ -227,6 +227,21 @@ impl Draft {
                 d.transports_elements = true;
             }
         }
+
+        -- A default effect bound does not imply a default borrow. When
+        -- every input type is closed, a checked interface with no result
+        -- sources cannot hide an element of a still-open type parameter.
+        -- Preserve opaque dispatch for unresolved formal types.
+        if d.declared_bound and not sig.declares_reach and sig.returns.is_empty() and sig.result.is_some() {
+            if sig.function is callable? do {
+                let n = fc.pool.extra_word(callable, 1usize).ok_or(VerifyErr.CfgMalformed)!;
+                var formals = Vec<luna_pool.TermId>.new();
+                for i in 0usize..n.as(usize) {
+                    formals.push(signatures.term(fc.pool, callable, 2usize + i)!);
+                }
+                d.empty_result = luna_pool.all_closed(fc.pool, formals.as_slice());
+            }
+        }
         d
     }
 

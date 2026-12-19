@@ -567,7 +567,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
 
-        return t while not infra_rows.all_closed(pool, terms.as_slice())
+        return t while not luna_pool.all_closed(pool, terms.as_slice())
             and (n != 0usize or not self.open_field_query(d, terms.as_slice()));
         var source = self.input.*;
         var previous = source.type_calls;

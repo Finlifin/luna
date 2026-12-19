@@ -44,7 +44,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let selected = self.trial_method(subject, iface, values.as_slice(), false, .requested = phase)!;
         if selected.is_none() {
             args.push(subject.core);
-            return error ElabErr.UnresolvedMandatoryObligation while not infra_rows
+            return error ElabErr.UnresolvedMandatoryObligation while not luna_pool
                 .all_closed(fc.pool, args.as_slice());
         }
         self.emit(n, RawOp.lit_bool, selected.is_some().select(1u64, 0u64), result)

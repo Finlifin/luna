@@ -72,9 +72,7 @@ impl:type_app Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let body = self.unit.*.body.body;
         let view = luna_body_ir.BodyExprView<.body = body> { id: value }
         if view is .constant(.term(identity)) do {
-            if
-                fc.pool.sort(identity) == .runtime_val and not infra_rows.closed_identity(fc.pool, identity)
-            {
+            if fc.pool.sort(identity) == .runtime_val and not luna_pool.closed_identity(fc.pool, identity) {
                 -- Retain the original carrier for the lexical freeze audit.
                 -- The lift describes the consumer, not the receiver binder.
                 return self
