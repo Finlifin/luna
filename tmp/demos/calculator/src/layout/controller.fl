@@ -24,6 +24,7 @@ impl Orbit {
             .copy => {
                 let text = self.calc.display();
                 self.input.copied.* = win.set_clipboard(text.as_str());
+                self.copied_remaining.* = 1.5f32;
             },
             .key(slot) => self.calc.press(self.keys[slot].*.action),
             .history(index) => self.calc.press(Action.history(index)),
@@ -112,4 +113,16 @@ impl MountableView<Change, Target, .H = layout.Slots> for Orbit {
     }
 
     fn tick(*self, dt: f32) -> bool = self.motion.tick(dt, self.input.*);
+
+    -- Copy from either the button or menu shows the same transient feedback.
+    fn sample_inputs(*self, dt: f32, scope: *Scope) -> bool {
+        let active = self.tick(dt);
+        if self.input.copied.* {
+            self.copied_remaining.* -= dt;
+            return true while self.copied_remaining.* > 0.0f32;
+            self.input.copied.* = false;
+            scope.publish(Change.display);
+        }
+        active
+    }
 }

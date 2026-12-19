@@ -47,6 +47,9 @@ pub fn main() -> i32 {
     var win = DesktopWindow.open("Silver Gallery", 1200u32, 800u32)! {
         _ => return 3i32,
     }
+    let _ = win.menu_key("Previous component", .up);
+    let _ = win.menu_key("Next component", .down);
+    let _ = win.menu_key("Next field", .tab);
     win.accept_text(true);
     let cfg = window_config { title: "Silver Gallery", width: 1200u32, height: 800u32, target_hz: 240u32 }
     let app = SilverApp.new_wgpu_fallback(cfg, Theme.silver_light())! {

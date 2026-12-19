@@ -55,3 +55,5 @@ tmp/demos/maya/run.sh --smoke
 `SILVER_TRACE=1 tmp/demos/maya/run.sh --profile-window` 在窗口映射后请求最大化并连续旋转 540 帧。检查稳定后的物理尺寸，前 60 帧包括映射、缩放和管线预热。标准错误中的 `orbit` 行记录帧号、物理宽高、CPU 准备耗时、最近的呈现时间和刷新周期，时间单位为纳秒。用相邻 `silver presented` 时间差核对实际呈现间隔。合成器不提供反馈时无法从提交次数推断显示帧率。
 
 `--profile-fence` 额外逐帧等待 GPU 完成，`viewport fence` 包含上传、命令录制、提交和等待，单独列出交换链图像获取时间。CPU 准备与 fence 耗时相加可检查 240 Hz 的 4.167 毫秒绘制预算，呈现间隔仍受显示模式和合成器限制。两项窗口采样都要求直接渲染可用。
+
+右键打开命令菜单。Shift 加右键保留原有径向菜单，Alt 加右键控制相机。

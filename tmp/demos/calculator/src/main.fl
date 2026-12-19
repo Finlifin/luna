@@ -23,13 +23,19 @@ fn launch_error(message: str) -> i32 {
 }
 
 pub fn main() -> i32 {
-    let win = DesktopWindow.open("Orbit  /  Silver", W, H)! {
+    var win = DesktopWindow.open("Orbit  /  Silver", W, H)! {
         DesktopErr.NativeUnavailable =>
             return launch_error("Cannot load libsilver_window.so. Run tmp/demos/calculator/run.sh from the Luna repository."),
         DesktopErr.CreateWindowFailed =>
             return launch_error("Cannot open a Wayland window. Check WAYLAND_DISPLAY and XDG_RUNTIME_DIR in your desktop session."),
         _ => return launch_error("Window initialization failed."),
     }
+    let _ = win.menu_text("Copy result", 'x');
+    let _ = win.menu_key("Equals", .enter);
+    let _ = win.menu_key("Erase digit", .backspace);
+    let _ = win.menu_key("Clear", .delete);
+    let _ = win.menu_text("Toggle theme", 't');
+    let _ = win.menu_text("Toggle motion", 'm');
     var session = DesktopSession<Mounted>.new(win, mount(), Mounted.new(Orbit.new()));
     session.run()
 }

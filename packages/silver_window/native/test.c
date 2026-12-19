@@ -209,6 +209,30 @@ int main(void) {
     free(pixels);
     assert(!sw_ready(w));
   }
+  // Use an ungrabbed popup for the synthetic pointer serial. Real pointer
+  // presses supply the compositor serial and grab before the first commit.
+  assert(sw_menu_item(w, "Copy", 'c', 2));
+  assert(sw_menu_item(w, "Toggle", 't', -1));
+  w->x = w->w - 2;
+  w->y = w->h - 2;
+  button(w, NULL, 0, 0, 273, 1);
+  assert(w->menu.surface);
+  assert(wl_display_roundtrip(w->display) >= 0);
+  assert(w->menu.ready && !w->menu.dirty);
+  while (sw_poll(w, &ignored)) assert(!w->closed);
+  menu_key(w, XKB_KEY_Down);
+  menu_key(w, XKB_KEY_Return);
+  assert(!w->menu.surface);
+  assert(sw_poll(w, &ignored) == 3 && ignored.x == 'c' && ignored.y == 2);
+  assert(menu_open(w, 0));
+  menu_hover(w, 23, MENU_ROW + MENU_PAD);
+  w->menu.inside = true;
+  button(w, NULL, 0, 0, 272, 1);
+  button(w, NULL, 0, 0, 272, 0);
+  assert(sw_poll(w, &ignored) == 4 && !strcmp(ignored.text, "t"));
+  assert(menu_open(w, 0));
+  menu_key(w, XKB_KEY_Escape);
+  assert(!w->menu.surface);
   // A declined close must leave the compositor and frame path usable.
   Event e;
   while (sw_poll(w, &e))

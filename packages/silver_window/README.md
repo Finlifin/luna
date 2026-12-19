@@ -53,3 +53,10 @@ Silver 复用自己的实例、字形图集、图层和 GLSL 片元着色器。W
 生产者完成写入后发布递增的非零序号。合成线程按在途槽获取只读帧。两个平面分别描述 Y、交错 UV，可共享同一 fd，需提供有效的 DRM modifier、字节偏移与行跨度。支持 NV12 和高位对齐的 P010，每个平面各自对应一个单平面 Vulkan image。可见区域从左上角开始，aspect 为包含像素长宽比的显示宽高比。导入会复制 fd，原 fd 及底层存储归生产者。每个槽在 GPU 栅栏完成后才能换帧和释放引用。关闭时等待设备空闲后释放剩余帧。生产者需允许同一帧存在多个引用。
 
 [Silver GUI](../silver_gui/MOUNTING.md) 的 `scope.surface(change, framebuffer { width: 960px, height: 540px })` 只登记绘制失效。模型在 `sample_inputs` 观察到新序号时发布 change，暂停时可返回 false 停止请求帧。布局、裁剪、圆角和动画跟随普通节点。未挂接来源时保留背景色。导入不支持时返回失败，框架不读回视频像素。
+
+### 右键菜单
+
+用 `win.menu_key("Copy", .char(99u8), .ctrl = true)` 注册按键命令，
+用 `win.menu_text("Play / Pause", ' ')` 注册由文本输入驱动的命令。每个窗口至多 24 项，
+空标签、无效按键和打开菜单期间的注册返回 false。未注册时保留普通右键事件。
+Wayland 使用独立的 xdg_popup。右键打开，单击或方向键加 Enter 选择，Esc 或单击外部关闭。

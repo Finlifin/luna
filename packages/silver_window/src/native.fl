@@ -47,6 +47,27 @@ pub enum DesktopKey {
 derive Clone, Copy, Eq, Debug for DesktopKey;
 
 impl DesktopKey {
+    pub pure fn to_xkb(self) -> i32 {
+        self match {
+            .enter => 0xff0di32,
+            .backspace => 0xff08i32,
+            .tab => 0xff09i32,
+            .escape => 0xff1bi32,
+            .delete => 0xffffi32,
+            .up => 0xff52i32,
+            .down => 0xff54i32,
+            .left => 0xff51i32,
+            .right => 0xff53i32,
+            .home => 0xff50i32,
+            .end => 0xff57i32,
+            .page_up => 0xff55i32,
+            .page_down => 0xff56i32,
+            .fn_key(n) => if n >= 1u8 and n <= 12u8 { 0xffbdi32 + n.as(i32) } else { 0i32 },
+            .char(n) => if n >= 32u8 and n <= 126u8 { n.as(i32) } else { 0i32 },
+            .unknown => 0i32,
+        }
+    }
+
     pub pure fn from_xkb(sym: i32) -> Self =
         when {
             sym == 0xFF0Di32 => DesktopKey.enter,
@@ -130,6 +151,7 @@ const Native: Type = DynamicLink {
     sw_caption_present: fn(usize, usize, u32, u32) -> i32,
     sw_close: fn(usize) -> void,
     sw_title: fn(usize, usize) -> void,
+    sw_menu_item: fn(usize, usize, i32, i32) -> i32,
     sw_copy: fn(usize, usize) -> i32,
     sw_paste: fn(usize) -> usize,
     sw_drag: fn(usize, usize, i32) -> i32,
@@ -505,6 +527,23 @@ impl DesktopWindow {
         let h = self.handle.*;
         let _ = with_cstr(title, |p| unsafe { api.sw_title(h, p.addr()) });
     }
+
+    -- Unregistered windows continue to receive ordinary right clicks.
+    fn menu_item(*self, label: str, sym: i32, mods: i32) -> bool {
+        let api = self.lib;
+        let h = self.handle.*;
+        let ok = with_cstr(label, |p| unsafe { api.sw_menu_item(h, p.addr(), sym, mods) })! {
+            _ => return false,
+        }
+        ok != 0i32
+    }
+
+    pub fn menu_key(*self, label: str, key: DesktopKey, .ctrl: bool = false, .shift: bool = false, .alt: bool = false) -> bool {
+        let mods = shift.select(1i32, 0i32) + ctrl.select(2i32, 0i32) + alt.select(4i32, 0i32);
+        self.menu_item(label, key.to_xkb(), mods)
+    }
+
+    pub fn menu_text(*self, label: str, ch: char) -> bool = self.menu_item(label, ch.as(i32), -1i32);
 
     pub fn set_clipboard(*self, text: str) -> bool {
         let api = self.lib;

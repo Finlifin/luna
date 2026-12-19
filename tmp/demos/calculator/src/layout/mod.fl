@@ -80,6 +80,7 @@ struct Orbit {
     calc: Calc,
     input: Interaction,
     motion: Motion,
+    copied_remaining: f32 = 0.0f32,
     keys: Array<KeySpec, KEY_COUNT>,
     palette: Palette,
     sheet: KeyStyles,

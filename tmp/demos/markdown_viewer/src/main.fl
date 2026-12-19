@@ -251,9 +251,13 @@ pub fn main() -> i32 {
         return run_snapshot(path.as_str(), light);
     }
 
-    let win = DesktopWindow.open("Silver Markdown", 1200u32, 800u32, .decoration = .client)! {
+    var win = DesktopWindow.open("Silver Markdown", 1200u32, 800u32, .decoration = .client)! {
         _ => return 3i32,
     }
+    let _ = win.menu_key("Copy selection", .char(99u8), .ctrl = true);
+    let _ = win.menu_key("Select all", .char(97u8), .ctrl = true);
+    let _ = win.menu_key("Clear selection", .char(108u8), .ctrl = true);
+    let _ = win.menu_key("Toggle theme", .char(100u8), .ctrl = true);
     let cfg = window_config { title: "Silver Markdown", width: 1200u32, height: 800u32, target_hz: 240u32 }
     let app = SilverApp.new_wgpu_fallback(cfg, Theme.from_colors(MarkdownTheme.reading_colors(.dark)))! {
         _ => return 4i32,

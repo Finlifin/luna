@@ -309,6 +309,11 @@ fn play(api: *Decoder, handle: usize, path: str) -> i32 {
     var win = DesktopWindow.open("Silver  /  Player", W, H)! {
         _ => return fail("Cannot open Wayland"),
     }
+    let _ = win.menu_text("Play / Pause", ' ');
+    let _ = win.menu_text("Mute / Unmute", 'm');
+    let _ = win.menu_key("Back", .left);
+    let _ = win.menu_key("Forward", .right);
+    let _ = win.menu_key("Restart", .home);
 
     -- The caller owns the decoder until this session and its GPU flights drop.
     let linked = unsafe { win.attach_dma_feed(api.player_feed(handle)) }

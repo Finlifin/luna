@@ -537,6 +537,12 @@ impl MountableView<Change, Command> for Viewer {
                                 if self.copy_current_selection(win) {
                                     scope.refresh();
                                 }
+                            } else if ch == 'l' or ch == 'L' {
+                                self.md.clear_selection();
+                                scope.refresh();
+                            } else if ch == 'd' or ch == 'D' {
+                                self.dark.* = not self.dark.*;
+                                scope.set_colors(self.scheme());
                             } else if ch == 'a' or ch == 'A' {
                                 if self.md.select_all_text() {
                                     let bytes = self.md.selected_byte_len();

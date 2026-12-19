@@ -1,4 +1,5 @@
 use animation.Motion;
+use silver_gui.MountableView;
 use interaction.{Interaction, Target}
 use layout.{Change, Mounted}
 use layout.{Orbit, hit, mount}
@@ -302,4 +303,13 @@ test static_sections_survive_history_and_refresh {
     assert_eq(app.full_rebuilds(), 1u64);
     assert(app.theme().colors() == next);
     assert(not app.theme().use_squircle);
+}
+
+test copy_feedback_expires {
+    var orbit = Mounted.new(Orbit.new());
+    orbit.model.input.copied = true;
+    orbit.model.copied_remaining = 1.5f32;
+    assert(orbit.model.sample_inputs(0.25f32, orbit.scope.ref) and orbit.model.input.copied);
+    let _ = orbit.model.sample_inputs(1.25f32, orbit.scope.ref);
+    assert(not orbit.model.input.copied);
 }

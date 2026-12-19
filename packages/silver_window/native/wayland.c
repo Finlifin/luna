@@ -58,7 +58,24 @@ typedef struct {
   char *data;
 } Transfer;
 
+typedef struct {
+  char *label;
+  int sym, mods;
+} MenuItem;
+typedef struct {
+  MenuItem items[24];
+  int count, hover, height;
+  struct wl_surface *surface;
+  struct xdg_surface *xdg;
+  struct xdg_popup *role;
+  struct wp_viewport *view;
+  Buffer buffers[3];
+  bool ready, dirty, inside;
+} Popup;
+
 typedef struct Window {
+  Popup menu;
+  uint32_t menu_release;
   struct Picker *picker;
   struct zxdg_exporter_v2 *exporter;
   struct zxdg_importer_v2 *importer;
@@ -571,6 +588,7 @@ static uint32_t swap_rb(uint32_t c) {
   return (c & 0xff00) | ((c & 255) << 16) | ((c >> 16) & 255);
 }
 #include "caption.h"
+#include "popup.h"
 
 int sw_present(Window *w, const uint8_t *p, int width, int height, int native) {
   if (width != sw_width(w) || height != sw_height(w) || !p)
@@ -595,6 +613,11 @@ static void mouse(Window *w, int kind, int button) {
 static void motion(void *d, struct wl_pointer *p, uint32_t time, wl_fixed_t x,
                    wl_fixed_t y) {
   Window *w = d;
+  if (p && w->menu.surface) {
+    if (w->menu.inside)
+      menu_hover(w, wl_fixed_to_int(x), wl_fixed_to_int(y));
+    return;
+  }
   w->x = wl_fixed_to_int(x);
   w->y = wl_fixed_to_int(y);
   bool title = p ? w->caption.inside : w->caption.touching;
@@ -684,6 +707,7 @@ static void apply_cursor(Window *w) {
 static void enter(void *d, struct wl_pointer *p, uint32_t serial,
                   struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
   Window *w = d;
+  w->menu.inside = s == w->menu.surface;
   w->caption.inside = s == w->caption.surface;
   w->pointer_inside = true;
   w->enter_serial = serial;
@@ -696,6 +720,11 @@ static void leave(void *d, struct wl_pointer *p, uint32_t serial,
   w->pointer_inside = false;
   w->drag_serial = 0;
   w->caption.edge = 0;
+  if (w->menu.inside) {
+    w->menu.inside = false;
+    menu_hover(w, -1, -1);
+    return;
+  }
   if (w->caption.inside) {
     w->caption.inside = false;
     w->caption.down = w->caption.over = 0;
@@ -723,6 +752,19 @@ static void button(void *d, struct wl_pointer *p, uint32_t serial,
   if (w->clock.trace)
     fprintf(stderr, "silver %s %llu\n", state ? "press" : "release",
             (unsigned long long)sw_now_ns());
+  if (w->menu.surface) {
+    if (state) menu_activate(w, w->menu.inside && code == 272 ? w->menu.hover : -1);
+    w->menu_release = state ? code : 0;
+    return;
+  }
+  if (!state && w->menu_release == code) {
+    w->menu_release = 0;
+    return;
+  }
+  if (state) w->menu_release = 0;
+  if (state && code == 273 && !w->caption.inside && !key_modifiers(w->keys) &&
+      menu_open(w, serial))
+    return;
   if (caption_button(w, w->caption.inside, serial, time, code, state)) return;
   if (code == 272) w->drag_serial = state ? serial : 0;
   int id = code == 272 ? 1 : code == 273 ? 3 : 2;
@@ -730,7 +772,7 @@ static void button(void *d, struct wl_pointer *p, uint32_t serial,
 }
 static void axis(void *d, struct wl_pointer *p, uint32_t time, uint32_t axis,
                  wl_fixed_t value) {
-  if (!axis && value && !((Window *)d)->caption.inside)
+  if (!((Window *)d)->menu.surface && !axis && value && !((Window *)d)->caption.inside)
     emit(d, 8, value < 0 ? 1 : -1, 0, 0, NULL);
 }
 static const struct wl_pointer_listener pointer_listener = {.enter = enter,
@@ -816,7 +858,7 @@ static void blur(void *d, struct wl_keyboard *k, uint32_t serial,
                  struct wl_surface *s) {
   Window *w = d;
   w->repeat_at = 0;
-  emit(w, 9, 0, 0, 0, NULL);
+  if (!w->menu.surface) emit(w, 9, 0, 0, 0, NULL);
 }
 static void mods(void *d, struct wl_keyboard *k, uint32_t serial,
                  uint32_t depressed, uint32_t latched, uint32_t locked,
@@ -847,6 +889,10 @@ static void key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t time,
   if (!state) {
     if (w->repeat_key == code + 8)
       w->repeat_at = 0;
+    return;
+  }
+  if (w->menu.surface) {
+    if (w->keys) menu_key(w, xkb_state_key_get_one_sym(w->keys, code + 8));
     return;
   }
   key_event(w, code + 8);
@@ -1066,6 +1112,9 @@ void sw_close(Window *w) {
   }
   for (unsigned i = 0; i < w->count; i++)
     free(w->queue[(w->head + i) % 256].text);
+  menu_close(w);
+  for (int i = 0; i < w->menu.count; ++i) free(w->menu.items[i].label);
+  for (int i = 0; i < 3; ++i) discard(&w->menu.buffers[i]);
   free(w->last.text);
   free(w->paste);
   free(w->copy);
@@ -1302,6 +1351,7 @@ void sw_wait_many(Window **windows, size_t n, int ms) {
   bool services = false;
   for (size_t i = 0; i < n; i++) {
     caption_default(windows[i]);
+    menu_paint(windows[i]);
     if (windows[i]->picker || windows[i]->accessibility)
       services = true;
     if (windows[i]->count || windows[i]->closed)

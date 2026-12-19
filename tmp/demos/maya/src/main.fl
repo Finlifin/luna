@@ -18,6 +18,11 @@ fn window(app: *Editor, c: *Canvas, smoke: bool, direct: bool, profile: bool, me
     var win = DesktopWindow.open("Flurry  |  Polygon Modeling", 1280u32, 800u32)! {
         _ => return 3,
     }
+    let _ = win.menu_key("Undo", .char(122u8), .ctrl = true);
+    let _ = win.menu_key("Redo", .char(121u8), .ctrl = true);
+    let _ = win.menu_key("Duplicate", .char(100u8), .ctrl = true);
+    let _ = win.menu_key("Save", .char(115u8), .ctrl = true);
+    let _ = win.menu_key("Delete", .delete);
 
     c.direct.* = direct and win.open_viewport();
     return 7 while profile and not c.direct.*;
