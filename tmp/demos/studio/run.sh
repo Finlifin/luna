@@ -15,18 +15,30 @@ if [ "${1:-}" = --build-only ]; then
     build_only=true
 fi
 out="$PWD/$demo/target/luna/$os"
-mkdir -p "$out"
+build_dir="$PWD/$demo/target/build/$os"
+mkdir -p "$out" "$build_dir"
 compiler=$(sh tmp/demos/compiler.sh)
-packages/silver_grid/native/build.sh "$out" "$os"
-packages/silver_vterm/native/build.sh "$out" "$os"
+packages/silver_grid/native/build.sh "$build_dir" "$os"
+packages/silver_vterm/native/build.sh "$build_dir" "$os"
 build() {
-    "$compiler" build "$demo" --release --sysroot library --cache-dir "target/silver-studio-$os" -o "$out/$exe" "$@"
+    "$compiler" build "$demo" --release --sysroot library --cache-dir "target/silver-studio-$os" -o "$build_dir/$exe" "$@"
 }
 if [ "$os" = windows ]; then
     build --target x86_64-pc-windows-gnu
 else
     build
 fi
+# Stage only runtime files. Keep generated sources and debug symbols in
+# the build tree. Rename each file so running instances keep their images.
+if [ "$os" = windows ]; then
+    libs="silver_grid.dll silver_session.dll"
+else
+    libs="libsilver_window.so libsilver_grid.so libsilver_session.so"
+fi
+for file in $libs "$exe"; do
+    cp "$build_dir/$file" "$out/$file.tmp"
+    mv "$out/$file.tmp" "$out/$file"
+done
 if "$build_only"; then
     exit 0
 fi
