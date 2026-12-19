@@ -1,4 +1,7 @@
 mod surface;
+mod keyboard;
+
+pub use keyboard.terminal_key;
 
 pub use silver_window.native.{DesktopEvent, DesktopKey, KeyMod}
 pub use surface.{Cell, GridErr, Surface}

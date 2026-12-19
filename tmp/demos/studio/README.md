@@ -23,7 +23,8 @@ Windows x64 从 Linux 用 Zig 交叉编译，运行需要 Wine。只构建时在
 - Ctrl+F 输入关键词，Enter 查找，F3 查找下一处。Ctrl+Z / Ctrl+Y 撤销和重做。
   Shift 加方向键或拖动选择，Ctrl+A / C / X / V 全选、复制、剪切和粘贴。
 - 终端支持滚轮、Shift+PgUp / PgDn 和 Ctrl+Shift+C / V。启用 SGR 鼠标报告的程序可接收鼠标事件。
-  Linux 使用 PTY 和 SHELL。Windows 使用 cmd.exe、标准流管道和本地命令输入行，
+  Linux 通过 PTY 给 SHELL 发送 Alt+Backspace（ESC、DEL）、Alt+字母及带修饰键的方向键和功能键。
+  Windows 本地命令行支持 Alt+Backspace 按空白分词删除。Windows 使用 cmd.exe、标准流管道和本地命令输入行，
   每次提交一行。没有 ConPTY 依赖，也不模拟旧式 Win32 控制台屏幕缓冲区或键盘事件。
 
 ## 绘制和验证
@@ -40,3 +41,5 @@ tmp/demos/studio/run.sh --replay
 
 三个入口都可在脚本名后插入 `--wine`。分别检查真实子进程收发和编辑历史、
 连续两帧字形像素回读，以及分屏输入、撤销、焦点切换和命令提交。正常绘制不回读像素。
+
+Linux 上运行 `tmp/demos/studio/test-fish.sh`，通过真实交互式 Fish 检查 Alt+Backspace 回放后提交的命令。

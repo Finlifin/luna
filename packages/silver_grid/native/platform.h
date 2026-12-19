@@ -82,12 +82,22 @@ static LRESULT CALLBACK dispatch(HWND hwnd, UINT msg, WPARAM w, LPARAM l) {
     ValidateRect(hwnd, NULL);
     post(p, 2, p->width, p->height, 0);
     return 0;
+  case WM_SYSKEYDOWN:
+    // Keep system shortcuts, including Alt+F4, with DefWindowProc.
+    if (w != VK_BACK || !(l & (1L << 29)))
+      return DefWindowProcW(hwnd, msg, w, l);
+    // fall through
   case WM_KEYDOWN:
     post(p, 3, key((int)w),
-         ((GetKeyState(VK_CONTROL) & 0x8000) ? 2 : 0) |
+         (msg == WM_SYSKEYDOWN ? 4 : 0) |
+             ((GetKeyState(VK_CONTROL) & 0x8000) ? 2 : 0) |
              ((GetKeyState(VK_SHIFT) & 0x8000) ? 1 : 0),
          0);
     return 0;
+  case WM_SYSCHAR:
+    if (w == '\b')
+      return 0;
+    return DefWindowProcW(hwnd, msg, w, l);
   case WM_CHAR:
     if (w >= 0xd800 && w <= 0xdbff)
       p->high = (WCHAR)w;

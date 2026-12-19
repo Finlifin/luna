@@ -114,6 +114,31 @@ fn edit(doc: *Editor, key: DesktopKey, mods: KeyMod) -> bool {
     true
 }
 
+-- Only the Windows pipe frontend edits a local command. PTY clients own
+-- their own word boundaries and receive the original key sequence.
+fn erase_command_word(doc: *Editor) {
+    let sel = doc.selection();
+    if sel.empty() {
+        let line = doc.contents();
+        var at = 0usize;
+        var start = 0usize;
+        var space = true;
+        while at < sel.caret {
+            let (ch, _) = builtin.text.decode_utf8_char(line.as_str(), at.as(u64)).unwrap();
+            let blank = ch.is_whitespace();
+            if space and not blank {
+                start = at;
+            }
+            space = blank;
+            at = silver_editor.cluster_end(line.as_str(), at);
+        }
+        let _ = doc.move_to(start, true);
+    }
+    doc.erase()! {
+        _ => return,
+    }
+}
+
 impl App {
     fn reveal(*self) {
         self.view.reveal(self.doc, self.layout.editor_rows.*, self.layout.term_cols.* + 3usize);
@@ -246,7 +271,7 @@ impl App {
     }
 
     fn term_key(*self, key: DesktopKey, mods: KeyMod) {
-        if mods.shift and (key == DesktopKey.page_up or key == DesktopKey.page_down) {
+        if mods.shift and not mods.ctrl and not mods.alt and (key == DesktopKey.page_up or key == DesktopKey.page_down) {
             self
                 .term
                 .set_scroll_offset(
@@ -259,7 +284,9 @@ impl App {
             return;
         }
         inline if build.target.is_windows() {
-            if key == DesktopKey.enter {
+            if key == DesktopKey.backspace and mods.alt {
+                erase_command_word(self.command);
+            } else if key == DesktopKey.enter {
                 var line = self.command.contents();
                 line.push_str("\r\n");
                 self.write(line.as_str());
@@ -271,50 +298,10 @@ impl App {
             }
             return;
         }
-        if mods.ctrl {
-            let c = letter(key);
-            if c >= 97u8 and c <= 122u8 {
-                var ctrl = String.new();
-                ctrl.push_char((c - 96u8).as(char));
-                self.write(ctrl.as_str());
-            }
-            return;
+        let bytes = silver_grid.terminal_key(self.term, key, mods);
+        if not bytes.is_empty() {
+            self.write(bytes.as_str());
         }
-        let code = key match {
-            .enter => self.term.enter(),
-            .tab => if mods.shift { "\x{1b}[Z" } else { "\t" },
-            .fn_key(
-                n,
-            ) =>
-                n match {
-                    1u8 => "\x{1b}OP",
-                    2u8 => "\x{1b}OQ",
-                    3u8 => "\x{1b}OR",
-                    4u8 => "\x{1b}OS",
-                    5u8 => "\x{1b}[15~",
-                    6u8 => "\x{1b}[17~",
-                    7u8 => "\x{1b}[18~",
-                    8u8 => "\x{1b}[19~",
-                    9u8 => "\x{1b}[20~",
-                    10u8 => "\x{1b}[21~",
-                    11u8 => "\x{1b}[23~",
-                    12u8 => "\x{1b}[24~",
-                    _ => return,
-                },
-            .escape => "\x{1b}",
-            .backspace => "\x{7f}",
-            .delete => "\x{1b}[3~",
-            .up => self.term.arrow(.up),
-            .down => self.term.arrow(.down),
-            .left => self.term.arrow(.left),
-            .right => self.term.arrow(.right),
-            .home => "\x{1b}[H",
-            .end => "\x{1b}[F",
-            .page_up => "\x{1b}[5~",
-            .page_down => "\x{1b}[6~",
-            _ => return,
-        }
-        self.write(code);
     }
 
     fn save(*self) {
@@ -335,7 +322,7 @@ impl App {
 
     fn key(*self, s: *Surface, key: DesktopKey, mods: KeyMod) {
         let c = letter(key);
-        if key == DesktopKey.fn_key(6u8) and self.mode.* == Mode.both {
+        if key == DesktopKey.fn_key(6u8) and mods == KeyMod.default() and self.mode.* == Mode.both {
             self.focused.* = not self.focused.*;
             self.search.* = false;
             return;
@@ -358,7 +345,7 @@ impl App {
             }
             return;
         }
-        if mods.ctrl and (not self.focused.* or mods.shift) {
+        if mods.ctrl and not mods.alt and (not self.focused.* or mods.shift) {
             if c == 99u8 or (c == 120u8 and not self.focused.*) {
                 let text = if self.focused.* {
                     self.term.select(self.terminal.selection.*);
@@ -593,7 +580,12 @@ fn run(mode: Mode, path: str, replay: bool) -> i32 {
             if frames == 2usize {
                 return 49i32 while not app.doc.undo() or app.doc.dirty();
                 app.key(s.ref, .fn_key(6u8), KeyMod.default());
-                app.input("echo Silver");
+                app.input("echo Silver stale");
+                let _ = app.event(s.ref, .key_down(DesktopKey.from_xkb(0xff08i32), KeyMod.from_xkb(4u16)));
+                app.input("OK");
+                inline if build.target.is_windows() {
+                    return 50i32 while not app.command.contents().equals_str("echo Silver OK");
+                }
                 app.key(s.ref, .enter, KeyMod.default());
             }
             dirty = true;
@@ -643,4 +635,15 @@ test edit_commands {
     assert(edit(doc.ref, .delete, plain) and doc.contents().equals_str("ab"));
     assert(edit(doc.ref, .char(90u8), KeyMod.from_xkb(2u16)) and not doc.dirty());
     assert(edit(doc.ref, .char(122u8), KeyMod.from_xkb(3u16)) and doc.contents().equals_str("ab"));
+}
+
+test local_command_word {
+    var doc = Editor.new("echo 水é  next");
+    let _ = doc.move_to(13usize, false);
+    erase_command_word(doc.ref);
+    assert(doc.contents().equals_str("echo next"));
+    assert(doc.undo());
+    let _ = doc.select(5usize, 8usize);
+    erase_command_word(doc.ref);
+    assert(doc.contents().equals_str("echo é  next"));
 }
