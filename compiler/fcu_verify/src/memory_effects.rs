@@ -8051,6 +8051,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 );
                 let prev_closure_effects = self.active_closure_effects.replace(Vec::new());
                 let prev_fp_len = self.output.footprint.len();
+                let prev_clears_no_sync = self.output.clears_no_sync;
                 let prev_comp_susp: SmallVec<[bool; 4]> =
                     self.effect_comp_dep_sets.iter().map(|(_, s)| *s).collect();
                 self.mark_comp_may_suspend();
@@ -8073,7 +8074,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 self.active_closure_param_nodes_indexed = prev_param_nodes_indexed;
                 let mut clos_effects = self.active_closure_effects.take().unwrap_or_default();
                 self.active_closure_effects = prev_closure_effects;
-                // Fold any system/external footprints emitted during closure evaluation.
+                // Fold any system/external/sync footprints emitted during closure evaluation.
+                if self.output.clears_no_sync && !prev_clears_no_sync
+                    && !clos_effects.contains(&CallEffectItem::System)
+                {
+                    clos_effects.push(CallEffectItem::System);
+                }
                 for fp in &self.output.footprint[prev_fp_len..] {
                     if fp.kind == FootprintKind::System
                         && !clos_effects.contains(&CallEffectItem::System)
@@ -9239,6 +9245,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
         }
 
+        let guarantees_owned: SmallVec<[u32; 16]> = self
+            .pt
+            .fcu
+            .decls
+            .sigs
+            .get(callee_decl.0)
+            .map(|sig| self.pt.fcu.pool.extra_slice(sig.result_guarantees).into())
+            .unwrap_or_default();
+        let guarantees: &[u32] = &guarantees_owned;
+        let has_call_outcomes_param = SignatureGuarantee::decode(guarantees)
+            .any(|g| matches!(g, SignatureGuarantee::CallOutcomesParam(..)));
+        let has_call_view_param = SignatureGuarantee::decode(guarantees)
+            .any(|g| matches!(g, SignatureGuarantee::CallViewParam(..)));
+
         // Propagate callee flags, purity, stack bound, and text provenance.
         // Direct self-recursion termination is adjudicated by `flow_behavior`'s well-founded
         // `decreases` prover (and mutually recursive SCCs remain non-terminating via `scc.rs`).
@@ -9249,11 +9269,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         if !contract.flags.contains(VerifyFlags::NO_TRAP_OR_UNWIND) {
             self.output.clears_no_trap = true;
         }
-        if !contract.flags.contains(VerifyFlags::NO_FREE) {
-            self.output.clears_no_free = true;
-        }
-        if !contract.flags.contains(VerifyFlags::NO_SYNC) {
-            self.output.clears_no_sync = true;
+        if !has_call_outcomes_param {
+            if !contract.flags.contains(VerifyFlags::NO_FREE) {
+                self.output.clears_no_free = true;
+            }
+            if !contract.flags.contains(VerifyFlags::NO_SYNC) {
+                self.output.clears_no_sync = true;
+            }
         }
         if contract.flags.contains(VerifyFlags::MAY_ABORT_OOM) {
             self.output.may_abort_oom = true;
@@ -9502,19 +9524,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         let mut relocated_any_param_only = false;
         let mut written_param_slots: SmallVec<[u32; 4]> = SmallVec::new();
         let mut nodes_to_bump_gen: SmallVec<[ResourceNodeId; 4]> = SmallVec::new();
-        let guarantees_owned: SmallVec<[u32; 16]> = self
-            .pt
-            .fcu
-            .decls
-            .sigs
-            .get(callee_decl.0)
-            .map(|sig| self.pt.fcu.pool.extra_slice(sig.result_guarantees).into())
-            .unwrap_or_default();
-        let guarantees: &[u32] = &guarantees_owned;
-        let has_call_outcomes_param = SignatureGuarantee::decode(guarantees)
-            .any(|g| matches!(g, SignatureGuarantee::CallOutcomesParam(..)));
-        let has_call_view_param = SignatureGuarantee::decode(guarantees)
-            .any(|g| matches!(g, SignatureGuarantee::CallViewParam(..)));
         let mut ho_instantiated_effects = false;
         let mut ho_any_opaque_callback = false;
         if has_call_outcomes_param {
@@ -9532,6 +9541,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             for eff in &cb_spec.outcomes {
                                 match eff {
                                     CallEffectItem::System => {
+                                        self.output.clears_no_sync = true;
+                                        self.output.clears_no_free = true;
                                         self.record_footprint_guarded(
                                             FootprintEntry {
                                                 kind: FootprintKind::System,
@@ -9787,6 +9798,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     }
                                 }
                             }
+                            self.output.clears_no_sync = true;
+                            self.output.clears_no_free = true;
                             self.output.memory_effect = join_memory_effect(
                                 self.output.memory_effect,
                                 MemoryEffect::Unknown,
@@ -9799,6 +9812,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         }
                     }
                     SignatureGuarantee::System => {
+                        self.output.clears_no_sync = true;
+                        self.output.clears_no_free = true;
                         self.record_footprint_guarded(
                             FootprintEntry {
                                 kind: FootprintKind::System,
