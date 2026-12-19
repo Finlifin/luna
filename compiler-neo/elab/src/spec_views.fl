@@ -553,6 +553,7 @@ pub fn view_decision(
     }
     state.checking_contract = true;
     state.spec_depth = 1u32;
+    state.freezing_view = true;
     let checked = state.ref.check(root, ty(TermId.ty_memory_view))! {
         _ => return null,
     }
@@ -1009,6 +1010,16 @@ fn referent(
     let owner = file.owner(call.func).ok_or(ElabErr.InvalidDeclaration)!;
     return value while not owner.modifiers.is_spec;
 
+    -- An implementation may replace a default spec. At a generic
+    -- boundary retain the selected member on the original receiver.
+    if state.freezing_view.* {
+        let body = state.unit.*.body.body;
+        let site = BodyExprView<.body = body> { id: value }
+        if site is .call_witness(w) do {
+            let witness = body.witness_of(w.witness).ok_or(ElabErr.InvalidCall)!;
+            return value while witness.kind matches .caller_assumption(_);
+        }
+    }
     let root? = owner.body else { return value; }
     if single_expression(file, root) is expression? do {
         if empty_projection(fc, file, expression).is_some() {

@@ -71,6 +71,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     observed_slots: Vec<LocalIdx> = Vec<LocalIdx>.new(),
     spec_call: ?spec_views.Invocation = null,
     spec_depth: u32 = 0u32,
+    freezing_view: bool = false,
     in_ensures: bool = false,
     place_site: ?HirNodeId = null,
     unsafe_scope: ?usize = null,

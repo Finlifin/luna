@@ -904,6 +904,26 @@ test inherited_view_accepts_only_the_exact_abstract_projection {
     repair(7304u16, wrong.as_str(), ok.as_str());
 }
 
+test generic_view_accumulator_retains_the_last_receiver_and_member {
+    let interface =
+        "trait Access { spec fn view(*self) -> MemoryView { self'refcell } "
+        "spec fn other(*self) -> MemoryView; "
+        "fn get(*self) -> &Self.as(Access).view(self) ?*u32; "
+        "fn alt(*self) -> &Self.as(Access).other(self) ?*u32; } "
+        "struct Wrapper where T :- Access { left:T, right:T, } "
+        "impl Access for Wrapper<T> where T :- Access { "
+        "spec fn view(*self) -> MemoryView { var v = T.as(Access).view(self.right); "
+        "v = T.as(Access).view(self.left); v } "
+        "spec fn other(*self) -> MemoryView { T.as(Access).other(self.left) } "
+        "fn alt(*self) -> ?*u32 { T.as(Access).alt(self.left) } "
+        "fn get(*self) -> ?*u32 ";
+    let ok = std.fmt.format("{}{{ T.as(Access).get(self.left) }} }}", interface);
+    let old = std.fmt.format("{}{{ T.as(Access).get(self.right) }} }}", interface);
+    let other = std.fmt.format("{}{{ T.as(Access).alt(self.left) }} }}", interface);
+    repair(7304u16, old.as_str(), ok.as_str());
+    repair(7304u16, other.as_str(), ok.as_str());
+}
+
 test inherited_supertrait_view_uses_the_selected_override_and_rejects_its_sibling {
     let interface =
         "trait Access { spec fn view(*self) -> MemoryView; "

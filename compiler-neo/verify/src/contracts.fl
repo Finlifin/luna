@@ -72,6 +72,88 @@ fn projected(
     }
 }
 
+-- A trait assumption selects a view at instantiation. A physical place
+-- alone would also authorize every other view of the same receiver.
+fn abstract_view(
+    pool: *SemanticPool<>,
+    body: *BodyIr<>,
+    id: ExprId,
+    out: *Vec<Place>,
+    depth: u32,
+    bindings: Slice<Binding>,
+    symbolic: *Vec<TermId>,
+) -> !VerifyErr void {
+    let call = (calls.Call.read(body, id)!).ok_or(VerifyErr.CfgMalformed)!;
+    let witness =
+        body.witness_of(call.witness.ok_or(VerifyErr.CfgMalformed)!).ok_or(VerifyErr.CfgMalformed)!;
+    return error VerifyErr.CfgMalformed while not (witness.kind matches .caller_assumption(_))
+        or call.count() != 1usize
+        or not call.environments.is_empty()
+        or body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core != TermId.ty_memory_view;
+    let head = BodyExprView<.body = body> { id: call.function.ok_or(VerifyErr.CfgMalformed)! }
+    let .call(.method { member, iface, subject, interface_arguments, method_arguments }) = head else {
+        return error VerifyErr.CfgMalformed;
+    }
+    return error VerifyErr.CfgMalformed while subject != witness.subject
+        or iface != witness.trait_decl
+        or subject.has_runtime_env()
+        or not (pool.tag_of(subject.core) matches .bound or .bound_large)
+        or not interface_arguments.is_empty()
+        or not method_arguments.ok_or(VerifyErr.CfgMalformed)!.is_empty();
+    let receiver = call.argument(body, 0usize)!;
+    let ty = body.ty_of(receiver).ok_or(VerifyErr.CfgMalformed)!;
+    return error VerifyErr.CfgMalformed while pool.tag_of(ty.core) != luna_pool.RawTermTag.pointer
+        or pool.data_of(ty.core) != subject.core.raw_u32();
+
+    var paths = Vec<Place>.new();
+    views(pool, body, receiver, paths.ref, depth + 1u32, .bindings = bindings)!;
+    return error VerifyErr.CfgMalformed while paths.len() != 1usize;
+    var path = paths.get(0usize).unwrap();
+    return error VerifyErr.CfgMalformed while path.projection.is_some() or path.carried;
+    path.projection = member;
+    return error VerifyErr.MemoryBudgetExceeded(id) while symbolic.len() >= 65536usize;
+    let actual = receiver_term(pool, path)!;
+    let args =
+        [
+            member.raw_u32(),
+            TermId.ty_memory_view.raw_u32(),
+            1u32,
+            1u32,
+            subject.core.raw_u32(),
+            actual.raw_u32(),
+        ];
+    symbolic.push(pool.intern(luna_pool.RawTermTag.comptime_call, 0u32, args.as_slice()));
+    out.push(path);
+}
+
+-- Inverse of signatures.return_root for a single-receiver spec.
+fn receiver_term(pool: *SemanticPool<>, path: Place) -> !VerifyErr TermId {
+    return error VerifyErr.CfgMalformed while path.ordinal != 0u32 or path.root != .param or path.carried;
+    var actual = pool.try_bound(0u32, path.ordinal, 2u32)! {
+        _ => return error VerifyErr.CfgMalformed,
+    }
+    var depth = path.depth;
+    while depth > 0u32 {
+        depth -= 1u32;
+        let field = path.path.wrapping_shr(depth * 8u32)'bitvec[0..8].as(u32);
+        let indirect = path.indirect.wrapping_shr(depth)'bitvec[0..1].as(u32) != 0u32;
+        let part = [actual.raw_u32(), if indirect { u32.MAX - field } else { field }];
+        actual = pool.intern(luna_pool.RawTermTag.runtime_field, 0u32, part.as_slice());
+    }
+    actual
+}
+
+-- Only recipes still present in the final view may be published.
+-- Physical facts intentionally omit local projection identities.
+fn view_recipe(pool: *SemanticPool<>, path: Place, symbolic: Slice<TermId>) -> !VerifyErr ?TermId {
+    return receiver_term(pool, path)! while path.projection.is_none();
+    for i in 0usize..symbolic.len() {
+        let term = symbolic[i].*;
+        return term while (signatures.projection(pool, term)!) == path;
+    }
+    null
+}
+
 -- Elaboration has already unrolled inline control. Interpret only
 -- straight-line assignments of checked view values. Evaluate each RHS
 -- in the previous scope before replacing that local, including when
@@ -82,16 +164,17 @@ fn view_step(
     id: ExprId,
     scope: *Vec<Binding>,
     depth: u32,
+    symbolic: ?*Vec<TermId>,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
     let node = BodyExprView<.body = body> { id: id }
     node match {
         .control_flow(.block { statements, result, ... }) => {
             for i in 0usize..statements.len_usize() {
-                view_step(pool, body, extra_expr(body, statements, i)!, scope, depth + 1u32)!;
+                view_step(pool, body, extra_expr(body, statements, i)!, scope, depth + 1u32, symbolic)!;
             }
             if result is last? do {
-                view_step(pool, body, last, scope, depth + 1u32)!;
+                view_step(pool, body, last, scope, depth + 1u32, symbolic)!;
             }
         },
         .local_write(.bind { local, value }) or .local_write(.assign { local, value }) => {
@@ -106,7 +189,15 @@ fn view_step(
             }
             return error VerifyErr.CfgMalformed while meta.ty.core != TermId.ty_memory_view;
             var paths = Vec<Place>.new();
-            views(pool, body, value, paths.ref, depth + 1u32, .bindings = scope.as_slice())!;
+            views(
+                pool,
+                body,
+                value,
+                paths.ref,
+                depth + 1u32,
+                .bindings = scope.as_slice(),
+                .symbolic = symbolic,
+            )!;
             var i = scope.len();
             while i > 0usize {
                 i -= 1usize;
@@ -136,10 +227,23 @@ fn views(
     .slot: bool = false,
     .connecting: bool = false,
     .allow_steps: bool = false,
+    .symbolic: ?*Vec<TermId> = null,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32 or out.len() >= 65536usize;
     let v = BodyExprView<.body = body> { id: id }
     v match {
+        .call_witness(
+            _,
+        ) =>
+            abstract_view(
+                pool.ok_or(VerifyErr.CfgMalformed)!,
+                body,
+                id,
+                out,
+                depth,
+                bindings,
+                symbolic.ok_or(VerifyErr.CfgMalformed)!,
+            )!,
         .control_flow(.block { statements, result: operand?, ... }) => {
             -- Only a complete spec body can introduce an accumulator.
             -- Never ignore a mutation inside a nested operand.
@@ -147,7 +251,7 @@ fn views(
             var scope = Vec<Binding>.new();
             scope.extend_from_slice(bindings);
             for i in 0usize..statements.len_usize() {
-                view_step(pool, body, extra_expr(body, statements, i)!, scope.ref, depth + 1u32)!;
+                view_step(pool, body, extra_expr(body, statements, i)!, scope.ref, depth + 1u32, symbolic)!;
             }
             views(
                 pool,
@@ -157,6 +261,7 @@ fn views(
                 depth + 1u32,
                 .bindings = scope.as_slice(),
                 .slot = slot,
+                .symbolic = symbolic,
                 .connecting = connecting,
             )!;
         },
@@ -179,6 +284,7 @@ fn views(
                     depth + 1u32,
                     .bindings = scope.as_slice(),
                     .slot = slot,
+                    .symbolic = symbolic,
                     .connecting = connecting,
                 )!;
             }
@@ -228,6 +334,7 @@ fn views(
                     out,
                     depth + 1u32,
                     .bindings = bindings,
+                    .symbolic = symbolic,
                     .connecting = connecting,
                 )!;
             }
@@ -260,6 +367,7 @@ fn views(
                     depth + 1u32,
                     .bindings = bindings,
                     .slot = slot,
+                    .symbolic = symbolic,
                     .connecting = connecting,
                 )!;
             }
@@ -317,19 +425,37 @@ pub fn append_view_decision(
     body: *BodyIr<>,
     root: ExprId,
     words: *Vec<u32>,
-) -> !VerifyErr void {
+) -> !VerifyErr Vec<TermId> {
+    var symbolic = Vec<TermId>.new();
     var complete = Vec<Place>.new();
-    views(pool, body, root, complete.ref, 0u32, .allow_steps = true)! {
-        .CfgMalformed => return,
+    views(pool, body, root, complete.ref, 0u32, .allow_steps = true, .symbolic = symbolic.ref)! {
+        .CfgMalformed => return Vec<TermId>.new(),
         err => return error err,
     }
     for i in 0usize..complete.len() {
-        return while complete.get(i).unwrap().root != .param;
+        return Vec<TermId>.new() while complete.get(i).unwrap().root != .param;
+    }
+    if not symbolic.is_empty() {
+        -- Bound comparison work across all alternatives, including
+        -- overwritten projections that cannot enter the final union.
+        return error VerifyErr
+            .MemoryBudgetExceeded(root) while complete.len() > 65536usize / symbolic.len();
+        var recipes = Vec<TermId>.new();
+        for i in 0usize..complete.len() {
+            let result = view_recipe(pool, complete.get(i).unwrap(), symbolic.as_slice())! {
+                .CfgMalformed => return Vec<TermId>.new(),
+                err => return error err,
+            }
+            let recipe? = result else { return Vec<TermId>.new(); }
+            recipes.push(recipe);
+        }
+        return recipes;
     }
     for i in 0usize..complete.len() {
         let path = Fact { action: .returned, place: complete.get(i).unwrap() }
         path.encode(words);
     }
+    Vec<TermId>.new()
 }
 
 fn action(

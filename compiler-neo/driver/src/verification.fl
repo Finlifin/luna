@@ -151,7 +151,8 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
         if owner.modifiers.is_spec and paths.is_empty() {
             var unit = UnitElab<>.new(id);
             if luna_elab.view_decision(pt, input, unit.ref) is root? do {
-                luna_verify.append_view_decision(fc.pool, unit.ref.body.body, root, words.ref)! {
+                forwarding = luna_verify
+                    .append_view_decision(fc.pool, unit.ref.body.body, root, words.ref)! {
                     _ => return error DriverErr.CompilationFailed,
                 }
             }
