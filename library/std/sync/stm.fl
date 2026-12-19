@@ -928,6 +928,8 @@ pub fn atomically(body: %c fn(*Tx<.A = A, .allocator = allocator>) -> !StmErr R)
 where
     R: Type,
     c: Type.vars.Closure,
+    requires repeatable(body),
+    requires nonescaping_args(body),
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
@@ -993,6 +995,8 @@ pub fn atomically_bounded(max_retries: usize, body: %c fn(*Tx<.A = A, .allocator
 where
     R: Type,
     c: Type.vars.Closure,
+    requires repeatable(body),
+    requires nonescaping_args(body),
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,

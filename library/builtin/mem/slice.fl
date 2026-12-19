@@ -24,7 +24,7 @@ use protocols.iterator.{Iterator, SliceIter, emit_item, slice_iter}
 use protocols.memory.{AsCell, kill, modify, ptr_from_addr, read, system, union_view, write}
 use protocols.ops.{Index, SpaceApply, VariadicCollector}
 use protocols.patterns.{ConcatPatternView, ListPatternView, StableConcatPatternView, StableListPatternView}
-use protocols.resources.{Clone, Copy}
+use protocols.resources.{Clone, Copy, repeatable}
 use types.tuple.Tuple;
 
 {-
@@ -629,7 +629,9 @@ impl Slice<T> where T {
         false
     }
 
-    pub fn binary_search_by(*self, f: %c fn(*T) -> Order) -> BinarySearch where c: Type.vars.Closure {
+    pub fn binary_search_by(*self, f: %c fn(*T) -> Order) -> BinarySearch
+    where c: Type.vars.Closure, requires repeatable(f)
+    {
         let base = self.raw_addr.*;
         var lo: usize = 0;
         var hi: usize = self.raw_len.*;
@@ -657,6 +659,7 @@ impl Slice<T> where T {
         K,
         requires K :- Ord,
         c: Type.vars.Closure,
+        requires repeatable(extract),
     {
         self
             .binary_search_by(
@@ -667,7 +670,9 @@ impl Slice<T> where T {
             )
     }
 
-    pub fn partition_point(*self, pred: %c fn(*T) -> bool) -> usize where c: Type.vars.Closure {
+    pub fn partition_point(*self, pred: %c fn(*T) -> bool) -> usize
+    where c: Type.vars.Closure, requires repeatable(pred)
+    {
         let base = self.raw_addr.*;
         var lo: usize = 0;
         var hi: usize = self.raw_len.*;
@@ -767,6 +772,7 @@ impl Slice<T> where T {
     pub fn fill_with(*self, f: %c fn() -> T)
     where
         c: Type.vars.Closure,
+        requires repeatable(f),
         outcomes
             modify(self)
                 and read(.heap)
@@ -842,7 +848,9 @@ impl Slice<T> where T {
         ()
     }
 
-    pub fn sort_unstable_by(*self, cmp: %c fn(*T, *T) -> Order) where c: Type.vars.Closure {
+    pub fn sort_unstable_by(*self, cmp: %c fn(*T, *T) -> Order)
+    where c: Type.vars.Closure, requires repeatable(cmp)
+    {
         let len = self.raw_len.*;
         if len <= 1 {
             return;
@@ -929,6 +937,7 @@ impl Slice<T> where T {
         K,
         requires K :- Ord,
         c: Type.vars.Closure,
+        requires repeatable(key),
     {
         self
             .sort_unstable_by(
@@ -940,7 +949,9 @@ impl Slice<T> where T {
             );
     }
 
-    pub fn sort_by(*self, cmp: %c fn(*T, *T) -> Order) where c: Type.vars.Closure {
+    pub fn sort_by(*self, cmp: %c fn(*T, *T) -> Order)
+    where c: Type.vars.Closure, requires repeatable(cmp)
+    {
         let len = self.raw_len.*;
         if len <= 1 {
             return;
@@ -1006,6 +1017,7 @@ impl Slice<T> where T {
         K,
         requires K :- Ord,
         c: Type.vars.Closure,
+        requires repeatable(key),
     {
         self
             .sort_by(

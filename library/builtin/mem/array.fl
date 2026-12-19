@@ -11,7 +11,7 @@ use protocols.iterator.{IntoIterator, Iterator, emit_item}
 use protocols.memory.{empty_effect, kill, modify, read, system, write}
 use protocols.ops.{Index, VariadicCollector}
 use protocols.patterns.{ListPatternView, StableListPatternView}
-use protocols.resources.{Clone, Copy, Drop}
+use protocols.resources.{Clone, Copy, Drop, repeatable}
 use protocols.traits.Default;
 use types.tuple.Tuple;
 
@@ -208,7 +208,9 @@ impl Array<T, N> where T, N: usize {
         buf.into_array()
     }
 
-    pub fn from_fn(f: %c fn(usize) -> T) -> Array<T, N> where c: Type.vars.Closure {
+    pub fn from_fn(f: %c fn(usize) -> T) -> Array<T, N>
+    where c: Type.vars.Closure, requires repeatable(f)
+    {
         var buf = VariadicArrayBuffer<T, N>.uninit();
         var i: usize = 0;
         while i < N {
@@ -218,7 +220,9 @@ impl Array<T, N> where T, N: usize {
         buf.into_array()
     }
 
-    pub fn try_from_fn(f: %c fn(usize) -> !E T) -> !E Array<T, N> where E, c: Type.vars.Closure {
+    pub fn try_from_fn(f: %c fn(usize) -> !E T) -> !E Array<T, N>
+    where E, c: Type.vars.Closure, requires repeatable(f)
+    {
         var buf = VariadicArrayBuffer<T, N>.uninit();
         var i: usize = 0;
         while i < N {
@@ -278,6 +282,7 @@ impl Array<T, N> where T, N: usize {
     pub fn fill_with(*self, f: %c fn() -> T)
     where
         c: Type.vars.Closure,
+        requires repeatable(f),
         outcomes
             modify(self)
                 and read(.heap)
@@ -301,7 +306,9 @@ impl Array<T, N> where T, N: usize {
         }
     }
 
-    pub fn map(self, f: %c fn(T) -> U) -> Array<U, N> where U, c: Type.vars.Closure {
+    pub fn map(self, f: %c fn(T) -> U) -> Array<U, N>
+    where U, c: Type.vars.Closure, requires repeatable(f)
+    {
         var src = ArrayIter<T, N> { index: 0, storage: MaybeUninit<Array<T, N>>.new(self) }
         var out = VariadicArrayBuffer<U, N>.uninit();
         while src.index < N {
@@ -314,7 +321,9 @@ impl Array<T, N> where T, N: usize {
         out.into_array()
     }
 
-    pub fn try_map(self, f: %c fn(T) -> !E U) -> !E Array<U, N> where U, E, c: Type.vars.Closure {
+    pub fn try_map(self, f: %c fn(T) -> !E U) -> !E Array<U, N>
+    where U, E, c: Type.vars.Closure, requires repeatable(f)
+    {
         var src = ArrayIter<T, N> { index: 0, storage: MaybeUninit<Array<T, N>>.new(self) }
         var out = VariadicArrayBuffer<U, N>.uninit();
         while src.index < N {

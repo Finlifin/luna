@@ -31,7 +31,7 @@ use primitives.{
     void as IterationUnit,
 }
 use protocols.memory.{empty_view, union_view}
-use protocols.resources.{Clone, Copy}
+use protocols.resources.{Clone, Copy, repeatable, nonescaping_args}
 use protocols.traits.Default;
 use types.tuple.Tuple;
 
@@ -225,7 +225,9 @@ pub trait Iterator {
         RevIterator<Self> { iter: self }
     }
 
-    inline fn any(self, pred: %c fn(*Item) -> bool) -> bool where c: IterationType.vars.Closure {
+    inline fn any(self, pred: %c fn(*Item) -> bool) -> bool
+    where c: IterationType.vars.Closure, requires repeatable(pred), requires nonescaping_args(pred)
+    {
         self.iterate()# {
             emit_item(
                 value,
@@ -237,7 +239,9 @@ pub trait Iterator {
         false
     }
 
-    inline fn all(self, pred: %c fn(*Item) -> bool) -> bool where c: IterationType.vars.Closure {
+    inline fn all(self, pred: %c fn(*Item) -> bool) -> bool
+    where c: IterationType.vars.Closure, requires repeatable(pred), requires nonescaping_args(pred)
+    {
         self.iterate()# {
             emit_item(
                 value,
@@ -249,7 +253,9 @@ pub trait Iterator {
         true
     }
 
-    inline fn find(self, pred: %c fn(*Item) -> bool) -> ?Item where c: IterationType.vars.Closure {
+    inline fn find(self, pred: %c fn(*Item) -> bool) -> ?Item
+    where c: IterationType.vars.Closure, requires repeatable(pred), requires nonescaping_args(pred)
+    {
         self.iterate()# {
             emit_item(
                 value,
@@ -296,7 +302,13 @@ pub trait Iterator {
         P.as(Product<.A = Item>).product(self)
     }
 
-    inline fn partition(self, pred: %c fn(*Item) -> bool) -> Tuple<B, B> where B :- Default + Extend<Item>, c: IterationType.vars.Closure {
+    inline fn partition(self, pred: %c fn(*Item) -> bool) -> Tuple<B, B>
+    where
+        B :- Default + Extend<Item>,
+        c: IterationType.vars.Closure,
+        requires repeatable(pred),
+        requires nonescaping_args(pred),
+    {
         var left: ?B = B.as(Default).default();
         var right: ?B = B.as(Default).default();
         self.iterate()# {
@@ -477,7 +489,9 @@ pub trait Iterator {
         total
     }
 
-    inline fn position(self, pred: %c fn(*Item) -> bool) -> ?IterationIndex where c: IterationType.vars.Closure {
+    inline fn position(self, pred: %c fn(*Item) -> bool) -> ?IterationIndex
+    where c: IterationType.vars.Closure, requires repeatable(pred), requires nonescaping_args(pred)
+    {
         var index: IterationIndex = 0;
         var exhausted = false;
         self.iterate()# {
@@ -504,6 +518,8 @@ pub trait Iterator {
     inline fn rposition(self, pred: %c fn(*Item) -> bool) -> ?IterationIndex
     where
         c: IterationType.vars.Closure,
+        requires repeatable(pred),
+        requires nonescaping_args(pred),
         requires Self :- DoubleEndedIterator,
         requires Self :- ExactSizeIterator,
     {
@@ -524,7 +540,9 @@ pub trait Iterator {
         null
     }
 
-    inline fn min_by(self, compare: %c fn(*Item, *Item) -> Order) -> ?Item where c: IterationType.vars.Closure {
+    inline fn min_by(self, compare: %c fn(*Item, *Item) -> Order) -> ?Item
+    where c: IterationType.vars.Closure, requires repeatable(compare), requires nonescaping_args(compare)
+    {
         var best: ?Item = null;
         self.iterate()# {
             emit_item(value) => {
@@ -546,7 +564,9 @@ pub trait Iterator {
         best
     }
 
-    inline fn max_by(self, compare: %c fn(*Item, *Item) -> Order) -> ?Item where c: IterationType.vars.Closure {
+    inline fn max_by(self, compare: %c fn(*Item, *Item) -> Order) -> ?Item
+    where c: IterationType.vars.Closure, requires repeatable(compare), requires nonescaping_args(compare)
+    {
         var best: ?Item = null;
         self.iterate()# {
             emit_item(value) => {
@@ -583,7 +603,13 @@ pub trait Iterator {
         self.max_by(|a, b| Item.as(Ord).cmp(a, b))
     }
 
-    inline fn min_by_key(self, key: %c fn(*Item) -> K) -> ?Item where K :- Ord, c: IterationType.vars.Closure {
+    inline fn min_by_key(self, key: %c fn(*Item) -> K) -> ?Item
+    where
+        K :- Ord,
+        c: IterationType.vars.Closure,
+        requires repeatable(key),
+        requires nonescaping_args(key),
+    {
         var best: ?Item = null;
         self.iterate()# {
             emit_item(value) => {
@@ -610,7 +636,13 @@ pub trait Iterator {
         best
     }
 
-    inline fn max_by_key(self, key: %c fn(*Item) -> K) -> ?Item where K :- Ord, c: IterationType.vars.Closure {
+    inline fn max_by_key(self, key: %c fn(*Item) -> K) -> ?Item
+    where
+        K :- Ord,
+        c: IterationType.vars.Closure,
+        requires repeatable(key),
+        requires nonescaping_args(key),
+    {
         var best: ?Item = null;
         self.iterate()# {
             emit_item(value) => {
@@ -642,6 +674,8 @@ pub trait Iterator {
     where
         J :- StepIterator,
         c: IterationType.vars.Closure,
+        requires repeatable(eq_fn),
+        requires nonescaping_args(eq_fn),
         requires Self :- StepIterator,
     {
         var left = self;
@@ -676,6 +710,8 @@ pub trait Iterator {
     where
         J :- StepIterator,
         c: IterationType.vars.Closure,
+        requires repeatable(cmp_fn),
+        requires nonescaping_args(cmp_fn),
         requires Self :- StepIterator,
     {
         var left = self;
@@ -1131,16 +1167,14 @@ pub fn once(value: T) -> OnceIter<T> where T {
 }
 
 pub struct OnceWithIter where T, c: IterationType.vars.Closure {
-    make: %c fn() -> T,
-    done: bool,
+    make: ?(%c fn() -> T),
 }
 
 impl Iterator for OnceWithIter<T, c> where T, c: IterationType.vars.Closure {
     assoc Item: IterationType = T;
 
     inline fn iterate(self) -> #emit_item<T> IterationUnit {
-        if not self.done {
-            let f = self.make;
+        if self.make is f? do {
             emit_item(f())#;
         }
     }
@@ -1148,14 +1182,13 @@ impl Iterator for OnceWithIter<T, c> where T, c: IterationType.vars.Closure {
 
 impl StepIterator for OnceWithIter<T, c> where T, c: IterationType.vars.Closure {
     fn next(*self) -> ?T {
-        if self.done.* {
-            return null;
+        -- Clear the slot before transferring the callback. Its invocation
+        -- may consume captures, so the original value cannot be restored.
+        let pending = unsafe { raw.replace(self.make, null) }
+        pending match {
+            f? => f(),
+            null => null,
         }
-        self.done.* = true;
-        let f = unsafe { raw.read<%c fn() -> T>(self.make) }
-        let val = f();
-        unsafe { raw.write<%c fn() -> T>(self.make, f) }
-        val
     }
 
     fn size_hint(*self) -> Tuple<IterationIndex, ?IterationIndex> {
@@ -1172,14 +1205,17 @@ impl DoubleEndedIterator for OnceWithIter<T, c> where T, c: IterationType.vars.C
 
 impl ExactSizeIterator for OnceWithIter<T, c> where T, c: IterationType.vars.Closure {
     fn exact_len(*self) -> IterationIndex {
-        if self.done.* { 0 } else { 1 }
+        self.make match {
+            _? => 1,
+            null => 0,
+        }
     }
 }
 
 impl FusedIterator for OnceWithIter<T, c> where T, c: IterationType.vars.Closure {}
 
 pub fn once_with(f: %c fn() -> T) -> OnceWithIter<T, c> where T, c: IterationType.vars.Closure {
-    OnceWithIter<T, c> { make: f, done: false }
+    OnceWithIter<T, c> { make: f }
 }
 
 pub struct RepeatIter where T :- Clone {

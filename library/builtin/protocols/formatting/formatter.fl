@@ -6,7 +6,7 @@ use protocols.formatting.display.Display;
 use protocols.formatting.options.{FormatOptions, count_str_chars, default_format_options, write_char_repeat, write_char_utf8}
 use protocols.formatting.writer.ByteWriter;
 use protocols.iterator.{Iterator, StepIterator}
-use protocols.resources.{Clone, Copy}
+use protocols.resources.{Clone, Copy, nonescaping_args}
 use types.tuple.Tuple;
 
 {-
@@ -520,7 +520,8 @@ where
     pub fn field_with(*self, name: str, value_fn: %c fn(*Formatter<W>) -> !FormatErr void) -> &self *Self
     where
         c: Type.vars.Closure,
-        outcomes modify(self) and read(.external) and write(.external) and kill(self.fmt) and kill(.external) and system(),
+        requires nonescaping_args(value_fn),
+        outcomes modify(self) and read(name) and read(.external) and write(.external) and kill(self.fmt) and kill(.external) and system(),
     {
         if self.has_err.* {
             return self;
@@ -639,6 +640,7 @@ where
     pub fn field_with(*self, value_fn: %c fn(*Formatter<W>) -> !FormatErr void) -> &self *Self
     where
         c: Type.vars.Closure,
+        requires nonescaping_args(value_fn),
         outcomes modify(self) and read(.external) and write(.external) and kill(self.fmt) and kill(.external) and system(),
     {
         if self.has_err.* {
@@ -739,6 +741,7 @@ where
     pub fn entry_with(*self, entry_fn: %c fn(*Formatter<W>) -> !FormatErr void) -> &self *Self
     where
         c: Type.vars.Closure,
+        requires nonescaping_args(entry_fn),
         outcomes modify(self) and read(.external) and write(.external) and kill(self.fmt) and kill(.external) and system(),
     {
         if self.has_err.* {
@@ -848,6 +851,7 @@ where
     pub fn entry_with(*self, entry_fn: %c fn(*Formatter<W>) -> !FormatErr void) -> &self *Self
     where
         c: Type.vars.Closure,
+        requires nonescaping_args(entry_fn),
         outcomes modify(self) and read(.external) and write(.external) and kill(self.fmt) and kill(.external) and system(),
     {
         if self.has_err.* {

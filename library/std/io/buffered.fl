@@ -74,6 +74,7 @@ where
     where
         U,
         c: Type.vars.Closure,
+        requires nonescaping_args(f),
         outcomes modify(self) and read(.external) and write(.external) and kill(self.inner) and kill(.external) and system(),
     {
         f(self.inner)
@@ -397,6 +398,7 @@ where
     where
         R,
         c: Type.vars.Closure,
+        requires nonescaping_args(f),
         outcomes modify(self) and read(.external) and write(.external) and kill(self.inner) and kill(.external) and system(),
     {
         f(self.inner)

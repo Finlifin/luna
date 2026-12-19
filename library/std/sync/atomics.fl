@@ -218,7 +218,9 @@ where
         set_order: AtomicOrdering,
         fetch_order: AtomicOrdering,
         f: %c fn(T) -> ?T,
-    ) -> !CompareExchangeErr<T> T where c: Type.vars.Closure {
+    ) -> !CompareExchangeErr<T> T
+    where c: Type.vars.Closure, requires repeatable(f), requires nonescaping_args(f)
+    {
         validate_load_order(fetch_order);
         var prev = self.load(fetch_order);
         while true {

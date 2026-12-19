@@ -1,0 +1,35 @@
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let value = 21i32;
+    var front = builtin.once_with(|| value);
+    if front.exact_len() != 1 {
+        return 1i32;
+    }
+    let first? = front.next() else { return 2i32; }
+    if front.next_back() matches _? {
+        return 3i32;
+    }
+
+    var back = builtin.once_with(|| value);
+    let last? = back.next_back() else { return 4i32; }
+    if back.exact_len() != 0 {
+        return 5i32;
+    }
+    if back.next() matches _? {
+        return 6i32;
+    }
+
+    var values = Vec<i32>.new();
+    values.push(first);
+    values.push(last);
+    var sum = 0i32;
+    let out = sum.ref;
+    values
+        .for_each_ref(
+            |p: *i32| {
+                out.* += p.*;
+            },
+        );
+    sum
+}
