@@ -35,8 +35,8 @@ fn shape(atlas: *GlyphAtlas, shaper: *TextShaper, name: str, text: str, width: f
 
 fn scene(stream: *PrimitiveStream, atlas: *GlyphAtlas, shaper: *TextShaper, phase: usize, .layer: bool = false) {
     stream.clear_commands();
-    stream.emit_clear(LinearColor.from_hex(0xffffffu32, 1.0f32));
-    let ink = LinearColor.from_hex(0x203040u32, 1.0f32);
+    stream.emit_clear(LinearColor.from_hex(demo_style.CANVAS, 1.0f32));
+    let ink = LinearColor.from_hex(demo_style.INK, 1.0f32);
     if layer {
         stream.begin_layer(0u32, Rect.new(0.0f32, 0.0f32, 1200.0f32, 800.0f32));
     }
@@ -129,8 +129,8 @@ pub fn main() -> i32 {
     var canvas = RasterCanvas.new(1200u32, 800u32)! {
         _ => return 9i32,
     }
-    let ink = LinearColor.from_hex(0x203040u32, 1.0f32);
-    let bg = LinearColor.from_hex(0xffffffu32, 1.0f32);
+    let ink = LinearColor.from_hex(demo_style.INK, 1.0f32);
+    let bg = LinearColor.from_hex(demo_style.CANVAS, 1.0f32);
     for phase in 0usize..105usize {
         let prep = std.time.Instant.now();
         scene(stream.ref, atlas.ref, shaper.ref, phase);

@@ -53,9 +53,9 @@ static void cpu() {
   }
   for (int j = 0; j < 105; j++) {
     auto t = Clock::now();
-    image.fill(Qt::white);
+    image.fill(QColor(24, 28, 30));
     QPainter p(&image);
-    p.setPen(QColor(32, 48, 64));
+    p.setPen(QColor(228, 229, 223));
     for (int i = 0; i < 128; i++)
       lines[i].draw(&p, QPointF(i % 4 * 300 + 12 + j % 32,
                                 i / 4 * 25 + 18 - lines[i].lineAt(0).ascent()));
@@ -77,7 +77,7 @@ struct Grid : QQuickItem {
       qFatal("Vulkan required");
     fprintf(stderr, "renderer Qt Quick Vulkan\n");
     auto node = window()->createTextNode();
-    node->setColor(QColor(32, 48, 64));
+    node->setColor(QColor(228, 229, 223));
     QTextLayout l(cases[0].text, font16());
     l.setCacheEnabled(true);
     layout(l, 0);
@@ -98,7 +98,7 @@ int main(int argc, char **argv) {
   QQuickWindow w;
   w.setFlags(Qt::FramelessWindowHint);
   w.resize(1200, 800);
-  w.setColor(Qt::white);
+  w.setColor(QColor(24, 28, 30));
   Grid grid(w.contentItem());
   grid.setX(1);
   auto start = Clock::now();
