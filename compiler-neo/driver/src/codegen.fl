@@ -141,6 +141,13 @@ fn deferred(fc: *Fcu<>, id: DeclId) -> bool {
     let guard? = fc.decls.body(id) else { return false; }
     let body = guard.view();
     return true while body.flags.*.has_inline_control or body.flags.*.has_residual_comptime;
+
+    -- A bound validates the generic call, but supplies no concrete callee.
+    -- Resolve the instance before both discovery and verification.
+    let evidence = body.witnesses_slice();
+    for i in 0usize..evidence.len() {
+        return true while evidence[i].*.kind matches .caller_assumption(_) or .dependent_member(_);
+    }
     let locals = body.locals_slice();
     for i in 0usize..locals.len() {
         let param = locals[i].*;

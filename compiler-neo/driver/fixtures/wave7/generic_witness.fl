@@ -1,0 +1,39 @@
+trait Score {
+    fn score(*self) -> u32;
+}
+
+struct Boxed where T {
+    value: T,
+}
+
+impl Score for Boxed<T> where T :- Score {
+    fn score(*self) -> u32 {
+        self.value.as(Score).score()
+    }
+}
+
+struct Base {
+    n: u32,
+}
+
+struct Twice {
+    n: u32,
+}
+
+impl Score for Base {
+    fn score(*self) -> u32 {
+        self.n.*
+    }
+}
+
+impl Score for Twice {
+    fn score(*self) -> u32 {
+        self.n.* * 2u32
+    }
+}
+
+pub fn main() -> u32 {
+    let a = Boxed<Base> { value: Base { n: 12u32 } }
+    let b = Boxed<Twice> { value: Twice { n: 15u32 } }
+    a.ref.as(Score).score() + b.ref.as(Score).score()
+}
