@@ -1,7 +1,7 @@
 # Issue 0228: `inline_effects::UnitCloner` Fails to Clear `in_handler_arm` Inside `Closure`, Splicing Enclosing `Drop`s into Closure `return` (100%-Safe `for`-Loop `SIGSEGV` & Triple-Drop)
 
 - **Severity**: **Sev-0 (100%-Safe Live `SIGSEGV`, O0-vs-O2 Divergence, and Live Triple-Drop / UAF on Ordinary `for` Loops)**
-- **Status**: `Open` on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: Resolved (saved and cleared `in_handler_arm`, `pending_callee_drops_for_break`, `arm_drops`, and `arm_initialized_locals` when cloning `IirInstView::Closure` bodies in `UnitCloner`, restoring before cloning capture initializers)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/inline_effects.rs:2950-2975` (`UnitCloner::clone_inst` — `IirInstView::Closure` saves `return_target` and `resume_target`, but leaves `in_handler_arm = true`)
   - `compiler/fcu_iir/src/inline_effects.rs:2757-2801` (`UnitCloner::clone_inst` — `IirInstView::Return` splices enclosing `callee_drops` and `outer_drops` whenever `self.in_handler_arm` is `true`)

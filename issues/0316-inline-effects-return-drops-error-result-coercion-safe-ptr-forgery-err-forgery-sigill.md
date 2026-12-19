@@ -1,7 +1,7 @@
 # Issue 0316: `inline_effects::inline_callee` Drops `ErrorResult` Coercion on `Return`/Tail — 100%-Safe Arbitrary Pointer Forgery (`SIGSEGV`), Silent `Ok->Err` Misinterpretation, and `SIGILL`
 
 - **Severity**: **Sev-0** (100%-safe arbitrary 64-bit pointer forgery + `SIGSEGV (139)` at both `-O0` and `-O2`; silent `Ok(1)` -> `Err(MyErr.Boom)` control-flow corruption; `@llvm.trap()` `SIGILL (132)` on normal `Ok(42)` returns)
-- **Status**: `Open` (live-verified on `luna-s1-upstream1` built from `dev@6db02240`)
+- **Status**: Resolved (added `coerce_error_return` for inlined `Return`, bare `return;`, and fallthrough tails in `inline_effects.rs`, unwrapped `ErrorResult` in `effect_row_contains_decl`, and unwrapped `Computation` layers in `llvm_emit.rs` `emit_error_coerce` / `ErrorWrap`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/inline_effects.rs:610-622, 694-706, 2727-2756` (`inline_callee` and `UnitCloner::clone_inst` rewriting `IirInstView::Return` and callee fallthrough tails into raw `IirInstView::AssignLocal` into `ret_slot`)
   - `compiler/fcu_iir/src/llvm_emit.rs:5415-5429` (`AssignLocal` performs raw `build_store` without `emit_error_coerce`, unlike `IirInstView::Return` at `llvm_emit.rs:6035` and function-root tail at `llvm_emit.rs:2626`)

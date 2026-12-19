@@ -2804,11 +2804,19 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
         let immutable_locals = bitvec_region_emit::compute_immutable_locals(unit);
 
+        let mut init_locals: FxHashSet<LocalIdx> = FxHashSet::default();
+        for p in &unit.params {
+            init_locals.insert(p.local);
+        }
+        for ep in &unit.env_params {
+            init_locals.insert(ep.local);
+        }
         let mut fn_ctx = FnEmitCtx {
             func,
             unit,
             local_slots,
             immutable_locals: immutable_locals.clone(),
+            initialized_locals: init_locals,
             skip_bitvec_opt_id: None,
             skip_scan_loop_id: None,
             all_units,
@@ -3013,11 +3021,19 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 };
 
                 let cl_is_void = self.is_void_term(cl.ret_term);
+                let mut cl_init_locals: FxHashSet<LocalIdx> = FxHashSet::default();
+                for &p in &cl.params {
+                    cl_init_locals.insert(p);
+                }
+                for cap in &cl.captures {
+                    cl_init_locals.insert(cap.0);
+                }
                 let mut cl_ctx = FnEmitCtx {
                     func: cl_fn,
                     unit,
                     local_slots: cl_slots,
                     immutable_locals: immutable_locals.clone(),
+                    initialized_locals: cl_init_locals,
                     skip_bitvec_opt_id: None,
                     skip_scan_loop_id: None,
                     all_units,
@@ -3230,6 +3246,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     unit,
                     local_slots: hdl_slots,
                     immutable_locals: immutable_locals.clone(),
+                    initialized_locals: hdl.initialized_locals.clone(),
                     skip_bitvec_opt_id: None,
                     skip_scan_loop_id: None,
                     all_units,
@@ -3296,7 +3313,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let first_lbl = self.fresh_label("eff_arm");
                     let mut cur_test_bb = self.sink.append_block(hdl_fn, &first_lbl);
                     self.sink.build_br(cur_test_bb);
+                    let hdl_base_init = hdl_ctx.initialized_locals.clone();
                     for (ai, arm) in hdl.arms.iter().enumerate() {
+                        hdl_ctx.initialized_locals = hdl_base_init.clone();
                         let next_fail_bb = if ai + 1 < hdl.arms.len() {
                             let lbl = self.fresh_label("eff_arm");
                             self.sink.append_block(hdl_fn, &lbl)
@@ -3349,6 +3368,66 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             }
                         }
                         if !hdl_ctx.terminated {
+                            // Issue 0299: drop any moved droppable incoming effect argument that
+                            // was not moved by the matched arm pattern (e.g. `op(_) => {}`).
+                            let drop_if_unmoved = |this: &mut Self,
+                                                   hctx: &mut FnEmitCtx<'_>,
+                                                   pat: body_ir::PatId,
+                                                   arg_val: LlvmValId,
+                                                   arg_ty_term: TermId|
+                             -> Result<(), EmitError> {
+                                if !this.pat_moves_non_copy_emit(hctx.unit, pat)
+                                    && crate::lower::term_needs_drop_iir(this.fcu, arg_ty_term, 0)
+                                    && let Some(glue_idx) = hctx
+                                        .unit
+                                        .drop_glues
+                                        .iter()
+                                        .position(|g| g.ty == arg_ty_term)
+                                {
+                                    let arg_ll_ty = this.lower_type(arg_ty_term);
+                                    let tmp_slot = this.sink.build_alloca(arg_ll_ty, "eff_wild_drop");
+                                    this.sink.build_store(arg_val, tmp_slot);
+                                    let void_ty = this.sink.define_type(LlvmTypeDesc::Void);
+                                    let fid = this.drop_callee(hctx.unit, glue_idx as u32)?;
+                                    let call_args = this.drop_call_args_with_atoms(
+                                        hctx,
+                                        glue_idx as u32,
+                                        &[],
+                                        tmp_slot,
+                                    )?;
+                                    this.sink.build_call(
+                                        fid,
+                                        &call_args,
+                                        void_ty,
+                                        "eff_wild_drop_call",
+                                    );
+                                }
+                                Ok(())
+                            };
+                            if incoming_args.len() == 1 {
+                                drop_if_unmoved(
+                                    self,
+                                    &mut hdl_ctx,
+                                    arm.pattern,
+                                    incoming_args[0].0,
+                                    incoming_args[0].1,
+                                )?;
+                            } else if incoming_args.len() > 1 {
+                                if let body_ir::PatView::Tuple(sub_pats) =
+                                    unit.patterns.view(arm.pattern)
+                                {
+                                    let sub_list: Vec<body_ir::PatId> = sub_pats.iter().collect();
+                                    for (si, sp) in sub_list.into_iter().enumerate() {
+                                        if let Some(&(av, at)) = incoming_args.get(si) {
+                                            drop_if_unmoved(self, &mut hdl_ctx, sp, av, at)?;
+                                        }
+                                    }
+                                } else {
+                                    for &(av, at) in &incoming_args {
+                                        drop_if_unmoved(self, &mut hdl_ctx, arm.pattern, av, at)?;
+                                    }
+                                }
+                            }
                             let arm_val = self.emit_inst(&mut hdl_ctx, arm.body)?;
                             if !hdl_ctx.terminated {
                                 if let Some((ev_entry, old_dis)) = ev_restore {
@@ -3524,6 +3603,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     unit,
                     local_slots: body_slots,
                     immutable_locals: immutable_locals.clone(),
+                    initialized_locals: cap_body.initialized_locals.clone(),
                     skip_bitvec_opt_id: None,
                     skip_scan_loop_id: None,
                     all_units,
@@ -3758,6 +3838,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     direct_evidence_envs: Vec::new(),
                     early_return_target: cap_nonlocal_target,
                     arm_bound: Some(arm_bound),
+                    initialized_locals: cap_hdl.initialized_locals.clone(),
                     active_cleanup_scopes: Vec::new(),
                     active_guard_wild_drops: Vec::new(),
                     active_local_direct_aborts: Vec::new(),
@@ -5079,6 +5160,22 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         src_term: TermId,
         dst_term: TermId,
     ) -> Result<LlvmValId, EmitError> {
+        let mut src_term = src_term;
+        let mut dst_term = dst_term;
+        for _ in 0..8 {
+            if let TermData::Computation { result, .. } = self.fcu.pool.view(src_term) {
+                src_term = result;
+            } else {
+                break;
+            }
+        }
+        for _ in 0..8 {
+            if let TermData::Computation { result, .. } = self.fcu.pool.view(dst_term) {
+                dst_term = result;
+            } else {
+                break;
+            }
+        }
         if src_term == dst_term {
             return Ok(v);
         }
@@ -6110,6 +6207,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         );
                     }
                     self.emit_osdc_set_local_live(ctx, binding);
+                    ctx.initialized_locals.insert(binding);
                 }
                 Ok(self.sink.const_null(inst_ty))
             }
@@ -6174,6 +6272,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         }
                     }
                 }
+                let base_init_locals = ctx.initialized_locals.clone();
                 let mut used_fail = false;
                 let prev_deferred = ctx.deferred_osdc_live_locals.take();
                 if guard.is_some() {
@@ -6200,28 +6299,30 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let letpat_moves = self.pat_moves_non_copy_emit(ctx.unit, pattern);
                 if guard.is_some() && !ctx.terminated {
                     let gv = self.emit_inst(ctx, guard)?;
-                    used_fail = true;
-                    let need_pass_bb = !wild_list.is_empty()
-                        || !deferred_live.is_empty()
-                        || (letpat_moves && letpat_scrut_local.is_some());
-                    if !need_pass_bb {
-                        self.sink.build_cond_br(gv, ok_bb, fail_bb);
-                    } else {
-                        let wd_lbl = self.fresh_label("letpat_wild_drop");
-                        let wd_bb = self.sink.append_block(ctx.func, &wd_lbl);
-                        self.sink.build_cond_br(gv, wd_bb, fail_bb);
-                        self.sink.position_at_end(wd_bb);
-                        ctx.current_bb = wd_bb;
-                        if letpat_moves && let Some(src_loc) = letpat_scrut_local {
-                            self.emit_osdc_clear_drop_live(ctx, src_loc, None);
+                    if !ctx.terminated {
+                        used_fail = true;
+                        let need_pass_bb = !wild_list.is_empty()
+                            || !deferred_live.is_empty()
+                            || (letpat_moves && letpat_scrut_local.is_some());
+                        if !need_pass_bb {
+                            self.sink.build_cond_br(gv, ok_bb, fail_bb);
+                        } else {
+                            let wd_lbl = self.fresh_label("letpat_wild_drop");
+                            let wd_bb = self.sink.append_block(ctx.func, &wd_lbl);
+                            self.sink.build_cond_br(gv, wd_bb, fail_bb);
+                            self.sink.position_at_end(wd_bb);
+                            ctx.current_bb = wd_bb;
+                            if letpat_moves && let Some(src_loc) = letpat_scrut_local {
+                                self.emit_osdc_clear_drop_live(ctx, src_loc, None);
+                            }
+                            for loc in deferred_live {
+                                self.emit_osdc_set_local_live(ctx, loc);
+                            }
+                            if !wild_list.is_empty() {
+                                self.emit_wild_drop_cleanups(ctx, &wild_list)?;
+                            }
+                            self.sink.build_br(ok_bb);
                         }
-                        for loc in deferred_live {
-                            self.emit_osdc_set_local_live(ctx, loc);
-                        }
-                        if !wild_list.is_empty() {
-                            self.emit_wild_drop_cleanups(ctx, &wild_list)?;
-                        }
-                        self.sink.build_br(ok_bb);
                     }
                 } else if !ctx.terminated {
                     if letpat_moves && let Some(src_loc) = letpat_scrut_local {
@@ -6235,6 +6336,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                     self.sink.build_br(ok_bb);
                 }
+                let ok_init_locals = ctx.initialized_locals.clone();
+                ctx.initialized_locals = base_init_locals;
                 self.sink.position_at_end(fail_bb);
                 ctx.current_bb = fail_bb;
                 ctx.terminated = false;
@@ -6254,6 +6357,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 self.sink.position_at_end(ok_bb);
                 ctx.current_bb = ok_bb;
                 ctx.terminated = false;
+                ctx.initialized_locals = ok_init_locals;
                 Ok(self.sink.const_null(inst_ty))
             }
             IirInstView::AssignPlace {
@@ -6300,6 +6404,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     return Ok(str_if_val);
                 }
                 let cond_val = self.emit_inst(ctx, cond)?;
+                let base_init_locals = ctx.initialized_locals.clone();
                 let then_lbl = self.fresh_label("if_then");
                 let else_lbl = self.fresh_label("if_else");
                 let merge_lbl = self.fresh_label("if_merge");
@@ -6333,6 +6438,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 self.sink.position_at_end(else_bb);
                 ctx.current_bb = else_bb;
                 ctx.terminated = false;
+                ctx.initialized_locals = base_init_locals.clone();
                 let else_is_never = else_br.is_some()
                     && else_br.index() < ctx.unit.tys.len()
                     && unwrap_value_term(self.fcu, ctx.unit.tys[else_br.index()].core)
@@ -6353,6 +6459,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                 }
 
+                ctx.initialized_locals = base_init_locals;
                 self.sink.position_at_end(merge_bb);
                 ctx.current_bb = merge_bb;
                 if incoming.is_empty() {
@@ -6719,8 +6826,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     let mut cur_test_bb = self.sink.append_block(ctx.func, &first_lbl);
                     self.sink.build_br(cur_test_bb);
                     let scrut_ll_ty = self.lower_type(scrut_ty_term);
+                    let match_base_init = ctx.initialized_locals.clone();
                     let mut prev_arm_had_guard = false;
                     for (ai, arm) in arms.iter().enumerate() {
+                        ctx.initialized_locals = match_base_init.clone();
                         let next_fail_bb = if ai + 1 < arms.len() {
                             let lbl = self.fresh_label("arm_test");
                             self.sink.append_block(ctx.func, &lbl)
@@ -6880,6 +6989,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             cur_test_bb = next_fail_bb;
                         }
                     }
+                    ctx.initialized_locals = match_base_init;
                 }
                 self.sink.position_at_end(merge_bb);
                 ctx.current_bb = merge_bb;
@@ -9120,7 +9230,24 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             }
             IirInstView::ErrorWrap { conversion, value } => {
                 let v = self.emit_inst(ctx, value)?;
-                let val_term = ctx.unit.tys[value.index()].core;
+                let mut val_term = ctx.unit.tys[value.index()].core;
+                for _ in 0..8 {
+                    if let TermData::Computation { result, .. } = self.fcu.pool.view(val_term) {
+                        val_term = result;
+                    } else {
+                        break;
+                    }
+                }
+                let mut eff_inst_ty_term = inst_ty_term;
+                for _ in 0..8 {
+                    if let TermData::Computation { result, .. } =
+                        self.fcu.pool.view(eff_inst_ty_term)
+                    {
+                        eff_inst_ty_term = result;
+                    } else {
+                        break;
+                    }
+                }
                 if conversion == ErrorConversion::Embed
                     || (conversion == ErrorConversion::Failure
                         && matches!(
@@ -9128,9 +9255,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             TermData::ErrorResult { errors, .. } if !errors.is_empty()
                         ))
                 {
-                    return self.emit_error_coerce(v, val_term, inst_ty_term);
+                    return self.emit_error_coerce(v, val_term, eff_inst_ty_term);
                 }
-                let err_tag_info = match self.fcu.pool.view(inst_ty_term) {
+                let err_tag_info = match self.fcu.pool.view(eff_inst_ty_term) {
                     TermData::ErrorResult { errors, result } if !errors.is_empty() => {
                         let tag_repr = self.error_tag_repr(&errors)?;
                         let canon_errs = self.canonical_error_order(errors)?;
@@ -9693,6 +9820,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                     hdl_env_ty,
                                     nonlocal_exit_spec: nonlocal_exit_spec.clone(),
                                     arms: hd.arms.clone(),
+                                    initialized_locals: ctx.initialized_locals.clone(),
                                 });
                         }
                         EffectAbi::Direct | EffectAbi::Async => {
@@ -9861,6 +9989,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 outer_ev_fields,
                                 ev_ctx_fields,
                                 arms: hd.arms.clone(),
+                                initialized_locals: ctx.initialized_locals.clone(),
                             });
                         }
                     }
@@ -9985,6 +10114,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     outer_slot_count,
                     nonlocal_exit_spec: nonlocal_exit_spec.clone(),
                     computation,
+                    initialized_locals: ctx.initialized_locals.clone(),
                 });
 
                 let (out_b_ptr, b_bytes) = if self.is_void_term(inst_ty_term) {
@@ -11676,6 +11806,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if local.index() < ctx.local_slots.len() {
                     self.sink
                         .build_store(scrut_val, ctx.local_slots[local.index()]);
+                    ctx.initialized_locals.insert(local);
                     if let Some(ref mut deferred) = ctx.deferred_osdc_live_locals {
                         deferred.push(local);
                     } else {
@@ -13304,6 +13435,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if ctx.terminated {
                     break;
                 }
+                if !crate::inline_effects::drop_inst_is_initialized(
+                    ctx.unit,
+                    drop_inst,
+                    &ctx.initialized_locals,
+                ) {
+                    continue;
+                }
                 if let Some(local) = drop_inst_any_local(ctx.unit, drop_inst) {
                     if skip_local == Some(local) || already_dropped.contains(&local) {
                         continue;
@@ -13756,6 +13894,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     for &d in &scope.drops {
                         if ctx.terminated {
                             break;
+                        }
+                        if !crate::inline_effects::drop_inst_is_initialized(
+                            ctx.unit,
+                            d,
+                            &ctx.initialized_locals,
+                        ) {
+                            continue;
                         }
                         if let Some(loc) = drop_inst_any_local(ctx.unit, d) {
                             if dropped.contains(&loc) {
@@ -16048,6 +16193,7 @@ struct PendingEffectHandler {
     /// `(exec_ctx_idx, ev_entry_idx)` when `exec_ctx` is active.
     ev_ctx_fields: Option<(u32, u32)>,
     arms: Vec<crate::unit::IirMatchArm>,
+    initialized_locals: FxHashSet<LocalIdx>,
 }
 
 struct PendingCapturingBody {
@@ -16057,6 +16203,7 @@ struct PendingCapturingBody {
     outer_slot_count: usize,
     nonlocal_exit_spec: Option<NonLocalExitEnvSpec>,
     computation: IirId,
+    initialized_locals: FxHashSet<LocalIdx>,
 }
 
 struct PendingCapturingHandler {
@@ -16069,6 +16216,7 @@ struct PendingCapturingHandler {
     hdl_env_ty: LlvmTypeId,
     nonlocal_exit_spec: Option<NonLocalExitEnvSpec>,
     arms: Vec<crate::unit::IirMatchArm>,
+    initialized_locals: FxHashSet<LocalIdx>,
 }
 
 #[derive(Clone, Copy)]
@@ -16277,6 +16425,7 @@ struct FnEmitCtx<'a> {
     unit: &'a IirUnit,
     local_slots: Vec<LlvmValId>,
     immutable_locals: bitvec_region_emit::ImmutableLocalInfo,
+    initialized_locals: FxHashSet<LocalIdx>,
     skip_bitvec_opt_id: Option<IirId>,
     skip_scan_loop_id: Option<IirId>,
     all_units: &'a [IirUnit],

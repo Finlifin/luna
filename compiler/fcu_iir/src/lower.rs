@@ -5365,6 +5365,67 @@ impl<'a> UnitLowerer<'a> {
                             self.register_drop_glue(DropGlueRoot::new(cur, env_shape));
                         }
                     }
+                    // Issue 0299: register drop glue for droppable handler parameter types
+                    // (both individual parameters and the combined tuple scrutinee when > 1)
+                    // so wildcard/non-moving handler arms can drop moved effect arguments.
+                    {
+                        let mut cur = sig.core;
+                        let mut param_tys: SmallVec<[TermId; 4]> = SmallVec::new();
+                        for _ in 0..6 {
+                            match self.fcu.pool.view(cur) {
+                                TermData::Function { params, .. } => {
+                                    for p in params {
+                                        if p.sort == Sort::Runtime {
+                                            param_tys.push(p.ty);
+                                        }
+                                    }
+                                    break;
+                                }
+                                TermData::PureFunction(inner)
+                                | TermData::UnsafeFunction(inner)
+                                | TermData::ComptimeFunction(inner)
+                                | TermData::AbiFunction { inner, .. }
+                                | TermData::NormalFormFunction { inner, .. }
+                                | TermData::TypeCore { body: inner, .. } => cur = inner,
+                                _ => break,
+                            }
+                        }
+                        for &pt in &param_tys {
+                            if pt != TermId::VOID
+                                && pt != TermId::UNIT
+                                && !self.is_comptime_erased_type(pt)
+                                && term_needs_drop_iir(self.fcu, pt, 0)
+                            {
+                                let env_shape =
+                                    if max_runtime_hole_index(&self.fcu.pool, pt, 0).is_some() {
+                                        self.infer_env_shape_for_type(TypeRef::new(pt, sig.env))
+                                    } else {
+                                        RuntimeEnvShapeId::EMPTY
+                                    };
+                                self.register_drop_glue(DropGlueRoot::new(pt, env_shape));
+                            }
+                        }
+                        if param_tys.len() > 1 {
+                            let tuple_ty = self
+                                .fcu
+                                .pool
+                                .intern_term(self.tid, &TermKey::Tuple(&param_tys));
+                            if term_needs_drop_iir(self.fcu, tuple_ty, 0) {
+                                let env_shape = if max_runtime_hole_index(
+                                    &self.fcu.pool,
+                                    tuple_ty,
+                                    0,
+                                )
+                                .is_some()
+                                {
+                                    self.infer_env_shape_for_type(TypeRef::new(tuple_ty, sig.env))
+                                } else {
+                                    RuntimeEnvShapeId::EMPTY
+                                };
+                                self.register_drop_glue(DropGlueRoot::new(tuple_ty, env_shape));
+                            }
+                        }
+                    }
                     let mut lowered_arms: Vec<(body_ir::PatId, IirId, IirId)> =
                         Vec::with_capacity(hd.arm_count());
                     for arm in hd.arms() {

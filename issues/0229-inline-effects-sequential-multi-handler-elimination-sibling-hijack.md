@@ -1,7 +1,7 @@
 # Issue 0229: `inline_effects` Sequential Multi-Handler Elimination Causes Sibling Handler Hijacking (100%-Safe Silent Miscompilation)
 
 - **Severity**: **Sev-0 (100%-Safe Silent Semantic Miscompilation at Both `-O0` and `-O2`)**
-- **Status**: `Open` on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: Resolved (checked closedness against the original `comp_id`, applied fixed-point sibling non-interference check against remaining handlers, and eliminated closed handlers in a single simultaneous pass)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/inline_effects.rs:355-370` (`RewriteCtx::rewrite_tree` — sequential per-handler `eliminate_handler_requests` loop over `new_handlers`)
 - **Authoritative Citations**:
