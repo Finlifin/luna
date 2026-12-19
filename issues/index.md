@@ -1838,3 +1838,11 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 @hydrogen，`luna` 的 `codex/silver-desktop` 位于 `tmp/silver-desktop`，从 `dev` 的 `8de36d5a` 分出。本轮性能改动为 `f7605443..44ed7d41`，覆盖 Silver 的光栅、SVG、文字、图集快照及演示程序。请连同分支前置改动一起集成，重新构建原生窗口库和可选 WebGPU 模块，确保图集尺寸变化时刷新上传状态。
 
 21 个入口退出成功，共 197 项通过，含 2 个空测试入口。普通 Wayland 冒烟通过。Vulkan 和 WebGPU 原生冒烟均在退出时触发 256 字节的 LeakSanitizer 报告，单独枚举 Vulkan 设备也能复现，分配点位于本机 RADV 驱动。分支尚未合入或推送。
+
+### 2026-12-19 · Silver 终端、编辑器与 GPU 网格待集成
+
+@hydrogen，`tmp/silver-desktop` 的 `codex/silver-desktop` 在前次交接 `5b57b28a` 上追加了 `48831ddd..4ade8155`（含起点）。请将该分支连同前置改动合入 dev。涉及 rope 的持久化索引、silver_vterm、silver_editor、silver_grid、silver_window 的 EGL 接口、Windows 标准库加载与 Unicode 支持、Studio 和相关测试。请重建窗口库，保留程序同目录的原生模块。分支未合入、未推送。
+
+- 在该工作树用主树 release luna 和本树 library 运行六个 `luna test` 入口（rope、silver_vterm、silver_editor、silver_grid、silver_window、tmp/demos/studio），共 28 项通过。Linux 和 Wine 的 tests/ffi 下 dynamic、args、paths 均通过。
+- `tmp/demos/studio/run.sh` 的 Linux 和 Wine x64 发布构建均通过 `--self-test`、`--gpu-test` 和 `--replay`。RX 9070 XT 上首字形两帧分别稳定读到 40 和 39 个前景像素，交互回放均为 15 帧。Windows 使用标准流管道，未验证原生 Windows，未模拟 Win32 控制台。
+- 计算器的发布重建在 `silver_gui.sample_inputs` 特化时失败，在独立导出的 `5b57b28a` 上复现同一错误。本分支 tmp/demos 的包源码、依赖和已有 ELF 未发现 GLFW 或 SDL。
