@@ -1022,6 +1022,32 @@ test opaque_descriptors_transport_elements_without_borrowing_the_receiver_cell {
     );
 }
 
+test descriptor_elements_follow_nested_value_fields_only {
+    let common =
+        "struct Pair where T { v:T, } struct Buffer where T { addr:usize, } "
+        "impl Buffer<T> where T { pub fn retrieve(*self) -> T; } "
+        "struct Owner where T { tag:u32, storage:Buffer<Pair<T>>, } "
+        "impl Owner<T> where T { ";
+    let good = "pub fn read_pair(*self) -> Pair<T> { self.storage.retrieve() } }";
+    let bad = "pub fn expose(*self) -> *Buffer<Pair<T>> { self.storage } }";
+    repair(
+        7304u16,
+        std.fmt.format("{}{}", common, bad).as_str(),
+        std.fmt.format("{}{}", common, good).as_str(),
+    );
+
+    let phantom =
+        "struct Phantom where T { v:u32, } struct Buffer where T { addr:usize, } "
+        "impl Buffer<Phantom<T>> where T { pub fn retrieve(*self) -> &self.* T; } "
+        "struct Owner where T { storage:Buffer<Phantom<T>>, } "
+        "impl Owner<T> where T { pub fn expose(*self) -> ";
+    repair(
+        7304u16,
+        std.fmt.format("{}T {{ self.storage.retrieve() }} }}", phantom).as_str(),
+        std.fmt.format("{}&self.storage.* T {{ self.storage.retrieve() }} }}", phantom).as_str(),
+    );
+}
+
 test error_results_preserve_actual_borrows_across_formal_renaming {
     repair(
         luna_base.diag_codes.E7304.number,

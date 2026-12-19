@@ -101,16 +101,27 @@ struct Input {
 derive Clone, Copy for Input;
 
 -- An input descriptor can carry elements in indirect storage that
--- does not appear among its layout fields. A direct type argument
--- matching a returned element is a possible source. This test is
--- deliberately asymmetric: an argument in a result head never grants
--- permission to return a new borrow or to retain a closure.
-fn carries_element(pool: *SemanticPool<>, input: TermId, keys: Slice<TermId>) -> !VerifyErr bool {
+-- does not appear among its layout fields. An element can itself be
+-- a record containing the returned parameter. Follow only actual value
+-- fields inside that element, never pointers or phantom type arguments.
+fn carries_element(
+    fc: *Fcu<>,
+    input: TermId,
+    keys: Slice<TermId>,
+    proof: ?*PtcSolver<>,
+) -> !VerifyErr bool {
+    let pool = fc.pool;
     return false while not (pool.tag_of(input) matches .nominal or .normal_form_type);
     let n = pool.extra_slice(input).len_usize();
     for i in 2usize..n {
         let arg = term(pool, input, i)!;
         return true while keys.contains(arg.ref);
+        continue while pool.sort(arg) != .ty;
+        let nested = parameters(fc, arg, .proof = proof)!;
+        for j in 0usize..nested.len() {
+            let key = nested.get(j).unwrap();
+            return true while keys.contains(key.ref);
+        }
     }
     false
 }
@@ -144,7 +155,7 @@ fn transport(
             fuel -= 1usize;
             let t = current.ty;
             let exact = keys.as_slice().contains(t.ref);
-            if exact or (carries_element(pool, t, keys.as_slice())!) {
+            if exact or (carries_element(fc, t, keys.as_slice(), proof)!) {
                 let origin = if indirect { current.path.pointee(site)! } else { current.path }
                 if not roots.as_slice().contains(origin.ref) {
                     roots.push(origin);
