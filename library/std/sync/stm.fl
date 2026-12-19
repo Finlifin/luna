@@ -295,7 +295,14 @@ struct ReadEntry {
 
 derive Clone, Copy, Eq for ReadEntry;
 
-struct WriteEntry {
+-- The log entry owns one staged allocation. Committing moves out its
+-- contents, but the entry remains responsible for releasing the slot.
+struct WriteEntry
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
     header_addr: usize,
     value_addr: usize,
     staged_addr: usize,
@@ -305,7 +312,26 @@ struct WriteEntry {
     drop_fn: fn(usize) -> void,
 }
 
-derive Clone, Copy for WriteEntry;
+impl Drop for WriteEntry<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn drop(*self) {
+        let addr = self.staged_addr.*;
+        let layout = self.staged_layout.*;
+        if not self.committed.* {
+            let discard = self.drop_fn.*;
+            discard(addr);
+        }
+        if layout.byte_size() != 0u64 and addr != 0usize {
+            unsafe {
+                alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(addr, layout));
+            }
+        }
+    }
+}
 
 fn commit_tvar_value(dst_val_addr: usize, staged_addr: usize) where T: Type {
     let new_val = unsafe { builtin.mem.raw_read(T, staged_addr) }
@@ -336,22 +362,11 @@ where
 {
     read_version: u64,
     reads: Vec<ReadEntry, .A = A, .allocator = allocator>,
-    writes: Vec<WriteEntry, .A = A, .allocator = allocator>,
+    writes: Vec<WriteEntry<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
     parent_addr: usize,
 }
 
 pub typealias Transaction = Tx;
-
-impl Drop for Tx<.A = A, .allocator = alloc>
-where
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    fn drop(*self) {
-        self.discard_writes();
-    }
-}
 
 impl Tx<.A = A, .allocator = alloc>
 where
@@ -363,7 +378,7 @@ where
         Tx<.A = A, .allocator = alloc> {
             read_version: read_version,
             reads: Vec<ReadEntry, .A = A, .allocator = alloc>.new(),
-            writes: Vec<WriteEntry, .A = A, .allocator = alloc>.new(),
+            writes: Vec<WriteEntry<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
             parent_addr: 0usize,
         }
     }
@@ -372,36 +387,13 @@ where
         Tx<.A = A, .allocator = alloc> {
             read_version: read_version,
             reads: Vec<ReadEntry, .A = A, .allocator = alloc>.new(),
-            writes: Vec<WriteEntry, .A = A, .allocator = alloc>.new(),
+            writes: Vec<WriteEntry<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
             parent_addr: parent_addr,
         }
     }
 
-    fn discard_writes(*self) {
-        let n = self.writes.len();
-        var i: usize = 0usize;
-        while i < n {
-            self.writes.get(i) match {
-                entry? => {
-                    if not entry.committed {
-                        let df = entry.drop_fn;
-                        df(entry.staged_addr);
-                    }
-                    if entry.staged_layout.byte_size() != 0u64 and entry.staged_addr != 0usize {
-                        unsafe {
-                            alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(entry.staged_addr, entry.staged_layout));
-                        }
-                    }
-                },
-                null => {},
-            }
-            i = i + 1usize;
-        }
-        self.writes.clear();
-    }
-
     fn reset(*self, new_read_version: u64) {
-        self.discard_writes();
+        self.writes.clear();
         self.reads.clear();
         self.read_version.* = new_read_version;
     }
@@ -410,9 +402,9 @@ where
         let n = self.writes.len();
         var i: usize = 0usize;
         while i < n {
-            self.writes.get(i) match {
+            self.writes.get_ref(i) match {
                 entry? => {
-                    if entry.header_addr == header_addr {
+                    if entry.header_addr.* == header_addr {
                         return i;
                     }
                 },
@@ -426,8 +418,8 @@ where
     fn find_staged_addr_chain(*self, header_addr: usize) -> ?usize {
         self.find_local_write(header_addr) match {
             idx? => {
-                self.writes.get(idx) match {
-                    entry? => return entry.staged_addr,
+                self.writes.get_ref(idx) match {
+                    entry? => return entry.staged_addr.*,
                     null => {},
                 }
             },
@@ -551,10 +543,10 @@ where
         let h_addr = tv.header_addr();
         self.find_local_write(h_addr) match {
             idx? => {
-                let entry? = self.writes.get(idx) else { return error StmErr.Conflict; }
-                let old_staged = unsafe { builtin.mem.raw_read(T, entry.staged_addr) }
+                let entry? = self.writes.get_ref(idx) else { return error StmErr.Conflict; }
+                let old_staged = unsafe { builtin.mem.raw_read(T, entry.staged_addr.*) }
                 unsafe {
-                    builtin.mem.raw_write(entry.staged_addr, value);
+                    builtin.mem.raw_write(entry.staged_addr.*, value);
                 }
                 retire_value(old_staged);
                 return;
@@ -572,7 +564,7 @@ where
             builtin.mem.raw_write(staged_addr, value);
         }
 
-        let entry = WriteEntry {
+        let entry = WriteEntry<.A = A, .allocator = alloc> {
             header_addr: h_addr,
             value_addr: tv.value_addr(),
             staged_addr: staged_addr,
@@ -586,16 +578,7 @@ where
             },
         }
         self.writes.try_push(entry)! {
-            _ => {
-                let val = unsafe { builtin.mem.raw_read(T, staged_addr) }
-                retire_value(val);
-                if staged_layout.byte_size() != 0u64 and staged_addr != 0usize {
-                    unsafe {
-                        alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(staged_addr, staged_layout));
-                    }
-                }
-                return error StmErr.Conflict;
-            },
+            _ => return error StmErr.Conflict,
         };
     }
 
@@ -651,28 +634,18 @@ where
     where
         requires separated(self, child),
     {
+        -- Reserve before moving the first slot. Transfer entries in insertion
+        -- order so replacing an older value runs its destructor in that order.
         let n = child.writes.len();
-        var i: usize = 0usize;
-        while i < n {
-            let entry? = child.writes.get(i) else {
-                i = i + 1usize;
-                continue;
-            }
+        self.writes.try_reserve(n)! {
+            _ => return error StmErr.Conflict,
+        }
+        child.writes.reverse();
+        for i in 0usize..n {
+            let entry? = child.writes.pop() else { return error StmErr.Conflict; }
             self.find_local_write(entry.header_addr) match {
                 existing_idx? => {
-                    let old_entry? = self.writes.get(existing_idx) else { return error StmErr.Conflict; }
-
-                    -- Drop superseded outer staged value and deallocate its slot, then transfer child's slot.
-                    if not old_entry.committed {
-                        let df = old_entry.drop_fn;
-                        df(old_entry.staged_addr);
-                    }
-                    if old_entry.staged_layout.byte_size() != 0u64 and old_entry.staged_addr != 0usize {
-                        unsafe {
-                            alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(old_entry.staged_addr, old_entry.staged_layout));
-                        }
-                    }
-                    let _ = self.writes.set(existing_idx, entry);
+                    return error StmErr.Conflict while not self.writes.set(existing_idx, entry);
                 },
                 null => {
                     self.writes.try_push(entry)! {
@@ -680,11 +653,7 @@ where
                     };
                 },
             }
-            i = i + 1usize;
         }
-
-        -- Ownership of all staged allocations transferred into `self`; clear child without dropping them.
-        child.writes.clear();
     }
 
     {-
@@ -728,7 +697,7 @@ where
                 err match {
                     .Retry => {
                         self.merge_reads_from(child.ref)!;
-                        child.discard_writes();
+                        child.writes.clear();
                         fallback(self)
                     },
                     .Conflict => error StmErr.Conflict,
@@ -749,9 +718,9 @@ where
         while i < n {
             var j = i;
             while j > 0usize {
-                let prev? = self.writes.get(j - 1usize) else { break; }
-                let cur? = self.writes.get(j) else { break; }
-                if prev.header_addr > cur.header_addr {
+                let prev? = self.writes.get_ref(j - 1usize) else { break; }
+                let cur? = self.writes.get_ref(j) else { break; }
+                if prev.header_addr.* > cur.header_addr.* {
                     let _ = self.writes.swap(j - 1usize, j);
                     j = j - 1usize;
                 } else {
@@ -773,9 +742,9 @@ where
         var i = count;
         while i > 0usize {
             i = i - 1usize;
-            self.writes.get(i) match {
+            self.writes.get_ref(i) match {
                 entry? => {
-                    let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, entry.header_addr) }
+                    let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, entry.header_addr.*) }
                     header.release_write();
                 },
                 null => {},
@@ -837,11 +806,11 @@ where
         -- 2. Acquire exclusive write locks on all written TVars in sorted order.
         var locked: usize = 0usize;
         while locked < w_len {
-            let entry? = self.writes.get(locked) else {
+            let entry? = self.writes.get_ref(locked) else {
                 self.release_locked_writes(locked);
                 return error StmErr.Conflict;
             }
-            let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, entry.header_addr) }
+            let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, entry.header_addr.*) }
             if not header.try_acquire_write() {
                 self.release_locked_writes(locked);
                 return error StmErr.Conflict;
@@ -863,14 +832,12 @@ where
         -- 5. Apply staged writes and publish new cell versions.
         var i: usize = 0usize;
         while i < w_len {
-            self.writes.get(i) match {
+            self.writes.get_ref(i) match {
                 entry? => {
-                    let cf = entry.commit_fn;
-                    cf(entry.value_addr, entry.staged_addr);
-                    var updated = entry;
-                    updated.committed = true;
-                    let _ = self.writes.set(i, updated);
-                    let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, entry.header_addr) }
+                    let cf = entry.commit_fn.*;
+                    cf(entry.value_addr.*, entry.staged_addr.*);
+                    entry.committed.* = true;
+                    let header = unsafe { builtin.mem.raw_ptr(TVarCellHeader, entry.header_addr.*) }
                     header.version.store(write_version, AtomicOrdering.release);
                 },
                 null => {},

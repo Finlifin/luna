@@ -1,0 +1,61 @@
+use std.mem.{FixedBufferAllocator, Layout, RawBlock}
+use std.sync.stm.{StmErr, TVar, Tx, atomically_bounded}
+
+-- Sweep the allocation boundary instead of assuming a WriteEntry layout.
+-- Exercise failure before the child returns and during the parent merge.
+pub fn main() -> i32 {
+    var failed_before_merge = false;
+    var failed_at_merge = false;
+    var completed = false;
+    for n in 1usize..257usize {
+        var storage = Array<u64, 256>.from_repeat(0u64);
+        let layout = Layout.new(n.as(u64) * 8u64, 8).unwrap();
+        let block = unsafe { RawBlock.from_raw_parts(storage.as_ptr().addr(), layout) }
+        var buf = unsafe { FixedBufferAllocator.from_raw_block(block) }
+        let alloc = buf.ref;
+        var a = TVar<i64>.new(42i64);
+        let p = a.ref;
+        var staged = false;
+        let flag = staged.ref;
+        let result =
+            atomically_bounded<.A = FixedBufferAllocator, .allocator = alloc>(
+                0usize,
+                |tx: *Tx<.A = FixedBufferAllocator, .allocator = alloc>| -> !StmErr i64 {
+                    tx
+                        .or_else(
+                            |child: *Tx<.A = FixedBufferAllocator, .allocator = alloc>| -> !StmErr i64 {
+                                child.write(p, 1i64)!;
+                                flag.* = true;
+                                1i64
+                            },
+                            |
+                                alt: *Tx<.A = FixedBufferAllocator, .allocator = alloc>,
+                            | -> !StmErr i64 { 0i64 },
+                        )
+                },
+            );
+        return 3i32 while buf.live_allocations() != 0usize;
+        result match {
+            ok! => {
+                return 4i32 while not staged or a.read_atomic() != 1i64;
+                completed = true;
+            },
+            error err =>
+                err match {
+                    .MaxRetries => {
+                        return 5i32 while a.read_atomic() != 42i64;
+                        if staged {
+                            failed_at_merge = true;
+                        } else {
+                            failed_before_merge = true;
+                        }
+                    },
+                    _ => return 2i32,
+                },
+        }
+        if completed {
+            break;
+        }
+    }
+    if failed_before_merge and failed_at_merge and completed { 42i32 } else { 6i32 }
+}

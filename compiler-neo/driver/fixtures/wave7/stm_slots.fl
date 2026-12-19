@@ -1,0 +1,67 @@
+use std.sync.atomics.{AtomicOrdering, AtomicU32, static_atomic_u32}
+use std.sync.stm.{StmErr, TVar, Tx, atomically, or_else, retry}
+use std.sync.{Send, Sync}
+
+static retired: AtomicU32 = static_atomic_u32(0u32);
+
+struct Stamp {
+    weight: u32,
+}
+
+impl Send for Stamp {}
+
+impl Sync for Stamp {}
+
+impl Clone for Stamp {
+    fn clone(*self) -> Self {
+        Stamp { weight: self.weight.* }
+    }
+}
+
+impl Drop for Stamp {
+    fn drop(*self) {
+        let _ = retired.fetch_add(self.weight.*, AtomicOrdering.acq_rel);
+    }
+}
+
+fn transact() -> u32 {
+    var first = TVar<Stamp>.new(Stamp { weight: 1u32 });
+    var second = TVar<Stamp>.new(Stamp { weight: 10u32 });
+    let a = first.ref;
+    let b = second.ref;
+    let _ =
+        atomically(
+            |tx: *Tx| -> !StmErr u32 {
+                tx.write(a, Stamp { weight: 100u32 })!;
+                or_else(
+                    tx,
+                    |child: *Tx| -> !StmErr u32 {
+                        child.write(a, Stamp { weight: 1000u32 })!;
+                        let _never: NoReturn = retry()!;
+                        0u32
+                    },
+                    |fallback: *Tx| -> !StmErr u32 {
+                        or_else(
+                            fallback,
+                            |next: *Tx| -> !StmErr u32 {
+                                next.write(a, Stamp { weight: 10000u32 })!;
+                                next.write(b, Stamp { weight: 100000u32 })!;
+                                1u32
+                            },
+                            |unused: *Tx| -> !StmErr u32 { 0u32 },
+                        )
+                    },
+                )
+            },
+        );
+    retired.load(AtomicOrdering.acquire)
+}
+
+pub fn main() -> i32 {
+    -- Only the two originals, the overwritten parent and the failed child.
+    return 1i32 while transact() != 1111u32;
+
+    -- Both committed values survive until their TVars are destroyed.
+    return 2i32 while retired.load(AtomicOrdering.acquire) != 111111u32;
+    42i32
+}
