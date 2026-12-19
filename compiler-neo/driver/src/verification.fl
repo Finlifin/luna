@@ -71,6 +71,7 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
     let h = input.hir;
     var words = Vec<u32>.new();
     var declared = false;
+    var conditions = Vec<u32>.new();
     var forwarding = Vec<luna_pool.TermId>.new();
     for i in 0usize..h.node(owner.node).unwrap().children.len_usize() {
         let child = h.child(owner.node, i).unwrap();
@@ -112,6 +113,9 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
         }
 
         if not owner.modifiers.is_spec {
+            conditions = luna_verify.conditional_effects(fc.pool, unit.ref.body.body)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
             luna_verify.append_parametric_roots(fc, id, unit.ref.ptc, words.ref)! {
                 _ => return error DriverErr.CompilationFailed,
             }
@@ -192,6 +196,7 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
                 .forwarding = forwarding.as_slice(),
                 .direct_view = direct,
                 .trait_bound = bound.as_slice(),
+                .conditions = conditions.as_slice(),
             );
     }
 }

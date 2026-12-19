@@ -28,6 +28,8 @@ pub struct MemoryEffects {
 }
 
 struct Analysis {
+    frontier: ?ExprId = null,
+
     impl use @memory_flow.origins;
 
     fc: *Fcu<>,
@@ -799,6 +801,51 @@ impl Analysis {
             Draft { behavior: Behavior { purity: 0u8, stack: null }, default_bound: true }
         }
 
+        if self.frontier.* == id and d.declared_bound and not d.default_bound {
+            if outcome_cases.forwarding(fc, body, site)! is branches? do {
+                var other = graph.copy();
+                let alternate = self.oracle.*.resolve(fc, body.owner.*, site.callee.unwrap())!;
+                self.apply_case(graph, id, site, d, branches.ref.yes, branches.ref.no)!;
+                self.apply_case(other.ref, id, site, alternate, branches.ref.no, branches.ref.yes)!;
+                let _ = graph.join(other.ref);
+                return;
+            }
+        }
+        self.apply_call(graph, id, site, d)
+    }
+
+    fn apply_case(
+        *self,
+        graph: *DependencyGraph,
+        id: ExprId,
+        site: Call,
+        draft: Draft,
+        selected: *outcome_cases.Cases,
+        excluded: *outcome_cases.Cases,
+    ) -> !VerifyErr void {
+        var d = draft;
+        let bounds = self.output.resources.obligations;
+        let mark = bounds.len();
+        bounds.extend_from_slice(selected.allowed.as_slice());
+
+        -- Preserve all unconditional facts and preconditions. Only
+        -- remove effects belonging exclusively to the opposite case.
+        var keep = 0usize;
+        for i in 0usize..d.facts.len() {
+            let f = d.facts.get(i).unwrap();
+            continue while excluded.effects.as_slice().contains(f.ref)
+                and not selected.effects.as_slice().contains(f.ref);
+            d.facts.set(keep, f);
+            keep += 1usize;
+        }
+        d.facts.truncate(keep);
+        self.apply_call(graph, id, site, d)!;
+        bounds.truncate(mark);
+    }
+
+    fn apply_call(*self, graph: *DependencyGraph, id: ExprId, site: Call, d: Draft) -> !VerifyErr void {
+        let body = self.body.*;
+        let fc = self.fc.*;
         var behavior = d.behavior;
         var flags = behavior.flags;
         flags.has_dynamic_call = flags.has_dynamic_call or site.dynamic or site.callee.is_none();
@@ -1089,6 +1136,7 @@ fn run_region(
         bounds.ref.prepare(body, cfg, ctx.output.resources.obligations.as_slice(), .pool = fc.pool)!;
     }
 
+    ctx.frontier.* = bounds.frontier;
     let entry = region.entry.index();
     let budget = 64usize * count + 1024usize;
     var visits = 0usize;

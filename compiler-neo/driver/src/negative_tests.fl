@@ -1871,3 +1871,29 @@ test borrowed_results_reject_moves_and_extra_indirection {
         );
     repair(2225u16, moved.as_str(), valid.as_str());
 }
+
+test entry_forwarding_uses_declared_cases_in_either_source_order {
+    let guarded =
+        "pub fn guarded(p:*u32,b:bool) where outcomes case b => read(p), case else => modify(p), "
+        "{ if not b { p.* = 1u32; } } ";
+    let first = "pub fn forward(q:*u32,c:bool) where outcomes case c => read(q), ";
+    let rest = "case else => modify(q), { guarded(q,c) } ";
+    let bad = assemble(guarded, first, "case else => modify(q), { guarded(q,not c) }");
+    let ok = assemble(guarded, first, rest);
+    repair(7301u16, bad.as_str(), ok.as_str());
+
+    let missing = assemble(first, "case else => read(q), { guarded(q,c) } ", guarded);
+    let reversed = assemble(first, rest, guarded);
+    repair(7301u16, missing.as_str(), reversed.as_str());
+}
+
+test joining_conditional_call_effects_preserves_possible_invalidation {
+    let prefix =
+        "pub fn maybe(p:*u32,b:bool) where outcomes case b => read(p), "
+        "case else => read(p) and kill(p), {} "
+        "pub fn forward(q:*u32,c:bool) -> u32 where outcomes case c => read(q), "
+        "case else => read(q) and kill(q), { ";
+    let bad = assemble(prefix, "maybe(q,c); ", "q.* }");
+    let ok = assemble(prefix, "let n = 1u32; ", "maybe(q,c); n }");
+    repair(7302u16, bad.as_str(), ok.as_str());
+}

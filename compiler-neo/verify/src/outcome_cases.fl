@@ -31,7 +31,7 @@ fn projection(body: *BodyIr<>, id: ExprId) -> ?Projection {
 }
 
 -- Stop at any join, branch or potentially effectful instruction.
-fn snapshots(body: *BodyIr<>, graph: *Cfg) -> Vec<?ExprId> {
+fn snapshots(body: *BodyIr<>, graph: *Cfg, frontier: *?ExprId) -> Vec<?ExprId> {
     var list = Vec<?ExprId>.new();
     for _ in 0usize..body.locals_slice().len() {
         list.push(null);
@@ -54,6 +54,8 @@ fn snapshots(body: *BodyIr<>, graph: *Cfg) -> Vec<?ExprId> {
         view match {
             .local_read(_)
             or .constant(_)
+            or .call(.function { ... })
+            or .call(.method { ... })
             or .memory(.field { op: .ptr_field, ... })
             or .memory(.unary { op: .read_ptr, ... }) => {},
             .local_write(.bind { local, value }) => {
@@ -61,7 +63,10 @@ fn snapshots(body: *BodyIr<>, graph: *Cfg) -> Vec<?ExprId> {
                     list.set(local.index(), value);
                 }
             },
-            _ => break,
+            _ => {
+                frontier.* = id;
+                break;
+            },
         }
         let next = graph.outgoing(id);
         break while next.len() != 1usize or next[0usize].kind.* != .normal;
@@ -336,9 +341,163 @@ fn alternative(
     out.extend_from_slice(common.as_slice());
 }
 
+struct Split {
+    condition: ExprId,
+    yes: ExprId,
+    no: ExprId,
+}
+
+derive Clone, Copy for Split;
+
+fn split(body: *BodyIr<>) -> ?Split {
+    let list = body.contracts.outcomes_exprs.*;
+    return null while list.len != 1u32;
+    let root = contracts.extra_expr(body, list, 0usize)! {
+        _ => return null,
+    }
+    let view = BodyExprView<.body = body> { id: root }
+    let .control_flow(.branch { condition, yes, no }) = view else { return null; }
+    let other = no?;
+    return null while body.op_of(other) == RawOp.if_op;
+    Split { condition: condition, yes: yes, no: other }
+}
+
+-- The recipe uses formal ordinals, never local expression numbers.
+-- Prefix tags give every operand an unambiguous fixed or recursive width.
+fn formal(body: *BodyIr<>, slot: LocalIdx, out: *Vec<u32>) -> bool {
+    let place = Place.local(body, slot)! {
+        _ => return false,
+    }
+    return false while place.root != .param;
+    out.push(place.ordinal);
+    true
+}
+
+fn encode_operand(body: *BodyIr<>, value: Operand, out: *Vec<u32>) -> bool {
+    value match {
+        .param(slot) => {
+            out.push(0u32);
+            formal(body, slot, out)
+        },
+        .literal(n) => {
+            out.push(1u32);
+            out.push(n'bitvec[0..32].as(u32));
+            out.push(n'bitvec[32..64].as(u32));
+            out.push(n'bitvec[64..96].as(u32));
+            out.push(n'bitvec[96..128].as(u32));
+            true
+        },
+        .field(x) => {
+            out.push(2u32);
+            out.push(x.index);
+            formal(body, x.base, out)
+        },
+        .difference(x, y) => {
+            out.push(3u32);
+            out.push(x.index);
+            out.push(y.index);
+            formal(body, x.base, out) and formal(body, y.base, out)
+        },
+    }
+}
+
+fn encode_condition(body: *BodyIr<>, id: ExprId, out: *Vec<u32>, depth: u32) -> bool {
+    return false while depth >= 64u32 or out.len() >= 4096usize;
+    let view = BodyExprView<.body = body> { id: id }
+    if view is .arithmetic(.binary { op, left, right }) do {
+        if op matches .and_op or .or_op {
+            out.push((op == .and_op).select(8u32, 9u32));
+            return encode_condition(body, left, out, depth + 1u32)
+                and encode_condition(body, right, out, depth + 1u32);
+        }
+    }
+    let fact? = relation(body, id, 0u32) else { return false; }
+    out.push(fact.allowed.as(u32));
+    encode_operand(body, fact.left, out) and encode_operand(body, fact.right, out)
+}
+
+-- Header: end of condition, end of true facts. Remaining words encode
+-- the false facts. The portable contract remains the conservative union.
+pub fn conditional_effects(pool: *luna_pool.SemanticPool<>, body: *BodyIr<>) -> !VerifyErr Vec<u32> {
+    var out = Vec<u32>.new();
+    let branches? = split(body) else { return out; }
+    out.push(0u32);
+    out.push(0u32);
+    return Vec<u32>.new() while not encode_condition(body, branches.condition, out.ref, 0u32);
+    var effects = Vec<Fact>.new();
+    for i in 0usize..2usize {
+        out.set(i, out.len().as(u32));
+        let expr = if i == 0usize { branches.yes } else { branches.no }
+        effects.clear();
+        contracts.collect(pool, body, expr, effects.ref, 0u32, false)!;
+        for j in 0usize..effects.len() {
+            effects.get(j).unwrap().encode(out.ref);
+        }
+    }
+    out
+}
+
+struct Cases {
+    allowed: Vec<Fact> = Vec<Fact>.new(),
+    effects: Vec<Fact> = Vec<Fact>.new(),
+}
+
+struct Forward {
+    yes: Cases,
+    no: Cases,
+}
+
+-- Use only the declaration's explicit conditions. Inputs must be
+-- identical immutable formals in order. The normal union still applies
+-- to opaque callees, substituted receivers and non-entry calls.
+fn forwarding(fc: *Fcu<>, body: *BodyIr<>, site: calls.Call) -> !VerifyErr ?Forward {
+    return null while site.dynamic or site.witness.is_some();
+    let outer? = split(body) else { return null; }
+    let decl? = site.callee else { return null; }
+    let words? = fc.decls.conditional_effects(decl) else { return null; }
+    for i in 0usize..site.count() {
+        let arg = BodyExprView<.body = body> { id: site.argument(body, i)! }
+        let .local_read(slot) = arg else { return null; }
+        let place = Place.local(body, slot)!;
+        return null while place.root != .param
+            or place.ordinal.as(usize) != i
+            or body.locals_slice()[slot.index()].is_mutable.*;
+    }
+    let data = words.as_slice();
+    return error VerifyErr.CfgMalformed while data.len() < 2usize;
+    let start = data[0usize].*.as(usize);
+    let middle = data[1usize].*.as(usize);
+    return error VerifyErr.CfgMalformed while start < 2usize
+        or middle < start
+        or middle > data.len()
+        or (middle - start) % Fact.WIDTH != 0usize
+        or (data.len() - middle) % Fact.WIDTH != 0usize;
+    var expected = Vec<u32>.new();
+    return null while not encode_condition(body, outer.condition, expected.ref, 0u32)
+        or expected.len() != start - 2usize;
+    for i in 0usize..expected.len() {
+        return null while expected.get(i).unwrap() != data[i + 2usize].*;
+    }
+    var out = Forward { yes: Cases {}, no: Cases {} }
+    contracts.collect(fc.pool, body, outer.yes, out.ref.yes.allowed, 0u32, false)!;
+    contracts.collect(fc.pool, body, outer.no, out.ref.no.allowed, 0u32, false)!;
+    var pos = start;
+    while pos < data.len() {
+        let f = Fact.decode(data, pos).ok_or(VerifyErr.CfgMalformed)!;
+        if pos < middle {
+            out.yes.effects.push(f);
+        } else {
+            out.no.effects.push(f);
+        }
+        pos += Fact.WIDTH;
+    }
+    out
+}
+
 -- Keep the published obligations intact for interface conformance. The
 -- temporary bounds also apply to implicit cleanup at the current CFG site.
 struct Bounds {
+    frontier: ?ExprId = null,
     active: bool = false,
     original: Vec<Fact> = Vec<Fact>.new(),
     entry: Entry = Entry {},
@@ -357,7 +516,7 @@ impl Bounds {
             let id = contracts.extra_expr(body, list, i)!;
             continue while body.op_of(id) != RawOp.if_op;
             self.entry.* = Entry.new(body, .pool = pool)!;
-            self.entry.saved.* = snapshots(body, graph);
+            self.entry.saved.* = snapshots(body, graph, self.frontier);
             self.original.extend_from_slice(declared);
             self.active.* = true;
             break;

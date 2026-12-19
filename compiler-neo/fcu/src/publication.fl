@@ -71,11 +71,12 @@ fn commit_set_contract(
     forwarding: Slice<TermId>,
     direct_view: ?TermId,
     trait_bound: Slice<u32>,
+    conditions: Slice<u32>,
 ) -> bool
 where
     outcomes
         modify(cols)
-            and read(words, forwarding, trait_bound, .heap, .external)
+            and read(words, forwarding, trait_bound, conditions, .heap, .external)
             and write(.heap, .external)
             and kill(cols.contract_extra.buffer(), .heap, .external)
             and system(),
@@ -99,15 +100,24 @@ where
         recipes = ExtraSlice.new(start.as(u32), forwarding.len().as(u32));
         return false while recipes.is_none();
     }
+    let after = start + forwarding.len();
+    return false while conditions.len() > u32.MAX.as(usize) - after;
+    var guards: ?ExtraSlice = null;
+    if not conditions.is_empty() {
+        guards = ExtraSlice.new(after.as(u32), conditions.len().as(u32));
+        return false while guards.is_none();
+    }
     cols.contract_extra.extend_from_slice(words);
     cols.contract_extra.extend_from_slice(trait_bound);
     for i in 0usize..forwarding.len() {
         cols.contract_extra.push(forwarding[i].*.raw_u32());
     }
+    cols.contract_extra.extend_from_slice(conditions);
     cols
         .contracts[i]
         .* = decl_columns.Contract {
         trait_bound: bound,
+        conditions: guards,
         words: span,
         forwarding: recipes,
         direct_view: direct_view,
@@ -165,17 +175,18 @@ impl:verified_products DenseDeclTable {
         .forwarding: Slice<TermId> = Slice<TermId>.empty(),
         .direct_view: ?TermId = null,
         .trait_bound: Slice<u32> = Slice<u32>.empty(),
+        .conditions: Slice<u32> = Slice<u32>.empty(),
     ) -> bool
     where
         outcomes
             modify(self)
-                and read(words, forwarding, trait_bound, .heap, .external)
+                and read(words, forwarding, trait_bound, conditions, .heap, .external)
                 and write(.heap, .external)
                 and kill(self.storage, .heap, .external)
                 and system(),
     {
         let guard = self.storage.write();
-        commit_set_contract(guard.as_ptr(), id, words, forwarding, direct_view, trait_bound)
+        commit_set_contract(guard.as_ptr(), id, words, forwarding, direct_view, trait_bound, conditions)
     }
 
     pub fn forwarded_views(*self, id: DeclId) -> ?Vec<TermId> {
@@ -197,6 +208,20 @@ impl:verified_products DenseDeclTable {
         let i = cols.local_index(id)?;
         let contract = cols.contracts.get(i).unwrap()?;
         contract.direct_view
+    }
+
+    -- Local signature evidence. Imported declarations without this
+    -- refinement retain the portable union of all possible effects.
+    pub fn conditional_effects(*self, id: DeclId) -> ?Vec<u32> {
+        let guard = self.storage.read();
+        let cols = guard.as_ptr();
+        let i = cols.local_index(id)?;
+        let contract = cols.contracts.get(i).unwrap()?;
+        let span = contract.conditions?;
+        var result = Vec<u32>.new();
+        result
+            .extend_from_slice(cols.contract_extra.as_slice().slice(span.start_usize(), span.end_usize())?);
+        result
     }
 
     pub fn contract_words(*self, id: DeclId, .trait_bound: bool = false) -> ?Vec<u32> {

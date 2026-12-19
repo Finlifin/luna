@@ -252,7 +252,13 @@ where
                     and kill(.heap)
                     and system(),
     {
-        deliver_alloc<alloc>(self.try_reserve(additional))
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        if len > cap {
+            return deliver_alloc<alloc>(self.reserve_slow(len, cap, additional));
+        } else if additional > cap - len {
+            return deliver_alloc<alloc>(self.reserve_slow(len, cap, additional));
+        }
     }
 
     fn growth_capacity(cap: usize, required: usize) -> usize {
@@ -347,6 +353,14 @@ where
         if len >= cap {
             self.reserve_slow(len, cap, 1usize)!;
         }
+        self.push_reserved(len, value);
+    }
+
+    -- The caller has established capacity and a representable next length.
+    fn push_reserved(*self, len: usize, value: T)
+    where
+        outcomes modify(self) and write(self.at_view(len)),
+    {
         unsafe {
             builtin.mem.write(self.slot_ptr(len), value);
         }
@@ -380,7 +394,12 @@ where
                     and kill(.heap)
                     and system(),
     {
-        deliver_alloc<alloc>(self.push_raw(value))
+        let len = self.raw_len.*;
+        let cap = self.raw_cap.*;
+        if len >= cap {
+            return deliver_alloc<alloc>(self.push_raw(value));
+        }
+        self.push_reserved(len, value);
     }
 
     pub fn pop(*self) -> ?T
