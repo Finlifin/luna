@@ -33,6 +33,52 @@ fn scalar(pool: *SemanticPool<>, result: TermId) -> bool {
     false
 }
 
+-- Prove emptiness from the closed representation. Never infer it from
+-- missing graph edges or an unresolved normal form. Visit each kind of
+-- array element once and bound the work for recursive or shared layouts.
+fn dependency_free(fc: *Fcu<>, ty: TypeRef) -> bool {
+    return false while not ty.env.is_empty();
+    return true while scalar(fc.pool, ty.core);
+
+    var pending = Vec<TypeRef>.new();
+    pending.push(ty);
+    var remaining = 4096usize;
+    while pending.pop() is member? do {
+        return false while not member.env.is_empty() or remaining == 0usize;
+        remaining -= 1usize;
+        let core = fc.pool.callback_base(member.core);
+        continue while scalar(fc.pool, core);
+
+        -- A plain function has no captured environment.
+        continue while fc.pool.tag_of(core) == .function;
+        let tag = fc.pool.tag_of(core);
+        if tag matches .optional or .lift_op or .record {
+            let children = fields(fc, core)! {
+                _ => return false,
+            }
+            return false while children.len() > remaining - pending.len();
+            for i in 0usize..children.len() {
+                pending.push(TypeRef.pure_core(children.get(i).unwrap()));
+            }
+            continue;
+        }
+        return false while not (tag
+            matches .nominal
+            or .nominal_nullary
+            or .normal_form_type
+            or .contextual_closure
+            or .closure_qualified
+            or .closure_context_value);
+        let all = luna_resolution
+            .resource_fields(fc, TypeRef.pure_core(core), .all_layouts = true, .require_resolved = true)! {
+            _ => return false,
+        }
+        return false while all.len() > remaining - pending.len();
+        pending.extend_from_slice(all.as_slice());
+    }
+    true
+}
+
 fn fields(fc: *Fcu<>, t: TermId) -> !VerifyErr Vec<TermId> {
     var items = Vec<TermId>.new();
     let pool = fc.pool;

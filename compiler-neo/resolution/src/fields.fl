@@ -120,7 +120,12 @@ fn representation(fc: *Fcu<>, subject: TypeRef) -> !ResourceErr Representation {
 
 -- Layout traversal includes inactive union and enum alternatives.
 -- Cleanup traversal must only visit the alternative selected at runtime.
-pub fn resource_fields(fc: *Fcu<>, ty: TypeRef, .all_layouts: bool = false) -> !ResourceErr Vec<TypeRef>
+pub fn resource_fields(
+    fc: *Fcu<>,
+    ty: TypeRef,
+    .all_layouts: bool = false,
+    .require_resolved: bool = false,
+) -> !ResourceErr Vec<TypeRef>
 where
     outcomes
         modify(fc)
@@ -141,6 +146,9 @@ where
         return Vec<TypeRef>.new();
     }
     let rep = representation(fc, ty)!;
+
+    -- Emptiness is evidence only when representation is known.
+    return error ResourceErr.MissingLayout while require_resolved and rep.unresolved;
     return Vec<TypeRef>
         .new() while rep.unresolved
         or (not all_layouts and (rep.kind matches .enumeration or .array or .shared_storage));

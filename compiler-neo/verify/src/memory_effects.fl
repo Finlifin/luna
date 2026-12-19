@@ -715,7 +715,7 @@ impl Analysis {
 
         -- An empty graph alone cannot discharge an abstract or
         -- recursive operand. Require independent type evidence.
-        ty.env.is_empty() and element_origins.scalar(self.fc.*.pool, ty.core)
+        element_origins.dependency_free(self.fc.*, ty)
     }
 
     fn relocate(

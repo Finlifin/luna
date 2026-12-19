@@ -1799,3 +1799,23 @@ test result_only_does_not_upgrade_to_nonescaping_arguments {
     let good = assemble(prefix, "nonescaping_args(g)", " { use_once(g); }");
     repair(7306u16, bad.as_str(), good.as_str());
 }
+
+test separation_requires_evidence_for_the_actual_environment {
+    let prefix =
+        "pub fn call(p:*i32,f:%c fn(i32) -> i32) -> i32 where c:Type.vars.Closure, "
+        "requires separated(p,carried_view(f)) { f(p.*) } "
+        "pub fn main() -> i32 { var x = 21i32; ";
+    let bad = assemble(prefix, "let ptr = x.ref; ", "call(x.ref, |v:i32| -> i32 { v + ptr.* }) }");
+    let good = assemble(prefix, "", "call(x.ref, |v:i32| -> i32 { v + v }) }");
+    repair(7307u16, bad.as_str(), good.as_str());
+}
+
+test separation_visits_nested_value_fields {
+    let body =
+        "struct Outer { item:Item, } pub fn consume(p:*u32,v:Outer) -> u32 "
+        "where requires separated(p,carried_view(v)) { p.* } "
+        "pub fn main() -> u32 { var x = 21u32; consume(x.ref, Outer { item: Item { index: ";
+    let bad = assemble("struct Item { index:*u32, } ", body, "x.ref } }) }");
+    let good = assemble("struct Item { index:u32, } ", body, "22u32 } }) }");
+    repair(7307u16, bad.as_str(), good.as_str());
+}
