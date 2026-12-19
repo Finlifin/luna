@@ -7,14 +7,15 @@ use engine.DriverEngine;
 use requests.SessionOptions;
 use std.prelude.*;
 
-fn repair(code: u16, invalid: str, valid: str, .detail: str = "") {
+fn repair(code: u16, invalid: str, valid: str, .detail: str = "", .sysroot: str = "") {
     let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
     let path = std.fmt.format("/tmp/luna-verify-{}-{}-{}.fl", std.process.id(), code, stamp);
     var engine = DriverEngine<>.new(SessionOptions.default_options());
+    let request = requests.SemanticRequest { path: path.as_str(), sysroot: sysroot }
     std.fs.write_str(path.as_str(), invalid).unwrap();
-    let rejected = engine.execute(.check_cmd, path.as_str()).unwrap();
+    let rejected = engine.execute_semantic(.check_cmd, request).unwrap();
     std.fs.write_str(path.as_str(), valid).unwrap();
-    let accepted = engine.execute(.check_cmd, path.as_str()).unwrap();
+    let accepted = engine.execute_semantic(.check_cmd, request).unwrap();
     std.fs.remove_file(path.as_str()).unwrap();
     std.panic.assert_eq(rejected.exit_code, 1i32);
     std.panic.assert_eq(rejected.diagnostics.len(), 1usize);
@@ -922,6 +923,21 @@ test generic_view_accumulator_retains_the_last_receiver_and_member {
     let other = std.fmt.format("{}{{ T.as(Access).alt(self.left) }} }}", interface);
     repair(7304u16, old.as_str(), ok.as_str());
     repair(7304u16, other.as_str(), ok.as_str());
+}
+
+test return_view_can_demand_a_generic_field_query_before_body_verification {
+    let api =
+        "trait Access { spec fn view(*self) -> MemoryView; "
+        "fn get(*self) -> &Self.as(Access).view(self) ?*u32; } "
+        "struct Wrapper where T :- Access { left:T, right:T, } "
+        "impl Access for Wrapper<T> where T :- Access { "
+        "spec fn view(*self) -> MemoryView { const key:Symbol = .left; "
+        "const F = meta.FieldType(Self,key); "
+        "let v = F.as(Access).view(meta.field_ptr(self,key)); v } "
+        "fn get(*self) -> ?*u32 { T.as(Access).get(self.";
+    let wrong = assemble(api, "right", ") } }");
+    let ok = assemble(api, "left", ") } }");
+    repair(7304u16, wrong.as_str(), ok.as_str(), .sysroot = "compiler-neo/driver/fixtures/wave5/sysroot");
 }
 
 test inherited_supertrait_view_uses_the_selected_override_and_rejects_its_sibling {

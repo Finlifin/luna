@@ -92,6 +92,28 @@ fn initializers(fc: *Fcu<>, inputs: Slice<UnitInput>, fuel: u64) -> !DriverErr v
             files.push(i);
 
             let row = input.hir.owners_slice()[j].*;
+
+            -- Open projections need their checked generators before
+            -- contract jobs run. Only demand pure comptime dependencies,
+            -- never inspect a runtime implementation to infer its effects.
+            if row.modifiers.is_spec and row.body.is_some() {
+                continue while derivations.template_member(input, row)!;
+                let refs =
+                    initializer_dependencies(pt.ref, input, row.body.unwrap(), .owner = input.decl(j));
+                for k in 0usize..refs.len() {
+                    let id = refs.get(k).unwrap();
+                    let src? = fc.decls.source(id) else { continue; }
+                    let callee = src.owner;
+                    if
+                        callee.item_tag == .fn_def
+                            and callee.modifiers.is_pure
+                            and callee.modifiers.is_comptime
+                    {
+                        stack.push(Work { id: id });
+                    }
+                }
+            }
+
             let method =
                 row.item_tag == .fn_def and row.lexical_parent.is_some() and row.modifiers.is_comptime;
             if method or (row.item_tag matches .const_def or .static_def) {
