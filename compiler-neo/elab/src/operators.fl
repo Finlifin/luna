@@ -126,7 +126,10 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     -- equality. Only the non-literal operand is evaluated.
     fn compare_null(*self, n: HirNode, id: HirNodeId, equal: bool) -> !ElabErr ExprId {
         let source = self.check(id, null)!;
-        let t = self.value_type(source);
+
+        -- Observe the tag through reachability but keep the original scrutinee
+        -- and its provenance on the match plan.
+        let t = self.value_operand(self.value_type(source)).ok_or(ElabErr.InvalidType)!;
         return error ElabErr.TypeMismatch while fc.pool.tag_of(t.core) != RawTermTag.optional;
         let out = ty(TermId.ty_bool);
         let none = self.unit.*.body.push_pattern(RawPatOp.optional_absent, 0u64, .span = n.span);
@@ -782,6 +785,35 @@ test equality_to_null_needs_only_the_optional_tag {
             expr_tests.program("fn bad(x:?u32,y:?u32) -> bool { x == y }", code.ref)
                 matches error ElabErr.TypeMismatch,
         );
+}
+
+test null_comparison_observes_the_optional_tag_through_reachability {
+    var code = 0u16;
+    let forward =
+        expr_tests
+            .program("fn read(p:str) -> &p ?str { p } fn run(p:str) -> bool { read(p) == null }", code.ref)
+            .unwrap();
+    std.panic.assert(expr_tests.contains(forward.ref, RawOp.match_op));
+    let ops = forward.ops_slice();
+    var calls = 0usize;
+    for i in 0usize..ops.len() {
+        if ops[i].* == RawOp.call_simple {
+            calls += 1usize;
+        }
+    }
+    std.panic.assert_eq(calls, 1usize);
+
+    let reversed =
+        expr_tests
+            .program(
+                "fn borrow(p:*u8) -> &p ?*u8 { p } fn run(p:*u8) -> bool { null != borrow(p) }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(reversed.ref, RawOp.match_op));
+
+    let invalid = "fn borrow(p:*u8) -> &p *u8 { p } fn run(p:*u8) -> bool { borrow(p) == null }";
+    std.panic.assert(expr_tests.program(invalid, code.ref) matches error ElabErr.TypeMismatch);
 }
 
 test scalar_operators_use_local_equality_without_converting_other_operands {
