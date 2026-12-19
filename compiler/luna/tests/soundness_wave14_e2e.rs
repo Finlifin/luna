@@ -132,6 +132,9 @@ impl Drop for Tracked {
 
 struct TrackAlloc {}
 unsafe impl Allocator for TrackAlloc {
+    spec fn alloc_state_view(*self) -> MemoryView {
+        DEALLOCS'cell
+    }
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         DefaultAllocator.default.allocate(layout)
     }
@@ -748,6 +751,9 @@ impl Drop for Tracked {
 
 struct TrackAlloc {}
 unsafe impl Allocator for TrackAlloc {
+    spec fn alloc_state_view(*self) -> MemoryView {
+        DEALLOCS'cell
+    }
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
         DefaultAllocator.default.allocate(layout)
     }

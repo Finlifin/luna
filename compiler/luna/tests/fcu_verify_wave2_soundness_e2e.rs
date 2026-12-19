@@ -1252,8 +1252,8 @@ fn main() -> i32 { 0 }
 "#;
     let (errs, diags) = check_case(&dir, "bad_escape_vol_field_ptr", bad_escape_vol_field_ptr);
     assert!(
-        errs > 0 && diags.contains("E73"),
-        "DR-0015 Option A: safe non-volatile `*u32` from volatile field must fail E73xx, got errs={errs}:\n{diags}"
+        errs > 0 && (diags.contains("E2263") || diags.contains("E73")),
+        "DR-0015 Option A: safe non-volatile `*u32` from volatile field must fail E2263/E73xx, got errs={errs}:\n{diags}"
     );
 
     // Positive: direct volatile read/write in non-pure fn, `*VolatileNewtype` projection, and
@@ -1469,5 +1469,113 @@ fn main() -> i32 {
     assert_eq!(
         errs, 0,
         "DR-0018 positive: `&p` wrapper and acquiring/using/releasing two slots while pool lives must pass, got:\n{diags}"
+    );
+}
+
+#[test]
+fn trait_static_view_override_and_nested_kill_depth_soundness() {
+    let dir = TempDir::new("luna_trait_view_and_nested_kill");
+
+    let mk_alloc = |view_override: &str| {
+        format!(
+            r#"
+use std.sync.atomics.{{AtomicU64, AtomicOrdering, static_atomic_u64}};
+use std.mem.{{Allocator, AllocErr, DefaultAllocator, Layout, RawBlock}};
+
+static DEALLOCS: AtomicU64 = static_atomic_u64(0u64);
+static OTHER: AtomicU64 = static_atomic_u64(0u64);
+
+struct TrackAlloc {{}}
+unsafe impl Allocator for TrackAlloc {{
+    {view_override}
+    fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {{
+        DefaultAllocator.default.allocate(layout)
+    }}
+    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {{
+        DefaultAllocator.default.allocate_zeroed(layout)
+    }}
+    unsafe fn deallocate(*self, block: RawBlock) {{
+        let _ = DEALLOCS.fetch_add(1u64, AtomicOrdering.seq_cst);
+        unsafe {{ DefaultAllocator.default.deallocate(block); }}
+    }}
+    unsafe fn reallocate(*self, block: RawBlock, layout: Layout) -> !AllocErr RawBlock {{
+        unsafe {{ DefaultAllocator.default.reallocate(block, layout) }}
+    }}
+}}
+
+fn main() -> i32 {{ 0 }}
+"#
+        )
+    };
+
+    // Positive 1: `spec fn alloc_state_view(*self) -> MemoryView { DEALLOCS'cell }` covers DEALLOCS.
+    let (errs, diags) = check_case(
+        &dir,
+        "alloc_view_static_cell",
+        &mk_alloc("spec fn alloc_state_view(*self) -> MemoryView { DEALLOCS'cell }"),
+    );
+    assert_eq!(
+        errs, 0,
+        "alloc_state_view returning DEALLOCS'cell must allow DEALLOCS.fetch_add, got:\n{diags}"
+    );
+
+    // Positive 2: `union_view(self, DEALLOCS'cell)` covers both `self` and `DEALLOCS`.
+    let (errs, diags) = check_case(
+        &dir,
+        "alloc_view_union",
+        &mk_alloc("spec fn alloc_state_view(*self) -> MemoryView { union_view(self, DEALLOCS'cell) }"),
+    );
+    assert_eq!(
+        errs, 0,
+        "alloc_state_view returning union_view(self, DEALLOCS'cell) must pass, got:\n{diags}"
+    );
+
+    // Positive 3: `.global` root view covers `DEALLOCS`.
+    let (errs, diags) = check_case(
+        &dir,
+        "alloc_view_global_root",
+        &mk_alloc("spec fn alloc_state_view(*self) -> MemoryView { .global }"),
+    );
+    assert_eq!(
+        errs, 0,
+        "alloc_state_view returning .global must allow DEALLOCS.fetch_add, got:\n{diags}"
+    );
+
+    // Negative 1: omitting `alloc_state_view` (defaults to `self`) must still emit E7308.
+    let (errs, diags) = check_case(&dir, "alloc_view_missing", &mk_alloc(""));
+    assert!(
+        errs > 0 && diags.contains("E7308"),
+        "omitting alloc_state_view while mutating DEALLOCS must fail E7308, got errs={errs}:\n{diags}"
+    );
+
+    // Negative 2: declaring a different static `OTHER'cell` must still emit E7308.
+    let (errs, diags) = check_case(
+        &dir,
+        "alloc_view_wrong_static",
+        &mk_alloc("spec fn alloc_state_view(*self) -> MemoryView { OTHER'cell }"),
+    );
+    assert!(
+        errs > 0 && diags.contains("E7308"),
+        "alloc_state_view returning OTHER'cell while mutating DEALLOCS must fail E7308, got errs={errs}:\n{diags}"
+    );
+
+    // Negative 3: `Vec<Box<i32>>.truncate(0usize)` kills depth-2 borrowed pointee -> E7302.
+    let vec_truncate_uaf = r#"
+use std.collections.Vec;
+use std.mem.Box;
+
+fn main() -> i32 {
+    var v = Vec<Box<i32>>.new();
+    v.push(Box<i32>.new(42));
+    let elem_p? = v.get_ref(0usize) else { return 1; };
+    let inner_p: *i32 = elem_p.as_ptr();
+    v.truncate(0usize);
+    inner_p.*
+}
+"#;
+    let (errs, diags) = check_case(&dir, "vec_truncate_nested_uaf", vec_truncate_uaf);
+    assert!(
+        errs > 0 && diags.contains("E7302"),
+        "Vec<Box<i32>>.truncate must invalidate depth-2 inner_p with E7302, got errs={errs}:\n{diags}"
     );
 }

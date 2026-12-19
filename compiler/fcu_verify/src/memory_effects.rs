@@ -36,6 +36,8 @@ use crate::provider::{
 enum ViewRoot<T> {
     Input(T),
     Env(u32),
+    GlobalStatic(DeclId),
+    RootRegion(MemoryRootKind),
 }
 
 type ViewInputs = Vec<(ViewRoot<usize>, Projection)>;
@@ -11127,23 +11129,15 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             if fp.kind == FootprintKind::Kill {
                                 let is_interior = fp.field_or_target.is_interior();
                                 if is_interior {
-                                    let is_alloc_only = SignatureGuarantee::decode(guarantees)
-                                        .any(|g| {
-                                            matches!(
-                                                g,
-                                                SignatureGuarantee::KillAllocation(slot)
-                                                    | SignatureGuarantee::KillAllocationPath(slot, _)
-                                                    if slot == fp.slot
-                                            )
-                                        })
-                                        && !SignatureGuarantee::decode(guarantees).any(|g| {
-                                            matches!(
-                                                g,
-                                                SignatureGuarantee::KillInterior(_)
-                                                    | SignatureGuarantee::KillInteriorPath(_, _)
-                                                    | SignatureGuarantee::Kill(_)
-                                            )
-                                        });
+                                    // `KillAllocation` / `KillInterior` at depth `d` may drop or
+                                    // replace elements stored inside that allocation (e.g.
+                                    // `Box.set`/`Box.replace` dropping `T = Box<i32>`/`String`,
+                                    // Issue 0163, or `Vec.truncate`/`pop`), so the kill MUST
+                                    // extend through all deeper nested allocations `[d..=u8::MAX]`.
+                                    // Lower-bounding `kill_min_depth` at `adep.buffer_depth + 1`
+                                    // still preserves outer-buffer views (depth <= `buffer_depth`,
+                                    // e.g. Issue 0390 outer `MutexGuard`) when mutating an inner
+                                    // owned container.
                                     let arg_pointee_is_owned = arg_exprs
                                         .get(fp.slot as usize)
                                         .copied()
@@ -11163,11 +11157,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         });
                                     let (kill_min_depth, kill_max_depth) =
                                         if adep.interior_generation.is_none() {
-                                            if !adep.indirect_deref && is_alloc_only {
-                                                (1u8, 1u8)
-                                            } else {
-                                                (1u8, u8::MAX)
-                                            }
+                                            (1u8, u8::MAX)
                                         } else if !adep.field_aliased
                                             && !adep.from_connect
                                             && !matches!(adep.field, Projection::DerefPath(_))
@@ -11175,11 +11165,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                             && adep.buffer_depth >= 1
                                         {
                                             let target_depth = adep.buffer_depth.saturating_add(1);
-                                            if is_alloc_only {
-                                                (target_depth, target_depth)
-                                            } else {
-                                                (target_depth, u8::MAX)
-                                            }
+                                            (target_depth, u8::MAX)
                                         } else {
                                             (1u8, u8::MAX)
                                         };
@@ -14979,6 +14965,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     ViewRoot::Env(i) => {
                         self.view_environment(caller, call, callee, arguments, i)?
                     }
+                    ViewRoot::GlobalStatic(decl) => ViewRoot::GlobalStatic(decl),
+                    ViewRoot::RootRegion(root) => ViewRoot::RootRegion(root),
                 };
                 Some((actual, path))
             })
@@ -15103,8 +15091,33 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         match actual {
                             ViewRoot::Input(arg) => work.push((arg, combined, cell)),
                             ViewRoot::Env(slot) => inputs.push((ViewRoot::Env(slot), combined)),
+                            ViewRoot::GlobalStatic(static_decl) => {
+                                inputs.push((ViewRoot::GlobalStatic(static_decl), combined))
+                            }
+                            ViewRoot::RootRegion(root_kind) => {
+                                inputs.push((ViewRoot::RootRegion(root_kind), Projection::Whole))
+                            }
                         }
                     }
+                }
+                ExprView::AddressOf(inner) => work.push((inner, path, true)),
+                // Reading a `static` place expression inside `'cell` (e.g. `DEALLOCS'cell`)
+                // lowers to `ReadPtr(StaticAddress(DEALLOCS))`; follow only direct static
+                // places, never loaded pointer fields.
+                ExprView::ReadPtr(inner)
+                    if cell && matches!(body.expr_view(inner), ExprView::StaticAddress(_)) =>
+                {
+                    work.push((inner, path, cell))
+                }
+                ExprView::StaticAddress(static_decl) => {
+                    inputs.push((ViewRoot::GlobalStatic(static_decl), path))
+                }
+                ExprView::MemoryViewRoot(root_kind) => {
+                    inputs.push((ViewRoot::RootRegion(root_kind), Projection::Whole))
+                }
+                ExprView::LitSym(sym) => {
+                    let root_kind = MemoryRootKind::from_symbol(self.pt.fcu.pool.sym_str(sym))?;
+                    inputs.push((ViewRoot::RootRegion(root_kind), Projection::Whole));
                 }
                 ExprView::Local(slot) if slot.index() < body.header.param_count as usize => {
                     inputs.push((ViewRoot::Input(slot.index()), path))
@@ -15116,19 +15129,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 {
                     inputs.push((ViewRoot::Env(slot.0 - body.header.param_count as u32), path))
                 }
-                ExprView::ComptimeValue(value) => {
-                    let semantic_pool::TermData::Rigid {
+                ExprView::ComptimeValue(value) => match self.pt.fcu.pool.view(value.core) {
+                    semantic_pool::TermData::Rigid {
                         decl,
                         sort: fcu::Sort::Runtime,
-                    } = self.pt.fcu.pool.view(value.core)
-                    else {
-                        return None;
-                    };
-                    inputs.push((
+                    } => inputs.push((
                         ViewRoot::Env(self.rigid_env_slot_for(body.header.decl, decl)?),
                         path,
-                    ));
-                }
+                    )),
+                    semantic_pool::TermData::RuntimeGlobal(gid) => {
+                        let info = self.pt.fcu.pool.global_runtime_info(gid)?;
+                        inputs.push((ViewRoot::GlobalStatic(info.owner), path));
+                    }
+                    _ => return None,
+                },
                 _ => return None,
             }
         }
@@ -15323,6 +15337,18 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             ViewRoot::Input(actual) => actual,
                             ViewRoot::Env(slot) => {
                                 out.push((FootprintRootKind::EnvParam, slot, path));
+                                continue;
+                            }
+                            ViewRoot::GlobalStatic(static_decl) => {
+                                out.push((FootprintRootKind::GlobalStatic, static_decl.0, path));
+                                continue;
+                            }
+                            ViewRoot::RootRegion(root_kind) => {
+                                out.push((
+                                    FootprintRootKind::RootRegion,
+                                    root_kind as u32,
+                                    FootprintEntry::WHOLE_SLOT,
+                                ));
                                 continue;
                             }
                         };
@@ -15555,41 +15581,112 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             if e.is_none() {
                 return None;
             }
-            let mut entry = access.clone();
             match body.expr_view(e) {
                 ExprView::Block { statements, result } if statements.is_empty() => {
                     work.push(result)
                 }
                 ExprView::Return(value) => work.push(value),
                 ExprView::MemViewUnion(views) | ExprView::Tuple(views) => work.extend(views.iter()),
-                ExprView::CallSimple { arguments, .. }
+                ExprView::CallSimple { callee, arguments }
                     if body.ty(e).core == TermId::MEMORY_VIEW =>
                 {
-                    work.extend(arguments.iter())
+                    let args = view_call_args(body, e);
+                    if let Some(items) =
+                        self.view_arguments(body, e, callee, &args, &mut ViewMemo::default())
+                    {
+                        for (root, projection) in items {
+                            let mut entry = access.clone();
+                            match root {
+                                ViewRoot::Input(arg_expr) => work.push(arg_expr),
+                                ViewRoot::Env(slot) => {
+                                    entry.root_kind = FootprintRootKind::EnvParam;
+                                    entry.slot = slot;
+                                    entry.field_or_target = projection;
+                                    result.push(entry);
+                                }
+                                ViewRoot::GlobalStatic(static_decl) => {
+                                    entry.root_kind = FootprintRootKind::GlobalStatic;
+                                    entry.slot = static_decl.0;
+                                    entry.field_or_target = projection;
+                                    result.push(entry);
+                                }
+                                ViewRoot::RootRegion(root_kind) => {
+                                    entry.root_kind = FootprintRootKind::RootRegion;
+                                    entry.slot = root_kind as u32;
+                                    entry.field_or_target = FootprintEntry::WHOLE_SLOT;
+                                    result.push(entry);
+                                }
+                            }
+                        }
+                    } else {
+                        work.extend(arguments.iter());
+                    }
                 }
-                ExprView::Call { arguments, .. } if body.ty(e).core == TermId::MEMORY_VIEW => {
-                    work.extend(arguments.iter().map(|a| a.value))
-                }
-                ExprView::ComptimeValue(v) => {
-                    let semantic_pool::TermData::Rigid {
-                        decl: rigid,
-                        sort: fcu::Sort::Runtime,
-                    } = fcu.pool.view(v.core)
-                    else {
-                        return None;
-                    };
-                    entry.root_kind = FootprintRootKind::EnvParam;
-                    entry.slot = self.rigid_env_slot_for(decl, rigid)?;
-                    result.push(entry);
+                ExprView::Call { callee, arguments, .. }
+                    if body.ty(e).core == TermId::MEMORY_VIEW =>
+                {
+                    let args = view_call_args(body, e);
+                    if let Some(items) =
+                        self.view_arguments(body, e, callee, &args, &mut ViewMemo::default())
+                    {
+                        for (root, projection) in items {
+                            let mut entry = access.clone();
+                            match root {
+                                ViewRoot::Input(arg_expr) => work.push(arg_expr),
+                                ViewRoot::Env(slot) => {
+                                    entry.root_kind = FootprintRootKind::EnvParam;
+                                    entry.slot = slot;
+                                    entry.field_or_target = projection;
+                                    result.push(entry);
+                                }
+                                ViewRoot::GlobalStatic(static_decl) => {
+                                    entry.root_kind = FootprintRootKind::GlobalStatic;
+                                    entry.slot = static_decl.0;
+                                    entry.field_or_target = projection;
+                                    result.push(entry);
+                                }
+                                ViewRoot::RootRegion(root_kind) => {
+                                    entry.root_kind = FootprintRootKind::RootRegion;
+                                    entry.slot = root_kind as u32;
+                                    entry.field_or_target = FootprintEntry::WHOLE_SLOT;
+                                    result.push(entry);
+                                }
+                            }
+                        }
+                    } else {
+                        work.extend(arguments.iter().map(|a| a.value));
+                    }
                 }
                 _ => {
-                    let (0, projection) =
-                        self.input_projection(body, e, &mut FxHashMap::default())?
-                    else {
-                        return None;
-                    };
-                    entry.field_or_target = projection;
-                    result.push(entry);
+                    let items = self.input_projections(body, e, &mut FxHashMap::default())?;
+                    for (root, projection) in items {
+                        let mut entry = access.clone();
+                        match root {
+                            ViewRoot::Input(0) => {
+                                entry.field_or_target = projection;
+                                result.push(entry);
+                            }
+                            ViewRoot::Input(_) => return None,
+                            ViewRoot::Env(slot) => {
+                                entry.root_kind = FootprintRootKind::EnvParam;
+                                entry.slot = slot;
+                                entry.field_or_target = projection;
+                                result.push(entry);
+                            }
+                            ViewRoot::GlobalStatic(static_decl) => {
+                                entry.root_kind = FootprintRootKind::GlobalStatic;
+                                entry.slot = static_decl.0;
+                                entry.field_or_target = projection;
+                                result.push(entry);
+                            }
+                            ViewRoot::RootRegion(root_kind) => {
+                                entry.root_kind = FootprintRootKind::RootRegion;
+                                entry.slot = root_kind as u32;
+                                entry.field_or_target = FootprintEntry::WHOLE_SLOT;
+                                result.push(entry);
+                            }
+                        }
+                    }
                 }
             }
         }
