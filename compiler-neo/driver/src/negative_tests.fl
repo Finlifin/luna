@@ -1897,3 +1897,22 @@ test joining_conditional_call_effects_preserves_possible_invalidation {
     let ok = assemble(prefix, "let n = 1u32; ", "maybe(q,c); n }");
     repair(7302u16, bad.as_str(), ok.as_str());
 }
+
+test inherited_projection_steps_keep_their_defining_scope {
+    let cell =
+        "pub mod provider { pub struct Cell { private ptr:*u32, } impl Cell { "
+        "pub spec fn region(*self) -> MemoryView { self.ptr.*'refcell } } } ";
+    let bad =
+        assemble(cell, "pub fn consume(c:*provider.Cell) ", "where outcomes read(c.ptr.*'refcell) {}");
+    let ok = assemble(cell, "pub fn consume(c:*provider.Cell) ", "where outcomes read(c.region()) {}");
+    repair(2271u16, bad.as_str(), ok.as_str());
+
+    let proxy =
+        "pub mod proxy { pub struct Wrapper { private cell:provider.Cell, } impl Wrapper { "
+        "pub spec fn region(*self) -> MemoryView { self.cell.region() } } } ";
+    let relay =
+        assemble(cell, proxy, "pub fn consume(c:*proxy.Wrapper) where outcomes read(c.region()) {}");
+    let direct =
+        assemble(cell, proxy, "pub fn consume(c:*proxy.Wrapper) where outcomes read(c.cell.region()) {}");
+    repair(2271u16, direct.as_str(), relay.as_str());
+}

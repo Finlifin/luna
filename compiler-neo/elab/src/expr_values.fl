@@ -46,7 +46,14 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         args
     }
 
-    fn field(*self, t: TypeRef, name: SymId, .constructing: bool = false) -> !ElabErr Field {
+    fn field(
+        *self,
+        t: TypeRef,
+        name: SymId,
+        .constructing: bool = false,
+        .scope: ?DeclId = null,
+        .access: ?HirNodeId = null,
+    ) -> !ElabErr Field {
         if fc.pool.tag_of(t.core) == RawTermTag.record {
             let count = fc.pool.extra_word(t.core, 0usize).unwrap().as(usize);
             for i in 0usize..count {
@@ -73,8 +80,9 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             continue while not (entry.element matches .clause(.field) or .clause(.union_variant));
 
             if entry.name == name {
-                let origin = self.input.*;
-                let here = origin.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
+                let owner_id = scope.unwrap_or(self.source_owner());
+                let origin = self.input.*.for_decl(owner_id).ok_or(ElabErr.InvalidDeclaration)!;
+                let here = origin.owner(owner_id).ok_or(ElabErr.InvalidDeclaration)!;
                 if
                     (entry.flags != 1u16 and input.hir.pkg.* != origin.hir.pkg.*)
                         or (entry.flags == 2u16 and owner.module != here.module)
@@ -92,7 +100,7 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                             .new(
                                 luna_base.diag_codes.E2271,
                                 .error_sev,
-                                origin.span(self.site.*),
+                                origin.span(access.unwrap_or(self.site.*)),
                                 msg.as_str(),
                             );
                     diagnostics.label(d.ref, input.span(edge), "field visibility declared here");

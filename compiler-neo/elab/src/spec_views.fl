@@ -693,7 +693,7 @@ fn argument(body: *BodyIr<>, call: Invocation, slot: usize) -> ?ExprId {
 }
 
 enum Step {
-    field(SymId),
+    field(SymId, DeclId, HirNodeId),
     forward(SymId),
     deref,
     address,
@@ -733,7 +733,7 @@ fn trace(fc: *Fcu<>, file: UnitInput, owner: HirOwnerRecord, id: HirNodeId, path
         .self_value => return 0usize,
         .resolved_param => return parameter(file, owner, n.name?),
         .block_expr or .return_expr => {},
-        .projection => path.steps.push(.field(n.name?)),
+        .projection => path.steps.push(.field(n.name?, file.relocate(owner.decl_id)?, id)),
         .deref => path.steps.push(.deref),
         .take_view => {
             return null while n.view?.kind != .take_ref_cell;
@@ -941,7 +941,7 @@ fn observation(
     var path = Path { steps: Vec<Step>.new() }
     return value while trace(fc, file, owner, id, path.ref).is_none();
     for i in 0usize..path.steps.len() {
-        return value while not (path.steps.get(i).unwrap() matches .field(_) or .deref);
+        return value while not (path.steps.get(i).unwrap() matches .field(_, _, _) or .deref);
     }
     expand_body(state, file, call, id, value)
 }
@@ -1073,9 +1073,11 @@ fn referent(
                 }
                 result = next;
             },
-            .field(name) => {
+            .field(name, scope, access) => {
+                -- Each forwarding hop retains the scope that spelled the
+                -- projection. Actual arguments still belong to the caller.
                 let inner = state.pointee(actual);
-                let field = state.field(inner.unwrap_or(actual), name)!;
+                let field = state.field(inner.unwrap_or(actual), name, .scope = scope, .access = access)!;
                 let op = if inner.is_some() {
                     if field.decl.is_some() { RawOp.ptr_field } else { RawOp.ptr_anon_field }
                 } else {
