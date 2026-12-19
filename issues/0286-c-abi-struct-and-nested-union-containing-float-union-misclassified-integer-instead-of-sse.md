@@ -1,7 +1,7 @@
 # Issue 0286: C ABI (`c_abi.rs`) Misclassifies Structs and Nested Unions Containing Float `union`s as INTEGER (`i64`) Instead of SSE (`double`/`xmm0`) — Silent FFI Corruption
 
 - **Severity**: Sev-0 (Silent x86_64 SysV AMD64 & AArch64 AAPCS64 C FFI register-class mismatch: Flurry passes/returns structs and nested unions wrapping floating-point `union`s in `rdi`/`rax` while C reads/writes `xmm0`)
-- **Status**: Open on `luna-s1-astra2` (`dev@f5b1ca64`)
+- **Status**: `Resolved` (fixed on `swarm/fix-backend`: `flatten_term_for_c_abi` recursively flattens semantic `TermId`s through structs, unions, newtypes, tuples, records, fixed arrays, and generic substitutions so nested float unions preserve `SSE` classification and never leak raw union `[N x i64]` storage via `Direct`; regression-tested in `fcu_iir::c_abi` and `fcu_abi_round4_volatile_and_cabi_e2e`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/c_abi.rs:694-737` (`classify_c_abi_type` only flattens `DeclKind::Union` fields at the top level, delegating nested unions inside `Struct` or `Union` to `lower_term_to_physical_type`)
   - `compiler/fcu_iir/src/llvm_emit.rs:1339-1355` (`lower_term_with_subst` lowers every `DeclKind::Union` to integer byte/word array `union_payload_physical_type` e.g. `[1 x i64]`, erasing floating-point `SSE` / HFA field classification)

@@ -3312,6 +3312,7 @@ mod capturing_tests {
                     elem: Box::new(elem),
                     len
                 }],
+                part_offsets: smallvec::smallvec![0],
                 size: len * width,
                 align: width,
             };
@@ -3392,6 +3393,7 @@ mod capturing_tests {
             crate::c_abi::classify_c_abi_type(&fcu, union_ty, crate::c_abi::CAbiTarget::SysVAmd64),
             crate::c_abi::CAbiClass::Coerced {
                 parts: smallvec::smallvec![crate::llvm_emit::PhysicalLlvmType::Int(32)],
+                part_offsets: smallvec::smallvec![0],
                 size: 4,
                 align: 4,
             }
@@ -3400,6 +3402,7 @@ mod capturing_tests {
             crate::c_abi::classify_c_abi_type(&fcu, union_ty, crate::c_abi::CAbiTarget::Win64),
             crate::c_abi::CAbiClass::Coerced {
                 parts: smallvec::smallvec![crate::llvm_emit::PhysicalLlvmType::Int(32)],
+                part_offsets: smallvec::smallvec![0],
                 size: 4,
                 align: 4,
             }

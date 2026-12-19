@@ -1,7 +1,7 @@
 # Issue 0224: C ABI Classifier Miscompiles SysV AMD64 `NO_CLASS` Aligned Structs, i686 Single-Field Struct Returns, and AAPCS64 16B-Aligned Composites
 
 - **Severity**: **Sev-0 (Silent Cross-Language C ABI Corruption / Stack Corruption / SIGSEGV)**
-- **Status**: `Open` on `dev@ba924ba9` (`luna-s1-wave18`)
+- **Status**: `Resolved` (fixed on `swarm/fix-backend`: SysV AMD64 omits `NO_CLASS` eightbytes and tracks explicit `part_offsets` across coerced param/return packing & unpacking; `Generic32` passes/returns aggregates indirectly via `byval`/`sret`; AAPCS64 `WrapI128` lowers to `i128` operand; regression-tested in `fcu_iir::c_abi` and `fcu_abi_round4_volatile_and_cabi_e2e`)
 - **Affected Subsystem**:
   - `compiler/fcu_iir/src/c_abi.rs:510-568` (`classify_leaves_aggregate` — System V AMD64 `EightbyteClass::NoClass`)
   - `compiler/fcu_iir/src/c_abi.rs:647-656` (`classify_leaves_aggregate` — 32-bit `Generic32` single-field struct return)

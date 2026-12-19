@@ -918,9 +918,9 @@ pub fn is_float_term(fcu: &Fcu, term: TermId) -> bool {
 }
 
 #[derive(Clone)]
-struct SubstTerm {
-    term: TermId,
-    env: Vec<SubstTerm>,
+pub(crate) struct SubstTerm {
+    pub(crate) term: TermId,
+    pub(crate) env: Vec<SubstTerm>,
 }
 
 /// Pure read-only (thread-safe, zero-allocation on `SemanticPool`) physical type lowering
@@ -936,7 +936,7 @@ fn resolve_bound_term(fcu: &Fcu, term: TermId, subst: &[TermId]) -> TermId {
     subst_term(&fcu.pool, ThreadId(0), term, 0, subst)
 }
 
-fn resolve_in_env(fcu: &Fcu, term: TermId, env: &[SubstTerm]) -> SubstTerm {
+pub(crate) fn resolve_in_env(fcu: &Fcu, term: TermId, env: &[SubstTerm]) -> SubstTerm {
     let mut cur_term = term;
     let mut cur_env: &[SubstTerm] = env;
     for _ in 0..16 {
@@ -1251,7 +1251,7 @@ fn has_option_case_in_env(fcu: &Fcu, raw_inner: TermId, env: &[SubstTerm]) -> bo
     false
 }
 
-fn lower_term_with_subst(
+pub(crate) fn lower_term_with_subst(
     fcu: &Fcu,
     raw_term: TermId,
     subst: &[SubstTerm],
@@ -1681,7 +1681,7 @@ fn lower_layout<const HFA: bool>(
     }
 }
 
-fn collect_list_or_tuple_elems(
+pub(crate) fn collect_list_or_tuple_elems(
     fcu: &Fcu,
     term: TermId,
     env: &[SubstTerm],
@@ -2604,13 +2604,24 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 param_type_attrs.push((0, LlvmTypeParamAttr::SRet, orig_ret_ty));
                 (self.sink.define_type(LlvmTypeDesc::Void), true, None)
             }
-            crate::c_abi::CAbiClass::Coerced { size, align, .. } => {
+            crate::c_abi::CAbiClass::Coerced {
+                parts,
+                part_offsets,
+                size,
+                align,
+            } => {
                 let coerced_phys = ret_class.coerced_ret_type().expect("coerced ret");
                 let coerced_ty = self.intern_physical_type(&coerced_phys);
                 (
                     coerced_ty,
                     false,
-                    Some((orig_ret_ty, coerced_ty, *size, *align)),
+                    Some(CoercedRetSpec {
+                        coerced_ty,
+                        parts: parts.clone(),
+                        part_offsets: part_offsets.clone(),
+                        size: *size,
+                        align: *align,
+                    }),
                 )
             }
             crate::c_abi::CAbiClass::Direct => (orig_ret_ty, false, None),
@@ -2619,7 +2630,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         enum ParamIncoming {
             Direct(u32),
             ByVal(u32, LlvmTypeId),
-            Coerced(u32, usize, LlvmTypeId, u64, u64),
+            Coerced(u32, smallvec::SmallVec<[u64; 2]>, LlvmTypeId, u64, u64),
         }
         let mut param_incomings: Vec<ParamIncoming> = Vec::with_capacity(unit.params.len());
         let mut param_phys_indices: Vec<Option<u32>> = Vec::with_capacity(unit.params.len());
@@ -2640,13 +2651,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     param_incomings.push(ParamIncoming::ByVal(phys_idx, orig_p_ty));
                     param_phys_indices.push(None);
                 }
-                crate::c_abi::CAbiClass::Coerced { parts, size, align } => {
+                crate::c_abi::CAbiClass::Coerced {
+                    parts,
+                    part_offsets,
+                    size,
+                    align,
+                } => {
                     for part in &parts {
                         param_tys.push(self.intern_physical_type(part));
                     }
                     param_incomings.push(ParamIncoming::Coerced(
                         phys_idx,
-                        parts.len(),
+                        part_offsets,
                         orig_p_ty,
                         size,
                         align,
@@ -2716,18 +2732,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             local_slots.push(slot);
         }
         for (pi, (p, incoming)) in unit.params.iter().zip(param_incomings.iter()).enumerate() {
-            let val = match *incoming {
-                ParamIncoming::Direct(phys_idx) => self.sink.fn_param(func, phys_idx),
+            let val = match incoming {
+                ParamIncoming::Direct(phys_idx) => self.sink.fn_param(func, *phys_idx),
                 ParamIncoming::ByVal(phys_idx, orig_p_ty) => {
-                    let byval_ptr = self.sink.fn_param(func, phys_idx);
-                    self.sink.build_load(orig_p_ty, byval_ptr, "c_byval_arg")
+                    let byval_ptr = self.sink.fn_param(func, *phys_idx);
+                    self.sink.build_load(*orig_p_ty, byval_ptr, "c_byval_arg")
                 }
-                ParamIncoming::Coerced(phys_idx, part_count, orig_p_ty, size, align) => {
+                ParamIncoming::Coerced(phys_idx, part_offsets, orig_p_ty, size, align) => {
                     let mut part_vals = smallvec::SmallVec::<[LlvmValId; 2]>::new();
-                    for k in 0..part_count {
-                        part_vals.push(self.sink.fn_param(func, phys_idx + k as u32));
+                    for k in 0..part_offsets.len() {
+                        part_vals.push(self.sink.fn_param(func, *phys_idx + k as u32));
                     }
-                    self.c_abi_unpack_coerced(orig_p_ty, &part_vals, size, align)
+                    self.c_abi_unpack_coerced(*orig_p_ty, &part_vals, part_offsets, *size, *align)
                 }
             };
             self.sink.build_store(val, local_slots[p.local.index()]);
@@ -4500,6 +4516,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         &mut self,
         val: LlvmValId,
         parts: &[PhysicalLlvmType],
+        part_offsets: &[u64],
         size: u64,
         align: u64,
     ) -> smallvec::SmallVec<[LlvmValId; 2]> {
@@ -4508,12 +4525,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let mut out = smallvec::SmallVec::<[LlvmValId; 2]>::new();
         for (idx, part) in parts.iter().enumerate() {
             let pty = self.intern_physical_type(part);
-            let ptr = if idx == 0 {
+            let byte_off = part_offsets
+                .get(idx)
+                .copied()
+                .unwrap_or((idx as u64) * 8);
+            let ptr = if byte_off == 0 {
                 scratch
             } else {
                 let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
                 let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
-                let off = self.sink.const_int(i64_ty, (idx as u64) * 8, false);
+                let off = self.sink.const_int(i64_ty, byte_off, false);
                 self.sink.build_gep(i8_ty, scratch, &[off], "c_pack_hi")
             };
             out.push(self.sink.build_load(pty, ptr, "c_pack_part"));
@@ -4525,17 +4546,22 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         &mut self,
         orig_ty: LlvmTypeId,
         part_vals: &[LlvmValId],
+        part_offsets: &[u64],
         size: u64,
         align: u64,
     ) -> LlvmValId {
         let scratch = self.c_abi_scratch_slot(size, align, "c_unpack");
         for (idx, &pv) in part_vals.iter().enumerate() {
-            let ptr = if idx == 0 {
+            let byte_off = part_offsets
+                .get(idx)
+                .copied()
+                .unwrap_or((idx as u64) * 8);
+            let ptr = if byte_off == 0 {
                 scratch
             } else {
                 let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
                 let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
-                let off = self.sink.const_int(i64_ty, (idx as u64) * 8, false);
+                let off = self.sink.const_int(i64_ty, byte_off, false);
                 self.sink.build_gep(i8_ty, scratch, &[off], "c_unpack_hi")
             };
             self.sink.build_store(pv, ptr);
@@ -4547,11 +4573,24 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         if let Some((sret_ptr, _orig_ty)) = ctx.fn_sret_slot {
             self.sink.build_store(val, sret_ptr);
             self.sink.build_ret_void();
-        } else if let Some((_orig_ty, coerced_ty, size, align)) = ctx.fn_coerced_ret {
-            let scratch = self.c_abi_scratch_slot(size, align, "c_ret_pack");
-            self.sink.build_store(val, scratch);
-            let packed = self.sink.build_load(coerced_ty, scratch, "c_ret_val");
-            self.sink.build_ret(packed);
+        } else if let Some(ref spec) = ctx.fn_coerced_ret {
+            let packed_parts = self.c_abi_pack_coerced(
+                val,
+                &spec.parts,
+                &spec.part_offsets,
+                spec.size,
+                spec.align,
+            );
+            let ret_val = if packed_parts.len() == 1 {
+                packed_parts[0]
+            } else {
+                let mut agg = self.sink.const_null(spec.coerced_ty);
+                for (idx, pv) in packed_parts.into_iter().enumerate() {
+                    agg = self.sink.build_insert_value(agg, pv, idx as u32, "c_ret_ins");
+                }
+                agg
+            };
+            self.sink.build_ret(ret_val);
         } else {
             self.sink.build_ret(val);
         }
@@ -4596,10 +4635,25 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 call_site_attrs.push((0u32, LlvmTypeParamAttr::SRet, orig_ret_ty));
                 (self.sink.define_type(LlvmTypeDesc::Void), Some(slot), None)
             }
-            crate::c_abi::CAbiClass::Coerced { size, align, .. } => {
+            crate::c_abi::CAbiClass::Coerced {
+                parts,
+                part_offsets,
+                size,
+                align,
+            } => {
                 let coerced_phys = ret_class.coerced_ret_type().expect("coerced ret");
                 let coerced_ty = self.intern_physical_type(&coerced_phys);
-                (coerced_ty, None, Some((*size, *align)))
+                (
+                    coerced_ty,
+                    None,
+                    Some(CoercedRetSpec {
+                        coerced_ty,
+                        parts: parts.clone(),
+                        part_offsets: part_offsets.clone(),
+                        size: *size,
+                        align: *align,
+                    }),
+                )
             }
             crate::c_abi::CAbiClass::Direct => {
                 let rty = if self.is_void_term(ret_term) {
@@ -4632,8 +4686,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         call_site_attrs.push((pidx, LlvmTypeParamAttr::ByVal, orig_arg_ty));
                     }
                 }
-                crate::c_abi::CAbiClass::Coerced { parts, size, align } => {
-                    let packed = self.c_abi_pack_coerced(arg_val, &parts, size, align);
+                crate::c_abi::CAbiClass::Coerced {
+                    parts,
+                    part_offsets,
+                    size,
+                    align,
+                } => {
+                    let packed =
+                        self.c_abi_pack_coerced(arg_val, &parts, &part_offsets, size, align);
                     phys_args.extend(packed);
                 }
             }
@@ -4668,10 +4728,24 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         }
         if let Some(slot) = plan.sret_slot {
             self.sink.build_load(orig_ret_ty, slot, "c_sret_val")
-        } else if let Some((size, align)) = plan.coerced_ret {
-            let scratch = self.c_abi_scratch_slot(size, align, "c_ret_unpack");
-            self.sink.build_store(raw_res, scratch);
-            self.sink.build_load(orig_ret_ty, scratch, "c_ret_val")
+        } else if let Some(ref spec) = plan.coerced_ret {
+            let part_vals: smallvec::SmallVec<[LlvmValId; 2]> = if spec.parts.len() == 1 {
+                smallvec::smallvec![raw_res]
+            } else {
+                (0..spec.parts.len())
+                    .map(|idx| {
+                        self.sink
+                            .build_extract_value(raw_res, idx as u32, "c_ret_ext")
+                    })
+                    .collect()
+            };
+            self.c_abi_unpack_coerced(
+                orig_ret_ty,
+                &part_vals,
+                &spec.part_offsets,
+                spec.size,
+                spec.align,
+            )
         } else {
             raw_res
         }
@@ -16399,12 +16473,21 @@ enum PendingVtableThunk {
     },
 }
 
+#[derive(Clone)]
+struct CoercedRetSpec {
+    coerced_ty: LlvmTypeId,
+    parts: smallvec::SmallVec<[PhysicalLlvmType; 2]>,
+    part_offsets: smallvec::SmallVec<[u64; 2]>,
+    size: u64,
+    align: u64,
+}
+
 struct CAbiCallPlan {
     phys_args: Vec<LlvmValId>,
     call_site_attrs: Vec<(u32, LlvmTypeParamAttr, LlvmTypeId)>,
     call_ret_ty: LlvmTypeId,
     sret_slot: Option<LlvmValId>,
-    coerced_ret: Option<(u64, u64)>,
+    coerced_ret: Option<CoercedRetSpec>,
     phys_fixed_count: usize,
 }
 
@@ -16438,7 +16521,7 @@ struct FnEmitCtx<'a> {
     fn_ret_term: TermId,
     fn_is_void: bool,
     fn_sret_slot: Option<(LlvmValId, LlvmTypeId)>,
-    fn_coerced_ret: Option<(LlvmTypeId, LlvmTypeId, u64, u64)>,
+    fn_coerced_ret: Option<CoercedRetSpec>,
     in_capturing_body: bool,
     may_abort_unwind: bool,
     may_direct_abort_unwind: bool,
