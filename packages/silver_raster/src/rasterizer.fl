@@ -291,6 +291,31 @@ impl RasterCanvas {
                             self.fb.blend_span(start, stop, py, c.with_alpha(c.a * coverage));
                         }
                         skip = true;
+                    } else if
+                        not squircle
+                            and border_width > 0.0f32
+                            and clamped_r.top_left == clamped_r.top_right
+                            and clamped_r.bottom_left == clamped_r.bottom_right
+                    {
+                        -- Beyond both corner arcs qx <= 0 and qx <= qy. Keep
+                        -- the exact SDF arithmetic and the two paint layers.
+                        let d = sd_rounded_box(0.0f32, fy - cy, hx, hy, clamped_r);
+                        let cov = f32_clamp(0.5f32 - d, 0.0f32, 1.0f32);
+                        if cov > 0.001f32 {
+                            if d > -border_width {
+                                let inner = f32_clamp(0.5f32 - (d + border_width), 0.0f32, 1.0f32);
+                                let edge = f32_clamp(cov - inner, 0.0f32, 1.0f32);
+                                if inner > 0.001f32 {
+                                    self.fb.blend_span(start, stop, py, c.with_alpha(c.a * inner));
+                                }
+                                if edge > 0.001f32 {
+                                    self.fb.blend_span(start, stop, py, bc.with_alpha(bc.a * edge));
+                                }
+                            } else {
+                                self.fb.blend_span(start, stop, py, c.with_alpha(c.a * cov));
+                            }
+                        }
+                        skip = true;
                     }
                 }
             }
@@ -424,6 +449,20 @@ impl RasterCanvas {
             let top = dy.max(y0.as(i64));
             let bottom = (dy + e.height.as(i64) + (fraction > 0.0f32).select(1i64, 0i64)).min(y1.as(i64));
             continue while left >= right or top >= bottom;
+            if not e.flags.is_color and fx == 0.0f32 and fraction == 0.0f32 {
+                let stride = atlas.r8_width().as(usize);
+                let col = e.atlas_x.as(usize) + (left - dx).as(usize);
+                let count = (right - left).as(usize);
+                let mask = atlas.mask_bytes();
+                if col + count <= stride and e.atlas_y.as(usize) + (bottom - dy).as(usize) <= atlas.r8_height().as(usize) {
+                    for py in top..bottom {
+                        let offset = (e.atlas_y.as(usize) + (py - dy).as(usize)) * stride + col;
+                        let row? = mask.slice(offset, offset + count) else { continue; }
+                        self.fb.blend_mask(left.as(u32), py.as(u32), row, c);
+                    }
+                    continue;
+                }
+            }
             for py in top..bottom {
                 let gy = (py - dy).as(u32);
                 for px in left..right {
