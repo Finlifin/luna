@@ -218,6 +218,15 @@ where
         let len = self.raw_len.*;
         let next_len? = builtin.mem.checked_add_usize(len, 1usize) else { return error AllocErr.InvalidLayout; }
         self.try_reserve(1usize)!;
+        self.push_back_reserved(len, next_len, value);
+    }
+
+    -- The caller has capacity for the next element and a checked length.
+    -- No allocation can invalidate a view carried by the new value here.
+    fn push_back_reserved(*self, len: usize, next_len: usize, value: T)
+    where
+        outcomes modify(self) and write(.heap),
+    {
         let idx = ring_index(self.raw_head.*, len, self.raw_cap.*);
         unsafe {
             builtin.mem.raw_write(slot_address(T, self.raw_addr.*, idx), value);
@@ -240,6 +249,7 @@ where
 
     pub fn try_push_front(*self, value: T) -> !AllocErr void
     where
+        requires separated(self.buffer(), value'reach),
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
@@ -262,6 +272,7 @@ where
 
     pub fn push_front(*self, value: T) -> !DecideAllocErr(alloc) void
     where
+        requires separated(self.buffer(), value'reach),
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
@@ -409,7 +420,7 @@ where
         for i in 0usize..len {
             let slot = ring_index(head, i, cap);
             let ptr = unsafe { builtin.mem.raw_ptr(T, slot_address(T, base, slot)) }
-            out.try_push_back(T.as(Clone).clone(ptr))!;
+            out.push_back_reserved(i, i + 1usize, T.as(Clone).clone(ptr));
         }
         out
     }

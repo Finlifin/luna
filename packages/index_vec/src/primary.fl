@@ -89,9 +89,10 @@ impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, 
         deliver_alloc<alloc>(Self.try_with_capacity(capacity))
     }
 
-    pub fn len(*self) -> usize
+    pub fn len(*self) -> result: usize
     where
         outcomes read(self),
+        ensures result == self.length(),
     {
         self.values.len()
     }
@@ -103,12 +104,19 @@ impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, 
     }
 
     pub fn is_empty(*self) -> bool = self.values.is_empty();
-    pub fn next_id(*self) -> ?Idx<Tag> = Idx<Tag>.new(self.len());
+
+    pub fn next_id(*self) -> result: ?Idx<Tag>
+    where
+        outcomes read(self),
+        ensures (result matches _?) == (self.length() < u32.MAX.as(usize)),
+    {
+        Idx<Tag>.new(self.len())
+    }
 
     pub fn try_reserve(*self, additional: usize) -> !AllocErr void
     where
         outcomes
-            case:within_cap additional <= self.cap() - self.length() => read(self),
+            case:within_cap self.length() <= self.cap() and additional <= self.cap() - self.length() => read(self),
             case:need_realloc else =>
                 modify(self, A.as(Allocator).alloc_state_view(alloc))
                     and read(.heap)
@@ -124,7 +132,7 @@ impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, 
     pub fn reserve(*self, additional: usize) -> !DecideAllocErr(alloc) void
     where
         outcomes
-            case:within_cap additional <= self.cap() - self.length() => read(self),
+            case:within_cap self.length() <= self.cap() and additional <= self.cap() - self.length() => read(self),
             case:need_realloc else =>
                 modify(self, A.as(Allocator).alloc_state_view(alloc))
                     and read(.heap)

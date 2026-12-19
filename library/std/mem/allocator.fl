@@ -2,6 +2,7 @@ use builtin.fmt.Debug;
 use mem.layout.Layout;
 use mem.slab;
 use sys;
+use verification.{read, write}
 
 {-
     Allocator errors, raw memory block metadata, Allocator protocol, and the
@@ -117,7 +118,12 @@ pub pure comptime fn DecideAllocErr(quote allocator: lift Type.vars.Any) -> meta
     if Id<allocator> == Id<DefaultAllocator.default> { [] } else { [AllocErr] }
 }
 
-pub fn deliver_alloc(result: !AllocErr T) -> &result !DecideAllocErr(allocator) T where quote allocator: lift Type.vars.Any, T: Type {
+pub fn deliver_alloc(result: !AllocErr T) -> &result !DecideAllocErr(allocator) T
+where
+    quote allocator: lift Type.vars.Any,
+    T: Type,
+    outcomes empty_effect(),
+{
     inline if Id<allocator> == Id<DefaultAllocator.default> {
         result match {
             value! => value,

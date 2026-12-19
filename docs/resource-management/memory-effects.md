@@ -97,9 +97,13 @@ pub spec fn modify(...views: MemoryView) -> MemoryEffect { read(views) and write
 ```flurry
 outcomes self match {
     value? => f(value)'call_outcomes,
-    null => empty_effect(),
+    null => f'drop_outcomes,
 }
 ```
+
+`value'drop_outcomes` 是类型为 `verification.MemoryEffect` 的规格投影，表示清理这个值所需的效果。求投影不会移动、调用或析构操作数。无需清理的值对应空效果，已知析构函数使用其实际契约，泛型值在代入时按实际类型和捕获环境实例化。不能从未知的析构行为推断纯度。
+
+在上例的空分支，函数退出时仍要清理未调用的闭包及其捕获。若同一分支还会清理默认值，可用 `and` 组合效果。每项投影只覆盖相应值在该分支上的清理，不允许额外系统调用，也不允许用另一个分支的许可证明当前分支。
 
 两张图的区分直接消除了两类经典混淆：
 1. **移动容器 vs 扩容重分配**：`let v2 = v1` 在资源图上转移 `owns` 边而不 `kill` 堆分配，因此指向堆缓冲区的视图仍然有效；`v1.push(...)` 扩容则在资源图上 `kill(old_buffer)` 并建立新分配节点，指向旧世代缓冲区的视图立即失效，而扩容后重新获取的视图绑定到新世代节点。

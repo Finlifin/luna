@@ -185,7 +185,7 @@ pub trait OptionalOps where T {
                 _? => empty_effect(),
                 null => err()'call_outcomes,
             };
-    fn copied(self) -> ?Inner
+    fn copied(self) -> &self'reach ?Inner
     where
         Inner,
         requires T == *Inner,
@@ -554,7 +554,7 @@ impl OptionalOps<T> for ?T where T {
             null => error err(),
         }
 
-    fn copied(self) -> ?Inner
+    fn copied(self) -> &self'reach ?Inner
     where
         Inner,
         requires T == *Inner,

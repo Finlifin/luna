@@ -334,6 +334,9 @@ where
         requires TA :- Allocator,
         quote ta: lift *TA,
         c: Type.vars.Closure,
+        requires separated(self, tx.reads.buffer()),
+        requires separated(f'reach, tx.reads.buffer()),
+        requires returns_only(f),
         outcomes
             verification.modify(self)
                 and verification.modify(tx, TA.as(Allocator).alloc_state_view(ta))
@@ -666,6 +669,10 @@ where
         requires VA :- Allocator + Sync,
         quote va: lift *VA,
         c: Type.vars.Closure,
+        requires separated(tv, self.reads.buffer()),
+        requires separated(va, self.reads.buffer()),
+        requires separated(f'reach, self.reads.buffer()),
+        requires returns_only(f),
         outcomes
             verification.modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and verification.modify(tv)

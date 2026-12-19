@@ -131,9 +131,10 @@ where
         deliver_alloc<alloc>(Self.with_capacity_raw(capacity))
     }
 
-    pub fn len(*self) -> usize
+    pub fn len(*self) -> result: usize
     where
         outcomes read(self),
+        ensures result == self.length(),
     {
         self.raw_len.*
     }
