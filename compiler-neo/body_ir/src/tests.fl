@@ -1196,3 +1196,31 @@ test repeatable_requires_a_single_preceding_operand_on_the_wire {
     let invalid = malformed.finish(bad).unwrap();
     std.panic.assert(invalid.write_words(sink.ref) matches error BodyErr.InvalidWireData);
 }
+
+test dense_index_domains_preserve_scalar_operations {
+    let id = ExprId.new(42u32).unwrap();
+    let high = ExprId.try_from(0x7FFF_FFFFu32).unwrap();
+    std.panic.assert(id != high);
+    std.panic.assert(id.cmp(high.ref) == .less);
+    std.panic.assert_eq(high.raw_u32(), 0x7FFF_FFFFu32);
+    std.panic.assert_eq(high.index(), 0x7FFF_FFFFusize);
+    std.panic.assert(ExprId.try_from(0x8000_0000u32).is_none());
+    std.panic.assert(ExprId.new(u32.MAX).is_none());
+    std.panic.assert(ExprId.from_index(usize.MAX).is_none());
+}
+
+test dense_index_hash_matches_its_wire_word {
+    let id = ExprId.new(42u32).unwrap();
+    var actual = std.hash.DefaultHasher.new();
+    var expected = std.hash.DefaultHasher.new();
+    id.as(std.hash.Hash).hash(actual.ref);
+    expected.as(std.hash.Hasher).write_u32(42u32);
+    std.panic.assert_eq(actual.as(std.hash.Hasher).finish(), expected.as(std.hash.Hasher).finish());
+}
+
+test dense_index_debug_preserves_domain_name {
+    let id = ExprId.new(42u32).unwrap();
+    var out = String<>.new();
+    id.as(builtin.fmt.Debug).write_debug(out.ref).unwrap();
+    std.panic.assert_eq(out.as_str(), "ExprId(42)");
+}
