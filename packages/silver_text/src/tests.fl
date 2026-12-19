@@ -230,6 +230,15 @@ test silver_text_6stage_pipeline_bidi_kinsoku_and_cluster_hit_test {
     check(rtl_tl.glyph_at(0usize).byte_offset == 1usize);
     check(rtl_tl.glyph_at(1usize).byte_offset == 0usize);
 
+    -- Empty lines must not carry visual indices into the next mixed run.
+    let mixed = shaper.layout_text(atlas.ref, "Aאב\n\nגדהZ", style, 200.0f32)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    check(mixed.line_count() == 3usize and mixed.glyph_count() == 7usize);
+    check(mixed.glyph_at(1usize).byte_offset == 3usize);
+    check(mixed.glyph_at(3usize).byte_offset == 11usize);
+    check(mixed.glyph_at(6usize).byte_offset == 13usize);
+
     -- CJK Kinsoku line breaking: closing '。' must not start line 2
     let cjk_tl = shaper.layout_text(atlas.ref, "你好世界。继续", style, 58.0f32)! {
         _ => {

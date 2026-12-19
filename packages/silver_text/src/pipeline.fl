@@ -438,8 +438,11 @@ where
         let baseline_offset = f32_max(6.0f32, style.font_px.as(f32)) * 0.82f32 * scale;
 
         -- Stage 1-4: UTF-8 decode + BiDi level assignment + cached advance lookup
-        var items = Vec<DecodedCluster>.new();
         let total = text.byte_length();
+
+        -- Bound the initial estimate for multibyte and long input.
+        var items = Vec<DecodedCluster>.with_capacity(total.min(256u64).as(usize));
+        var reorder = base_level != 0u8;
         var pos: u64 = 0u64;
         while pos < total {
             let pair = builtin.text.decode_utf8_char(text, pos) match {
@@ -461,6 +464,7 @@ where
             } else {
                 0u8
             }
+            reorder = reorder or level != 0u8;
             let adv = if is_nl { 0.0f32 } else { self.measure_advance(atlas, cp, style)! }
             items
                 .push(
@@ -481,6 +485,7 @@ where
         var line_starts = Vec<usize>.new();
         var line_ends = Vec<usize>.new();
         let n = items.len();
+        var drawable = n;
         var line_start: usize = 0usize;
         var cur_w: f32 = 0.0f32;
         var last_break_idx: ?usize = null;
@@ -489,6 +494,7 @@ where
         while i < n {
             let it = items[i].*;
             if it.is_newline {
+                drawable -= 1usize;
                 line_starts.push(line_start);
                 line_ends.push(i);
                 i = i + 1usize;
@@ -549,9 +555,10 @@ where
         }
 
         -- Stage 6: BiDi visual run reordering per line + subpixel glyph rasterization
-        var glyphs = Vec<PositionedGlyph>.new();
-        var clusters = Vec<ClusterEntry>.new();
-        var lines = Vec<TextLineMetrics>.new();
+        var glyphs = Vec<PositionedGlyph>.with_capacity(drawable);
+        var clusters = Vec<ClusterEntry>.with_capacity(drawable);
+        var lines = Vec<TextLineMetrics>.with_capacity(line_starts.len());
+        var vis = Vec<usize>.new();
         var max_line_w: f32 = 0.0f32;
 
         for li in 0usize..line_starts.len() {
@@ -561,14 +568,14 @@ where
             let glyph_start = glyphs.len();
 
             -- Build visual order indices for this line (reversing odd BiDi runs & RTL base)
-            var vis = Vec<usize>.new();
+            vis.clear();
             if style.base_direction.is_rtl() {
                 var k = le;
                 while k > ls {
                     k = k - 1usize;
                     vis.push(k);
                 }
-            } else {
+            } else if reorder {
                 -- Partition into contiguous BiDi level runs; reverse odd-level (RTL) runs
                 var k = ls;
                 while k < le {
@@ -593,8 +600,9 @@ where
             }
 
             var pen_x: f32 = 0.0f32;
-            for vi in 0usize..vis.len() {
-                let item = items[vis[vi].*].*;
+            for vi in 0usize..(le - ls) {
+                let idx = if reorder { vis[vi].* } else { ls + vi }
+                let item = items[idx].*;
                 let device_x = pen_x * scale;
                 let sub_phase = quantize_subpixel_x(device_x);
                 let entry = atlas.get_or_rasterize(item.cp, glyph_px, sub_phase)!;
