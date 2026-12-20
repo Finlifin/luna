@@ -610,6 +610,7 @@ fn trait_method_is_read_only(
     trait_decl: DeclId,
     method_name: luna_base.SymId,
     depth: u32,
+    .use_trait_bound: bool = false,
 ) -> !VerifyErr bool where quote fc: *Fcu {
     return false while depth >= 16u32
         or not luna_pool.closed_identity(fc.pool, subject.core, .env = subject.env);
@@ -651,7 +652,14 @@ fn trait_method_is_read_only(
         }
     }
     let concrete? = target else { return false; }
-    let draft = oracle.Draft.from_declaration(fc, concrete)!;
+    let draft = if use_trait_bound {
+        return false while fc.decls.contract_words(concrete, .trait_bound = true).is_none();
+        let req? = conformance.member_for(fc, owner, trait_decl, concrete)! else { return false; }
+        let req_sig = Signature.read(fc, req)!;
+        oracle.Draft.from_signature(fc, req_sig, req, .implementation = concrete)!
+    } else {
+        oracle.Draft.from_declaration(fc, concrete)!
+    }
     return true while not draft.default_bound and draft.read_only_outcomes();
     return false while draft.default_bound;
     var has_te = false;
@@ -684,6 +692,7 @@ fn trait_method_is_read_only(
             trait_decl,
             method_name,
             depth + 1u32,
+            .use_trait_bound = use_trait_bound,
         )!;
     }
     any_ty
@@ -730,6 +739,152 @@ fn empty_override(
     false
 }
 
+fn draft_trait_effect_members(fc: *Fcu, trait_decl: DeclId, draft: *oracle.Draft) -> ?Vec<DeclId> {
+    return null while draft.default_bound.*;
+    var members = Vec<DeclId>.new();
+    for k in 0usize..draft.facts.len() {
+        let f = draft.facts.get(k).unwrap();
+        continue while f.action
+            matches .sub_view or .separated or .capability or .returned or .read or .empty;
+        if f.action == .trait_effect {
+            let te_member? = DeclId.new(f.target.ordinal) else { return null; }
+            return null while not trait_owns_member(fc, trait_decl, te_member);
+            if not members.as_slice().contains(te_member.ref) {
+                members.push(te_member);
+            }
+            continue;
+        }
+        return null;
+    }
+    return null while members.is_empty();
+    members
+}
+
+fn impl_subst_trait_methods_read_only(
+    pt: *PerThread<fc>,
+    body: *BodyIr,
+    overlay: *ImplOverlay,
+    record: luna_body_ir.BodyWitnessRecord,
+    method_name: luna_base.SymId,
+    .use_trait_bound: bool = false,
+) -> !VerifyErr bool where quote fc: *Fcu {
+    let words = body.extra_slice();
+    var any_ty = false;
+    var pos = record.impl_subst.start_usize();
+    while pos + 1usize < record.impl_subst.end_usize() {
+        let core? = luna_pool.TermId.from_raw(words[pos].*) else { return false; }
+        let env? = luna_pool.RuntimeEnvId.new(words[pos + 1usize].*) else { return false; }
+        pos += 2usize;
+        continue while fc.pool.sort(core) != .ty;
+        any_ty = true;
+        return false while not trait_method_is_read_only(
+            pt,
+            overlay,
+            luna_pool.TypeRef.with_env(core, env),
+            record.trait_decl,
+            method_name,
+            0u32,
+            .use_trait_bound = use_trait_bound,
+        )!;
+    }
+    any_ty
+}
+
+-- Resolve an unoverridden default trait method (such as `Eq.ne` on
+-- `impl Eq for Array<T, N>`) whose contract delegates solely to spec
+-- trait effects on the same trait, by verifying every concrete sibling
+-- in the selected impl whose trait requirement shares those effects.
+fn default_trait_site_is_read_only(
+    pt: *PerThread<fc>,
+    body: *BodyIr,
+    overlay: *ImplOverlay,
+    site: calls.Call,
+) -> !VerifyErr bool where quote fc: *Fcu {
+    let slot? = site.witness else { return false; }
+    let record? = body.witness_of(slot) else { return false; }
+    let impl_decl = record.kind match {
+        .frozen_impl(d) or .mounted_named_impl(d) => d,
+        _ => return false,
+    }
+    return false while not calls.witness_is_ground(fc.pool, body, record);
+    let default_callee? = site.callee else { return false; }
+    return false while not trait_owns_member(fc, record.trait_decl, default_callee);
+    let default_draft = oracle.Draft.from_declaration(fc, default_callee)!;
+    let needed? = draft_trait_effect_members(fc, record.trait_decl, default_draft.ref) else {
+        return false;
+    }
+    let impl_meta = fc.metadata(impl_decl)! {
+        _ => return false,
+    }
+    var covered = Vec<bool>.with_capacity(needed.len());
+    for _ in 0usize..needed.len() {
+        covered.push(false);
+    }
+    var checked_any = false;
+    for j in 0usize..impl_meta.associated.len_usize() {
+        let sibling = fc.associated(impl_decl, j)! {
+            _ => return false,
+        }
+        let req? = conformance.member_for(fc, impl_decl, record.trait_decl, sibling)! else { continue; }
+        let req_draft = oracle.Draft.from_declaration(fc, req)!;
+        let req_members? = draft_trait_effect_members(fc, record.trait_decl, req_draft.ref) else {
+            continue;
+        }
+        var overlaps = false;
+        for m in 0usize..req_members.len() {
+            let member_id = req_members.get(m).unwrap();
+            for n in 0usize..needed.len() {
+                if needed.get(n).unwrap() == member_id {
+                    overlaps = true;
+                    break;
+                }
+            }
+        }
+        continue while not overlaps;
+
+        -- Read the impl's specialized trait bound (NOT the sibling's own
+        -- narrowed `pure` or `outcomes`), because an unoverridden default
+        -- method is bounded by the impl's `spec fn` effect, never by a
+        -- narrower override on a sibling method.
+        return false while fc.decls.contract_words(sibling, .trait_bound = true).is_none();
+        let req_sig = Signature.read(fc, req)!;
+        let sib_draft = oracle.Draft.from_signature(fc, req_sig, req, .implementation = sibling)!;
+        let sib_ok = if not sib_draft.default_bound and sib_draft.read_only_outcomes() {
+            true
+        } else if draft_trait_effect_members(fc, record.trait_decl, sib_draft.ref).is_some() {
+            if fc.metadata(sibling) is smeta! do {
+                impl_subst_trait_methods_read_only(
+                    pt,
+                    body,
+                    overlay,
+                    record,
+                    smeta.name,
+                    .use_trait_bound = true,
+                )!
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        return false while not sib_ok;
+        checked_any = true;
+        for m in 0usize..req_members.len() {
+            let member_id = req_members.get(m).unwrap();
+            for n in 0usize..needed.len() {
+                if needed.get(n).unwrap() == member_id {
+                    covered.set(n, true);
+                }
+            }
+        }
+    }
+    return false while not checked_any;
+    for n in 0usize..covered.len() {
+        return false while not covered.get(n).unwrap();
+    }
+    true
+}
+
 fn select_empty_views(
     pt: *PerThread<fc>,
     body: *BodyIr,
@@ -741,66 +896,17 @@ fn select_empty_views(
         let site? = calls.Call.read(body, id)! else { continue; }
         if calls.ground_impl_callee(fc, body, site) is concrete? do {
             let draft = oracle.Draft.from_declaration(fc, concrete)!;
-            var has_te = false;
-            var clean = not draft.default_bound;
             let slot = site.witness.unwrap();
             let record = body.witness_of(slot).unwrap();
-            for k in 0usize..draft.facts.len() {
-                let f = draft.facts.get(k).unwrap();
-                continue while f.action
-                    matches .sub_view or .separated or .capability or .returned or .read or .empty;
-                if f.action == .trait_effect {
-                    let te_member? = DeclId.new(f.target.ordinal) else {
-                        clean = false;
-                        break;
-                    }
-                    if not trait_owns_member(fc, record.trait_decl, te_member) {
-                        clean = false;
-                        break;
-                    }
-                    has_te = true;
-                    continue;
-                }
-                clean = false;
-                break;
-            }
-            if clean and has_te {
+            if draft_trait_effect_members(fc, record.trait_decl, draft.ref).is_some() {
                 if fc.metadata(concrete) is cmeta! do {
-                    let words = body.extra_slice();
-                    var any_ty = false;
-                    var all_ok = true;
-                    var pos = record.impl_subst.start_usize();
-                    while pos + 1usize < record.impl_subst.end_usize() {
-                        let core? = luna_pool.TermId.from_raw(words[pos].*) else {
-                            all_ok = false;
-                            break;
-                        }
-                        let env? = luna_pool.RuntimeEnvId.new(words[pos + 1usize].*) else {
-                            all_ok = false;
-                            break;
-                        }
-                        pos += 2usize;
-                        continue while fc.pool.sort(core) != .ty;
-                        any_ty = true;
-                        let ok =
-                            trait_method_is_read_only(
-                                pt,
-                                overlay,
-                                luna_pool.TypeRef.with_env(core, env),
-                                record.trait_decl,
-                                cmeta.name,
-                                0u32,
-                            )!;
-                        if not ok {
-                            all_ok = false;
-                            break;
-                        }
-                    }
-                    if any_ty and all_ok {
+                    if (impl_subst_trait_methods_read_only(pt, body, overlay, record, cmeta.name)!) {
                         result.ref.add_pure_trait_site(id);
                     }
                 }
             }
+        } else if (default_trait_site_is_read_only(pt, body, overlay, site)!) {
+            result.ref.add_pure_trait_site(id);
         }
         let callee? = site.callee else { continue; }
         let views? = fc.decls.effect_views(callee) else { continue; }

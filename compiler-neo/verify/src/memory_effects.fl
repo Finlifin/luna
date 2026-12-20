@@ -1002,6 +1002,7 @@ impl Analysis {
                                 .register(id),
                                 path.tail(suffix, field.rebase(formal, id)!, id)!,
                                 .projected_result = result_view,
+                                .transported_element = elements,
                             );
                         return;
                     }
@@ -1020,13 +1021,14 @@ impl Analysis {
                             id,
                             path.tail(suffix, base, id)!,
                             fuel - 1u32,
+                            .elements = elements,
                             .result_view = result_view,
                         )!;
                 }
                 return;
             }
         }
-        graph.depend(.register(id), path, .projected_result = result_view);
+        graph.depend(.register(id), path, .projected_result = result_view, .transported_element = elements);
     }
 
     fn empty_carried(*self, site: Call, path: Place) -> !VerifyErr bool {

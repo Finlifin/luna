@@ -28,6 +28,69 @@ fn argument_carrier(pool: *luna_pool.SemanticPool, core: TermId) -> !VerifyErr T
     error VerifyErr.CfgMalformed
 }
 
+-- True iff a by-value argument of type `core` can only carry closed
+-- scalars and read-only `str` views (never mutable pointers, slices,
+-- opaque structs/enums, open type parameters, closures, or trait objects).
+fn read_only_view_type(fc: *luna_fcu.Fcu, core: TermId, .depth: u32 = 0u32) -> bool {
+    return false while depth >= 32u32;
+    let pool = fc.pool;
+    return true while core == TermId.ty_str or element_origins.scalar(pool, core);
+    let tag = pool.tag_of(core);
+    if tag matches .optional or .lift_op {
+        let inner? = TermId.from_raw(pool.data_of(core)) else { return false; }
+        return read_only_view_type(fc, inner, .depth = depth + 1u32);
+    }
+    if tag == RawTermTag.refinement {
+        let raw? = pool.extra_word(core, 0usize) else { return false; }
+        let inner? = TermId.from_raw(raw) else { return false; }
+        return read_only_view_type(fc, inner, .depth = depth + 1u32);
+    }
+    if tag matches .error_qualified or .deferred_error_result {
+        let n = pool.extra_slice(core).len_usize();
+        for i in 0usize..n {
+            continue while not pool.extra_is_term(core, i);
+            let raw? = pool.extra_word(core, i) else { return false; }
+            let item? = TermId.from_raw(raw) else { return false; }
+            return false while not read_only_view_type(fc, item, .depth = depth + 1u32);
+        }
+        return true;
+    }
+    if tag == RawTermTag.record {
+        let count? = pool.extra_word(core, 0usize) else { return false; }
+        for i in 0usize..count.as(usize) {
+            let raw? = pool.extra_word(core, 2usize + 2usize * i) else { return false; }
+            let item? = TermId.from_raw(raw) else { return false; }
+            return false while not read_only_view_type(fc, item, .depth = depth + 1u32);
+        }
+        return true;
+    }
+    if tag matches .nominal or .normal_form_type {
+        let decl? = luna_resolution.nominal_head(fc, core) else { return false; }
+        let meta = fc.metadata(decl)! {
+            _ => return false,
+        }
+        return false while meta.kind != .product;
+        let n = pool.extra_slice(core).len_usize();
+        return false while n < 3usize;
+        for i in 2usize..n {
+            let raw? = pool.extra_word(core, i) else { return false; }
+            let arg? = TermId.from_raw(raw) else { return false; }
+            let items = pool.product_items(arg)! {
+                _ => return false,
+            }
+            for j in 0usize..items.len() {
+                return false while not read_only_view_type(
+                    fc,
+                    items.get(j).unwrap(),
+                    .depth = depth + 1u32,
+                );
+            }
+        }
+        return true;
+    }
+    false
+}
+
 -- Relative paths from a pointer to the active storage and to the value
 -- inside it. The former governs invalidation, the latter result provenance.
 struct BorrowedSum {
@@ -377,8 +440,13 @@ impl:origins Analysis {
 
             -- The default bound follows the view's capability even when
             -- its origin is still a parameter. Forwarding a read-only
-            -- string must not publish a write to the caller's storage.
-            if not observe and carrier != TermId.ty_str and (p.root != .constant or pointer) {
+            -- string or pure string-carrying tuple/optional must not
+            -- publish a write to the caller's storage.
+            if
+                not observe
+                    and not read_only_view_type(self.fc.*, carrier)
+                    and (p.root != .constant or pointer)
+            {
                 self
                     .output
                     .resources
