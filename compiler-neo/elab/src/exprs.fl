@@ -337,6 +337,44 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.finish_match(n, read, arms.as_slice(), Slice<VariantDomain>.empty(), inner, false)
     }
 
+    fn static_place_read(*self, id: ExprId) -> bool {
+        let body = self.unit.*.body.body;
+        var cur = id;
+        for _ in 0usize..64usize {
+            let op = body.ops_slice()[cur.index()].*;
+            if op == RawOp.read_ptr {
+                let raw = body.data_slice()[cur.index()].*;
+                let inner? = ExprId.new(raw.as(u32)) else { return false; }
+                return body.ops_slice()[inner.index()].* == RawOp.static_address;
+            }
+            if op matches .field or .anon_field {
+                let raw = body.data_slice()[cur.index()].*;
+                let inner? = ExprId.new(raw.as(u32)) else { return false; }
+                cur = inner;
+                continue;
+            }
+            return false;
+        }
+        false
+    }
+
+    fn reject_static_move(*self, target: TypeRef) -> !ElabErr void {
+        let msg =
+            std
+                .fmt
+                .format(
+                    "cannot move non-`Copy` value `{}` out of `static` storage",
+                    self.printer().format(target).as_str(),
+                );
+        error self
+            .reject(
+                .InvalidExpression,
+                luna_base.diag_codes.E2225,
+                msg.as_str(),
+                .hint = "borrow the static with `.ref` or implement `Copy`",
+            )
+    }
+
     -- A static has a frozen initializer and a distinct storage identity.
     -- Read its place at runtime so address formation (including an implicit
     -- method borrow) can recover that identity through the dereference.
@@ -370,21 +408,13 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 );
         }
         let observe = want == ty(TermId.ty_memory_view) and self.in_spec_context();
-        if self.place_site.* != id and not observe and self.needs_move(ty(sig)) {
-            let msg =
-                std
-                    .fmt
-                    .format(
-                        "cannot move non-`Copy` value `{}` out of `static` storage",
-                        self.printer().format(ty(sig)).as_str(),
-                    );
-            return error self
-                .reject(
-                    .InvalidExpression,
-                    luna_base.diag_codes.E2225,
-                    msg.as_str(),
-                    .hint = "borrow the static with `.ref` or implement `Copy`",
-                );
+        if
+            self.place_site.* != id
+                and not observe
+                and not self.unsafe_access()
+                and self.needs_move(ty(sig))
+        {
+            self.reject_static_move(ty(sig))!;
         }
         let addr = self.emit(n, RawOp.static_address, d.raw_u32().as(u64), self.pointer_to(ty(sig)));
         self.emit(n, RawOp.read_ptr, addr.raw_u32().as(u64), ty(sig))

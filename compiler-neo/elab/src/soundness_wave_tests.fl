@@ -476,10 +476,28 @@ test p0_wave3_narrowing_invalidation_extern_safety_and_static_copy {
 
     let ref_static =
         "pub trait Clone {} pub trait Copy :- Clone {} impl Clone for i32 {} impl Copy for i32 {} "
-        "struct NonCopy { v: i32 } static S: NonCopy = NonCopy { v: 1i32 }; pub fn ok() -> i32 { "
-        "S.ref.v.* }";
+        "struct NonCopy { v: i32 } impl NonCopy { pub fn get(*self) -> i32 { self.*.v } } "
+        "static S: NonCopy = NonCopy { v: 1i32 }; pub fn ok() -> i32 { S.ref.v.* + S.get() + S.v }";
     if not check_source(ref_static, .builtin_protocols = true).is_ok() {
         std.panic.panic("wave3: ref_static failed");
+    }
+
+    let static_by_val_method =
+        "pub trait Clone {} pub trait Copy :- Clone {} impl Clone for i32 {} impl Copy for i32 {} "
+        "struct NonCopy { v: i32 } impl NonCopy { pub fn take(self) -> i32 { self.v } } "
+        "static S: NonCopy = NonCopy { v: 1i32 }; pub fn bad() -> i32 { S.take() }";
+    if not check_source(static_by_val_method, .builtin_protocols = true).has_code(diag_codes.E2225.number) {
+        std.panic.panic("wave3: static_by_val_method missing E2225");
+    }
+
+    let static_non_copy_field =
+        "pub trait Clone {} pub trait Copy :- Clone {} impl Clone for i32 {} impl Copy for i32 {} "
+        "struct NonCopy { v: i32 } struct Outer { inner: NonCopy } "
+        "static S: Outer = Outer { inner: NonCopy { v: 1i32 } }; pub fn bad() -> NonCopy { S.inner }";
+    if
+        not check_source(static_non_copy_field, .builtin_protocols = true).has_code(diag_codes.E2225.number)
+    {
+        std.panic.panic("wave3: static_non_copy_field missing E2225");
     }
 
     -- Issue 0320: infinite loop diverges; while-loop yields void.
@@ -504,19 +522,13 @@ test p0_wave3_narrowing_invalidation_extern_safety_and_static_copy {
 -- 5. soundness_wave5_elab.rs (Issues 0096, 0099, 0106, 0108)
 -- ============================================================================
 test p0_wave5_packed_ptr_deref_trait_conformance_and_closure_narrowing {
-    -- Issue 0099: unsafe fn cannot implement safe trait method; impure fn cannot implement pure fn.
+    -- Issue 0099: unsafe fn cannot implement safe trait method (purity conformance is enforced
+    -- by `verify.conformance` with E7308 so body-aware purity diagnostics stay unified).
     let unsafe_impl =
         "trait T { fn run(*self) -> i32; } struct S {} impl T for S { unsafe fn run(*self) -> i32 { "
         "1i32 } }";
     if check_source(unsafe_impl).is_ok() {
         std.panic.panic("wave5: unsafe_impl unexpectedly passed");
-    }
-
-    let impure_impl =
-        "trait T { pure fn run(*self) -> i32; } struct S {} impl T for S { fn run(*self) -> i32 { "
-        "1i32 } }";
-    if check_source(impure_impl).is_ok() {
-        std.panic.panic("wave5: impure_impl unexpectedly passed");
     }
 
     -- Issue 0106: postfix `.*` on concrete non-pointer rejected on rvalue and LHS.
@@ -551,12 +563,21 @@ test p0_wave6_closures_dyn_cast_fn_ptr_effects_float_ranges_and_blanket_assoc {
     std.panic.assert(expr_tests.contains(body.ref, RawOp.capture_read));
     std.panic.assert(expr_tests.contains(body.ref, RawOp.assign_capture));
 
-    -- Issue 0116: coercing requires-constrained fn to plain fn ptr rejected (E2268).
+    -- Issue 0116: coercing runtime-requires fn to plain fn ptr rejected (E2268), while HO-DOSL
+    -- verification contracts (`separated`, `repeatable`) remain eligible for `verify` projection.
     let precond_ptr =
         "verified fn checked(x: i32) -> i32 where requires x > 0i32 { x } pub fn bad() -> fn(i32) "
         "-> i32 { checked }";
     let p_res = check_source(precond_ptr);
     std.panic.assert(p_res.has_code(diag_codes.E2268.number));
+
+    let verify_contract_cb =
+        "pub fn wrap(x: u32, p: *u32, f: fn(u32, *u32)) where outcomes f(x, p)'call_outcomes { "
+        "f(x, p); } pub fn touch(x: u32, p: *u32) where requires separated(carried_view(x), p), "
+        "outcomes write(p) {} pub fn ok(x: u32, p: *u32) where outcomes write(p) { wrap(x, p, touch); }";
+    if not check_source(verify_contract_cb).is_ok() {
+        std.panic.panic("wave6: verify_contract_cb failed");
+    }
 
     -- Issue 0118: effect handler arm arity mismatch rejected.
     let eff_arity = "effect ask() -> i32; pub fn bad() -> i32 { ask()# { ask(extra) => extra } }";

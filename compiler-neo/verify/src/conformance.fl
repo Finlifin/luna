@@ -137,12 +137,13 @@ fn check_method(fc: *Fcu, member: DeclId, root: ExprId, resources: *ResourceGrap
     -- upper bound cannot be inferred from it. Keep explicit outcomes,
     -- separation requirements and return paths in the ordinary checker.
     let interface = signatures.Signature.read(fc, required, .implementation = member)!;
-    let trusted = interface.comptime_phase and interface.pure_call;
+    let interface_pure = interface.pure_call;
+    let trusted = interface.comptime_phase and interface_pure;
     let contract = Draft.from_signature(fc, interface, required, .implementation = member)!;
     resources.requirement.* = required;
     check_bounds(resources, contract.ref, root)!;
     let value_receiver = receiver_input(fc, required)!;
-    if trusted or value_receiver {
+    if interface_pure or value_receiver {
         let sig = signatures.Signature.read(fc, member)!;
         return error VerifyErr
             .TraitContract(
@@ -153,7 +154,9 @@ fn check_method(fc: *Fcu, member: DeclId, root: ExprId, resources: *ResourceGrap
                     missing_purity: true,
                 },
             ) while not sig.pure_call or (trusted and not sig.comptime_phase);
-        resources.value_receiver.* = value_receiver;
+        if value_receiver {
+            resources.value_receiver.* = true;
+        }
     }
 }
 

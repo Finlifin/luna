@@ -698,7 +698,10 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                     _ => return true,
                 }
                 for k in 0usize..parts.len() {
-                    return true while not infra_contracts.is_proposition<fc>(file, parts[k].*, d);
+                    let part = parts[k].*;
+                    continue while infra_contracts.is_proposition<fc>(file, part, d);
+                    continue while infra_contracts.is_verification_contract<fc>(file, part);
+                    return true;
                 }
             }
         }

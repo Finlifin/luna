@@ -1252,3 +1252,71 @@ test wave18_dr0016_static_purity_mutable_nominal_vs_immutable_and_const {
     std.panic.assert(out6.summary.flags.is_pure);
     std.panic.assert_eq(out6.summary.purity, 5u8);
 }
+
+-- ── Runtime Pure Trait Conformance & Variant Renewal Regression ───────────────
+test wave5_runtime_pure_trait_method_requires_pure_impl {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let iface = fc.decls.add();
+    let imp = fc.decls.add();
+    let mname = fc.strings.intern("run").unwrap();
+    let req_m = fc.decls.add(.name = mname, .exported = true);
+    let imp_bad = fc.decls.add(.name = mname, .exported = true);
+    let imp_ok = fc.decls.add(.name = mname, .exported = true);
+    let iface_ms = [req_m];
+    let imp_ms = [imp_bad, imp_ok];
+    std.panic.assert(fc.decls.set_associated(iface, iface_ms.as_slice()));
+    std.panic.assert(fc.decls.set_associated(imp, imp_ms.as_slice()));
+    set_fn_sig(fc, req_m, [TermId.ty_u32].as_slice(), TermId.ty_u32, .pure_fn = true);
+    set_fn_sig(fc, imp_bad, [TermId.ty_u32].as_slice(), TermId.ty_u32, .pure_fn = false);
+    set_fn_sig(fc, imp_ok, [TermId.ty_u32].as_slice(), TermId.ty_u32, .pure_fn = true);
+    var idx = ImplIndexBuilder.new();
+    std
+        .panic
+        .assert(
+            idx
+                .add_for(
+                    fc.pool,
+                    ImplEntry {
+                        impl_decl: imp,
+                        trait_decl: iface,
+                        subject: TermId.ty_u32,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    fc.impl_index.* = idx.freeze();
+
+    let site = ExprId.new(0u32).unwrap();
+    var g = ResourceGraph {}
+    let bad = check_method(fc, imp_bad, site, g.ref);
+    std.panic.assert(bad matches error VerifyErr.TraitContract(_));
+    check_method(fc, imp_ok, site, g.ref).unwrap();
+}
+
+test wave4_variant_renewal_accepts_disjoint_arm_paths_while_disjoint_rejects_derefs {
+    let site = ExprId.new(0u32).unwrap();
+    let root = Place { root: .param, ordinal: 0u32 }
+    let arm_a_owner = root.payload(0u32, 0u32, site).unwrap();
+    let arm_b_owner = root.payload(1u32, 0u32, site).unwrap();
+    let arm_a = arm_a_owner.pointee(site).unwrap().project(0u32, site).unwrap().pointee(site).unwrap();
+    let arm_b = arm_b_owner.pointee(site).unwrap().project(0u32, site).unwrap().pointee(site).unwrap();
+
+    -- Hardened Place.disjoint still fails closed on indirect same-base paths.
+    std.panic.assert(not arm_a.disjoint(arm_b));
+    std.panic.assert(not arm_a.overlaps(arm_b));
+
+    -- Multi-arm variant replacement contract still registers both renewed return paths.
+    var draft = oracle.Draft.seed();
+    draft.declared_bound = true;
+    draft.default_bound = false;
+    draft.facts.push(Fact { action: .write, place: arm_a_owner });
+    draft.facts.push(Fact { action: .write, place: arm_b_owner });
+    draft.facts.push(Fact { action: .kill, place: arm_a });
+    draft.facts.push(Fact { action: .kill, place: arm_b });
+    var sig = signatures.Signature { declares_reach: true, returns: Vec<Place>.new() }
+    sig.returns.push(arm_a);
+    sig.returns.push(arm_b);
+    draft.add_returns(sig.ref);
+    std.panic.assert_eq(draft.renewed_results.len(), 2usize);
+}

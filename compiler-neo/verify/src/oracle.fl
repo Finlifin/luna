@@ -359,7 +359,7 @@ impl Draft {
             let path = sig.returns.get(i).unwrap();
             return while path.ordinal != first.ordinal or not self.replaces(path);
             for j in 0usize..i {
-                return while not path.disjoint(sig.returns.get(j).unwrap());
+                return while path.overlaps(sig.returns.get(j).unwrap());
             }
         }
         self.renewed_results.extend_from_slice(sig.returns.as_slice());

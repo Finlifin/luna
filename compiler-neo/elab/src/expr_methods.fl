@@ -790,7 +790,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
         }
 
-        let source = self.check(origin, null)!;
+        let source = self.check_place(origin)!;
 
         -- Reachability constrains the producer's result. Select members
         -- on the carried value but keep the original expression and env
@@ -1031,8 +1031,18 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             } else {
                 self.coerce(n, receiver, target)!
             }
-        } else if actual != subject {
-            call.receiver = self.coerce(n, receiver, subject)!;
+        } else {
+            if
+                not invocation.by_ref
+                    and not self.unsafe_access()
+                    and self.static_place_read(receiver)
+                    and self.needs_move(actual)
+            {
+                self.reject_static_move(actual)!;
+            }
+            if actual != subject {
+                call.receiver = self.coerce(n, receiver, subject)!;
+            }
         }
         call
     }

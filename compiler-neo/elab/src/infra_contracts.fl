@@ -662,6 +662,38 @@ fn declared_protocol(
     null
 }
 
+-- Recognize HO-DOSL memory, ghost capability, and callback resource contracts
+-- checked and projected by `luna_verify` rather than runtime value preconditions.
+fn is_verification_contract(file: UnitInput, id: HirNodeId) -> bool where quote fc: *Fcu {
+    let h = file.hir;
+    let .expr(expr) = h.element(id).unwrap() else { return false; }
+    let tag = h.expr_tag(expr).unwrap();
+    if tag == .binary {
+        let left = h.child(id, 0usize).unwrap();
+        let .expr(le) = h.element(left).unwrap() else { return false; }
+        return false while h.expr_tag(le).unwrap() != .projection;
+        let selector = h.child(left, 0usize).unwrap();
+        let .expr(se) = h.element(selector).unwrap() else { return false; }
+        return false while h.expr_tag(se).unwrap() != .projection;
+        let key? = h.node(selector).unwrap().token else { return false; }
+        return fc.strings.get(key) == "ghost";
+    }
+    return false while tag != .call;
+    let head = h.child(id, 0usize).unwrap();
+    let .expr(he) = h.element(head).unwrap() else { return false; }
+    let htag = h.expr_tag(he).unwrap();
+    return false while not (htag matches .path or .resolved_def);
+    let key? = h.node(head).unwrap().name else { return false; }
+    let name? = declared_protocol(fc, file, head, key, htag == .path) else { return false; }
+    name == "repeatable"
+        or name == "nonescaping_args"
+        or name == "returns_only"
+        or name == "separated"
+        or name == "sub_view"
+        or name == "reach_static"
+        or name == "reach_subset"
+}
+
 fn static_cell(
     state: *Expressions<fc, OwnerPhase>,
     target: HirNodeId,

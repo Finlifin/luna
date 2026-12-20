@@ -317,7 +317,6 @@ where
     -- together by verify.conformance against the actual method body.
     return error ElabErr.InvalidDeclaration while a.is_unsafe != z.is_unsafe
         or a.is_comptime != z.is_comptime
-        or (a.is_pure and not z.is_pure)
         or (a.is_verified and not z.is_verified);
     let nested = declared.ref.has_method_frame();
     return error ElabErr.InvalidDeclaration while nested != provided.ref.has_method_frame();
