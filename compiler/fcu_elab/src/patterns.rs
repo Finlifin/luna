@@ -1015,13 +1015,7 @@ pub fn elaborate_pattern(
                     } else if let Ok(s128) = i128::try_from(mag) {
                         (PaPattern::signed(s128), true)
                     } else {
-                        (
-                            PaPattern::EnumVariant {
-                                tag: VariantTag::named(format!("u128:{mag}")),
-                                payload: VariantPayloadPattern::Unit,
-                            },
-                            false,
-                        )
+                        (PaPattern::unsigned(mag), true)
                     };
                     Ok(ElabPattern {
                         pat_id: pat_ir,
@@ -2113,9 +2107,7 @@ pub fn elaborate_pattern(
                     fields,
                 )?;
             }
-            if !is_enum
-                && let Some(sdecl) = enum_decl
-            {
+            if !is_enum && let Some(sdecl) = enum_decl {
                 check_struct_pattern_access(
                     exec,
                     elab,
@@ -2529,15 +2521,27 @@ pub fn elaborate_pattern(
                     },
                 ));
             }
-            let parse_int = |id| match literal_bound(id)? {
-                (false, OwnedLit::Integer(s)) => parse_int_pattern_literal(s),
-                (false, OwnedLit::Char(c)) => Some(*c as i128),
-                (true, OwnedLit::Integer(s)) => {
-                    let magnitude = parse_uint_pattern_literal(s)?;
-                    (magnitude <= i128::MIN.unsigned_abs())
-                        .then(|| magnitude.wrapping_neg() as i128)
+            let parse_int = |id| -> Option<pattern_automata::IntLit> {
+                match literal_bound(id)? {
+                    (false, OwnedLit::Integer(s)) => {
+                        let mag = parse_uint_pattern_literal(s)?;
+                        if let Ok(v) = i128::try_from(mag) {
+                            Some(pattern_automata::IntLit::Signed(v))
+                        } else {
+                            Some(pattern_automata::IntLit::Unsigned(mag))
+                        }
+                    }
+                    (false, OwnedLit::Char(c)) => {
+                        Some(pattern_automata::IntLit::Signed(*c as i128))
+                    }
+                    (true, OwnedLit::Integer(s)) => {
+                        let magnitude = parse_uint_pattern_literal(s)?;
+                        (magnitude <= i128::MIN.unsigned_abs()).then(|| {
+                            pattern_automata::IntLit::Signed(magnitude.wrapping_neg() as i128)
+                        })
+                    }
+                    _ => None,
                 }
-                _ => None,
             };
             let lo = parse_int(*start);
             let hi = parse_int(*end);
@@ -2552,15 +2556,20 @@ pub fn elaborate_pattern(
                 && (lo.is_some() || hi.is_some())
             {
                 if is_char_scrut {
+                    let lit_to_char = |lit: pattern_automata::IntLit| match lit {
+                        pattern_automata::IntLit::Signed(v) => {
+                            u32::try_from(v).ok().and_then(char::from_u32)
+                        }
+                        pattern_automata::IntLit::Unsigned(v) => {
+                            u32::try_from(v).ok().and_then(char::from_u32)
+                        }
+                    };
                     let s_char = match lo {
-                        Some(v) => u32::try_from(v)
-                            .ok()
-                            .and_then(char::from_u32)
-                            .map(pattern_automata::RangeBound::Inclusive),
+                        Some(v) => lit_to_char(v).map(pattern_automata::RangeBound::Inclusive),
                         None => Some(pattern_automata::RangeBound::Unbounded),
                     };
                     let e_char = match hi {
-                        Some(v) => u32::try_from(v).ok().and_then(char::from_u32).map(|c| {
+                        Some(v) => lit_to_char(v).map(|c| {
                             if *inclusive {
                                 pattern_automata::RangeBound::Inclusive(c)
                             } else {
@@ -2584,18 +2593,12 @@ pub fn elaborate_pattern(
                     }
                 } else {
                     let s_bound = match lo {
-                        Some(v) => pattern_automata::RangeBound::Inclusive(
-                            pattern_automata::IntLit::Signed(v),
-                        ),
+                        Some(v) => pattern_automata::RangeBound::Inclusive(v),
                         None => pattern_automata::RangeBound::Unbounded,
                     };
                     let e_bound = match hi {
-                        Some(v) if *inclusive => pattern_automata::RangeBound::Inclusive(
-                            pattern_automata::IntLit::Signed(v),
-                        ),
-                        Some(v) => pattern_automata::RangeBound::Exclusive(
-                            pattern_automata::IntLit::Signed(v),
-                        ),
+                        Some(v) if *inclusive => pattern_automata::RangeBound::Inclusive(v),
+                        Some(v) => pattern_automata::RangeBound::Exclusive(v),
                         None => pattern_automata::RangeBound::Unbounded,
                     };
                     PaPattern::IntRange {
@@ -3856,7 +3859,9 @@ fn pa_pattern_contains_predicate_case(pat: &PaPattern) -> bool {
             is_predicate: true, ..
         } => true,
         PaPattern::Case { payload, .. } => pa_pattern_contains_predicate_case(payload),
-        PaPattern::Or(ps) | PaPattern::Tuple(ps) => ps.iter().any(pa_pattern_contains_predicate_case),
+        PaPattern::Or(ps) | PaPattern::Tuple(ps) => {
+            ps.iter().any(pa_pattern_contains_predicate_case)
+        }
         PaPattern::List { prefix, rest } => {
             prefix.iter().any(pa_pattern_contains_predicate_case)
                 || rest
@@ -5519,8 +5524,12 @@ fn check_volatile_ptr_struct_pattern(
         else {
             continue;
         };
-        let field_volatile =
-            struct_volatile || elab.pt.fcu.decls.is_field_volatile(elab.pool(), sdecl, fi as u32);
+        let field_volatile = struct_volatile
+            || elab
+                .pt
+                .fcu
+                .decls
+                .is_field_volatile(elab.pool(), sdecl, fi as u32);
         if !field_volatile {
             continue;
         }
@@ -7322,14 +7331,7 @@ fn elaborate_struct_payload_fields(
             fields,
             pat_span,
         )?;
-        check_volatile_ptr_struct_pattern(
-            exec,
-            elab,
-            file,
-            view_ty.core,
-            nom_decl,
-            fields,
-        )?;
+        check_volatile_ptr_struct_pattern(exec, elab, file, view_ty.core, nom_decl, fields)?;
     }
     if !is_enum
         && let Some(sdecl) = nom_decl

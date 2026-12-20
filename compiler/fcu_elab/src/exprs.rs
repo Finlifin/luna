@@ -7325,6 +7325,7 @@ fn elaborate_as_async_thunk(
         elab.handled_effect_ops
             .push(crate::unit_elab::HandledEffectEntry::wild(ops_decl));
     }
+    let after_async_handled_len = elab.handled_effect_ops.len();
     // Proposal 0005/0006: `async` handler arm bodies inherit the enclosing
     // function's effect row (dispatched at runtime via O(1) immutable ancestor
     // handler snapshots in `ExecCtx.ancestor_ev`).
@@ -7342,6 +7343,63 @@ fn elaborate_as_async_thunk(
     let body_res = elaborate_expr(exec, elab, file, body_expr_id, inner_expected);
     elab.expected_return_ty = saved_expected_return;
     elab.uninit_locals = uninit_before_thunk;
+    // Drop the temporary `outer_ops` copies now that `saved_expected_return` is
+    // restored (avoiding double-counting multi-layer effects), while retaining
+    // `#AsyncRuntimeOps` so we verify every computation effect on the thunk body
+    // and its explicit `return` values before `finish_closure_result` unwraps
+    // `TermData::Computation`.
+    elab.handled_effect_ops.truncate(after_async_handled_len);
+    let mut effect_check_res: ElabResult<()> = Ok(());
+    if let Ok((_, raw_body_ty)) = &body_res {
+        let outer_has_sym = saved_expected_return
+            .is_some_and(|r| collect_computation_effects_and_result(elab.pool(), r).2);
+        fn check_async_thunk_comp_effects(
+            elab: &mut UnitElab<'_, '_, '_>,
+            ty: TypeRef,
+            outer_has_sym: bool,
+            check_span: SourceSpan,
+        ) -> ElabResult<()> {
+            let (_, req_ops, has_sym_tail) =
+                collect_computation_effects_and_result(elab.pool(), ty);
+            if !req_ops.is_empty() {
+                check_effect_ops_allowed(elab, &req_ops, check_span)?;
+            }
+            if has_sym_tail && !outer_has_sym && !elab.undo.in_speculative_probe() {
+                let diag = elab.emit_error(
+                    check_span,
+                    Some(2243),
+                    "unhandled polymorphic effect row in async computation: enclosing function does not declare an open effect row",
+                );
+                return Err(ElabError::Failed(diag));
+            }
+            Ok(())
+        }
+        effect_check_res = check_async_thunk_comp_effects(
+            elab,
+            *raw_body_ty,
+            outer_has_sym,
+            file.expr(body_expr_id).span,
+        );
+        if effect_check_res.is_ok()
+            && let Some(cur_frame) = elab.captures.last()
+        {
+            let pending: SmallVec<[(ExprId, SourceSpan); 4]> =
+                cur_frame.pending_returns.iter().copied().collect();
+            for (exit, site) in pending {
+                if let body_ir::ExprView::Return(val) = elab.body.expr_view(exit)
+                    && val.is_some()
+                {
+                    let ret_ty = elab.body.expr_ty(val);
+                    if let Err(e) =
+                        check_async_thunk_comp_effects(elab, ret_ty, outer_has_sym, site)
+                    {
+                        effect_check_res = Err(e);
+                        break;
+                    }
+                }
+            }
+        }
+    }
     elab.handled_effect_ops.truncate(prev_handled_len);
     elab.locals.pop_scope();
     let frame = elab.captures.pop().unwrap_or(CaptureFrame {
@@ -7352,6 +7410,7 @@ fn elaborate_as_async_thunk(
         tactic_params: Vec::new(),
     });
     let (raw_body_e, raw_body_ty) = body_res?;
+    effect_check_res?;
     let (body_e, val_ty) = finish_closure_result(
         elab,
         &frame,

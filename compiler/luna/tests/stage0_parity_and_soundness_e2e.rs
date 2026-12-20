@@ -1535,3 +1535,206 @@ pub fn main() -> i32 {
         "expected `@builtin.str.raw` macro to remain intact, got:\n{diags}"
     );
 }
+
+#[test]
+fn bug12_async_runtime_use_effect_soundness_and_u128_match() {
+    let dir = fresh_temp_dir("s0-bug12-async-use-and-u128");
+
+    // 1. P0 soundness: `(expr).use(rt)` only handles `#AsyncRuntimeOps`; an unhandled
+    //    user effect `#[secret_ask] u32` returned by `need_secret()` (directly, discarded,
+    //    or via early `return` inside the thunk) MUST be rejected with E2243.
+    let bad_async_use_direct = r#"
+effect secret_ask() -> u32;
+
+struct DummyRuntime {}
+
+impl builtin.AsyncRuntime for DummyRuntime {
+    fn run_async(
+        *self,
+        body: %c fn() -> #AsyncRuntimeOps R,
+    ) -> R
+    where
+        R,
+        c: Type.vars.Closure,
+    {
+        builtin.control.runtime_abort()
+    }
+}
+
+fn need_secret() -> #[secret_ask] u32 {
+    secret_ask()#
+}
+
+pub fn illegal_direct() -> u32 {
+    var rt = DummyRuntime {};
+    (need_secret()).use(rt.ref)
+}
+"#;
+    let (errs, diags) = check_case(&dir, "async_use_bad_direct", bad_async_use_direct);
+    assert!(
+        errs > 0 && diags.contains("E2243") && diags.contains("secret_ask"),
+        "expected E2243 unhandled effect `secret_ask` on `(need_secret()).use(rt.ref)`, got errs={errs}:\n{diags}"
+    );
+
+    let bad_async_use_discard = r#"
+effect secret_ask() -> u32;
+
+struct DummyRuntime {}
+
+impl builtin.AsyncRuntime for DummyRuntime {
+    fn run_async(
+        *self,
+        body: %c fn() -> #AsyncRuntimeOps R,
+    ) -> R
+    where
+        R,
+        c: Type.vars.Closure,
+    {
+        builtin.control.runtime_abort()
+    }
+}
+
+fn need_secret() -> #[secret_ask] u32 {
+    secret_ask()#
+}
+
+pub fn illegal_discard() -> u32 {
+    var rt = DummyRuntime {};
+    let _ = (need_secret()).use(rt.ref);
+    0u32
+}
+"#;
+    let (errs, diags) = check_case(&dir, "async_use_bad_discard", bad_async_use_discard);
+    assert!(
+        errs > 0 && diags.contains("E2243") && diags.contains("secret_ask"),
+        "expected E2243 on discarded `(need_secret()).use(rt.ref)`, got errs={errs}:\n{diags}"
+    );
+
+    // 2. Positive control: `#AsyncRuntimeOps`-only computation and outer-handled
+    //    `#[secret_ask]` computation inside `.use(rt.ref)` check cleanly.
+    let ok_async_use = r#"
+effect secret_ask() -> u32;
+
+struct DummyRuntime {}
+
+impl builtin.AsyncRuntime for DummyRuntime {
+    fn run_async(
+        *self,
+        body: %c fn() -> #AsyncRuntimeOps R,
+    ) -> R
+    where
+        R,
+        c: Type.vars.Closure,
+    {
+        builtin.control.runtime_abort()
+    }
+}
+
+fn need_secret() -> #[secret_ask] u32 {
+    secret_ask()#
+}
+
+fn async_only() -> #AsyncRuntimeOps u32 {
+    42u32
+}
+
+pub fn ok_async() -> u32 {
+    var rt = DummyRuntime {};
+    (async_only()).use(rt.ref)
+}
+
+pub fn ok_inner_handler() -> u32 {
+    var rt = DummyRuntime {};
+    (do {
+        do {
+            need_secret()#
+        }# {
+            secret_ask() => resume 42u32,
+        }
+    }).use(rt.ref)
+}
+
+pub fn ok_declared_outer() -> #[secret_ask] u32 {
+    var rt = DummyRuntime {};
+    (need_secret()).use(rt.ref)
+}
+"#;
+    let (errs, diags) = check_case(&dir, "async_use_ok", ok_async_use);
+    assert_eq!(
+        errs, 0,
+        "expected valid `.use(rt.ref)` with `#AsyncRuntimeOps` and outer handler to pass, got:\n{diags}"
+    );
+
+    // 3. Full 128-bit `i128` and `u128` literal + exhaustive range pattern matching
+    //    (including `u128::MAX` > `i128::MAX`) at both -O0 and -O2 plus comptime.
+    let int128_src = r#"
+use std.prelude.*;
+
+pure fn match_i128(x: i128) -> u32 {
+    x match {
+        -18446744073709551617 => 1u32,
+        0 => 2u32,
+        18446744073709551616 => 3u32,
+        _ => 4u32,
+    }
+}
+
+pure fn match_u128(x: u128) -> u32 {
+    x match {
+        0 => 1u32,
+        18446744073709551616 => 2u32,
+        340282366920938463463374607431768211455 => 3u32,
+        _ => 4u32,
+    }
+}
+
+pure fn match_u128_exhaustive_range(x: u128) -> u32 {
+    x match {
+        0..=170141183460469231731687303715884105727 => 10u32,
+        170141183460469231731687303715884105728..=340282366920938463463374607431768211455 => 20u32,
+    }
+}
+
+const CT_U128_MAX: u32 = 340282366920938463463374607431768211455u128 match {
+    0 => 1u32,
+    340282366920938463463374607431768211455 => 3u32,
+    _ => 4u32,
+};
+
+pub fn main() -> i32 {
+    if CT_U128_MAX != 3u32 {
+        return 1;
+    }
+    if match_i128(-18446744073709551617i128) != 1u32
+        or match_i128(0i128) != 2u32
+        or match_i128(18446744073709551616i128) != 3u32
+        or match_i128(5i128) != 4u32
+    {
+        return 2;
+    }
+    if match_u128(0u128) != 1u32
+        or match_u128(18446744073709551616u128) != 2u32
+        or match_u128(340282366920938463463374607431768211455u128) != 3u32
+        or match_u128(7u128) != 4u32
+    {
+        return 3;
+    }
+    if match_u128_exhaustive_range(0u128) != 10u32
+        or match_u128_exhaustive_range(170141183460469231731687303715884105727u128) != 10u32
+        or match_u128_exhaustive_range(170141183460469231731687303715884105728u128) != 20u32
+        or match_u128_exhaustive_range(340282366920938463463374607431768211455u128) != 20u32
+    {
+        return 4;
+    }
+    0
+}
+"#;
+    assert_eq!(
+        build_and_run_case(&dir, "match_int128_ok", int128_src, OptimizationLevel::O0),
+        0
+    );
+    assert_eq!(
+        build_and_run_case(&dir, "match_int128_ok", int128_src, OptimizationLevel::O2),
+        0
+    );
+}
