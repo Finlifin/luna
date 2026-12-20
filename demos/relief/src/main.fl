@@ -1,0 +1,186 @@
+use mesh_kit.{V, v}
+use obj.{Model, number}
+use std.prelude.*;
+
+fn dot(a: V, b: V) -> f32 = a.x * b.x + a.y * b.y + a.z * b.z;
+
+struct Camera {
+    right: V,
+    up: V,
+    front: V,
+    scale: f32,
+    cx: f32,
+    cy: f32,
+}
+
+derive Clone, Copy for Camera;
+
+impl Camera {
+    fn new(direction: V, width: usize, height: usize) -> Self {
+        let front = direction.unit();
+        let right = v(0.0, 1.0, 0.0).cross(front).unit();
+        let w = width.as(f32);
+        let h = height.as(f32);
+        Self { right: right, up: front.cross(right), front: front, scale: 0.47f32 * w.min(h), cx: w * 0.5f32, cy: h * 0.5f32 }
+    }
+
+    fn project(self, p: V) -> V {
+        v(self.cx + self.scale * dot(self.right, p), self.cy - self.scale * dot(self.up, p), dot(self.front, p))
+    }
+
+    fn unproject(self, x: f32, y: f32, depth: f32) -> V {
+        self.right.mul((x - self.cx) / self.scale).add(self.up.mul((self.cy - y) / self.scale)).add(self.front.mul(depth))
+    }
+}
+
+fn edge(a: V, b: V, x: f32, y: f32) -> f32 = (b.x - a.x) * (y - a.y) - (b.y - a.y) * (x - a.x);
+
+struct Surface {
+    camera: Camera,
+    width: usize,
+    height: usize,
+    depth: Vec<f32>,
+    primitive: Vec<usize>,
+}
+
+impl Surface {
+    fn render(model: *Model, width: usize, height: usize, direction: V, shaded: bool) -> Self {
+        let camera = Camera.new(direction, width, height);
+        var projected = Vec<V>.with_capacity(model.points.len());
+        for i in 0usize..model.points.len() {
+            projected.push(camera.project(model.points[i].*));
+        }
+        let size = width * height;
+        var depth = Vec<f32>.with_capacity(size);
+        var primitive = Vec<usize>.new();
+        for i in 0usize..size {
+            depth.push(-2.0f32);
+            if shaded {
+                primitive.push(0usize);
+            }
+        }
+        var surface = Self { camera: camera, width: width, height: height, depth: depth, primitive: primitive }
+        for i in 0usize..model.faces.len() {
+            let face = model.faces[i].*;
+            surface.triangle(projected[face.a].*, projected[face.b].*, projected[face.c].*, i);
+        }
+        surface
+    }
+
+    fn triangle(*self, a: V, b: V, c: V, id: usize) {
+        let area = edge(a, b, c.x, c.y);
+        return while area.abs() < 0.000001f32;
+        let inverse = 1.0f32 / area;
+        let left = a.x.min(b.x).min(c.x).max(0.0f32).as(usize);
+        let top = a.y.min(b.y).min(c.y).max(0.0f32).as(usize);
+        let right = a.x.max(b.x).max(c.x).ceil().min(self.width.*.as(f32)).as(usize);
+        let bottom = a.y.max(b.y).max(c.y).ceil().min(self.height.*.as(f32)).as(usize);
+        for y in top..bottom {
+            let py = y.as(f32) + 0.5f32;
+            for x in left..right {
+                let px = x.as(f32) + 0.5f32;
+                let u = edge(b, c, px, py) * inverse;
+                let w = edge(a, b, px, py) * inverse;
+                let t = edge(c, a, px, py) * inverse;
+                continue while u < 0.0f32 or w < 0.0f32 or t < 0.0f32;
+                let z = u * a.z + t * b.z + w * c.z;
+                let index = y * self.width.* + x;
+                continue while z <= self.depth[index].*;
+                self.depth[index].* = z;
+                if not self.primitive.is_empty() {
+                    self.primitive[index].* = id;
+                }
+            }
+        }
+    }
+
+    -- Percentage-closer filtering with a slope-dependent shadow bias.
+    fn visibility(*self, point: V, cosine: f32) -> f32 {
+        let p = self.camera.*.project(point);
+        let depth = p.z + 1.6f32 / (self.camera.scale.* * cosine.max(0.1f32));
+        var visible = 0.0f32;
+        for dy in 0usize..3usize {
+            let y = p.y.floor() + dy.as(f32) - 1.0f32;
+            for dx in 0usize..3usize {
+                let x = p.x.floor() + dx.as(f32) - 1.0f32;
+                if x < 0.0f32 or y < 0.0f32 or x >= self.width.*.as(f32) or y >= self.height.*.as(f32) {
+                    visible += 1.0f32;
+                } else if self.depth[y.as(usize) * self.width.* + x.as(usize)].* <= depth {
+                    visible += 1.0f32;
+                }
+            }
+        }
+        visible / 9.0f32
+    }
+}
+
+fn channel(x: f32) -> u8 = (x.clamp(0.0f32, 1.0f32).sqrt() * 255.0f32).as(u8);
+
+fn shade(model: *Model, view: *Surface, shadow: *Surface) -> Vec<u8> {
+    let width = view.width.*;
+    let height = view.height.*;
+    let light = shadow.camera.front.*;
+    let halfway = light.add(view.camera.front.*).unit();
+    var normals = Vec<V>.with_capacity(model.faces.len());
+    for i in 0usize..model.faces.len() {
+        let face = model.faces[i].*;
+        let a = model.points[face.a].*;
+        let n = model.points[face.b].*.sub(a).cross(model.points[face.c].*.sub(a)).unit();
+        normals.push(if n.z < 0.0f32 { n.mul(-1.0f32) } else { n });
+    }
+    var ppm = Vec<u8>.with_capacity(width * height * 3usize + 64usize);
+    ppm.extend_from_str(std.fmt.format("P6\n{} {}\n255\n", width, height).as_str());
+    for y in 0usize..height {
+        let background = v(0.025, 0.04, 0.06).mul(1.0f32 + y.as(f32) / height.as(f32));
+        for x in 0usize..width {
+            let i = y * width + x;
+            let z = view.depth[i].*;
+            var rgb = background;
+            if z > -2.0f32 {
+                let normal = normals[view.primitive[i].*].*;
+                let p = view.camera.*.unproject(x.as(f32) + 0.5f32, y.as(f32) + 0.5f32, z);
+                let cosine = dot(normal, light).max(0.0f32);
+                let sun = if cosine > 0.0f32 { shadow.visibility(p, cosine) } else { 0.0f32 }
+                let diffuse = 0.17f32 + 0.07f32 * normal.y + 0.78f32 * sun * cosine;
+                let specular = 0.3f32 * sun * dot(normal, halfway).max(0.0f32).powi(32i32);
+                rgb = v(0.84, 0.46, 0.22).mul(diffuse).add(v(specular, specular, specular));
+            }
+            ppm.push(channel(rgb.x));
+            ppm.push(channel(rgb.y));
+            ppm.push(channel(rgb.z));
+        }
+    }
+    ppm
+}
+
+fn dimension(text: str) -> ?usize {
+    let n = builtin.text.parse_u128_radix(text, 10u32)! {
+        _ => return null,
+    }
+    return null while n < 16u128 or n > 4096u128;
+    n.as(usize)
+}
+
+pub fn main() -> i32 {
+    let args = std.env.args()! {
+        _ => return 1i32,
+    }
+    return 2i32 while args.len() != 7usize;
+    let width? = dimension(args[3].as_str()) else { return 2i32; }
+    let height? = dimension(args[4].as_str()) else { return 2i32; }
+    let yaw? = number(args[5].as_str()) else { return 2i32; }
+    let pitch? = number(args[6].as_str()) else { return 2i32; }
+    let source = std.fs.read_to_string(args[1].as_str())! {
+        _ => return 3i32,
+    }
+    let model? = Model.parse(source.as_str()) else { return 4i32; }
+    return 4i32 while not model.orient(yaw, pitch);
+    let size = if width > height { width } else { height }
+    let shadow = Surface.render(model.ref, size, size, v(-0.65, 0.9, 0.45), false);
+    let view = Surface.render(model.ref, width, height, v(0.0, 0.0, 1.0), true);
+    let ppm = shade(model.ref, view.ref, shadow.ref);
+    std.fs.write_bytes(args[2].as_str(), ppm.ref)! {
+        _ => return 5i32,
+    }
+    0i32
+}
