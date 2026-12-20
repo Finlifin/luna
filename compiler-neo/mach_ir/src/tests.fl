@@ -3997,3 +3997,189 @@ test chordal_spills_fixed_def_only_vreg_across_call_and_protects_fixed_use {
     let res3 = allocate_chordal(f3.ref, target);
     std.panic.assert(res3 matches error RegAllocErr.NoAllocatableRegister);
 }
+
+test ddg_pins_entry_block_fixed_def_abi_args_across_pre_and_post_ra_sched {
+    -- Regression for #874 / #875: leading entry-block (`b0`) `fixed_def`-only ABI parameter
+    -- `nop` instructions (both live and unused) must remain pinned at `b0[0..entry_end]` across
+    -- `schedule_pre_ra`, `allocate_chordal`, `verify_allocation`, and `schedule_post_ra`.
+    var strings = StringPool.new();
+    let sym = strings.intern("demo.entry_arg_pin").unwrap();
+    let target = RegTargetConfig.x86_64_flurry_fast();
+
+    let rax = PReg.gp(0u8).unwrap();
+    let rcx = PReg.gp(1u8).unwrap();
+    let rdx = PReg.gp(2u8).unwrap();
+    let rsi = PReg.gp(6u8).unwrap();
+    let rdi = PReg.gp(7u8).unwrap();
+    let r8 = PReg.gp(8u8).unwrap();
+
+    var copy_f = MachInstFlags.empty();
+    copy_f.is_copy = true;
+    var call_f = MachInstFlags.empty();
+    call_f.is_call = true;
+    var ret_f = MachInstFlags.empty();
+    ret_f.is_terminator = true;
+
+    var f = MachFunc.new(sym);
+    let b0 = f.add_block().unwrap();
+    let v0 = f.new_vreg(.gpr64).unwrap();
+    let v1_unused = f.new_vreg(.gpr64).unwrap();
+    let v2 = f.new_vreg(.gpr64).unwrap();
+    let v3 = f.new_vreg(.gpr64).unwrap();
+    let v4 = f.new_vreg(.gpr64).unwrap();
+    let v_a0 = f.new_vreg(.gpr64).unwrap();
+    let v_a2 = f.new_vreg(.gpr64).unwrap();
+    let v_a3 = f.new_vreg(.gpr64).unwrap();
+    let v_a4 = f.new_vreg(.gpr64).unwrap();
+    let v_body = f.new_vreg(.gpr64).unwrap();
+    let v_c0 = f.new_vreg(.gpr64).unwrap();
+    let v_c1 = f.new_vreg(.gpr64).unwrap();
+    let v_c2 = f.new_vreg(.gpr64).unwrap();
+    let v_ret = f.new_vreg(.gpr64).unwrap();
+    let v_out = f.new_vreg(.gpr64).unwrap();
+
+    -- 5 contiguous leading entry-arg `fixed_def`-only instructions (`i1` is unused `rsi`!).
+    let i0 = f.push_inst(0u16, [MachOperand.fixed_def_reg(v0, .gpr64, rdi)].as_slice()).unwrap();
+    let i1 = f.push_inst(0u16, [MachOperand.fixed_def_reg(v1_unused, .gpr64, rsi)].as_slice()).unwrap();
+    let i2 = f.push_inst(0u16, [MachOperand.fixed_def_reg(v2, .gpr64, rdx)].as_slice()).unwrap();
+    let i3 = f.push_inst(0u16, [MachOperand.fixed_def_reg(v3, .gpr64, rcx)].as_slice()).unwrap();
+    let i4 = f.push_inst(0u16, [MachOperand.fixed_def_reg(v4, .gpr64, r8)].as_slice()).unwrap();
+
+    let i5 =
+        f
+            .push_inst(
+                3u16,
+                [MachOperand.def_reg(v_a0, .gpr64), MachOperand.use_reg(v0, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    let i6 =
+        f
+            .push_inst(
+                3u16,
+                [MachOperand.def_reg(v_a2, .gpr64), MachOperand.use_reg(v2, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    let i7 =
+        f
+            .push_inst(
+                3u16,
+                [MachOperand.def_reg(v_a3, .gpr64), MachOperand.use_reg(v3, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    let i8 =
+        f
+            .push_inst(
+                3u16,
+                [MachOperand.def_reg(v_a4, .gpr64), MachOperand.use_reg(v4, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    let i9 =
+        f
+            .push_inst(
+                2u16,
+                [MachOperand.def_reg(v_body, .gpr64), MachOperand.use_reg(v_a0, .gpr64)].as_slice(),
+            )
+            .unwrap();
+    let i10 =
+        f
+            .push_inst(
+                3u16,
+                [MachOperand.def_reg(v_c0, .gpr64), MachOperand.use_reg(v_body, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    let i11 =
+        f
+            .push_inst(
+                3u16,
+                [MachOperand.def_reg(v_c1, .gpr64), MachOperand.use_reg(v_a2, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    let i12 =
+        f
+            .push_inst(
+                3u16,
+                [MachOperand.def_reg(v_c2, .gpr64), MachOperand.use_reg(v_a3, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    let i13 =
+        f
+            .push_inst(
+                9u16,
+                [
+                    MachOperand.fixed_def_reg(v_ret, .gpr64, rax),
+                    MachOperand.fixed_use_reg(v_c0, .gpr64, rdi),
+                    MachOperand.fixed_use_reg(v_c1, .gpr64, rsi),
+                    MachOperand.fixed_use_reg(v_c2, .gpr64, rdx),
+                ]
+                    .as_slice(),
+                .flags = call_f,
+            )
+            .unwrap();
+    let i14 =
+        f
+            .push_inst(
+                1u16,
+                [
+                    MachOperand.def_reg(v_out, .gpr64),
+                    MachOperand.use_reg(v_ret, .gpr64),
+                    MachOperand.use_reg(v_a4, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let i15 =
+        f
+            .push_inst(8u16, [MachOperand.fixed_use_reg(v_out, .gpr64, rax)].as_slice(), .flags = ret_f)
+            .unwrap();
+
+    f
+        .set_block_contents(
+            b0,
+            [i0, i1, i2, i3, i4, i5, i6, i7, i8, i9, i10, i11, i12, i13, i14, i15].as_slice(),
+            Slice<VReg>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+
+    -- Every leading entry-arg `e in 0..5` must have a DDG barrier edge to every body inst `j in 5..16`.
+    let ddg = build_block_ddg(f.ref, b0, test_latency).unwrap();
+    for e in 0usize..5usize {
+        for j in 5usize..16usize {
+            std.panic.assert(ddg.has_edge(e, j));
+        }
+    }
+
+    -- Pre-RA schedule must keep all 5 entry-arg `nop [fixed_def]` in positions `0..5`.
+    let pre = schedule_pre_ra(f.ref, b0, target, test_latency).unwrap();
+    std.panic.assert_eq(pre.order.len(), 16usize);
+    for pos in 0usize..5usize {
+        let cur = pre.order.get(pos).unwrap();
+        std.panic.assert(cur == i0 or cur == i1 or cur == i2 or cur == i3 or cur == i4);
+    }
+
+    -- Apply Pre-RA order in-place, run Chordal RA + symbolic verifier, then Post-RA schedule + verifier.
+    let b0_slice = f.blocks.get(b0.index()).unwrap().insts;
+    for pos in 0usize..16usize {
+        f.block_insts.set(b0_slice.start_usize() + pos, pre.order.get(pos).unwrap());
+    }
+    let _ = allocate_chordal(f.ref, target).unwrap();
+    verify_allocation(f.ref, target).unwrap();
+
+    let post = schedule_post_ra(f.ref, b0, .zen4_5, test_sched_desc, .target = target).unwrap();
+    std.panic.assert_eq(post.order.len(), 16usize);
+    for pos in 0usize..5usize {
+        let cur = post.order.get(pos).unwrap();
+        std.panic.assert(cur == i0 or cur == i1 or cur == i2 or cur == i3 or cur == i4);
+    }
+    apply_post_ra_schedule(f.ref, b0, post.ref);
+    verify_allocation(f.ref, target).unwrap();
+}

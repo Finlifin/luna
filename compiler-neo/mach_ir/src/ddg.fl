@@ -601,6 +601,37 @@ pub fn build_block_ddg_latencies(
         let _ = lat;
     }
 
+    -- 5. Pin leading entry-block ABI parameter `fixed_def`-only instructions (`0..entry_end`)
+    --    at the very top of `b0` so neither `schedule_pre_ra` nor `schedule_post_ra` can sink
+    --    live or unused incoming ABI-arg `nop [fixed_def]` instructions past body instructions.
+    if block.index() == 0usize {
+        var entry_end = 0usize;
+        while entry_end < n {
+            let e_id = insts[entry_end].*;
+            let e_row = func.inst_row(e_id).unwrap();
+            break while e_row.flags.is_call or e_row.flags.is_terminator;
+            let e_ops = func.inst_operands(e_id);
+            var has_fixed_def = false;
+            var has_use = false;
+            for ek in 0usize..e_ops.len() {
+                let eop = e_ops[ek].*;
+                if eop.role == .fixed_def {
+                    has_fixed_def = true;
+                } else if eop.is_use() {
+                    has_use = true;
+                    break;
+                }
+            }
+            break while not has_fixed_def or has_use;
+            entry_end += 1usize;
+        }
+        for e in 0usize..entry_end {
+            for j in entry_end..n {
+                push_arc(arcs.ref, e, j, 0u16, .effect_barrier, 1u8);
+            }
+        }
+    }
+
     assemble_csr(n, arcs.as_slice())
 }
 
