@@ -2390,7 +2390,125 @@ impl BodyIrBuilder {
     ) -> ExprId {
         let src = &fragment.ir;
 
-        // 1. Dense O(L) local map: ports map to caller locals; internal locals allocate fresh slots.
+        // 1. Dense O(L) local map: ports map to caller locals; ONLY fragment-internal locals
+        // actually referenced by `src` (or nested splices / live nested quote fragments) allocate
+        // fresh slots in `self`, preventing exponential O(3^V) dead-local amplification across
+        // repeated quote/splice loops (e.g. `derive Clone` over multi-variant enums).
+        let mut used_local = vec![false; src.locals.len()];
+        let mut has_live_quote_expr = false;
+        let mark_local = |used: &mut [bool], l: LocalIdx| {
+            if let Some(slot) = l.to_option().and_then(|idx| used.get_mut(idx.index())) {
+                *slot = true;
+            }
+        };
+        for (_, _, _, inner_ports) in nested_splices {
+            for &(_, loc) in inner_ports {
+                mark_local(&mut used_local, loc);
+            }
+        }
+        for pi in 0..src.patterns.len() {
+            match src.pat_view(PatId::from_usize(pi)) {
+                PatView::Binding { local, .. } | PatView::Observe { local, .. } => {
+                    mark_local(&mut used_local, local);
+                }
+                PatView::Remap { bindings, .. } => {
+                    for (f, t) in bindings.iter() {
+                        mark_local(&mut used_local, f);
+                        mark_local(&mut used_local, t);
+                    }
+                }
+                PatView::CodeEvidence(outputs) => {
+                    for (l, _) in outputs.iter() {
+                        mark_local(&mut used_local, l);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for ei in 0..src.node_count() {
+            let eid = ExprId::from_usize(ei);
+            if nested_splices
+                .iter()
+                .any(|&(s, c, _, _)| s == eid || (c.is_some() && c == eid))
+            {
+                continue;
+            }
+            match src.expr_view(eid) {
+                ExprView::Local(l) | ExprView::Break(l) | ExprView::Continue(l) => {
+                    mark_local(&mut used_local, l);
+                }
+                ExprView::Let { binding, .. } => mark_local(&mut used_local, binding),
+                ExprView::AssignLocal { root, .. } => mark_local(&mut used_local, root),
+                ExprView::AssignPlace { place, .. }
+                | ExprView::BitAssign { place, .. }
+                | ExprView::BitUpdate { place, .. } => mark_local(&mut used_local, place.root),
+                ExprView::Loop { identity, .. } => mark_local(&mut used_local, identity),
+                ExprView::Call {
+                    parameter_bindings, ..
+                }
+                | ExprView::DynCall {
+                    parameter_bindings, ..
+                } => {
+                    for l in parameter_bindings.iter() {
+                        mark_local(&mut used_local, l);
+                    }
+                }
+                ExprView::Closure {
+                    parameters,
+                    captures,
+                    ..
+                } => {
+                    for l in parameters.iter() {
+                        mark_local(&mut used_local, l);
+                    }
+                    for c in captures.iter() {
+                        mark_local(&mut used_local, c.binding);
+                    }
+                }
+                ExprView::PlannedFnInstance { plan, .. }
+                | ExprView::NormalFormType { plan, .. }
+                | ExprView::ApplyNormalForm { plan, .. } => {
+                    if let Some(p) = plan {
+                        for l in p.bindings.iter() {
+                            mark_local(&mut used_local, l);
+                        }
+                    }
+                }
+                ExprView::NominalType { bindings, .. }
+                | ExprView::CheckTypeAlias { bindings, .. } => {
+                    if let Some(bs) = bindings {
+                        for l in bs.iter() {
+                            mark_local(&mut used_local, l);
+                        }
+                    }
+                }
+                ExprView::PublishLocalDef { captures, .. } => {
+                    for (l, _) in captures.iter() {
+                        mark_local(&mut used_local, l);
+                    }
+                }
+                ExprView::QuoteExpr { ports, .. } => {
+                    has_live_quote_expr = true;
+                    for p in ports.iter() {
+                        mark_local(&mut used_local, p.local);
+                    }
+                }
+                ExprView::SpliceExpr { ports, .. } => {
+                    for p in ports.iter() {
+                        mark_local(&mut used_local, p.local);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if has_live_quote_expr {
+            for qf in &src.quote_fragments {
+                for port in qf.ports.iter() {
+                    mark_local(&mut used_local, port.default_caller_local);
+                }
+            }
+        }
+
         let mut local_map = vec![LocalIdx::NONE; src.locals.len()];
         for port in fragment.ports.iter() {
             let target = port_args
@@ -2403,7 +2521,7 @@ impl BodyIrBuilder {
             }
         }
         for (i, meta) in src.locals.iter().enumerate() {
-            if local_map[i].is_none() {
+            if local_map[i].is_none() && used_local[i] {
                 local_map[i] = self.push_local(*meta);
             }
         }
@@ -2416,7 +2534,11 @@ impl BodyIrBuilder {
             let mapped_ports: Vec<(SymId, LocalIdx)> = inner_ports
                 .iter()
                 .map(|&(sym, loc)| {
-                    let mapped = local_map.get(loc.index()).copied().unwrap_or(loc);
+                    let mapped = local_map
+                        .get(loc.index())
+                        .copied()
+                        .filter(|l| l.is_some())
+                        .unwrap_or(loc);
                     (sym, mapped)
                 })
                 .collect();
@@ -2442,12 +2564,24 @@ impl BodyIrBuilder {
             });
         }
 
-        // 3. Copy match plans and nested quote fragments with linear base shifts.
+        // 3. Copy match plans and live nested quote fragments with linear base shifts.
         let plan_base = self.match_plans.len() as u32;
         self.match_plans.extend(src.match_plans.iter().cloned());
         let frag_base = self.quote_fragments.len() as u32;
-        self.quote_fragments
-            .extend(src.quote_fragments.iter().cloned());
+        if has_live_quote_expr {
+            for qf in &src.quote_fragments {
+                let mut cloned = qf.clone();
+                for port in cloned.ports.iter_mut() {
+                    if let Some(dl) = port.default_caller_local.to_option()
+                        && let Some(&mapped) = local_map.get(dl.index())
+                        && mapped.is_some()
+                    {
+                        port.default_caller_local = mapped;
+                    }
+                }
+                self.quote_fragments.push(cloned);
+            }
+        }
 
         let expr_base = self.ops.len() as u32;
         let pat_base = self.patterns.len() as u32;
@@ -2472,7 +2606,12 @@ impl BodyIrBuilder {
             if l.is_none() {
                 LocalIdx::NONE
             } else {
-                local_map.get(l.index()).copied().unwrap_or(LocalIdx::NONE)
+                let mapped = local_map.get(l.index()).copied().unwrap_or(LocalIdx::NONE);
+                debug_assert!(
+                    mapped.is_some(),
+                    "unmarked local {l:?} referenced during splice_fragment_with_nested_splices"
+                );
+                mapped
             }
         };
         let map_plan = |m: MatchPlanIdx| -> MatchPlanIdx {

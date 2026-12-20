@@ -12,6 +12,8 @@
 
 use std::sync::{Arc, RwLock};
 
+use smallvec::SmallVec;
+
 use body_ir::{
     AnalUnitId, BodyFlags, BodyIr, BodyIrBuilder, CompactOutcomeCase, ContractBoundary, ExprId,
     FunctionPhase, ReachabilityEntry, SafetyLevel,
@@ -84,6 +86,8 @@ pub struct FcuElabExecutor {
     flimg_decoded_files: RwLock<FxHashMap<(PackageId, u32), Arc<OwnedFileHir>>>,
     open_instance_bodies: RwLock<FxHashMap<OpenInstanceId, BodyIrHandle>>,
     pending_called_derives: RwLock<Vec<(DeclId, Vec<TermId>)>>,
+    specialized_spec_bodies:
+        RwLock<FxHashMap<(DeclId, SmallVec<[TermId; 4]>), Option<Arc<BodyIr>>>>,
 }
 
 impl Default for FcuElabExecutor {
@@ -103,6 +107,7 @@ impl FcuElabExecutor {
             flimg_decoded_files: RwLock::new(FxHashMap::default()),
             open_instance_bodies: RwLock::new(FxHashMap::default()),
             pending_called_derives: RwLock::new(Vec::new()),
+            specialized_spec_bodies: RwLock::new(FxHashMap::default()),
         }
     }
 
@@ -4327,12 +4332,37 @@ impl VerifyBodyProvider for ElabVerifyProvider<'_> {
         decl: DeclId,
         type_args: &[TermId],
     ) -> Option<Arc<BodyIr>> {
-        comptime_vm::maybe_grow_stack(512 * 1024, 8 * 1024 * 1024, || {
+        let cacheable = type_args.iter().all(|&t| {
+            !matches!(
+                pt.fcu.pool.view(t),
+                semantic_pool::TermData::Hole { .. } | semantic_pool::TermData::Bound { .. }
+            )
+        });
+        let key: (DeclId, SmallVec<[TermId; 4]>) = (decl, SmallVec::from_slice(type_args));
+        if cacheable
+            && let Some(cached) = self
+                .exec
+                .specialized_spec_bodies
+                .read()
+                .expect("specialized_spec_bodies lock poisoned")
+                .get(&key)
+        {
+            return cached.clone();
+        }
+        let body = comptime_vm::maybe_grow_stack(512 * 1024, 8 * 1024 * 1024, || {
             self.exec
                 .elaborate_specialized_fn_body(pt, decl, type_args, false)
                 .ok()
                 .flatten()
-        })
+        });
+        if cacheable {
+            self.exec
+                .specialized_spec_bodies
+                .write()
+                .expect("specialized_spec_bodies lock poisoned")
+                .insert(key, body.clone());
+        }
+        body
     }
 
     fn options(&self) -> VerifyOptions {

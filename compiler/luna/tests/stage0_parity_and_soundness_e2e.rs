@@ -1009,3 +1009,64 @@ pub fn bad() -> u32 {
         "expected E7403 when mutating borrowed Unit while InstView observe binding is still in scope, got errs={errs}:\n{diags}"
     );
 }
+
+#[test]
+fn bug7_derive_clone_large_enum_bounded_cmtt_locals() {
+    let dir = fresh_temp_dir("s0-bug7-large-enum-clone");
+    // 32-variant enum with mixed unit and payload variants deriving `Clone, Copy, Eq`.
+    // Previously `elaborate_code_quote` mirrored every dead/spliced local and
+    // `BodyIrBuilder::splice_fragment_with_nested_splices` copied all unreferenced mirrored locals
+    // back into the outer function, causing O(3^V) (~1.8e15 locals for V=32) OOM during
+    // specialization of `derive Clone`.
+    let src = r#"
+use std.prelude.*;
+
+enum BigOp {
+    v0, v1, v2, v3, v4, v5, v6, v7,
+    v8, v9, v10, v11, v12, v13, v14, v15,
+    v16, v17, v18, v19, v20, v21, v22, v23,
+    v24(u32), v25(u32, u32), v26(u64), v27(u8),
+    v28, v29, v30, v31(i32),
+}
+
+derive Clone, Copy, Eq for BigOp;
+
+struct BigStruct {
+    f0: u32, f1: u32, f2: u32, f3: u32, f4: u32, f5: u32, f6: u32, f7: u32,
+    f8: u32, f9: u32, f10: u32, f11: u32, f12: u32, f13: u32, f14: u32, f15: u32,
+    f16: u32, f17: u32, f18: u32, f19: u32, f20: u32, f21: u32, f22: u32, f23: u32,
+}
+
+derive Clone, Copy, Eq for BigStruct;
+
+fn roundtrip(x: BigOp) -> bool {
+    let c = x.clone();
+    c == x
+}
+
+pub fn main() -> i32 {
+    let a = BigOp.v15;
+    let b = BigOp.v25(10u32, 32u32);
+    let c = BigOp.v31(-7i32);
+    let s = BigStruct {
+        f0: 0u32, f1: 1u32, f2: 2u32, f3: 3u32, f4: 4u32, f5: 5u32, f6: 6u32, f7: 7u32,
+        f8: 8u32, f9: 9u32, f10: 10u32, f11: 11u32, f12: 12u32, f13: 13u32, f14: 14u32, f15: 15u32,
+        f16: 16u32, f17: 17u32, f18: 18u32, f19: 19u32, f20: 20u32, f21: 21u32, f22: 22u32, f23: 23u32,
+    };
+    let s2 = s.clone();
+    if roundtrip(a) and roundtrip(b) and roundtrip(c) and a != b and s2 == s {
+        0
+    } else {
+        1
+    }
+}
+"#;
+    assert_eq!(
+        build_and_run_case(&dir, "large_enum_clone", src, OptimizationLevel::O0),
+        0
+    );
+    assert_eq!(
+        build_and_run_case(&dir, "large_enum_clone", src, OptimizationLevel::O2),
+        0
+    );
+}

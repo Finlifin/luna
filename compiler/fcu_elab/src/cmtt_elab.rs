@@ -157,7 +157,29 @@ pub fn elaborate_code_quote(
     } else {
         elab.comptime_block_runtime_local_limit.unwrap_or(0)
     };
+    // Only mirror outer locals reachable via active lexical scopes (`name_scopes`) or live HIR
+    // bindings (`hir_to_local`). Skipping dead locals from popped scopes and prior splices keeps
+    // fragment local tables O(active_locals) instead of amplifying across repeated quote/splice
+    // iterations (e.g. `derive Clone` over large enums).
+    let mut reachable_outer = vec![false; elab.locals.slots.len()];
+    let mut active_scope_outer = vec![false; elab.locals.slots.len()];
+    for &(_, loc, _) in &elab.locals.name_scopes {
+        if let Some(flag) = active_scope_outer.get_mut(loc.index()) {
+            *flag = true;
+            reachable_outer[loc.index()] = true;
+        }
+    }
+    for &loc in elab.locals.hir_to_local.values() {
+        if let Some(flag) = reachable_outer.get_mut(loc.index()) {
+            *flag = true;
+        }
+    }
+    let in_loop = elab.control.iter().any(|c| c.is_loop);
+    let mut outer_to_frag = vec![LocalIdx::NONE; elab.locals.slots.len()];
     for (outer_idx, slot) in elab.locals.slots.iter().enumerate() {
+        if !reachable_outer[outer_idx] {
+            continue;
+        }
         let shadowed = slot
             .name
             .get()
@@ -178,7 +200,7 @@ pub fn elaborate_code_quote(
             slot.name,
         ));
         debug_assert_eq!(body_idx, tbl_idx);
-        let in_loop = elab.control.iter().any(|c| c.is_loop);
+        outer_to_frag[outer_idx] = tbl_idx;
         let outer_extra = elab.locals.extra(LocalIdx(outer_idx as u32)).cloned();
         let has_ct_or_code = !in_loop
             && outer_extra
@@ -192,9 +214,7 @@ pub fn elaborate_code_quote(
             *frag_locals.extra_mut(tbl_idx) = ex;
         }
         if outer_idx < bridge_runtime_local_limit
-            && elab
-                .locals
-                .is_local_in_active_scope(LocalIdx(outer_idx as u32))
+            && active_scope_outer[outer_idx]
             && !has_ct_or_code
             && slot.ty.core != TermId::ANY_TYPE
             && slot.ty.core != TermId::TYPE
@@ -208,9 +228,23 @@ pub fn elaborate_code_quote(
         }
     }
     if subs.is_empty() && code_ctx_pairs.is_empty() {
-        frag_locals.name_scopes = elab.locals.name_scopes.clone();
+        frag_locals.name_scopes.clear();
+        for &(sym, loc, depth) in &elab.locals.name_scopes {
+            if let Some(&mapped) = outer_to_frag.get(loc.index())
+                && mapped.is_some()
+            {
+                frag_locals.name_scopes.push((sym, mapped, depth));
+            }
+        }
         frag_locals.scope_depth = elab.locals.scope_depth;
-        frag_locals.hir_to_local = elab.locals.hir_to_local.clone();
+        frag_locals.hir_to_local.clear();
+        for (&hir_id, &loc) in &elab.locals.hir_to_local {
+            if let Some(&mapped) = outer_to_frag.get(loc.index())
+                && mapped.is_some()
+            {
+                frag_locals.hir_to_local.insert(hir_id, mapped);
+            }
+        }
     }
 
     // Swap `elab.body`, `elab.locals`, `elab.expr_code_handles`, `elab.control`,
@@ -331,12 +365,9 @@ pub fn elaborate_code_quote(
     let code_handle = elab.code_store.insert_expr(Arc::new(fragment.clone()));
     let frag_idx = elab.body.push_quote_fragment(fragment);
 
-    let code_ty_core = elab.pool().intern_code_expr(
-        elab.tid(),
-        &code_ctx_pairs,
-        result_ty.core,
-        frag_is_unsafe,
-    );
+    let code_ty_core =
+        elab.pool()
+            .intern_code_expr(elab.tid(), &code_ctx_pairs, result_ty.core, frag_is_unsafe);
     let code_ty = TypeRef::from_closed(code_ty_core);
     let expr_id = elab
         .body
