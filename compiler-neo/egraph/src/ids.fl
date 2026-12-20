@@ -1,11 +1,11 @@
 {-
-    `luna_egraph.ids` — `discrete_tag` 零开销 Niche 句柄家族。
+    `luna_egraph.ids` — `discrete_tag` 紧凑密集句柄家族（作者规范三路模式变体）。
 
     核心不变量（`flurry-dod-programming` §1）：
-    - `Type.size_of(?AeNodeId) == 4usize`
-    - `Type.size_of(?EClassId) == 4usize`
-    - `Type.size_of(?ENodeId) == 4usize`
-    - `Type.size_of(?SlotId) == 2usize`（16-bit 句柄，高 1 位作 `?SlotId` niche）
+    - `Type.size_of(AeNodeId) == 4usize`（`invalid: 0xFFFF_FFFF, at: 0..0xFFFF_FFFF`）
+    - `Type.size_of(EClassId) == 4usize`（`invalid: 0xFFFF_FFFF, at: 0..0xFFFF_FFFF`）
+    - `Type.size_of(ENodeId) == 4usize`（`invalid: 0xFFFF_FFFF, at: 0..0xFFFF_FFFF`）
+    - `Type.size_of(SlotId) == 2usize`（`invalid: 0xFFFF, at: 0..0xFFFF`，直接替代 SoA 中的 `?SlotId`！）
 -}
 use builtin.fmt.{ByteWriter, Debug}
 use std.hash.{Hash, Hasher}
@@ -16,7 +16,8 @@ use std.sync.{Send, Sync}
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum AeNodeId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 impl Clone for AeNodeId {
@@ -57,12 +58,23 @@ unsafe impl Send for AeNodeId {}
 unsafe impl Sync for AeNodeId {}
 
 impl AeNodeId {
-    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
 
     pub pure fn from_index(i: usize) -> ?Self {
-        return null while i >= 0x8000_0000usize;
-        Self.try_from(i.as(u32))
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
     }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
+
+    pub pure fn is_invalid(self) -> bool = self matches .invalid;
+
+    pub pure fn to_opt(self) -> ?Self = if self matches .invalid { null } else { self }
+
+    pub pure fn from_opt(opt: ?Self) -> Self = if opt is id? do { id } else { Self.invalid }
 
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
@@ -73,7 +85,8 @@ impl AeNodeId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum EClassId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 impl Clone for EClassId {
@@ -114,12 +127,23 @@ unsafe impl Send for EClassId {}
 unsafe impl Sync for EClassId {}
 
 impl EClassId {
-    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
 
     pub pure fn from_index(i: usize) -> ?Self {
-        return null while i >= 0x8000_0000usize;
-        Self.try_from(i.as(u32))
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
     }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
+
+    pub pure fn is_invalid(self) -> bool = self matches .invalid;
+
+    pub pure fn to_opt(self) -> ?Self = if self matches .invalid { null } else { self }
+
+    pub pure fn from_opt(opt: ?Self) -> Self = if opt is id? do { id } else { Self.invalid }
 
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
@@ -130,7 +154,8 @@ impl EClassId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum ENodeId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 impl Clone for ENodeId {
@@ -171,12 +196,23 @@ unsafe impl Send for ENodeId {}
 unsafe impl Sync for ENodeId {}
 
 impl ENodeId {
-    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
 
     pub pure fn from_index(i: usize) -> ?Self {
-        return null while i >= 0x8000_0000usize;
-        Self.try_from(i.as(u32))
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
     }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
+
+    pub pure fn is_invalid(self) -> bool = self matches .invalid;
+
+    pub pure fn to_opt(self) -> ?Self = if self matches .invalid { null } else { self }
+
+    pub pure fn from_opt(opt: ?Self) -> Self = if opt is id? do { id } else { Self.invalid }
 
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
@@ -187,7 +223,8 @@ impl ENodeId {
 ^attrs.layout.width(16)
 ^attrs.layout.discrete_tag
 pub enum SlotId {
-    at: 0b0 (index: BitVec<15>),
+    invalid: 0xFFFF,
+    at: 0..0xFFFF,
 }
 
 impl Clone for SlotId {
@@ -228,12 +265,23 @@ unsafe impl Send for SlotId {}
 unsafe impl Sync for SlotId {}
 
 impl SlotId {
-    pub pure fn new(raw: u16) -> ?Self = Self.try_from(raw);
+    pub pure fn new(raw: u16) -> ?Self {
+        return null while raw == 0xFFFFu16;
+        Self.at(raw)
+    }
 
     pub pure fn from_index(i: usize) -> ?Self {
-        return null while i >= 0x8000usize;
-        Self.try_from(i.as(u16))
+        return null while i >= 0xFFFFusize;
+        Self.at(i.as(u16))
     }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
+
+    pub pure fn is_invalid(self) -> bool = self matches .invalid;
+
+    pub pure fn to_opt(self) -> ?Self = if self matches .invalid { null } else { self }
+
+    pub pure fn from_opt(opt: ?Self) -> Self = if opt is id? do { id } else { Self.invalid }
 
     pub pure fn raw_u16(self) -> u16 = self'bitvec.as(u16);
 

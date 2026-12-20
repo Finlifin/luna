@@ -415,12 +415,13 @@ use soa_kit.{SoaRecord, SoaVec}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
--- 4B 零开销 Niche 句柄（Type.size_of(?SplNodeId) == 4usize）
+-- 4B 密集句柄（内建 .invalid = 0xFFFF_FFFF 哨兵，Type.size_of(SplNodeId) == 4usize）
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum SplNodeId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 ^attrs.layout.base_type(u8)

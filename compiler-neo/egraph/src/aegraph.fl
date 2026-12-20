@@ -567,6 +567,304 @@ where
         cur
     }
 
+    fn try_append_pure_opt(*self, sub: AeSubOp, ty: TypeId, lhs: AeNodeId, rhs: ?AeNodeId) -> ?AeNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and system(),
+    {
+        self.try_append_raw(.int_binary, sub, ty, lhs, rhs, 0u64, null) match {
+            id! => id,
+            error _ => null,
+        }
+    }
+
+    fn try_add_const_opt(*self, ty: TypeId, val: u64) -> ?AeNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and system(),
+    {
+        self.try_add_const(ty, val) match {
+            id! => id,
+            error _ => null,
+        }
+    }
+
+    -- 规则 A: 精确位宽常量折叠（wrapping 语义 + 按 ty 位宽掩码截断，仅无符号折叠 udiv/urem）
+    fn try_fold_const_binary(*self, sub: AeSubOp, ty: TypeId, c_lhs: ?u64, c_rhs: ?u64) -> ?AeNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and system(),
+    {
+        let raw_a? = c_lhs else { return null; }
+        let raw_b? = c_rhs else { return null; }
+        let ty_mask? = type_all_ones_mask(ty) else { return null; }
+        let bw = bit_width_of_ty(ty).unwrap();
+        let a = bit_and(raw_a, ty_mask);
+        let b = bit_and(raw_b, ty_mask);
+        let folded: ?u64 = sub match {
+            .int_add => bit_and(a.wrapping_add(b), ty_mask),
+            .int_sub => bit_and(a.wrapping_sub(b), ty_mask),
+            .int_mul => bit_and(a.wrapping_mul(b), ty_mask),
+            .bit_and => bit_and(a, b),
+            .bit_or => bit_or(a, b),
+            .bit_xor => bit_xor(a, b),
+            .bit_shl => if b < bw.as(u64) { bit_and(a.wrapping_shl(b.as(u32)), ty_mask) } else { null },
+            .bit_shr => if b < bw.as(u64) { a.wrapping_shr(b.as(u32)) } else { null },
+            .int_udiv => if b != 0u64 { a / b } else { null },
+            .int_urem => if b != 0u64 { a % b } else { null },
+            _ => null,
+        }
+        let fv? = folded else { return null; }
+        self.try_add_const_opt(ty, fv)
+    }
+
+    fn try_rewrite_mul_const(*self, ty: TypeId, x: AeNodeId, c_val: u64) -> ?AeNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and system(),
+    {
+        if pow2_shift_u64(c_val) is sh_amt? do {
+            let sh_c? = self.try_add_const_opt(ty, sh_amt.as(u64)) else { return null; }
+            return self.try_append_pure_opt(.bit_shl, ty, x, sh_c);
+        }
+        let (sh_k, is_add)? = small_const_mul_decomp(c_val) else { return null; }
+        let bw? = bit_width_of_ty(ty) else { return null; }
+        return null while sh_k >= bw;
+        let sh_c? = self.try_add_const_opt(ty, sh_k.as(u64)) else { return null; }
+        let sh? = self.try_append_pure_opt(.bit_shl, ty, x, sh_c) else { return null; }
+        let comb_op = if is_add { AeSubOp.int_add } else { AeSubOp.int_sub }
+        self.try_append_pure_opt(comb_op, ty, sh, x)
+    }
+
+    fn try_rewrite_mul(
+        *self,
+        ty: TypeId,
+        lhs: AeNodeId,
+        rhs: AeNodeId,
+        c_lhs: ?u64,
+        c_rhs: ?u64,
+    ) -> ?AeNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and system(),
+    {
+        when {
+            c_rhs == 0u64 or c_lhs == 0u64 => return self.try_add_const_opt(ty, 0u64),
+            c_rhs == 1u64 => return lhs,
+            c_lhs == 1u64 => return rhs,
+            else => {},
+        }
+        if c_rhs is rv? do {
+            return self.try_rewrite_mul_const(ty, lhs, rv);
+        }
+        if c_lhs is lv? do {
+            return self.try_rewrite_mul_const(ty, rhs, lv);
+        }
+        null
+    }
+
+    fn try_rewrite_udiv_urem(*self, sub: AeSubOp, ty: TypeId, lhs: AeNodeId, c_rhs: ?u64) -> ?AeNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and system(),
+    {
+        let is_udiv = sub.code() == AeSubOp.int_udiv.code();
+        if c_rhs == 1u64 {
+            return if is_udiv { lhs } else { self.try_add_const_opt(ty, 0u64) }
+        }
+        let rv? = c_rhs else { return null; }
+        let sh_amt? = pow2_shift_u64(rv) else { return null; }
+        let bw? = bit_width_of_ty(ty) else { return null; }
+        return null while sh_amt >= bw;
+        if is_udiv {
+            let sh_c? = self.try_add_const_opt(ty, sh_amt.as(u64)) else { return null; }
+            return self.try_append_pure_opt(.bit_shr, ty, lhs, sh_c);
+        }
+        let mask_c? = self.try_add_const_opt(ty, rv - 1u64) else { return null; }
+        self.try_append_pure_opt(.bit_and, ty, lhs, mask_c)
+    }
+
+    -- DR-0017 守卫：对称匹配 BMI1 blsr (`x & (x - 1)`) 与 andn (`x & ~y`, `x & (y ^ all_ones)`)
+    fn try_rewrite_bmi1_and_pair(
+        *self,
+        ty: TypeId,
+        other: AeNodeId,
+        cand_row: AeNodeHotRow,
+        all_ones: ?u64,
+    ) -> ?AeNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and system(),
+    {
+        let cl? = cand_row.lhs else { return null; }
+        if cand_row.sub_op.code() == AeSubOp.bit_not.code() {
+            return self.try_append_pure_opt(.bit_andn, ty, cl, other);
+        }
+        let cr? = cand_row.rhs else { return null; }
+        if cand_row.sub_op.code() == AeSubOp.int_sub.code() {
+            return null while cl.raw_u32() != other.raw_u32() or self.const_val_of(cr) != 1u64;
+            return self.try_append_pure_opt(.bit_blsr, ty, other, null);
+        }
+        if cand_row.sub_op.code() == AeSubOp.bit_xor.code() {
+            let xm? = self.const_val_of(cr) else { return null; }
+            return null while all_ones != xm;
+            return self.try_append_pure_opt(.bit_andn, ty, cl, other);
+        }
+        null
+    }
+
+    -- 嵌套掩码融合 `((x & c1) & c2) => x & (c1 & c2)` 与 DR-0017 守卫 BMI1 `bextr`
+    fn try_rewrite_nested_and_or_bextr(
+        *self,
+        ty: TypeId,
+        l_rep: AeNodeId,
+        lr: AeNodeHotRow,
+        mask_c: u64,
+    ) -> ?AeNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and system(),
+    {
+        let inner_x? = lr.lhs else { return null; }
+        let inner_r? = lr.rhs else { return null; }
+        if lr.sub_op.code() == AeSubOp.bit_and.code() {
+            let c1? = self.const_val_of(inner_r) else { return null; }
+            let combined = bit_and(c1, mask_c);
+            return l_rep while combined == c1;
+            let cm? = self.try_add_const_opt(ty, combined) else { return null; }
+            return self.try_append_pure_opt(.bit_and, ty, inner_x, cm);
+        }
+        return null while not self.active_features.*.bmi1 or lr.sub_op.code() != AeSubOp.bit_shr.code();
+        let bit_len? = cont_low_mask_len(mask_c) else { return null; }
+        let start_b? = self.const_val_of(inner_r) else { return null; }
+        let bw? = bit_width_of_ty(ty) else { return null; }
+        return null while start_b >= bw.as(u64);
+        let ctrl = bit_or(start_b, bit_len.as(u64).wrapping_shl(8u32));
+        let ctrl_c? = self.try_add_const_opt(ty, ctrl) else { return null; }
+        self.try_append_pure_opt(.bit_bextr, ty, inner_x, ctrl_c)
+    }
+
+    fn try_rewrite_bit_and(
+        *self,
+        ty: TypeId,
+        lhs: AeNodeId,
+        rhs: AeNodeId,
+        c_lhs: ?u64,
+        c_rhs: ?u64,
+    ) -> ?AeNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and system(),
+    {
+        let all_ones = type_all_ones_mask(ty);
+        let rhs_all_ones = if c_rhs is rv? do { all_ones == rv } else { false }
+        let lhs_all_ones = if c_lhs is lv? do { all_ones == lv } else { false }
+        when {
+            c_rhs == 0u64 or c_lhs == 0u64 => return self.try_add_const_opt(ty, 0u64),
+            rhs_all_ones => return lhs,
+            lhs_all_ones => return rhs,
+            lhs.raw_u32() == rhs.raw_u32() => return lhs,
+            else => {},
+        }
+        let l_rep = self.best_of(lhs).unwrap_or(lhs);
+        let r_rep = self.best_of(rhs).unwrap_or(rhs);
+        let l_row = self.row(l_rep);
+        let r_row = self.row(r_rep);
+        if self.active_features.*.bmi1 {
+            if r_row is rr? do {
+                if self.try_rewrite_bmi1_and_pair(ty, l_rep, rr, all_ones) is hit? do {
+                    return hit;
+                }
+            }
+            if l_row is lr? do {
+                if self.try_rewrite_bmi1_and_pair(ty, r_rep, lr, all_ones) is hit? do {
+                    return hit;
+                }
+            }
+        }
+        let mask_c? = c_rhs else { return null; }
+        let lr? = l_row else { return null; }
+        self.try_rewrite_nested_and_or_bextr(ty, l_rep, lr, mask_c)
+    }
+
+    -- 精确位宽循环左移融合: `(x << k) | (x >> (W - k)) => bit_rotl(x, k)`
+    fn try_rewrite_bit_or(
+        *self,
+        ty: TypeId,
+        lhs: AeNodeId,
+        rhs: AeNodeId,
+        c_lhs: ?u64,
+        c_rhs: ?u64,
+    ) -> ?AeNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and system(),
+    {
+        when {
+            c_rhs == 0u64 => return lhs,
+            c_lhs == 0u64 => return rhs,
+            lhs.raw_u32() == rhs.raw_u32() => return lhs,
+            else => {},
+        }
+        let bw? = bit_width_of_ty(ty) else { return null; }
+        let w64 = bw.as(u64);
+        let l_rep = self.best_of(lhs).unwrap_or(lhs);
+        let r_rep = self.best_of(rhs).unwrap_or(rhs);
+        let lr? = self.row(l_rep) else { return null; }
+        let rr? = self.row(r_rep) else { return null; }
+        return null while lr.sub_op.code() != AeSubOp.bit_shl.code()
+            or rr.sub_op.code() != AeSubOp.bit_shr.code();
+        let lx? = lr.lhs else { return null; }
+        let rx? = rr.lhs else { return null; }
+        return null while lx.raw_u32() != rx.raw_u32();
+        let lk? = lr.rhs else { return null; }
+        let rk? = rr.rhs else { return null; }
+        let kv? = self.const_val_of(lk) else { return null; }
+        let rv? = self.const_val_of(rk) else { return null; }
+        return null while kv == 0u64 or kv >= w64 or kv + rv != w64;
+        self.try_append_pure_opt(.bit_rotl, ty, lx, lk)
+    }
+
     -- 单遍添加二元节点 + 立即应用定向急切代数/位向量规则，经无环 Union 链挂接等价最优解
     pub fn try_add_binary(
         *self,
@@ -592,572 +890,43 @@ where
         let base_id = self.try_append_raw(op, sub, ty, lhs, rhs, 0u64, null)!;
         var cur = base_id;
 
-        -- 2. 尝试定向规则（单节点受 MAX_REWRITES_PER_NODE 限制，超节点预算时优雅保留 base_id）
+        -- 2. 尝试定向规则（超节点预算时优雅保留 base_id）
         let c_lhs = self.const_val_of(lhs);
         let c_rhs = self.const_val_of(rhs);
-
-        -- 规则 A: 精确位宽常量折叠（wrapping 语义 + 按 ty 位宽掩码截断，仅无符号折叠 udiv/urem）
-        if c_lhs is raw_a? do {
-            if c_rhs is raw_b? do {
-                if type_all_ones_mask(ty) is ty_mask? do {
-                    let bw = bit_width_of_ty(ty).unwrap();
-                    let a = bit_and(raw_a, ty_mask);
-                    let b = bit_and(raw_b, ty_mask);
-                    let folded: ?u64 = sub match {
-                        .int_add => bit_and(a.wrapping_add(b), ty_mask),
-                        .int_sub => bit_and(a.wrapping_sub(b), ty_mask),
-                        .int_mul => bit_and(a.wrapping_mul(b), ty_mask),
-                        .bit_and => bit_and(a, b),
-                        .bit_or => bit_or(a, b),
-                        .bit_xor => bit_xor(a, b),
-                        .bit_shl =>
-                            if b < bw.as(u64) { bit_and(a.wrapping_shl(b.as(u32)), ty_mask) } else { null },
-                        .bit_shr => if b < bw.as(u64) { a.wrapping_shr(b.as(u32)) } else { null },
-                        .int_udiv => if b != 0u64 { a / b } else { null },
-                        .int_urem => if b != 0u64 { a % b } else { null },
-                        _ => null,
-                    }
-                    if folded is fv? do {
-                        if self.try_add_const(ty, fv) is cnode! do {
-                            if
-                                self
-                                    .try_append_raw(
-                                        .seq_node,
-                                        .union_node,
-                                        ty,
-                                        cur,
-                                        cnode,
-                                        0u64,
-                                        cur,
-                                    ) is unode! do
-                            {
-                                cur = unode;
-                                self.rewrites_applied.* += 1u32;
-                                return cur;
-                            }
-                        }
-                    }
-                }
+        if self.try_fold_const_binary(sub, ty, c_lhs, c_rhs) is cnode? do {
+            if self.try_append_raw(.seq_node, .union_node, ty, cur, cnode, 0u64, cur) is unode! do {
+                self.rewrites_applied.* += 1u32;
+                return unode;
             }
         }
 
-        -- 规则 B: 吸收元与恒等元化简（x + 0 => x, x * 1 => x, x * 0 => 0, x ^ x => 0, x & x => x, x * 2 => x << 1）
-        var simplified: ?AeNodeId = null;
-        sub match {
-            .int_add => {
-                if c_rhs == 0u64 {
-                    simplified = lhs;
-                } else if c_lhs == 0u64 {
-                    simplified = rhs;
-                }
-            },
-            .int_sub => {
-                if c_rhs == 0u64 {
-                    simplified = lhs;
-                } else if lhs.raw_u32() == rhs.raw_u32() {
-                    if self.try_add_const(ty, 0u64) is z! do {
-                        simplified = z;
-                    }
-                }
-            },
-            .int_mul => {
-                if c_rhs == 0u64 or c_lhs == 0u64 {
-                    if self.try_add_const(ty, 0u64) is z! do {
-                        simplified = z;
-                    }
-                } else if c_rhs == 1u64 {
-                    simplified = lhs;
-                } else if c_lhs == 1u64 {
-                    simplified = rhs;
-                } else if c_rhs is rv? do {
-                    if pow2_shift_u64(rv) is sh_amt? do {
-                        if self.try_add_const(ty, sh_amt.as(u64)) is sh_c! do {
-                            if
-                                self
-                                    .try_append_raw(
-                                        .int_binary,
-                                        .bit_shl,
-                                        ty,
-                                        lhs,
-                                        sh_c,
-                                        0u64,
-                                        null,
-                                    ) is sh! do
-                            {
-                                simplified = sh;
-                            }
-                        }
-                    } else if small_const_mul_decomp(rv) is (sh_k, is_add)? do {
-                        if bit_width_of_ty(ty) is bw? do {
-                            if sh_k < bw {
-                                if self.try_add_const(ty, sh_k.as(u64)) is sh_c! do {
-                                    if
-                                        self
-                                            .try_append_raw(
-                                                .int_binary,
-                                                .bit_shl,
-                                                ty,
-                                                lhs,
-                                                sh_c,
-                                                0u64,
-                                                null,
-                                            ) is sh! do
-                                    {
-                                        let comb_op = if is_add { AeSubOp.int_add } else { AeSubOp.int_sub }
-                                        if
-                                            self
-                                                .try_append_raw(
-                                                    .int_binary,
-                                                    comb_op,
-                                                    ty,
-                                                    sh,
-                                                    lhs,
-                                                    0u64,
-                                                    null,
-                                                ) is comb! do
-                                        {
-                                            simplified = comb;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else if c_lhs is lv? do {
-                    if pow2_shift_u64(lv) is sh_amt? do {
-                        if self.try_add_const(ty, sh_amt.as(u64)) is sh_c! do {
-                            if
-                                self
-                                    .try_append_raw(
-                                        .int_binary,
-                                        .bit_shl,
-                                        ty,
-                                        rhs,
-                                        sh_c,
-                                        0u64,
-                                        null,
-                                    ) is sh! do
-                            {
-                                simplified = sh;
-                            }
-                        }
-                    } else if small_const_mul_decomp(lv) is (sh_k, is_add)? do {
-                        if bit_width_of_ty(ty) is bw? do {
-                            if sh_k < bw {
-                                if self.try_add_const(ty, sh_k.as(u64)) is sh_c! do {
-                                    if
-                                        self
-                                            .try_append_raw(
-                                                .int_binary,
-                                                .bit_shl,
-                                                ty,
-                                                rhs,
-                                                sh_c,
-                                                0u64,
-                                                null,
-                                            ) is sh! do
-                                    {
-                                        let comb_op = if is_add { AeSubOp.int_add } else { AeSubOp.int_sub }
-                                        if
-                                            self
-                                                .try_append_raw(
-                                                    .int_binary,
-                                                    comb_op,
-                                                    ty,
-                                                    sh,
-                                                    rhs,
-                                                    0u64,
-                                                    null,
-                                                ) is comb! do
-                                        {
-                                            simplified = comb;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            .int_udiv => {
-                if c_rhs == 1u64 {
-                    simplified = lhs;
-                } else if c_rhs is rv? do {
-                    if pow2_shift_u64(rv) is sh_amt? do {
-                        if bit_width_of_ty(ty) is bw? do {
-                            if sh_amt < bw {
-                                if self.try_add_const(ty, sh_amt.as(u64)) is sh_c! do {
-                                    if
-                                        self
-                                            .try_append_raw(
-                                                .int_binary,
-                                                .bit_shr,
-                                                ty,
-                                                lhs,
-                                                sh_c,
-                                                0u64,
-                                                null,
-                                            ) is sh! do
-                                    {
-                                        simplified = sh;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            .int_urem => {
-                if c_rhs == 1u64 {
-                    if self.try_add_const(ty, 0u64) is z! do {
-                        simplified = z;
-                    }
-                } else if c_rhs is rv? do {
-                    if pow2_shift_u64(rv) is sh_amt? do {
-                        if bit_width_of_ty(ty) is bw? do {
-                            if sh_amt < bw {
-                                if self.try_add_const(ty, rv - 1u64) is mask_c! do {
-                                    if
-                                        self
-                                            .try_append_raw(
-                                                .int_binary,
-                                                .bit_and,
-                                                ty,
-                                                lhs,
-                                                mask_c,
-                                                0u64,
-                                                null,
-                                            ) is an! do
-                                    {
-                                        simplified = an;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            .int_sdiv => {
-                if c_rhs == 1u64 {
-                    simplified = lhs;
-                }
-            },
-            .int_srem => {
-                if c_rhs == 1u64 {
-                    if self.try_add_const(ty, 0u64) is z! do {
-                        simplified = z;
-                    }
-                }
-            },
-            .bit_xor => {
-                if lhs.raw_u32() == rhs.raw_u32() {
-                    if self.try_add_const(ty, 0u64) is z! do {
-                        simplified = z;
-                    }
-                } else if c_rhs == 0u64 {
-                    simplified = lhs;
-                } else if c_lhs == 0u64 {
-                    simplified = rhs;
-                }
-            },
-            .bit_and => {
-                let all_ones = type_all_ones_mask(ty);
-                let is_rhs_all_ones = if c_rhs is rv? do { all_ones == rv } else { false }
-                let is_lhs_all_ones = if c_lhs is lv? do { all_ones == lv } else { false }
-                if c_rhs == 0u64 or c_lhs == 0u64 {
-                    if self.try_add_const(ty, 0u64) is z! do {
-                        simplified = z;
-                    }
-                } else if is_rhs_all_ones {
-                    simplified = lhs;
-                } else if is_lhs_all_ones {
-                    simplified = rhs;
-                } else if lhs.raw_u32() == rhs.raw_u32() {
-                    simplified = lhs;
-                } else {
-                    let l_rep = self.best_of(lhs).unwrap_or(lhs);
-                    let r_rep = self.best_of(rhs).unwrap_or(rhs);
-                    let l_row = self.row(l_rep);
-                    let r_row = self.row(r_rep);
-
-                    -- DR-0017: 仅当 active_features.bmi1 == true 时允许发射 BMI1 blsr / andn / bextr
-                    if self.active_features.*.bmi1 {
-                        if r_row is rr? do {
-                            if rr.sub_op.code() == AeSubOp.int_sub.code() {
-                                if rr.lhs is rl? do {
-                                    if rr.rhs is rrhs? do {
-                                        if
-                                            rl.raw_u32() == l_rep.raw_u32()
-                                                and self.const_val_of(rrhs) == 1u64
-                                        {
-                                            if
-                                                self
-                                                    .try_append_raw(
-                                                        .int_binary,
-                                                        .bit_blsr,
-                                                        ty,
-                                                        l_rep,
-                                                        null,
-                                                        0u64,
-                                                        null,
-                                                    ) is bl! do
-                                            {
-                                                simplified = bl;
-                                            }
-                                        }
-                                    }
-                                }
-                            } else if rr.sub_op.code() == AeSubOp.bit_xor.code() {
-                                -- BMI1 andn: x & (y ^ all_ones(ty)) => bit_andn(y, x)
-                                if rr.lhs is rl? do {
-                                    if rr.rhs is rrhs? do {
-                                        if self.const_val_of(rrhs) is xm? do {
-                                            if all_ones == xm {
-                                                if
-                                                    self
-                                                        .try_append_raw(
-                                                            .int_binary,
-                                                            .bit_andn,
-                                                            ty,
-                                                            rl,
-                                                            l_rep,
-                                                            0u64,
-                                                            null,
-                                                        ) is an! do
-                                                {
-                                                    simplified = an;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            } else if rr.sub_op.code() == AeSubOp.bit_not.code() {
-                                -- BMI1 andn: x & ~y => bit_andn(y, x)
-                                if rr.lhs is rl? do {
-                                    if
-                                        self
-                                            .try_append_raw(
-                                                .int_binary,
-                                                .bit_andn,
-                                                ty,
-                                                rl,
-                                                l_rep,
-                                                0u64,
-                                                null,
-                                            ) is an! do
-                                    {
-                                        simplified = an;
-                                    }
-                                }
-                            }
-                        }
-                        if simplified.is_none() {
-                            if l_row is lr? do {
-                                if lr.sub_op.code() == AeSubOp.bit_not.code() {
-                                    -- BMI1 andn 对称形式: ~y & x => bit_andn(y, x)
-                                    if lr.lhs is ly? do {
-                                        if
-                                            self
-                                                .try_append_raw(
-                                                    .int_binary,
-                                                    .bit_andn,
-                                                    ty,
-                                                    ly,
-                                                    r_rep,
-                                                    0u64,
-                                                    null,
-                                                ) is an! do
-                                        {
-                                            simplified = an;
-                                        }
-                                    }
-                                } else if lr.sub_op.code() == AeSubOp.bit_xor.code() {
-                                    -- BMI1 andn 对称形式: (y ^ all_ones(ty)) & x => bit_andn(y, x)
-                                    if lr.lhs is ly? do {
-                                        if lr.rhs is lrhs? do {
-                                            if self.const_val_of(lrhs) is xm? do {
-                                                if all_ones == xm {
-                                                    if
-                                                        self
-                                                            .try_append_raw(
-                                                                .int_binary,
-                                                                .bit_andn,
-                                                                ty,
-                                                                ly,
-                                                                r_rep,
-                                                                0u64,
-                                                                null,
-                                                            ) is an! do
-                                                    {
-                                                        simplified = an;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else if lr.sub_op.code() == AeSubOp.int_sub.code() {
-                                    -- BMI1 blsr 对称形式: (x - 1) & x => bit_blsr(x)
-                                    if lr.lhs is lx? do {
-                                        if lr.rhs is lrhs? do {
-                                            if
-                                                lx.raw_u32() == r_rep.raw_u32()
-                                                    and self.const_val_of(lrhs) == 1u64
-                                            {
-                                                if
-                                                    self
-                                                        .try_append_raw(
-                                                            .int_binary,
-                                                            .bit_blsr,
-                                                            ty,
-                                                            r_rep,
-                                                            null,
-                                                            0u64,
-                                                            null,
-                                                        ) is bl! do
-                                                {
-                                                    simplified = bl;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    -- 嵌套掩码融合 ((x & c1) & c2) => x & (c1 & c2) 与 DR-0017 守卫 BMI1 bextr
-                    if simplified.is_none() {
-                        if c_rhs is mask_c? do {
-                            if l_row is lr? do {
-                                if lr.sub_op.code() == AeSubOp.bit_and.code() {
-                                    if lr.lhs is inner_x? do {
-                                        if lr.rhs is inner_m? do {
-                                            if self.const_val_of(inner_m) is c1? do {
-                                                let combined = bit_and(c1, mask_c);
-                                                if combined == c1 {
-                                                    simplified = l_rep;
-                                                } else if self.try_add_const(ty, combined) is cm! do {
-                                                    if
-                                                        self
-                                                            .try_append_raw(
-                                                                .int_binary,
-                                                                .bit_and,
-                                                                ty,
-                                                                inner_x,
-                                                                cm,
-                                                                0u64,
-                                                                null,
-                                                            ) is fused! do
-                                                    {
-                                                        simplified = fused;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else if
-                                    self.active_features.*.bmi1
-                                        and lr.sub_op.code() == AeSubOp.bit_shr.code()
-                                {
-                                    if cont_low_mask_len(mask_c) is bit_len? do {
-                                        if lr.lhs is inner_x? do {
-                                            if lr.rhs is inner_s? do {
-                                                if self.const_val_of(inner_s) is start_b? do {
-                                                    if bit_width_of_ty(ty) is bw? do {
-                                                        if start_b < bw.as(u64) {
-                                                            let ctrl =
-                                                                bit_or(
-                                                                    start_b,
-                                                                    bit_len.as(u64).wrapping_shl(8u32),
-                                                                );
-                                                            if self.try_add_const(ty, ctrl) is ctrl_c! do {
-                                                                if
-                                                                    self
-                                                                        .try_append_raw(
-                                                                            .int_binary,
-                                                                            .bit_bextr,
-                                                                            ty,
-                                                                            inner_x,
-                                                                            ctrl_c,
-                                                                            0u64,
-                                                                            null,
-                                                                        ) is bx! do
-                                                                {
-                                                                    simplified = bx;
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            .bit_or => {
-                if c_rhs == 0u64 {
-                    simplified = lhs;
-                } else if c_lhs == 0u64 {
-                    simplified = rhs;
-                } else if lhs.raw_u32() == rhs.raw_u32() {
-                    simplified = lhs;
-                } else {
-                    -- 精确位宽循环左移融合: (x << k) | (x >> (W - k)) => bit_rotl(x, k)
-                    if bit_width_of_ty(ty) is bw? do {
-                        let w64 = bw.as(u64);
-                        let l_rep = self.best_of(lhs).unwrap_or(lhs);
-                        let r_rep = self.best_of(rhs).unwrap_or(rhs);
-                        if self.row(l_rep) is lr? do {
-                            if self.row(r_rep) is rr? do {
-                                if
-                                    lr.sub_op.code() == AeSubOp.bit_shl.code()
-                                        and rr.sub_op.code() == AeSubOp.bit_shr.code()
-                                {
-                                    if lr.lhs is lx? do {
-                                        if rr.lhs is rx? do {
-                                            if lx.raw_u32() == rx.raw_u32() {
-                                                if lr.rhs is lk? do {
-                                                    if rr.rhs is rk? do {
-                                                        if self.const_val_of(lk) is kv? do {
-                                                            if self.const_val_of(rk) is rv? do {
-                                                                if
-                                                                    kv > 0u64
-                                                                        and kv < w64
-                                                                        and kv + rv == w64
-                                                                {
-                                                                    if
-                                                                        self
-                                                                            .try_append_raw(
-                                                                                .int_binary,
-                                                                                .bit_rotl,
-                                                                                ty,
-                                                                                lx,
-                                                                                lk,
-                                                                                0u64,
-                                                                                null,
-                                                                            ) is rl_node! do
-                                                                    {
-                                                                        simplified = rl_node;
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            _ => {},
+        let simplified: ?AeNodeId = sub match {
+            .int_add =>
+                when {
+                    c_rhs == 0u64 => lhs,
+                    c_lhs == 0u64 => rhs,
+                    else => null,
+                },
+            .int_sub =>
+                when {
+                    c_rhs == 0u64 => lhs,
+                    lhs.raw_u32() == rhs.raw_u32() => self.try_add_const_opt(ty, 0u64),
+                    else => null,
+                },
+            .int_mul => self.try_rewrite_mul(ty, lhs, rhs, c_lhs, c_rhs),
+            .int_udiv or .int_urem => self.try_rewrite_udiv_urem(sub, ty, lhs, c_rhs),
+            .int_sdiv => if c_rhs == 1u64 { lhs } else { null },
+            .int_srem => if c_rhs == 1u64 { self.try_add_const_opt(ty, 0u64) } else { null },
+            .bit_xor =>
+                when {
+                    lhs.raw_u32() == rhs.raw_u32() => self.try_add_const_opt(ty, 0u64),
+                    c_rhs == 0u64 => lhs,
+                    c_lhs == 0u64 => rhs,
+                    else => null,
+                },
+            .bit_and => self.try_rewrite_bit_and(ty, lhs, rhs, c_lhs, c_rhs),
+            .bit_or => self.try_rewrite_bit_or(ty, lhs, rhs, c_lhs, c_rhs),
+            _ => null,
         }
 
         if simplified is target? do {

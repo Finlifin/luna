@@ -125,9 +125,9 @@ compiler-neo/flow_ir/src/                 compiler-neo/egraph/src/
 
 ## 3. `FlowIR` 扁平 DOD SoA 架构（`luna_flow_ir`）
 
-### 3.1 `discrete_tag` 零 Niche 句柄家族（`luna_flow_ir.ids`）
+### 3.1 `discrete_tag` 紧凑密集句柄家族（`luna_flow_ir.ids`）
 
-全部句柄满足 `Type.size_of(?Id) == Type.size_of(Id)`（`?FlowNodeId` 等全部为 4 字节）：
+密集索引句柄统一采用三路模式变体哨兵形态（`invalid: 0xFFFF_FFFF, at: 0..0xFFFF_FFFF`，本体恒定 4B；`FlowValId` 用位前缀区分 `region_arg`/`node_out` 且 `?FlowValId == 4B`）：
 
 ```flurry
 use builtin.fmt.{ByteWriter, Debug}
@@ -135,20 +135,22 @@ use std.hash.{Hash, Hasher}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
--- 4B 零 Niche RVSDG 节点句柄（高 1 位保留作 ?FlowNodeId niche）
+-- 4B 密集 RVSDG 节点句柄（内建 .invalid = 0xFFFF_FFFF 哨兵，直接存 SoA 列）
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum FlowNodeId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
--- 4B 零 Niche RVSDG 区域句柄（Seq / Gamma / Theta / Lambda / Handle）
+-- 4B 密集 RVSDG 区域句柄（Seq / Gamma / Theta / Lambda / Handle）
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum FlowRegionId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 -- 4B 零 Niche 统一 SSA 值端口句柄：最高位 0b1... 留作 ?FlowValId niche，
@@ -161,29 +163,32 @@ pub enum FlowValId {
     node_out: 0b01 (index: BitVec<30>),
 }
 
--- 4B 零 Niche 细粒度线性状态/效应链句柄（0 = 根系统 I/O 链，高 1 位留作 niche）
+-- 4B 细粒度线性状态/效应链句柄（0 = 根系统 I/O 链，0xFFFF_FFFF = invalid 哨兵）
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum StateChainId {
     root_io = 0,
-    at: (1..0x8000_0000) as index,
+    invalid: 0xFFFF_FFFF,
+    at: 1..0xFFFF_FFFF,
 }
 
--- 4B 零 Niche 方言操作码句柄（[0b0 | dialect: 15 | opcode: 16]；dialect == 0 为核心 FlowIR）
+-- 4B 方言操作码句柄（高 16 位 dialect + 低 16 位 opcode；0xFFFF_FFFF = invalid 哨兵）
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum DialectOpId {
-    op: 0b0 (dialect: BitVec<15>) (opcode: BitVec<16>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
--- 4B 零 Niche Nesting Tree 节点句柄
+-- 4B 密集 Nesting Tree 节点句柄
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum NestNodeId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 impl FlowValId {
@@ -419,8 +424,8 @@ where
     pub root_region: ?FlowRegionId,
     pub epoch: u64,               -- 每次回滚或破坏性重写递增，使旧 Cursor / View 立即失效
 
-    impl use @transaction.tx;
-    impl use @display.sexpr;
+    impl use transaction.tx;
+    impl use display.sexpr;
 
     hot: SoaVec<FlowNodeHotRow, .A = A, .allocator = allocator>,
     cold: SoaVec<FlowNodeColdRow, .A = A, .allocator = allocator>,
@@ -943,13 +948,14 @@ use std.prelude.*;
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum AeNodeId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 -- 仅追加热行：等价替代通过 union_next 单向链向更老/更优节点，天然严格无环（union_next < self）
 pub struct AeNodeHotRow {
     pub op: FlowOpKind,
-    pub union_next: ?AeNodeId,            -- 非 null 时构成无环等价链（始终指向更小 ID）
+    pub union_next: AeNodeId,             -- 非 .invalid 时构成无环等价链（始终指向更小 ID）
     pub ty: TypeId,
     pub cost: u16,                        -- 局部目标代价估算，支持 O(1) 最优代表选择
     pub flags: u16,
@@ -967,39 +973,42 @@ where
     pub max_nodes: u32 = 65_536u32,       -- 严格节点预算上限，超限直接停止扩展保留基准
     nodes: SoaVec<AeNodeHotRow, .A = A, .allocator = allocator>,
     extra: Vec<u32, .A = A, .allocator = allocator>,
-    flow_to_ae: Vec<?AeNodeId, .A = A, .allocator = allocator>,
+    flow_to_ae: Vec<AeNodeId, .A = A, .allocator = allocator>,
 }
 ```
 
 ### 7.2 档位 2（`max-opt` / 规则包档）：有界 `egglog` + `Slotted E-Graphs` + `Statewalk DP`
 
-#### A. 零 Niche 句柄与 `SlottedEGraph` DOD 布局（`luna_egraph.{ids,slotted}`）
+#### A. 紧凑句柄与 `SlottedEGraph` DOD 布局（`luna_egraph.{ids,slotted}`）
 
 借鉴 PLDI '25 *Slotted E-Graphs*，将 RVSDG 区域参数、循环归纳变量与 OSDC 绑定器编码为一等槽位 `SlotId`，每个 `EClass` 仅保留规范化后的自由槽位序列（`slots: ExtraSlice`），引用处附带轻量置换映射 `SlotMap`，彻底消灭 $\alpha$-等价导致的指数级拷贝：
 
 ```flurry
--- 4B 零 Niche 等价类句柄
+-- 4B 密集等价类句柄（内建 .invalid = 0xFFFF_FFFF 哨兵）
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum EClassId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
--- 4B 零 Niche E-Node 句柄
+-- 4B 密集 E-Node 句柄（内建 .invalid = 0xFFFF_FFFF 哨兵）
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum ENodeId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
--- 2B 零 Niche 槽位句柄（高 1 位保留作 ?SlotId niche，单 E-Class 最多 32,767 自由槽）
+-- 2B 密集槽位句柄（内建 .invalid = 0xFFFF 哨兵，单 E-Class 最多 65,535 自由槽，直接存 SoA 列）
 ^attrs.layout.base_type(u16)
 ^attrs.layout.width(16)
 ^attrs.layout.discrete_tag
 pub enum SlotId {
-    at: 0b0 (index: BitVec<15>),
+    invalid: 0xFFFF,
+    at: 0..0xFFFF,
 }
 
 -- 带槽位置换引用的子操作数条目（8B 紧凑值）
@@ -1422,7 +1431,7 @@ pub fn scan_json_string_hot(input: Slice<u8>, start: usize) -> usize {
    - `timeout 600 ./target/release/luna test compiler-neo/flow_ir --sysroot library -j 4`
    - `timeout 600 ./target/release/luna test compiler-neo/egraph --sysroot library -j 4`
 2. **必须覆盖的核心测试类别**：
-   - **Niche 与布局断言**：全部 10 个句柄（9 个 4B：`FlowNodeId`、`FlowRegionId`、`FlowValId`、`StateChainId`、`DialectOpId`、`NestNodeId`、`AeNodeId`、`EClassId`、`ENodeId`；1 个 2B：`SlotId`）均验证 `Type.size_of(?Id) == Type.size_of(Id)`。
+   - **紧凑句柄与哨兵布局断言**：全部 10 个句柄（9 个 4B：`FlowNodeId`、`FlowRegionId`、`FlowValId`、`StateChainId`、`DialectOpId`、`NestNodeId`、`AeNodeId`、`EClassId`、`ENodeId`；1 个 2B：`SlotId`）均验证 `Type.size_of(Id) == 4/2`、`.invalid` 哨兵拒绝，且位前缀句柄验证 `Type.size_of(?FlowValId) == 4usize`。
    - **84-op 全覆盖降级测试**：每个 `RawIirOp`（`0..=83`）至少 1 个最小 fixture 验证 `IirUnit -> FlowIR` 降级、结构合法性校验与 `FlowDisplay` S-expression 往返解析稳定（含引号/反斜杠/控制字符转义）。
    - **HO-DOSL 状态拆分测试**：验证 `separated(a, b)` 双指针读写生成 2 条独立 `StateChainId`，`ReadOnly` 指针不串行化状态边，`volatile` 指针强制进 `volatile_mmio` 链且保留 P0；`osdc_drop_node` 锚定在 `unwind_drop_state` 链且不导致非 `Drop` 局部量逃逸。
    - **事务回滚与 `Linear` 拒绝测试**：`FlowTx.rollback` 精确恢复多列长度、懒列 `envs` 与原地 `undo_log` 并递增 `epoch`；遗漏 `commit`/`rollback` 的 fixture 必须被编译器线性检查拒绝；自定义受限 `Allocator` 注入 OOM 零列长错位。

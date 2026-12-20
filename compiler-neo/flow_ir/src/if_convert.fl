@@ -14,7 +14,7 @@ use graph.{FlowGraph, FlowNodeHotRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use lower_iir.verify_flow_graph;
 use luna_base.{ExtraSlice, deliver_domain_alloc}
-use ops.{FlowNodeFlags, FlowOpKind, OverflowMode, purity_rank}
+use ops.{FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, purity_rank}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 use std.sync.{Send, Sync}
@@ -110,8 +110,10 @@ where
             let pkt? = graph.decode_packet(nid) else { return false; }
             let sub? = graph.packet_aux(pkt, 0usize) else { return false; }
 
-            -- 9=sdiv, 10=udiv, 11=srem, 12=urem 可触发硬件 #DE (SIGFPE)；23=simd_byte_lut 会发射 vmovdqu 读内存
-            return false while sub == 9u32 or sub == 10u32 or sub == 11u32 or sub == 12u32 or sub == 23u32;
+            -- 除余（sdiv/udiv/srem/urem）可触发硬件 #DE；simd_byte_lut 会发射 vmovdqu 读内存
+            if FlowIntBinOp.from_code(sub) is bin_op? do {
+                return false while bin_op.may_trap();
+            }
             if pkt.aux.len_usize() >= 2usize {
                 if graph.packet_aux(pkt, 1usize) == OverflowMode.checked_trap.code() {
                     return false;

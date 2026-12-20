@@ -20,7 +20,7 @@ use lospre.LospreConfig;
 use lower_iir.verify_flow_graph;
 use luna_base.deliver_domain_alloc;
 use nesting.{NestingTree, try_build_nesting_tree}
-use ops.{FlowOpKind, RegionKind, StateChainKind, purity_rank}
+use ops.{FlowIntBinOp, FlowOpKind, RegionKind, StateChainKind, purity_rank}
 use spl_liveness.try_analyze_flow_liveness;
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
@@ -214,8 +214,10 @@ where
             }
             if matched_here and hot.op.code() == FlowOpKind.int_binary.code() {
                 if graph.packet_aux(pkt, 0usize) is aux0? do {
-                    if aux0 == 27u32 or aux0 == 28u32 {
-                        used_by_mulhi64 = true;
+                    if FlowIntBinOp.from_code(aux0) is bin_op? do {
+                        if bin_op.is_mulhi64() {
+                            used_by_mulhi64 = true;
+                        }
                     }
                 }
             }

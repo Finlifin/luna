@@ -115,16 +115,20 @@ fn check_balanced_lisp(text: str) {
 }
 
 test zero_niche_handles_and_2b_slot_id {
-    std.panic.assert_eq(Type.size_of(?AeNodeId), 4usize);
-    std.panic.assert_eq(Type.size_of(?EClassId), 4usize);
-    std.panic.assert_eq(Type.size_of(?ENodeId), 4usize);
-    std.panic.assert_eq(Type.size_of(?SlotId), 2usize);
+    std.panic.assert_eq(Type.size_of(AeNodeId), 4usize);
+    std.panic.assert_eq(Type.size_of(EClassId), 4usize);
+    std.panic.assert_eq(Type.size_of(ENodeId), 4usize);
+    std.panic.assert_eq(Type.size_of(SlotId), 2usize);
 
-    std.panic.assert(AeNodeId.new(0x8000_0000u32).is_none());
+    std.panic.assert(AeNodeId.invalid.is_invalid());
+    std.panic.assert(AeNodeId.new(0xFFFF_FFFFu32).is_none());
     std.panic.assert(EClassId.new(0xFFFF_FFFFu32).is_none());
-    std.panic.assert(ENodeId.new(0x8000_0000u32).is_none());
-    std.panic.assert(SlotId.new(0x8000u16).is_none());
+    std.panic.assert(ENodeId.new(0xFFFF_FFFFu32).is_none());
+    std.panic.assert(SlotId.invalid.is_invalid());
+    std.panic.assert(SlotId.new(0xFFFFu16).is_none());
+    std.panic.assert_eq(SlotId.at(42u16).index(), 42usize);
     std.panic.assert_eq(SlotId.new(42u16).unwrap().index(), 42usize);
+    std.panic.assert_eq(SlotId.at(0x8000u16).index(), 0x8000usize);
 }
 
 test aegraph_algebraic_rewrites_gvn_budget_and_elaborator {

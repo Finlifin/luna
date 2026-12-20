@@ -1,0 +1,135 @@
+{-
+    `luna_flow_ir.verify` — `FlowGraph` 结构完整性与不变量校验器。
+
+    核心职责：
+    - 校验根区域、节点/区域归属关系与 Packet 头部编码边界；
+    - 校验 `FlowOpKind.region_out` (`43u8`) 规范不变量（纯 Packet、0 状态链、`val_in.len == 1`、`aux[0] >= 1`、指向存活结构节点）；
+    - 校验 `gamma_switch` 与 `simd_op` 规范编码边界。
+-}
+use errors.FlowErr;
+use graph.FlowGraph;
+use ids.{FlowNodeId, FlowRegionId}
+use ops.{FlowOpKind, SimdMemMode, SimdSubOp}
+use std.mem.Allocator;
+use std.prelude.*;
+
+pub fn verify_flow_graph(graph: *FlowGraph<.A = A, .allocator = alloc>) -> !FlowErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let root? = graph.root_region.* else { return error FlowErr.InvalidRegionId; }
+    return error FlowErr.InvalidRegionId while root.index() >= graph.region_count();
+    return error FlowErr.InvalidStateChain while graph.state_chain_count() == 0usize;
+
+    -- 1. 验证每个区域父链无环且不越界
+    for r in 0usize..graph.region_count() {
+        let rid = FlowRegionId.from_index(r).ok_or(FlowErr.InvalidRegionId)!;
+        let row? = graph.region_row(rid) else { return error FlowErr.InvalidRegionId; }
+        var cur = row.parent;
+        var hops: usize = 0usize;
+        while cur is p? do {
+            return error FlowErr.InvalidRegionId while p.index() >= graph.region_count();
+            hops += 1usize;
+            return error FlowErr.RegionCycleDetected while hops > graph.region_count();
+            cur = graph.region_row(p).unwrap().parent;
+        }
+    }
+
+    -- 2. 验证每个存活节点的区域归属、Packet 结构与状态链引用
+    for i in 0usize..graph.node_count() {
+        let nid = FlowNodeId.from_index(i).ok_or(FlowErr.InvalidNodeId)!;
+        let hot? = graph.hot_row(nid) else { return error FlowErr.InvalidNodeId; }
+        continue while hot.flags.is_dead;
+        return error FlowErr.RegionNotClosed while hot.region.index() >= graph.region_count();
+        if hot.flags.is_packet {
+            let pkt? = graph.decode_packet(nid) else { return error FlowErr.MalformedPacket; }
+            for j in 0usize..pkt.state_in.len_usize() {
+                let _s? = graph.packet_state_in(pkt, j) else { return error FlowErr.InvalidStateChain; }
+            }
+            for j in 0usize..pkt.state_out.len_usize() {
+                let _s? = graph.packet_state_out(pkt, j) else { return error FlowErr.InvalidStateChain; }
+            }
+
+            -- 3. #212 §1 规范 `gamma_switch` 头校验：[num_cases, default_rid_or_0, tag_0, arm_rid_0, ...]
+            if hot.op.code() == FlowOpKind.gamma_switch.code() {
+                return error FlowErr.MalformedPacket while pkt.val_in.len_usize() < 1usize;
+                return error FlowErr.MalformedPacket while pkt.aux.len_usize() < 2usize;
+                let num_cases = graph.packet_aux(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
+                let default_raw = graph.packet_aux(pkt, 1usize).ok_or(FlowErr.MalformedPacket)!;
+                let expected_len = 2usize + 2usize * num_cases.as(usize);
+                return error FlowErr.MalformedPacket while pkt.aux.len_usize() != expected_len;
+                if default_raw != 0u32 {
+                    let drid? = FlowRegionId.new(default_raw) else { return error FlowErr.InvalidRegionId; }
+                    let drow? = graph.region_row(drid) else { return error FlowErr.InvalidRegionId; }
+                    return error FlowErr.MalformedPacket while not (drow.kind matches .gamma);
+                    if drow.owner_node is own? do {
+                        return error FlowErr.MalformedPacket while own.raw_u32() != nid.raw_u32();
+                    }
+                }
+                for ci in 0usize..num_cases.as(usize) {
+                    let tag_i = graph.packet_aux(pkt, 2usize + 2usize * ci).ok_or(FlowErr.MalformedPacket)!;
+                    let arm_raw =
+                        graph.packet_aux(pkt, 3usize + 2usize * ci).ok_or(FlowErr.MalformedPacket)!;
+                    for cj in 0usize..ci {
+                        let tag_j =
+                            graph.packet_aux(pkt, 2usize + 2usize * cj).ok_or(FlowErr.MalformedPacket)!;
+                        return error FlowErr.MalformedPacket while tag_i == tag_j;
+                    }
+                    return error FlowErr.InvalidRegionId while arm_raw == 0u32;
+                    let arid? = FlowRegionId.new(arm_raw) else { return error FlowErr.InvalidRegionId; }
+                    let arow? = graph.region_row(arid) else { return error FlowErr.InvalidRegionId; }
+                    return error FlowErr.MalformedPacket while not (arow.kind matches .gamma);
+                    if arow.owner_node is own? do {
+                        return error FlowErr.MalformedPacket while own.raw_u32() != nid.raw_u32();
+                    }
+                }
+            }
+
+            -- 4. #212 §2 规范 `simd_op`（纯节点）与 `simd_mem`（有状态节点）契约校验
+            if hot.op.code() == FlowOpKind.simd_op.code() {
+                return error FlowErr.MalformedPacket while hot.flags.has_state_edge;
+                return error FlowErr.MalformedPacket while pkt.state_in.len_usize() != 0usize;
+                return error FlowErr.MalformedPacket while pkt.state_out.len_usize() != 0usize;
+                return error FlowErr.MalformedPacket while pkt.aux.len_usize() < 4usize;
+                let sub_raw = graph.packet_aux(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
+                let _sub? = SimdSubOp.decode(sub_raw) else { return error FlowErr.MalformedPacket; }
+            }
+            if hot.op.code() == FlowOpKind.simd_mem.code() {
+                return error FlowErr.MalformedPacket while pkt.aux.len_usize() < 3usize;
+                let mode_raw = graph.packet_aux(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
+                let _mode? = SimdMemMode.decode(mode_raw) else { return error FlowErr.MalformedPacket; }
+                let width_bytes = graph.packet_aux(pkt, 1usize).ok_or(FlowErr.MalformedPacket)!;
+                return error FlowErr.MalformedPacket while width_bytes != 16u32 and width_bytes != 32u32;
+            }
+
+            -- 5. #300 Wave-4 规范 `region_out` (43u8) 多输出投影契约校验：纯、0 状态链、`val_in=[owner]`, `aux=[out_idx>=1]`
+            if hot.op.code() == FlowOpKind.region_out.code() {
+                return error FlowErr.MalformedPacket while hot.flags.has_state_edge;
+                return error FlowErr.MalformedPacket while pkt.state_in.len_usize() != 0usize;
+                return error FlowErr.MalformedPacket while pkt.state_out.len_usize() != 0usize;
+                return error FlowErr.MalformedPacket while pkt.val_in.len_usize() != 1usize;
+                return error FlowErr.MalformedPacket while pkt.aux.len_usize() < 1usize;
+                let out_idx = graph.packet_aux(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
+                return error FlowErr.MalformedPacket while out_idx < 1u32;
+                let owner_v = graph.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
+                return error FlowErr.MalformedPacket while not owner_v.is_node_out();
+                let own_nid? = FlowNodeId.from_index(owner_v.slot_index()) else {
+                    return error FlowErr.InvalidNodeId;
+                }
+                let own_hot? = graph.hot_row(own_nid) else { return error FlowErr.InvalidNodeId; }
+                return error FlowErr.MalformedPacket while own_hot.flags.is_dead;
+                return error FlowErr.MalformedPacket while own_hot.op.code()
+                    != FlowOpKind.gamma_branch.code()
+                    and own_hot.op.code() != FlowOpKind.gamma_switch.code()
+                    and own_hot.op.code() != FlowOpKind.theta_loop.code();
+            }
+        } else {
+            return error FlowErr.MalformedPacket while hot.op.code() == FlowOpKind.gamma_switch.code()
+                or hot.op.code() == FlowOpKind.simd_op.code()
+                or hot.op.code() == FlowOpKind.simd_mem.code()
+                or hot.op.code() == FlowOpKind.region_out.code();
+        }
+    }
+}

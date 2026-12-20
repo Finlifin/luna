@@ -1,0 +1,1091 @@
+{-
+    `luna_flow_ir.lower_iir_structured` — 结构化 RVSDG（`block`/`if_op`/`loop_op`/`let_local`/`assign_local`）降级与非逃逸局部 SSA 穿透。
+
+    核心职责：
+    - 逃逸局部扫描（`scan_escaped_locals`）：仅被 `address_of` 取址的局部落为 `stack_slot`，其余直接提升为 SSA `FlowValId`；
+    - 递归降级结构化控制流至嵌套 `gamma_branch` / `theta_loop` / `seq_node` 区域；
+    - 规范化 `int_binary` 有符号/无符号 `FlowIntBinOp` 编码并保持 HO-DOSL 状态链连贯性。
+-}
+use errors.FlowErr;
+use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow}
+use ho_dosl.{StatePartitionPlan, try_build_state_partition}
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use lower_iir_common.{
+    LowerResult,
+    build_child_region_for_op,
+    build_flags,
+    map_raw_iir_op,
+    op_needs_state,
+    select_state_chain,
+}
+use luna_base.{ExtraSlice, ItemRelSpan, PurityTier, deliver_domain_alloc}
+use luna_body_ir.RawOp;
+use luna_fcu.FnVerificationSummary;
+use luna_iir.{IirInstId, IirInstView, IirUnit, RawIirOp}
+use luna_pool.{RuntimeEnvId, TermId, TypeId}
+use ops.{EarlyExitKind, FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, RegionKind}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+use verify.verify_flow_graph;
+
+fn unit_needs_structured_lowering(unit: *IirUnit<>) -> bool {
+    return false while unit.root.*.is_none();
+    for i in 0usize..unit.inst_count() {
+        let iid? = IirInstId.from_index(i) else { continue; }
+        let op? = unit.op_of(iid) else { continue; }
+        op match {
+            .block or .if_op or .loop_op or .let_local or .assign_local => return true,
+            _ => {},
+        }
+    }
+    false
+}
+
+-- 扫描全部局部槽：仅被 address_of 取址的局部落为 stack_slot；其余全部提升为纯 SSA FlowValId！
+fn scan_escaped_locals(unit: *IirUnit<>) -> !AllocErr Vec<bool, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var max_local: usize = 8usize;
+    for p in 0usize..unit.params.len() {
+        if unit.params[p].local.* is lidx? do {
+            if lidx.index() + 1usize > max_local {
+                max_local = lidx.index() + 1usize;
+            }
+        }
+    }
+    for i in 0usize..unit.inst_count() {
+        let iid? = IirInstId.from_index(i) else { continue; }
+        let op? = unit.op_of(iid) else { continue; }
+        if op.code() == RawIirOp.local.code() {
+            let lidx = unit.raw_data_of(iid).unwrap_or(0u64).as(usize);
+            if lidx + 1usize > max_local {
+                max_local = lidx + 1usize;
+            }
+        } else if op.code() == RawIirOp.let_local.code() or op.code() == RawIirOp.assign_local.code() {
+            let view = IirInstView<.unit = unit> { id: iid }
+            view match {
+                .let_local(st) or .assign_local(st) => {
+                    if st.target.index() + 1usize > max_local {
+                        max_local = st.target.index() + 1usize;
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    var escaped = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(max_local)!;
+    for _ in 0usize..max_local {
+        escaped.try_push(false)!;
+    }
+    for i in 0usize..unit.inst_count() {
+        let iid? = IirInstId.from_index(i) else { continue; }
+        let op? = unit.op_of(iid) else { continue; }
+        continue while op.code() != RawIirOp.address_of.code();
+        if unit.operands(iid) is ops? do {
+            if unit.input(ops.inputs, 0usize) is target? do {
+                if unit.op_of(target) is top? do {
+                    if top.code() == RawIirOp.local.code() {
+                        let lidx = unit.raw_data_of(target).unwrap_or(0u64).as(usize);
+                        if lidx < escaped.len() {
+                            escaped.set(lidx, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    escaped
+}
+
+fn push_unique_usize(buf: *Vec<usize, .A = A, .allocator = alloc>, val: usize) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    for i in 0usize..buf.len() {
+        return while buf[i].* == val;
+    }
+    buf.try_push(val)!;
+}
+
+-- 迭代工作表扫描某 IirInstId 子树内全部被 assign_local 修改的非逃逸局部槽（用于 Gamma/Theta SSA 穿透）
+fn collect_mutated_locals(
+    unit: *IirUnit<>,
+    root_inst: IirInstId,
+    escaped: Slice<bool>,
+    out_locals: *Vec<usize, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = unit.inst_count();
+    var visited = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        visited.try_push(false)!;
+    }
+    var stack = Vec<IirInstId, .A = A, .allocator = alloc>.new();
+    stack.try_push(root_inst)!;
+    while not stack.is_empty() {
+        let cur = stack.pop().unwrap();
+        let ci = cur.index();
+        continue while ci >= n or visited.get(ci).unwrap_or(true);
+        visited.set(ci, true);
+        if unit.op_of(cur) is op? do {
+            if op.code() == RawIirOp.assign_local.code() {
+                let view = IirInstView<.unit = unit> { id: cur }
+                view match {
+                    .assign_local(st) => {
+                        let li = st.target.index();
+                        if li < escaped.len() and not escaped[li].* {
+                            push_unique_usize(out_locals, li)!;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        if unit.operands(cur) is ops? do {
+            for j in 0usize..ops.inputs.len() {
+                if unit.input(ops.inputs, j) is child? do {
+                    stack.try_push(child)!;
+                }
+            }
+        }
+    }
+}
+
+fn clone_val_env(src: Slice<?FlowValId>) -> !AllocErr Vec<?FlowValId, .A = A, .allocator = alloc>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = DefaultAllocator.default,
+{
+    var out = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(src.len())!;
+    for i in 0usize..src.len() {
+        out.try_push(src[i].*)!;
+    }
+    out
+}
+
+fn clone_ty_env(src: Slice<?TypeId>) -> !AllocErr Vec<?TypeId, .A = A, .allocator = alloc>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = DefaultAllocator.default,
+{
+    var out = Vec<?TypeId, .A = A, .allocator = alloc>.try_with_capacity(src.len())!;
+    for i in 0usize..src.len() {
+        out.try_push(src[i].*)!;
+    }
+    out
+}
+
+fn lookup_param_idx(pairs: Slice<Tuple<u32, u32>>, local_raw: u32) -> ?u32 {
+    for k in 0usize..pairs.len() {
+        let (lraw, pidx) = pairs[k].*;
+        return pidx while lraw == local_raw;
+    }
+    null
+}
+
+fn is_unsigned_int_ty(ty: TypeId) -> bool {
+    let raw = ty.term().raw_u32();
+    raw == TermId.ty_u8.raw_u32()
+        or raw == TermId.ty_u16.raw_u32()
+        or raw == TermId.ty_u32.raw_u32()
+        or raw == TermId.ty_u64.raw_u32()
+        or raw == TermId.ty_usize.raw_u32()
+}
+
+-- 将 RawOp 二元编码归一化至全仓统一 `FlowIntBinOp` 规范表（已有规范编码原样保留）
+fn normalize_int_binary_aux0(code: u32, ty: TypeId) -> u32 {
+    let is_u = is_unsigned_int_ty(ty);
+    when {
+        code == RawOp.int_add.code().as(u32) => FlowIntBinOp.int_add.code(),
+        code == RawOp.int_sub.code().as(u32) => FlowIntBinOp.int_sub.code(),
+        code == RawOp.int_mul.code().as(u32) => FlowIntBinOp.int_mul.code(),
+        code
+            == RawOp
+                .int_div_trunc
+                .code()
+                .as(u32) => if is_u { FlowIntBinOp.int_udiv.code() } else { FlowIntBinOp.int_sdiv.code() },
+        code
+            == RawOp
+                .int_rem_trunc
+                .code()
+                .as(u32) => if is_u { FlowIntBinOp.int_urem.code() } else { FlowIntBinOp.int_srem.code() },
+        else => code,
+    }
+}
+
+-- 收集一组子区域节点触及的全部去重 StateChainId，用于透传至外层 gamma_branch / theta_loop 状态边
+fn collect_nodes_touched_chains(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    node_ids: Slice<u32>,
+    out_chains: *Vec<StateChainId, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    for i in 0usize..node_ids.len() {
+        let nid? = FlowNodeId.new(node_ids[i].*) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead or not hot.flags.has_state_edge or not hot.flags.is_packet;
+        let pkt? = graph.decode_packet(nid) else { continue; }
+        for j in 0usize..pkt.state_in.len_usize() {
+            let cid? = graph.packet_state_in(pkt, j) else { continue; }
+            var found = false;
+            for k in 0usize..out_chains.len() {
+                if out_chains[k].*.raw_u32() == cid.raw_u32() {
+                    found = true;
+                    break;
+                }
+            }
+            if not found {
+                out_chains.try_push(cid)!;
+            }
+        }
+        for j in 0usize..pkt.state_out.len_usize() {
+            let cid? = graph.packet_state_out(pkt, j) else { continue; }
+            var found = false;
+            for k in 0usize..out_chains.len() {
+                if out_chains[k].*.raw_u32() == cid.raw_u32() {
+                    found = true;
+                    break;
+                }
+            }
+            if not found {
+                out_chains.try_push(cid)!;
+            }
+        }
+    }
+}
+
+fn lookup_region_memo(memo: Slice<Tuple<u32, FlowValId, ?u32>>, inst_raw: u32) -> ?Tuple<FlowValId, ?u32> {
+    var i = memo.len();
+    while i > 0usize {
+        i -= 1usize;
+        let (k, v, h) = memo[i].*;
+        return (v, h) while k == inst_raw;
+    }
+    null
+}
+
+-- 在给定 RVSDG 区域内递归降级任意 IirInstId，精准穿透非逃逸 var 局部跨 Gamma / Theta 边界！
+fn lower_inst_in_region(
+    unit: *IirUnit<>,
+    inst_id: IirInstId,
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    plan: *StatePartitionPlan<.A = A, .allocator = alloc>,
+    cur_region: FlowRegionId,
+    cur_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+    region_memo: *Vec<Tuple<u32, FlowValId, ?u32>, .A = A, .allocator = alloc>,
+    local_env: *Vec<?FlowValId, .A = A, .allocator = alloc>,
+    local_tys: *Vec<?TypeId, .A = A, .allocator = alloc>,
+    escaped: Slice<bool>,
+    param_local_to_idx: Slice<Tuple<u32, u32>>,
+) -> ![AllocErr, FlowErr] Tuple<FlowValId, ?u32, u32>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let raw_op? = unit.op_of(inst_id) else { return error FlowErr.UnsupportedIirInst; }
+    let ty? = unit.ty_of(inst_id) else { return error FlowErr.UnsupportedIirInst; }
+    let span = unit.span_of(inst_id).unwrap_or(ItemRelSpan.SYNTHETIC);
+    let env = unit.env_of(inst_id).unwrap_or(RuntimeEnvId.empty);
+    let view = IirInstView<.unit = unit> { id: inst_id }
+    var count: u32 = 0u32;
+
+    -- 0. 区域级 DAG 去重记忆化：同一区域内共享的 IirInstId 绝不重复降级或重复执行副作用！
+    let is_control_or_env =
+        raw_op.code() == RawIirOp.local.code()
+            or raw_op.code() == RawIirOp.let_local.code()
+            or raw_op.code() == RawIirOp.assign_local.code()
+            or raw_op.code() == RawIirOp.block.code()
+            or raw_op.code() == RawIirOp.if_op.code()
+            or raw_op.code() == RawIirOp.loop_op.code();
+    if not is_control_or_env {
+        if lookup_region_memo(region_memo.as_slice(), inst_id.raw_u32()) is (cached_v, cached_h)? do {
+            return (cached_v, cached_h, 0u32);
+        }
+    }
+
+    -- 1. 非逃逸局部变量读取：直接返回当前区域 SSA FlowValId（零冗余 stack_slot！）
+    if raw_op.code() == RawIirOp.local.code() {
+        let lraw = unit.raw_data_of(inst_id).unwrap_or(0u64).as(u32);
+        let lidx = lraw.as(usize);
+        let phint = lookup_param_idx(param_local_to_idx, lraw);
+        if lidx < escaped.len() and not escaped[lidx].* {
+            if local_env.get(lidx).unwrap_or(null) is bound_v? do {
+                return (bound_v, phint, 1u32);
+            }
+        }
+    }
+
+    -- 2. let_local / assign_local：非逃逸直接更新 local_env（零伪 seq_node！），逃逸保持内存写
+    if raw_op.code() == RawIirOp.let_local.code() or raw_op.code() == RawIirOp.assign_local.code() {
+        let maybe_store: ?Tuple<usize, IirInstId> = view match {
+            .let_local(st) or .assign_local(st) => (st.target.index(), st.value),
+            _ => null,
+        }
+        if maybe_store is (lidx, val_inst)? do {
+            let (rhs_val, rhs_hint, rhs_cnt) =
+                lower_inst_in_region(
+                    unit,
+                    val_inst,
+                    graph,
+                    plan,
+                    cur_region,
+                    cur_nodes,
+                    region_memo,
+                    local_env,
+                    local_tys,
+                    escaped,
+                    param_local_to_idx,
+                )!;
+            count += rhs_cnt;
+            if lidx < escaped.len() and not escaped[lidx].* {
+                local_env.set(lidx, rhs_val);
+                if unit.ty_of(val_inst) is vty? do {
+                    local_tys.set(lidx, vty);
+                } else {
+                    local_tys.set(lidx, ty);
+                }
+                return (rhs_val, rhs_hint, count + 1u32);
+            }
+        }
+    }
+
+    -- 3. block / unsafe_scope / discard_op：按序降级语句并贯通 local_env，返回尾表达式值
+    if raw_op.code() == RawIirOp.block.code() {
+        var last_val: ?FlowValId = null;
+        var last_hint: ?u32 = null;
+        if unit.operands(inst_id) is ops? do {
+            for j in 0usize..ops.inputs.len() {
+                if unit.input(ops.inputs, j) is stmt_inst? do {
+                    let (sv, sh, sc) =
+                        lower_inst_in_region(
+                            unit,
+                            stmt_inst,
+                            graph,
+                            plan,
+                            cur_region,
+                            cur_nodes,
+                            region_memo,
+                            local_env,
+                            local_tys,
+                            escaped,
+                            param_local_to_idx,
+                        )!;
+                    count += sc;
+                    last_val = sv;
+                    last_hint = sh;
+                }
+            }
+        }
+        if last_val is lv? do {
+            return (lv, last_hint, count + 1u32);
+        }
+        let unit_nid =
+            graph
+                .try_append_node(
+                    FlowNodeHotRow {
+                        op: .const_unit,
+                        flags: FlowNodeFlags.PURE_INLINE,
+                        region: cur_region,
+                        result_ty: ty,
+                        data: 0u64,
+                    },
+                    FlowNodeColdRow { span: span, origin_inst: inst_id, dialect_op: null, proof_tag: 0u32 },
+                    env,
+                )!;
+        cur_nodes.try_push(unit_nid.raw_u32())!;
+        let uv = FlowValId.out_at(unit_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+        return (uv, null, count + 1u32);
+    }
+
+    if raw_op.code() == RawIirOp.unsafe_scope.code() or raw_op.code() == RawIirOp.discard_op.code() {
+        if unit.operands(inst_id) is ops? do {
+            if unit.input(ops.inputs, 0usize) is child? do {
+                let (cv, ch, cc) =
+                    lower_inst_in_region(
+                        unit,
+                        child,
+                        graph,
+                        plan,
+                        cur_region,
+                        cur_nodes,
+                        region_memo,
+                        local_env,
+                        local_tys,
+                        escaped,
+                        param_local_to_idx,
+                    )!;
+                region_memo.try_push((inst_id.raw_u32(), cv, ch))!;
+                return (cv, ch, cc + 1u32);
+            }
+        }
+    }
+
+    -- 4. 结构化 if_op -> 双子区域 RVSDG Gamma，精准合并分支内修改的全部非逃逸 var 局部与状态链！
+    if raw_op.code() == RawIirOp.if_op.code() {
+        if unit.operands(inst_id) is ops? do {
+            if ops.inputs.len() >= 2usize {
+                let cond_inst = unit.input(ops.inputs, 0usize).ok_or(FlowErr.UnsupportedIirInst)!;
+                let yes_inst = unit.input(ops.inputs, 1usize).ok_or(FlowErr.UnsupportedIirInst)!;
+                let maybe_no = if ops.inputs.len() >= 3usize {
+                    unit.input(ops.inputs, 2usize)
+                } else {
+                    null
+                }
+
+                let (cond_val, _, cond_cnt) =
+                    lower_inst_in_region(
+                        unit,
+                        cond_inst,
+                        graph,
+                        plan,
+                        cur_region,
+                        cur_nodes,
+                        region_memo,
+                        local_env,
+                        local_tys,
+                        escaped,
+                        param_local_to_idx,
+                    )!;
+                count += cond_cnt;
+
+                -- 收集两臂中所有修改且在分支前已绑定的非逃逸局部槽
+                var mut_all = Vec<usize, .A = A, .allocator = alloc>.new();
+                collect_mutated_locals(unit, yes_inst, escaped, mut_all.ref)!;
+                if maybe_no is no_i? do {
+                    collect_mutated_locals(unit, no_i, escaped, mut_all.ref)!;
+                }
+                var mut_locals = Vec<usize, .A = A, .allocator = alloc>.new();
+                for mi in 0usize..mut_all.len() {
+                    let li = mut_all[mi].*;
+                    if local_env.get(li).unwrap_or(null).is_some() {
+                        mut_locals.try_push(li)!;
+                    }
+                }
+
+                let gamma_nid_preview =
+                    FlowNodeId.from_index(graph.node_count()).ok_or(AllocErr.InvalidLayout)!;
+                let then_rid =
+                    build_child_region_for_op(
+                        graph,
+                        cur_region,
+                        gamma_nid_preview,
+                        .gamma,
+                        plan.fn_purity.*,
+                    )!;
+                let else_rid =
+                    build_child_region_for_op(
+                        graph,
+                        cur_region,
+                        gamma_nid_preview,
+                        .gamma,
+                        plan.fn_purity.*,
+                    )!;
+
+                -- 降级 then 臂（独立区域级 DAG 记忆表）
+                var then_env = clone_val_env<.A = A, .alloc = alloc>(local_env.as_slice())!;
+                var then_tys = clone_ty_env<.A = A, .alloc = alloc>(local_tys.as_slice())!;
+                var then_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+                var then_memo = Vec<Tuple<u32, FlowValId, ?u32>, .A = A, .allocator = alloc>.new();
+                let (then_val, _, then_cnt) =
+                    lower_inst_in_region(
+                        unit,
+                        yes_inst,
+                        graph,
+                        plan,
+                        then_rid,
+                        then_nodes.ref,
+                        then_memo.ref,
+                        then_env.ref,
+                        then_tys.ref,
+                        escaped,
+                        param_local_to_idx,
+                    )!;
+                count += then_cnt;
+                var then_res = Vec<u32, .A = A, .allocator = alloc>.new();
+                then_res.try_push(then_val.raw_u32())!;
+                for mi in 0usize..mut_locals.len() {
+                    let li = mut_locals[mi].*;
+                    let fv = then_env.get(li).unwrap().unwrap();
+                    then_res.try_push(fv.raw_u32())!;
+                }
+                var t_row = graph.region_row(then_rid).unwrap();
+                t_row.nodes = graph.try_push_extra_words(then_nodes.as_slice())!;
+                t_row.results = graph.try_push_extra_words(then_res.as_slice())!;
+                graph.try_update_region_row(then_rid, t_row)!;
+
+                -- 降级 else 臂（独立区域级 DAG 记忆表）
+                var else_env = clone_val_env<.A = A, .alloc = alloc>(local_env.as_slice())!;
+                var else_tys = clone_ty_env<.A = A, .alloc = alloc>(local_tys.as_slice())!;
+                var else_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+                var else_memo = Vec<Tuple<u32, FlowValId, ?u32>, .A = A, .allocator = alloc>.new();
+                let else_val = if maybe_no is no_i? do {
+                    let (ev, _, ec) =
+                        lower_inst_in_region(
+                            unit,
+                            no_i,
+                            graph,
+                            plan,
+                            else_rid,
+                            else_nodes.ref,
+                            else_memo.ref,
+                            else_env.ref,
+                            else_tys.ref,
+                            escaped,
+                            param_local_to_idx,
+                        )!;
+                    count += ec;
+                    ev
+                } else {
+                    let un =
+                        graph
+                            .try_append_node(
+                                FlowNodeHotRow {
+                                    op: .const_unit,
+                                    flags: FlowNodeFlags.PURE_INLINE,
+                                    region: else_rid,
+                                    result_ty: ty,
+                                    data: 0u64,
+                                },
+                                FlowNodeColdRow {
+                                    span: span,
+                                    origin_inst: null,
+                                    dialect_op: null,
+                                    proof_tag: 0u32,
+                                },
+                                env,
+                            )!;
+                    else_nodes.try_push(un.raw_u32())!;
+                    FlowValId.out_at(un.raw_u32()).ok_or(AllocErr.InvalidLayout)!
+                }
+                var else_res = Vec<u32, .A = A, .allocator = alloc>.new();
+                else_res.try_push(else_val.raw_u32())!;
+                for mi in 0usize..mut_locals.len() {
+                    let li = mut_locals[mi].*;
+                    let fv = else_env.get(li).unwrap().unwrap();
+                    else_res.try_push(fv.raw_u32())!;
+                }
+                var e_row = graph.region_row(else_rid).unwrap();
+                e_row.nodes = graph.try_push_extra_words(else_nodes.as_slice())!;
+                e_row.results = graph.try_push_extra_words(else_res.as_slice())!;
+                graph.try_update_region_row(else_rid, e_row)!;
+
+                -- 构造 gamma_branch 节点并修正子区域 owner_node 为实际分配的 gamma_nid
+                var g_vin = Vec<FlowValId, .A = A, .allocator = alloc>.new();
+                g_vin.try_push(cond_val)!;
+                var g_out_tys = Vec<TypeId, .A = A, .allocator = alloc>.new();
+                g_out_tys.try_push(ty)!;
+                var g_aux = Vec<u32, .A = A, .allocator = alloc>.new();
+                g_aux.try_push(then_rid.raw_u32())!;
+                g_aux.try_push(else_rid.raw_u32())!;
+                g_aux.try_push(mut_locals.len().as(u32))!;
+                for mi in 0usize..mut_locals.len() {
+                    let li = mut_locals[mi].*;
+                    g_vin.try_push(local_env.get(li).unwrap().unwrap())!;
+                    g_out_tys.try_push(local_tys.get(li).unwrap_or(null).unwrap_or(ty))!;
+                    g_aux.try_push(li.as(u32))!;
+                }
+
+                -- 汇总 then/else 两臂触及的所有状态链并透传至子区域与外层 gamma_branch！
+                var gamma_chains = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+                collect_nodes_touched_chains(graph, then_nodes.as_slice(), gamma_chains.ref)!;
+                collect_nodes_touched_chains(graph, else_nodes.as_slice(), gamma_chains.ref)!;
+                var gamma_chain_words = Vec<u32, .A = A, .allocator = alloc>.new();
+                for ci in 0usize..gamma_chains.len() {
+                    gamma_chain_words.try_push(gamma_chains[ci].*.raw_u32())!;
+                }
+                let gamma_st_slice = graph.try_push_extra_words(gamma_chain_words.as_slice())!;
+                if not gamma_chains.is_empty() {
+                    var t_st_row = graph.region_row(then_rid).unwrap();
+                    t_st_row.state_in = gamma_st_slice;
+                    t_st_row.state_out = gamma_st_slice;
+                    graph.try_update_region_row(then_rid, t_st_row)!;
+                    var e_st_row = graph.region_row(else_rid).unwrap();
+                    e_st_row.state_in = gamma_st_slice;
+                    e_st_row.state_out = gamma_st_slice;
+                    graph.try_update_region_row(else_rid, e_st_row)!;
+                }
+                let g_data =
+                    graph
+                        .try_encode_packet(
+                            g_vin.as_slice(),
+                            gamma_chains.as_slice(),
+                            g_out_tys.as_slice(),
+                            gamma_chains.as_slice(),
+                            g_aux.as_slice(),
+                        )!;
+                let gamma_nid =
+                    graph
+                        .try_append_node(
+                            FlowNodeHotRow {
+                                op: .gamma_branch,
+                                flags: build_flags(
+                                    .if_op,
+                                    true,
+                                    not gamma_chains.is_empty(),
+                                    unit.link_attrs.is_cold.*,
+                                ),
+                                region: cur_region,
+                                result_ty: ty,
+                                data: g_data,
+                            },
+                            FlowNodeColdRow {
+                                span: span,
+                                origin_inst: inst_id,
+                                dialect_op: null,
+                                proof_tag: 0u32,
+                            },
+                            env,
+                        )!;
+
+                -- 同步子区域 owner_node 指针指向真实的 gamma_nid（确保 Display/Verify 一致）
+                var fix_t = graph.region_row(then_rid).unwrap();
+                fix_t.owner_node = gamma_nid;
+                graph.try_update_region_row(then_rid, fix_t)!;
+                var fix_e = graph.region_row(else_rid).unwrap();
+                fix_e.owner_node = gamma_nid;
+                graph.try_update_region_row(else_rid, fix_e)!;
+
+                cur_nodes.try_push(gamma_nid.raw_u32())!;
+                let gamma_val = FlowValId.out_at(gamma_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+
+                -- 为每个被分支修改的局部变量发射单输出投影节点，保持全图 100% 均匀 SSA (out_at(nid))！
+                for mi in 0usize..mut_locals.len() {
+                    let li = mut_locals[mi].*;
+                    let mty = local_tys.get(li).unwrap_or(null).unwrap_or(ty);
+                    let proj_aux = [(mi + 1usize).as(u32), li.as(u32)];
+                    let proj_data =
+                        graph
+                            .try_encode_packet(
+                                [gamma_val].as_slice(),
+                                Slice<StateChainId>.empty(),
+                                [mty].as_slice(),
+                                Slice<StateChainId>.empty(),
+                                proj_aux.as_slice(),
+                            )!;
+                    let proj_nid =
+                        graph
+                            .try_append_node(
+                                FlowNodeHotRow {
+                                    op: .seq_node,
+                                    flags: FlowNodeFlags.PURE_PACKET,
+                                    region: cur_region,
+                                    result_ty: mty,
+                                    data: proj_data,
+                                },
+                                FlowNodeColdRow {
+                                    span: span,
+                                    origin_inst: null,
+                                    dialect_op: null,
+                                    proof_tag: 0u32,
+                                },
+                                env,
+                            )!;
+                    cur_nodes.try_push(proj_nid.raw_u32())!;
+                    let merged_v = FlowValId.out_at(proj_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+                    local_env.set(li, merged_v);
+                }
+                return (gamma_val, null, count + 1u32);
+            }
+        }
+    }
+
+    -- 5. 结构化 loop_op -> RVSDG Theta 循环子区域，自动发现并穿透全部循环携带 var 局部！
+    if raw_op.code() == RawIirOp.loop_op.code() {
+        if unit.operands(inst_id) is ops? do {
+            if ops.inputs.len() >= 1usize {
+                let body_inst = unit.input(ops.inputs, 0usize).ok_or(FlowErr.UnsupportedIirInst)!;
+                var mut_all = Vec<usize, .A = A, .allocator = alloc>.new();
+                collect_mutated_locals(unit, body_inst, escaped, mut_all.ref)!;
+                var carried = Vec<usize, .A = A, .allocator = alloc>.new();
+                for mi in 0usize..mut_all.len() {
+                    let li = mut_all[mi].*;
+                    if local_env.get(li).unwrap_or(null).is_some() {
+                        carried.try_push(li)!;
+                    }
+                }
+
+                let theta_nid_preview =
+                    FlowNodeId.from_index(graph.node_count()).ok_or(AllocErr.InvalidLayout)!;
+                let body_rid =
+                    build_child_region_for_op(
+                        graph,
+                        cur_region,
+                        theta_nid_preview,
+                        .theta,
+                        plan.fn_purity.*,
+                    )!;
+
+                -- 为每个循环携带变量分配 Theta 区域形参 FlowValId
+                var body_env = clone_val_env<.A = A, .alloc = alloc>(local_env.as_slice())!;
+                var body_tys = clone_ty_env<.A = A, .alloc = alloc>(local_tys.as_slice())!;
+                var loop_arg_words = Vec<u32, .A = A, .allocator = alloc>.new();
+                for mi in 0usize..carried.len() {
+                    let li = carried[mi].*;
+                    let larg = graph.alloc_region_arg_val().ok_or(AllocErr.InvalidLayout)!;
+                    loop_arg_words.try_push(larg.raw_u32())!;
+                    body_env.set(li, larg);
+                }
+
+                var body_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+                var body_memo = Vec<Tuple<u32, FlowValId, ?u32>, .A = A, .allocator = alloc>.new();
+                let (body_val, _, body_cnt) =
+                    lower_inst_in_region(
+                        unit,
+                        body_inst,
+                        graph,
+                        plan,
+                        body_rid,
+                        body_nodes.ref,
+                        body_memo.ref,
+                        body_env.ref,
+                        body_tys.ref,
+                        escaped,
+                        param_local_to_idx,
+                    )!;
+                count += body_cnt;
+
+                var body_res = Vec<u32, .A = A, .allocator = alloc>.new();
+                body_res.try_push(body_val.raw_u32())!;
+                for mi in 0usize..carried.len() {
+                    let li = carried[mi].*;
+                    let updated_v = body_env.get(li).unwrap().unwrap();
+                    body_res.try_push(updated_v.raw_u32())!;
+                }
+
+                -- 汇总循环体触及的所有状态链并透传至 Theta 子区域与外层 theta_loop！
+                var theta_chains = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+                collect_nodes_touched_chains(graph, body_nodes.as_slice(), theta_chains.ref)!;
+                var theta_chain_words = Vec<u32, .A = A, .allocator = alloc>.new();
+                for ci in 0usize..theta_chains.len() {
+                    theta_chain_words.try_push(theta_chains[ci].*.raw_u32())!;
+                }
+                let theta_st_slice = graph.try_push_extra_words(theta_chain_words.as_slice())!;
+                var b_row = graph.region_row(body_rid).unwrap();
+                b_row.args = graph.try_push_extra_words(loop_arg_words.as_slice())!;
+                b_row.nodes = graph.try_push_extra_words(body_nodes.as_slice())!;
+                b_row.results = graph.try_push_extra_words(body_res.as_slice())!;
+                b_row.state_in = theta_st_slice;
+                b_row.state_out = theta_st_slice;
+                graph.try_update_region_row(body_rid, b_row)!;
+
+                var t_vin = Vec<FlowValId, .A = A, .allocator = alloc>.new();
+                var t_out_tys = Vec<TypeId, .A = A, .allocator = alloc>.new();
+                t_out_tys.try_push(ty)!;
+                var t_aux = Vec<u32, .A = A, .allocator = alloc>.new();
+                t_aux.try_push(body_rid.raw_u32())!;
+                t_aux.try_push(carried.len().as(u32))!;
+                for mi in 0usize..carried.len() {
+                    let li = carried[mi].*;
+                    t_vin.try_push(local_env.get(li).unwrap().unwrap())!;
+                    t_out_tys.try_push(local_tys.get(li).unwrap_or(null).unwrap_or(ty))!;
+                    t_aux.try_push(li.as(u32))!;
+                }
+                let t_data =
+                    graph
+                        .try_encode_packet(
+                            t_vin.as_slice(),
+                            theta_chains.as_slice(),
+                            t_out_tys.as_slice(),
+                            theta_chains.as_slice(),
+                            t_aux.as_slice(),
+                        )!;
+                let theta_nid =
+                    graph
+                        .try_append_node(
+                            FlowNodeHotRow {
+                                op: .theta_loop,
+                                flags: build_flags(
+                                    .loop_op,
+                                    true,
+                                    not theta_chains.is_empty(),
+                                    unit.link_attrs.is_cold.*,
+                                ),
+                                region: cur_region,
+                                result_ty: ty,
+                                data: t_data,
+                            },
+                            FlowNodeColdRow {
+                                span: span,
+                                origin_inst: inst_id,
+                                dialect_op: null,
+                                proof_tag: 0u32,
+                            },
+                            env,
+                        )!;
+                var fix_b = graph.region_row(body_rid).unwrap();
+                fix_b.owner_node = theta_nid;
+                graph.try_update_region_row(body_rid, fix_b)!;
+
+                cur_nodes.try_push(theta_nid.raw_u32())!;
+                let theta_val = FlowValId.out_at(theta_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+
+                for mi in 0usize..carried.len() {
+                    let li = carried[mi].*;
+                    let mty = local_tys.get(li).unwrap_or(null).unwrap_or(ty);
+                    let proj_aux = [(mi + 1usize).as(u32), li.as(u32)];
+                    let proj_data =
+                        graph
+                            .try_encode_packet(
+                                [theta_val].as_slice(),
+                                Slice<StateChainId>.empty(),
+                                [mty].as_slice(),
+                                Slice<StateChainId>.empty(),
+                                proj_aux.as_slice(),
+                            )!;
+                    let proj_nid =
+                        graph
+                            .try_append_node(
+                                FlowNodeHotRow {
+                                    op: .seq_node,
+                                    flags: FlowNodeFlags.PURE_PACKET,
+                                    region: cur_region,
+                                    result_ty: mty,
+                                    data: proj_data,
+                                },
+                                FlowNodeColdRow {
+                                    span: span,
+                                    origin_inst: null,
+                                    dialect_op: null,
+                                    proof_tag: 0u32,
+                                },
+                                env,
+                            )!;
+                    cur_nodes.try_push(proj_nid.raw_u32())!;
+                    let post_v = FlowValId.out_at(proj_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+                    local_env.set(li, post_v);
+                }
+                return (theta_val, null, count + 1u32);
+            }
+        }
+    }
+
+    -- 6. 通用指令：递归降级操作数、挂接 HO-DOSL 状态链并写入 cur_region
+    let flow_op = map_raw_iir_op(raw_op);
+    var val_in = Vec<FlowValId, .A = A, .allocator = alloc>.new();
+    var aux_words = Vec<u32, .A = A, .allocator = alloc>.new();
+    var ptr_param_hint: ?u32 = null;
+
+    if unit.operands(inst_id) is ops? do {
+        for j in 0usize..ops.inputs.len() {
+            if unit.input(ops.inputs, j) is child? do {
+                let (cv, ch, cc) =
+                    lower_inst_in_region(
+                        unit,
+                        child,
+                        graph,
+                        plan,
+                        cur_region,
+                        cur_nodes,
+                        region_memo,
+                        local_env,
+                        local_tys,
+                        escaped,
+                        param_local_to_idx,
+                    )!;
+                count += cc;
+                if j == 0usize {
+                    ptr_param_hint = ch;
+                }
+                val_in.try_push(cv)!;
+            }
+        }
+        let extra = unit.extra_slice();
+        for j in ops.aux.start_usize()..ops.aux.end_usize() {
+            if extra.get(j) is w? do {
+                if raw_op.code() == RawIirOp.int_binary.code() and j == ops.aux.start_usize() {
+                    aux_words.try_push(normalize_int_binary_aux0(w, ty))!;
+                } else {
+                    aux_words.try_push(w)!;
+                }
+            }
+        }
+    }
+
+    raw_op match {
+        .return_op => aux_words.try_push(EarlyExitKind.ret_val.code())!,
+        .break_op => aux_words.try_push(EarlyExitKind.break_loop.code())!,
+        .continue_op => aux_words.try_push(EarlyExitKind.continue_loop.code())!,
+        .int_binary => aux_words.try_push(OverflowMode.checked_trap.code())!,
+        _ => {},
+    }
+
+    let maybe_chain = if op_needs_state(raw_op) {
+        select_state_chain(raw_op, plan, ptr_param_hint)
+    } else {
+        null
+    }
+    var st_in = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+    var st_out = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+    if maybe_chain is cid? do {
+        st_in.try_push(cid)!;
+        st_out.try_push(cid)!;
+    }
+
+    let use_packet =
+        not flow_op.is_inline_const()
+            or not val_in.is_empty()
+            or not st_in.is_empty()
+            or not aux_words.is_empty();
+    let out_tys_arr = [ty];
+    let data_word = if use_packet {
+        graph
+            .try_encode_packet(
+                val_in.as_slice(),
+                st_in.as_slice(),
+                out_tys_arr.as_slice(),
+                st_out.as_slice(),
+                aux_words.as_slice(),
+            )!
+    } else {
+        unit.raw_data_of(inst_id).unwrap_or(0u64)
+    }
+
+    let flags = build_flags(raw_op, use_packet, maybe_chain.is_some(), unit.link_attrs.is_cold.*);
+    let nid =
+        graph
+            .try_append_node(
+                FlowNodeHotRow {
+                    op: flow_op,
+                    flags: flags,
+                    region: cur_region,
+                    result_ty: ty,
+                    data: data_word,
+                },
+                FlowNodeColdRow { span: span, origin_inst: inst_id, dialect_op: null, proof_tag: 0u32 },
+                env,
+            )!;
+    cur_nodes.try_push(nid.raw_u32())!;
+    let out_val = FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+    if not is_control_or_env {
+        region_memo.try_push((inst_id.raw_u32(), out_val, ptr_param_hint))!;
+    }
+    (out_val, ptr_param_hint, count + 1u32)
+}
+
+-- 完整结构化 RVSDG 降级入口：原生支持嵌套 Gamma/Theta 与跨区域可变 var SSA 穿透！
+pub fn try_lower_iir_to_flow_structured(
+    unit: *IirUnit<>,
+    summary: ?FnVerificationSummary,
+    summary_extra: Slice<u32>,
+) -> ![AllocErr, FlowErr] LowerResult<.A = A, .allocator = alloc>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = DefaultAllocator.default,
+{
+    var graph = FlowGraph<.A = A, .allocator = alloc>.try_new(unit.physical_key.*, unit.symbol.*)!;
+    var plan = try_build_state_partition(graph.ref, unit, summary, summary_extra)!;
+
+    let escaped = scan_escaped_locals<.A = A, .alloc = alloc>(unit)!;
+    var local_env = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(escaped.len())!;
+    var local_tys = Vec<?TypeId, .A = A, .allocator = alloc>.try_with_capacity(escaped.len())!;
+    for _ in 0usize..escaped.len() {
+        local_env.try_push(null)!;
+        local_tys.try_push(null)!;
+    }
+
+    var root_arg_words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(unit.params.len())!;
+    var param_local_to_idx = Vec<Tuple<u32, u32>, .A = A, .allocator = alloc>.new();
+    for p in 0usize..unit.params.len() {
+        let arg_val = graph.alloc_region_arg_val().ok_or(AllocErr.InvalidLayout)!;
+        root_arg_words.try_push(arg_val.raw_u32())!;
+        if unit.params[p].local.* is lidx? do {
+            param_local_to_idx.try_push((lidx.raw_u32(), p.as(u32)))!;
+            if lidx.index() < local_env.len() {
+                local_env.set(lidx.index(), arg_val);
+                local_tys.set(lidx.index(), unit.params[p].ty.*);
+            }
+        }
+    }
+    let args_slice = graph.try_push_extra_words(root_arg_words.as_slice())!;
+
+    var state_in_words = Vec<u32, .A = A, .allocator = alloc>.new();
+    for s in 0usize..graph.state_chain_count() {
+        let sid = StateChainId.from_index(s).ok_or(AllocErr.InvalidLayout)!;
+        state_in_words.try_push(sid.raw_u32())!;
+    }
+    let sin_slice = graph.try_push_extra_words(state_in_words.as_slice())!;
+
+    let root_rid =
+        graph
+            .try_append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: plan.fn_purity,
+                    owner_node: null,
+                    parent: null,
+                    args: args_slice,
+                    results: ExtraSlice.EMPTY,
+                    state_in: sin_slice,
+                    state_out: sin_slice,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            )!;
+    graph.root_region = root_rid;
+
+    var root_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+    var root_memo = Vec<Tuple<u32, FlowValId, ?u32>, .A = A, .allocator = alloc>.new();
+    var res_words = Vec<u32, .A = A, .allocator = alloc>.new();
+    var lowered: u32 = 0u32;
+
+    if unit.root.* is root_inst? do {
+        let (rv, _, rc) =
+            lower_inst_in_region(
+                unit,
+                root_inst,
+                graph.ref,
+                plan.ref,
+                root_rid,
+                root_nodes.ref,
+                root_memo.ref,
+                local_env.ref,
+                local_tys.ref,
+                escaped.as_slice(),
+                param_local_to_idx.as_slice(),
+            )!;
+        lowered = rc;
+        res_words.try_push(rv.raw_u32())!;
+    }
+
+    let nodes_slice = graph.try_push_extra_words(root_nodes.as_slice())!;
+    let res_slice = graph.try_push_extra_words(res_words.as_slice())!;
+    var updated_root = graph.region_row(root_rid).unwrap();
+    updated_root.nodes = nodes_slice;
+    updated_root.results = res_slice;
+    graph.try_update_region_row(root_rid, updated_root)!;
+
+    LowerResult<.A = A, .allocator = alloc> { graph: graph, state_plan: plan, lowered_insts: lowered }
+}
+
+pub fn lower_iir_to_flow_structured(
+    unit: *IirUnit<>,
+    summary: ?FnVerificationSummary,
+    summary_extra: Slice<u32>,
+) -> !DecideAllocErr(alloc) !FlowErr LowerResult<.A = A, .allocator = alloc>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = DefaultAllocator.default,
+{
+    deliver_domain_alloc<
+        alloc>(
+        FlowErr,
+        try_lower_iir_to_flow_structured<.A = A, .alloc = alloc>(unit, summary, summary_extra),
+    )
+}

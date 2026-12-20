@@ -89,8 +89,8 @@ where
     pub root_region: ?FlowRegionId,
     pub epoch: u64,
 
-    impl use @tx.tx;
-    impl use @display.sexpr;
+    impl use tx.tx;
+    impl use display.sexpr;
 
     hot: SoaVec<FlowNodeHotRow, .A = A, .allocator = allocator>,
     cold: SoaVec<FlowNodeColdRow, .A = A, .allocator = allocator>,

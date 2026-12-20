@@ -143,21 +143,26 @@ fn assert_balanced_sexpr(text: str) {
 }
 
 test zero_niche_handles_and_layout_invariants {
-    std.panic.assert_eq(Type.size_of(?FlowNodeId), 4usize);
-    std.panic.assert_eq(Type.size_of(?FlowRegionId), 4usize);
+    std.panic.assert_eq(Type.size_of(FlowNodeId), 4usize);
+    std.panic.assert_eq(Type.size_of(FlowRegionId), 4usize);
     std.panic.assert_eq(Type.size_of(?FlowValId), 4usize);
-    std.panic.assert_eq(Type.size_of(?StateChainId), 4usize);
-    std.panic.assert_eq(Type.size_of(?DialectOpId), 4usize);
-    std.panic.assert_eq(Type.size_of(?NestNodeId), 4usize);
-    std.panic.assert_eq(Type.size_of(?SplNodeId), 4usize);
+    std.panic.assert_eq(Type.size_of(StateChainId), 4usize);
+    std.panic.assert_eq(Type.size_of(DialectOpId), 4usize);
+    std.panic.assert_eq(Type.size_of(NestNodeId), 4usize);
+    std.panic.assert_eq(Type.size_of(SplNodeId), 4usize);
     std.panic.assert_eq(Type.size_of(FlowNodeFlags), 2usize);
 
-    -- 最高位 niche 必须被 try_from / new 拒绝
-    std.panic.assert(FlowNodeId.new(0x8000_0000u32).is_none());
+    -- 统一哨兵 .invalid = 0xFFFF_FFFF 必须被 new / from_index 拒绝；FlowValId 高位 niche 拒绝 0x8000_0000
+    std.panic.assert(FlowNodeId.invalid.is_invalid());
+    std.panic.assert(FlowNodeId.new(0xFFFF_FFFFu32).is_none());
     std.panic.assert(FlowRegionId.new(0xFFFF_FFFFu32).is_none());
     std.panic.assert(FlowValId.new(0x8000_0000u32).is_none());
-    std.panic.assert(StateChainId.new(0x8000_0000u32).is_none());
-    std.panic.assert(DialectOpId.make(0x8000u16, 1u16).is_none());
+    std.panic.assert(StateChainId.new(0xFFFF_FFFFu32).is_none());
+    std.panic.assert(StateChainId.root_io.is_root_io());
+    std.panic.assert(DialectOpId.make(0xFFFFu16, 0xFFFFu16).is_none());
+    std.panic.assert_eq(FlowNodeId.at(7u32).index(), 7usize);
+    std.panic.assert_eq(NestNodeId.at(11u32).index(), 11usize);
+    std.panic.assert_eq(SplNodeId.at(13u32).index(), 13usize);
 
     -- FlowValId 次高位精确区分 region_arg 与 node_out
     let arg = FlowValId.arg_at(7u32).unwrap();
@@ -168,7 +173,7 @@ test zero_niche_handles_and_layout_invariants {
     std.panic.assert(out.is_node_out());
     std.panic.assert_eq(out.slot_index(), 9usize);
 
-    -- DialectOpId 15+16 位段往返无损
+    -- DialectOpId 16+16 位段往返无损
     let dop = DialectOpId.make(12u16, 345u16).unwrap();
     std.panic.assert_eq(dop.dialect_u16(), 12u16);
     std.panic.assert_eq(dop.opcode_u16(), 345u16);

@@ -8,6 +8,7 @@
     - `FlowNodeFlags` 为 2B `^attrs.packed.bit`，`Eq` 走单字 `'bitvec.as(u16)` 比较。
 -}
 use builtin.fmt.{ByteWriter, Debug}
+use builtin.math.bit_xor;
 use luna_base.{ExtraSlice, PurityTier}
 use std.hash.{Hash, Hasher}
 use std.prelude.*;
@@ -591,6 +592,270 @@ impl SimdMemMode {
         self match {
             .storeu or .storea => true,
             _ => false,
+        }
+    }
+}
+
+-- 全仓统一 `FlowOpKind.int_binary` `aux[0]` 子操作规范枚举（0..=30，1B discrete_tag）
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum FlowIntBinOp {
+    int_add = 0,
+    int_sub = 1,
+    int_mul = 2,
+    bit_and = 3,
+    bit_or = 4,
+    bit_xor = 5,
+    bit_shl = 6,
+    bit_shr = 7,
+    bit_sar = 8,
+    int_sdiv = 9,
+    int_udiv = 10,
+    int_srem = 11,
+    int_urem = 12,
+    bit_rotl = 13,
+    bit_rotr = 14,
+    bit_andn = 15,
+    bit_bextr = 16,
+    bit_blsr = 17,
+    bit_blsi = 18,
+    bit_popcnt = 19,
+    bit_tzcnt = 20,
+    bit_lzcnt = 21,
+    bit_pext = 22,
+    simd_byte_lut = 23,
+    simd_prefix_xor = 24,
+    cmov_select = 25,
+    bit_pdep = 26,
+    int_mulhi_u = 27,
+    int_mulhi_s = 28,
+    int_mulhi_u32 = 29,
+    int_mulhi_s32 = 30,
+}
+
+impl Clone for FlowIntBinOp {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for FlowIntBinOp {}
+
+impl Eq for FlowIntBinOp {
+    fn eq(*self, other: *Self) -> bool = self.*.code_u8() == other.*.code_u8();
+}
+
+impl Ord for FlowIntBinOp {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.code_u8();
+        let b = other.*.code_u8();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for FlowIntBinOp {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u8(self.*.code_u8());
+    }
+}
+
+impl Debug for FlowIntBinOp {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.name())
+    }
+}
+
+unsafe impl Send for FlowIntBinOp {}
+
+unsafe impl Sync for FlowIntBinOp {}
+
+impl FlowIntBinOp {
+    pub pure fn code(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn code_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn from_code(raw: u32) -> ?Self {
+        return null while raw > 255u32;
+        Self.try_from(raw.as(u8))
+    }
+
+    pub pure fn name(self) -> str {
+        self match {
+            .int_add => "int_add",
+            .int_sub => "int_sub",
+            .int_mul => "int_mul",
+            .bit_and => "bit_and",
+            .bit_or => "bit_or",
+            .bit_xor => "bit_xor",
+            .bit_shl => "bit_shl",
+            .bit_shr => "bit_shr",
+            .bit_sar => "bit_sar",
+            .int_sdiv => "int_sdiv",
+            .int_udiv => "int_udiv",
+            .int_srem => "int_srem",
+            .int_urem => "int_urem",
+            .bit_rotl => "bit_rotl",
+            .bit_rotr => "bit_rotr",
+            .bit_andn => "bit_andn",
+            .bit_bextr => "bit_bextr",
+            .bit_blsr => "bit_blsr",
+            .bit_blsi => "bit_blsi",
+            .bit_popcnt => "bit_popcnt",
+            .bit_tzcnt => "bit_tzcnt",
+            .bit_lzcnt => "bit_lzcnt",
+            .bit_pext => "bit_pext",
+            .simd_byte_lut => "simd_byte_lut",
+            .simd_prefix_xor => "simd_prefix_xor",
+            .cmov_select => "cmov_select",
+            .bit_pdep => "bit_pdep",
+            .int_mulhi_u => "int_mulhi_u",
+            .int_mulhi_s => "int_mulhi_s",
+            .int_mulhi_u32 => "int_mulhi_u32",
+            .int_mulhi_s32 => "int_mulhi_s32",
+        }
+    }
+
+    pub pure fn is_div_rem(self) -> bool {
+        self match {
+            .int_sdiv or .int_udiv or .int_srem or .int_urem => true,
+            _ => false,
+        }
+    }
+
+    pub pure fn may_trap(self) -> bool {
+        self match {
+            .int_sdiv or .int_udiv or .int_srem or .int_urem or .simd_byte_lut => true,
+            _ => false,
+        }
+    }
+
+    pub pure fn is_mulhi64(self) -> bool {
+        self match {
+            .int_mulhi_u or .int_mulhi_s => true,
+            _ => false,
+        }
+    }
+}
+
+-- 全仓统一 `FlowOpKind.scalar_cmp` `aux[0]` 比较条件码（0..=15，与 x86-64 Intel SDM CC 位编码 1-to-1 对齐）
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum FlowCmpKind {
+    overflow = 0,
+    not_overflow = 1,
+    ult = 2,
+    uge = 3,
+    eq = 4,
+    ne = 5,
+    ule = 6,
+    ugt = 7,
+    sign = 8,
+    not_sign = 9,
+    parity = 10,
+    not_parity = 11,
+    slt = 12,
+    sge = 13,
+    sle = 14,
+    sgt = 15,
+}
+
+impl Clone for FlowCmpKind {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for FlowCmpKind {}
+
+impl Eq for FlowCmpKind {
+    fn eq(*self, other: *Self) -> bool = self.*.code_u8() == other.*.code_u8();
+}
+
+impl Ord for FlowCmpKind {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.code_u8();
+        let b = other.*.code_u8();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for FlowCmpKind {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u8(self.*.code_u8());
+    }
+}
+
+impl Debug for FlowCmpKind {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.name())
+    }
+}
+
+unsafe impl Send for FlowCmpKind {}
+
+unsafe impl Sync for FlowCmpKind {}
+
+impl FlowCmpKind {
+    pub pure fn code(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn code_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn from_code(raw: u32) -> ?Self {
+        return null while raw > 255u32;
+        Self.try_from(raw.as(u8))
+    }
+
+    pub pure fn invert(self) -> Self {
+        self match {
+            .overflow => .not_overflow,
+            .not_overflow => .overflow,
+            .ult => .uge,
+            .uge => .ult,
+            .eq => .ne,
+            .ne => .eq,
+            .ule => .ugt,
+            .ugt => .ule,
+            .sign => .not_sign,
+            .not_sign => .sign,
+            .parity => .not_parity,
+            .not_parity => .parity,
+            .slt => .sge,
+            .sge => .slt,
+            .sle => .sgt,
+            .sgt => .sle,
+        }
+    }
+
+    pub pure fn swap_operands(self) -> Self {
+        self match {
+            .ult => .ugt,
+            .ugt => .ult,
+            .ule => .uge,
+            .uge => .ule,
+            .slt => .sgt,
+            .sgt => .slt,
+            .sle => .sge,
+            .sge => .sle,
+            other => other,
+        }
+    }
+
+    pub pure fn name(self) -> str {
+        self match {
+            .overflow => "overflow",
+            .not_overflow => "not_overflow",
+            .ult => "ult",
+            .uge => "uge",
+            .eq => "eq",
+            .ne => "ne",
+            .ule => "ule",
+            .ugt => "ugt",
+            .sign => "sign",
+            .not_sign => "not_sign",
+            .parity => "parity",
+            .not_parity => "not_parity",
+            .slt => "slt",
+            .sge => "sge",
+            .sle => "sle",
+            .sgt => "sgt",
         }
     }
 }

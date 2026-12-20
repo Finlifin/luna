@@ -1,0 +1,755 @@
+{-
+    `luna_flow_ir.mem2reg_scan` — 非逃逸 `stack_slot` 扫描、读写集收集与支配初始化校验。
+
+    核心职责：
+    - 阶段 A（`scan_promotable_slots`）：保守逃逸分析 + 访问位宽一致性 + 读取存在性标记；
+    - 阶段 B（`verify_dominating_defs_in_region`）：结构化区域支配定义校验与循环携带端口兼容性验证。
+-}
+use graph.FlowGraph;
+use ids.{FlowNodeId, FlowRegionId, FlowValId}
+use luna_pool.TypeId;
+use ops.{FlowOpKind, RegionKind}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub struct Mem2RegReport {
+    pub slots_scanned: u32,
+    pub slots_promoted: u32,
+    pub slots_escaped: u32,
+    pub loads_eliminated: u32,
+    pub stores_eliminated: u32,
+    pub phi_merges_created: u32,
+    pub loop_carried_promoted: u32,
+}
+
+derive Clone, Copy, Eq, Debug for Mem2RegReport;
+
+unsafe impl Send for Mem2RegReport {}
+
+unsafe impl Sync for Mem2RegReport {}
+
+impl Mem2RegReport {
+    pub const EMPTY: Self = Self {
+        slots_scanned: 0u32,
+        slots_promoted: 0u32,
+        slots_escaped: 0u32,
+        loads_eliminated: 0u32,
+        stores_eliminated: 0u32,
+        phi_merges_created: 0u32,
+        loop_carried_promoted: 0u32,
+    }
+}
+
+struct SlotInfo {
+    nid: FlowNodeId,
+    slot_val: FlowValId,
+    default_ty: TypeId,
+    width_hint: u32,
+    promotable: bool,
+    has_any_load: bool,
+}
+
+derive Clone, Copy, Eq, Debug for SlotInfo;
+
+fn find_slot_index(slots: Slice<SlotInfo>, val: FlowValId) -> ?usize {
+    for i in 0usize..slots.len() {
+        if slots[i].*.slot_val.raw_u32() == val.raw_u32() {
+            return i;
+        }
+    }
+    null
+}
+
+fn clone_bool_vec(src: Slice<bool>) -> !AllocErr Vec<bool, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var dst = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(src.len())!;
+    for i in 0usize..src.len() {
+        dst.try_push(src[i].*)!;
+    }
+    dst
+}
+
+fn clone_val_env(src: Slice<?FlowValId>) -> !AllocErr Vec<?FlowValId, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var dst = Vec<?FlowValId, .A = A, .allocator = alloc>.try_with_capacity(src.len())!;
+    for i in 0usize..src.len() {
+        dst.try_push(src[i].*)!;
+    }
+    dst
+}
+
+fn clone_ty_env(src: Slice<TypeId>) -> !AllocErr Vec<TypeId, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var dst = Vec<TypeId, .A = A, .allocator = alloc>.try_with_capacity(src.len())!;
+    for i in 0usize..src.len() {
+        dst.try_push(src[i].*)!;
+    }
+    dst
+}
+
+fn resolve_val(node_remap: Slice<?FlowValId>, v: FlowValId) -> FlowValId {
+    var cur = v;
+    var hops: usize = 0usize;
+    let limit = node_remap.len();
+    while cur.is_node_out() {
+        let idx = cur.slot_index();
+        break while idx >= limit;
+        let next? = node_remap[idx].* else { break; }
+        break while next.raw_u32() == cur.raw_u32();
+        cur = next;
+        hops += 1usize;
+        break while hops > limit;
+    }
+    cur
+}
+
+fn value_ty_of(graph: *FlowGraph<.A = A, .allocator = alloc>, v: FlowValId, fallback: TypeId) -> TypeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if v.is_node_out() {
+        if FlowNodeId.from_index(v.slot_index()) is nid? do {
+            if graph.result_ty_of(nid) is ty? do {
+                return ty;
+            }
+        }
+    }
+    fallback
+}
+
+-- 提取 `gamma_switch` (#212 §1 规范头) 全部子臂区域 ID（case 臂 + 可选 default 臂）
+fn collect_gamma_switch_arms(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nid: FlowNodeId,
+    out_arms: *Vec<FlowRegionId, .A = A, .allocator = alloc>,
+) -> !AllocErr bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let pkt? = graph.decode_packet(nid) else { return false; }
+    return false while pkt.aux.len_usize() < 2usize;
+    let num_cases = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+    let default_raw = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+    return false while pkt.aux.len_usize() != 2usize + 2usize * num_cases.as(usize);
+    for ci in 0usize..num_cases.as(usize) {
+        let arm_raw = graph.packet_aux(pkt, 3usize + 2usize * ci).unwrap_or(0u32);
+        let arid? = FlowRegionId.new(arm_raw) else { return false; }
+        return false while graph.region_row(arid).is_none();
+        out_arms.try_push(arid)!;
+    }
+    if default_raw != 0u32 {
+        let drid? = FlowRegionId.new(default_raw) else { return false; }
+        return false while graph.region_row(drid).is_none();
+        out_arms.try_push(drid)!;
+    }
+    true
+}
+
+-- 提取 `seq_node` / `handle_scope` 拥有的子区域
+fn owned_child_region_of(graph: *FlowGraph<.A = A, .allocator = alloc>, nid: FlowNodeId) -> ?FlowRegionId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let pkt = graph.decode_packet(nid)?;
+    let raw = graph.packet_aux(pkt, 0usize)?;
+    let rid = FlowRegionId.new(raw)?;
+    let row = graph.region_row(rid)?;
+    let own = row.owner_node?;
+    return null while own.raw_u32() != nid.raw_u32();
+    rid
+}
+
+-- 递归收集某区域子树内所有被 `mem_store` 写入的候选（且存在读取的）槽位掩码
+fn collect_written_slots_in_region(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    slots: Slice<SlotInfo>,
+    written: *Vec<bool, .A = A, .allocator = alloc>,
+    depth: usize,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return while depth > graph.region_count();
+    let rrow? = graph.region_row(rid) else { return; }
+    for k in 0usize..rrow.nodes.len_usize() {
+        let nw? = graph.extra_word(rrow.nodes.start_usize() + k) else { continue; }
+        let nid? = FlowNodeId.new(nw) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+        hot.op match {
+            .mem_store => {
+                if graph.decode_packet(nid) is pkt? do {
+                    if graph.packet_val_in(pkt, 0usize) is ptr_v? do {
+                        if find_slot_index(slots, ptr_v) is sidx? do {
+                            let info = slots[sidx].*;
+                            if info.promotable and info.has_any_load {
+                                written.set(sidx, true);
+                            }
+                        }
+                    }
+                }
+            },
+            .gamma_branch => {
+                if graph.decode_packet(nid) is pkt? do {
+                    if graph.packet_aux(pkt, 0usize).and_then(|r: u32| FlowRegionId.new(r)) is tr? do {
+                        collect_written_slots_in_region(graph, tr, slots, written, depth + 1usize)!;
+                    }
+                    if graph.packet_aux(pkt, 1usize).and_then(|r: u32| FlowRegionId.new(r)) is er? do {
+                        collect_written_slots_in_region(graph, er, slots, written, depth + 1usize)!;
+                    }
+                }
+            },
+            .gamma_switch => {
+                var arms = Vec<FlowRegionId, .A = A, .allocator = alloc>.new();
+                let arms_ok = collect_gamma_switch_arms(graph, nid, arms.ref)!;
+                if arms_ok {
+                    for ai in 0usize..arms.len() {
+                        collect_written_slots_in_region(graph, arms[ai].*, slots, written, depth + 1usize)!;
+                    }
+                }
+            },
+            .theta_loop => {
+                if graph.decode_packet(nid) is pkt? do {
+                    if graph.packet_aux(pkt, 0usize).and_then(|r: u32| FlowRegionId.new(r)) is br? do {
+                        collect_written_slots_in_region(graph, br, slots, written, depth + 1usize)!;
+                    }
+                }
+            },
+            .seq_node or .handle_scope => {
+                if owned_child_region_of(graph, nid) is cr? do {
+                    collect_written_slots_in_region(graph, cr, slots, written, depth + 1usize)!;
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+-- 递归收集区域 `rid` 从节点下标 `start_k` 起所有被 `mem_load` 读取的候选槽位掩码
+fn collect_read_slots_in_region_from(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    start_k: usize,
+    slots: Slice<SlotInfo>,
+    out_read: *Vec<bool, .A = A, .allocator = alloc>,
+    depth: usize,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return while depth > graph.region_count();
+    let rrow? = graph.region_row(rid) else { return; }
+    let n_len = rrow.nodes.len_usize();
+    return while start_k >= n_len;
+    for k in start_k..n_len {
+        let nw? = graph.extra_word(rrow.nodes.start_usize() + k) else { continue; }
+        let nid? = FlowNodeId.new(nw) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+        hot.op match {
+            .mem_load => {
+                if graph.decode_packet(nid) is pkt? do {
+                    if graph.packet_val_in(pkt, 0usize) is ptr_v? do {
+                        if find_slot_index(slots, ptr_v) is sidx? do {
+                            if slots[sidx].*.promotable {
+                                out_read.set(sidx, true);
+                            }
+                        }
+                    }
+                }
+            },
+            .gamma_branch => {
+                if graph.decode_packet(nid) is pkt? do {
+                    if graph.packet_aux(pkt, 0usize).and_then(|r: u32| FlowRegionId.new(r)) is tr? do {
+                        collect_read_slots_in_region_from(
+                            graph,
+                            tr,
+                            0usize,
+                            slots,
+                            out_read,
+                            depth + 1usize,
+                        )!;
+                    }
+                    if graph.packet_aux(pkt, 1usize).and_then(|r: u32| FlowRegionId.new(r)) is er? do {
+                        collect_read_slots_in_region_from(
+                            graph,
+                            er,
+                            0usize,
+                            slots,
+                            out_read,
+                            depth + 1usize,
+                        )!;
+                    }
+                }
+            },
+            .gamma_switch => {
+                var arms = Vec<FlowRegionId, .A = A, .allocator = alloc>.new();
+                let arms_ok = collect_gamma_switch_arms(graph, nid, arms.ref)!;
+                if arms_ok {
+                    for ai in 0usize..arms.len() {
+                        collect_read_slots_in_region_from(
+                            graph,
+                            arms[ai].*,
+                            0usize,
+                            slots,
+                            out_read,
+                            depth + 1usize,
+                        )!;
+                    }
+                }
+            },
+            .theta_loop => {
+                if graph.decode_packet(nid) is pkt? do {
+                    if graph.packet_aux(pkt, 0usize).and_then(|r: u32| FlowRegionId.new(r)) is br? do {
+                        collect_read_slots_in_region_from(
+                            graph,
+                            br,
+                            0usize,
+                            slots,
+                            out_read,
+                            depth + 1usize,
+                        )!;
+                    }
+                }
+            },
+            .seq_node or .handle_scope => {
+                if owned_child_region_of(graph, nid) is cr? do {
+                    collect_read_slots_in_region_from(graph, cr, 0usize, slots, out_read, depth + 1usize)!;
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+-- 阶段 A：保守逃逸分析 + 访问位宽一致性扫描 + 读取存在性标记
+fn scan_promotable_slots(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+) -> !AllocErr Vec<SlotInfo, .A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var slots = Vec<SlotInfo, .A = A, .allocator = alloc>.new();
+
+    for i in 0usize..graph.node_count() {
+        let nid = FlowNodeId.from_index(i).ok_or(AllocErr.InvalidLayout)!;
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+        continue while hot.op.code() != FlowOpKind.stack_slot.code();
+        let sval = FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+        slots
+            .try_push(
+                SlotInfo {
+                    nid: nid,
+                    slot_val: sval,
+                    default_ty: hot.result_ty,
+                    width_hint: 0u32,
+                    promotable: true,
+                    has_any_load: false,
+                },
+            )!;
+    }
+    return slots while slots.is_empty();
+
+    for r in 0usize..graph.region_count() {
+        let rid = FlowRegionId.from_index(r).ok_or(AllocErr.InvalidLayout)!;
+        let rrow? = graph.region_row(rid) else { continue; }
+        for k in 0usize..rrow.results.len_usize() {
+            let rw? = graph.extra_word(rrow.results.start_usize() + k) else { continue; }
+            let fv? = FlowValId.new(rw) else { continue; }
+            if find_slot_index(slots.as_slice(), fv) is sidx? do {
+                var info = slots[sidx].*;
+                info.promotable = false;
+                slots.set(sidx, info);
+            }
+        }
+    }
+
+    for i in 0usize..graph.node_count() {
+        let nid = FlowNodeId.from_index(i).ok_or(AllocErr.InvalidLayout)!;
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+        continue while not hot.flags.is_packet;
+        let pkt? = graph.decode_packet(nid) else { continue; }
+
+        for k in 0usize..pkt.val_in.len_usize() {
+            let fv? = graph.packet_val_in(pkt, k) else { continue; }
+            let sidx? = find_slot_index(slots.as_slice(), fv) else { continue; }
+            var info = slots[sidx].*;
+            continue while not info.promotable;
+
+            let disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+            let width = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+            let is_valid_load =
+                hot.op.code() == FlowOpKind.mem_load.code()
+                    and k == 0usize
+                    and pkt.val_in.len_usize() == 1usize
+                    and not hot.flags.is_volatile
+                    and disp == 0u32;
+            let is_valid_store =
+                hot.op.code() == FlowOpKind.mem_store.code()
+                    and k == 0usize
+                    and pkt.val_in.len_usize() == 2usize
+                    and not hot.flags.is_volatile
+                    and disp == 0u32;
+
+            if is_valid_load or is_valid_store {
+                if is_valid_load {
+                    info.has_any_load = true;
+                }
+                if width != 0u32 {
+                    if info.width_hint == 0u32 {
+                        info.width_hint = width;
+                    } else if info.width_hint != width {
+                        info.promotable = false;
+                    }
+                }
+            } else {
+                info.promotable = false;
+            }
+            slots.set(sidx, info);
+        }
+    }
+
+    slots
+}
+
+-- 阶段 A2：只读支配初始化与结构端口对齐验证（支持任意多出口 `region_out` 投影 + 只写死槽直消）
+fn verify_dominating_defs_in_region(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    slots: *Vec<SlotInfo, .A = A, .allocator = alloc>,
+    defined: *Vec<bool, .A = A, .allocator = alloc>,
+    outer_read_after: Slice<bool>,
+    depth: usize,
+) -> !AllocErr bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return false while depth > graph.region_count();
+    let rrow? = graph.region_row(rid) else { return false; }
+    var rejected_any = false;
+    for k in 0usize..rrow.nodes.len_usize() {
+        let nw? = graph.extra_word(rrow.nodes.start_usize() + k) else { continue; }
+        let nid? = FlowNodeId.new(nw) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+        hot.op match {
+            .mem_load => {
+                if graph.decode_packet(nid) is pkt? do {
+                    if graph.packet_val_in(pkt, 0usize) is ptr_v? do {
+                        if find_slot_index(slots.as_slice(), ptr_v) is sidx? do {
+                            if slots[sidx].*.promotable and not defined[sidx].* {
+                                var info = slots[sidx].*;
+                                info.promotable = false;
+                                slots.set(sidx, info);
+                                rejected_any = true;
+                            }
+                        }
+                    }
+                }
+            },
+            .mem_store => {
+                if graph.decode_packet(nid) is pkt? do {
+                    if graph.packet_val_in(pkt, 0usize) is ptr_v? do {
+                        if find_slot_index(slots.as_slice(), ptr_v) is sidx? do {
+                            if slots[sidx].*.promotable and slots[sidx].*.has_any_load {
+                                defined.set(sidx, true);
+                            }
+                        }
+                    }
+                }
+            },
+            .gamma_branch => {
+                if graph.decode_packet(nid) is pkt? do {
+                    let tr_opt = graph.packet_aux(pkt, 0usize).and_then(|r: u32| FlowRegionId.new(r));
+                    let er_opt = graph.packet_aux(pkt, 1usize).and_then(|r: u32| FlowRegionId.new(r));
+                    if tr_opt is tr? do {
+                        if er_opt is er? do {
+                            let trow? = graph.region_row(tr) else { continue; }
+                            let erow? = graph.region_row(er) else { continue; }
+                            var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after)!;
+                            collect_read_slots_in_region_from(
+                                graph,
+                                rid,
+                                k + 1usize,
+                                slots.as_slice(),
+                                read_after.ref,
+                                0usize,
+                            )!;
+
+                            var written =
+                                Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(slots.len())!;
+                            for _ in 0usize..slots.len() {
+                                written.try_push(false)!;
+                            }
+                            collect_written_slots_in_region(
+                                graph,
+                                tr,
+                                slots.as_slice(),
+                                written.ref,
+                                0usize,
+                            )!;
+                            collect_written_slots_in_region(
+                                graph,
+                                er,
+                                slots.as_slice(),
+                                written.ref,
+                                0usize,
+                            )!;
+
+                            let aligned =
+                                trow.results.len_usize() == erow.results.len_usize()
+                                    and (trow.results.len_usize() == pkt.val_out_tys.len_usize()
+                                        or trow.results.len_usize() == 0usize);
+                            if not aligned {
+                                for s in 0usize..slots.len() {
+                                    if slots[s].*.promotable and written[s].* and read_after[s].* {
+                                        var info = slots[s].*;
+                                        info.promotable = false;
+                                        slots.set(s, info);
+                                        rejected_any = true;
+                                    }
+                                }
+                            }
+
+                            var t_def = clone_bool_vec<.A = A, .alloc = alloc>(defined.as_slice())!;
+                            var e_def = clone_bool_vec<.A = A, .alloc = alloc>(defined.as_slice())!;
+                            let t_rej =
+                                verify_dominating_defs_in_region(
+                                    graph,
+                                    tr,
+                                    slots,
+                                    t_def.ref,
+                                    read_after.as_slice(),
+                                    depth + 1usize,
+                                )!;
+                            if t_rej {
+                                rejected_any = true;
+                            }
+                            let e_rej =
+                                verify_dominating_defs_in_region(
+                                    graph,
+                                    er,
+                                    slots,
+                                    e_def.ref,
+                                    read_after.as_slice(),
+                                    depth + 1usize,
+                                )!;
+                            if e_rej {
+                                rejected_any = true;
+                            }
+                            for s in 0usize..defined.len() {
+                                if written[s].* and not read_after[s].* {
+                                    defined.set(s, false);
+                                } else {
+                                    defined.set(s, t_def[s].* and e_def[s].*);
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            .gamma_switch => {
+                var arms = Vec<FlowRegionId, .A = A, .allocator = alloc>.new();
+                let arms_ok = collect_gamma_switch_arms(graph, nid, arms.ref)!;
+                if arms_ok and not arms.is_empty() {
+                    let pkt = graph.decode_packet(nid).unwrap();
+                    let base_res_len = graph.region_row(arms[0usize].*).unwrap().results.len_usize();
+                    var aligned = base_res_len == pkt.val_out_tys.len_usize() or base_res_len == 0usize;
+                    for ai in 1usize..arms.len() {
+                        if graph.region_row(arms[ai].*).unwrap().results.len_usize() != base_res_len {
+                            aligned = false;
+                            break;
+                        }
+                    }
+                    var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after)!;
+                    collect_read_slots_in_region_from(
+                        graph,
+                        rid,
+                        k + 1usize,
+                        slots.as_slice(),
+                        read_after.ref,
+                        0usize,
+                    )!;
+
+                    var written = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(slots.len())!;
+                    for _ in 0usize..slots.len() {
+                        written.try_push(false)!;
+                    }
+                    for ai in 0usize..arms.len() {
+                        collect_written_slots_in_region(
+                            graph,
+                            arms[ai].*,
+                            slots.as_slice(),
+                            written.ref,
+                            0usize,
+                        )!;
+                    }
+                    if not aligned {
+                        for s in 0usize..slots.len() {
+                            if slots[s].*.promotable and written[s].* and read_after[s].* {
+                                var info = slots[s].*;
+                                info.promotable = false;
+                                slots.set(s, info);
+                                rejected_any = true;
+                            }
+                        }
+                    }
+
+                    var merged_def =
+                        Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(defined.len())!;
+                    for _ in 0usize..defined.len() {
+                        merged_def.try_push(true)!;
+                    }
+                    for ai in 0usize..arms.len() {
+                        var a_def = clone_bool_vec<.A = A, .alloc = alloc>(defined.as_slice())!;
+                        let a_rej =
+                            verify_dominating_defs_in_region(
+                                graph,
+                                arms[ai].*,
+                                slots,
+                                a_def.ref,
+                                read_after.as_slice(),
+                                depth + 1usize,
+                            )!;
+                        if a_rej {
+                            rejected_any = true;
+                        }
+                        for s in 0usize..defined.len() {
+                            merged_def.set(s, merged_def[s].* and a_def[s].*);
+                        }
+                    }
+                    for s in 0usize..defined.len() {
+                        if written[s].* and not read_after[s].* {
+                            defined.set(s, false);
+                        } else {
+                            defined.set(s, merged_def[s].*);
+                        }
+                    }
+                }
+            },
+            .theta_loop => {
+                if graph.decode_packet(nid) is pkt? do {
+                    if graph.packet_aux(pkt, 0usize).and_then(|r: u32| FlowRegionId.new(r)) is br? do {
+                        let brow? = graph.region_row(br) else { continue; }
+                        let k0 = brow.args.len_usize();
+                        let theta_compatible =
+                            pkt.val_in.len_usize() == k0 and brow.results.len_usize() == 1usize + k0;
+
+                        var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after)!;
+                        collect_read_slots_in_region_from(
+                            graph,
+                            rid,
+                            k + 1usize,
+                            slots.as_slice(),
+                            read_after.ref,
+                            0usize,
+                        )!;
+                        var body_outer_read =
+                            clone_bool_vec<.A = A, .alloc = alloc>(read_after.as_slice())!;
+                        collect_read_slots_in_region_from(
+                            graph,
+                            br,
+                            0usize,
+                            slots.as_slice(),
+                            body_outer_read.ref,
+                            0usize,
+                        )!;
+
+                        var written = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(slots.len())!;
+                        for _ in 0usize..slots.len() {
+                            written.try_push(false)!;
+                        }
+                        collect_written_slots_in_region(graph, br, slots.as_slice(), written.ref, 0usize)!;
+
+                        -- 只要循环入口已有支配初始化且 theta 端口兼容，任意多个携带槽均可提升（超出 1 个出口走 region_out！）
+                        for s in 0usize..slots.len() {
+                            continue while not slots[s].*.promotable or not written[s].*;
+                            if not theta_compatible or not defined[s].* {
+                                var info = slots[s].*;
+                                info.promotable = false;
+                                slots.set(s, info);
+                                rejected_any = true;
+                            }
+                        }
+
+                        var b_def = clone_bool_vec<.A = A, .alloc = alloc>(defined.as_slice())!;
+                        let b_rej =
+                            verify_dominating_defs_in_region(
+                                graph,
+                                br,
+                                slots,
+                                b_def.ref,
+                                body_outer_read.as_slice(),
+                                depth + 1usize,
+                            )!;
+                        if b_rej {
+                            rejected_any = true;
+                        }
+                        for s in 0usize..defined.len() {
+                            if written[s].* and not read_after[s].* {
+                                defined.set(s, false);
+                            }
+                        }
+                    }
+                }
+            },
+            .seq_node or .handle_scope => {
+                if owned_child_region_of(graph, nid) is cr? do {
+                    var read_after = clone_bool_vec<.A = A, .alloc = alloc>(outer_read_after)!;
+                    collect_read_slots_in_region_from(
+                        graph,
+                        rid,
+                        k + 1usize,
+                        slots.as_slice(),
+                        read_after.ref,
+                        0usize,
+                    )!;
+                    let c_rej =
+                        verify_dominating_defs_in_region(
+                            graph,
+                            cr,
+                            slots,
+                            defined,
+                            read_after.as_slice(),
+                            depth + 1usize,
+                        )!;
+                    if c_rej {
+                        rejected_any = true;
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    rejected_any
+}

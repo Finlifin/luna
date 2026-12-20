@@ -74,6 +74,8 @@ pub use mem2reg.{Mem2RegReport, promote_stack_slots_to_ssa, try_promote_stack_sl
 pub use nesting.{NestNodeRow, NestingTree, NestingTreeDisplay, build_nesting_tree, try_build_nesting_tree}
 pub use ops.{
     EarlyExitKind,
+    FlowCmpKind,
+    FlowIntBinOp,
     FlowNodeFlags,
     FlowOpKind,
     FlowPacket,

@@ -1,11 +1,11 @@
 {-
-    `luna_flow_ir.ids` — `discrete_tag` 4 字节零开销 Niche 句柄家族。
+    `luna_flow_ir.ids` — `discrete_tag` 4 字节紧凑密集句柄家族（作者规范三路模式变体）。
 
     核心不变量（`flurry-dod-programming` §1）：
-    - 所有句柄均满足 `Type.size_of(?Id) == 4usize`（最高位未编码作 `?Id` niche）；
-    - `FlowValId` 用次高位零开销区分 `region_arg` (`0b00`) 与 `node_out` (`0b01`)；
-    - `StateChainId` 以 `root_io = 0` 锚定根系统 I/O 链；
-    - `DialectOpId` 编码 `[0b0 | dialect: 15 | opcode: 16]`，`dialect == 0` 保留给核心 FlowIR。
+    - 密集索引句柄统一采用 `invalid: 0xFFFF_FFFF, at: 0..0xFFFF_FFFF`，本体恒定 4B，免外层 `?Id` 膨胀；
+    - `FlowValId` 用位前缀零开销区分 `region_arg` (`0b00`) 与 `node_out` (`0b01`)，且 `?FlowValId == 4B`；
+    - `StateChainId` 以 `root_io = 0` 锚定根系统 I/O 链、`invalid: 0xFFFF_FFFF` 为哨兵；
+    - `DialectOpId` 按高 16 位 `dialect` + 低 16 位 `opcode` 编码（`0xFFFF_FFFF` 为 `.invalid` 哨兵）。
 -}
 use builtin.fmt.{ByteWriter, Debug}
 use builtin.math.{bit_and, bit_or}
@@ -17,7 +17,8 @@ use std.sync.{Send, Sync}
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum FlowNodeId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 impl Clone for FlowNodeId {
@@ -58,12 +59,23 @@ unsafe impl Send for FlowNodeId {}
 unsafe impl Sync for FlowNodeId {}
 
 impl FlowNodeId {
-    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
 
     pub pure fn from_index(i: usize) -> ?Self {
-        return null while i >= 0x8000_0000usize;
-        Self.try_from(i.as(u32))
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
     }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
+
+    pub pure fn is_invalid(self) -> bool = self matches .invalid;
+
+    pub pure fn to_opt(self) -> ?Self = if self matches .invalid { null } else { self }
+
+    pub pure fn from_opt(opt: ?Self) -> Self = if opt is id? do { id } else { Self.invalid }
 
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
@@ -74,7 +86,8 @@ impl FlowNodeId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum FlowRegionId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 impl Clone for FlowRegionId {
@@ -115,12 +128,23 @@ unsafe impl Send for FlowRegionId {}
 unsafe impl Sync for FlowRegionId {}
 
 impl FlowRegionId {
-    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
 
     pub pure fn from_index(i: usize) -> ?Self {
-        return null while i >= 0x8000_0000usize;
-        Self.try_from(i.as(u32))
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
     }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
+
+    pub pure fn is_invalid(self) -> bool = self matches .invalid;
+
+    pub pure fn to_opt(self) -> ?Self = if self matches .invalid { null } else { self }
+
+    pub pure fn from_opt(opt: ?Self) -> Self = if opt is id? do { id } else { Self.invalid }
 
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
@@ -199,7 +223,8 @@ impl FlowValId {
 ^attrs.layout.discrete_tag
 pub enum StateChainId {
     root_io = 0,
-    at: (1..0x8000_0000) as index,
+    invalid: 0xFFFF_FFFF,
+    at: 1..0xFFFF_FFFF,
 }
 
 impl Clone for StateChainId {
@@ -240,14 +265,23 @@ unsafe impl Send for StateChainId {}
 unsafe impl Sync for StateChainId {}
 
 impl StateChainId {
-    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
-
-    pub pure fn from_index(i: usize) -> ?Self {
-        return null while i >= 0x8000_0000usize;
-        Self.try_from(i.as(u32))
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        if raw == 0u32 { Self.root_io } else { Self.at(raw) }
     }
 
-    pub pure fn is_root_io(self) -> bool = self.raw_u32() == 0u32;
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0xFFFF_FFFFusize;
+        if i == 0usize { Self.root_io } else { Self.at(i.as(u32)) }
+    }
+
+    pub pure fn is_root_io(self) -> bool = self matches .root_io;
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
+
+    pub pure fn is_invalid(self) -> bool = self matches .invalid;
+
+    pub pure fn to_opt(self) -> ?Self = if self matches .invalid { null } else { self }
 
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
@@ -258,7 +292,8 @@ impl StateChainId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum DialectOpId {
-    op: 0b0 (dialect: BitVec<15>) (opcode: BitVec<16>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 impl Clone for DialectOpId {
@@ -299,15 +334,22 @@ unsafe impl Send for DialectOpId {}
 unsafe impl Sync for DialectOpId {}
 
 impl DialectOpId {
-    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
-
-    pub pure fn make(dialect: u16, opcode: u16) -> ?Self {
-        return null while dialect >= 0x8000u16;
-        let raw = bit_or(dialect.as(u32).wrapping_shl(16u32), opcode.as(u32));
-        Self.try_from(raw)
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
     }
 
-    pub pure fn dialect_u16(self) -> u16 = bit_and(self.raw_u32().wrapping_shr(16u32), 0x7FFFu32).as(u16);
+    pub pure fn make(dialect: u16, opcode: u16) -> ?Self {
+        let raw = bit_or(dialect.as(u32).wrapping_shl(16u32), opcode.as(u32));
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
+
+    pub pure fn is_invalid(self) -> bool = self matches .invalid;
+
+    pub pure fn dialect_u16(self) -> u16 = self.raw_u32().wrapping_shr(16u32).as(u16);
 
     pub pure fn opcode_u16(self) -> u16 = bit_and(self.raw_u32(), 0xFFFFu32).as(u16);
 
@@ -318,7 +360,8 @@ impl DialectOpId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum NestNodeId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 impl Clone for NestNodeId {
@@ -359,12 +402,23 @@ unsafe impl Send for NestNodeId {}
 unsafe impl Sync for NestNodeId {}
 
 impl NestNodeId {
-    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
 
     pub pure fn from_index(i: usize) -> ?Self {
-        return null while i >= 0x8000_0000usize;
-        Self.try_from(i.as(u32))
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
     }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
+
+    pub pure fn is_invalid(self) -> bool = self matches .invalid;
+
+    pub pure fn to_opt(self) -> ?Self = if self matches .invalid { null } else { self }
+
+    pub pure fn from_opt(opt: ?Self) -> Self = if opt is id? do { id } else { Self.invalid }
 
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
@@ -375,7 +429,8 @@ impl NestNodeId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum SplNodeId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 impl Clone for SplNodeId {
@@ -416,12 +471,23 @@ unsafe impl Send for SplNodeId {}
 unsafe impl Sync for SplNodeId {}
 
 impl SplNodeId {
-    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
 
     pub pure fn from_index(i: usize) -> ?Self {
-        return null while i >= 0x8000_0000usize;
-        Self.try_from(i.as(u32))
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
     }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
+
+    pub pure fn is_invalid(self) -> bool = self matches .invalid;
+
+    pub pure fn to_opt(self) -> ?Self = if self matches .invalid { null } else { self }
+
+    pub pure fn from_opt(opt: ?Self) -> Self = if opt is id? do { id } else { Self.invalid }
 
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 

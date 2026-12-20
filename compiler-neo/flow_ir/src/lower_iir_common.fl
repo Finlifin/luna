@@ -1,0 +1,250 @@
+{-
+    `luna_flow_ir.lower_iir_common` — `IirUnit -> FlowGraph` 降级共享映射与辅助构造。
+
+    核心职责：
+    - `LowerResult` 结果结构；
+    - 全 84 条 `RawIirOp` 到 `FlowOpKind` 的完整无遗漏映射（`map_raw_iir_op`）；
+    - 状态链路由（`op_needs_state` / `select_state_chain`）、标志位构造与子区域创建。
+-}
+use graph.{FlowGraph, FlowRegionRow}
+use ho_dosl.StatePartitionPlan;
+use ids.{FlowNodeId, FlowRegionId, StateChainId}
+use luna_base.{ExtraSlice, PurityTier}
+use luna_iir.RawIirOp;
+use ops.{FlowNodeFlags, FlowOpKind, RegionKind}
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
+
+pub struct LowerResult
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub graph: FlowGraph<.A = A, .allocator = allocator>,
+    pub state_plan: StatePartitionPlan<.A = A, .allocator = allocator>,
+    pub lowered_insts: u32,
+}
+
+-- 将全部 84 条 RawIirOp 精确映射到 FlowOpKind（编译期穷尽检查，确保零遗漏！）
+pub pure fn map_raw_iir_op(op: RawIirOp) -> FlowOpKind {
+    op match {
+        -- 0..11 常量与字面量
+        .unit => .const_unit,
+        .lit_bool or .lit_char or .lit_i64 or .lit_u64 => .const_int,
+        .lit_f16 or .lit_bf16 or .lit_f32 or .lit_f64 => .const_float,
+        .lit_str => .const_str,
+        .lit_sym => .const_sym,
+        .lit_term => .const_term,
+        -- 12..15 局部与地址
+        .local => .stack_slot,
+        .fn_ref => .fn_addr,
+        .static_addr => .static_addr,
+        .const_addr => .const_addr,
+        -- 16..20 块与绑定赋值
+        .block => .seq_node,
+        .let_local or .let_pattern or .assign_local => .seq_node,
+        .assign_place => .mem_store,
+        -- 21..27 结构化控制流
+        .if_op => .gamma_branch,
+        .match_op => .gamma_switch,
+        .loop_op => .theta_loop,
+        .break_op or .continue_op or .return_op => .early_exit,
+        .discard_op => .seq_node,
+        -- 28 unsafe 作用域
+        .unsafe_scope => .seq_node,
+        -- 29..33 调用与动态分派
+        .call_direct => .apply_direct,
+        .call_indirect => .apply_indirect,
+        .intrinsic_op => .intrinsic_call,
+        .dyn_cast => .dyn_cast,
+        .dyn_call => .apply_dyn,
+        -- 34..42 聚合与闭包
+        .tuple => .tuple_make,
+        .array => .array_make,
+        .record or .anon_record => .record_make,
+        .variant_unit or .variant_op => .variant_make,
+        .field or .anon_field => .field_get,
+        .closure => .lambda_fn,
+        -- 43..52 算术、比较与逻辑
+        .int_neg => .int_unary,
+        .int_binary => .int_binary,
+        .float_neg => .float_unary,
+        .float_binary => .float_binary,
+        .scalar_cmp => .scalar_cmp,
+        .bit_eq => .bit_eq,
+        .not_op or .and_op or .or_op => .bool_logic,
+        .unary_conv => .scalar_conv,
+        -- 53..59 精确零 poison BitVec
+        .bit_index => .bit_index,
+        .bit_concat => .bit_concat,
+        .bit_slice => .bit_slice,
+        .bit_window => .bit_window,
+        .bit_assign or .bit_update => .bit_update,
+        .bit_write_ptr => .bit_mem_write,
+        -- 60..66 指针与可选
+        .address_of => .stack_slot,
+        .read_ptr => .mem_load,
+        .write_ptr => .mem_store,
+        .ptr_field or .ptr_anon_field => .ptr_field,
+        .optional_present => .opt_some,
+        .optional_absent => .opt_none,
+        -- 67..73, 82 错误行与代数效应（严格分离）
+        .error_wrap => .err_wrap,
+        .error_elim => .err_elim,
+        .effect_computation or .effect_run or .effect_handle => .handle_scope,
+        .effect_request => .eff_request,
+        .effect_resume => .eff_resume,
+        .effect_using => .eff_stack_pool,
+        -- 74..81, 83 OSDC 展开、陷阱与杂项
+        .cleanup_scope => .osdc_drop_node,
+        .drop_call or .drop_trait_object or .drop_call_ptr => .osdc_drop_call,
+        .runtime_check or .abort_oom => .runtime_trap,
+        .ptr_elem => .ptr_elem,
+        .union_init => .union_make,
+        .enum_variant_index => .enum_tag_get,
+    }
+}
+
+fn op_needs_state(op: RawIirOp) -> bool {
+    op match {
+        .read_ptr
+        or .write_ptr
+        or .assign_place
+        or .bit_write_ptr
+        or .call_direct
+        or .call_indirect
+        or .dyn_call
+        or .intrinsic_op
+        or .effect_computation
+        or .effect_run
+        or .effect_request
+        or .effect_handle
+        or .effect_resume
+        or .effect_using
+        or .cleanup_scope
+        or .drop_call
+        or .drop_trait_object
+        or .drop_call_ptr
+        or .runtime_check
+        or .abort_oom => true,
+        _ => false,
+    }
+}
+
+fn select_state_chain(
+    op: RawIirOp,
+    plan: *StatePartitionPlan<.A = A, .allocator = alloc>,
+    param_hint: ?u32,
+) -> ?StateChainId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    op match {
+        .cleanup_scope
+        or .drop_call
+        or .drop_trait_object
+        or .drop_call_ptr => { plan.unwind_chain.*.unwrap_or(plan.io_chain.*) },
+        .effect_computation
+        or .effect_run
+        or .effect_request
+        or .effect_handle
+        or .effect_resume
+        or .effect_using => { plan.effect_chain.*.unwrap_or(plan.io_chain.*) },
+        .runtime_check or .abort_oom => plan.io_chain.*,
+        .read_ptr => {
+            if param_hint is pidx? do {
+                if plan.access_for_param(pidx) is acc? do {
+                    acc match {
+                        .pure_readonly => return null,
+                        .disjoint_chain(cid) => return cid,
+                        .shared_mutable(cid) => return cid,
+                        .volatile_chain(cid) => return cid,
+                    }
+                }
+            }
+            if plan.fn_purity.* matches .p5 {
+                return null;
+            }
+            plan.fallback_mem_chain()
+        },
+        .write_ptr or .assign_place or .bit_write_ptr => {
+            if param_hint is pidx? do {
+                if plan.access_for_param(pidx) is acc? do {
+                    acc match {
+                        .disjoint_chain(cid) => return cid,
+                        .shared_mutable(cid) => return cid,
+                        .volatile_chain(cid) => return cid,
+                        .pure_readonly => return plan.fallback_mem_chain(),
+                    }
+                }
+            }
+            plan.fallback_mem_chain()
+        },
+        .call_direct or .call_indirect or .dyn_call or .intrinsic_op => { plan.io_chain.* },
+        _ => null,
+    }
+}
+
+fn build_flags(op: RawIirOp, is_packet: bool, has_state: bool, is_cold: bool) -> FlowNodeFlags {
+    var base = if is_packet {
+        if has_state { FlowNodeFlags.STATEFUL_PACKET } else { FlowNodeFlags.PURE_PACKET }
+    } else {
+        FlowNodeFlags.PURE_INLINE
+    }
+    base.is_cold = is_cold;
+    op match {
+        .int_binary => {
+            -- 整数二元默认保留 checked_trap 契约（除非前端已证 elided_proven）
+            base.no_trap = false;
+            base.purity_bits = 4u3;
+        },
+        .runtime_check or .abort_oom => {
+            base.no_trap = false;
+            base.is_cold = true;
+            base.purity_bits = 1u3;
+        },
+        .loop_op => {
+            base.terminates = false;
+            base.purity_bits = 3u3;
+        },
+        .effect_request or .effect_handle or .effect_resume => {
+            base.purity_bits = 1u3;
+            base.has_state_edge = true;
+        },
+        _ => {},
+    }
+    base
+}
+
+fn build_child_region_for_op(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    parent: FlowRegionId,
+    owner: FlowNodeId,
+    kind: RegionKind,
+    purity: PurityTier,
+) -> !AllocErr FlowRegionId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    graph
+        .try_append_region(
+            FlowRegionRow {
+                kind: kind,
+                purity_bound: purity,
+                owner_node: owner,
+                parent: parent,
+                args: ExtraSlice.EMPTY,
+                results: ExtraSlice.EMPTY,
+                state_in: ExtraSlice.EMPTY,
+                state_out: ExtraSlice.EMPTY,
+                nodes: ExtraSlice.EMPTY,
+            },
+        )
+}
+
+-- 扫描 IirUnit 中是否包含结构化控制流或局部绑定指令（需要层次化 RVSDG 区域 + var SSA 穿透）

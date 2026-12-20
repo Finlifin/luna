@@ -571,12 +571,13 @@ use soa_kit.{SoaRecord, SoaVec}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
--- 共享底层 31-bit 密集句柄，最高位留作 ?Id 的 4B niche（Type.size_of(?FlowNodeId) == 4usize）
+-- 共享底层 32-bit 密集句柄，内建 .invalid = 0xFFFF_FFFF 哨兵（Type.size_of(FlowNodeId) == 4usize）
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
-enum FlowDenseU31 {
-    at: 0b0 (index: BitVec<31>),
+enum FlowDenseU32 {
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 pub struct FlowNodeTag {}
@@ -586,7 +587,7 @@ pub struct EClassTag {}
 pub struct ENodeTag {}
 
 pub struct FlowId where Tag {
-    raw: FlowDenseU31,
+    raw: FlowDenseU32,
 }
 
 pub typealias FlowNodeId = FlowId<FlowNodeTag>;
