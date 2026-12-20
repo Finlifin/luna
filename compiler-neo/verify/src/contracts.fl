@@ -253,7 +253,8 @@ fn views(
             if symbolic.is_none() => {
             let out_ty = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core;
             let out_is_pointer = if pool is store? do {
-                store.tag_of(out_ty) == luna_pool.RawTermTag.pointer
+                let carrier = memory_flow.argument_carrier(store, out_ty)!;
+                store.tag_of(carrier) == luna_pool.RawTermTag.pointer
             } else {
                 false
             }
@@ -266,7 +267,8 @@ fn views(
                 let arg = call.argument(body, i)!;
                 let arg_ty = body.ty_of(arg).ok_or(VerifyErr.CfgMalformed)!.core;
                 let is_pointer = if pool is store? do {
-                    store.tag_of(arg_ty) == luna_pool.RawTermTag.pointer
+                    let carrier = memory_flow.argument_carrier(store, arg_ty)!;
+                    store.tag_of(carrier) == luna_pool.RawTermTag.pointer
                 } else {
                     false
                 }
@@ -600,6 +602,75 @@ fn formal_path(
     path
 }
 
+struct EffectBinding {
+    local: luna_body_ir.LocalIdx,
+    facts: Vec<Fact>,
+}
+
+fn effect_step(
+    pool: ?*SemanticPool<>,
+    body: *BodyIr<>,
+    id: ExprId,
+    scope: *Vec<EffectBinding>,
+    depth: u32,
+    bindings: Slice<Binding>,
+    choices: ?Slice<Place>,
+) -> !VerifyErr void {
+    return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
+    let node = BodyExprView<.body = body> { id: id }
+    node match {
+        .unit_val => {},
+        .control_flow(.block { statements, result, ... }) => {
+            for i in 0usize..statements.len_usize() {
+                effect_step(
+                    pool,
+                    body,
+                    extra_expr(body, statements, i)!,
+                    scope,
+                    depth + 1u32,
+                    bindings,
+                    choices,
+                )!;
+            }
+            if result is last? do {
+                effect_step(pool, body, last, scope, depth + 1u32, bindings, choices)!;
+            }
+        },
+        .local_write(.bind { local, value }) or .local_write(.assign { local, value }) => {
+            let meta = body.locals_slice().get(local.index()).ok_or(VerifyErr.CfgMalformed)!;
+            return error VerifyErr.CfgMalformed while meta.is_param or meta.is_env_param;
+            if meta.is_comptime {
+                let init = BodyExprView<.body = body> { id: value }
+                if init is .constant(_) do {
+                    return;
+                }
+                return error VerifyErr.CfgMalformed;
+            }
+            return error VerifyErr.CfgMalformed while meta.ty.core != TermId.ty_memory_effect;
+            var next = Vec<Fact>.new();
+            collect(
+                pool,
+                body,
+                value,
+                next.ref,
+                depth + 1u32,
+                false,
+                .bindings = bindings,
+                .choices = choices,
+                .effect_bindings = scope.as_slice(),
+            )!;
+            for i in 0usize..scope.len() {
+                if scope.get_ref(i).unwrap().local.* == local {
+                    scope.get_ref(i).unwrap().facts.* = next;
+                    return;
+                }
+            }
+            scope.push(EffectBinding { local: local, facts: next });
+        },
+        _ => return error VerifyErr.CfgMalformed,
+    }
+}
+
 fn collect(
     pool: ?*SemanticPool<>,
     body: *BodyIr<>,
@@ -609,10 +680,65 @@ fn collect(
     requirement: bool,
     .bindings: Slice<Binding> = Slice<Binding>.empty(),
     .choices: ?Slice<Place> = null,
+    .effect_bindings: Slice<EffectBinding> = Slice<EffectBinding>.empty(),
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
     let v = BodyExprView<.body = body> { id: id }
     v match {
+        .control_flow(.block { statements, result: operand?, ... }) if not requirement => {
+            if statements.is_empty() {
+                collect(
+                    pool,
+                    body,
+                    operand,
+                    out,
+                    depth + 1u32,
+                    false,
+                    .bindings = bindings,
+                    .choices = choices,
+                    .effect_bindings = effect_bindings,
+                )!;
+                return;
+            }
+            var scope = Vec<EffectBinding>.new();
+            for i in 0usize..effect_bindings.len() {
+                var copied = Vec<Fact>.new();
+                copied.extend_from_slice(effect_bindings[i].facts.as_slice());
+                scope.push(EffectBinding { local: effect_bindings[i].local.*, facts: copied });
+            }
+            for i in 0usize..statements.len_usize() {
+                effect_step(
+                    pool,
+                    body,
+                    extra_expr(body, statements, i)!,
+                    scope.ref,
+                    depth + 1u32,
+                    bindings,
+                    choices,
+                )!;
+            }
+            collect(
+                pool,
+                body,
+                operand,
+                out,
+                depth + 1u32,
+                false,
+                .bindings = bindings,
+                .choices = choices,
+                .effect_bindings = scope.as_slice(),
+            )!;
+        },
+        .local_read(local) if not requirement => {
+            var found = false;
+            for i in 0usize..effect_bindings.len() {
+                continue while effect_bindings[i].local.* != local;
+                out.extend_from_slice(effect_bindings[i].facts.as_slice());
+                found = true;
+                break;
+            }
+            return error VerifyErr.CfgMalformed while not found;
+        },
         .control_flow(.select_arm { scrutinee, plan, ... }) if not requirement => {
             let p = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!;
             return error VerifyErr.CfgMalformed while not p.is_exhaustive or not body.validate_plan(p);
@@ -734,6 +860,7 @@ fn collect(
                 requirement,
                 .bindings = bindings,
                 .choices = choices,
+                .effect_bindings = effect_bindings,
             )!;
             collect(
                 pool,
@@ -744,6 +871,7 @@ fn collect(
                 requirement,
                 .bindings = bindings,
                 .choices = choices,
+                .effect_bindings = effect_bindings,
             )!;
         },
 
@@ -999,14 +1127,76 @@ test unsafe_pointer_projection_call_in_trait_effect_resolves_receiver {
     let as_ptr = DeclId.new(9u32).unwrap();
     var b = BodyIrBuilder<>.new(owner);
     let ptr_ty = TypeRef.pure_core(TermId.ty_ptr_u8);
+    let formal = pool.ref.try_bound(0u32, 0u32, 2u32).unwrap();
+    let reach_words = [TermId.ty_ptr_u8.raw_u32(), TermId.ty_reachability.raw_u32(), formal.raw_u32()];
+    let reach_ptr =
+        TypeRef.pure_core(pool.ref.intern(luna_pool.RawTermTag.refinement, 0u32, reach_words.as_slice()));
     let recv = b.push_local(memory_tests.param(ptr_ty)).unwrap();
     let recv_expr = b.local_read(recv).unwrap();
     let callee = b.push_expr(RawOp.function, as_ptr.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_unit));
     let args = [recv_expr];
-    let proj = b.call(callee, args.as_slice(), ptr_ty).unwrap();
-    let unsafe_expr = b.push_expr(RawOp.unsafe_scope, proj.raw_u32().as(u64), ptr_ty);
+    let proj = b.call(callee, args.as_slice(), reach_ptr).unwrap();
+    let unsafe_expr = b.push_expr(RawOp.unsafe_scope, proj.raw_u32().as(u64), reach_ptr);
     let body = b.finish(unsafe_expr).unwrap();
 
     let resolved = formal_path(pool.ref, body.ref, unsafe_expr, Slice<Binding>.empty()).unwrap();
     std.panic.assert_eq(resolved, Place { root: .param, ordinal: 0u32 });
+}
+
+test memory_effect_block_accumulator_collects_joined_facts {
+    var pool = luna_pool.SemanticPool<>.new();
+    let owner = DeclId.new(4u32).unwrap();
+    var b = BodyIrBuilder<>.new(owner);
+    let ptr_ty = TypeRef.pure_core(TermId.ty_ptr_u8);
+    let eff_ty = TypeRef.pure_core(TermId.ty_memory_effect);
+    let void_ty = TypeRef.pure_core(TermId.ty_unit);
+    let p0 = b.push_local(memory_tests.param(ptr_ty)).unwrap();
+    let p1 = b.push_local(memory_tests.param(ptr_ty)).unwrap();
+    let acc =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: eff_ty,
+                    is_mutable: true,
+                    is_param: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
+    let r0 = b.local_read(p0).unwrap();
+    let r1 = b.local_read(p1).unwrap();
+    let e0 =
+        b
+            .packet_expr(
+                RawOp.mem_effect_atomic,
+                .word(0u32),
+                [BodyOperand.expr(r0), .word(u32.MAX)].as_slice(),
+                eff_ty,
+            )
+            .unwrap();
+    let e1 =
+        b
+            .packet_expr(
+                RawOp.mem_effect_atomic,
+                .word(0u32),
+                [BodyOperand.expr(r1), .word(u32.MAX)].as_slice(),
+                eff_ty,
+            )
+            .unwrap();
+    let bind_acc = b.push_expr(RawOp.let_op, pack2(acc.raw_u32(), e0.raw_u32()), void_ty);
+    let read_acc = b.local_read(acc).unwrap();
+    let joined = b.push_expr(RawOp.mem_effect_join, pack2(read_acc.raw_u32(), e1.raw_u32()), eff_ty);
+    let assign_acc = b.push_expr(RawOp.assign_local, pack2(acc.raw_u32(), joined.raw_u32()), void_ty);
+    let final_acc = b.local_read(acc).unwrap();
+    let stmts = [bind_acc, assign_acc];
+    let root = b.block(stmts.as_slice(), final_acc, eff_ty).unwrap();
+    let body = b.finish(root).unwrap();
+
+    var facts = Vec<Fact>.new();
+    collect(pool.ref, body.ref, root, facts.ref, 0u32, false).unwrap();
+    std.panic.assert_eq(facts.len(), 2usize);
+    std.panic.assert_eq(facts.get(0usize).unwrap().place, Place { root: .param, ordinal: 0u32 });
+    std.panic.assert_eq(facts.get(1usize).unwrap().place, Place { root: .param, ordinal: 1u32 });
 }

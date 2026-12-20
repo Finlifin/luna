@@ -17,8 +17,16 @@ struct Domain {
 
 fn field_count(pool: *SemanticPool<>, payload: TermId) -> !ComptimeErr usize {
     return 0usize while payload == TermId.ty_unit;
-    return error ComptimeErr.InvalidValue while pool.tag_of(payload) != .record;
+    return 1usize while pool.tag_of(payload) != .record;
     pool.extra_word(payload, 0usize).ok_or(ComptimeErr.InvalidValue)!.as(usize)
+}
+
+fn single_payload_type(pool: *SemanticPool<>, payload: TermId) -> !ComptimeErr TermId {
+    return payload while pool.tag_of(payload) != .record;
+    let raw = pool.extra_word(payload, 2usize).ok_or(ComptimeErr.InvalidValue)!;
+    let ty = TermId.from_raw(raw).ok_or(ComptimeErr.InvalidValue)!;
+    return error ComptimeErr.InvalidValue while not pool.contains(ty);
+    ty
 }
 
 fn bit_field(pool: *SemanticPool<>, payload: TermId, index: usize) -> !ComptimeErr TermId {
@@ -78,6 +86,13 @@ impl:encoded Vm {
         let payload = domain.members.get(row.aux.as(usize)).ok_or(ComptimeErr.InvalidValue)!;
         return error ComptimeErr.InvalidValue while field_count(pool, payload)! != row.count;
         let leaf = repr.leaf(pool, row.aux.as(usize)).ok_or(ComptimeErr.InvalidValue)!;
+        if row.count == 1usize and (leaf.is_range or leaf.captures == 0u128) {
+            let field_ty = single_payload_type(pool, payload)!;
+            let field = self.unpack(self.arena.field(value, 0usize)!, field_ty)!;
+            let raw = self.unsigned_word(field, repr.width)!;
+            return error ComptimeErr.InvalidValue while not leaf.accepts(raw);
+            return self.word_bits(raw, target);
+        }
         var fields = CaptureFields.new(repr, leaf);
         var raw = 0u128;
         return error ComptimeErr.InvalidValue while row.width > 4usize;
@@ -86,7 +101,7 @@ impl:encoded Vm {
         }
         return error ComptimeErr.InvalidValue while row.width != 0usize
             and not repr.valid_residue(leaf, raw, row.width);
-        raw += leaf.value;
+        raw += if leaf.is_range { leaf.range_lo } else { leaf.value }
         for i in 0usize..row.count {
             let ty = bit_field(pool, payload, i)!;
             let width = pool.data_of(ty);
@@ -113,6 +128,27 @@ impl:encoded Vm {
             continue while not leaf.accepts(raw);
             let payload = domain.members.get(i).unwrap();
             let count = field_count(pool, payload)!;
+            if count == 1usize and (leaf.is_range or leaf.captures == 0u128) {
+                let field_ty = single_payload_type(pool, payload)!;
+                let result = self.arena.allocate(ArenaObjKind.ENUM, ty, i.as(u32), 1usize, 0usize)!;
+                let whole = if pool.tag_of(field_ty) == .primitive_bitvec {
+                    self.word_bits(raw, field_ty)!
+                } else {
+                    let words =
+                        [
+                            raw'bitvec[0..32].as(u32),
+                            raw.wrapping_shr(32u32)'bitvec[0..32].as(u32),
+                            raw.wrapping_shr(64u32)'bitvec[0..32].as(u32),
+                            raw.wrapping_shr(96u32)'bitvec[0..32].as(u32),
+                        ];
+                    let big = num_big.BigInt<>.from_words(words.as_slice())! {
+                        _ => return error ComptimeErr.AllocationFailed,
+                    }
+                    self.store_number(big.ref, field_ty)!
+                }
+                self.arena.replace(result, 0usize, whole)!;
+                return result;
+            }
 
             -- Preserve anonymous bits in the value without inventing fields.
             let declared = builtin.math.bit_or(leaf.mask, leaf.captures);

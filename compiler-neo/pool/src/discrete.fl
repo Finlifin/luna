@@ -133,6 +133,14 @@ impl BitEncoding {
         builtin.math.bit_and(raw, self.mask) == self.value
     }
 
+    pub fn is_singleton(self, width: u32) -> bool {
+        return false while width == 0u32 or width > 128u32;
+        if self.is_range {
+            return self.range_lo == self.range_hi;
+        }
+        self.mask == low_bits(width)
+    }
+
     fn valid(self, width: u32) -> bool {
         let limit = low_bits(width);
         if self.is_range {
@@ -418,6 +426,31 @@ fn bit_value(pool: *SemanticPool<>, term: TermId) -> ?Tuple<u128, u32> {
     (value, width)
 }
 
+fn int_or_bit_value(pool: *SemanticPool<>, term: TermId, expected_width: u32) -> ?u128 {
+    return null while not pool.contains(term) or expected_width == 0u32 or expected_width > 128u32;
+    let limit = low_bits(expected_width);
+    pool.tag_of(term) match {
+        .val_bitvec => {
+            let (value, width) = bit_value(pool, term)?;
+            return null while width != expected_width;
+            value
+        },
+        .val_int => {
+            let raw = pool.data_of(term).as(u128);
+            return null while raw > limit;
+            raw
+        },
+        .val_int_big => {
+            let count = pool.extra_word(term, 0usize)?.as(usize);
+            return null while count == 0usize or count > 4usize;
+            let raw = plane(pool, term, 1usize, count)?;
+            return null while raw > limit;
+            raw
+        },
+        _ => null,
+    }
+}
+
 impl EnumRepr {
     pub fn valid_residue(self, leaf: BitEncoding, value: u128, words: usize) -> bool =
         words == limbs(self.width)
@@ -432,6 +465,16 @@ impl EnumRepr {
         let index = pool.extra_word(term, 1usize)?;
         let count = pool.extra_word(term, 2usize)?.as(usize);
         let leaf = self.leaf(pool, index.as(usize))?;
+        if count == 0usize and leaf.is_range {
+            return null while leaf.range_lo != leaf.range_hi;
+            return leaf.range_lo;
+        }
+        if count == 1usize and (leaf.is_range or leaf.captures == 0u128) {
+            let child = TermId.from_raw(pool.extra_word(term, 3usize)?)?;
+            let raw = int_or_bit_value(pool, child, self.width)?;
+            return null while not leaf.accepts(raw);
+            return raw;
+        }
         var raw = leaf.value;
         var fields = CaptureFields.new(self, leaf);
         for i in 0usize..count {
@@ -521,4 +564,37 @@ test discrete_range_encodings_check_overlaps_cardinality_and_roundtrip {
     let frozen_sym = sym.freeze(pool.ref, TermId.ty_u32).unwrap();
     let checked_sym = EnumRepr.checked(pool.ref, TermId.ty_u32, frozen_sym.bits, 2usize).unwrap();
     std.panic.assert(not checked_sym.exhaustive);
+
+    -- SlotId { invalid: 0xFFFF, at: 0..0xFFFF } singleton vs multi-element and frozen_word.
+    var slot = EncodingTable.new(16u32).unwrap();
+    let inv = BitEncoding.fixed(16u32, 0xFFFFu128).unwrap();
+    let at = BitEncoding.range(16u32, 0u128, 0xFFFEu128).unwrap();
+    std.panic.assert(inv.is_singleton(16u32));
+    std.panic.assert(not at.is_singleton(16u32));
+    std.panic.assert(BitEncoding.range(16u32, 5u128, 5u128).unwrap().is_singleton(16u32));
+    std.panic.assert(slot.append(inv));
+    std.panic.assert(slot.append(at));
+    std.panic.assert(slot.exhaustive());
+    let slot_repr = slot.freeze(pool.ref, TermId.ty_u16).unwrap();
+    let slot_core = pool.alloc_term(RawTermTag.nominal_nullary, 1u32);
+    let inv_term = pool.intern(RawTermTag.val_nominal, 0u32, [slot_core.raw_u32(), 0u32, 0u32].as_slice());
+    std.panic.assert_eq(slot_repr.frozen_word(pool.ref, inv_term).unwrap(), 0xFFFFu128);
+    let ok_val = pool.alloc_term(RawTermTag.val_int, 42u32);
+    let at_ok =
+        pool
+            .intern(
+                RawTermTag.val_nominal,
+                0u32,
+                [slot_core.raw_u32(), 1u32, 1u32, ok_val.raw_u32()].as_slice(),
+            );
+    std.panic.assert_eq(slot_repr.frozen_word(pool.ref, at_ok).unwrap(), 42u128);
+    let bad_val = pool.alloc_term(RawTermTag.val_int, 0xFFFFu32);
+    let at_bad =
+        pool
+            .intern(
+                RawTermTag.val_nominal,
+                0u32,
+                [slot_core.raw_u32(), 1u32, 1u32, bad_val.raw_u32()].as_slice(),
+            );
+    std.panic.assert(slot_repr.frozen_word(pool.ref, at_bad).is_none());
 }

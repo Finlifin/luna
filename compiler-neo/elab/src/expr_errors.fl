@@ -506,6 +506,31 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.emit(n, RawOp.error_propagate, value.raw_u32().as(u64), self.operand_type(row).unwrap())
     }
 
+    fn const_unsigned_expr(*self, id: ExprId) -> ?u128 {
+        let body = self.unit.*.body.body;
+        let idx = id.index();
+        let op = body.ops_slice().get(idx)?;
+        let data = body.data_slice().get(idx)?;
+        if op == RawOp.lit_u64 {
+            return data.as(u128);
+        }
+        return null while op != RawOp.lit_term;
+        let term = TermId.from_raw(data.as(u32))?;
+        if fc.pool.tag_of(term) == RawTermTag.val_bitvec {
+            let width = fc.pool.extra_word(term, 0usize)?;
+            return null while width == 0u32 or width > 128u32;
+            let limbs = (width.as(usize) + 31usize) / 32usize;
+            var raw = 0u128;
+            for i in 0usize..limbs {
+                raw += fc.pool.extra_word(term, 1usize + i)?.as(u128).wrapping_shl(i.as(u32) * 32u32);
+            }
+            return raw;
+        }
+        let n = flat_numbers.read(fc.pool, term)?;
+        return null while n.negative;
+        n.magnitude
+    }
+
     fn constructor(*self, n: HirNode, t: TypeRef, name: SymId, args: ?HirNode) -> !ElabErr ExprId {
         let target = self.value_operand(t).ok_or(ElabErr.InvalidType)!;
         let (id, index, entry, _) = self.variant(target, name)! {
@@ -531,6 +556,12 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 values.push(null);
             }
 
+            let encoding_repr: ?luna_pool.EnumRepr = fc.metadata(id) match {
+                m! => m.encoding,
+                error _ => null,
+            }
+            let encoding_leaf = infra_headers.variant_encoding_leaf(fc, id, index.as(usize));
+
             for i in 0usize..count {
                 var source = self.child(call, i + 1usize)!;
                 var at = i;
@@ -544,8 +575,59 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 return error ElabErr.InvalidCall while values.get(at).unwrap().is_some();
                 let kind = self.payload_field(target, id, entry.ref, at)!;
                 var value = self.check(source, kind)!;
+                var materialized = false;
 
-                if entry.named {
+                if count == 1usize {
+                    if encoding_leaf is (leaf, width)? do {
+                        if leaf.is_range or leaf.captures == 0u128 {
+                            if self.const_unsigned_expr(value) is raw? do {
+                                return error ElabErr.InvalidCall while not leaf.accepts(raw);
+                            } else if encoding_repr is repr? do {
+                                let max_val = if width == 128u32 {
+                                    u128.MAX
+                                } else {
+                                    1u128.wrapping_shl(width) - 1u128
+                                }
+                                let full_domain =
+                                    (leaf.is_range and leaf.range_lo == 0u128 and leaf.range_hi == max_val)
+                                        or (not leaf.is_range and leaf.mask == 0u128);
+                                if not full_domain {
+                                    let once = self.materialize(n, value)!;
+                                    steps.push(once.binding);
+                                    value = once.value;
+                                    materialized = true;
+                                    let domain = self.bit_domain(repr.width);
+                                    let bits = if domain.core == repr.base {
+                                        value
+                                    } else {
+                                        self.emit(n, RawOp.take_view, value.raw_u32().as(u64), domain)
+                                    }
+                                    let accepted =
+                                        self
+                                            .encoding_matches(
+                                                n,
+                                                repr,
+                                                bits,
+                                                index.as(usize),
+                                                index.as(usize) + 1usize,
+                                            )!;
+                                    let role = luna_body_ir.PredicateRole.assumption.code();
+                                    let guard =
+                                        self
+                                            .emit(
+                                                n,
+                                                RawOp.predicate_op,
+                                                luna_body_ir.pack_sub(role, accepted.raw_u32()),
+                                                ty(TermId.ty_void),
+                                            );
+                                    steps.push(guard);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if entry.named and not materialized {
                     value = self.materialize(n, value)!.append(steps.ref);
                 }
 

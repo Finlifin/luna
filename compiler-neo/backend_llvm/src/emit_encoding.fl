@@ -20,9 +20,56 @@ impl:discrete Writer {
         self.ir.put(low, high, 64u32, false)
     }
 
+    fn leaf_matches_cond(
+        *self,
+        repr: EnumRepr,
+        leaf: luna_pool.BitEncoding,
+        raw: Operand,
+    ) -> !LlvmBackendErr Operand {
+        let max_val = if repr.width == 128u32 { u128.MAX } else { 1u128.wrapping_shl(repr.width) - 1u128 }
+        if leaf.is_range {
+            return when {
+                leaf.range_lo
+                    == leaf.range_hi => self.ir.cmp(.eq, raw, self.enum_word(repr, leaf.range_lo)!),
+                leaf.range_lo == 0u128 and leaf.range_hi == max_val => self.ir.number(.integer(1u32), 1u64),
+                leaf.range_lo == 0u128 => self.ir.cmp(.ule, raw, self.enum_word(repr, leaf.range_hi)!),
+                leaf.range_hi == max_val => self.ir.cmp(.uge, raw, self.enum_word(repr, leaf.range_lo)!),
+                else => {
+                    let ge = self.ir.cmp(.uge, raw, self.enum_word(repr, leaf.range_lo)!);
+                    let le = self.ir.cmp(.ule, raw, self.enum_word(repr, leaf.range_hi)!);
+                    self.ir.math(.bit_and, ge, le)
+                },
+            }
+        }
+        return self.ir.number(.integer(1u32), 1u64) while leaf.mask == 0u128;
+        let masked = self.ir.math(.bit_and, raw, self.enum_word(repr, leaf.mask)!);
+        self.ir.cmp(.eq, masked, self.enum_word(repr, leaf.value)!)
+    }
+
     fn encoded_variant(*self, c: Construct, repr: EnumRepr, tag: u32) -> !LlvmBackendErr Operand {
         let pool = self.frame.module.*.pool.*;
         let leaf = repr.leaf(pool, tag.as(usize)).ok_or(LlvmBackendErr.VerificationFailed)!;
+        if c.fields.len() == 0usize {
+            return self.enum_word(repr, if leaf.is_range { leaf.range_lo } else { leaf.value });
+        }
+        if c.fields.len() == 1usize and (leaf.is_range or leaf.captures == 0u128) {
+            let child = self.frame.unit.*.input(c.fields, 0usize).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let raw = self.ir.raw(self.visit(child)!)!;
+            return error LlvmBackendErr.VerificationFailed while kind_of(raw) != .integer(repr.width);
+            let max_val = if repr.width == 128u32 {
+                u128.MAX
+            } else {
+                1u128.wrapping_shl(repr.width) - 1u128
+            }
+            let full_domain =
+                (leaf.is_range and leaf.range_lo == 0u128 and leaf.range_hi == max_val)
+                    or (not leaf.is_range and leaf.mask == 0u128);
+            if not full_domain {
+                let ok = self.leaf_matches_cond(repr, leaf, raw)!;
+                self.emit_cond_trap(ok);
+            }
+            return raw;
+        }
         var result = self.enum_word(repr, leaf.value)!;
         var remaining = luna_pool.CaptureFields.new(repr, leaf);
         for i in 0usize..c.fields.len() {
@@ -44,8 +91,7 @@ impl:discrete Writer {
         var tag = self.ir.number(domain, u32.MAX.as(u64));
         for i in 0usize..count.as(usize) {
             let leaf = repr.leaf(pool, i).ok_or(LlvmBackendErr.VerificationFailed)!;
-            let masked = self.ir.math(.bit_and, raw, self.enum_word(repr, leaf.mask)!);
-            let selected = self.ir.cmp(.eq, masked, self.enum_word(repr, leaf.value)!);
+            let selected = self.leaf_matches_cond(repr, leaf, raw)!;
             tag = self.ir.choose(selected, self.ir.number(domain, i.as(u64)), tag);
         }
         tag
@@ -65,8 +111,19 @@ impl:discrete Writer {
         }
         let pool = m.pool.*;
         let leaf = repr.leaf(pool, tag.as(usize)).ok_or(LlvmBackendErr.VerificationFailed)!;
-        var remaining = luna_pool.CaptureFields.new(repr, leaf);
         let record = pool.tag_of(member) == RawTermTag.record;
+        if leaf.is_range or (leaf.captures == 0u128 and member != TermId.ty_unit) {
+            let raw = self.ir.raw(input)!;
+            return error LlvmBackendErr.VerificationFailed while kind_of(raw) != .integer(repr.width);
+            if record {
+                return error LlvmBackendErr.VerificationFailed while m.layout(member)!.fields.len_usize()
+                    != 1usize;
+                var out = self.ir.number(m.kind(member)!, 0u64);
+                return self.ir.put(out, raw, self.frame.field_offset(member, 0usize)!, false);
+            }
+            return raw;
+        }
+        var remaining = luna_pool.CaptureFields.new(repr, leaf);
         let count = if record { m.layout(member)!.fields.len_usize() } else { 1usize }
         var out = self.ir.number(m.kind(member)!, 0u64);
         for i in 0usize..count {
@@ -81,4 +138,244 @@ impl:discrete Writer {
         return error LlvmBackendErr.VerificationFailed while not remaining.empty();
         out
     }
+}
+
+test discrete_range_enum_encodes_and_tags_unit_and_tuple_variants {
+    var strings = luna_base.StringPool<>.new();
+    var pool = luna_pool.SemanticPool<>.new();
+    var table = luna_pool.EncodingTable.new(16u32).unwrap();
+    std.panic.assert(table.append(luna_pool.BitEncoding.fixed(16u32, 0xFFFFu128).unwrap()));
+    std.panic.assert(table.append(luna_pool.BitEncoding.range(16u32, 0u128, 0xFFFEu128).unwrap()));
+    let repr = table.freeze(pool.ref, TermId.ty_u16).unwrap();
+
+    var info = luna_iir.CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<luna_iir.CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: luna_base.Digest256.ZERO,
+    }
+    info.fields.push(TermId.ty_unit);
+    info.fields.push(TermId.ty_u16);
+    info
+        .declarations
+        .push(
+            luna_iir.CodegenDecl {
+                name: luna_base.SymId.empty,
+                kind: .enumeration,
+                fields: luna_base.ExtraSlice.new(0u32, 2u32).unwrap(),
+                signature: null,
+                value: null,
+                encoding: repr,
+            },
+        );
+
+    let slot_core = pool.alloc_term(RawTermTag.nominal_nullary, 0u32);
+    let slot_ptr_core = pool.alloc_term(RawTermTag.pointer, slot_core.raw_u32());
+    let slot_ty = luna_pool.TypeId.from_term(pool.ref, slot_core).unwrap();
+    let slot_ptr_ty = luna_pool.TypeId.from_term(pool.ref, slot_ptr_core).unwrap();
+    let u16_ty = luna_pool.TypeId.from_term(pool.ref, TermId.ty_u16).unwrap();
+    let u32_ty = luna_pool.TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let usize_ty = luna_pool.TypeId.from_term(pool.ref, TermId.ty_usize).unwrap();
+    let void_ty = luna_pool.TypeId.from_term(pool.ref, TermId.ty_void).unwrap();
+    let env = luna_pool.RuntimeEnvId.empty;
+    let span = luna_base.ItemRelSpan.direct(1u32, 1u32).unwrap();
+
+    var u = emit_data.test_unit(pool.ref);
+    u.return_ty = u32_ty;
+    u.locals.push(luna_pool.TypeRef.pure_core(slot_core));
+    u.locals.push(luna_pool.TypeRef.pure_core(slot_core));
+
+    -- Construct SlotId.invalid (tag 0) and SlotId.at(41u16) (tag 1).
+    let inv_pkt = u.encode(Slice<luna_iir.IirInstId>.empty(), [0u32, 0u32].as_slice());
+    let inv_val = u.append(luna_iir.RawIirOp.variant_unit, inv_pkt, slot_ty, env, span);
+    let at_arg = u.append(luna_iir.RawIirOp.lit_u64, 41u64, u16_ty, env, span);
+    let at_pkt = u.encode([at_arg].as_slice(), [0u32, 1u32].as_slice());
+    let at_val = u.append(luna_iir.RawIirOp.variant_op, at_pkt, slot_ty, env, span);
+
+    let bind0 =
+        u
+            .append(
+                luna_iir.RawIirOp.let_local,
+                u.encode([inv_val].as_slice(), [0u32].as_slice()),
+                void_ty,
+                env,
+                span,
+            );
+    let bind1 =
+        u
+            .append(
+                luna_iir.RawIirOp.let_local,
+                u.encode([at_val].as_slice(), [1u32].as_slice()),
+                void_ty,
+                env,
+                span,
+            );
+
+    let loc0 = u.append(luna_iir.RawIirOp.local, 0u64, slot_ty, env, span);
+    let loc1 = u.append(luna_iir.RawIirOp.local, 1u64, slot_ty, env, span);
+    let ptr0 =
+        u
+            .append(
+                luna_iir.RawIirOp.address_of,
+                u.encode([loc0].as_slice(), Slice<u32>.empty()),
+                slot_ptr_ty,
+                env,
+                span,
+            );
+    let ptr1 =
+        u
+            .append(
+                luna_iir.RawIirOp.address_of,
+                u.encode([loc1].as_slice(), Slice<u32>.empty()),
+                slot_ptr_ty,
+                env,
+                span,
+            );
+    let tag0_usize =
+        u
+            .append(
+                luna_iir.RawIirOp.enum_variant_index,
+                u.encode([ptr0].as_slice(), Slice<u32>.empty()),
+                usize_ty,
+                env,
+                span,
+            );
+    let tag1_usize =
+        u
+            .append(
+                luna_iir.RawIirOp.enum_variant_index,
+                u.encode([ptr1].as_slice(), Slice<u32>.empty()),
+                usize_ty,
+                env,
+                span,
+            );
+    let tag0 =
+        u
+            .append(
+                luna_iir.RawIirOp.unary_conv,
+                u.encode([tag0_usize].as_slice(), [6u32].as_slice()),
+                u32_ty,
+                env,
+                span,
+            );
+    let tag1 =
+        u
+            .append(
+                luna_iir.RawIirOp.unary_conv,
+                u.encode([tag1_usize].as_slice(), [6u32].as_slice()),
+                u32_ty,
+                env,
+                span,
+            );
+    let raw16 =
+        u
+            .append(
+                luna_iir.RawIirOp.unary_conv,
+                u.encode([loc1].as_slice(), [0u32].as_slice()),
+                u16_ty,
+                env,
+                span,
+            );
+    let raw1 =
+        u
+            .append(
+                luna_iir.RawIirOp.unary_conv,
+                u.encode([raw16].as_slice(), [6u32].as_slice()),
+                u32_ty,
+                env,
+                span,
+            );
+    let add_flags = [luna_body_ir.RawOp.int_add.code().as(u32), 1u32];
+    let sum0 =
+        u
+            .append(
+                luna_iir.RawIirOp.int_binary,
+                u.encode([tag0, tag1].as_slice(), add_flags.as_slice()),
+                u32_ty,
+                env,
+                span,
+            );
+    let sum =
+        u
+            .append(
+                luna_iir.RawIirOp.int_binary,
+                u.encode([sum0, raw1].as_slice(), add_flags.as_slice()),
+                u32_ty,
+                env,
+                span,
+            );
+    let block = u.encode([bind0, bind1, sum].as_slice(), [1u32].as_slice());
+    u.root = u.append(luna_iir.RawIirOp.block, block, u32_ty, env, span);
+    emit_data.execute(pool.ref, u, 42i32, .info = info.ref);
+}
+
+test discrete_range_enum_traps_on_out_of_domain_runtime_payload {
+    var strings = luna_base.StringPool<>.new();
+    var pool = luna_pool.SemanticPool<>.new();
+    var table = luna_pool.EncodingTable.new(16u32).unwrap();
+    std.panic.assert(table.append(luna_pool.BitEncoding.fixed(16u32, 0xFFFFu128).unwrap()));
+    std.panic.assert(table.append(luna_pool.BitEncoding.range(16u32, 0u128, 0xFFFEu128).unwrap()));
+    let repr = table.freeze(pool.ref, TermId.ty_u16).unwrap();
+
+    var info = luna_iir.CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<luna_iir.CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: luna_base.Digest256.ZERO,
+    }
+    info.fields.push(TermId.ty_unit);
+    info.fields.push(TermId.ty_u16);
+    info
+        .declarations
+        .push(
+            luna_iir.CodegenDecl {
+                name: luna_base.SymId.empty,
+                kind: .enumeration,
+                fields: luna_base.ExtraSlice.new(0u32, 2u32).unwrap(),
+                signature: null,
+                value: null,
+                encoding: repr,
+            },
+        );
+
+    let slot_core = pool.alloc_term(RawTermTag.nominal_nullary, 0u32);
+    let slot_ty = luna_pool.TypeId.from_term(pool.ref, slot_core).unwrap();
+    let u16_ty = luna_pool.TypeId.from_term(pool.ref, TermId.ty_u16).unwrap();
+    let u32_ty = luna_pool.TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let env = luna_pool.RuntimeEnvId.empty;
+    let span = luna_base.ItemRelSpan.direct(1u32, 1u32).unwrap();
+
+    var u = emit_data.test_unit(pool.ref);
+    u.return_ty = u32_ty;
+
+    -- Constructing SlotId.at(0xFFFFu16) must trigger the runtime domain check and trap (SIGILL = 132).
+    let bad_arg = u.append(luna_iir.RawIirOp.lit_u64, 0xFFFFu64, u16_ty, env, span);
+    let bad_val =
+        u
+            .append(
+                luna_iir.RawIirOp.variant_op,
+                u.encode([bad_arg].as_slice(), [0u32, 1u32].as_slice()),
+                slot_ty,
+                env,
+                span,
+            );
+    let raw16 =
+        u
+            .append(
+                luna_iir.RawIirOp.unary_conv,
+                u.encode([bad_val].as_slice(), [0u32].as_slice()),
+                u16_ty,
+                env,
+                span,
+            );
+    u.root =
+        u
+            .append(
+                luna_iir.RawIirOp.unary_conv,
+                u.encode([raw16].as_slice(), [6u32].as_slice()),
+                u32_ty,
+                env,
+                span,
+            );
+    emit_data.execute(pool.ref, u, 132i32, .info = info.ref);
 }

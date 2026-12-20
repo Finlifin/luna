@@ -49,7 +49,7 @@ fn schema(
         var cases = Vec<HirNodeId>.new();
         infra_headers.leaves(input, item.node, cases.ref, 0u32)!;
         let member = cases.get(index).ok_or(ElabErr.InvalidCall)!;
-        let payload = infra_headers.variant_payload(input, member)!;
+        let payload = infra_headers.variant_payload_for(fc, input, decl, index, member)!;
         for i in 0usize..payload.children.len() {
             types.push(state.payload_field(out, decl, payload.ref, i)!);
         }

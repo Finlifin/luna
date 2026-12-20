@@ -188,7 +188,12 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             found = id;
         }
         let variant? = found else { return error ElabErr.InvalidPattern; }
-        (decl, index, infra_headers.variant_payload(scope, variant)!, variants.len().as(u32))
+        (
+            decl,
+            index,
+            infra_headers.variant_payload_for(fc, scope, decl, index.as(usize), variant)!,
+            variants.len().as(u32),
+        )
     }
 
     -- The selected view and its associated types belong to the same

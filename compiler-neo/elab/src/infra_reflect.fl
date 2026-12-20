@@ -214,6 +214,8 @@ fn members(fc: *Fcu<>, t: TermId, names: bool, input: ?UnitInput) -> ?Vec<Compti
 fn variant_fields(
     fc: *Fcu<>,
     file: UnitInput,
+    owner: DeclId,
+    index: usize,
     id: luna_hir.HirNodeId,
     part: TermId,
     names: bool,
@@ -221,6 +223,24 @@ fn variant_fields(
     let node = file.hir.node(id)?;
     var fields = Vec<ComptimeVal>.new();
     return fields while node.children.is_empty() or node.flags == 5u16;
+    if node.flags == 4u16 {
+        let payload = infra_headers.variant_payload_for(fc, file, owner, index, id)! {
+            _ => return null,
+        }
+        return fields while payload.children.is_empty();
+        if not payload.named and payload.children.len() == 1usize {
+            if names {
+                let key = fc.strings.intern("0")! {
+                    _ => return null,
+                }
+                let value = fc.pool.alloc_term(RawTermTag.val_symbol, key.raw_u32());
+                fields.push(ComptimeVal.from_term_id(value));
+                return fields;
+            }
+            fields.push(ComptimeVal.from_term_id(part));
+            return fields;
+        }
+    }
     if file.hir.element(file.hir.child(id, 0usize)?)? matches .expr(_) {
         -- Positional names are decimal ordinals, independent of any
         -- identifiers occurring in the payload's type expression.
@@ -280,10 +300,20 @@ fn enum_metadata(
         let part = variants[i].*.as_term_id()?;
         let leaf = leaves.get(i)?;
         if selector == 2u32 {
-            let spelling = file.hir.node(leaf)?.flags match {
+            let flags = file.hir.node(leaf)?.flags;
+            let spelling = flags match {
                 2u16 => "struct",
                 3u16 => "tuple",
-                4u16 if part != TermId.ty_unit => "struct",
+                4u16 => {
+                    let payload = infra_headers.variant_payload_for(fc, file, owner, i, leaf)! {
+                        _ => return null,
+                    }
+                    when {
+                        payload.children.is_empty() => "unit",
+                        payload.named => "struct",
+                        else => "tuple",
+                    }
+                },
                 _ => "unit",
             }
             let key = fc.strings.intern(spelling)! {
@@ -292,7 +322,7 @@ fn enum_metadata(
             let value = fc.pool.alloc_term(RawTermTag.val_symbol, key.raw_u32());
             shapes.push(ComptimeVal.from_term_id(value));
         } else {
-            groups.push(variant_fields(fc, file, leaf, part, selector == 3u32)?);
+            groups.push(variant_fields(fc, file, owner, i, leaf, part, selector == 3u32)?);
         }
     }
     return HostObserveReply.items(shapes) while selector == 2u32;

@@ -149,7 +149,34 @@ struct VariantPayload {
     children: Vec<VariantField> = Vec<VariantField>.new(),
 }
 
-fn variant_payload(input: UnitInput, id: HirNodeId) -> !ElabErr VariantPayload {
+fn variant_encoding_leaf(fc: *Fcu<>, decl: DeclId, index: usize) -> ?Tuple<luna_pool.BitEncoding, u32> {
+    let meta = fc.metadata(decl)! {
+        _ => return null,
+    }
+    let repr = meta.encoding?;
+    let leaf = repr.leaf(fc.pool, index)?;
+    (leaf, repr.width)
+}
+
+fn variant_payload_for(
+    fc: *Fcu<>,
+    input: UnitInput,
+    decl: DeclId,
+    index: usize,
+    id: HirNodeId,
+) -> !ElabErr VariantPayload {
+    if variant_encoding_leaf(fc, decl, index) is (leaf, width)? do {
+        return variant_payload(input, id, .leaf = leaf, .width = width);
+    }
+    variant_payload(input, id)
+}
+
+fn variant_payload(
+    input: UnitInput,
+    id: HirNodeId,
+    .leaf: ?luna_pool.BitEncoding = null,
+    .width: u32 = 0u32,
+) -> !ElabErr VariantPayload {
     let h = input.hir;
     let n = h.node(id).unwrap();
     var result = VariantPayload { named: n.flags == 2u16 }
@@ -164,8 +191,11 @@ fn variant_payload(input: UnitInput, id: HirNodeId) -> !ElabErr VariantPayload {
             result.named = true;
             return result;
         }
-        if ptag == .range_pat {
-            result.children.push(VariantField { name: null, node: first, uses_enum_base: true });
+        if ptag == .range_pat or ptag == .wild {
+            let singleton = if leaf is enc? do { enc.is_singleton(width) } else { false }
+            if not singleton {
+                result.children.push(VariantField { name: null, node: first, uses_enum_base: true });
+            }
             result.named = false;
             return result;
         }
@@ -174,6 +204,7 @@ fn variant_payload(input: UnitInput, id: HirNodeId) -> !ElabErr VariantPayload {
             return error ElabErr.InvalidPattern while not segments.is_empty();
             return result;
         }
+        var has_wild_segment = false;
         for i in 0usize..segments.len_usize() {
             let edge = h.child(first, i).ok_or(ElabErr.InvalidPattern)!;
             let .pattern(part) = h.element(edge).unwrap() else { return error ElabErr.InvalidPattern; }
@@ -183,13 +214,28 @@ fn variant_payload(input: UnitInput, id: HirNodeId) -> !ElabErr VariantPayload {
             }
             let binding = h.child(edge, 0usize).ok_or(ElabErr.InvalidPattern)!;
             let .pattern(key) = h.element(binding).unwrap() else { return error ElabErr.InvalidPattern; }
-            continue while h.pat_tag(key) == .wild;
+            if h.pat_tag(key) == .wild {
+                has_wild_segment = true;
+                continue;
+            }
             return error ElabErr.InvalidPattern while h.pat_tag(key) != .binding;
             let name = h.node(binding).unwrap().name.ok_or(ElabErr.InvalidPattern)!;
             let ty = h.child(edge, 1usize).ok_or(ElabErr.InvalidPattern)!;
             result.children.push(VariantField { name: name, node: ty });
         }
-        result.named = not result.children.is_empty();
+        if not result.children.is_empty() {
+            result.named = true;
+            return result;
+        }
+        let multi = if leaf is enc? do {
+            width > 0u32 and not enc.is_singleton(width)
+        } else {
+            has_wild_segment
+        }
+        if multi {
+            result.children.push(VariantField { name: null, node: first, uses_enum_base: true });
+        }
+        result.named = false;
         return result;
     }
 
@@ -211,8 +257,10 @@ fn variant_payloads(
     id: HirNodeId,
     out: *Vec<TermId>,
     .enum_base: ?TermId = null,
+    .leaf: ?luna_pool.BitEncoding = null,
+    .width: u32 = 0u32,
 ) -> !ElabErr void {
-    let payload = variant_payload(b.input.*, id)!;
+    let payload = variant_payload(b.input.*, id, .leaf = leaf, .width = width)!;
     let count = payload.children.len();
     if count == 0usize {
         out.push(TermId.ty_unit);
@@ -287,7 +335,16 @@ fn fields(binder: *Binder, layout: ?NominalKind, encoding: ?luna_pool.EnumRepr) 
 
         for i in 0usize..variants.len() {
             let variant = variants.get(i).unwrap();
-            variant_payloads(binder, variant, terms.ref, .enum_base = enum_base)!;
+            let leaf = if encoding is repr? do { repr.leaf(binder.fc.*.pool, i) } else { null }
+            let width = if encoding is repr? do { repr.width } else { 0u32 }
+            variant_payloads(
+                binder,
+                variant,
+                terms.ref,
+                .enum_base = enum_base,
+                .leaf = leaf,
+                .width = width,
+            )!;
             names.push(h.node(variant).unwrap().name.unwrap_or(luna_base.SymId.empty));
         }
     }

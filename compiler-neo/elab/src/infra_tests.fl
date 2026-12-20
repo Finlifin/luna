@@ -1664,3 +1664,113 @@ test ordinary_comptime_iteration_freezes_the_collection_and_binds_each_element {
     literals.prepare_literals(fc.ref, input);
     std.panic.assert_eq(registered_signature(fc.ref, input, "Chosen"), TermId.ty_u32);
 }
+
+test discrete_pattern_variants_follow_three_way_shape_and_domain_rules {
+    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; "
+            "pub typealias Bits<n: Integer> = .BitVec'builtin<n>; "
+            "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
+            "pub pure comptime fn width(n: usize) -> Object = { __flurry_enum_width: n } "
+            "pub const discrete_tag = { __flurry_enum_discrete_tag: true } "
+            "const shapes: comptime fn(Type) -> Seq<Symbol> = .enum_variant_shapes'builtin; "
+            "const fnames: comptime fn(Type) -> Seq<Seq<Symbol>> = .enum_variant_field_names'builtin; "
+            "const ftypes: comptime fn(Type) -> Seq<Seq<Type>> = .enum_variant_field_types'builtin; "
+            "const sym: comptime fn(str) -> Symbol = .str_to_symbol'builtin; "
+            "^attrs.base_type(u16) ^attrs.width(16) ^attrs.discrete_tag "
+            "pub enum SlotId { invalid: 0xFFFF, at: 0..0xFFFF, } "
+            "^attrs.base_type(u8) ^attrs.width(8) ^attrs.discrete_tag "
+            "pub enum Mode { zero: 0b0000_0000, one: 1..=1, pair: 0b0000_001x, "
+            "low_raw: 0b0001xxxx as raw, wild_seg: 0b01 (_: Bits<1>) 00101, high: 0b1 (payload: Bits<7>), } "
+            "comptime fn CheckShapes() -> Type { "
+            "let ss = shapes(SlotId); let sn = fnames(SlotId); let st = ftypes(SlotId); "
+            "let ms = shapes(Mode); let mn = fnames(Mode); let mt = ftypes(Mode); "
+            "if ss[0] == sym(\"unit\") and ss[1] == sym(\"tuple\") "
+            "and sn[1][0] == sym(\"0\") and st[1][0] == u16 "
+            "and ms[0] == sym(\"unit\") and ms[1] == sym(\"unit\") "
+            "and ms[2] == sym(\"tuple\") and ms[3] == sym(\"struct\") "
+            "and ms[4] == sym(\"tuple\") and ms[5] == sym(\"struct\") "
+            "and mt[2][0] == u8 and mn[3][0] == sym(\"raw\") and mt[3][0] == u8 and mt[4][0] == u8 "
+            "{ u32 } else { u8 } } "
+            "const checked_shapes: Type = CheckShapes(); "
+            "comptime fn make_slot(x: u16) -> SlotId { SlotId.at(x) } "
+            "comptime fn check_dynamic_ok() -> Type { "
+            "let s = make_slot(7u16); "
+            "s match { .at(v) if v == 7u16 => u32, _ => u8 } } "
+            "const dynamic_ok: Type = check_dynamic_ok(); "
+            "const dynamic_bad: SlotId = make_slot(0xFFFFu16); "
+            "fn use_slot(x: u16) -> u16 { "
+            "let a: SlotId = SlotId.invalid; "
+            "let b: SlotId = SlotId.at(7u16); "
+            "let c: SlotId = .at(x); "
+            "let d: ?SlotId = SlotId.try_from(x); "
+            "let v1 = a match { .invalid => 0u16, .at(v) => v }; "
+            "let v2 = b match { .invalid => 0u16, .at(v) => v }; "
+            "let v3 = c match { .invalid => 0u16, .at(v) => v }; "
+            "let _ = d; v1 + v2 + v3 } "
+            "fn use_mode(m: Mode) -> u8 { "
+            "let _ = Mode.zero; let _ = Mode.one; let _ = Mode.pair(2u8); "
+            "let _ = Mode.low_raw { raw: 0x15u8 }; "
+            "let _ = Mode.wild_seg(0x45u8); let _ = Mode.high { payload: 1u8'bitvec[0..7] }; "
+            "m match { .zero => 0u8, .one => 1u8, .pair(v) => v, .low_raw { raw } => raw, "
+            ".wild_seg(v) => v, .high { payload } => payload.as(u8) } }",
+            fc.ref.strings,
+        );
+    var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    input.attrs_root = file.module;
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+    let fns = ["CheckShapes", "make_slot", "check_dynamic_ok", "use_slot", "use_mode"];
+    for i in 0usize..fns.len() {
+        let id = find(fc.ref, input, fns[i].*);
+        let body = freeze.elaborate_and_publish_body(pt.ref, input, id)# {
+            emit_diag(d) => std.panic.panic("pattern variant fn {} {}", i, d.message.as_str()),
+        }
+        body.unwrap();
+    }
+    let id = find(fc.ref, input, "checked_shapes");
+    let value = infra_eval.elaborate_const_val(pt.ref, input, id)# {
+        emit_diag(d) => std.panic.panic("checked_shapes {}", d.message.as_str()),
+    }
+    std.panic.assert_eq(value.unwrap(), TermId.ty_u32);
+
+    let dyn_ok_id = find(fc.ref, input, "dynamic_ok");
+    let dyn_ok_val = infra_eval.elaborate_const_val(pt.ref, input, dyn_ok_id)# {
+        emit_diag(d) => std.panic.panic("dynamic_ok {}", d.message.as_str()),
+    }
+    std.panic.assert_eq(dyn_ok_val.unwrap(), TermId.ty_u32);
+
+    -- Dynamic comptime out-of-domain construction (`make_slot(0xFFFFu16)`) must fail evaluation!
+    let dyn_bad_id = find(fc.ref, input, "dynamic_bad");
+    let dyn_bad_val = infra_eval.elaborate_const_val(pt.ref, input, dyn_bad_id)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(dyn_bad_val matches error _);
+
+    -- Out-of-domain constant constructor argument (`SlotId.at(0xFFFFu16)`) must be rejected.
+    var bad_fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let bad_file =
+        frontend(
+            "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
+            "pub pure comptime fn width(n: usize) -> Object = { __flurry_enum_width: n } "
+            "pub const discrete_tag = { __flurry_enum_discrete_tag: true } "
+            "^attrs.base_type(u16) ^attrs.width(16) ^attrs.discrete_tag "
+            "pub enum SlotId { invalid: 0xFFFF, at: 0..0xFFFF, } "
+            "fn bad() -> SlotId { SlotId.at(0xFFFFu16) }",
+            bad_fc.ref.strings,
+        );
+    var bad_input = UnitInput.new(bad_file.ref, ingest_file(bad_fc.ref, bad_file.ref)).unwrap();
+    bad_input.attrs_root = bad_file.module;
+    bad_input.builtin_root = bad_file.module;
+    literals.prepare_literals(bad_fc.ref, bad_input);
+    var bad_pt = PerThread<bad_fc.ref>.new(0u8);
+    register(bad_input, bad_pt.ref);
+    let bad_fn = find(bad_fc.ref, bad_input, "bad");
+    let bad_res = freeze.elaborate_fn_body(bad_pt.ref, bad_input, bad_fn)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(bad_res matches error ElabErr.InvalidCall);
+}

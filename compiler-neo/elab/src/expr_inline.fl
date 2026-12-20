@@ -245,7 +245,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             let key = variants.get(i).unwrap();
             let item = file.hir.node(key).unwrap();
             let symbol = item.name.ok_or(ElabErr.InvalidDeclaration)!;
-            let payload = infra_headers.variant_payload(file, key)!;
+            let payload = infra_headers.variant_payload_for(fc, file, decl, i, key)!;
             let arity = payload.children.len();
 
             self.unit.*.budgets.spend(1u64 + arity.as(u64))!;

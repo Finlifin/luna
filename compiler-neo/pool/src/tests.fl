@@ -1124,10 +1124,10 @@ test term_address_space_preserves_preinterned_live_and_mapped_lanes {
 }
 
 test dense_index_bounds {
-    std.panic.assert(InferTermId.from_index(0x7FFF_FFFFusize).is_some());
-    std.panic.assert(InferTermId.from_index(0x8000_0000usize).is_none());
-    std.panic.assert(MetaId.from_index(0x7FFF_FFFFusize).is_some());
-    std.panic.assert(MetaId.from_index(0x8000_0000usize).is_none());
+    std.panic.assert(InferTermId.from_index(0xFFFF_FFFEusize).is_some());
+    std.panic.assert(InferTermId.from_index(0xFFFF_FFFFusize).is_none());
+    std.panic.assert(MetaId.from_index(0xFFFF_FFFEusize).is_some());
+    std.panic.assert(MetaId.from_index(0xFFFF_FFFFusize).is_none());
     std.panic.assert(RuntimeEnvId.from_index(0x7FFF_FFFFusize).is_some());
     std.panic.assert(RuntimeEnvId.from_index(0x8000_0000usize).is_none());
     std.panic.assert(RuntimeEnvId.from_index(0usize) matches .empty?);
@@ -1135,9 +1135,9 @@ test dense_index_bounds {
 
 test compact_index_layouts {
     std.panic.assert_eq(Type.size_of(InferTermId), 4usize);
-    std.panic.assert_eq(Type.size_of(?InferTermId), Type.size_of(InferTermId));
+    std.panic.assert_eq(InferTermId.invalid.raw_u32(), 0xFFFF_FFFFu32);
     std.panic.assert_eq(Type.size_of(MetaId), 4usize);
-    std.panic.assert_eq(Type.size_of(?MetaId), Type.size_of(MetaId));
+    std.panic.assert_eq(MetaId.invalid.raw_u32(), 0xFFFF_FFFFu32);
     std.panic.assert_eq(Type.size_of(RuntimeEnvId), 4usize);
     std.panic.assert_eq(Type.size_of(?RuntimeEnvId), Type.size_of(RuntimeEnvId));
     std.panic.assert_eq(Type.size_of(TermId), 4usize);

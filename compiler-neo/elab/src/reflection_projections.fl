@@ -410,7 +410,7 @@ fn position(
             var cases = Vec<HirNodeId>.new();
             infra_headers.leaves(source, row.node, cases.ref, 0u32)!;
             let member = cases.get(i.as(usize)).ok_or(ElabErr.InvalidCall)!;
-            let payload = infra_headers.variant_payload(source, member)!;
+            let payload = infra_headers.variant_payload_for(fc, source, decl, i.as(usize), member)!;
             index = j.as(usize);
             state.payload_field(owner, decl, payload.ref, index)!
         },

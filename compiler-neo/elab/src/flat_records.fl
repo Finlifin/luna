@@ -77,7 +77,7 @@ fn variant_payload(
     infra_headers.leaves(file, file.owner(decl)?.node, variants.ref, 0u32)! {
         _ => return null,
     }
-    infra_reflect.variant_fields(fc, file, variants.get(index)?, part, false)
+    infra_reflect.variant_fields(fc, file, decl, index, variants.get(index)?, part, false)
 }
 
 fn decode_variant(reader: *Decoder, target: TermId, depth: usize, fields: Slice<ComptimeVal>) -> ?TermId {
