@@ -8,12 +8,11 @@ use luna_base.deliver_domain_alloc;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
-{- Uniform 4B dense label handle (`invalid: 0xFFFF_FFFF, at: 0..0xFFFF_FFFF`). -}
+{- Uniform 4B strictly valid dense label handle (`at: 0..0xFFFF_FFFF`); `0xFFFF_FFFF` forms `?LabelId` niche. -}
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum LabelId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -37,14 +36,7 @@ impl Debug for LabelId {
 }
 
 impl LabelId {
-    pub pure fn new(raw: u32) -> ?Self {
-        return null while raw == 0xFFFF_FFFFu32;
-        Self.at(raw)
-    }
-
-    pub pure fn is_valid(self) -> bool = self != .invalid;
-
-    pub pure fn is_invalid(self) -> bool = self == .invalid;
+    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
 
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 

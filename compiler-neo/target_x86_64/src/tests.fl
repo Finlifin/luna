@@ -227,11 +227,23 @@ test zero_niche_handles_and_packed_prefix_sizes {
     std.panic.assert_eq(Type.size_of(RelocKind), 1usize);
     std.panic.assert_eq(Type.size_of(?RelocKind), 1usize);
     std.panic.assert_eq(Type.size_of(LabelId), 4usize);
-    std.panic.assert(LabelId.invalid.is_invalid());
-    std.panic.assert(LabelId.new(0x8000_0000u32).is_some());
-    std.panic.assert(XmmReg.invalid == .invalid);
-    std.panic.assert(YmmReg.invalid == .invalid);
-    std.panic.assert(ZmmReg.invalid == .invalid);
+    std.panic.assert_eq(Type.size_of(?LabelId), 4usize);
+    let no_lbl: ?LabelId = null;
+    std.panic.assert(no_lbl.is_none());
+    let lbl_hi = LabelId.new(0x8000_0000u32).unwrap();
+    std.panic.assert_eq(lbl_hi.raw_u32(), 0x8000_0000u32);
+    let some_lbl: ?LabelId = lbl_hi;
+    std.panic.assert_eq(some_lbl.unwrap(), lbl_hi);
+    let x7 = XmmReg.from_u8(7u8).unwrap();
+    std.panic.assert_eq(x7.as_ymm().raw_u8(), 7u8);
+    std.panic.assert_eq(x7.as_zmm().raw_u8(), 7u8);
+    std.panic.assert_eq(x7.as_ymm().as_xmm(), x7);
+    let no_xmm: ?XmmReg = null;
+    std.panic.assert(no_xmm.is_none());
+    let no_ymm: ?YmmReg = null;
+    std.panic.assert(no_ymm.is_none());
+    let no_zmm: ?ZmmReg = null;
+    std.panic.assert(no_zmm.is_none());
     std.panic.assert_eq(Type.size_of(X86MachOp), 2usize);
     std.panic.assert_eq(Type.size_of(?X86MachOp), 2usize);
 
@@ -251,6 +263,8 @@ test zero_niche_handles_and_packed_prefix_sizes {
     std.panic.assert_eq(Type.size_of(TpdeValueSlot), 16usize);
 
     std.panic.assert(Gpr64.from_u8(16u8) matches null);
+    std.panic.assert(XmmReg.from_u8(16u8) matches null);
+    std.panic.assert(YmmReg.from_u8(16u8) matches null);
     std.panic.assert(ZmmReg.from_u8(32u8) matches null);
     std.panic.assert(KMaskReg.from_u8(8u8) matches null);
     std.panic.assert(LabelId.new(u32.MAX) matches null);

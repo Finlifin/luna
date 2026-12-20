@@ -84,12 +84,11 @@ impl Display for Gpr64 {
     }
 }
 
-{- 1B SSE2/SSSE3/AVX 128-bit XMM register encoding (`invalid: 0xFF, at: 0..16`). -}
+{- 1B SSE2/SSSE3/AVX 128-bit XMM register encoding (`at: 0..16`); 16..255 form `?XmmReg` niche. -}
 ^attrs.layout.base_type(u8)
 ^attrs.layout.width(8)
 ^attrs.layout.discrete_tag
 pub enum XmmReg {
-    invalid: 0xFF,
     at: 0..16,
 }
 
@@ -105,9 +104,6 @@ impl Eq for XmmReg {
 
 impl Debug for XmmReg {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        if self.* == .invalid {
-            return output.write_str("xmm_invalid");
-        }
         output.write_str("xmm")!;
         let idx = self.*.raw_u8();
         idx.as(Debug).write_debug(output)
@@ -115,12 +111,7 @@ impl Debug for XmmReg {
 }
 
 impl XmmReg {
-    pub pure fn from_u8(raw: u8) -> ?Self {
-        return null while raw >= 16u8;
-        Self.at(raw)
-    }
-
-    pub pure fn is_valid(self) -> bool = self != .invalid;
+    pub pure fn from_u8(raw: u8) -> ?Self = Self.try_from(raw);
 
     pub pure fn raw_u8(self) -> u8 = self'bitvec.as(u8);
 
@@ -133,17 +124,16 @@ impl XmmReg {
     pub pure fn bit_mask(self) -> BitVec<16> =
         builtin.math.wrapping_shl(1u16, self.raw_u8().as(u32))'bitvec;
 
-    pub pure fn as_ymm(self) -> YmmReg = if self == .invalid { .invalid } else { .at(self.raw_u8()) }
+    pub pure fn as_ymm(self) -> YmmReg = .at(self.raw_u8());
 
-    pub pure fn as_zmm(self) -> ZmmReg = if self == .invalid { .invalid } else { .at(self.raw_u8()) }
+    pub pure fn as_zmm(self) -> ZmmReg = .at(self.raw_u8());
 }
 
-{- 1B AVX/AVX2 256-bit YMM register encoding (`invalid: 0xFF, at: 0..16`). -}
+{- 1B AVX/AVX2 256-bit YMM register encoding (`at: 0..16`); 16..255 form `?YmmReg` niche. -}
 ^attrs.layout.base_type(u8)
 ^attrs.layout.width(8)
 ^attrs.layout.discrete_tag
 pub enum YmmReg {
-    invalid: 0xFF,
     at: 0..16,
 }
 
@@ -159,9 +149,6 @@ impl Eq for YmmReg {
 
 impl Debug for YmmReg {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        if self.* == .invalid {
-            return output.write_str("ymm_invalid");
-        }
         output.write_str("ymm")!;
         let idx = self.*.raw_u8();
         idx.as(Debug).write_debug(output)
@@ -169,12 +156,7 @@ impl Debug for YmmReg {
 }
 
 impl YmmReg {
-    pub pure fn from_u8(raw: u8) -> ?Self {
-        return null while raw >= 16u8;
-        Self.at(raw)
-    }
-
-    pub pure fn is_valid(self) -> bool = self != .invalid;
+    pub pure fn from_u8(raw: u8) -> ?Self = Self.try_from(raw);
 
     pub pure fn raw_u8(self) -> u8 = self'bitvec.as(u8);
 
@@ -184,17 +166,16 @@ impl YmmReg {
 
     pub pure fn low4(self) -> BitVec<4> = self'bitvec[0..4];
 
-    pub pure fn as_xmm(self) -> XmmReg = if self == .invalid { .invalid } else { .at(self.raw_u8()) }
+    pub pure fn as_xmm(self) -> XmmReg = .at(self.raw_u8());
 
-    pub pure fn as_zmm(self) -> ZmmReg = if self == .invalid { .invalid } else { .at(self.raw_u8()) }
+    pub pure fn as_zmm(self) -> ZmmReg = .at(self.raw_u8());
 }
 
-{- 1B AVX-512 512-bit ZMM register encoding (`invalid: 0xFF, at: 0..32`). -}
+{- 1B AVX-512 512-bit ZMM register encoding (`at: 0..32`); 32..255 form `?ZmmReg` niche. -}
 ^attrs.layout.base_type(u8)
 ^attrs.layout.width(8)
 ^attrs.layout.discrete_tag
 pub enum ZmmReg {
-    invalid: 0xFF,
     at: 0..32,
 }
 
@@ -210,9 +191,6 @@ impl Eq for ZmmReg {
 
 impl Debug for ZmmReg {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        if self.* == .invalid {
-            return output.write_str("zmm_invalid");
-        }
         output.write_str("zmm")!;
         let idx = self.*.raw_u8();
         idx.as(Debug).write_debug(output)
@@ -220,12 +198,7 @@ impl Debug for ZmmReg {
 }
 
 impl ZmmReg {
-    pub pure fn from_u8(raw: u8) -> ?Self {
-        return null while raw >= 32u8;
-        Self.at(raw)
-    }
-
-    pub pure fn is_valid(self) -> bool = self != .invalid;
+    pub pure fn from_u8(raw: u8) -> ?Self = Self.try_from(raw);
 
     pub pure fn raw_u8(self) -> u8 = self'bitvec.as(u8);
 
