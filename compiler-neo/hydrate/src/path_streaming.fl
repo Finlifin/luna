@@ -21,6 +21,8 @@ use elf64_emit.{
     pwrite_all_at,
     stamp_build_id,
     verify_zero_flurry_tls,
+    write_build_id_bytes,
+    write_build_id_on_fd,
     write_elf64_skeleton,
     write_elf64_skeleton_to_fd,
 }
@@ -390,7 +392,12 @@ where
         cursor = win_end;
     }
 
-    let build_id = stamp_build_id(image.as_slice(), plan.elf_layout);
+    let build_id = if plan.fast_debug_build_id is fast_id? do {
+        write_build_id_bytes(image.as_slice(), plan.elf_layout, fast_id);
+        fast_id
+    } else {
+        stamp_build_id(image.as_slice(), plan.elf_layout)
+    }
 
     -- ── Phase C: Independent Single-Pass Streaming DWARF Pipeline (Region 2) ──
     var r2_slices = Vec<Slice<u8>>.try_with_capacity(n)!;
@@ -685,25 +692,37 @@ where
         cursor = win_end;
     }
 
-    -- Compute & stamp deterministic 1 MiB chunked Merkle SHA-256 Build-ID directly on `fd`
-    let build_id_res = compute_and_stamp_build_id_on_fd(fd, plan.elf_layout);
-    let build_id = build_id_res match {
-        d! => d,
-        error AllocErr.OutOfMemory => {
-            let _ = unsafe { linux.close(fd) }
-            let _ = linux.unlink_str(tmp_path.as_str());
-            return error AllocErr.OutOfMemory;
-        },
-        error AllocErr.InvalidLayout => {
-            let _ = unsafe { linux.close(fd) }
-            let _ = linux.unlink_str(tmp_path.as_str());
-            return error AllocErr.InvalidLayout;
-        },
-        error _ => {
-            let _ = unsafe { linux.close(fd) }
-            let _ = linux.unlink_str(tmp_path.as_str());
-            return error HydrateErr.IoFailed;
-        },
+    -- Stamp deterministic Build-ID directly on `fd` (fast header digest under `fast_debug_link`,
+    -- full 1 MiB chunked Merkle SHA-256 otherwise; 100% bit-identical to Path 2!).
+    let build_id = if plan.fast_debug_build_id is fast_id? do {
+        write_build_id_on_fd(fd, plan.elf_layout, fast_id)! {
+            _ => {
+                let _ = unsafe { linux.close(fd) }
+                let _ = linux.unlink_str(tmp_path.as_str());
+                return error HydrateErr.IoFailed;
+            },
+        }
+        fast_id
+    } else {
+        let build_id_res = compute_and_stamp_build_id_on_fd(fd, plan.elf_layout);
+        build_id_res match {
+            d! => d,
+            error AllocErr.OutOfMemory => {
+                let _ = unsafe { linux.close(fd) }
+                let _ = linux.unlink_str(tmp_path.as_str());
+                return error AllocErr.OutOfMemory;
+            },
+            error AllocErr.InvalidLayout => {
+                let _ = unsafe { linux.close(fd) }
+                let _ = linux.unlink_str(tmp_path.as_str());
+                return error AllocErr.InvalidLayout;
+            },
+            error _ => {
+                let _ = unsafe { linux.close(fd) }
+                let _ = linux.unlink_str(tmp_path.as_str());
+                return error HydrateErr.IoFailed;
+            },
+        }
     }
 
     let sync_res = linux.fsync(fd);
@@ -1038,23 +1057,34 @@ where
         cursor = win_end;
     }
 
-    let build_id = compute_and_stamp_build_id_on_fd(out_fd, plan.elf_layout) match {
-        d! => d,
-        error AllocErr.OutOfMemory => {
-            let _ = unsafe { linux.close(out_fd) }
-            let _ = linux.unlink_str(tmp_path.as_str());
-            return error AllocErr.OutOfMemory;
-        },
-        error AllocErr.InvalidLayout => {
-            let _ = unsafe { linux.close(out_fd) }
-            let _ = linux.unlink_str(tmp_path.as_str());
-            return error AllocErr.InvalidLayout;
-        },
-        error _ => {
-            let _ = unsafe { linux.close(out_fd) }
-            let _ = linux.unlink_str(tmp_path.as_str());
-            return error HydrateErr.IoFailed;
-        },
+    let build_id = if plan.fast_debug_build_id is fast_id? do {
+        write_build_id_on_fd(out_fd, plan.elf_layout, fast_id)! {
+            _ => {
+                let _ = unsafe { linux.close(out_fd) }
+                let _ = linux.unlink_str(tmp_path.as_str());
+                return error HydrateErr.IoFailed;
+            },
+        }
+        fast_id
+    } else {
+        compute_and_stamp_build_id_on_fd(out_fd, plan.elf_layout) match {
+            d! => d,
+            error AllocErr.OutOfMemory => {
+                let _ = unsafe { linux.close(out_fd) }
+                let _ = linux.unlink_str(tmp_path.as_str());
+                return error AllocErr.OutOfMemory;
+            },
+            error AllocErr.InvalidLayout => {
+                let _ = unsafe { linux.close(out_fd) }
+                let _ = linux.unlink_str(tmp_path.as_str());
+                return error AllocErr.InvalidLayout;
+            },
+            error _ => {
+                let _ = unsafe { linux.close(out_fd) }
+                let _ = linux.unlink_str(tmp_path.as_str());
+                return error HydrateErr.IoFailed;
+            },
+        }
     }
 
     let sync_res = linux.fsync(out_fd);

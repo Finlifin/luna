@@ -36,6 +36,7 @@ pub use facts.{
     OSDC_RETURN_ALIGN_OVERHEAD,
     StackBoundKind,
     align_up_16,
+    compute_all_closure_stack_bounds,
     compute_closure_stack_bound,
     early_cutoff_holds,
     enforce_monotonic_bound,

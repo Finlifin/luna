@@ -18,7 +18,7 @@ use encode.CodeBuffer;
 use errors.X86CodegenErr;
 use isa.IsaFeatureMask;
 use luna_base.{Blake3Hasher, Digest128, Digest256, DiskHandle, deliver_domain_alloc}
-use luna_flow_ir.{FlowGraph, FlowValId, try_build_nesting_tree}
+use luna_flow_ir.{FlowGraph, FlowValId}
 use luna_pipeline.{
     BbLayoutEntry,
     CguAtomKey,
@@ -169,23 +169,58 @@ pub fn compute_canonical_section_digest(code: Slice<u8>, relocs: Slice<CompactRe
     h.write_str("luna.flprod.icf.v1");
     h.write_u64(code.len().as(u64));
 
-    -- Zero-mask every relocation hole while hashing code bytes so identical functions with
-    -- different PC-relative patch placeholders hash identically, then hash target+reloc metadata.
-    for byte_idx in 0usize..code.len() {
-        var masked = false;
+    -- Fast O(B + R) bulk-slice hashing when relocations are offset-monotonic (always true for
+    -- `CodeBuffer` output): hash contiguous unmasked slices directly and feed a static zero slice
+    -- for each relocation hole, eliminating O(B * R) scans and 1-byte BLAKE3 calls.
+    var is_monotonic = true;
+    for ri in 1usize..relocs.len() {
+        if relocs[ri].*.offset < relocs[ri - 1usize].*.offset {
+            is_monotonic = false;
+            break;
+        }
+    }
+
+    if is_monotonic {
+        let zeros = Array<u8, 8usize>.from_repeat(0u8);
+        let zslice = zeros.as_slice();
+        var cursor: usize = 0usize;
+        let clen = code.len();
         for ri in 0usize..relocs.len() {
             let r = relocs[ri].*;
             let hole_len = if r.kind == 1u8 { 8usize } else { 4usize }
-            let r_start = r.offset.as(usize);
-            if byte_idx >= r_start and byte_idx < r_start + hole_len {
-                masked = true;
-                break;
+            let r_start = r.offset.as(usize).min(clen);
+            let r_end = r.offset.as(usize).saturating_add(hole_len).min(clen);
+            if r_start > cursor {
+                h.write_bytes(code.slice(cursor, r_start).unwrap());
+                cursor = r_start;
+            }
+            if r_end > cursor {
+                let mask_len = r_end - cursor;
+                h.write_bytes(zslice.slice(0usize, mask_len).unwrap());
+                cursor = r_end;
             }
         }
-        let b = if masked { 0u8 } else { code[byte_idx].* }
-        let single = [b];
-        h.write_bytes(single.as_slice());
+        if cursor < clen {
+            h.write_bytes(code.slice(cursor, clen).unwrap());
+        }
+    } else {
+        for byte_idx in 0usize..code.len() {
+            var masked = false;
+            for ri in 0usize..relocs.len() {
+                let r = relocs[ri].*;
+                let hole_len = if r.kind == 1u8 { 8usize } else { 4usize }
+                let r_start = r.offset.as(usize);
+                if byte_idx >= r_start and byte_idx < r_start + hole_len {
+                    masked = true;
+                    break;
+                }
+            }
+            let b = if masked { 0u8 } else { code[byte_idx].* }
+            let single = [b];
+            h.write_bytes(single.as_slice());
+        }
     }
+
     for i in 0usize..relocs.len() {
         let r = relocs[i].*;
         h.write_u32(r.kind.as(u32));
@@ -212,9 +247,7 @@ where
 {
     let emitted = ctx.code.as_bytes();
     var sec_bytes = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(emitted.len())!;
-    for i in 0usize..emitted.len() {
-        sec_bytes.try_push(emitted[i].*)!;
-    }
+    sec_bytes.try_extend_from_slice(emitted)!;
 
     let raw_relocs = ctx.code.relocs();
     var prod_relocs = Vec<CompactReloc, .A = A, .allocator = alloc>.try_with_capacity(raw_relocs.len())!;
@@ -343,9 +376,6 @@ where
     quote .alloc: lift *A = DefaultAllocator.default,
 {
     let root_rid? = graph.root_region.* else { return error X86CodegenErr.MalformedFlowGraph; }
-
-    -- Build NestingTree as structured validation & scope anchor (PLDI '26).
-    let _nesting = try_build_nesting_tree(graph)!;
 
     let abi = AbiRegSpec.for_cc(config.call_conv);
     let init_cap = (graph.node_count() * 8usize).max(128usize);
@@ -479,4 +509,61 @@ where
         X86CodegenErr,
         try_compile_flow_tpde<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(graph, config),
     )
+}
+
+test tpde_canonical_section_digest_masks_monotonic_and_adjacent_reloc_holes {
+    var code_a = Array<u8, 32usize>.from_repeat(0x90u8);
+    var code_b = Array<u8, 32usize>.from_repeat(0x90u8);
+
+    -- Reloc 0 (4B at off 4), Reloc 1 (8B at off 8, adjacent), Reloc 2 (4B at off 30, truncated at tail).
+    code_a[4usize].* = 0x11u8;
+    code_a[5usize].* = 0x22u8;
+    code_a[8usize].* = 0x33u8;
+    code_a[15usize].* = 0x44u8;
+    code_a[30usize].* = 0x55u8;
+    code_a[31usize].* = 0x66u8;
+
+    code_b[4usize].* = 0xAAu8;
+    code_b[5usize].* = 0xBBu8;
+    code_b[8usize].* = 0xCCu8;
+    code_b[15usize].* = 0xDDu8;
+    code_b[30usize].* = 0xEEu8;
+    code_b[31usize].* = 0xFFu8;
+
+    let tgt = DiskHandle.imported_at(0u32).unwrap();
+    let relocs =
+        [
+            CompactReloc {
+                section_idx: 0u16,
+                kind: 4u8,
+                _pad0: 0u8,
+                offset: 4u32,
+                target: tgt,
+                addend: -4i32,
+            },
+            CompactReloc {
+                section_idx: 0u16,
+                kind: 1u8,
+                _pad0: 0u8,
+                offset: 8u32,
+                target: tgt,
+                addend: 0i32,
+            },
+            CompactReloc {
+                section_idx: 0u16,
+                kind: 4u8,
+                _pad0: 0u8,
+                offset: 30u32,
+                target: tgt,
+                addend: -4i32,
+            },
+        ];
+    let da = compute_canonical_section_digest(code_a.as_slice(), relocs.as_slice());
+    let db = compute_canonical_section_digest(code_b.as_slice(), relocs.as_slice());
+    std.panic.assert_eq(da, db);
+
+    -- Mutating an unmasked byte outside relocation holes MUST change the digest.
+    code_b[20usize].* = 0xC3u8;
+    let dc = compute_canonical_section_digest(code_b.as_slice(), relocs.as_slice());
+    std.panic.assert(da != dc);
 }

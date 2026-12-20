@@ -351,16 +351,42 @@ pub fn compute_closure_stack_bound(
         bound_kind: .unbounded_dynamic,
     } while root_idx >= nodes.len();
 
-    var colors = Vec<u8>.new();
-    var memo_bytes = Vec<?u32>.new();
-    var memo_kind = Vec<StackBoundKind>.new();
-    for _ in 0usize..nodes.len() {
+    let n = nodes.len();
+    var colors = Vec<u8>.with_capacity(n);
+    var memo_bytes = Vec<?u32>.with_capacity(n);
+    var memo_kind = Vec<StackBoundKind>.with_capacity(n);
+    for _ in 0usize..n {
         colors.push(0u8);
         memo_bytes.push(null);
         memo_kind.push(.exact_machine);
     }
 
     solve_dfs(root_idx, nodes, edges, colors.ref, memo_bytes.ref, memo_kind.ref)
+}
+
+-- Batch Proposal 0004 static call-closure stack-bound solver sharing a single
+-- `(colors, memo_bytes, memo_kind)` table across all roots in O(N + E) time.
+pub fn compute_all_closure_stack_bounds(
+    nodes: Slice<ClosureFnFacts>,
+    edges: Slice<ClosureCallEdge>,
+) -> Vec<ClosureStackResult> {
+    let n = nodes.len();
+    var out = Vec<ClosureStackResult>.with_capacity(n);
+    return out while n == 0usize;
+
+    var colors = Vec<u8>.with_capacity(n);
+    var memo_bytes = Vec<?u32>.with_capacity(n);
+    var memo_kind = Vec<StackBoundKind>.with_capacity(n);
+    for _ in 0usize..n {
+        colors.push(0u8);
+        memo_bytes.push(null);
+        memo_kind.push(.exact_machine);
+    }
+
+    for i in 0usize..n {
+        out.push(solve_dfs(i, nodes, edges, colors.ref, memo_bytes.ref, memo_kind.ref));
+    }
+    out
 }
 
 fn solve_dfs(
@@ -468,3 +494,90 @@ pub pure fn enforce_monotonic_bound(
 -- `require_bounded_stack_bytes(worker, cap)`), shrinking or staying within `cap`
 -- does not invalidate callers.
 pub pure fn early_cutoff_holds(new_actual_bytes: u32, push_cap: u32) -> bool = new_actual_bytes <= push_cap;
+
+test compute_all_closure_stack_bounds_matches_per_root {
+    -- Graph:
+    -- 0 (frame 32) -> 1 (frame 48), 2 (frame 16)
+    -- 1 (frame 48) -> 2 (frame 16), osdc_suspend(32), osdc_drop_on_s0
+    -- 2 (frame 16) -> leaf
+    -- 3 (frame 16) -> 4 (frame 16) -> 3 (recursion cycle)
+    -- 5 (frame 16) -> 3 (calls into cycle)
+    -- 6 (frame 16, dynamic call)
+    let edges =
+        [
+            ClosureCallEdge { callee_idx: 1u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
+            ClosureCallEdge { callee_idx: 2u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
+            ClosureCallEdge { callee_idx: 2u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
+            ClosureCallEdge { callee_idx: 0u32, kind: .osdc_suspend_trunc, suspend_args_ret_bytes: 32u32 },
+            ClosureCallEdge { callee_idx: 0u32, kind: .osdc_drop_on_s0, suspend_args_ret_bytes: 0u32 },
+            ClosureCallEdge { callee_idx: 4u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
+            ClosureCallEdge { callee_idx: 3u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
+            ClosureCallEdge { callee_idx: 3u32, kind: .direct_call, suspend_args_ret_bytes: 0u32 },
+        ];
+    let nodes =
+        [
+            ClosureFnFacts {
+                frame_bytes: 32u32,
+                has_dynamic_call: false,
+                has_unbounded_extern_c: false,
+                is_exact_machine: true,
+                edge_start: 0usize,
+                edge_len: 2usize,
+            },
+            ClosureFnFacts {
+                frame_bytes: 48u32,
+                has_dynamic_call: false,
+                has_unbounded_extern_c: false,
+                is_exact_machine: true,
+                edge_start: 2usize,
+                edge_len: 3usize,
+            },
+            ClosureFnFacts {
+                frame_bytes: 16u32,
+                has_dynamic_call: false,
+                has_unbounded_extern_c: false,
+                is_exact_machine: true,
+                edge_start: 5usize,
+                edge_len: 0usize,
+            },
+            ClosureFnFacts {
+                frame_bytes: 16u32,
+                has_dynamic_call: false,
+                has_unbounded_extern_c: false,
+                is_exact_machine: true,
+                edge_start: 5usize,
+                edge_len: 1usize,
+            },
+            ClosureFnFacts {
+                frame_bytes: 16u32,
+                has_dynamic_call: false,
+                has_unbounded_extern_c: false,
+                is_exact_machine: true,
+                edge_start: 6usize,
+                edge_len: 1usize,
+            },
+            ClosureFnFacts {
+                frame_bytes: 16u32,
+                has_dynamic_call: false,
+                has_unbounded_extern_c: false,
+                is_exact_machine: true,
+                edge_start: 7usize,
+                edge_len: 1usize,
+            },
+            ClosureFnFacts {
+                frame_bytes: 16u32,
+                has_dynamic_call: true,
+                has_unbounded_extern_c: false,
+                is_exact_machine: true,
+                edge_start: 8usize,
+                edge_len: 0usize,
+            },
+        ];
+
+    let all = compute_all_closure_stack_bounds(nodes.as_slice(), edges.as_slice());
+    std.panic.assert_eq(all.len(), nodes.len());
+    for i in 0usize..nodes.len() {
+        let single = compute_closure_stack_bound(i, nodes.as_slice(), edges.as_slice());
+        std.panic.assert_eq(all.get(i).unwrap(), single);
+    }
+}

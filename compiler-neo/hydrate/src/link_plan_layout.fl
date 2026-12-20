@@ -8,7 +8,7 @@ use ids.{GlobalSecId, GlobalSymId}
 use ipra.AppliedIpraPatch;
 use layout_ext_tsp.layout_from_flprod_bb_summaries;
 use link_plan_collect.{CollectedLinkGraph, LinkConfig}
-use luna_base.{StringPool, str_as_bytes}
+use luna_base.{Blake3Hasher, Digest256, StringPool, str_as_bytes}
 use luna_pipeline.{CguProductHeader, SectionKind}
 use std.mem.AllocErr;
 use std.prelude.*;
@@ -51,6 +51,7 @@ pub struct GlobalLinkPlan {
     pub ipra_saved_bytes: u64,
     pub applied_ipra_patches: Vec<AppliedIpraPatch>,
     pub live_cgu_count: usize,
+    pub fast_debug_build_id: ?Digest256,
 }
 
 fn section_align_bytes(headers: Slice<*CguProductHeader<>>, p: PlacedSection, min_align: u64) -> u64 {
@@ -335,9 +336,7 @@ pub fn layout_collected_link_graph(
         let off = strtab.len().as(u32);
         sym_str_offs.try_push(off)!;
         let raw = str_as_bytes(name);
-        for b in 0usize..raw.len() {
-            strtab.try_push(raw[b].*)!;
-        }
+        strtab.try_extend_from_slice(raw)!;
         strtab.try_push(0u8)!;
     }
 
@@ -458,6 +457,23 @@ pub fn layout_collected_link_graph(
         }
     }
 
+    -- Under `fast_debug_link`, derive a deterministic Build-ID from sorted header digests +
+    -- ELF layout in Phase A so Path 2 & Path 3 skip full-image hashing while staying 100% bit-identical.
+    let fast_debug_build_id: ?Digest256 = if config.fast_debug_link {
+        var bh = Blake3Hasher.new();
+        bh.write_str("luna.hydrate.fast-debug-build-id.v1");
+        bh.write_u64(elf_layout.entry_vaddr);
+        bh.write_u64(elf_layout.total_file_bytes);
+        bh.write_u64(cgu_count.as(u64));
+        for cgu_i in 0usize..cgu_count {
+            let dig = headers[cgu_i].*.wire.*.cgu_digest.bytes;
+            bh.write_bytes(dig.as_slice());
+        }
+        bh.finish_256()
+    } else {
+        null
+    }
+
     GlobalLinkPlan {
         base_vaddr: config.base_vaddr,
         elf_layout: elf_layout,
@@ -477,5 +493,6 @@ pub fn layout_collected_link_graph(
         ipra_saved_bytes: collected.ipra_saved_bytes,
         applied_ipra_patches: collected.applied_ipra_patches,
         live_cgu_count: live_cgu_count,
+        fast_debug_build_id: fast_debug_build_id,
     }
 }

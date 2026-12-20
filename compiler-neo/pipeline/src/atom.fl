@@ -5,10 +5,61 @@
 -}
 use ids.{CguAtomId, DomainId, HydrateGroupId}
 use luna_base.{Blake3Hasher, DeclId, Digest128, Digest256, ModuleId, PackageId, SymId}
-use luna_iir.PhysicalCodegenKey;
+use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 use std.sync.{Send, Sync}
+
+pure fn mix_u64(h: u64, v: u64) -> u64 {
+    let x = builtin.math.bit_xor(h, v);
+    let m = x.wrapping_mul(0x9E37_79B9_7F4A_7C15u64);
+    builtin.math.bit_xor(m, m.wrapping_shr(32u32))
+}
+
+fn digest128_lo_u64(d: Digest128) -> u64 {
+    let b = d.bytes;
+    let lo0 = b[0usize].*.as(u64);
+    let lo1 = b[1usize].*.as(u64).wrapping_shl(8u32);
+    let lo2 = b[2usize].*.as(u64).wrapping_shl(16u32);
+    let lo3 = b[3usize].*.as(u64).wrapping_shl(24u32);
+    let lo4 = b[4usize].*.as(u64).wrapping_shl(32u32);
+    let lo5 = b[5usize].*.as(u64).wrapping_shl(40u32);
+    let lo6 = b[6usize].*.as(u64).wrapping_shl(48u32);
+    let lo7 = b[7usize].*.as(u64).wrapping_shl(56u32);
+    builtin
+        .math
+        .bit_or(
+            builtin.math.bit_or(builtin.math.bit_or(lo0, lo1), builtin.math.bit_or(lo2, lo3)),
+            builtin.math.bit_or(builtin.math.bit_or(lo4, lo5), builtin.math.bit_or(lo6, lo7)),
+        )
+}
+
+fn hash_atom_key(key: CguAtomKey) -> u64 {
+    var h: u64 = 0xCBF2_9CE4_8422_2325u64;
+    h = mix_u64(h, key.domain.raw_u16().as(u64));
+    let kind_tag: u64 = key.kind match {
+        .fn_unit => 1u64,
+        .data_unit => 2u64,
+        .table_unit => 3u64,
+        .synthetic_unit => 4u64,
+    }
+    h = mix_u64(h, kind_tag);
+    let (role_tag, role_aux): Tuple<u64, u64> = key.role match {
+        .normal_fn => (1u64, 0u64),
+        .domain_entry(sym) => (2u64, sym.raw_u32().as(u64)),
+        .domain_helper => (3u64, 0u64),
+        .rt_primitive => (4u64, 0u64),
+        .data_blob => (5u64, 0u64),
+        .split_child(idx) => (6u64, idx.as(u64)),
+    }
+    h = mix_u64(h, role_tag);
+    h = mix_u64(h, role_aux);
+    h = mix_u64(h, key.physical.decl.raw_u32().as(u64));
+    h = mix_u64(h, digest128_lo_u64(key.augment_hash));
+    h = mix_u64(h, digest128_lo_u64(key.physical.erased_abi_args));
+    h = mix_u64(h, digest128_lo_u64(key.physical.dispatch_hash));
+    h
+}
 
 pub enum AtomKind {
     fn_unit,
@@ -131,6 +182,9 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     atoms: Vec<CguAtomMeta, .A = A, .allocator = allocator>,
+
+    -- Open-addressed power-of-two index table storing `atom_idx + 1u32` (`0u32` = empty).
+    buckets: Vec<u32, .A = A, .allocator = allocator>,
     has_capturing_continuations: bool,
 }
 
@@ -145,6 +199,7 @@ where
     pub fn new() -> Self {
         Self {
             atoms: Vec<CguAtomMeta, .A = A, .allocator = alloc>.new(),
+            buckets: Vec<u32, .A = A, .allocator = alloc>.new(),
             has_capturing_continuations: false,
         }
     }
@@ -159,10 +214,44 @@ where
 
     pub fn get(*self, id: CguAtomId) -> ?CguAtomMeta = self.atoms.get(id.index());
 
-    pub fn find_by_key(*self, key: CguAtomKey) -> ?CguAtomId {
+    fn insert_bucket_entry(*self, key: CguAtomKey, atom_idx: usize) {
+        let cap = self.buckets.len();
+        return while cap == 0usize;
+        let mask = cap - 1usize;
+        var slot = builtin.math.bit_and(hash_atom_key(key).as(usize), mask);
+        for _ in 0usize..cap {
+            if self.buckets.get(slot).unwrap() == 0u32 {
+                self.buckets.set(slot, (atom_idx + 1usize).as(u32));
+                return;
+            }
+            slot = builtin.math.bit_and(slot + 1usize, mask);
+        }
+    }
+
+    fn try_rehash_buckets(*self, new_cap: usize) -> !AllocErr void {
+        self.buckets.clear();
+        self.buckets.try_reserve(new_cap)!;
+        for _ in 0usize..new_cap {
+            self.buckets.try_push(0u32)!;
+        }
         for i in 0usize..self.atoms.len() {
-            let row = self.atoms.get(i).unwrap();
+            let k = self.atoms.get(i).unwrap().key;
+            self.insert_bucket_entry(k, i);
+        }
+    }
+
+    pub fn find_by_key(*self, key: CguAtomKey) -> ?CguAtomId {
+        let cap = self.buckets.len();
+        return null while cap == 0usize;
+        let mask = cap - 1usize;
+        var slot = builtin.math.bit_and(hash_atom_key(key).as(usize), mask);
+        for _ in 0usize..cap {
+            let raw = self.buckets.get(slot).unwrap();
+            return null while raw == 0u32;
+            let idx = (raw - 1u32).as(usize);
+            let row = self.atoms.get(idx).unwrap();
             return row.id while row.key == key;
+            slot = builtin.math.bit_and(slot + 1usize, mask);
         }
         null
     }
@@ -195,6 +284,10 @@ where
         }
         let idx = self.atoms.len();
         let id = CguAtomId.from_index(idx).ok_or(AllocErr.InvalidLayout)!;
+        if self.buckets.is_empty() or (idx + 1usize) * 2usize > self.buckets.len() {
+            let next_cap = if self.buckets.is_empty() { 32usize } else { self.buckets.len() * 2usize }
+            self.try_rehash_buckets(next_cap)!;
+        }
         self.atoms.try_reserve(1usize)!;
         self
             .atoms
@@ -214,6 +307,7 @@ where
                     uses_capturing_effect: uses_capturing_effect,
                 },
             )!;
+        self.insert_bucket_entry(key, idx);
         if uses_capturing_effect {
             self.has_capturing_continuations.* = true;
         }
@@ -272,9 +366,77 @@ where
                 and system(),
     {
         self.atoms.as_slice().sort_unstable_by(|a, b| a.key.cmp(b.key));
+        for bi in 0usize..self.buckets.len() {
+            self.buckets.set(bi, 0u32);
+        }
         for i in 0usize..self.atoms.len() {
             let id = CguAtomId.from_index(i).unwrap();
             self.atoms[i].id.* = id;
+            let k = self.atoms.get(i).unwrap().key;
+            self.insert_bucket_entry(k, i);
         }
+    }
+}
+
+test atomic_cgu_set_hash_index_rehash_and_canonicalize {
+    var set = AtomicCguSet<>.new();
+    let pkg = PackageId.new(0u16).unwrap();
+    let module = ModuleId.new(0u32).unwrap();
+    var keys = Vec<CguAtomKey>.with_capacity(64usize);
+
+    -- Insert in reverse decl order so `canonicalize` permutes every atom's index!
+    for i in 0usize..64usize {
+        let raw_decl = (100usize - i).as(u32);
+        let key = CguAtomKey {
+            domain: DomainId.HOST_NATIVE,
+            role: EntryRole.normal_fn,
+            kind: AtomKind.fn_unit,
+            augment_hash: Digest128.ZERO,
+            physical: PhysicalCodegenKey {
+                decl: DeclId.new(raw_decl).unwrap(),
+                erased_abi_args: Digest128.ZERO,
+                env_abi_kind: EnvAbiKind.zero_default_alloc,
+                dispatch_hash: Digest128.ZERO,
+            },
+        }
+        keys.push(key);
+        let id =
+            set
+                .ref
+                .intern_atom(
+                    key,
+                    pkg,
+                    module,
+                    SymId.empty,
+                    HydrateGroupId.primary,
+                    Digest128.ZERO,
+                    Digest256.ZERO,
+                    Digest128.ZERO,
+                );
+        std.panic.assert_eq(id.index(), i);
+
+        -- Re-interning must deduplicate via O(1) bucket probe.
+        let dup =
+            set
+                .ref
+                .intern_atom(
+                    key,
+                    pkg,
+                    module,
+                    SymId.empty,
+                    HydrateGroupId.primary,
+                    Digest128.ZERO,
+                    Digest256.ZERO,
+                    Digest128.ZERO,
+                );
+        std.panic.assert_eq(dup, id);
+    }
+
+    set.ref.canonicalize();
+    for i in 0usize..keys.len() {
+        let k = keys.get(i).unwrap();
+        let found = set.ref.find_by_key(k).unwrap();
+        std.panic.assert_eq(set.ref.get(found).unwrap().key, k);
+        std.panic.assert_eq(set.ref.get(found).unwrap().id, found);
     }
 }

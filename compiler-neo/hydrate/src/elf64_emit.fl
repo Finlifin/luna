@@ -898,17 +898,33 @@ pub fn write_elf64_skeleton(
 }
 
 {-
-    Stamp the deterministic 32-byte Merkle SHA-256 `NT_GNU_BUILD_ID` into the finalized image.
+    Write a precomputed 32-byte `NT_GNU_BUILD_ID` digest into an in-memory ELF64 image buffer.
 -}
-pub fn stamp_build_id(image: Slice<u8>, layout: Elf64ImageLayout) -> Digest256 {
+pub fn write_build_id_bytes(image: Slice<u8>, layout: Elf64ImageLayout, digest: Digest256) {
     let slot_off = layout.build_id_file_off.as(usize);
-    let digest = compute_deterministic_build_id(image, slot_off);
     let arr = digest.bytes;
     for i in 0usize..32usize {
         if slot_off + i < image.len() {
             image[slot_off + i].* = arr[i].*;
         }
     }
+}
+
+{-
+    Write a precomputed 32-byte `NT_GNU_BUILD_ID` digest directly onto an open ELF64 file descriptor.
+-}
+pub fn write_build_id_on_fd(fd: i32, layout: Elf64ImageLayout, digest: Digest256) -> !ElfErr void {
+    let arr = digest.bytes;
+    pwrite_all_at(fd, layout.build_id_file_off, arr.as_slice())
+}
+
+{-
+    Stamp the deterministic 32-byte Merkle SHA-256 `NT_GNU_BUILD_ID` into the finalized image.
+-}
+pub fn stamp_build_id(image: Slice<u8>, layout: Elf64ImageLayout) -> Digest256 {
+    let slot_off = layout.build_id_file_off.as(usize);
+    let digest = compute_deterministic_build_id(image, slot_off);
+    write_build_id_bytes(image, layout, digest);
     digest
 }
 
@@ -925,14 +941,17 @@ pub pure fn verify_zero_flurry_tls(is_flurry_cgu: bool, sec_name: str, reloc_kin
 }
 
 {-
-    Atomic file publish (write temp file -> `fsync` -> atomic `rename_str`) using
-    zero-libc `std.os.linux` syscalls.
+    Atomic file publish (write temp file -> optional `fsync` -> atomic `rename_str`)
+    using zero-libc `std.os.linux` syscalls. `durability_fsync` defaults to `false` so
+    dev builds and Path-1 `.flpatch`/`.snap` sidecars avoid blocking disk-journal flushes
+    while preserving POSIX atomic rename visibility.
 -}
 pub fn atomic_publish_file(
     target_path: str,
     tmp_path: str,
     data: Slice<u8>,
     executable: bool,
+    .durability_fsync: bool = false,
 ) -> !ElfErr void {
     let mode: u32 = if executable { 493u32 } else { 420u32 } -- 0755 vs 0644
     let flags = builtin.math.bit_or(linux.write_only, builtin.math.bit_or(linux.create, linux.truncate));
@@ -953,9 +972,12 @@ pub fn atomic_publish_file(
         written += n.as(usize);
     }
 
-    let sync_res = linux.fsync(fd);
+    var sync_err = false;
+    if durability_fsync {
+        sync_err = linux.is_syscall_err(linux.fsync(fd));
+    }
     let close_res = unsafe { linux.close(fd) }
-    if linux.is_syscall_err(sync_res) or linux.is_syscall_err(close_res) {
+    if sync_err or linux.is_syscall_err(close_res) {
         let _ = linux.unlink_str(tmp_path);
         return error ElfErr.IoFailed;
     }

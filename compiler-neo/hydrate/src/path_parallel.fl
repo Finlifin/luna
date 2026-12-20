@@ -5,7 +5,13 @@
     Both Path 2 and Path 3 (`path_streaming.fl`) share `compute_global_link_plan` and
     `link_plan_reloc` verbatim to mathematically guarantee bit-for-bit identity!
 -}
-use elf64_emit.{Elf64ImageLayout, alloc_zeroed_bytes, stamp_build_id, write_elf64_skeleton}
+use elf64_emit.{
+    Elf64ImageLayout,
+    alloc_zeroed_bytes,
+    stamp_build_id,
+    write_build_id_bytes,
+    write_elf64_skeleton,
+}
 use errors.{HydrateErr, elf_to_hydrate, product_to_hydrate}
 use link_plan_collect.collect_link_graph;
 use link_plan_layout.layout_collected_link_graph;
@@ -142,7 +148,12 @@ where
         }
     }
 
-    let build_id = stamp_build_id(image.as_slice(), plan.elf_layout);
+    let build_id = if plan.fast_debug_build_id is fast_id? do {
+        write_build_id_bytes(image.as_slice(), plan.elf_layout, fast_id);
+        fast_id
+    } else {
+        stamp_build_id(image.as_slice(), plan.elf_layout)
+    }
     LinkedElfOutput {
         bytes: image,
         layout: plan.elf_layout,
