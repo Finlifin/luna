@@ -403,6 +403,9 @@ impl RawOp {
     pub const TYPE_ATTRIBUTES: u32 = 26u32;
     pub const DECL_ATTRIBUTES: u32 = 27u32;
 
+    -- Static call-closure stack certification query.
+    pub const BOUNDED_STACK_BYTES: u8 = 248u8;
+
     -- These selectors read the active implicit argument invocation.
     pub const IMPLICIT_FILE: u8 = 249u8;
     pub const IMPLICIT_LINE: u8 = 250u8;

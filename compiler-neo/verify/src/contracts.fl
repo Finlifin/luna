@@ -249,6 +249,33 @@ fn views(
         .call_witness(
             _,
         ) => abstract_view(pool.ok_or(VerifyErr.CfgMalformed)!, body, id, out, depth, bindings, symbolic)!,
+        .call(.simple { ... }) or .call(.general { ... }) or .call(.planned { ... })
+            if symbolic.is_none() => {
+            return error VerifyErr.CfgMalformed while body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core
+                != TermId.ty_memory_view;
+            let call = (calls.Call.read(body, id)!).ok_or(VerifyErr.CfgMalformed)!;
+            return error VerifyErr.CfgMalformed while call.count() == 0usize;
+            var matched = false;
+            for i in 0usize..call.count() {
+                let arg = call.argument(body, i)!;
+                let arg_ty = body.ty_of(arg).ok_or(VerifyErr.CfgMalformed)!.core;
+                let is_pointer = if pool is store? do {
+                    store.tag_of(arg_ty) == luna_pool.RawTermTag.pointer
+                } else {
+                    false
+                }
+                if
+                    arg_ty == TermId.ty_memory_view
+                        or arg_ty == TermId.ty_str
+                        or is_pointer
+                        or call.count() == 1usize
+                {
+                    matched = true;
+                    views(pool, body, arg, out, depth + 1u32, .bindings = bindings, .symbolic = symbolic)!;
+                }
+            }
+            return error VerifyErr.CfgMalformed while not matched;
+        },
         .control_flow(.block { statements, result: operand?, ... }) => {
             -- Only a complete spec body can introduce an accumulator.
             -- Never ignore a mutation inside a nested operand.
@@ -898,4 +925,50 @@ test contract_match_relocates_payload_views_to_the_scrutinee {
             places.get(1usize).unwrap(),
             source.project(1u32, root).unwrap().project(1u32, root).unwrap(),
         );
+}
+
+test opaque_inherent_memory_view_spec_call_resolves_pointer_arguments {
+    var pool = luna_pool.SemanticPool<>.new();
+    let owner = DeclId.new(3u32).unwrap();
+    let helper = DeclId.new(9u32).unwrap();
+    var b = BodyIrBuilder<>.new(owner);
+    let ptr_ty = TypeRef.pure_core(TermId.ty_ptr_u8);
+    let count_ty = TypeRef.pure_core(TermId.ty_usize);
+    let m = TypeRef.pure_core(TermId.ty_memory_view);
+    let recv = b.push_local(memory_tests.param(ptr_ty)).unwrap();
+    let recv_expr = b.local_read(recv).unwrap();
+    let count = b.push_expr(RawOp.lit_u64, 4u64, count_ty);
+    let callee = b.push_expr(RawOp.function, helper.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_unit));
+    let args = [recv_expr, count];
+    let call = b.call(callee, args.as_slice(), m).unwrap();
+    let words = [BodyOperand.expr(call), .word(u32.MAX)];
+    let read_eff =
+        b
+            .packet_expr(
+                RawOp.mem_effect_atomic,
+                .word(0u32),
+                words.as_slice(),
+                TypeRef.pure_core(TermId.ty_memory_effect),
+            )
+            .unwrap();
+    let reads = [read_eff];
+    var contract = BodyContracts.EMPTY;
+    contract.outcomes_exprs = b.push_exprs(reads.as_slice()).unwrap();
+    b.set_contracts(contract).unwrap();
+    let body = b.finish(call).unwrap();
+
+    let facts = declared(body.ref, .pool = pool.ref).unwrap();
+    std.panic.assert_eq(facts.len(), 1usize);
+    std
+        .panic
+        .assert_eq(
+            facts.get(0usize).unwrap(),
+            Fact { action: .read, place: Place { root: .param, ordinal: 0u32 } },
+        );
+
+    -- Opaque inherent spec body must NOT publish a partial forwarding certificate.
+    var view_words = Vec<u32>.new();
+    let cert = append_view_decision(pool.ref, body.ref, call, view_words.ref).unwrap();
+    std.panic.assert(cert.is_none());
+    std.panic.assert(view_words.is_empty());
 }

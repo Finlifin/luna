@@ -9,7 +9,7 @@ use luna_base.{DeclId, ExtraSlice, SymId, emit_diag}
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, RawOp, pack2, pack_sub}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId, HirOwnerRecord}
-use luna_pool.{RawTermTag, TermId}
+use luna_pool.{RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
@@ -734,6 +734,7 @@ enum Step {
     address,
     text,
     cell,
+    value_cell,
 }
 
 derive Clone, Copy for Step;
@@ -771,8 +772,13 @@ fn trace(fc: *Fcu<>, file: UnitInput, owner: HirOwnerRecord, id: HirNodeId, path
         .projection => path.steps.push(.field(n.name?, file.relocate(owner.decl_id)?, id)),
         .deref => path.steps.push(.deref),
         .take_view => {
-            return null while n.view?.kind != .take_ref_cell;
-            path.steps.push(.cell);
+            if n.view?.kind == .take_ref_cell {
+                path.steps.push(.cell);
+            } else if n.view?.kind == .take_cell {
+                path.steps.push(.value_cell);
+            } else {
+                return null;
+            }
         },
 
         .call => {
@@ -851,7 +857,8 @@ fn forward(
 }
 
 -- A trait's formal still owns the original local and its source location.
--- Reuse that expression, substituting only this application's rigid Self.
+-- Reuse that expression, substituting this application's rigid Self and
+-- instantiated trait arguments under any method-level binder frame.
 fn projected_argument(
     state: *Expressions<fc, OwnerPhase>,
     call: Invocation,
@@ -865,11 +872,30 @@ fn projected_argument(
     let file = state.input.*.for_decl(selected).ok_or(ElabErr.InvalidDeclaration)!;
     var scope = sigs.Binder.open(fc, file, selected)!;
     let subject = ty(scope.ref.subject()!);
+    var trait_args = Vec<TypeRef>.new();
+    if fc.impl_index.unique_row(selected) is row? do {
+        let entry = fc.impl_index.entry(row).ok_or(ElabErr.InvalidDeclaration)!;
+        for i in entry.args.start_usize()..entry.args.end_usize() {
+            let arg = fc.impl_index.term(i).ok_or(ElabErr.InvalidDeclaration)!;
+            trait_args.push(ty(arg));
+        }
+    } else if scope.ref.expression(scope.owner.node, 0usize) is edge? do {
+        var raw = Vec<TermId>.new();
+        let _ = infra_impls.trait_head(scope.ref, edge, raw.ref, .subject = subject.core)!;
+        for i in 0usize..raw.len() {
+            trait_args.push(ty(raw[i].*));
+        }
+    }
+    var depth = 0u32;
+    if state.input.*.for_decl(unit.owner.*) is owner_file? do {
+        var method_scope = sigs.Binder.open(fc, owner_file, unit.owner.*)!;
+        depth = method_scope.ref.has_method_frame().select(1u32, 0u32);
+    }
     let initial = state.value_type(original);
     let concrete =
         fc
             .pool
-            .try_instantiate(initial, Slice<luna_pool.TypeRef>.empty(), .receiver = (iface, subject))
+            .try_instantiate(initial, trait_args.as_slice(), .receiver = (iface, subject), .under = depth)
             .unwrap();
     return original while initial == concrete;
     unit.body.block(Slice<ExprId>.empty(), original, concrete, .span = n.span)! {
@@ -1144,7 +1170,7 @@ fn expand_body(
         }
         break while scalar and (tag matches .deref or .call or .if_expr or .block_expr);
         if kind == TermId.ty_memory_effect {
-            return original while not (tag matches .call or .binary or .resolved_param);
+            return original while not (tag matches .call or .binary or .resolved_param or .match_expr);
             break;
         }
         return original while not ((tag == .take_view and row.children.len == 2u32)
@@ -1294,6 +1320,38 @@ fn referent(
                             pack2(result.raw_u32(), u32.MAX),
                             ty(TermId.ty_memory_view),
                         );
+            },
+            .value_cell => {
+                let body = state.unit.*.body.body;
+                let expr = BodyExprView<.body = body> { id: result }
+                if body.op_of(result) == RawOp.ptr_field or body.op_of(result) == RawOp.ptr_anon_field {
+                    result =
+                        state
+                            .emit(
+                                n,
+                                RawOp.mem_ref_cell_view,
+                                pack2(result.raw_u32(), u32.MAX),
+                                ty(TermId.ty_memory_view),
+                            );
+                } else if expr is .memory(.unary { op: .read_ptr, value: ptr }) do {
+                    result =
+                        state
+                            .emit(
+                                n,
+                                RawOp.mem_ref_cell_view,
+                                pack2(ptr.raw_u32(), u32.MAX),
+                                ty(TermId.ty_memory_view),
+                            );
+                } else {
+                    result =
+                        state
+                            .emit(
+                                n,
+                                RawOp.mem_spec_unary,
+                                pack_sub(0u8, result.raw_u32()),
+                                ty(TermId.ty_memory_view),
+                            );
+                }
             },
         }
     }
@@ -1523,6 +1581,7 @@ test published_spec_union_preserves_all_and_only_forwarded_inputs {
     let file = expr_tests.frontend(source, fc.ref.strings);
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
     var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
     infra_tests.register(input, pt.ref);
     let both = infra_tests.find(fc.ref, input, "both");
@@ -1548,6 +1607,7 @@ test nominal_view_uses_the_selected_cell_projection {
     let file = expr_tests.frontend(source, fc.ref.strings);
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
     do {
         var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
         infra_tests.register(input, declarations.ref);
@@ -1598,6 +1658,7 @@ test direct_and_inherited_nominal_selectors_keep_the_same_cell_recipe {
     let file = expr_tests.frontend(source, fc.ref.strings);
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
     do {
         var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
         infra_tests.register(input, declarations.ref);
@@ -1629,6 +1690,7 @@ test only_a_trusted_closed_empty_view_chain_proves_no_inputs {
     let file = expr_tests.frontend(source, fc.ref.strings);
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
     var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
     infra_tests.register(input, pt.ref);
     let known = infra_tests.find(fc.ref, input, "known");
@@ -1659,6 +1721,7 @@ test optional_projection_requires_a_borrowed_payload_and_empty_alternative {
     let file = expr_tests.frontend(source, fc.ref.strings);
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
     var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
     infra_tests.register(input, pt.ref);
     let present = infra_tests.find(fc.ref, input, "present");
@@ -1702,4 +1765,73 @@ test forwarded_abstract_cells_keep_the_callers_witness {
     let view = BodyExprView<.body = body.ref> { id: cell }
     let .call_witness(call) = view else { std.panic.panic("missing witness"); }
     std.panic.assert(body.witness_of(call.witness).unwrap().kind matches .caller_assumption(_));
+}
+
+test cell_spec_views_expand_and_trait_default_outcomes_substitute_trait_params {
+    var code = 0u16;
+    let cell_source =
+        "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
+        "pub spec fn write(...views:MemoryView) -> MemoryEffect; "
+        "struct Boxed { inner: u32, } "
+        "impl Boxed { "
+        "    spec fn state_view(*self) -> MemoryView = self.inner'cell; "
+        "    fn bump(*self) where outcomes write(self.state_view()) { self.inner.* = self.inner.* + 1u32; } "
+        "}";
+    let body = expr_tests.program(cell_source, code.ref, .builtin_protocols = true, .nested_owner = true)! {
+        err => std.panic.panic("cell_source failed {} {}", code, err'tag_name),
+    }
+    if not expr_tests.contains(body.ref, RawOp.mem_ref_cell_view) {
+        std.panic.panic("cell_source missing mem_ref_cell_view");
+    }
+
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let eq_source =
+        "pub const nothing = .mem_empty_view'builtin; "
+        "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
+        "pub spec fn empty() -> MemoryEffect; "
+        "pub trait Eq where .Rhs: Type = Self { "
+        "    spec fn eq_effect(*self, other: *Rhs) -> MemoryEffect = read(self'refcell, other'refcell); "
+        "    fn eq(*self, other: *Rhs) -> bool where outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other); "
+        "} "
+        "impl Eq for ?T where T: Type, requires T :- Eq { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { "
+        "        read(self'refcell) and read(other'refcell) and self match { "
+        "            lhs? => other match { "
+        "                rhs? => T.as(Eq).eq_effect(lhs, rhs), "
+        "                null => empty(), "
+        "            }, "
+        "            null => empty(), "
+        "        } "
+        "    } "
+        "    fn eq(*self, other: *Self) -> bool { true } "
+        "}";
+    let file = expr_tests.frontend(eq_source, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, declarations.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected impl diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let iface = infra_tests.find(fc.ref, input, "Eq");
+    let impl_decl = fc.ref.impl_index.entry(0usize).unwrap().impl_decl;
+    let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
+    var unit = unit_elab.UnitElab<>.new(eq_method);
+    unit.spec_instance = (iface, impl_decl);
+    let checked = exprs.elaborate_contract(pt.ref, input, unit.ref)# {
+        emit_diag(d) => std.panic.panic("eq contract failed {} {}", d.code.number, d.message.as_str()),
+    }
+    checked! {
+        err => std.panic.panic("eq contract err {}", err'tag_name),
+    }
+    if not unit.used_spec_override {
+        std.panic.panic("eq contract did not set used_spec_override");
+    }
 }

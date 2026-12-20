@@ -5,7 +5,7 @@
     Only a unique result across the entire arm justifies an equation.
 -}
 use exprs.Expressions;
-use luna_base.DeclId;
+use luna_base.{DeclId, SymId}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
@@ -338,6 +338,279 @@ fn indirect(
     (callee, name)
 }
 
+struct SymbolArm {
+    syms: Vec<SymId>,
+    wildcard: bool,
+    ty: TermId,
+}
+
+fn contains_sym(items: Slice<SymId>, target: SymId) -> bool {
+    for i in 0usize..items.len() {
+        return true while items[i].* == target;
+    }
+    false
+}
+
+fn collect_pat_symbols(
+    h: *luna_hir.FileHir<>,
+    id: HirNodeId,
+    syms: *Vec<SymId>,
+    wildcard: *bool,
+    depth: u32,
+) -> bool {
+    return false while depth >= 32u32;
+    let node? = h.node(id) else { return false; }
+    let .pattern(p) = node.element else { return false; }
+    let tag? = h.pat_tag(p) else { return false; }
+    tag match {
+        .symbol => {
+            let name? = node.name else { return false; }
+            syms.push(name);
+            true
+        },
+        .wild => {
+            wildcard.* = true;
+            true
+        },
+        .or_pat => {
+            return false while node.children.is_empty();
+            for i in 0usize..node.children.len_usize() {
+                let child? = h.child(id, i) else { return false; }
+                return false while not collect_pat_symbols(h, child, syms, wildcard, depth + 1u32);
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+fn collect_guard_symbols(
+    fc: *Fcu<>,
+    b: *Binder,
+    id: HirNodeId,
+    param_name: SymId,
+    syms: *Vec<SymId>,
+    depth: u32,
+) -> bool {
+    return false while depth >= 32u32;
+    let h = b.input.hir.*;
+    let node? = h.node(id) else { return false; }
+    return false while kind(b, id) != .binary or node.children.len != 2u32;
+    let token? = node.token else { return false; }
+    let op? = fc.strings.get(token) else { return false; }
+    let lhs? = h.child(id, 0usize) else { return false; }
+    let rhs? = h.child(id, 1usize) else { return false; }
+    if op == "or" or op == "||" {
+        return collect_guard_symbols(fc, b, lhs, param_name, syms, depth + 1u32)
+            and collect_guard_symbols(fc, b, rhs, param_name, syms, depth + 1u32);
+    }
+    return false while op != "==";
+    let ltag? = kind(b, lhs) else { return false; }
+    let rtag? = kind(b, rhs) else { return false; }
+    let lnode? = h.node(lhs) else { return false; }
+    let rnode? = h.node(rhs) else { return false; }
+    if
+        (ltag matches .resolved_param or .resolved_clause_param)
+            and lnode.name == param_name
+            and rtag == .symbol
+    {
+        let name? = rnode.name else { return false; }
+        syms.push(name);
+        return true;
+    }
+    if
+        (rtag matches .resolved_param or .resolved_clause_param)
+            and rnode.name == param_name
+            and ltag == .symbol
+    {
+        let name? = lnode.name else { return false; }
+        syms.push(name);
+        return true;
+    }
+    false
+}
+
+fn lookup_symbol_arm(arms: *Vec<SymbolArm>, target: SymId) -> ?TermId {
+    for i in 0usize..arms.len() {
+        let arm = arms.get_ref(i)?;
+        if arm.wildcard.* or contains_sym(arm.syms.as_slice(), target) {
+            return arm.ty.*;
+        }
+    }
+    null
+}
+
+fn symbol_param_name(caller: *Binder, subject: TermId) -> !ElabErr ?SymId {
+    let h = caller.input.hir.*;
+    let root? = h.node(caller.owner.node.*) else { return null; }
+    for i in 0usize..root.children.len_usize() {
+        let child? = h.child(caller.owner.node.*, i) else { continue; }
+        let row? = h.node(child) else { continue; }
+        let name? = row.name else { continue; }
+        if row.element matches .clause(.parameter) {
+            let term = caller.formal(name)! {
+                _ => continue,
+            }
+            return name while term == subject;
+        } else if row.element matches .clause(.clause_parameter) {
+            if caller.binding(name)! == subject {
+                return name;
+            }
+        }
+    }
+    null
+}
+
+fn parse_symbol_match_fn(caller: *Binder, decl: DeclId) -> !ElabErr ?Vec<SymbolArm> {
+    var callee = caller.nested(decl)!;
+    let owner = callee.owner;
+    return null while owner.item_tag != .fn_def
+        or not owner.modifiers.is_pure
+        or not owner.modifiers.is_comptime;
+    let h = callee.input.hir;
+    var formal: ?SymId = null;
+    for i in 0usize..h.node(owner.node).unwrap().children.len_usize() {
+        let key = h.child(owner.node, i).unwrap();
+        let row = h.node(key).unwrap();
+        continue while not (row.element matches .clause(_));
+        return null while formal.is_some() or not (row.element matches .clause(.parameter));
+        formal = row.name;
+    }
+    let formal_name? = formal else { return null; }
+    var body? = owner.body else { return null; }
+    for _ in 0usize..16usize {
+        let row? = h.node(body) else { return null; }
+        let tag? = kind(callee.ref, body) else { return null; }
+        if (tag matches .block_expr or .return_expr) and row.children.len == 1u32 {
+            body = h.child(body, 0usize).unwrap();
+            continue;
+        }
+        break;
+    }
+    return null while kind(callee.ref, body) != .match_expr;
+    let match_node = h.node(body).unwrap();
+    return null while match_node.children.len < 2u32;
+    let scrutinee = h.child(body, 0usize).unwrap();
+    return null while kind(callee.ref, scrutinee) != .resolved_param
+        or h.node(scrutinee).unwrap().name != formal_name;
+    var arms = Vec<SymbolArm>.new();
+    for i in 1usize..match_node.children.len_usize() {
+        let arm_id = h.child(body, i).unwrap();
+        let arm_node = h.node(arm_id).unwrap();
+        return null while not (arm_node.element matches .clause(.match_arm))
+            or arm_node.children.len != 2u32;
+        let pat_id = h.child(arm_id, 0usize).unwrap();
+        let expr_id = h.child(arm_id, 1usize).unwrap();
+        var syms = Vec<SymId>.new();
+        var wildcard = false;
+        return null while not collect_pat_symbols(h, pat_id, syms.ref, wildcard.ref, 0u32);
+        let ty = callee.ref.resolve(expr_id)! {
+            .Unsupported or .InvalidExpression or .InvalidCall or .InvalidType => return null,
+            e => return error e,
+        }
+        return null while callee.fc.pool.sort(ty) != .ty;
+        arms.push(SymbolArm { syms: syms, wildcard: wildcard, ty: ty });
+    }
+    arms
+}
+
+fn symbol_equations(
+    state: *Expressions<fc, OwnerPhase>,
+    control: HirNode,
+    expected: TermId,
+) -> !ElabErr ?Vec<TermId> where quote fc: *Fcu, OwnerPhase: Type {
+    let pool = fc.pool;
+    var decl: ?DeclId = null;
+    var subject: ?TermId = null;
+    if pool.tag_of(expected) == RawTermTag.associated_type_call {
+        var method = Binder.open(fc, state.input.*, state.source_owner())!;
+        let parent? = method.ref.parent() else { return null; }
+        var scope = method.ref.nested(parent)!;
+        return null while scope.owner.item_tag != .impl_trait_def;
+        scope.frames = method.ref.outer_frames();
+        scope.evidence = state.unit.*;
+        if infra_impls.family_callee(scope.ref, expected)! is (d, arg)? do {
+            decl = d;
+            subject = arg;
+        }
+    } else if
+        pool.tag_of(expected) == RawTermTag.comptime_call
+            and pool.extra_word(expected, 1usize) == TermId.ty_type.raw_u32()
+            and pool.extra_word(expected, 2usize) == 0u32
+            and pool.extra_word(expected, 3usize) == 1u32
+    {
+        decl = DeclId.new(pool.extra_word(expected, 0usize).unwrap());
+        subject = TermId.from_raw(pool.extra_word(expected, 4usize).unwrap());
+    }
+    let fn_decl? = decl else { return null; }
+    let param_term? = subject else { return null; }
+    return null while not (pool.tag_of(param_term) matches .bound or .bound_large);
+
+    var caller = Binder.open(fc, state.input.*, state.source_owner())!;
+    let param_name? = symbol_param_name(caller.ref, param_term)! else { return null; }
+    let callee_arms? = parse_symbol_match_fn(caller.ref, fn_decl)! else { return null; }
+
+    let h = state.input.hir.*;
+    var covered = Vec<SymId>.new();
+    var result = Vec<TermId>.new();
+    for i in 0usize..control.children.len_usize() {
+        let arm_id = h.edge(control.children, i).unwrap();
+        let arm = h.node(arm_id).unwrap();
+        if arm.children.len == 1u32 {
+            return null while i + 1usize != control.children.len_usize();
+            var else_ty: ?TermId = null;
+            var saw_wildcard = false;
+            for j in 0usize..callee_arms.len() {
+                let target = callee_arms.get_ref(j).unwrap();
+                if target.wildcard.* {
+                    saw_wildcard = true;
+                } else {
+                    var any_remaining = false;
+                    for k in 0usize..target.syms.len() {
+                        if not contains_sym(covered.as_slice(), target.syms.get(k).unwrap()) {
+                            any_remaining = true;
+                            break;
+                        }
+                    }
+                    continue while not any_remaining;
+                }
+                continue while target.ty.* == TermId.ty_noreturn;
+                return null while else_ty.is_some() and else_ty != target.ty.*;
+                else_ty = target.ty.*;
+            }
+            return null while not saw_wildcard;
+            let actual? = else_ty else { return null; }
+            result.push(actual);
+            continue;
+        }
+        return null while arm.children.len != 2u32;
+        let guard = h.child(arm_id, 0usize).unwrap();
+        var guard_syms = Vec<SymId>.new();
+        return null while not collect_guard_symbols(
+            fc,
+            caller.ref,
+            guard,
+            param_name,
+            guard_syms.ref,
+            0u32,
+        );
+        return null while guard_syms.is_empty();
+        var arm_ty: ?TermId = null;
+        for k in 0usize..guard_syms.len() {
+            let sym = guard_syms.get(k).unwrap();
+            let matched? = lookup_symbol_arm(callee_arms.ref, sym) else { return null; }
+            return null while arm_ty.is_some() and arm_ty != matched;
+            arm_ty = matched;
+            if not contains_sym(covered.as_slice(), sym) {
+                covered.push(sym);
+            }
+        }
+        let actual? = arm_ty else { return null; }
+        result.push(actual);
+    }
+    result
+}
+
 fn equations(
     state: *Expressions<fc, OwnerPhase>,
     control: HirNode,
@@ -347,26 +620,42 @@ fn equations(
     let pool = fc.pool;
     var call = expected.core;
     return null while not state.checking_inline.* or expected.has_runtime_env();
+    let original = call;
     if pool.tag_of(call) == RawTermTag.associated_type_call {
         var method = Binder.open(fc, state.input.*, state.source_owner())!;
-        let parent? = method.ref.parent() else { return null; }
+        let parent? = method.ref.parent() else { return symbol_equations(state, control, original); }
         var scope = method.ref.nested(parent)!;
-        return null while scope.owner.item_tag != .impl_trait_def;
+        return symbol_equations(state, control, original) while scope.owner.item_tag != .impl_trait_def;
         scope.frames = method.ref.outer_frames();
         scope.evidence = state.unit.*;
-        let recipe? = infra_impls.family_result(scope.ref, call)! else { return null; }
-        return null while not (state.unit.*.ptc.prove(.ty_eq(call, recipe), .pool = pool)
-            matches .proved(_));
+        let recipe? = infra_impls.family_result(scope.ref, call)! else {
+            return symbol_equations(state, control, original);
+        }
+        return symbol_equations(
+            state,
+            control,
+            original,
+        ) while not (state.unit.*.ptc.prove(.ty_eq(call, recipe), .pool = pool) matches .proved(_));
         call = recipe;
     }
-    return null while pool.tag_of(call) != RawTermTag.comptime_call
-        or pool.extra_word(call, 1usize) != TermId.ty_type.raw_u32()
-        or pool.extra_word(call, 2usize) != 0u32
-        or pool.extra_word(call, 3usize) != 1u32;
-    let subject? = TermId.from_raw(pool.extra_word(call, 4usize).unwrap()) else { return null; }
-    return null while not (pool.tag_of(subject) matches .bound or .bound_large);
+    if
+        pool.tag_of(call) != RawTermTag.comptime_call
+            or pool.extra_word(call, 1usize) != TermId.ty_type.raw_u32()
+            or pool.extra_word(call, 2usize) != 0u32
+            or pool.extra_word(call, 3usize) != 1u32
+    {
+        return symbol_equations(state, control, original);
+    }
+    let subject? = TermId.from_raw(pool.extra_word(call, 4usize).unwrap()) else {
+        return symbol_equations(state, control, original);
+    }
+    if not (pool.tag_of(subject) matches .bound or .bound_large) {
+        return symbol_equations(state, control, original);
+    }
     let (level, _, sort) = pool.bound_parts(subject);
-    return null while level != 0u32 or sort != 1u32;
+    if level != 0u32 or sort != 1u32 {
+        return symbol_equations(state, control, original);
+    }
     var caller = Binder.open(fc, state.input.*, state.source_owner())!;
     var decl = DeclId.new(pool.extra_word(call, 0usize).unwrap()).ok_or(ElabErr.InvalidType)!;
     var alias: ?luna_base.SymId = null;
@@ -374,9 +663,13 @@ fn equations(
         decl = next;
         alias = local;
     }
-    let arms? = partition(caller.ref, control, subject, alias) else { return null; }
+    let arms? = partition(caller.ref, control, subject, alias) else {
+        return symbol_equations(state, control, original);
+    }
     let formal = pool.try_bound(0u32, 0u32, 1u32).unwrap();
-    let pieces? = function(caller.ref, decl, formal) else { return null; }
+    let pieces? = function(caller.ref, decl, formal) else {
+        return symbol_equations(state, control, original);
+    }
     var result = Vec<TermId>.new();
     for i in 0usize..arms.len() {
         let arm = arms.get(i).unwrap();

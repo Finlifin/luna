@@ -243,6 +243,39 @@ fn lambda_result(b: *Binder, captures: Slice<TypeRef>, args: Slice<TypeRef>) -> 
     pool.subst_term(body_type.core, captures).core
 }
 
+-- Resolve the implementing function declaration and sole family argument
+-- for a unary associated-type family call, even when the callee body uses
+-- control flow such as `match` that cannot reduce before specialization.
+fn family_callee(b: *Binder, call: TermId) -> !ElabErr ?Tuple<DeclId, TermId> {
+    let fc = b.fc.*;
+    let pool = fc.pool;
+    return null while pool.tag_of(call) != RawTermTag.associated_type_call;
+    let member = DeclId.new(pool.extra_word(call, 1usize).unwrap()).ok_or(ElabErr.InvalidType)!;
+    let file? = b.input.*.for_decl(member) else { return null; }
+    let name = file.owner(member).ok_or(ElabErr.InvalidDeclaration)!.name;
+    let source? = b.self_projection(name)! else { return null; }
+    return null while pool.tag_of(source) != RawTermTag.associated_value;
+    for i in 0usize..pool.extra_slice(source).len_usize() {
+        let j = if i < 4usize { i } else { i + 1usize }
+        return null while pool.extra_word(source, i) != pool.extra_word(call, j);
+    }
+    let value? = implementation_value(b, name)! else { return null; }
+    let tag = pool.tag_of(value);
+    return null while tag != RawTermTag.val_fn and tag != RawTermTag.val_fn_nullary;
+    return null while tag == RawTermTag.val_fn and pool.extra_slice(value).len_usize() != 2usize;
+    let head = if tag == RawTermTag.val_fn {
+        pool.extra_word(value, 0usize).unwrap()
+    } else {
+        pool.data_of(value)
+    }
+    let decl = DeclId.new(head).ok_or(ElabErr.InvalidDeclaration)!;
+    let iface_args = pool.extra_word(call, 3usize).unwrap().as(usize);
+    return null while pool.extra_slice(call).len_usize() != 6usize + iface_args;
+    let arg =
+        TermId.from_raw(pool.extra_word(call, 5usize + iface_args).unwrap()).ok_or(ElabErr.InvalidType)!;
+    (decl, arg)
+}
+
 -- Only an ordinary function whose result is Type can justify a lexical
 -- type equation. Preserve an opaque call whenever no reduction is known.
 fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
@@ -308,7 +341,7 @@ fn family_result(b: *Binder, call: TermId) -> !ElabErr ?TermId {
 
     callee.alias_args = args.as_slice();
     let result = callee.ref.resolve(body)! {
-        .Unsupported or .InvalidExpression or .InvalidCall => return null,
+        .Unsupported or .InvalidExpression or .InvalidCall or .InvalidType => return null,
         e => return error e,
     }
 
@@ -1081,4 +1114,83 @@ test negative_impls_validate_headers_block_selection_and_reject_positive_overlap
                 code.ref,
             );
     std.panic.assert(nonempty.is_err());
+}
+
+test associated_type_family_with_match_body_stays_opaque_for_open_comptime_param {
+    var code = 0u16;
+    let source =
+        "trait PatternView { "
+        "    assoc View: pure comptime fn(Symbol) -> Type; "
+        "    fn payload(*self, comptime tag: Symbol) -> View(tag); "
+        "} "
+        "pure comptime fn NodePayload(tag: Symbol) -> Type { "
+        "    tag match { "
+        "        .alpha => u32, "
+        "        _ => void, "
+        "    } "
+        "} "
+        "struct Node { val: u32, } "
+        "impl PatternView for Node { "
+        "    assoc View: pure comptime fn(Symbol) -> Type = NodePayload; "
+        "    fn payload(*self, comptime tag: Symbol) -> View(tag) { "
+        "        inline when { "
+        "            tag == .alpha => self.val.*, "
+        "            else => (), "
+        "        } "
+        "    } "
+        "}";
+    let _ = expr_tests.program(source, code.ref, .nested_owner = true)! {
+        err => std.panic.panic("assoc family match body failed {} {}", code, err'tag_name),
+    }
+
+    -- A mismatched arm type must still be rejected soundly.
+    code = 0u16;
+    let bad =
+        "trait PatternView { "
+        "    assoc View: pure comptime fn(Symbol) -> Type; "
+        "    fn payload(*self, comptime tag: Symbol) -> View(tag); "
+        "} "
+        "pure comptime fn NodePayload(tag: Symbol) -> Type { "
+        "    tag match { "
+        "        .alpha => u32, "
+        "        _ => void, "
+        "    } "
+        "} "
+        "struct Node { val: u32, } "
+        "impl PatternView for Node { "
+        "    assoc View: pure comptime fn(Symbol) -> Type = NodePayload; "
+        "    fn payload(*self, comptime tag: Symbol) -> View(tag) { "
+        "        inline when { "
+        "            tag == .alpha => true, "
+        "            else => (), "
+        "        } "
+        "    } "
+        "}";
+    std.panic.assert(expr_tests.program(bad, code.ref, .nested_owner = true).is_err());
+
+    -- Shadowing `tag` with a local binding must NOT discharge the parameter equation.
+    code = 0u16;
+    let shadowed =
+        "trait PatternView { "
+        "    assoc View: pure comptime fn(Symbol) -> Type; "
+        "    fn payload(*self, comptime tag: Symbol) -> View(tag); "
+        "} "
+        "pure comptime fn NodePayload(tag: Symbol) -> Type { "
+        "    tag match { "
+        "        .alpha => u32, "
+        "        _ => void, "
+        "    } "
+        "} "
+        "struct Node { val: u32, } "
+        "impl PatternView for Node { "
+        "    assoc View: pure comptime fn(Symbol) -> Type = NodePayload; "
+        "    fn payload(*self, comptime tag: Symbol) -> View(tag) { "
+        "        let tag: Symbol = .alpha; "
+        "        inline when { "
+        "            tag == .alpha => self.val.*, "
+        "            else => (), "
+        "        } "
+        "    } "
+        "}";
+    std.panic.assert(expr_tests.program(shadowed, code.ref, .nested_owner = true).is_err());
 }

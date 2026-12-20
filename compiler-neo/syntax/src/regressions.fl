@@ -597,3 +597,12 @@ test negative_impl_not_syntax_and_named_rejection {
     }
     std.panic.assert_eq(neg_count, 2usize);
 }
+
+test newtype_inner_visibility_modifier {
+    let source =
+        "pub newtype CliI64 = pub i64;\n"
+        "pub newtype Secret = private u64;\n"
+        "newtype Plain = bool;\n";
+    let expected = [AstTag.item_newtype];
+    check_tags(source, expected.as_slice());
+}

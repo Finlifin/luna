@@ -775,6 +775,28 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 return self.fold_call(n, call, mark) while self.phase() == .runtime_phase;
                 return call;
             },
+            "bounded_stack_bytes" => {
+                let count = n.children.len_usize();
+                return error ElabErr.InvalidCall while count != 2usize and count != 3usize;
+                let mark = self.unit.*.body.checkpoint();
+                let before = self.staging.*;
+                self.staging.* = true;
+                let source = if count == 3usize {
+                    let type_arg = self.check(self.child(n, 1usize)!, ty(TermId.ty_type));
+                    type_arg match {
+                        _! => self.check(self.child(n, 2usize)!, null),
+                        error e => error e,
+                    }
+                } else {
+                    self.check(self.child(n, 1usize)!, null)
+                }
+                self.staging.* = before;
+                let value = source!;
+                let data = luna_body_ir.pack_sub(RawOp.BOUNDED_STACK_BYTES, value.raw_u32());
+                let call = self.emit(n, RawOp.reflect_unary, data, ty(TermId.ty_opt_usize))!;
+                return self.fold_call(n, call, mark) while self.phase() == .runtime_phase;
+                return call;
+            },
             "type_name" or "type_id" => return self.type_identity_call(n, d, name == "type_name"),
             "enum_group_paths" => return self.metadata_list_call(n, d, 0u8),
             "enum_variant_paths" => return self.metadata_list_call(n, d, 1u8),

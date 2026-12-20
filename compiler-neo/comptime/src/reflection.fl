@@ -225,6 +225,28 @@ impl:reflection Vm {
             return self.arena.allocate(ArenaObjKind.STR, i.ty, symbol.aux, 0usize, 0usize);
         }
 
+        if i.op == RawOp.reflect_unary.code() and selector == RawOp.BOUNDED_STACK_BYTES.as(u32) {
+            let fn_term = if mut_input.is_arena_handle() {
+                let obj = self.arena.row(mut_input)!;
+                return error ComptimeErr.InvalidValue while obj.kind != ArenaObjKind.FUNCTION;
+                self.pool.*.alloc_term(RawTermTag.val_fn_nullary, obj.aux)
+            } else {
+                let id? = mut_input.as_term_id() else { return error ComptimeErr.InvalidValue; }
+                let pool = self.pool.*;
+                return error ComptimeErr.InvalidValue while not pool.contains(id)
+                    or not (pool.tag_of(id) matches .val_fn_nullary or .val_fn);
+                id
+            }
+            let req = HostObserveReq.reflect {
+                op: i.op,
+                selector: selector,
+                subject: fn_term,
+                key: u32.MAX,
+                variant: u32.MAX,
+            }
+            return self.observed(req, i.ty)#;
+        }
+
         var key = u32.MAX;
         var variant = u32.MAX;
         if i.op == 137u8 {
@@ -347,8 +369,11 @@ impl:reflection Vm {
                 if v.as_term_id() is term? do {
                     return error ComptimeErr.InvalidValue while not pool.contains(term);
 
-                    if pool.tag_of(term) == RawTermTag.val_record {
+                    if pool.tag_of(term) matches .val_record or .val_opt_some {
                         return self.arena.materialize(pool, term);
+                    }
+                    if pool.tag_of(term) == RawTermTag.val_opt_none {
+                        return self.arena.thaw(pool, term, ty);
                     }
                 }
 

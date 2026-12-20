@@ -172,6 +172,9 @@ where
         }
 
         if self.eat(.punct_eq) {
+            if op == TokenKind.kw_newtype {
+                let _ = self.eat(.kw_pub) or self.eat(.kw_private);
+            }
             self.expr(0u8, .unrestricted)!;
             info.body = self.last_id();
         } else if op != TokenKind.kw_assoc and op != TokenKind.kw_static {
