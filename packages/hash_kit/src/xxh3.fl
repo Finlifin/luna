@@ -1,0 +1,987 @@
+{-
+    `hash_kit.xxh3` — Clean-room, spec-exact `XXH3-128` (`XXH3_128bits`, unseeded)
+    non-cryptographic 128-bit hasher for Flurry.
+
+    Origin & Specification:
+    - Algorithm & default 192-byte secret: Yann Collet (`Cyan4973/xxHash`, BSD-2-Clause).
+    - Zero-allocation one-shot paths for all length regimes (`0`, `1..3`, `4..8`, `9..16`,
+      `17..128`, `129..240`, `>240` bytes) and `MaybeUninit`-backed streaming `Xxh3_128`
+      with zero redundant buffer zero-fills and inlined `write_u*` / small-`update` paths.
+-}
+use bits.str_as_bytes;
+use builtin.fmt.{ByteWriter, Debug}
+use builtin.math.{bit_and, bit_or, bit_xor}
+use builtin.mem.MaybeUninit;
+use std.hash.{Hash, Hasher}
+use std.prelude.*;
+use xxhash.{XXH_PRIME64_1, XXH_PRIME64_2, XXH_PRIME64_3, XXH_PRIME64_4, XXH_PRIME64_5}
+
+const XXH_PRIME32_1: u64 = 0x9E3779B1u64;
+const XXH_PRIME32_2: u64 = 0x85EBCA77u64;
+const XXH_PRIME32_3: u64 = 0xC2B2AE3Du64;
+
+const XXH_PRIME_MX1: u64 = 0x165667919E3779F9u64;
+const XXH_PRIME_MX2: u64 = 0x9FB21C651E98DF25u64;
+
+const XXH3_STRIPE_LEN: usize = 64usize;
+const XXH3_STRIPES_PER_BLOCK: usize = 16usize;
+const XXH3_BLOCK_LEN: usize = 1024usize;
+const XXH3_INTERNAL_BUF_SIZE: usize = 256usize;
+const XXH3_MIDSIZE_MAX: usize = 240usize;
+const XXH3_SECRET_DEFAULT_SIZE: usize = 192usize;
+const XXH3_SECRET_LASTACC_START: usize = 7usize;
+const XXH3_SECRET_MERGEACCS_START: usize = 11usize;
+const XXH3_MIDSIZE_STARTOFFSET: usize = 3usize;
+const XXH3_MIDSIZE_LASTOFFSET: usize = 17usize;
+
+pub const XXH3_EMPTY_LO: u64 = 0x6001C324468D497Fu64;
+pub const XXH3_EMPTY_HI: u64 = 0x99AA06D3014798D8u64;
+
+-- Canonical 192-byte XXH3 default secret stored in `.rodata` (zero stack copy).
+pub static XXH3_DEFAULT_SECRET: Array<u8, 192> =
+    [
+        0xB8u8,
+        0xFEu8,
+        0x6Cu8,
+        0x39u8,
+        0x23u8,
+        0xA4u8,
+        0x4Bu8,
+        0xBEu8,
+        0x7Cu8,
+        0x01u8,
+        0x81u8,
+        0x2Cu8,
+        0xF7u8,
+        0x21u8,
+        0xADu8,
+        0x1Cu8,
+        0xDEu8,
+        0xD4u8,
+        0x6Du8,
+        0xE9u8,
+        0x83u8,
+        0x90u8,
+        0x97u8,
+        0xDBu8,
+        0x72u8,
+        0x40u8,
+        0xA4u8,
+        0xA4u8,
+        0xB7u8,
+        0xB3u8,
+        0x67u8,
+        0x1Fu8,
+        0xCBu8,
+        0x79u8,
+        0xE6u8,
+        0x4Eu8,
+        0xCCu8,
+        0xC0u8,
+        0xE5u8,
+        0x78u8,
+        0x82u8,
+        0x5Au8,
+        0xD0u8,
+        0x7Du8,
+        0xCCu8,
+        0xFFu8,
+        0x72u8,
+        0x21u8,
+        0xB8u8,
+        0x08u8,
+        0x46u8,
+        0x74u8,
+        0xF7u8,
+        0x43u8,
+        0x24u8,
+        0x8Eu8,
+        0xE0u8,
+        0x35u8,
+        0x90u8,
+        0xE6u8,
+        0x81u8,
+        0x3Au8,
+        0x26u8,
+        0x4Cu8,
+        0x3Cu8,
+        0x28u8,
+        0x52u8,
+        0xBBu8,
+        0x91u8,
+        0xC3u8,
+        0x00u8,
+        0xCBu8,
+        0x88u8,
+        0xD0u8,
+        0x65u8,
+        0x8Bu8,
+        0x1Bu8,
+        0x53u8,
+        0x2Eu8,
+        0xA3u8,
+        0x71u8,
+        0x64u8,
+        0x48u8,
+        0x97u8,
+        0xA2u8,
+        0x0Du8,
+        0xF9u8,
+        0x4Eu8,
+        0x38u8,
+        0x19u8,
+        0xEFu8,
+        0x46u8,
+        0xA9u8,
+        0xDEu8,
+        0xACu8,
+        0xD8u8,
+        0xA8u8,
+        0xFAu8,
+        0x76u8,
+        0x3Fu8,
+        0xE3u8,
+        0x9Cu8,
+        0x34u8,
+        0x3Fu8,
+        0xF9u8,
+        0xDCu8,
+        0xBBu8,
+        0xC7u8,
+        0xC7u8,
+        0x0Bu8,
+        0x4Fu8,
+        0x1Du8,
+        0x8Au8,
+        0x51u8,
+        0xE0u8,
+        0x4Bu8,
+        0xCDu8,
+        0xB4u8,
+        0x59u8,
+        0x31u8,
+        0xC8u8,
+        0x9Fu8,
+        0x7Eu8,
+        0xC9u8,
+        0xD9u8,
+        0x78u8,
+        0x73u8,
+        0x64u8,
+        0xEAu8,
+        0xC5u8,
+        0xACu8,
+        0x83u8,
+        0x34u8,
+        0xD3u8,
+        0xEBu8,
+        0xC3u8,
+        0xC5u8,
+        0x81u8,
+        0xA0u8,
+        0xFFu8,
+        0xFAu8,
+        0x13u8,
+        0x63u8,
+        0xEBu8,
+        0x17u8,
+        0x0Du8,
+        0xDDu8,
+        0x51u8,
+        0xB7u8,
+        0xF0u8,
+        0xDAu8,
+        0x49u8,
+        0xD3u8,
+        0x16u8,
+        0x55u8,
+        0x26u8,
+        0x29u8,
+        0xD4u8,
+        0x68u8,
+        0x9Eu8,
+        0x2Bu8,
+        0x16u8,
+        0xBEu8,
+        0x58u8,
+        0x7Du8,
+        0x47u8,
+        0xA1u8,
+        0xFCu8,
+        0x8Fu8,
+        0xF8u8,
+        0xB8u8,
+        0xD1u8,
+        0x7Au8,
+        0xD0u8,
+        0x31u8,
+        0xCEu8,
+        0x45u8,
+        0xCBu8,
+        0x3Au8,
+        0x8Fu8,
+        0x95u8,
+        0x16u8,
+        0x04u8,
+        0x28u8,
+        0xAFu8,
+        0xD7u8,
+        0xFBu8,
+        0xCAu8,
+        0xBBu8,
+        0x4Bu8,
+        0x40u8,
+        0x7Eu8,
+    ];
+
+-- Pre-folded unseeded short-input secret XOR constants (zero `.rodata` loads for 0..16B).
+const SEC_1TO3_LO: u64 = 0x87275A9Bu64; -- u32(sec[0..4]) ^ u32(sec[4..8])
+const SEC_1TO3_HI: u64 = 0x302C208Bu64; -- u32(sec[8..12]) ^ u32(sec[12..16])
+const SEC_4TO8_KEY: u64 = 0xC4F023344DC994ACu64; -- u64(sec[16..24]) ^ u64(sec[24..32])
+const SEC_9TO16_LO: u64 = 0x59973F0033362349u64; -- u64(sec[32..40]) ^ u64(sec[40..48])
+const SEC_9TO16_HI: u64 = 0xC202797692D63D58u64; -- u64(sec[48..56]) ^ u64(sec[56..64])
+
+{-
+    128-bit XXH3 digest (`lo` = low 64 bits, `hi` = high 64 bits, matching `XXH128_hash_t`).
+-}
+pub struct Xxh128 {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for Xxh128;
+
+impl Xxh128 {
+    ^attrs.compilation.inline_always
+    pub pure fn new(lo: u64, hi: u64) -> Self {
+        Xxh128 { lo: lo, hi: hi }
+    }
+
+    ^attrs.compilation.inline_always
+    pub pure fn to_tuple(self) -> Tuple<u64, u64> = (self.lo, self.hi);
+
+    ^attrs.compilation.inline_always
+    pub pure fn to_u128(self) -> u128 = (self.hi'bitvec ++ self.lo'bitvec).as(u128);
+
+    {- Canonical big-endian 16-byte representation (matching `xxh128sum` hex order: `hi || lo`). -}
+    ^attrs.compilation.inline_always
+    pub pure fn to_be_bytes(self) -> Array<u8, 16> {
+        let h = self.hi'bitvec;
+        let l = self.lo'bitvec;
+        [
+            h[56..64].as(u8),
+            h[48..56].as(u8),
+            h[40..48].as(u8),
+            h[32..40].as(u8),
+            h[24..32].as(u8),
+            h[16..24].as(u8),
+            h[8..16].as(u8),
+            h[0..8].as(u8),
+            l[56..64].as(u8),
+            l[48..56].as(u8),
+            l[40..48].as(u8),
+            l[32..40].as(u8),
+            l[24..32].as(u8),
+            l[16..24].as(u8),
+            l[8..16].as(u8),
+            l[0..8].as(u8),
+        ]
+    }
+
+    {- Little-endian 16-byte representation (`lo || hi`). -}
+    ^attrs.compilation.inline_always
+    pub pure fn to_le_bytes(self) -> Array<u8, 16> {
+        let l = self.lo'bitvec;
+        let h = self.hi'bitvec;
+        [
+            l[0..8].as(u8),
+            l[8..16].as(u8),
+            l[16..24].as(u8),
+            l[24..32].as(u8),
+            l[32..40].as(u8),
+            l[40..48].as(u8),
+            l[48..56].as(u8),
+            l[56..64].as(u8),
+            h[0..8].as(u8),
+            h[8..16].as(u8),
+            h[16..24].as(u8),
+            h[24..32].as(u8),
+            h[32..40].as(u8),
+            h[40..48].as(u8),
+            h[48..56].as(u8),
+            h[56..64].as(u8),
+        ]
+    }
+}
+
+^attrs.compilation.inline_always
+unsafe fn load_u8_at(ptr: *u8, offset: usize) -> u8
+where
+    outcomes read(ptr),
+{
+    ptr.padding_add(offset).read_ptr(.aligned = true)
+}
+
+^attrs.compilation.inline_always
+unsafe fn load_u32_le_at(ptr: *u8, offset: usize) -> u32
+where
+    outcomes read(ptr),
+{
+    u32.from_le(ptr.padding_add(offset).cast_ptr(u32).read_ptr(.aligned = false))
+}
+
+^attrs.compilation.inline_always
+unsafe fn load_u64_le_at(ptr: *u8, offset: usize) -> u64
+where
+    outcomes read(ptr),
+{
+    u64.from_le(ptr.padding_add(offset).cast_ptr(u64).read_ptr(.aligned = false))
+}
+
+^attrs.compilation.inline_always
+pure fn mult128(lhs: u64, rhs: u64) -> Xxh128 {
+    let prod = lhs.as(u128).wrapping_mul(rhs.as(u128));
+    Xxh128 { lo: prod'bitvec[0..64].as(u64), hi: prod'bitvec[64..128].as(u64) }
+}
+
+^attrs.compilation.inline_always
+pure fn mul128_fold64(lhs: u64, rhs: u64) -> u64 {
+    let prod = lhs.as(u128).wrapping_mul(rhs.as(u128));
+    bit_xor(prod'bitvec[0..64].as(u64), prod'bitvec[64..128].as(u64))
+}
+
+^attrs.compilation.inline_always
+pure fn xxh64_avalanche(hash: u64) -> u64 {
+    var h = bit_xor(hash, hash.wrapping_shr(33u32)).wrapping_mul(XXH_PRIME64_2);
+    h = bit_xor(h, h.wrapping_shr(29u32)).wrapping_mul(XXH_PRIME64_3);
+    bit_xor(h, h.wrapping_shr(32u32))
+}
+
+^attrs.compilation.inline_always
+pure fn xxh3_avalanche(hash: u64) -> u64 {
+    var h = bit_xor(hash, hash.wrapping_shr(37u32)).wrapping_mul(XXH_PRIME_MX1);
+    bit_xor(h, h.wrapping_shr(32u32))
+}
+
+^attrs.compilation.inline_always
+pure fn init_acc_lanes() -> Array<u64, 8> {
+    [XXH_PRIME32_3, XXH_PRIME64_1, XXH_PRIME64_2, XXH_PRIME64_3, XXH_PRIME64_4, XXH_PRIME32_2, XXH_PRIME64_5, XXH_PRIME32_1]
+}
+
+^attrs.compilation.inline_always
+unsafe fn mix_32b_unseeded(acc: Xxh128, in1: *u8, in2: *u8, sec: *u8) -> Xxh128
+where
+    outcomes read(in1) and read(in2) and read(sec),
+{
+    let i1_lo = load_u64_le_at(in1, 0usize);
+    let i1_hi = load_u64_le_at(in1, 8usize);
+    let i2_lo = load_u64_le_at(in2, 0usize);
+    let i2_hi = load_u64_le_at(in2, 8usize);
+
+    let s0 = load_u64_le_at(sec, 0usize);
+    let s1 = load_u64_le_at(sec, 8usize);
+    let s2 = load_u64_le_at(sec, 16usize);
+    let s3 = load_u64_le_at(sec, 24usize);
+
+    var lo = acc.lo.wrapping_add(mul128_fold64(bit_xor(i1_lo, s0), bit_xor(i1_hi, s1)));
+    lo = bit_xor(lo, i2_lo.wrapping_add(i2_hi));
+    var hi = acc.hi.wrapping_add(mul128_fold64(bit_xor(i2_lo, s2), bit_xor(i2_hi, s3)));
+    hi = bit_xor(hi, i1_lo.wrapping_add(i1_hi));
+    Xxh128 { lo: lo, hi: hi }
+}
+
+^attrs.compilation.inline_always
+unsafe fn len_1to3_128b(ptr: *u8, len: usize) -> Xxh128
+where
+    outcomes read(ptr),
+{
+    let c1 = load_u8_at(ptr, 0usize).as(u32);
+    let c2 = load_u8_at(ptr, len.wrapping_shr(1u32)).as(u32);
+    let c3 = load_u8_at(ptr, len - 1usize).as(u32);
+    let combinedl = bit_or(bit_or(c1.wrapping_shl(16u32), c2.wrapping_shl(24u32)), bit_or(c3, len.as(u32).wrapping_shl(8u32)));
+    let combinedh = combinedl.swap_bytes().rotate_left(13u32);
+    let lo = xxh64_avalanche(bit_xor(combinedl.as(u64), SEC_1TO3_LO));
+    let hi = xxh64_avalanche(bit_xor(combinedh.as(u64), SEC_1TO3_HI));
+    Xxh128 { lo: lo, hi: hi }
+}
+
+^attrs.compilation.inline_always
+unsafe fn len_4to8_128b(ptr: *u8, len: usize) -> Xxh128
+where
+    outcomes read(ptr),
+{
+    let input_lo = load_u32_le_at(ptr, 0usize).as(u64);
+    let input_hi = load_u32_le_at(ptr, len - 4usize).as(u64);
+    let input_64 = input_lo.wrapping_add(input_hi.wrapping_shl(32u32));
+    let keyed = bit_xor(input_64, SEC_4TO8_KEY);
+    var m128 = mult128(keyed, XXH_PRIME64_1.wrapping_add(len.as(u64).wrapping_shl(2u32)));
+    m128.hi = m128.hi.wrapping_add(m128.lo.wrapping_shl(1u32));
+    m128.lo = bit_xor(m128.lo, m128.hi.wrapping_shr(3u32));
+    m128.lo = bit_xor(m128.lo, m128.lo.wrapping_shr(35u32));
+    m128.lo = m128.lo.wrapping_mul(XXH_PRIME_MX2);
+    m128.lo = bit_xor(m128.lo, m128.lo.wrapping_shr(28u32));
+    m128.hi = xxh3_avalanche(m128.hi);
+    m128
+}
+
+^attrs.compilation.inline_always
+unsafe fn len_9to16_128b(ptr: *u8, len: usize) -> Xxh128
+where
+    outcomes read(ptr),
+{
+    let input_lo = load_u64_le_at(ptr, 0usize);
+    var input_hi = load_u64_le_at(ptr, len - 8usize);
+    var m128 = mult128(bit_xor(bit_xor(input_lo, input_hi), SEC_9TO16_LO), XXH_PRIME64_1);
+    m128.lo = m128.lo.wrapping_add((len - 1usize).as(u64).wrapping_shl(54u32));
+    input_hi = bit_xor(input_hi, SEC_9TO16_HI);
+    let hi_lo32 = bit_and(input_hi, 0xFFFF_FFFFu64);
+    m128.hi = m128.hi.wrapping_add(input_hi.wrapping_add(hi_lo32.wrapping_mul(XXH_PRIME32_2 - 1u64)));
+    m128.lo = bit_xor(m128.lo, m128.hi.swap_bytes());
+    let h128 = mult128(m128.lo, XXH_PRIME64_2);
+    let final_hi = h128.hi.wrapping_add(m128.hi.wrapping_mul(XXH_PRIME64_2));
+    Xxh128 { lo: xxh3_avalanche(h128.lo), hi: xxh3_avalanche(final_hi) }
+}
+
+unsafe fn len_17to128_128b(ptr: *u8, len: usize, sec: *u8) -> Xxh128
+where
+    outcomes read(ptr) and read(sec),
+{
+    var acc = Xxh128 { lo: len.as(u64).wrapping_mul(XXH_PRIME64_1), hi: 0u64 }
+    if len > 32usize {
+        if len > 64usize {
+            if len > 96usize {
+                acc = mix_32b_unseeded(acc, ptr.padding_add(48usize), ptr.padding_add(len - 64usize), sec.padding_add(96usize));
+            }
+            acc = mix_32b_unseeded(acc, ptr.padding_add(32usize), ptr.padding_add(len - 48usize), sec.padding_add(64usize));
+        }
+        acc = mix_32b_unseeded(acc, ptr.padding_add(16usize), ptr.padding_add(len - 32usize), sec.padding_add(32usize));
+    }
+    acc = mix_32b_unseeded(acc, ptr, ptr.padding_add(len - 16usize), sec);
+    let lo = acc.lo.wrapping_add(acc.hi);
+    let hi =
+        acc.lo.wrapping_mul(XXH_PRIME64_1).wrapping_add(acc.hi.wrapping_mul(XXH_PRIME64_4)).wrapping_add(len.as(u64).wrapping_mul(XXH_PRIME64_2));
+    Xxh128 { lo: xxh3_avalanche(lo), hi: 0u64.wrapping_sub(xxh3_avalanche(hi)) }
+}
+
+unsafe fn len_129to240_128b(ptr: *u8, len: usize, sec: *u8) -> Xxh128
+where
+    outcomes read(ptr) and read(sec),
+{
+    var acc = Xxh128 { lo: len.as(u64).wrapping_mul(XXH_PRIME64_1), hi: 0u64 }
+    let nb_rounds = len / 32usize;
+    for i in 0usize..4usize {
+        let off = i * 32usize;
+        acc = mix_32b_unseeded(acc, ptr.padding_add(off), ptr.padding_add(off + 16usize), sec.padding_add(off));
+    }
+    acc.lo = xxh3_avalanche(acc.lo);
+    acc.hi = xxh3_avalanche(acc.hi);
+    for i in 4usize..nb_rounds {
+        let off = i * 32usize;
+        let sec_off = XXH3_MIDSIZE_STARTOFFSET + (i - 4usize) * 32usize;
+        acc = mix_32b_unseeded(acc, ptr.padding_add(off), ptr.padding_add(off + 16usize), sec.padding_add(sec_off));
+    }
+
+    -- Last 32 bytes (swapped halves, secret offset `136 - 17 - 16 == 103`).
+    acc =
+        mix_32b_unseeded(
+            acc,
+            ptr.padding_add(len - 16usize),
+            ptr.padding_add(len - 32usize),
+            sec.padding_add(136usize - XXH3_MIDSIZE_LASTOFFSET - 16usize),
+        );
+    let lo = acc.lo.wrapping_add(acc.hi);
+    let hi =
+        acc.lo.wrapping_mul(XXH_PRIME64_1).wrapping_add(acc.hi.wrapping_mul(XXH_PRIME64_4)).wrapping_add(len.as(u64).wrapping_mul(XXH_PRIME64_2));
+    Xxh128 { lo: xxh3_avalanche(lo), hi: 0u64.wrapping_sub(xxh3_avalanche(hi)) }
+}
+
+^attrs.compilation.inline_always
+unsafe fn xxh3_128_short_ptr(ptr: *u8, len: usize, sec: *u8) -> Xxh128
+where
+    outcomes read(ptr) and read(sec),
+{
+    if len <= 16usize {
+        if len > 8usize {
+            return len_9to16_128b(ptr, len);
+        }
+        if len >= 4usize {
+            return len_4to8_128b(ptr, len);
+        }
+        if len > 0usize {
+            return len_1to3_128b(ptr, len);
+        }
+        return Xxh128 { lo: XXH3_EMPTY_LO, hi: XXH3_EMPTY_HI }
+    }
+    if len <= 128usize {
+        return len_17to128_128b(ptr, len, sec);
+    }
+    len_129to240_128b(ptr, len, sec)
+}
+
+^attrs.compilation.inline_always
+unsafe fn accumulate_512_scalar(acc: *Array<u64, 8>, stripe: *u8, sec: *u8)
+where
+    outcomes modify(acc) and read(stripe) and read(sec),
+{
+    for i in 0usize..8usize {
+        let off = i * 8usize;
+        let dv = load_u64_le_at(stripe, off);
+        let dk = bit_xor(dv, load_u64_le_at(sec, off));
+        let mate = bit_xor(i, 1usize);
+        acc[mate].* = acc[mate].*.wrapping_add(dv);
+        let prod = bit_and(dk, 0xFFFF_FFFFu64).wrapping_mul(dk.wrapping_shr(32u32));
+        acc[i].* = acc[i].*.wrapping_add(prod);
+    }
+}
+
+^attrs.compilation.inline_always
+unsafe fn scramble_acc_scalar(acc: *Array<u64, 8>, sec: *u8)
+where
+    outcomes modify(acc) and read(sec),
+{
+    for i in 0usize..8usize {
+        var v = acc[i].*;
+        v = bit_xor(v, v.wrapping_shr(47u32));
+        v = bit_xor(v, load_u64_le_at(sec, i * 8usize));
+        acc[i].* = v.wrapping_mul(XXH_PRIME32_1);
+    }
+}
+
+^attrs.compilation.inline_always
+unsafe fn merge_accs(acc: *Array<u64, 8>, sec: *u8, start: u64) -> u64
+where
+    outcomes read(acc) and read(sec),
+{
+    var res = start;
+    for i in 0usize..4usize {
+        let a0 = bit_xor(acc[2usize * i].*, load_u64_le_at(sec, i * 16usize));
+        let a1 = bit_xor(acc[2usize * i + 1usize].*, load_u64_le_at(sec, i * 16usize + 8usize));
+        res = res.wrapping_add(mul128_fold64(a0, a1));
+    }
+    xxh3_avalanche(res)
+}
+
+unsafe fn finalize_long_accs(acc: *Array<u64, 8>, total_len: u64, sec: *u8) -> Xxh128
+where
+    outcomes read(acc) and read(sec),
+{
+    let lo = merge_accs(acc, sec.padding_add(XXH3_SECRET_MERGEACCS_START), total_len.wrapping_mul(XXH_PRIME64_1));
+    let hi =
+        merge_accs(
+            acc,
+            sec.padding_add(XXH3_SECRET_DEFAULT_SIZE - 64usize - XXH3_SECRET_MERGEACCS_START),
+            bit_xor(total_len.wrapping_mul(XXH_PRIME64_2), u64.MAX),
+        );
+    Xxh128 { lo: lo, hi: hi }
+}
+
+unsafe fn xxh3_128_long_ptr(ptr: *u8, len: usize, sec: *u8) -> Xxh128
+where
+    outcomes read(ptr) and read(sec),
+{
+    var acc = init_acc_lanes();
+    let nb_blocks = (len - 1usize) / XXH3_BLOCK_LEN;
+    for b in 0usize..nb_blocks {
+        let block_base = b * XXH3_BLOCK_LEN;
+        for s in 0usize..XXH3_STRIPES_PER_BLOCK {
+            accumulate_512_scalar(acc.ref, ptr.padding_add(block_base + s * XXH3_STRIPE_LEN), sec.padding_add(s * 8usize));
+        }
+        scramble_acc_scalar(acc.ref, sec.padding_add(XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN));
+    }
+    let tail_base = nb_blocks * XXH3_BLOCK_LEN;
+    let nb_stripes = (len - 1usize - tail_base) / XXH3_STRIPE_LEN;
+    for s in 0usize..nb_stripes {
+        accumulate_512_scalar(acc.ref, ptr.padding_add(tail_base + s * XXH3_STRIPE_LEN), sec.padding_add(s * 8usize));
+    }
+    accumulate_512_scalar(
+        acc.ref,
+        ptr.padding_add(len - XXH3_STRIPE_LEN),
+        sec.padding_add(XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN - XXH3_SECRET_LASTACC_START),
+    );
+    finalize_long_accs(acc.ref, len.as(u64), sec)
+}
+
+{-
+    One-shot spec-exact `XXH3-128` over a byte slice (`0` allocations).
+-}
+^attrs.compilation.inline_always
+pub fn xxh3_128(data: Slice<u8>) -> Xxh128
+where
+    outcomes read(data, .heap, .external) and system(),
+{
+    let len = data.len();
+    return Xxh128 { lo: XXH3_EMPTY_LO, hi: XXH3_EMPTY_HI } while len == 0usize;
+    let ptr = unsafe { data.ref.as_ptr() }
+    let sec = unsafe { XXH3_DEFAULT_SECRET.as_ptr() }
+    if len <= XXH3_MIDSIZE_MAX {
+        return unsafe { xxh3_128_short_ptr(ptr, len, sec) }
+    }
+    unsafe { xxh3_128_long_ptr(ptr, len, sec) }
+}
+
+{-
+    One-shot spec-exact `XXH3-128` over a UTF-8 string (`0` allocations).
+-}
+^attrs.compilation.inline_always
+pub fn xxh3_128_str(text: str) -> Xxh128
+where
+    outcomes read(text, .heap, .external) and system(),
+{
+    xxh3_128(str_as_bytes(text))
+}
+
+{-
+    Streaming `XXH3-128` hasher with zero redundant buffer zero-fills on `new()` / `reset()`.
+
+    `buf` and `acc` are initialized lazily: inputs `<= 240` bytes never initialize or touch `acc`
+    and hash directly from `buf[0..total_len]` on `finalize()`.
+-}
+pub struct Xxh3_128 {
+    acc: Array<u64, 8>,
+    buf: Array<u8, 256>,
+    buf_size: usize,
+    total_len: u64,
+    nb_stripes: usize,
+    acc_inited: bool,
+}
+
+impl Clone for Xxh3_128 {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Xxh3_128 {}
+
+impl Eq for Xxh3_128 {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool {
+        return false while self.total_len.* != other.total_len.*
+            or self.buf_size.* != other.buf_size.*
+            or self.nb_stripes.* != other.nb_stripes.*
+            or self.acc_inited.* != other.acc_inited.*;
+        if self.acc_inited.* and self.acc.* != other.acc.* {
+            return false;
+        }
+        let bsz = self.buf_size.*;
+        if bsz > 0usize {
+            let eq_head = unsafe { builtin.mem.compare_bytes(self.buf.as_ptr().addr(), other.buf.as_ptr().addr(), bsz) == 0i32 }
+            return false while not eq_head;
+        }
+        if self.acc_inited.* and bsz < XXH3_STRIPE_LEN {
+            let tail_off = XXH3_INTERNAL_BUF_SIZE - (XXH3_STRIPE_LEN - bsz);
+            let tail_len = XXH3_STRIPE_LEN - bsz;
+            let eq_tail = unsafe {
+                builtin.mem.compare_bytes(self.buf.as_ptr().padding_add(tail_off).addr(), other.buf.as_ptr().padding_add(tail_off).addr(), tail_len)
+                    == 0i32
+            }
+            return false while not eq_tail;
+        }
+        true
+    }
+}
+
+impl Debug for Xxh3_128 {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("Xxh3_128 { total_len: ")!;
+        let tl = self.total_len.*;
+        tl.as(Debug).write_debug(output)!;
+        output.write_str(", buf_size: ")!;
+        let bs = self.buf_size.*;
+        bs.as(Debug).write_debug(output)!;
+        output.write_str(", acc_inited: ")!;
+        let ai = self.acc_inited.*;
+        ai.as(Debug).write_debug(output)!;
+        output.write_str(" }")
+    }
+}
+
+impl Xxh3_128 {
+    ^attrs.compilation.inline_always
+    pub fn new() -> Self {
+        Xxh3_128 {
+            acc: unsafe { MaybeUninit<Array<u64, 8>>.uninit().assume_init() },
+            buf: unsafe { MaybeUninit<Array<u8, 256>>.uninit().assume_init() },
+            buf_size: 0usize,
+            total_len: 0u64,
+            nb_stripes: 0usize,
+            acc_inited: false,
+        }
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn reset(*self) {
+        self.buf_size.* = 0usize;
+        self.total_len.* = 0u64;
+        self.nb_stripes.* = 0usize;
+        self.acc_inited.* = false;
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn total_len(*self) -> u64 = self.total_len.*;
+
+    ^attrs.compilation.inline_always
+    fn ensure_acc(*self) {
+        if not self.acc_inited.* {
+            self.acc.* = init_acc_lanes();
+            self.nb_stripes.* = 0usize;
+            self.acc_inited.* = true;
+        }
+    }
+
+    ^attrs.compilation.inline_always
+    unsafe fn consume_stripe(*self, stripe: *u8, sec: *u8)
+    where
+        outcomes modify(self) and read(stripe) and read(sec),
+    {
+        let s = self.nb_stripes.*;
+        accumulate_512_scalar(self.acc, stripe, sec.padding_add(s * 8usize));
+        let next_s = s + 1usize;
+        if next_s == XXH3_STRIPES_PER_BLOCK {
+            scramble_acc_scalar(self.acc, sec.padding_add(XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN));
+            self.nb_stripes.* = 0usize;
+        } else {
+            self.nb_stripes.* = next_s;
+        }
+    }
+
+    fn update_slow(*self, data: Slice<u8>)
+    where
+        outcomes modify(self) and read(data, .heap, .external) and write(.heap) and system(),
+    {
+        let n = data.len();
+        let src = unsafe { data.ref.as_ptr() }
+        let buf_ptr = unsafe { self.buf.as_mut_ptr() }
+        let sec = unsafe { XXH3_DEFAULT_SECRET.as_ptr() }
+        self.ensure_acc();
+
+        var pos = 0usize;
+        let bsz = self.buf_size.*;
+        if bsz > 0usize {
+            let take = XXH3_INTERNAL_BUF_SIZE - bsz;
+            if take > 0usize {
+                unsafe {
+                    builtin.mem.copy_bytes_nonoverlapping(buf_ptr.padding_add(bsz).addr(), src.addr(), take);
+                }
+            }
+            for s in 0usize..4usize {
+                unsafe {
+                    self.consume_stripe(buf_ptr.padding_add(s * XXH3_STRIPE_LEN), sec);
+                }
+            }
+            pos = take;
+            self.buf_size.* = 0usize;
+
+            -- `buf[192..256]` retains the last 64 consumed bytes for `< 64B` tail finalization.
+        }
+
+        if n - pos > XXH3_STRIPE_LEN {
+            while n - pos > XXH3_STRIPE_LEN {
+                unsafe {
+                    self.consume_stripe(src.padding_add(pos), sec);
+                }
+                pos += XXH3_STRIPE_LEN;
+            }
+
+            -- Preserve the last 64 consumed bytes in `buf[192..256]`.
+            unsafe {
+                builtin
+                    .mem
+                    .copy_bytes_nonoverlapping(
+                        buf_ptr.padding_add(XXH3_INTERNAL_BUF_SIZE - XXH3_STRIPE_LEN).addr(),
+                        src.padding_add(pos - XXH3_STRIPE_LEN).addr(),
+                        XXH3_STRIPE_LEN,
+                    );
+            }
+        }
+
+        let rem = n - pos;
+        unsafe {
+            builtin.mem.copy_bytes_nonoverlapping(buf_ptr.addr(), src.padding_add(pos).addr(), rem);
+        }
+        self.buf_size.* = rem;
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn update(*self, data: Slice<u8>)
+    where
+        outcomes modify(self) and read(data, .heap, .external) and write(.heap) and system(),
+    {
+        let n = data.len();
+        return while n == 0usize;
+        self.total_len.* = self.total_len.*.wrapping_add(n.as(u64));
+        let bsz = self.buf_size.*;
+        if n <= XXH3_INTERNAL_BUF_SIZE - bsz {
+            unsafe {
+                let dst = self.buf.as_mut_ptr().padding_add(bsz);
+                builtin.mem.copy_bytes_nonoverlapping(dst.addr(), data.ref.as_ptr().addr(), n);
+            }
+            self.buf_size.* = bsz + n;
+            return;
+        }
+        self.update_slow(data);
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn update_str(*self, text: str)
+    where
+        outcomes modify(self) and read(text, .heap, .external) and write(.heap) and system(),
+    {
+        self.update(str_as_bytes(text));
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn write_u8(*self, byte: u8)
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.heap) and system(),
+    {
+        let bsz = self.buf_size.*;
+        if bsz < XXH3_INTERNAL_BUF_SIZE {
+            self.buf[bsz].* = byte;
+            self.buf_size.* = bsz + 1usize;
+            self.total_len.* = self.total_len.*.wrapping_add(1u64);
+            return;
+        }
+        var tmp: Array<u8, 1> = [byte];
+        self.update(tmp.as_slice());
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn write_u32_le(*self, val: u32)
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.heap) and system(),
+    {
+        let bsz = self.buf_size.*;
+        if bsz <= XXH3_INTERNAL_BUF_SIZE - 4usize {
+            unsafe {
+                self.buf.as_mut_ptr().padding_add(bsz).cast_ptr(u32).write_ptr(val.to_le(), .aligned = false);
+            }
+            self.buf_size.* = bsz + 4usize;
+            self.total_len.* = self.total_len.*.wrapping_add(4u64);
+            return;
+        }
+        let bytes = val.to_le_bytes();
+        self.update(bytes.as_slice());
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn write_u64_le(*self, val: u64)
+    where
+        outcomes modify(self) and read(.heap, .external) and write(.heap) and system(),
+    {
+        let bsz = self.buf_size.*;
+        if bsz <= XXH3_INTERNAL_BUF_SIZE - 8usize {
+            unsafe {
+                self.buf.as_mut_ptr().padding_add(bsz).cast_ptr(u64).write_ptr(val.to_le(), .aligned = false);
+            }
+            self.buf_size.* = bsz + 8usize;
+            self.total_len.* = self.total_len.*.wrapping_add(8u64);
+            return;
+        }
+        let bytes = val.to_le_bytes();
+        self.update(bytes.as_slice());
+    }
+
+    {- Non-destructive finalization: safe to call mid-stream and keep updating afterwards. -}
+    pub fn finalize(*self) -> Xxh128
+    where
+        outcomes read(self, .heap, .external) and system(),
+    {
+        let total = self.total_len.*;
+        let sec = unsafe { XXH3_DEFAULT_SECRET.as_ptr() }
+        if total <= XXH3_MIDSIZE_MAX.as(u64) {
+            let n = total.as(usize);
+            return Xxh128 { lo: XXH3_EMPTY_LO, hi: XXH3_EMPTY_HI } while n == 0usize;
+            return unsafe { xxh3_128_short_ptr(self.buf.as_ptr(), n, sec) }
+        }
+
+        var acc = if self.acc_inited.* { self.acc.* } else { init_acc_lanes() }
+        var stripes = if self.acc_inited.* { self.nb_stripes.* } else { 0usize }
+        let bsz = self.buf_size.*;
+        let buf_ptr = unsafe { self.buf.as_ptr() }
+
+        if bsz > XXH3_STRIPE_LEN {
+            let full = (bsz - 1usize) / XXH3_STRIPE_LEN;
+            for s in 0usize..full {
+                unsafe {
+                    accumulate_512_scalar(acc.ref, buf_ptr.padding_add(s * XXH3_STRIPE_LEN), sec.padding_add(stripes * 8usize));
+                }
+                stripes += 1usize;
+                if stripes == XXH3_STRIPES_PER_BLOCK {
+                    unsafe {
+                        scramble_acc_scalar(acc.ref, sec.padding_add(XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN));
+                    }
+                    stripes = 0usize;
+                }
+            }
+            unsafe {
+                accumulate_512_scalar(
+                    acc.ref,
+                    buf_ptr.padding_add(bsz - XXH3_STRIPE_LEN),
+                    sec.padding_add(XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN - XXH3_SECRET_LASTACC_START),
+                );
+            }
+        } else if bsz == XXH3_STRIPE_LEN {
+            unsafe {
+                accumulate_512_scalar(acc.ref, buf_ptr, sec.padding_add(XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN - XXH3_SECRET_LASTACC_START));
+            }
+        } else {
+            var last64 = unsafe { MaybeUninit<Array<u8, 64>>.uninit().assume_init() }
+            let prev_len = XXH3_STRIPE_LEN - bsz;
+            let prev_off = XXH3_INTERNAL_BUF_SIZE - prev_len;
+            for i in 0usize..prev_len {
+                last64[i].* = self.buf[prev_off + i].*;
+            }
+            for i in 0usize..bsz {
+                last64[prev_len + i].* = self.buf[i].*;
+            }
+            unsafe {
+                accumulate_512_scalar(
+                    acc.ref,
+                    last64.ref.as_ptr(),
+                    sec.padding_add(XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN - XXH3_SECRET_LASTACC_START),
+                );
+            }
+        }
+        unsafe { finalize_long_accs(acc.ref, total, sec) }
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn finalize_tuple(*self) -> Tuple<u64, u64>
+    where
+        outcomes read(self, .heap, .external) and system(),
+    {
+        self.finalize().to_tuple()
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn finalize_bytes(*self) -> Array<u8, 16>
+    where
+        outcomes read(self, .heap, .external) and system(),
+    {
+        self.finalize().to_be_bytes()
+    }
+
+    ^attrs.compilation.inline_always
+    pub fn finalize_le_bytes(*self) -> Array<u8, 16>
+    where
+        outcomes read(self, .heap, .external) and system(),
+    {
+        self.finalize().to_le_bytes()
+    }
+}
+
+impl Default for Xxh3_128 {
+    fn default() -> Self = Xxh3_128.new();
+}
+
+impl Hasher for Xxh3_128 {
+    fn finish(*self) -> u64 = self.finalize().lo;
+
+    fn write(*self, bytes: Slice<u8>) = self.update(bytes);
+
+    fn write_u8(*self, value: u8) = Xxh3_128.write_u8(self, value);
+
+    fn write_u32(*self, value: u32) = Xxh3_128.write_u32_le(self, value);
+
+    fn write_u64(*self, value: u64) = Xxh3_128.write_u64_le(self, value);
+}
