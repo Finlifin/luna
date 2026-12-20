@@ -1,0 +1,403 @@
+{-
+    `luna_target_x86_64.tpde_simd` — Track-1 TPDE AVX2 SIMD ops, vector loads
+    and stores, and `byte_scan_vec` vectorized scanner emission.
+
+    Invariants:
+    - Vector SSA values are backed by 16B-aligned 32B frame home slots using
+      `ymm0..ymm3` scratch registers; `self.vec_used` and `self.used_avx2` are
+      updated so SysV64 epilogues emit `vzeroupper` when needed.
+    - Every `Linear` `TpdeRegLock` guard is unlocked/released on all error paths.
+-}
+use errors.X86CodegenErr;
+use luna_flow_ir.{FlowGraph, FlowNodeId}
+use regs.{Gpr64, MemAddr, YmmReg}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+use tpde_regcache.{TpdeCtx, map_tpde_enc}
+
+impl:simd TpdeCtx<A, alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn try_emit_simd_op(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        -- Track-1 AVX2 SIMD op backed by 32B stack home slots + `ymm0..ymm3` scratch.
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        if not self.features.avx2.* {
+            return error X86CodegenErr.UnsupportedFlowOp;
+        }
+        self.vec_used.* = (self.vec_used.*'bitvec or 0x000Fu16'bitvec).as(u16);
+        self.used_avx2.* = true;
+        let sub = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let imm_u32 = graph.packet_aux(pkt, 3usize).unwrap_or(0u32);
+        let v0? = graph.packet_val_in(pkt, 0usize) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let y0 = YmmReg.from_u8(0u8).unwrap();
+        let y1 = YmmReg.from_u8(1u8).unwrap();
+        let y2 = YmmReg.from_u8(2u8).unwrap();
+        let y3 = YmmReg.from_u8(3u8).unwrap();
+        when {
+            sub == 0u32 => {
+                let s_guard = self.try_load_val(self.val_slot_of(v0))!;
+                let dst_off = self.ensure_vec_home_off(out_slot) match {
+                    o! => o,
+                    error e => {
+                        self.release_use(s_guard);
+                        return error e;
+                    },
+                }
+                let r0 = self.code.try_vmovq_xr(y0.as_xmm(), s_guard.reg);
+                if r0 is error e do {
+                    self.release_use(s_guard);
+                    return error e;
+                }
+                let r1 = self.code.try_vpbroadcastb_yx(y0, y0.as_xmm());
+                if r1 is error e do {
+                    self.release_use(s_guard);
+                    return error e;
+                }
+                let r2 = map_tpde_enc(self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y0));
+                self.release_use(s_guard);
+                r2!;
+            },
+            sub == 13u32 or sub == 16u32 => {
+                let src_off = self.ensure_vec_home_off(self.val_slot_of(v0))!;
+                let dst_reg = self.try_acquire_reg()!;
+                let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+                let r0 = map_tpde_enc(self.code.try_vmovdqu_ym(y0, MemAddr.disp(Gpr64.rbp, src_off)));
+                if r0 is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    return error e;
+                }
+                let r1 = if sub == 13u32 {
+                    self.code.try_vpmovmskb_ry(dst_reg, y0)
+                } else {
+                    let lane = builtin.math.bit_and(imm_u32, 31u32).as(u8);
+                    if lane >= 16u8 {
+                        let rx = self.code.try_vextracti128_xyi(y1.as_xmm(), y0, 1u8);
+                        if rx is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            return error e;
+                        }
+                        self.code.try_vpextrb_rxi(dst_reg, y1.as_xmm(), lane - 16u8)
+                    } else {
+                        self.code.try_vpextrb_rxi(dst_reg, y0.as_xmm(), lane)
+                    }
+                }
+                self.regs.unlock_reg(d_guard);
+                r1!;
+                self.bind_slot_reg(out_slot, dst_reg, true, false);
+            },
+            sub == 14u32 => {
+                let src_off = self.ensure_vec_home_off(self.val_slot_of(v0))!;
+                let dst_off = self.ensure_vec_home_off(out_slot)!;
+                map_tpde_enc(self.code.try_vmovdqu_ym(y0, MemAddr.disp(Gpr64.rbp, src_off)))!;
+                self.code.try_vpsrld_yyi(y0, y0, 4u8)!;
+                self.code.try_mov_ri32(Gpr64.r11, 0x0Fu32)!;
+                self.code.try_vmovq_xr(y1.as_xmm(), Gpr64.r11)!;
+                self.code.try_vpbroadcastb_yx(y1, y1.as_xmm())!;
+                self.code.try_vpand_yyy(y0, y0, y1)!;
+                map_tpde_enc(self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y0))!;
+            },
+            sub == 15u32 => {
+                let tv? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let fv? = graph.packet_val_in(pkt, 2usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let m_off = self.ensure_vec_home_off(self.val_slot_of(v0))!;
+                let t_off = self.ensure_vec_home_off(self.val_slot_of(tv))!;
+                let f_off = self.ensure_vec_home_off(self.val_slot_of(fv))!;
+                let dst_off = self.ensure_vec_home_off(out_slot)!;
+                map_tpde_enc(self.code.try_vmovdqu_ym(y3, MemAddr.disp(Gpr64.rbp, m_off)))!;
+                map_tpde_enc(self.code.try_vmovdqu_ym(y2, MemAddr.disp(Gpr64.rbp, t_off)))!;
+                map_tpde_enc(self.code.try_vmovdqu_ym(y1, MemAddr.disp(Gpr64.rbp, f_off)))!;
+                self.code.try_vpblendvb_yyyy(y0, y1, y2, y3)!;
+                map_tpde_enc(self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y0))!;
+            },
+            sub >= 1u32 and sub <= 12u32 => {
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let a_off = self.ensure_vec_home_off(self.val_slot_of(v0))!;
+                let b_off = self.ensure_vec_home_off(self.val_slot_of(v1))!;
+                let dst_off = self.ensure_vec_home_off(out_slot)!;
+                map_tpde_enc(self.code.try_vmovdqu_ym(y0, MemAddr.disp(Gpr64.rbp, a_off)))!;
+                map_tpde_enc(self.code.try_vmovdqu_ym(y1, MemAddr.disp(Gpr64.rbp, b_off)))!;
+                sub match {
+                    1u32 => self.code.try_vpcmpeqb_yyy(y2, y0, y1)!,
+                    2u32 => self.code.try_vpcmpgtb_yyy(y2, y0, y1)!,
+                    3u32 => {
+                        self.code.try_vpminub_yyy(y2, y0, y1)!;
+                        self.code.try_vpcmpeqb_yyy(y2, y2, y1)!;
+                        self.code.try_vpcmpeqb_yyy(y3, y0, y0)!;
+                        self.code.try_vpandn_yyy(y2, y2, y3)!;
+                    },
+                    4u32 => self.code.try_vpand_yyy(y2, y0, y1)!,
+                    5u32 => self.code.try_vpor_yyy(y2, y0, y1)!,
+                    6u32 => self.code.try_vpxor_yyy(y2, y0, y1)!,
+                    7u32 => self.code.try_vpandn_yyy(y2, y0, y1)!,
+                    8u32 => self.code.try_vpaddb_yyy(y2, y0, y1)!,
+                    9u32 => self.code.try_vpsubb_yyy(y2, y0, y1)!,
+                    10u32 => self.code.try_vpminub_yyy(y2, y0, y1)!,
+                    11u32 => self.code.try_vpmaxub_yyy(y2, y0, y1)!,
+                    _ => self.code.try_vpshufb_yyy(y2, y0, y1)!,
+                }
+                map_tpde_enc(self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y2))!;
+            },
+            else => return error X86CodegenErr.UnsupportedFlowOp,
+        }
+        self.last_written_slot.* = out_slot;
+    }
+
+    fn try_emit_simd_mem(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        -- `aux = [mode(0=loadu,1=loada,2=storeu,3=storea), width_bytes(16|32), disp_i32_bits]`.
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        if not self.features.avx2.* {
+            return error X86CodegenErr.UnsupportedFlowOp;
+        }
+        self.vec_used.* = (self.vec_used.*'bitvec or 0x0001u16'bitvec).as(u16);
+        self.used_avx2.* = true;
+        let ptr_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let mode = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let width_b = graph.packet_aux(pkt, 1usize).unwrap_or(32u32);
+        let disp = graph.packet_aux(pkt, 2usize).unwrap_or(0u32)'bitvec.as(i32);
+        let y0 = YmmReg.from_u8(0u8).unwrap();
+        let p_guard = self.try_load_val(self.val_slot_of(ptr_v))!;
+        let addr = MemAddr.disp(p_guard.reg, disp);
+        if mode == 0u32 or mode == 1u32 {
+            let dst_off = self.ensure_vec_home_off(out_slot) match {
+                o! => o,
+                error e => {
+                    self.release_use(p_guard);
+                    return error e;
+                },
+            }
+            let ld_res = if width_b <= 16u32 {
+                if mode == 1u32 {
+                    map_tpde_enc(self.code.try_vmovdqa_xm(y0.as_xmm(), addr))
+                } else {
+                    map_tpde_enc(self.code.try_vmovdqu_xm(y0.as_xmm(), addr))
+                }
+            } else {
+                if mode == 1u32 {
+                    map_tpde_enc(self.code.try_vmovdqa_ym(y0, addr))
+                } else {
+                    map_tpde_enc(self.code.try_vmovdqu_ym(y0, addr))
+                }
+            }
+            if ld_res is error e do {
+                self.release_use(p_guard);
+                return error e;
+            }
+            let st_home = map_tpde_enc(self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y0));
+            self.release_use(p_guard);
+            st_home!;
+            self.last_written_slot.* = out_slot;
+        } else if mode == 2u32 or mode == 3u32 {
+            let vec_v? = graph.packet_val_in(pkt, 1usize) else {
+                self.release_use(p_guard);
+                return error X86CodegenErr.MalformedFlowGraph;
+            }
+            let src_off = self.ensure_vec_home_off(self.val_slot_of(vec_v)) match {
+                o! => o,
+                error e => {
+                    self.release_use(p_guard);
+                    return error e;
+                },
+            }
+            let lh = map_tpde_enc(self.code.try_vmovdqu_ym(y0, MemAddr.disp(Gpr64.rbp, src_off)));
+            if lh is error e do {
+                self.release_use(p_guard);
+                return error e;
+            }
+            let st_res = if width_b <= 16u32 {
+                if mode == 3u32 {
+                    map_tpde_enc(self.code.try_vmovdqa_mx(addr, y0.as_xmm()))
+                } else {
+                    map_tpde_enc(self.code.try_vmovdqu_mx(addr, y0.as_xmm()))
+                }
+            } else {
+                if mode == 3u32 {
+                    map_tpde_enc(self.code.try_vmovdqa_my(addr, y0))
+                } else {
+                    map_tpde_enc(self.code.try_vmovdqu_my(addr, y0))
+                }
+            }
+            self.release_use(p_guard);
+            st_res!;
+        } else {
+            self.release_use(p_guard);
+            return error X86CodegenErr.UnsupportedFlowOp;
+        }
+    }
+
+    fn try_emit_byte_scan_vec(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let ptr_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let arg1_v? = graph.packet_val_in(pkt, 1usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let scan_mode = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let p_guard = self.try_load_val(self.val_slot_of(ptr_v))!;
+        let a_guard = self.try_load_val(self.val_slot_of(arg1_v)) match {
+            g! => g,
+            error e => {
+                self.release_use(p_guard);
+                return error e;
+            },
+        }
+        let dst_reg = self.try_acquire_reg() match {
+            r! => r,
+            error e => {
+                self.release_use(a_guard);
+                self.release_use(p_guard);
+                return error e;
+            },
+        }
+        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let feats = self.features.*;
+        self.vec_used.* = (self.vec_used.*'bitvec or 0x0007u16'bitvec).as(u16);
+        if feats.avx2 {
+            self.used_avx2.* = true;
+        }
+        if feats.avx2 and scan_mode == 2u32 {
+            let y0 = YmmReg.from_u8(0u8).unwrap();
+            let r0 = map_tpde_enc(self.code.try_vmovdqu_ym(y0, MemAddr.base(p_guard.reg)));
+            if r0 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(a_guard);
+                self.release_use(p_guard);
+                return error e;
+            }
+            let r1 = map_tpde_enc(self.code.try_vmovdqu_my(MemAddr.base(a_guard.reg), y0));
+            if r1 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(a_guard);
+                self.release_use(p_guard);
+                return error e;
+            }
+            let r2 = self.code.try_mov_ri32(dst_reg, 32u32);
+            self.regs.unlock_reg(d_guard);
+            self.release_use(a_guard);
+            self.release_use(p_guard);
+            r2!;
+        } else if feats.avx2 and scan_mode == 1u32 {
+            let y0 = YmmReg.from_u8(0u8).unwrap();
+            let y1 = YmmReg.from_u8(1u8).unwrap();
+            let y2 = YmmReg.from_u8(2u8).unwrap();
+            let r0 = map_tpde_enc(self.code.try_vmovdqu_ym(y0, MemAddr.base(p_guard.reg)));
+            if r0 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(a_guard);
+                self.release_use(p_guard);
+                return error e;
+            }
+            let r1 = map_tpde_enc(self.code.try_vmovdqu_ym(y1, MemAddr.base(a_guard.reg)));
+            if r1 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(a_guard);
+                self.release_use(p_guard);
+                return error e;
+            }
+            let r2 = self.code.try_vpshufb_yyy(y2, y1, y0);
+            if r2 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(a_guard);
+                self.release_use(p_guard);
+                return error e;
+            }
+            let r3 = self.code.try_vpmaxub_yyy(y2, y2, y0);
+            if r3 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(a_guard);
+                self.release_use(p_guard);
+                return error e;
+            }
+            let r4 = self.code.try_vpmovmskb_ry(dst_reg, y2);
+            self.regs.unlock_reg(d_guard);
+            self.release_use(a_guard);
+            self.release_use(p_guard);
+            r4!;
+        } else if feats.avx2 {
+            let y0 = YmmReg.from_u8(0u8).unwrap();
+            let y1 = YmmReg.from_u8(1u8).unwrap();
+            let r0 = map_tpde_enc(self.code.try_vmovdqu_ym(y0, MemAddr.base(p_guard.reg)));
+            if r0 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(a_guard);
+                self.release_use(p_guard);
+                return error e;
+            }
+            let r1 = self.code.try_vmovq_xr(y1.as_xmm(), a_guard.reg);
+            if r1 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(a_guard);
+                self.release_use(p_guard);
+                return error e;
+            }
+            let r2 = self.code.try_vpbroadcastb_yx(y1, y1.as_xmm());
+            if r2 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(a_guard);
+                self.release_use(p_guard);
+                return error e;
+            }
+            let r3 = self.code.try_vpcmpeqb_yyy(y0, y0, y1);
+            if r3 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(a_guard);
+                self.release_use(p_guard);
+                return error e;
+            }
+            let r4 = self.code.try_vpmovmskb_ry(dst_reg, y0);
+            self.regs.unlock_reg(d_guard);
+            self.release_use(a_guard);
+            self.release_use(p_guard);
+            r4!;
+        } else {
+            let ld = map_tpde_enc(self.code.try_mov_rm64(dst_reg, MemAddr.base(p_guard.reg)));
+            self.regs.unlock_reg(d_guard);
+            self.release_use(a_guard);
+            self.release_use(p_guard);
+            ld!;
+        }
+        self.bind_slot_reg(out_slot, dst_reg, true, false);
+        self.last_written_slot.* = out_slot;
+    }
+}

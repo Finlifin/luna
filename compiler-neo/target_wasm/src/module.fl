@@ -123,7 +123,7 @@ where
     memories: Vec<Limits, .A = A, .allocator = allocator>,
     globals: Vec<WasmGlobalDesc, .A = A, .allocator = allocator>,
     exports: Vec<WasmExport, .A = A, .allocator = allocator>,
-    start_func: ?WasmFuncId,
+    start_func: WasmFuncId,
     elements: Vec<WasmElemSegment, .A = A, .allocator = allocator>,
     codes: Vec<WasmFuncBody<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
     data_segments: Vec<WasmDataSegment, .A = A, .allocator = allocator>,
@@ -217,7 +217,7 @@ where
             memories: Vec<Limits, .A = A, .allocator = alloc>.new(),
             globals: Vec<WasmGlobalDesc, .A = A, .allocator = alloc>.new(),
             exports: Vec<WasmExport, .A = A, .allocator = alloc>.new(),
-            start_func: null,
+            start_func: WasmFuncId.invalid(),
             elements: Vec<WasmElemSegment, .A = A, .allocator = alloc>.new(),
             codes: Vec<WasmFuncBody<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
             data_segments: Vec<WasmDataSegment, .A = A, .allocator = alloc>.new(),
@@ -248,7 +248,10 @@ where
 
     pub fn custom_count(*self) -> usize = self.custom_sections.len();
 
-    pub fn start_func_id(*self) -> ?WasmFuncId = self.start_func.*;
+    pub fn start_func_id(*self) -> ?WasmFuncId {
+        return null while self.start_func.*.is_invalid();
+        self.start_func.*
+    }
 
     pub fn type_at(*self, idx: usize) -> ?FuncType = self.types.get(idx);
 
@@ -662,8 +665,252 @@ where
     -}
     pub fn validate_tier1_sandbox(*self) -> !WasmErr void {
         return error WasmErr.SandboxViolation while not self.imports.is_empty();
-        if self.start_func.* is sf? do {
-            return error WasmErr.InvalidFuncIndex while sf.index() >= self.total_func_count();
+        if self.start_func.*.is_valid() {
+            return error WasmErr.InvalidFuncIndex while self.start_func.*.index()
+                >= self.total_func_count();
+        }
+    }
+
+    fn try_emit_type_section(
+        *self,
+        out: *Vec<u8, .A = A, .allocator = alloc>,
+        payload: *Vec<u8, .A = A, .allocator = alloc>,
+    ) -> !AllocErr void {
+        return while self.types.is_empty();
+        payload.clear();
+        try_encode_uleb32<.A = A, .alloc = alloc>(payload, self.types.len().as(u32))!;
+        for i in 0usize..self.types.len() {
+            let ft = self.types.get(i).unwrap();
+            payload.try_push(0x60u8)!; -- functype tag
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload, ft.params.len)!;
+            for j in ft.params.start_usize()..ft.params.end_usize() {
+                payload.try_push(self.val_types.get(j).unwrap().code())!;
+            }
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload, ft.results.len)!;
+            for j in ft.results.start_usize()..ft.results.end_usize() {
+                payload.try_push(self.val_types.get(j).unwrap().code())!;
+            }
+        }
+        try_emit_section<.A = A, .alloc = alloc>(out, SectionId.type_sec, payload.as_slice())
+    }
+
+    fn try_emit_import_section(
+        *self,
+        out: *Vec<u8, .A = A, .allocator = alloc>,
+        payload: *Vec<u8, .A = A, .allocator = alloc>,
+    ) -> !AllocErr void {
+        return while self.imports.is_empty();
+        payload.clear();
+        try_encode_uleb32<.A = A, .alloc = alloc>(payload, self.imports.len().as(u32))!;
+        for i in 0usize..self.imports.len() {
+            let imp = self.imports.get(i).unwrap();
+            try_emit_name_bytes<
+                .A = A,
+                .alloc = alloc>(payload, self.str_bytes.as_slice(), imp.module_name)!;
+            try_emit_name_bytes<
+                .A = A,
+                .alloc = alloc>(payload, self.str_bytes.as_slice(), imp.field_name)!;
+            imp.desc match {
+                .func(tid) => {
+                    payload.try_push(ExternKind.func.code())!;
+                    try_encode_uleb32<.A = A, .alloc = alloc>(payload, tid.raw_u32())!;
+                },
+                .table { elem_ty, limits } => {
+                    payload.try_push(ExternKind.table.code())!;
+                    payload.try_push(elem_ty.code())!;
+                    try_emit_limits<.A = A, .alloc = alloc>(payload, limits)!;
+                },
+                .memory(limits) => {
+                    payload.try_push(ExternKind.memory.code())!;
+                    try_emit_limits<.A = A, .alloc = alloc>(payload, limits)!;
+                },
+                .global { ty, mutable } => {
+                    payload.try_push(ExternKind.global.code())!;
+                    payload.try_push(ty.code())!;
+                    payload.try_push(if mutable { 1u8 } else { 0u8 })!;
+                },
+            }
+        }
+        try_emit_section<.A = A, .alloc = alloc>(out, SectionId.import_sec, payload.as_slice())
+    }
+
+    fn try_emit_func_table_mem_sections(
+        *self,
+        out: *Vec<u8, .A = A, .allocator = alloc>,
+        payload: *Vec<u8, .A = A, .allocator = alloc>,
+    ) -> !AllocErr void {
+        if not self.func_type_indices.is_empty() {
+            payload.clear();
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload, self.func_type_indices.len().as(u32))!;
+            for i in 0usize..self.func_type_indices.len() {
+                try_encode_uleb32<
+                    .A = A,
+                    .alloc = alloc>(payload, self.func_type_indices.get(i).unwrap().raw_u32())!;
+            }
+            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.function_sec, payload.as_slice())!;
+        }
+        if not self.tables.is_empty() {
+            payload.clear();
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload, self.tables.len().as(u32))!;
+            for i in 0usize..self.tables.len() {
+                let tbl = self.tables.get(i).unwrap();
+                payload.try_push(tbl.elem_ty.code())!;
+                try_emit_limits<.A = A, .alloc = alloc>(payload, tbl.limits)!;
+            }
+            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.table_sec, payload.as_slice())!;
+        }
+        if not self.memories.is_empty() {
+            payload.clear();
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload, self.memories.len().as(u32))!;
+            for i in 0usize..self.memories.len() {
+                try_emit_limits<.A = A, .alloc = alloc>(payload, self.memories.get(i).unwrap())!;
+            }
+            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.memory_sec, payload.as_slice())!;
+        }
+    }
+
+    fn try_emit_global_section(
+        *self,
+        out: *Vec<u8, .A = A, .allocator = alloc>,
+        payload: *Vec<u8, .A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void {
+        return while self.globals.is_empty();
+        payload.clear();
+        try_encode_uleb32<.A = A, .alloc = alloc>(payload, self.globals.len().as(u32))!;
+        for i in 0usize..self.globals.len() {
+            let g = self.globals.get(i).unwrap();
+            payload.try_push(g.ty.code())!;
+            payload.try_push(if g.mutable { 1u8 } else { 0u8 })!;
+            g.ty match {
+                .i32 => {
+                    payload.try_push(WasmOp.i32_const.code())!;
+                    try_encode_sleb32<.A = A, .alloc = alloc>(payload, g.init_i64.as(i32))!;
+                },
+                .i64 => {
+                    payload.try_push(WasmOp.i64_const.code())!;
+                    try_encode_sleb64<.A = A, .alloc = alloc>(payload, g.init_i64)!;
+                },
+                .f32 => {
+                    payload.try_push(WasmOp.f32_const.code())!;
+                    let raw32 = g.init_i64'bitvec[0..32].as(u32);
+                    for b in 0usize..4usize {
+                        payload.try_push((raw32.wrapping_shr((b * 8usize).as(u32)))'bitvec[0..8].as(u8))!;
+                    }
+                },
+                .f64 => {
+                    payload.try_push(WasmOp.f64_const.code())!;
+                    let raw64 = g.init_i64'bitvec.as(u64);
+                    for b in 0usize..8usize {
+                        payload.try_push((raw64.wrapping_shr((b * 8usize).as(u32)))'bitvec[0..8].as(u8))!;
+                    }
+                },
+                _ => return error WasmErr.UnsupportedFlowOp,
+            }
+            payload.try_push(WasmOp.end.code())!;
+        }
+        try_emit_section<.A = A, .alloc = alloc>(out, SectionId.global_sec, payload.as_slice())!
+    }
+
+    fn try_emit_export_start_elem_sections(
+        *self,
+        out: *Vec<u8, .A = A, .allocator = alloc>,
+        payload: *Vec<u8, .A = A, .allocator = alloc>,
+    ) -> !AllocErr void {
+        if not self.exports.is_empty() {
+            payload.clear();
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload, self.exports.len().as(u32))!;
+            for i in 0usize..self.exports.len() {
+                let exp = self.exports.get(i).unwrap();
+                try_emit_name_bytes<.A = A, .alloc = alloc>(payload, self.str_bytes.as_slice(), exp.name)!;
+                payload.try_push(exp.kind.code())!;
+                try_encode_uleb32<.A = A, .alloc = alloc>(payload, exp.index)!;
+            }
+            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.export_sec, payload.as_slice())!;
+        }
+        if self.start_func.*.is_valid() {
+            payload.clear();
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload, self.start_func.*.raw_u32())!;
+            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.start_sec, payload.as_slice())!;
+        }
+        if not self.elements.is_empty() {
+            payload.clear();
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload, self.elements.len().as(u32))!;
+            for i in 0usize..self.elements.len() {
+                let elem = self.elements.get(i).unwrap();
+                if elem.table_idx == 0u32 {
+                    payload.try_push(0x00u8)!; -- active table 0, funcidx vec
+                    payload.try_push(WasmOp.i32_const.code())!;
+                    try_encode_sleb32<.A = A, .alloc = alloc>(payload, elem.offset_i32)!;
+                    payload.try_push(WasmOp.end.code())!;
+                } else {
+                    payload.try_push(0x02u8)!; -- active explicit table index, elemkind + funcidx vec
+                    try_encode_uleb32<.A = A, .alloc = alloc>(payload, elem.table_idx)!;
+                    payload.try_push(WasmOp.i32_const.code())!;
+                    try_encode_sleb32<.A = A, .alloc = alloc>(payload, elem.offset_i32)!;
+                    payload.try_push(WasmOp.end.code())!;
+                    payload.try_push(0x00u8)!; -- elemkind = funcref
+                }
+                try_encode_uleb32<.A = A, .alloc = alloc>(payload, elem.funcs.len)!;
+                for j in elem.funcs.start_usize()..elem.funcs.end_usize() {
+                    try_encode_uleb32<.A = A, .alloc = alloc>(payload, self.elem_funcs.get(j).unwrap())!;
+                }
+            }
+            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.element_sec, payload.as_slice())!;
+        }
+    }
+
+    fn try_emit_code_data_custom_sections(
+        *self,
+        out: *Vec<u8, .A = A, .allocator = alloc>,
+        payload: *Vec<u8, .A = A, .allocator = alloc>,
+    ) -> !AllocErr void {
+        if not self.codes.is_empty() {
+            payload.clear();
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload, self.codes.len().as(u32))!;
+            for i in 0usize..self.codes.len() {
+                self.codes.get_ref(i).unwrap().try_encode_code_entry<.OA = A, .oa = alloc>(payload)!;
+            }
+            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.code_sec, payload.as_slice())!;
+        }
+        if not self.data_segments.is_empty() {
+            payload.clear();
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload, self.data_segments.len().as(u32))!;
+            for i in 0usize..self.data_segments.len() {
+                let seg = self.data_segments.get(i).unwrap();
+                if seg.mem_idx == 0u32 {
+                    payload.try_push(0x00u8)!; -- active memory 0
+                } else {
+                    payload.try_push(0x02u8)!; -- active explicit memory index
+                    try_encode_uleb32<.A = A, .alloc = alloc>(payload, seg.mem_idx)!;
+                }
+                payload.try_push(WasmOp.i32_const.code())!;
+                try_encode_sleb32<.A = A, .alloc = alloc>(payload, seg.offset_i32)!;
+                payload.try_push(WasmOp.end.code())!;
+                try_encode_uleb32<.A = A, .alloc = alloc>(payload, seg.bytes.len)!;
+                let s = seg.bytes.start_usize();
+                let e = seg.bytes.end_usize();
+                payload.try_reserve(e - s)!;
+                for j in s..e {
+                    payload.try_push(self.data_bytes.get(j).unwrap())!;
+                }
+            }
+            try_emit_section<.A = A, .alloc = alloc>(out, SectionId.data_sec, payload.as_slice())!;
+        }
+        if not self.custom_sections.is_empty() {
+            for i in 0usize..self.custom_sections.len() {
+                let custom = self.custom_sections.get(i).unwrap();
+                payload.clear();
+                try_emit_name_bytes<
+                    .A = A,
+                    .alloc = alloc>(payload, self.str_bytes.as_slice(), custom.name)!;
+                let s = custom.payload.start_usize();
+                let e = custom.payload.end_usize();
+                payload.try_reserve(e - s)!;
+                for j in s..e {
+                    payload.try_push(self.data_bytes.get(j).unwrap())!;
+                }
+                try_emit_section<.A = A, .alloc = alloc>(out, SectionId.custom, payload.as_slice())!;
+            }
         }
     }
 
@@ -682,246 +929,13 @@ where
         out.try_push(0u8)!;
         out.try_push(0u8)!;
 
-        -- Section 1: Type section
-        if not self.types.is_empty() {
-            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
-            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, self.types.len().as(u32))!;
-            for i in 0usize..self.types.len() {
-                let ft = self.types.get(i).unwrap();
-                payload.try_push(0x60u8)!; -- functype tag
-                try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, ft.params.len)!;
-                let p_start = ft.params.start_usize();
-                let p_end = ft.params.end_usize();
-                for j in p_start..p_end {
-                    payload.try_push(self.val_types.get(j).unwrap().code())!;
-                }
-                try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, ft.results.len)!;
-                let r_start = ft.results.start_usize();
-                let r_end = ft.results.end_usize();
-                for j in r_start..r_end {
-                    payload.try_push(self.val_types.get(j).unwrap().code())!;
-                }
-            }
-            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.type_sec, payload.as_slice())!;
-        }
-
-        -- Section 2: Import section
-        if not self.imports.is_empty() {
-            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
-            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, self.imports.len().as(u32))!;
-            let slab = self.str_bytes.as_slice();
-            for i in 0usize..self.imports.len() {
-                let imp = self.imports.get(i).unwrap();
-                try_emit_name_bytes<.A = A, .alloc = alloc>(payload.ref, slab, imp.module_name)!;
-                try_emit_name_bytes<.A = A, .alloc = alloc>(payload.ref, slab, imp.field_name)!;
-                imp.desc match {
-                    .func(tid) => {
-                        payload.try_push(ExternKind.func.code())!;
-                        try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, tid.raw_u32())!;
-                    },
-                    .table { elem_ty, limits } => {
-                        payload.try_push(ExternKind.table.code())!;
-                        payload.try_push(elem_ty.code())!;
-                        try_emit_limits<.A = A, .alloc = alloc>(payload.ref, limits)!;
-                    },
-                    .memory(limits) => {
-                        payload.try_push(ExternKind.memory.code())!;
-                        try_emit_limits<.A = A, .alloc = alloc>(payload.ref, limits)!;
-                    },
-                    .global { ty, mutable } => {
-                        payload.try_push(ExternKind.global.code())!;
-                        payload.try_push(ty.code())!;
-                        payload.try_push(if mutable { 1u8 } else { 0u8 })!;
-                    },
-                }
-            }
-            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.import_sec, payload.as_slice())!;
-        }
-
-        -- Section 3: Function section
-        if not self.func_type_indices.is_empty() {
-            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
-            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, self.func_type_indices.len().as(u32))!;
-            for i in 0usize..self.func_type_indices.len() {
-                let tid = self.func_type_indices.get(i).unwrap();
-                try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, tid.raw_u32())!;
-            }
-            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.function_sec, payload.as_slice())!;
-        }
-
-        -- Section 4: Table section
-        if not self.tables.is_empty() {
-            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
-            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, self.tables.len().as(u32))!;
-            for i in 0usize..self.tables.len() {
-                let tbl = self.tables.get(i).unwrap();
-                payload.try_push(tbl.elem_ty.code())!;
-                try_emit_limits<.A = A, .alloc = alloc>(payload.ref, tbl.limits)!;
-            }
-            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.table_sec, payload.as_slice())!;
-        }
-
-        -- Section 5: Memory section
-        if not self.memories.is_empty() {
-            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
-            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, self.memories.len().as(u32))!;
-            for i in 0usize..self.memories.len() {
-                let limits = self.memories.get(i).unwrap();
-                try_emit_limits<.A = A, .alloc = alloc>(payload.ref, limits)!;
-            }
-            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.memory_sec, payload.as_slice())!;
-        }
-
-        -- Section 6: Global section
-        if not self.globals.is_empty() {
-            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
-            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, self.globals.len().as(u32))!;
-            for i in 0usize..self.globals.len() {
-                let g = self.globals.get(i).unwrap();
-                payload.try_push(g.ty.code())!;
-                payload.try_push(if g.mutable { 1u8 } else { 0u8 })!;
-                g.ty match {
-                    .i32 => {
-                        payload.try_push(WasmOp.i32_const.code())!;
-                        try_encode_sleb32<.A = A, .alloc = alloc>(payload.ref, g.init_i64.as(i32))!;
-                    },
-                    .i64 => {
-                        payload.try_push(WasmOp.i64_const.code())!;
-                        try_encode_sleb64<.A = A, .alloc = alloc>(payload.ref, g.init_i64)!;
-                    },
-                    .f32 => {
-                        payload.try_push(WasmOp.f32_const.code())!;
-                        let raw32 = g.init_i64'bitvec[0..32].as(u32);
-                        payload.try_push(raw32'bitvec[0..8].as(u8))!;
-                        payload.try_push(raw32'bitvec[8..16].as(u8))!;
-                        payload.try_push(raw32'bitvec[16..24].as(u8))!;
-                        payload.try_push(raw32'bitvec[24..32].as(u8))!;
-                    },
-                    .f64 => {
-                        payload.try_push(WasmOp.f64_const.code())!;
-                        let raw64 = g.init_i64'bitvec.as(u64);
-                        payload.try_push(raw64'bitvec[0..8].as(u8))!;
-                        payload.try_push(raw64'bitvec[8..16].as(u8))!;
-                        payload.try_push(raw64'bitvec[16..24].as(u8))!;
-                        payload.try_push(raw64'bitvec[24..32].as(u8))!;
-                        payload.try_push(raw64'bitvec[32..40].as(u8))!;
-                        payload.try_push(raw64'bitvec[40..48].as(u8))!;
-                        payload.try_push(raw64'bitvec[48..56].as(u8))!;
-                        payload.try_push(raw64'bitvec[56..64].as(u8))!;
-                    },
-                    _ => return error WasmErr.UnsupportedFlowOp,
-                }
-                payload.try_push(WasmOp.end.code())!;
-            }
-            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.global_sec, payload.as_slice())!;
-        }
-
-        -- Section 7: Export section
-        if not self.exports.is_empty() {
-            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
-            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, self.exports.len().as(u32))!;
-            let slab = self.str_bytes.as_slice();
-            for i in 0usize..self.exports.len() {
-                let exp = self.exports.get(i).unwrap();
-                try_emit_name_bytes<.A = A, .alloc = alloc>(payload.ref, slab, exp.name)!;
-                payload.try_push(exp.kind.code())!;
-                try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, exp.index)!;
-            }
-            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.export_sec, payload.as_slice())!;
-        }
-
-        -- Section 8: Start section
-        if self.start_func.* is sf? do {
-            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
-            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, sf.raw_u32())!;
-            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.start_sec, payload.as_slice())!;
-        }
-
-        -- Section 9: Element section (active table 0 segments)
-        if not self.elements.is_empty() {
-            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
-            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, self.elements.len().as(u32))!;
-            for i in 0usize..self.elements.len() {
-                let elem = self.elements.get(i).unwrap();
-                if elem.table_idx == 0u32 {
-                    payload.try_push(0x00u8)!; -- active table 0, funcidx vec
-                    payload.try_push(WasmOp.i32_const.code())!;
-                    try_encode_sleb32<.A = A, .alloc = alloc>(payload.ref, elem.offset_i32)!;
-                    payload.try_push(WasmOp.end.code())!;
-                } else {
-                    payload.try_push(0x02u8)!; -- active explicit table index, elemkind + funcidx vec
-                    try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, elem.table_idx)!;
-                    payload.try_push(WasmOp.i32_const.code())!;
-                    try_encode_sleb32<.A = A, .alloc = alloc>(payload.ref, elem.offset_i32)!;
-                    payload.try_push(WasmOp.end.code())!;
-                    payload.try_push(0x00u8)!; -- elemkind = funcref
-                }
-                try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, elem.funcs.len)!;
-                let s = elem.funcs.start_usize();
-                let e = elem.funcs.end_usize();
-                for j in s..e {
-                    try_encode_uleb32<
-                        .A = A,
-                        .alloc = alloc>(payload.ref, self.elem_funcs.get(j).unwrap())!;
-                }
-            }
-            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.element_sec, payload.as_slice())!;
-        }
-
-        -- Section 10: Code section
-        if not self.codes.is_empty() {
-            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
-            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, self.codes.len().as(u32))!;
-            for i in 0usize..self.codes.len() {
-                let body = self.codes.get_ref(i).unwrap();
-                body.try_encode_code_entry<.OA = A, .oa = alloc>(payload.ref)!;
-            }
-            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.code_sec, payload.as_slice())!;
-        }
-
-        -- Section 11: Data section (active memory segments)
-        if not self.data_segments.is_empty() {
-            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
-            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, self.data_segments.len().as(u32))!;
-            for i in 0usize..self.data_segments.len() {
-                let seg = self.data_segments.get(i).unwrap();
-                if seg.mem_idx == 0u32 {
-                    payload.try_push(0x00u8)!; -- active memory 0
-                } else {
-                    payload.try_push(0x02u8)!; -- active explicit memory index
-                    try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, seg.mem_idx)!;
-                }
-                payload.try_push(WasmOp.i32_const.code())!;
-                try_encode_sleb32<.A = A, .alloc = alloc>(payload.ref, seg.offset_i32)!;
-                payload.try_push(WasmOp.end.code())!;
-                try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, seg.bytes.len)!;
-                let s = seg.bytes.start_usize();
-                let e = seg.bytes.end_usize();
-                payload.try_reserve(e - s)!;
-                for j in s..e {
-                    payload.try_push(self.data_bytes.get(j).unwrap())!;
-                }
-            }
-            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.data_sec, payload.as_slice())!;
-        }
-
-        -- Section 0: Custom sections (appended deterministically after standard sections)
-        if not self.custom_sections.is_empty() {
-            let slab = self.str_bytes.as_slice();
-            for i in 0usize..self.custom_sections.len() {
-                let custom = self.custom_sections.get(i).unwrap();
-                var payload = Vec<u8, .A = A, .allocator = alloc>.new();
-                try_emit_name_bytes<.A = A, .alloc = alloc>(payload.ref, slab, custom.name)!;
-                let s = custom.payload.start_usize();
-                let e = custom.payload.end_usize();
-                payload.try_reserve(e - s)!;
-                for j in s..e {
-                    payload.try_push(self.data_bytes.get(j).unwrap())!;
-                }
-                try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.custom, payload.as_slice())!;
-            }
-        }
-
+        var payload = Vec<u8, .A = A, .allocator = alloc>.new();
+        self.try_emit_type_section(out.ref, payload.ref)!;
+        self.try_emit_import_section(out.ref, payload.ref)!;
+        self.try_emit_func_table_mem_sections(out.ref, payload.ref)!;
+        self.try_emit_global_section(out.ref, payload.ref)!;
+        self.try_emit_export_start_elem_sections(out.ref, payload.ref)!;
+        self.try_emit_code_data_custom_sections(out.ref, payload.ref)!;
         out
     }
 

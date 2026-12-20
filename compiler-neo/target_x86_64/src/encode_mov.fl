@@ -1,0 +1,629 @@
+{-
+    Baseline x86-64 data movement, memory load/store, LEA, push/pop, CMOVcc,
+    and SETcc encoders attached to `CodeBuffer` via `impl:mov`.
+-}
+use encode.CodeBuffer;
+use errors.X86EncodeErr;
+use fixup.RelocKind;
+use isa.{ModRmByte, encode_mem_operand}
+use luna_base.deliver_domain_alloc;
+use regs.{CondCode, Gpr64, MemAddr}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
+use std.prelude.*;
+
+impl:mov CodeBuffer<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn try_mov_rr64(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_alu_rr(true, 0x89u8, dst, src)
+    }
+
+    pub fn mov_rr64(*self, dst: Gpr64, src: Gpr64) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_mov_rr64(dst, src))
+    }
+
+    pub fn try_mov_rr32(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_alu_rr(false, 0x89u8, dst, src)
+    }
+
+    pub fn mov_rr32(*self, dst: Gpr64, src: Gpr64) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_mov_rr32(dst, src))
+    }
+
+    pub fn try_mov_ri32(*self, dst: Gpr64, imm: u32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_rex_opt(0, 0, 0, dst.hi1(), false)!;
+        self.try_emit_u8(0xB8u8 + dst.low3().as(u8))!;
+        self.try_emit_i32(imm'bitvec.as(i32))!;
+    }
+
+    pub fn mov_ri32(*self, dst: Gpr64, imm: u32) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_mov_ri32(dst, imm))
+    }
+
+    pub fn try_mov_ri64_sext32(*self, dst: Gpr64, imm: i32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_rex_opt(1, 0, 0, dst.hi1(), true)!;
+        self.try_emit_u8(0xC7u8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(0, dst.low3()).to_u8())!;
+        self.try_emit_i32(imm)!;
+    }
+
+    pub fn mov_ri64_sext32(*self, dst: Gpr64, imm: i32) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_mov_ri64_sext32(dst, imm))
+    }
+
+    pub fn try_mov_ri64(*self, dst: Gpr64, imm: u64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_rex_opt(1, 0, 0, dst.hi1(), true)!;
+        self.try_emit_u8(0xB8u8 + dst.low3().as(u8))!;
+        self.try_emit_u64(imm)!;
+    }
+
+    pub fn mov_ri64(*self, dst: Gpr64, imm: u64) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_mov_ri64(dst, imm))
+    }
+
+    fn try_rm_op(
+        *self,
+        is64: bool,
+        opcode: u8,
+        reg: Gpr64,
+        addr: MemAddr,
+    ) -> ![AllocErr, X86EncodeErr] void {
+        let mem = encode_mem_operand(reg.low3(), addr)!;
+        let w: BitVec<1> = if is64 { 1 } else { 0 }
+        self.try_emit_rex_opt(w, reg.hi1(), mem.rex_x, mem.rex_b, false)!;
+        self.try_emit_u8(opcode)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
+
+    pub fn try_mov_rm64(*self, dst: Gpr64, src: MemAddr) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_rm_op(true, 0x8Bu8, dst, src)
+    }
+
+    pub fn mov_rm64(*self, dst: Gpr64, src: MemAddr) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_mov_rm64(dst, src))
+    }
+
+    pub fn try_mov_rm32(*self, dst: Gpr64, src: MemAddr) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_rm_op(false, 0x8Bu8, dst, src)
+    }
+
+    pub fn mov_rm32(*self, dst: Gpr64, src: MemAddr) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_mov_rm32(dst, src))
+    }
+
+    pub fn try_mov_mr64(*self, dst: MemAddr, src: Gpr64) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_rm_op(true, 0x89u8, src, dst)
+    }
+
+    pub fn mov_mr64(*self, dst: MemAddr, src: Gpr64) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_mov_mr64(dst, src))
+    }
+
+    pub fn try_mov_mr32(*self, dst: MemAddr, src: Gpr64) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_rm_op(false, 0x89u8, src, dst)
+    }
+
+    pub fn mov_mr32(*self, dst: MemAddr, src: Gpr64) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_mov_mr32(dst, src))
+    }
+
+    pub fn try_mov_mr8(*self, dst: MemAddr, src: Gpr64) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let mem = encode_mem_operand(src.low3(), dst)!;
+        self.try_emit_rex_opt(0, src.hi1(), mem.rex_x, mem.rex_b, src.needs_rex_for_byte_reg())!;
+        self.try_emit_u8(0x88u8)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
+
+    pub fn mov_mr8(*self, dst: MemAddr, src: Gpr64) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_mov_mr8(dst, src))
+    }
+
+    -- Intel SDM: `66 [REX] 89 /r` (`MOV r/m16, r16`). `66` prefix MUST precede `REX`.
+    pub fn try_mov_mr16(*self, dst: MemAddr, src: Gpr64) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let mem = encode_mem_operand(src.low3(), dst)!;
+        self.try_emit_u8(0x66u8)!;
+        self.try_emit_rex_opt(0, src.hi1(), mem.rex_x, mem.rex_b, false)!;
+        self.try_emit_u8(0x89u8)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
+
+    pub fn mov_mr16(*self, dst: MemAddr, src: Gpr64) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_mov_mr16(dst, src))
+    }
+
+    pub fn try_lea(*self, dst: Gpr64, addr: MemAddr) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_rm_op(true, 0x8Du8, dst, addr)
+    }
+
+    pub fn lea(*self, dst: Gpr64, addr: MemAddr) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_lea(dst, addr))
+    }
+
+    {- RIP-relative `lea dst, [rip + sym + addend]` (7 bytes, `R_X86_64_PC32`, addend - 4). -}
+    pub fn try_lea_rip_sym(
+        *self,
+        dst: Gpr64,
+        symbol_idx: u32,
+        addend: i32,
+    ) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.fixups_labels_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        self.try_emit_rex_opt(1, dst.hi1(), 0, 0, true)!;
+        self.try_emit_u8(0x8Du8)!;
+        self.try_emit_u8(ModRmByte.mem(0b00, dst.low3(), 0b101).to_u8())!;
+        let patch_off = self.cur_offset_u32()!;
+        self.try_emit_i32(0i32)!;
+        self.fixups.try_add_reloc(patch_off, symbol_idx, RelocKind.pc32, addend - 4i32)!;
+    }
+
+    pub fn lea_rip_sym(
+        *self,
+        dst: Gpr64,
+        symbol_idx: u32,
+        addend: i32,
+    ) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.fixups_labels_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_lea_rip_sym(dst, symbol_idx, addend))
+    }
+
+    pub fn try_movsxd_rr(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_rex_opt(1, dst.hi1(), 0, src.hi1(), true)!;
+        self.try_emit_u8(0x63u8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+    }
+
+    pub fn movsxd_rr(*self, dst: Gpr64, src: Gpr64) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_movsxd_rr(dst, src))
+    }
+
+    pub fn movsxd_rm(*self, dst: Gpr64, src: MemAddr) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_rm_op(true, 0x63u8, dst, src))
+    }
+
+    pub fn try_movzx_r64_m8(*self, dst: Gpr64, src: MemAddr) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let mem = encode_mem_operand(dst.low3(), src)!;
+        self.try_emit_rex_opt(0, dst.hi1(), mem.rex_x, mem.rex_b, false)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0xB6u8)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
+
+    pub fn movzx_r64_m8(*self, dst: Gpr64, src: MemAddr) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_movzx_r64_m8(dst, src))
+    }
+
+    -- Intel SDM: `[REX] 0F B7 /r` (`MOVZX r32, r/m16`, implicitly zero-extending bits 32..63).
+    pub fn try_movzx_r64_m16(*self, dst: Gpr64, src: MemAddr) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let mem = encode_mem_operand(dst.low3(), src)!;
+        self.try_emit_rex_opt(0, dst.hi1(), mem.rex_x, mem.rex_b, false)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0xB7u8)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
+
+    pub fn movzx_r64_m16(*self, dst: Gpr64, src: MemAddr) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_movzx_r64_m16(dst, src))
+    }
+
+    pub fn xchg_rr64(*self, a: Gpr64, b: Gpr64) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_alu_rr(true, 0x87u8, a, b))
+    }
+
+    fn try_stack_r(*self, base_op: u8, reg: Gpr64) -> !AllocErr void {
+        self.try_emit_rex_opt(0, 0, 0, reg.hi1(), false)!;
+        self.try_emit_u8(base_op + reg.low3().as(u8))!;
+    }
+
+    pub fn try_movzx_r32_r8(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_rex_opt(0, dst.hi1(), 0, src.hi1(), src.needs_rex_for_byte_reg())!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0xB6u8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+    }
+
+    pub fn movzx_r32_r8(*self, dst: Gpr64, src: Gpr64) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_movzx_r32_r8(dst, src))
+    }
+
+    pub fn try_push_r(*self, reg: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_stack_r(0x50u8, reg)
+    }
+
+    pub fn push_r(*self, reg: Gpr64) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_push_r(reg))
+    }
+
+    pub fn try_pop_r(*self, reg: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_stack_r(0x58u8, reg)
+    }
+
+    pub fn pop_r(*self, reg: Gpr64) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_pop_r(reg))
+    }
+
+    pub fn try_cmovcc_rr64(*self, cc: CondCode, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_rex_opt(1, dst.hi1(), 0, src.hi1(), true)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0x40u8 + cc.raw_u8())!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+    }
+
+    pub fn cmovcc_rr64(*self, cc: CondCode, dst: Gpr64, src: Gpr64) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_cmovcc_rr64(cc, dst, src))
+    }
+
+    pub fn try_setcc_r8(*self, cc: CondCode, dst: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_rex_opt(0, 0, 0, dst.hi1(), dst.needs_rex_for_byte_reg())!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0x90u8 + cc.raw_u8())!;
+        self.try_emit_u8(ModRmByte.reg_reg(0, dst.low3()).to_u8())!;
+    }
+
+    pub fn setcc_r8(*self, cc: CondCode, dst: Gpr64) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_setcc_r8(cc, dst))
+    }
+}

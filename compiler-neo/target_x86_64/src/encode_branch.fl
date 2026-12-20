@@ -1,0 +1,561 @@
+{-
+    Control-flow (JMP/Jcc/CALL/RET), system/barrier, and multi-byte NOP
+    alignment encoders attached to `CodeBuffer` via `impl:branch`.
+-}
+use encode.CodeBuffer;
+use errors.X86EncodeErr;
+use fixup.{FixupKind, LabelId, RelocKind}
+use isa.ModRmByte;
+use luna_base.deliver_domain_alloc;
+use regs.{CondCode, Gpr64}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
+use std.prelude.*;
+
+impl:branch CodeBuffer<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    -- =========================================================================
+    -- Control Flow, Labels, System & Barriers
+    -- =========================================================================
+    fn try_branch_rel32(
+        *self,
+        prefix0f: bool,
+        opcode: u8,
+        label: LabelId,
+    ) -> ![AllocErr, X86EncodeErr] void {
+        if prefix0f {
+            self.try_emit_u8(0x0Fu8)!;
+        }
+        self.try_emit_u8(opcode)!;
+        let patch_off = self.cur_offset_u32()!;
+        self.try_emit_i32(0i32)!;
+        let next_ip = self.cur_offset_u32()!;
+        self.fixups.try_add_fixup(label, patch_off, next_ip, FixupKind.rel32)!;
+    }
+
+    fn try_branch_rel8(*self, opcode: u8, label: LabelId) -> ![AllocErr, X86EncodeErr] void {
+        self.try_emit_u8(opcode)!;
+        let patch_off = self.cur_offset_u32()!;
+        self.try_emit_u8(0u8)!;
+        let next_ip = self.cur_offset_u32()!;
+        self.fixups.try_add_fixup(label, patch_off, next_ip, FixupKind.rel8)!;
+    }
+
+    pub fn try_jmp_label(*self, label: LabelId) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.fixups_labels_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        self.try_branch_rel32(false, 0xE9u8, label)
+    }
+
+    pub fn jmp_label(*self, label: LabelId) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.fixups_labels_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_jmp_label(label))
+    }
+
+    pub fn jmp_short_label(*self, label: LabelId) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.fixups_labels_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_branch_rel8(0xEBu8, label))
+    }
+
+    pub fn try_jcc_label(*self, cc: CondCode, label: LabelId) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.fixups_labels_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        self.try_branch_rel32(true, 0x80u8 + cc.raw_u8(), label)
+    }
+
+    pub fn jcc_label(*self, cc: CondCode, label: LabelId) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.fixups_labels_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_jcc_label(cc, label))
+    }
+
+    pub fn jcc_short_label(*self, cc: CondCode, label: LabelId) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.fixups_labels_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_branch_rel8(0x70u8 + cc.raw_u8(), label))
+    }
+
+    pub fn call_label(*self, label: LabelId) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.fixups_labels_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_branch_rel32(false, 0xE8u8, label))
+    }
+
+    pub fn try_call_sym(*self, symbol_idx: u32) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.fixups_labels_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        self.try_emit_u8(0xE8u8)!;
+        let patch_off = self.cur_offset_u32()!;
+        self.try_emit_i32(0i32)!;
+        self.fixups.try_add_reloc(patch_off, symbol_idx, RelocKind.plt32, -4i32)!;
+    }
+
+    pub fn call_sym(*self, symbol_idx: u32) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.fixups_labels_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_call_sym(symbol_idx))
+    }
+
+    pub fn try_jmp_sym(*self, symbol_idx: u32) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.fixups_labels_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        self.try_emit_u8(0xE9u8)!;
+        let patch_off = self.cur_offset_u32()!;
+        self.try_emit_i32(0i32)!;
+        self.fixups.try_add_reloc(patch_off, symbol_idx, RelocKind.plt32, -4i32)!;
+    }
+
+    pub fn jmp_sym(*self, symbol_idx: u32) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.fixups_labels_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_jmp_sym(symbol_idx))
+    }
+
+    fn try_indirect_ff(*self, ext: BitVec<3>, target: Gpr64) -> !AllocErr void {
+        self.try_emit_rex_opt(0, 0, 0, target.hi1(), false)!;
+        self.try_emit_u8(0xFFu8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(ext, target.low3()).to_u8())!;
+    }
+
+    pub fn try_call_r(*self, target: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_indirect_ff(2, target)
+    }
+
+    pub fn call_r(*self, target: Gpr64) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_call_r(target))
+    }
+
+    pub fn try_jmp_r(*self, target: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_indirect_ff(4, target)
+    }
+
+    pub fn jmp_r(*self, target: Gpr64) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_jmp_r(target))
+    }
+
+    pub fn try_ret(*self) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_u8(0xC3u8)
+    }
+
+    pub fn ret(*self) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_ret())
+    }
+
+    pub fn try_nop(*self) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_u8(0x90u8)
+    }
+
+    pub fn nop(*self) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_nop())
+    }
+
+    pub fn int3(*self) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_emit_u8(0xCCu8))
+    }
+
+    pub fn try_ud2(*self) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_2(0x0Fu8, 0x0Bu8)
+    }
+
+    pub fn ud2(*self) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_ud2())
+    }
+
+    pub fn syscall(*self) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_emit_2(0x0Fu8, 0x05u8))
+    }
+
+    pub fn pause(*self) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_emit_2(0xF3u8, 0x90u8))
+    }
+
+    pub fn mfence(*self) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_emit_3(0x0Fu8, 0xAEu8, 0xF0u8))
+    }
+
+    pub fn lfence(*self) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_emit_3(0x0Fu8, 0xAEu8, 0xE8u8))
+    }
+
+    pub fn sfence(*self) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_emit_3(0x0Fu8, 0xAEu8, 0xF8u8))
+    }
+
+    {- Intel SDM canonical multi-byte NOP padding (for 16B/32B hot loop alignment). -}
+    pub fn try_emit_nop_pad(*self, count: usize) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.bytes.try_reserve(count)!;
+        var rem = count;
+        while rem > 0usize {
+            when {
+                rem >= 9usize => {
+                    let seq = [0x66u8, 0x0Fu8, 0x1Fu8, 0x84u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
+                    for i in 0usize..9usize {
+                        self.bytes.try_push(seq[i].*)!;
+                    }
+                    rem -= 9usize;
+                },
+                rem == 8usize => {
+                    let seq = [0x0Fu8, 0x1Fu8, 0x84u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
+                    for i in 0usize..8usize {
+                        self.bytes.try_push(seq[i].*)!;
+                    }
+                    rem = 0usize;
+                },
+                rem == 7usize => {
+                    let seq = [0x0Fu8, 0x1Fu8, 0x80u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
+                    for i in 0usize..7usize {
+                        self.bytes.try_push(seq[i].*)!;
+                    }
+                    rem = 0usize;
+                },
+                rem == 6usize => {
+                    let seq = [0x66u8, 0x0Fu8, 0x1Fu8, 0x44u8, 0x00u8, 0x00u8];
+                    for i in 0usize..6usize {
+                        self.bytes.try_push(seq[i].*)!;
+                    }
+                    rem = 0usize;
+                },
+                rem == 5usize => {
+                    let seq = [0x0Fu8, 0x1Fu8, 0x44u8, 0x00u8, 0x00u8];
+                    for i in 0usize..5usize {
+                        self.bytes.try_push(seq[i].*)!;
+                    }
+                    rem = 0usize;
+                },
+                rem == 4usize => {
+                    let seq = [0x0Fu8, 0x1Fu8, 0x40u8, 0x00u8];
+                    for i in 0usize..4usize {
+                        self.bytes.try_push(seq[i].*)!;
+                    }
+                    rem = 0usize;
+                },
+                rem == 3usize => {
+                    self.try_emit_3(0x0Fu8, 0x1Fu8, 0x00u8)!;
+                    rem = 0usize;
+                },
+                rem == 2usize => {
+                    self.try_emit_2(0x66u8, 0x90u8)!;
+                    rem = 0usize;
+                },
+                else => {
+                    self.try_emit_u8(0x90u8)!;
+                    rem = 0usize;
+                },
+            }
+        }
+    }
+
+    pub fn emit_nop_pad(*self, count: usize) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_emit_nop_pad(count))
+    }
+
+    {- Align current code offset to `align` bytes (e.g., 16B/32B loop headers) via multi-byte NOPs. -}
+    pub fn try_align_to(*self, align: usize) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        return while align <= 1usize;
+        let rem = self.bytes.len() % align;
+        if rem != 0usize {
+            self.try_emit_nop_pad(align - rem)!;
+        }
+    }
+
+    pub fn align_to(*self, align: usize) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_align_to(align))
+    }
+}

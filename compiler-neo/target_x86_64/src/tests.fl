@@ -218,7 +218,11 @@ test zero_niche_handles_and_packed_prefix_sizes {
     std.panic.assert_eq(Type.size_of(RelocKind), 1usize);
     std.panic.assert_eq(Type.size_of(?RelocKind), 1usize);
     std.panic.assert_eq(Type.size_of(LabelId), 4usize);
-    std.panic.assert_eq(Type.size_of(?LabelId), 4usize);
+    std.panic.assert(LabelId.invalid.is_invalid());
+    std.panic.assert(LabelId.new(0x8000_0000u32).is_some());
+    std.panic.assert(XmmReg.invalid == .invalid);
+    std.panic.assert(YmmReg.invalid == .invalid);
+    std.panic.assert(ZmmReg.invalid == .invalid);
     std.panic.assert_eq(Type.size_of(X86MachOp), 2usize);
     std.panic.assert_eq(Type.size_of(?X86MachOp), 2usize);
 

@@ -1,0 +1,1962 @@
+{-
+    `luna_target_x86_64.isel_control` — Track-2 ISel control-flow, macro-fused
+    compare-and-branch / `cmovcc`, ABI calls, `err_elim`, `region_out`,
+    `gamma_branch`, `gamma_switch`, `theta_loop`, and `SplKind` construction.
+
+    Invariants:
+    - Every structured RVSDG region emits matching `SplKind` tree nodes
+      (`seq`, `parallel`, `loop_node`) for Tier-A SPL-DP register allocation.
+    - Multi-output `gamma`/`theta` nodes thread `region_out` projections as
+      explicit SSA block parameters on `join_bb` / `exit_bb`.
+-}
+use errors.X86CodegenErr;
+use isel.X86MachOp;
+use isel_state.{IselBlockBuilder, IselState, block_has_terminator, try_add_block_pred, try_patch_block_tail}
+use luna_flow_ir.{FlowGraph, FlowNodeHotRow, FlowNodeId, FlowRegionId, FlowValId}
+use luna_mach_ir.{
+    MachBlockId,
+    MachInstFlags,
+    MachInstId,
+    MachOperand,
+    MachSymId,
+    PReg,
+    RegClass,
+    SplKind,
+    SplNodeId,
+    VReg,
+}
+use regs.CondCode;
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+impl:control IselState<A, alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    {- Emit fused `cmp + cmovcc(cc)` when `cond_v` comes from `scalar_cmp`/`bit_eq`, else `test + cmovne`. -}
+    fn try_emit_cond_cmov(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        cond_v: FlowValId,
+        dst: VReg,
+        t_r: VReg,
+        e_r: VReg,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let e_copy = self.try_copy_gpr(insts, e_r)!;
+        var cf = MachInstFlags.empty();
+        cf.is_two_addr = true;
+        cf.uses_flags = true;
+        var fused = false;
+        if not cond_v.is_region_arg() {
+            let cs = cond_v.slot_index();
+            if cs < self.node_cmp_active.len() and self.node_cmp_active.get(cs).unwrap() {
+                if self.node_cmp_lhs.get(cs).unwrap() is clhs? do {
+                    let cc_raw = self.node_cmp_cc.get(cs).unwrap();
+                    var cmp_flags = MachInstFlags.empty();
+                    cmp_flags.is_macro_fusible = true;
+                    cmp_flags.defs_flags = true;
+                    if self.node_cmp_imm.get(cs).unwrap() is cimm? do {
+                        let cmp_id = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.cmp_ri32.code(),
+                                [MachOperand.use_reg(clhs, RegClass.gpr64), MachOperand.imm_i32(cimm)]
+                                    .as_slice(),
+                                .flags = cmp_flags,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(cmp_id)!;
+                        fused = true;
+                    } else if self.node_cmp_rhs.get(cs).unwrap() is crhs? do {
+                        let cmp_id = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.cmp_rr64.code(),
+                                [
+                                    MachOperand.use_reg(clhs, RegClass.gpr64),
+                                    MachOperand.use_reg(crhs, RegClass.gpr64),
+                                ]
+                                    .as_slice(),
+                                .flags = cmp_flags,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(cmp_id)!;
+                        fused = true;
+                    }
+                    if fused {
+                        let cid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.cmovcc_rr64.code(),
+                                [
+                                    MachOperand.def_reg(dst, RegClass.gpr64),
+                                    MachOperand.tied_use(e_copy, RegClass.gpr64, 0u8),
+                                    MachOperand.use_reg(t_r, RegClass.gpr64),
+                                    MachOperand.imm_i32(cc_raw.as(i32)),
+                                ]
+                                    .as_slice(),
+                                .flags = cf,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(cid)!;
+                    }
+                }
+            }
+        }
+        if not fused {
+            let cond_r = self.try_get_val_vreg(cond_v, RegClass.gpr64)!;
+            var tf = MachInstFlags.empty();
+            tf.is_macro_fusible = true;
+            tf.defs_flags = true;
+            let tid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.test_rr64.code(),
+                    [
+                        MachOperand.use_reg(cond_r, RegClass.gpr64),
+                        MachOperand.use_reg(cond_r, RegClass.gpr64),
+                    ]
+                        .as_slice(),
+                    .flags = tf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let cid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.cmovcc_rr64.code(),
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.tied_use(e_copy, RegClass.gpr64, 0u8),
+                        MachOperand.use_reg(t_r, RegClass.gpr64),
+                        MachOperand.imm_i32(5i32),
+                    ]
+                        .as_slice(),
+                    .flags = cf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(tid)!;
+            insts.try_push(cid)!;
+        }
+    }
+
+    {-
+        Emit macro-fusible compare-and-branch (`cmp + jcc_cc`) when `cond_v` is a recorded
+        `scalar_cmp`/`bit_eq`, otherwise fall back to `test cond, cond; jcc_z/jcc_nz`.
+    -}
+    fn try_emit_cond_branch(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        cond_v: FlowValId,
+        target_bb: MachBlockId,
+        branch_on_true: bool,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        var fused = false;
+        if not cond_v.is_region_arg() {
+            let cslot = cond_v.slot_index();
+            if cslot < self.node_cmp_active.len() and self.node_cmp_active.get(cslot).unwrap() {
+                if self.node_cmp_lhs.get(cslot).unwrap() is l_r? do {
+                    let raw_cc = self.node_cmp_cc.get(cslot).unwrap();
+                    let cc = CondCode.from_u8(raw_cc).unwrap_or(CondCode.e);
+                    let br_cc = if branch_on_true { cc } else { cc.invert() }
+                    var cmp_flags = MachInstFlags.empty();
+                    cmp_flags.is_macro_fusible = true;
+                    cmp_flags.defs_flags = true;
+                    if self.node_cmp_imm.get(cslot).unwrap() is imm? do {
+                        let cid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.cmp_ri32.code(),
+                                [MachOperand.use_reg(l_r, RegClass.gpr64), MachOperand.imm_i32(imm)]
+                                    .as_slice(),
+                                .flags = cmp_flags,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(cid)!;
+                        fused = true;
+                    } else if self.node_cmp_rhs.get(cslot).unwrap() is r_r? do {
+                        let cid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.cmp_rr64.code(),
+                                [
+                                    MachOperand.use_reg(l_r, RegClass.gpr64),
+                                    MachOperand.use_reg(r_r, RegClass.gpr64),
+                                ]
+                                    .as_slice(),
+                                .flags = cmp_flags,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(cid)!;
+                        fused = true;
+                    }
+                    if fused {
+                        var jflags = MachInstFlags.empty();
+                        jflags.is_terminator = true;
+                        jflags.uses_flags = true;
+                        let jid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.jcc_cc.code(),
+                                [
+                                    MachOperand.branch_target(target_bb),
+                                    MachOperand.imm_i32(br_cc.raw_u8().as(i32)),
+                                ]
+                                    .as_slice(),
+                                .flags = jflags,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(jid)!;
+                    }
+                }
+            }
+        }
+        if not fused {
+            let cond_r = self.try_get_val_vreg(cond_v, RegClass.gpr64)!;
+            var tflags = MachInstFlags.empty();
+            tflags.is_macro_fusible = true;
+            tflags.defs_flags = true;
+            let tid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.test_rr64.code(),
+                    [
+                        MachOperand.use_reg(cond_r, RegClass.gpr64),
+                        MachOperand.use_reg(cond_r, RegClass.gpr64),
+                    ]
+                        .as_slice(),
+                    .flags = tflags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            var jflags = MachInstFlags.empty();
+            jflags.is_terminator = true;
+            jflags.uses_flags = true;
+            let jop = if branch_on_true { X86MachOp.jcc_nz } else { X86MachOp.jcc_z }
+            let jid = self
+                .func
+                .try_push_inst(
+                    jop.code(),
+                    [MachOperand.branch_target(target_bb)].as_slice(),
+                    .flags = jflags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(tid)!;
+            insts.try_push(jid)!;
+        }
+    }
+
+    fn try_emit_switch_bst(
+        *self,
+        scrut_r: VReg,
+        tags: Slice<u32>,
+        arm_entries: Slice<MachBlockId>,
+        lo: usize,
+        hi: usize,
+        default_entry: MachBlockId,
+        exec_w: u32,
+        loop_depth: u16,
+        is_cold: bool,
+    ) -> ![AllocErr, X86CodegenErr] MachBlockId {
+        if lo >= hi {
+            return default_entry;
+        }
+        let mid = lo + (hi - lo) / 2usize;
+        let tag_val = tags[mid].*;
+        let arm_bb = arm_entries[mid].*;
+
+        let cmp_bb = self
+            .func
+            .try_add_block(.exec_weight = exec_w, .loop_depth = loop_depth, .is_cold = is_cold)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        var cmp_insts = Vec<MachInstId, .A = A, .allocator = alloc>.new();
+        var cflags = MachInstFlags.empty();
+        cflags.is_macro_fusible = true;
+        cflags.defs_flags = true;
+        if tag_val <= 0x7FFF_FFFFu32 {
+            let cid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.cmp_ri32.code(),
+                    [MachOperand.use_reg(scrut_r, RegClass.gpr64), MachOperand.imm_i32(tag_val.as(i32))]
+                        .as_slice(),
+                    .flags = cflags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            cmp_insts.try_push(cid)!;
+        } else {
+            let tv = self.try_emit_load_imm64(cmp_insts.ref, tag_val.as(u64))!;
+            let cid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.cmp_rr64.code(),
+                    [MachOperand.use_reg(scrut_r, RegClass.gpr64), MachOperand.use_reg(tv, RegClass.gpr64)]
+                        .as_slice(),
+                    .flags = cflags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            cmp_insts.try_push(cid)!;
+        }
+
+        var jflags = MachInstFlags.empty();
+        jflags.is_terminator = true;
+        jflags.uses_flags = true;
+        var br_flags = MachInstFlags.empty();
+        br_flags.is_terminator = true;
+
+        let fall_bb = if hi - lo == 1usize {
+            default_entry
+        } else {
+            let left_bb =
+                self
+                    .try_emit_switch_bst(
+                        scrut_r,
+                        tags,
+                        arm_entries,
+                        lo,
+                        mid,
+                        default_entry,
+                        exec_w,
+                        loop_depth,
+                        is_cold,
+                    )!;
+            let right_bb =
+                self
+                    .try_emit_switch_bst(
+                        scrut_r,
+                        tags,
+                        arm_entries,
+                        mid + 1usize,
+                        hi,
+                        default_entry,
+                        exec_w,
+                        loop_depth,
+                        is_cold,
+                    )!;
+            let split_bb = self
+                .func
+                .try_add_block(.exec_weight = exec_w, .loop_depth = loop_depth, .is_cold = is_cold)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            var sp_insts = Vec<MachInstId, .A = A, .allocator = alloc>.new();
+            if tag_val <= 0x7FFF_FFFFu32 {
+                let cid2 = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.cmp_ri32.code(),
+                        [MachOperand.use_reg(scrut_r, RegClass.gpr64), MachOperand.imm_i32(tag_val.as(i32))]
+                            .as_slice(),
+                        .flags = cflags,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                sp_insts.try_push(cid2)!;
+            } else {
+                let tv2 = self.try_emit_load_imm64(sp_insts.ref, tag_val.as(u64))!;
+                let cid2 = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.cmp_rr64.code(),
+                        [
+                            MachOperand.use_reg(scrut_r, RegClass.gpr64),
+                            MachOperand.use_reg(tv2, RegClass.gpr64),
+                        ]
+                            .as_slice(),
+                        .flags = cflags,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                sp_insts.try_push(cid2)!;
+            }
+
+            -- Unsigned `<` (`CondCode.b = 2`) dispatches to `[lo..mid)`, else `(mid..hi)`.
+            let jb = self
+                .func
+                .try_push_inst(
+                    X86MachOp.jcc_cc.code(),
+                    [MachOperand.branch_target(left_bb), MachOperand.imm_i32(CondCode.b.raw_u8().as(i32))]
+                        .as_slice(),
+                    .flags = jflags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let jr = self
+                .func
+                .try_push_inst(
+                    X86MachOp.jmp.code(),
+                    [MachOperand.branch_target(right_bb)].as_slice(),
+                    .flags = br_flags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            sp_insts.try_push(jb)!;
+            sp_insts.try_push(jr)!;
+            self
+                .func
+                .try_set_block_contents(
+                    split_bb,
+                    sp_insts.as_slice(),
+                    Slice<VReg>.empty(),
+                    [left_bb, right_bb].as_slice(),
+                    [cmp_bb].as_slice(),
+                    Slice<VReg>.empty(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            try_add_block_pred(self.func, left_bb, split_bb)!;
+            try_add_block_pred(self.func, right_bb, split_bb)!;
+            split_bb
+        }
+
+        let je = self
+            .func
+            .try_push_inst(
+                X86MachOp.jcc_cc.code(),
+                [MachOperand.branch_target(arm_bb), MachOperand.imm_i32(CondCode.e.raw_u8().as(i32))]
+                    .as_slice(),
+                .flags = jflags,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let jf = self
+            .func
+            .try_push_inst(
+                X86MachOp.jmp.code(),
+                [MachOperand.branch_target(fall_bb)].as_slice(),
+                .flags = br_flags,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        cmp_insts.try_push(je)!;
+        cmp_insts.try_push(jf)!;
+        self
+            .func
+            .try_set_block_contents(
+                cmp_bb,
+                cmp_insts.as_slice(),
+                Slice<VReg>.empty(),
+                [arm_bb, fall_bb].as_slice(),
+                Slice<MachBlockId>.empty(),
+                Slice<VReg>.empty(),
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        try_add_block_pred(self.func, arm_bb, cmp_bb)!;
+        if hi - lo == 1usize {
+            try_add_block_pred(self.func, fall_bb, cmp_bb)!;
+        }
+        cmp_bb
+    }
+
+    fn try_lower_region_out(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        -- Wave-4 `#300`: multi-output RVSDG projection (`val_in=[owner]`, `aux=[out_idx]`).
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let owner_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let out_idx = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+        let src_v = if out_idx == 0usize {
+            self.try_get_val_vreg(owner_v, RegClass.gpr64)!
+        } else {
+            let found? = self.lookup_region_extra_out(owner_v.slot_index(), out_idx) else {
+                return error X86CodegenErr.MalformedFlowGraph;
+            }
+            found
+        }
+        self.try_ensure_node(out_slot)!;
+        if self.node_to_vreg.get(out_slot).unwrap() is existing? do {
+            var cf = MachInstFlags.empty();
+            cf.is_copy = true;
+            let cid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_rr64.code(),
+                    [
+                        MachOperand.def_reg(existing, RegClass.gpr64),
+                        MachOperand.use_reg(src_v, RegClass.gpr64),
+                    ]
+                        .as_slice(),
+                    .flags = cf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(cid)!;
+        } else {
+            -- Zero-copy SSA alias directly to `join_bb`/`exit_bb` block parameter `out_idx`.
+            self.node_to_vreg.set(out_slot, src_v);
+        }
+    }
+
+    fn try_lower_apply_direct(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        hot: FlowNodeHotRow,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        -- `#212` §2: ALL call-bearing OSDC & `intrinsic_call` ops carry valid `import_syms` `MachSymId` in `aux[0]`.
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let sym_raw = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        if hot.op == .eff_stack_pool and sym_raw == u32.MAX {
+            -- Inline no-call stack pool scope marker.
+            let zid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_ri32.code(),
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.imm_i32(0i32)].as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(zid)!;
+            return;
+        }
+        let sym_id = MachSymId.new(sym_raw).unwrap_or(MachSymId.new(0u32).unwrap());
+        var call_ops = Vec<MachOperand, .A = A, .allocator = alloc>.new();
+        call_ops.try_push(MachOperand.fixed_def_reg(dst, RegClass.gpr64, PReg.gp(0u8).unwrap()))!;
+        call_ops.try_push(MachOperand.symbol_ref(sym_id))!;
+        let n_args = pkt.val_in.len_usize().min(self.abi.gp_arg_count.*.as(usize));
+        for ai in 0usize..n_args {
+            if graph.packet_val_in(pkt, ai) is av? do {
+                let a_r = self.try_get_val_vreg(av, RegClass.gpr64)!;
+                let a_copy = self.try_copy_gpr(insts, a_r)!;
+                let p = PReg.gp(self.abi.gp_args[ai].*.raw_u8()).unwrap();
+                call_ops.try_push(MachOperand.fixed_use_reg(a_copy, RegClass.gpr64, p))!;
+            }
+        }
+        var flags = MachInstFlags.empty();
+        flags.is_call = true;
+        flags.has_side_effect = true;
+        flags.defs_flags = true;
+        flags.is_cold = hot.op == .osdc_drop_call;
+        let id = self.func.try_push_inst(X86MachOp.call_sym.code(), call_ops.as_slice(), .flags = flags)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+    }
+
+    fn try_lower_apply_indirect(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let fn_v? = graph.packet_val_in(pkt, 0usize) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let fn_r = self.try_get_val_vreg(fn_v, RegClass.gpr64)!;
+        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        var call_ops = Vec<MachOperand, .A = A, .allocator = alloc>.new();
+        call_ops.try_push(MachOperand.fixed_def_reg(dst, RegClass.gpr64, PReg.gp(0u8).unwrap()))!;
+        call_ops.try_push(MachOperand.use_reg(fn_r, RegClass.gpr64))!;
+        let n_args = if pkt.val_in.len_usize() > 1usize {
+            (pkt.val_in.len_usize() - 1usize).min(self.abi.gp_arg_count.*.as(usize))
+        } else {
+            0usize
+        }
+        for ai in 0usize..n_args {
+            if graph.packet_val_in(pkt, ai + 1usize) is av? do {
+                let a_r = self.try_get_val_vreg(av, RegClass.gpr64)!;
+                let a_copy = self.try_copy_gpr(insts, a_r)!;
+                let p = PReg.gp(self.abi.gp_args[ai].*.raw_u8()).unwrap();
+                call_ops.try_push(MachOperand.fixed_use_reg(a_copy, RegClass.gpr64, p))!;
+            }
+        }
+        var flags = MachInstFlags.empty();
+        flags.is_call = true;
+        flags.has_side_effect = true;
+        flags.defs_flags = true;
+        let id = self.func.try_push_inst(X86MachOp.call_r.code(), call_ops.as_slice(), .flags = flags)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+    }
+
+    fn try_lower_err_elim(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        bb: *IselBlockBuilder<A, alloc>,
+        nid: FlowNodeId,
+        hot: FlowNodeHotRow,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let exec_w = bb.exec_w.*;
+        let loop_depth = bb.loop_depth.*;
+        let is_cold = bb.is_cold.*;
+
+        -- `#212` §3: `val_in = [err_slot_ptr]`, `aux = [propagates_flag, catch_rid_or_0, payload_width_bytes]`.
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        if graph.packet_val_in(pkt, 0usize) is ev? do {
+            let slot_r = self.try_get_val_vreg(ev, RegClass.gpr64)!;
+            let propagates = graph.packet_aux(pkt, 0usize).unwrap_or(0u32) != 0u32;
+            let catch_rid_opt = graph.packet_aux(pkt, 1usize).and_then(|r| FlowRegionId.new(r));
+            let payload_w = graph.packet_aux(pkt, 2usize).unwrap_or(8u32);
+
+            let tag_r = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            var rf = MachInstFlags.empty();
+            rf.has_mem_read = true;
+            let ld_tag = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_rm64.code(),
+                    [
+                        MachOperand.def_reg(tag_r, RegClass.gpr64),
+                        MachOperand.use_reg(slot_r, RegClass.gpr64),
+                        MachOperand.imm_i32(0i32),
+                    ]
+                        .as_slice(),
+                    .flags = rf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            var tf = MachInstFlags.empty();
+            tf.is_macro_fusible = true;
+            tf.defs_flags = true;
+            let tst = self
+                .func
+                .try_push_inst(
+                    X86MachOp.test_rr64.code(),
+                    [MachOperand.use_reg(tag_r, RegClass.gpr64), MachOperand.use_reg(tag_r, RegClass.gpr64)]
+                        .as_slice(),
+                    .flags = tf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let ok_bb = self
+                .func
+                .try_add_block(.exec_weight = exec_w, .loop_depth = loop_depth, .is_cold = is_cold)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let join_bb = self
+                .func
+                .try_add_block(.exec_weight = exec_w, .loop_depth = loop_depth, .is_cold = is_cold)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            var br_flags = MachInstFlags.empty();
+            br_flags.is_terminator = true;
+            var jnz_flags = MachInstFlags.empty();
+            jnz_flags.is_terminator = true;
+            jnz_flags.uses_flags = true;
+
+            -- Build error path (`propagates`, `catch_rid`, or `ud2` trap).
+            var err_entry = ok_bb;
+            var err_spl = self.func.try_add_spl(SplKind.leaf_block(ok_bb))! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            var join_preds = Vec<MachBlockId, .A = A, .allocator = alloc>.new();
+            if propagates {
+                let ebb = self
+                    .func
+                    .try_add_block(.exec_weight = 1u32, .loop_depth = loop_depth, .is_cold = true)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                var einst = Vec<MachInstId, .A = A, .allocator = alloc>.new();
+                let epay = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                let ldp = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.mov_rm64.code(),
+                        [
+                            MachOperand.def_reg(epay, RegClass.gpr64),
+                            MachOperand.use_reg(slot_r, RegClass.gpr64),
+                            MachOperand.imm_i32(8i32),
+                        ]
+                            .as_slice(),
+                        .flags = rf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                einst.try_push(ldp)!;
+                let tag_c = self.try_copy_gpr(einst.ref, tag_r)!;
+                let pay_c = self.try_copy_gpr(einst.ref, epay)!;
+                let ret_id = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.ret.code(),
+                        [
+                            MachOperand.fixed_use_reg(tag_c, RegClass.gpr64, PReg.gp(0u8).unwrap()),
+                            MachOperand.fixed_use_reg(pay_c, RegClass.gpr64, PReg.gp(2u8).unwrap()),
+                        ]
+                            .as_slice(),
+                        .flags = br_flags,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                einst.try_push(ret_id)!;
+                self
+                    .func
+                    .try_set_block_contents(
+                        ebb,
+                        einst.as_slice(),
+                        Slice<VReg>.empty(),
+                        Slice<MachBlockId>.empty(),
+                        [bb.cur_bb.*].as_slice(),
+                        Slice<VReg>.empty(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                err_entry = ebb;
+                err_spl = self.func.try_add_spl(SplKind.leaf_block(ebb))! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+            } else if catch_rid_opt is crid? do {
+                let (c_entry, c_exit, c_spl) =
+                    self.try_lower_region_to_mach(graph, crid, loop_depth, true)!;
+                try_add_block_pred(self.func, c_entry, bb.cur_bb.*)!;
+                if not block_has_terminator(self.func, c_exit) {
+                    var c_edge = Vec<VReg, .A = A, .allocator = alloc>.new();
+                    if graph.region_row(crid) is crow? do {
+                        if crow.results.len_usize() >= 1usize {
+                            if graph.extra_word(crow.results.start_usize()) is cw? do {
+                                if FlowValId.new(cw) is cfv? do {
+                                    c_edge.try_push(self.try_get_val_vreg(cfv, RegClass.gpr64)!)!;
+                                }
+                            }
+                        }
+                    }
+                    if c_edge.is_empty() {
+                        c_edge.try_push(tag_r)!;
+                    }
+                    let cj = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.jmp.code(),
+                            [MachOperand.branch_target(join_bb)].as_slice(),
+                            .flags = br_flags,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    try_patch_block_tail(
+                        self.func,
+                        c_exit,
+                        [cj].as_slice(),
+                        [join_bb].as_slice(),
+                        c_edge.as_slice(),
+                    )!;
+                    join_preds.try_push(c_exit)!;
+                }
+                err_entry = c_entry;
+                err_spl = c_spl;
+            } else {
+                let ebb = self
+                    .func
+                    .try_add_block(.exec_weight = 1u32, .loop_depth = loop_depth, .is_cold = true)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                var tf2 = MachInstFlags.empty();
+                tf2.is_terminator = true;
+                tf2.is_cold = true;
+                tf2.has_side_effect = true;
+                let ud = self
+                    .func
+                    .try_push_inst(X86MachOp.ud2.code(), Slice<MachOperand>.empty(), .flags = tf2)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                self
+                    .func
+                    .try_set_block_contents(
+                        ebb,
+                        [ud].as_slice(),
+                        Slice<VReg>.empty(),
+                        Slice<MachBlockId>.empty(),
+                        [bb.cur_bb.*].as_slice(),
+                        Slice<VReg>.empty(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                err_entry = ebb;
+                err_spl = self.func.try_add_spl(SplKind.leaf_block(ebb))! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+            }
+
+            -- Build happy-path `ok_bb`: load `[slot_r + 8]` (width `payload_w`), jump to `join_bb`.
+            var ok_insts = Vec<MachInstId, .A = A, .allocator = alloc>.new();
+            let ok_val = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            if payload_w == 0u32 {
+                let zid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.mov_ri32.code(),
+                        [MachOperand.def_reg(ok_val, RegClass.gpr64), MachOperand.imm_i32(0i32)].as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                ok_insts.try_push(zid)!;
+            } else if payload_w > 8u32 {
+                let lid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.lea_disp.code(),
+                        [
+                            MachOperand.def_reg(ok_val, RegClass.gpr64),
+                            MachOperand.use_reg(slot_r, RegClass.gpr64),
+                            MachOperand.imm_i32(8i32),
+                        ]
+                            .as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                ok_insts.try_push(lid)!;
+            } else {
+                let ld_op = payload_w match {
+                    1u32 => X86MachOp.movzx_r64_m8,
+                    2u32 => X86MachOp.movzx_r64_m16,
+                    4u32 => X86MachOp.mov_rm32,
+                    _ => X86MachOp.mov_rm64,
+                }
+                let lid = self
+                    .func
+                    .try_push_inst(
+                        ld_op.code(),
+                        [
+                            MachOperand.def_reg(ok_val, RegClass.gpr64),
+                            MachOperand.use_reg(slot_r, RegClass.gpr64),
+                            MachOperand.imm_i32(8i32),
+                        ]
+                            .as_slice(),
+                        .flags = rf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                ok_insts.try_push(lid)!;
+            }
+            let ok_j = self
+                .func
+                .try_push_inst(
+                    X86MachOp.jmp.code(),
+                    [MachOperand.branch_target(join_bb)].as_slice(),
+                    .flags = br_flags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            ok_insts.try_push(ok_j)!;
+            self
+                .func
+                .try_set_block_contents(
+                    ok_bb,
+                    ok_insts.as_slice(),
+                    Slice<VReg>.empty(),
+                    [join_bb].as_slice(),
+                    [bb.cur_bb.*].as_slice(),
+                    [ok_val].as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            join_preds.try_push(ok_bb)!;
+
+            -- Finalize header `bb.cur_bb.*` -> `jcc_nz err_entry; jmp ok_bb`.
+            let jnz = self
+                .func
+                .try_push_inst(
+                    X86MachOp.jcc_nz.code(),
+                    [MachOperand.branch_target(err_entry)].as_slice(),
+                    .flags = jnz_flags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let jok = self
+                .func
+                .try_push_inst(
+                    X86MachOp.jmp.code(),
+                    [MachOperand.branch_target(ok_bb)].as_slice(),
+                    .flags = br_flags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            bb.insts.try_push(ld_tag)!;
+            bb.insts.try_push(tst)!;
+            bb.insts.try_push(jnz)!;
+            bb.insts.try_push(jok)!;
+            bb.succs.try_push(err_entry)!;
+            bb.succs.try_push(ok_bb)!;
+            self
+                .func
+                .try_set_block_contents(
+                    bb.cur_bb.*,
+                    bb.insts.as_slice(),
+                    bb.params.as_slice(),
+                    bb.succs.as_slice(),
+                    bb.preds.as_slice(),
+                    bb.edge_args.as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let ok_spl = self.func.try_add_spl(SplKind.leaf_block(ok_bb))! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let elim_spl = self
+                .func
+                .try_add_spl(
+                    SplKind.gamma_branch {
+                        header: bb.cur_bb.*,
+                        then_node: ok_spl,
+                        else_node: err_spl,
+                        merge: join_bb,
+                    },
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            bb
+                .spl_id
+                .* = self.func.try_add_spl(SplKind.seq_pair { first: bb.spl_id.*, second: elim_spl })! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            bb.cur_bb.* = join_bb;
+            bb.insts.clear();
+            bb.params.clear();
+            bb.params.try_push(dst)!;
+            bb.succs.clear();
+            bb.preds = join_preds;
+            bb.edge_args.clear();
+            bb.has_terminator.* = false;
+        } else {
+            let id = self
+                .func
+                .try_push_inst(
+                    X86MachOp.nop.code(),
+                    [MachOperand.fixed_def_reg(dst, RegClass.gpr64, PReg.gp(2u8).unwrap())].as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            bb.insts.try_push(id)!;
+        }
+    }
+
+    fn try_lower_seq_node(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        bb: *IselBlockBuilder<A, alloc>,
+        nid: FlowNodeId,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let exec_w = bb.exec_w.*;
+        let loop_depth = bb.loop_depth.*;
+        let is_cold = bb.is_cold.*;
+        if graph.decode_packet(nid) is pkt? do {
+            if graph.packet_aux(pkt, 0usize) is child_raw? do {
+                if FlowRegionId.new(child_raw) is child_rid? do {
+                    let (c_entry, c_exit, c_spl) =
+                        self.try_lower_region_to_mach(graph, child_rid, loop_depth, is_cold)!;
+                    var jmp_flags = MachInstFlags.empty();
+                    jmp_flags.is_terminator = true;
+                    let jid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.jmp.code(),
+                            [MachOperand.branch_target(c_entry)].as_slice(),
+                            .flags = jmp_flags,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    bb.insts.try_push(jid)!;
+                    bb.succs.try_push(c_entry)!;
+                    self
+                        .func
+                        .try_set_block_contents(
+                            bb.cur_bb.*,
+                            bb.insts.as_slice(),
+                            bb.params.as_slice(),
+                            bb.succs.as_slice(),
+                            bb.preds.as_slice(),
+                            bb.edge_args.as_slice(),
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    try_add_block_pred(self.func, c_entry, bb.cur_bb.*)!;
+                    let cont_bb = self
+                        .func
+                        .try_add_block(
+                            .exec_weight = exec_w,
+                            .loop_depth = loop_depth,
+                            .is_cold = is_cold,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    var cont_preds = Vec<MachBlockId, .A = A, .allocator = alloc>.new();
+                    if not block_has_terminator(self.func, c_exit) {
+                        let cj = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.jmp.code(),
+                                [MachOperand.branch_target(cont_bb)].as_slice(),
+                                .flags = jmp_flags,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        try_patch_block_tail(
+                            self.func,
+                            c_exit,
+                            [cj].as_slice(),
+                            [cont_bb].as_slice(),
+                            Slice<VReg>.empty(),
+                        )!;
+                        cont_preds.try_push(c_exit)!;
+                    }
+                    let seq_spl = self
+                        .func
+                        .try_add_spl(SplKind.seq_pair { first: bb.spl_id.*, second: c_spl })! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    let cont_spl = self.func.try_add_spl(SplKind.leaf_block(cont_bb))! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    bb
+                        .spl_id
+                        .* = self.func.try_add_spl(SplKind.seq_pair { first: seq_spl, second: cont_spl })! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    bb.cur_bb.* = cont_bb;
+                    bb.insts.clear();
+                    bb.params.clear();
+                    bb.succs.clear();
+                    bb.preds = cont_preds;
+                    bb.edge_args.clear();
+                    bb.has_terminator.* = false;
+                }
+            }
+        }
+    }
+
+    fn try_lower_gamma_branch(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        bb: *IselBlockBuilder<A, alloc>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let exec_w = bb.exec_w.*;
+        let loop_depth = bb.loop_depth.*;
+        let is_cold = bb.is_cold.*;
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let cond_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let then_rid_opt = graph.packet_aux(pkt, 0usize).and_then(|r| FlowRegionId.new(r));
+        let else_rid_opt = graph.packet_aux(pkt, 1usize).and_then(|r| FlowRegionId.new(r));
+        let max_extra = self.max_region_out_of(out_slot);
+
+        -- Branchless `cmovcc` if-conversion when both arms are pure zero-node single-output selects!
+        var did_cmov = false;
+        if max_extra == 0usize {
+            if then_rid_opt is trid? do {
+                if else_rid_opt is erid? do {
+                    if graph.region_row(trid) is trow? do {
+                        if graph.region_row(erid) is erow? do {
+                            if
+                                trow.nodes.len_usize() == 0usize
+                                    and erow.nodes.len_usize() == 0usize
+                                    and trow.results.len_usize() == 1usize
+                                    and erow.results.len_usize() == 1usize
+                            {
+                                if graph.extra_word(trow.results.start_usize()) is tw? do {
+                                    if graph.extra_word(erow.results.start_usize()) is ew? do {
+                                        if FlowValId.new(tw) is tfv? do {
+                                            if FlowValId.new(ew) is efv? do {
+                                                let t_r = self.try_get_val_vreg(tfv, RegClass.gpr64)!;
+                                                let e_r = self.try_get_val_vreg(efv, RegClass.gpr64)!;
+                                                let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+                                                self.try_emit_cond_cmov(bb.insts, cond_v, dst, t_r, e_r)!;
+                                                did_cmov = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if not did_cmov {
+            let then_rid? = then_rid_opt else { return error X86CodegenErr.MalformedFlowGraph; }
+            let else_rid? = else_rid_opt else { return error X86CodegenErr.MalformedFlowGraph; }
+            let (t_entry, t_exit, t_spl) =
+                self.try_lower_region_to_mach(graph, then_rid, loop_depth, is_cold)!;
+            let (e_entry, e_exit, e_spl) =
+                self.try_lower_region_to_mach(graph, else_rid, loop_depth, is_cold)!;
+            let join_bb = self
+                .func
+                .try_add_block(.exec_weight = exec_w, .loop_depth = loop_depth, .is_cold = is_cold)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+
+            -- Terminate header `bb.cur_bb.*` via fused `cmp + jcc_cc` (or `test + jcc_z`), then `jmp t_entry`.
+            var br_flags = MachInstFlags.empty();
+            br_flags.is_terminator = true;
+            self.try_emit_cond_branch(bb.insts, cond_v, e_entry, false)!;
+            let jmp_id = self
+                .func
+                .try_push_inst(
+                    X86MachOp.jmp.code(),
+                    [MachOperand.branch_target(t_entry)].as_slice(),
+                    .flags = br_flags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            bb.insts.try_push(jmp_id)!;
+            bb.succs.try_push(e_entry)!;
+            bb.succs.try_push(t_entry)!;
+
+            -- Forward `pkt.val_in[1..]` as bb.edge_args for any `bb.params` on `e_entry` / `t_entry`.
+            let e_nparams = self.func.block_param_slice(e_entry).len();
+            for ai in 0usize..e_nparams {
+                if graph.packet_val_in(pkt, 1usize + ai) is av? do {
+                    bb.edge_args.try_push(self.try_get_val_vreg(av, RegClass.gpr64)!)!;
+                }
+            }
+            let t_nparams = self.func.block_param_slice(t_entry).len();
+            for ai in 0usize..t_nparams {
+                if graph.packet_val_in(pkt, 1usize + ai) is av? do {
+                    bb.edge_args.try_push(self.try_get_val_vreg(av, RegClass.gpr64)!)!;
+                }
+            }
+            self
+                .func
+                .try_set_block_contents(
+                    bb.cur_bb.*,
+                    bb.insts.as_slice(),
+                    bb.params.as_slice(),
+                    bb.succs.as_slice(),
+                    bb.preds.as_slice(),
+                    bb.edge_args.as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            try_add_block_pred(self.func, e_entry, bb.cur_bb.*)!;
+            try_add_block_pred(self.func, t_entry, bb.cur_bb.*)!;
+
+            -- Wire optional single or multi-output (`region_out`) SSA merge results into `join_bb`.
+            var join_params = Vec<VReg, .A = A, .allocator = alloc>.new();
+            var t_edge = Vec<VReg, .A = A, .allocator = alloc>.new();
+            var e_edge = Vec<VReg, .A = A, .allocator = alloc>.new();
+            if graph.region_row(then_rid) is trow? do {
+                if graph.region_row(else_rid) is erow? do {
+                    let avail_res = trow.results.len_usize().min(erow.results.len_usize());
+                    let want_res = (max_extra + 1usize).min(avail_res);
+                    for ri in 0usize..want_res {
+                        if graph.extra_word(trow.results.start_usize() + ri) is tw? do {
+                            if graph.extra_word(erow.results.start_usize() + ri) is ew? do {
+                                if FlowValId.new(tw) is tfv? do {
+                                    if FlowValId.new(ew) is efv? do {
+                                        let pv = if ri == 0usize {
+                                            self.try_get_node_vreg(out_slot, RegClass.gpr64)!
+                                        } else {
+                                            let ev = self.func.try_new_vreg(RegClass.gpr64)! {
+                                                _ => return error X86CodegenErr.MachIrFailure,
+                                            }
+                                            self.try_record_region_extra_out(out_slot, ri, ev)!;
+                                            ev
+                                        }
+                                        join_params.try_push(pv)!;
+                                        t_edge.try_push(self.try_get_val_vreg(tfv, RegClass.gpr64)!)!;
+                                        e_edge.try_push(self.try_get_val_vreg(efv, RegClass.gpr64)!)!;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            var join_preds = Vec<MachBlockId, .A = A, .allocator = alloc>.new();
+            if not block_has_terminator(self.func, t_exit) {
+                let tj = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.jmp.code(),
+                        [MachOperand.branch_target(join_bb)].as_slice(),
+                        .flags = br_flags,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                try_patch_block_tail(
+                    self.func,
+                    t_exit,
+                    [tj].as_slice(),
+                    [join_bb].as_slice(),
+                    t_edge.as_slice(),
+                )!;
+                join_preds.try_push(t_exit)!;
+            }
+            if not block_has_terminator(self.func, e_exit) {
+                let ej = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.jmp.code(),
+                        [MachOperand.branch_target(join_bb)].as_slice(),
+                        .flags = br_flags,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                try_patch_block_tail(
+                    self.func,
+                    e_exit,
+                    [ej].as_slice(),
+                    [join_bb].as_slice(),
+                    e_edge.as_slice(),
+                )!;
+                join_preds.try_push(e_exit)!;
+            }
+
+            let gamma_spl = self
+                .func
+                .try_add_spl(
+                    SplKind.gamma_branch {
+                        header: bb.cur_bb.*,
+                        then_node: t_spl,
+                        else_node: e_spl,
+                        merge: join_bb,
+                    },
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            bb
+                .spl_id
+                .* = self.func.try_add_spl(SplKind.seq_pair { first: bb.spl_id.*, second: gamma_spl })! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            bb.cur_bb.* = join_bb;
+            bb.insts.clear();
+            bb.params = join_params;
+            bb.succs.clear();
+            bb.preds = join_preds;
+            bb.edge_args.clear();
+            bb.has_terminator.* = false;
+        }
+    }
+
+    fn try_lower_gamma_switch(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        bb: *IselBlockBuilder<A, alloc>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let exec_w = bb.exec_w.*;
+        let loop_depth = bb.loop_depth.*;
+        let is_cold = bb.is_cold.*;
+
+        -- `#212` §1: `aux = [num_cases, default_rid_or_0, tag_0, arm_rid_0, ...]`.
+        -- Linear `cmp + je` chain for `<= 4`, sorted binary-search decision tree for `>= 5`.
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let scrut_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let scrut_r = self.try_get_val_vreg(scrut_v, RegClass.gpr64)!;
+        let num_cases = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+        let def_raw = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+        if pkt.aux.len_usize() < 2usize + 2usize * num_cases {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+
+        let join_bb = self
+            .func
+            .try_add_block(.exec_weight = exec_w, .loop_depth = loop_depth, .is_cold = is_cold)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        var br_flags = MachInstFlags.empty();
+        br_flags.is_terminator = true;
+        var jcc_flags = MachInstFlags.empty();
+        jcc_flags.is_terminator = true;
+        jcc_flags.uses_flags = true;
+        var cmp_flags = MachInstFlags.empty();
+        cmp_flags.is_macro_fusible = true;
+        cmp_flags.defs_flags = true;
+
+        -- Lower all case arms and optional default arm.
+        var tags = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(num_cases)!;
+        var arm_entries = Vec<MachBlockId, .A = A, .allocator = alloc>.try_with_capacity(num_cases)!;
+        var arm_exits = Vec<MachBlockId, .A = A, .allocator = alloc>.try_with_capacity(num_cases)!;
+        var arm_rids = Vec<FlowRegionId, .A = A, .allocator = alloc>.try_with_capacity(num_cases)!;
+        var min_res: usize = if num_cases > 0usize or def_raw != 0u32 { usize.MAX } else { 0usize }
+        for ci in 0usize..num_cases {
+            let tag_i = graph.packet_aux(pkt, 2usize + 2usize * ci).unwrap_or(0u32);
+            let arm_raw = graph.packet_aux(pkt, 3usize + 2usize * ci).unwrap_or(0u32);
+            let arm_rid? = FlowRegionId.new(arm_raw) else { return error X86CodegenErr.MalformedFlowGraph; }
+            let (a_entry, a_exit, _) = self.try_lower_region_to_mach(graph, arm_rid, loop_depth, is_cold)!;
+            tags.try_push(tag_i)!;
+            arm_entries.try_push(a_entry)!;
+            arm_exits.try_push(a_exit)!;
+            arm_rids.try_push(arm_rid)!;
+            let ar = graph.region_row(arm_rid).map(|r| r.results.len_usize()).unwrap_or(0usize);
+            if ar < min_res {
+                min_res = ar;
+            }
+        }
+
+        var def_entry = join_bb;
+        var def_exit_opt: ?MachBlockId = null;
+        var def_rid_opt: ?FlowRegionId = null;
+        if def_raw != 0u32 {
+            let drid? = FlowRegionId.new(def_raw) else { return error X86CodegenErr.MalformedFlowGraph; }
+            let (d_entry, d_exit, _) = self.try_lower_region_to_mach(graph, drid, loop_depth, is_cold)!;
+            def_entry = d_entry;
+            def_exit_opt = d_exit;
+            def_rid_opt = drid;
+            let dr = graph.region_row(drid).map(|r| r.results.len_usize()).unwrap_or(0usize);
+            if dr < min_res {
+                min_res = dr;
+            }
+        } else {
+            -- `#212` §1: `default_rid == 0` traps with `ud2`.
+            let trap_bb = self
+                .func
+                .try_add_block(.exec_weight = 1u32, .loop_depth = loop_depth, .is_cold = true)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            var tflags = MachInstFlags.empty();
+            tflags.is_terminator = true;
+            tflags.is_cold = true;
+            tflags.has_side_effect = true;
+            let ud = self
+                .func
+                .try_push_inst(X86MachOp.ud2.code(), Slice<MachOperand>.empty(), .flags = tflags)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            self
+                .func
+                .try_set_block_contents(
+                    trap_bb,
+                    [ud].as_slice(),
+                    Slice<VReg>.empty(),
+                    Slice<MachBlockId>.empty(),
+                    Slice<MachBlockId>.empty(),
+                    Slice<VReg>.empty(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            def_entry = trap_bb;
+        }
+
+        let sw_max_extra = self.max_region_out_of(out_slot);
+        let sw_want_res = if min_res == usize.MAX { 0usize } else { (sw_max_extra + 1usize).min(min_res) }
+        var join_params = Vec<VReg, .A = A, .allocator = alloc>.new();
+        for ri in 0usize..sw_want_res {
+            let pv = if ri == 0usize {
+                self.try_get_node_vreg(out_slot, RegClass.gpr64)!
+            } else {
+                let ev = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                self.try_record_region_extra_out(out_slot, ri, ev)!;
+                ev
+            }
+            join_params.try_push(pv)!;
+        }
+        var join_preds = Vec<MachBlockId, .A = A, .allocator = alloc>.new();
+        for ci in 0usize..num_cases {
+            let a_exit = arm_exits.get(ci).unwrap();
+            if not block_has_terminator(self.func, a_exit) {
+                var a_edge = Vec<VReg, .A = A, .allocator = alloc>.new();
+                if sw_want_res > 0usize {
+                    let arid = arm_rids.get(ci).unwrap();
+                    if graph.region_row(arid) is arow? do {
+                        for ri in 0usize..sw_want_res {
+                            if graph.extra_word(arow.results.start_usize() + ri) is aw? do {
+                                if FlowValId.new(aw) is afv? do {
+                                    a_edge.try_push(self.try_get_val_vreg(afv, RegClass.gpr64)!)!;
+                                }
+                            }
+                        }
+                    }
+                }
+                let aj = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.jmp.code(),
+                        [MachOperand.branch_target(join_bb)].as_slice(),
+                        .flags = br_flags,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                try_patch_block_tail(
+                    self.func,
+                    a_exit,
+                    [aj].as_slice(),
+                    [join_bb].as_slice(),
+                    a_edge.as_slice(),
+                )!;
+                join_preds.try_push(a_exit)!;
+            }
+        }
+        if def_exit_opt is dexit? do {
+            if not block_has_terminator(self.func, dexit) {
+                var d_edge = Vec<VReg, .A = A, .allocator = alloc>.new();
+                if sw_want_res > 0usize {
+                    if def_rid_opt is drid? do {
+                        if graph.region_row(drid) is drow? do {
+                            for ri in 0usize..sw_want_res {
+                                if graph.extra_word(drow.results.start_usize() + ri) is dw? do {
+                                    if FlowValId.new(dw) is dfv? do {
+                                        d_edge.try_push(self.try_get_val_vreg(dfv, RegClass.gpr64)!)!;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let dj = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.jmp.code(),
+                        [MachOperand.branch_target(join_bb)].as_slice(),
+                        .flags = br_flags,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                try_patch_block_tail(
+                    self.func,
+                    dexit,
+                    [dj].as_slice(),
+                    [join_bb].as_slice(),
+                    d_edge.as_slice(),
+                )!;
+                join_preds.try_push(dexit)!;
+            }
+        }
+
+        -- Dispatch: linear `<= 4`, sorted binary search `>= 5`.
+        if num_cases == 0usize {
+            let jdef = self
+                .func
+                .try_push_inst(
+                    X86MachOp.jmp.code(),
+                    [MachOperand.branch_target(def_entry)].as_slice(),
+                    .flags = br_flags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            bb.insts.try_push(jdef)!;
+            bb.succs.try_push(def_entry)!;
+            self
+                .func
+                .try_set_block_contents(
+                    bb.cur_bb.*,
+                    bb.insts.as_slice(),
+                    bb.params.as_slice(),
+                    bb.succs.as_slice(),
+                    bb.preds.as_slice(),
+                    bb.edge_args.as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            try_add_block_pred(self.func, def_entry, bb.cur_bb.*)!;
+        } else if num_cases <= 4usize {
+            var next_target = def_entry;
+            var ci = num_cases;
+            while ci > 0usize {
+                ci -= 1usize;
+                let tag_i = tags.get(ci).unwrap();
+                let arm_bb = arm_entries.get(ci).unwrap();
+                if ci == 0usize {
+                    if tag_i <= 0x7FFF_FFFFu32 {
+                        let cid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.cmp_ri32.code(),
+                                [
+                                    MachOperand.use_reg(scrut_r, RegClass.gpr64),
+                                    MachOperand.imm_i32(tag_i.as(i32)),
+                                ]
+                                    .as_slice(),
+                                .flags = cmp_flags,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        bb.insts.try_push(cid)!;
+                    } else {
+                        let tv = self.try_emit_load_imm64(bb.insts, tag_i.as(u64))!;
+                        let cid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.cmp_rr64.code(),
+                                [
+                                    MachOperand.use_reg(scrut_r, RegClass.gpr64),
+                                    MachOperand.use_reg(tv, RegClass.gpr64),
+                                ]
+                                    .as_slice(),
+                                .flags = cmp_flags,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        bb.insts.try_push(cid)!;
+                    }
+                    let je = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.jcc_cc.code(),
+                            [
+                                MachOperand.branch_target(arm_bb),
+                                MachOperand.imm_i32(CondCode.e.raw_u8().as(i32)),
+                            ]
+                                .as_slice(),
+                            .flags = jcc_flags,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    let jn = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.jmp.code(),
+                            [MachOperand.branch_target(next_target)].as_slice(),
+                            .flags = br_flags,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    bb.insts.try_push(je)!;
+                    bb.insts.try_push(jn)!;
+                    bb.succs.try_push(arm_bb)!;
+                    bb.succs.try_push(next_target)!;
+                    self
+                        .func
+                        .try_set_block_contents(
+                            bb.cur_bb.*,
+                            bb.insts.as_slice(),
+                            bb.params.as_slice(),
+                            bb.succs.as_slice(),
+                            bb.preds.as_slice(),
+                            bb.edge_args.as_slice(),
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    try_add_block_pred(self.func, arm_bb, bb.cur_bb.*)!;
+                    try_add_block_pred(self.func, next_target, bb.cur_bb.*)!;
+                } else {
+                    let cbb = self
+                        .func
+                        .try_add_block(
+                            .exec_weight = exec_w,
+                            .loop_depth = loop_depth,
+                            .is_cold = is_cold,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    var cinsts = Vec<MachInstId, .A = A, .allocator = alloc>.new();
+                    if tag_i <= 0x7FFF_FFFFu32 {
+                        let cid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.cmp_ri32.code(),
+                                [
+                                    MachOperand.use_reg(scrut_r, RegClass.gpr64),
+                                    MachOperand.imm_i32(tag_i.as(i32)),
+                                ]
+                                    .as_slice(),
+                                .flags = cmp_flags,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        cinsts.try_push(cid)!;
+                    } else {
+                        let tv = self.try_emit_load_imm64(cinsts.ref, tag_i.as(u64))!;
+                        let cid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.cmp_rr64.code(),
+                                [
+                                    MachOperand.use_reg(scrut_r, RegClass.gpr64),
+                                    MachOperand.use_reg(tv, RegClass.gpr64),
+                                ]
+                                    .as_slice(),
+                                .flags = cmp_flags,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        cinsts.try_push(cid)!;
+                    }
+                    let je = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.jcc_cc.code(),
+                            [
+                                MachOperand.branch_target(arm_bb),
+                                MachOperand.imm_i32(CondCode.e.raw_u8().as(i32)),
+                            ]
+                                .as_slice(),
+                            .flags = jcc_flags,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    let jn = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.jmp.code(),
+                            [MachOperand.branch_target(next_target)].as_slice(),
+                            .flags = br_flags,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    cinsts.try_push(je)!;
+                    cinsts.try_push(jn)!;
+                    self
+                        .func
+                        .try_set_block_contents(
+                            cbb,
+                            cinsts.as_slice(),
+                            Slice<VReg>.empty(),
+                            [arm_bb, next_target].as_slice(),
+                            Slice<MachBlockId>.empty(),
+                            Slice<VReg>.empty(),
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    try_add_block_pred(self.func, arm_bb, cbb)!;
+                    try_add_block_pred(self.func, next_target, cbb)!;
+                    next_target = cbb;
+                }
+            }
+        } else {
+            -- Insertion-sort `(tags, arm_entries)` ascending by unsigned `tag` and emit BST.
+            for si in 1usize..num_cases {
+                var j = si;
+                while j > 0usize and tags.get(j - 1usize).unwrap() > tags.get(j).unwrap() {
+                    let tt = tags.get(j - 1usize).unwrap();
+                    tags.set(j - 1usize, tags.get(j).unwrap());
+                    tags.set(j, tt);
+                    let tb = arm_entries.get(j - 1usize).unwrap();
+                    arm_entries.set(j - 1usize, arm_entries.get(j).unwrap());
+                    arm_entries.set(j, tb);
+                    j -= 1usize;
+                }
+            }
+            let bst_root =
+                self
+                    .try_emit_switch_bst(
+                        scrut_r,
+                        tags.as_slice(),
+                        arm_entries.as_slice(),
+                        0usize,
+                        num_cases,
+                        def_entry,
+                        exec_w,
+                        loop_depth,
+                        is_cold,
+                    )!;
+            let jbst = self
+                .func
+                .try_push_inst(
+                    X86MachOp.jmp.code(),
+                    [MachOperand.branch_target(bst_root)].as_slice(),
+                    .flags = br_flags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            bb.insts.try_push(jbst)!;
+            bb.succs.try_push(bst_root)!;
+            self
+                .func
+                .try_set_block_contents(
+                    bb.cur_bb.*,
+                    bb.insts.as_slice(),
+                    bb.params.as_slice(),
+                    bb.succs.as_slice(),
+                    bb.preds.as_slice(),
+                    bb.edge_args.as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            try_add_block_pred(self.func, bst_root, bb.cur_bb.*)!;
+        }
+
+        let sw_spl = self.func.try_add_spl(SplKind.leaf_block(join_bb))! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        bb.spl_id.* = self.func.try_add_spl(SplKind.seq_pair { first: bb.spl_id.*, second: sw_spl })! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        bb.cur_bb.* = join_bb;
+        bb.insts.clear();
+        bb.params = join_params;
+        bb.succs.clear();
+        bb.preds = join_preds;
+        bb.edge_args.clear();
+        bb.has_terminator.* = false;
+    }
+
+    fn try_lower_theta_loop(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        bb: *IselBlockBuilder<A, alloc>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let exec_w = bb.exec_w.*;
+        let loop_depth = bb.loop_depth.*;
+        let is_cold = bb.is_cold.*;
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let body_raw? = graph.packet_aux(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let body_rid? = FlowRegionId.new(body_raw) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let body_row? = graph.region_row(body_rid) else { return error X86CodegenErr.MalformedFlowGraph; }
+
+        let (b_entry, b_exit, b_spl) =
+            self.try_lower_region_to_mach(graph, body_rid, loop_depth + 1u16, is_cold)!;
+        let exit_bb = self
+            .func
+            .try_add_block(.exec_weight = exec_w, .loop_depth = loop_depth, .is_cold = is_cold)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+
+        -- Preheader `bb.cur_bb.*` -> `b_entry` with initial loop-carried bb.edge_args.
+        var br_flags = MachInstFlags.empty();
+        br_flags.is_terminator = true;
+        let enter_j = self
+            .func
+            .try_push_inst(
+                X86MachOp.jmp.code(),
+                [MachOperand.branch_target(b_entry)].as_slice(),
+                .flags = br_flags,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        bb.insts.try_push(enter_j)!;
+        bb.succs.try_push(b_entry)!;
+        let n_loop_params = self.func.block_param_slice(b_entry).len();
+        for ai in 0usize..n_loop_params {
+            if graph.packet_val_in(pkt, ai) is init_fv? do {
+                bb.edge_args.try_push(self.try_get_val_vreg(init_fv, RegClass.gpr64)!)!;
+            }
+        }
+        self
+            .func
+            .try_set_block_contents(
+                bb.cur_bb.*,
+                bb.insts.as_slice(),
+                bb.params.as_slice(),
+                bb.succs.as_slice(),
+                bb.preds.as_slice(),
+                bb.edge_args.as_slice(),
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        try_add_block_pred(self.func, b_entry, bb.cur_bb.*)!;
+
+        -- Wire single or multi-output (`region_out`) loop outputs (`body_row.results[1 + ci]`) into `exit_bb`.
+        var exit_params = Vec<VReg, .A = A, .allocator = alloc>.new();
+        var exit_preds = Vec<MachBlockId, .A = A, .allocator = alloc>.new();
+        var exit_edge_vals = Vec<VReg, .A = A, .allocator = alloc>.new();
+        let res_base = body_row.results.start_usize();
+        let res_len = body_row.results.len_usize();
+        let avail_exit = if res_len > 1usize { res_len - 1usize } else { 0usize }
+        let th_want = (self.max_region_out_of(out_slot) + 1usize).min(avail_exit);
+        for ri in 0usize..th_want {
+            if graph.extra_word(res_base + 1usize + ri) is out_raw? do {
+                if FlowValId.new(out_raw) is out_fv? do {
+                    let pv = if ri == 0usize {
+                        self.try_get_node_vreg(out_slot, RegClass.gpr64)!
+                    } else {
+                        let ev = self.func.try_new_vreg(RegClass.gpr64)! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        self.try_record_region_extra_out(out_slot, ri, ev)!;
+                        ev
+                    }
+                    exit_params.try_push(pv)!;
+                    exit_edge_vals.try_push(self.try_get_val_vreg(out_fv, RegClass.gpr64)!)!;
+                }
+            }
+        }
+
+        -- Backedge in `b_exit` ONLY when `b_exit` is not already terminated (`early_exit`/`trap`).
+        if not block_has_terminator(self.func, b_exit) {
+            try_add_block_pred(self.func, b_entry, b_exit)!;
+            exit_preds.try_push(b_exit)!;
+            var back_insts = Vec<MachInstId, .A = A, .allocator = alloc>.new();
+            var emitted_back_br = false;
+            if res_len > 0usize {
+                if graph.extra_word(res_base) is pred_raw? do {
+                    if FlowValId.new(pred_raw) is pred_fv? do {
+                        self.try_emit_cond_branch(back_insts.ref, pred_fv, b_entry, true)!;
+                        emitted_back_br = true;
+                    }
+                }
+            }
+            if not emitted_back_br {
+                var jnz_flags = MachInstFlags.empty();
+                jnz_flags.is_terminator = true;
+                jnz_flags.uses_flags = true;
+                let jnz_id = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.jcc_nz.code(),
+                        [MachOperand.branch_target(b_entry)].as_slice(),
+                        .flags = jnz_flags,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                back_insts.try_push(jnz_id)!;
+            }
+            let exit_j = self
+                .func
+                .try_push_inst(
+                    X86MachOp.jmp.code(),
+                    [MachOperand.branch_target(exit_bb)].as_slice(),
+                    .flags = br_flags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            back_insts.try_push(exit_j)!;
+
+            var back_edge_args = Vec<VReg, .A = A, .allocator = alloc>.new();
+            for ai in 0usize..n_loop_params {
+                if 1usize + ai < res_len {
+                    if graph.extra_word(res_base + 1usize + ai) is next_raw? do {
+                        if FlowValId.new(next_raw) is next_fv? do {
+                            back_edge_args.try_push(self.try_get_val_vreg(next_fv, RegClass.gpr64)!)!;
+                        }
+                    }
+                }
+            }
+            for ei in 0usize..exit_edge_vals.len() {
+                back_edge_args.try_push(exit_edge_vals.get(ei).unwrap())!;
+            }
+            try_patch_block_tail(
+                self.func,
+                b_exit,
+                back_insts.as_slice(),
+                [b_entry, exit_bb].as_slice(),
+                back_edge_args.as_slice(),
+            )!;
+        }
+
+        let theta_spl = self
+            .func
+            .try_add_spl(
+                SplKind.theta_loop { header: b_entry, body: b_spl, exit: exit_bb, trip_hint: 16u32 },
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        bb.spl_id.* = self.func.try_add_spl(SplKind.seq_pair { first: bb.spl_id.*, second: theta_spl })! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        bb.cur_bb.* = exit_bb;
+        bb.insts.clear();
+        bb.params = exit_params;
+        bb.succs.clear();
+        bb.preds = exit_preds;
+        bb.edge_args.clear();
+        bb.has_terminator.* = false;
+    }
+
+    fn try_lower_early_exit(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        bb: *IselBlockBuilder<A, alloc>,
+        nid: FlowNodeId,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        if graph.decode_packet(nid) is pkt? do {
+            if graph.packet_val_in(pkt, 0usize) is rv? do {
+                let r_v = self.try_get_val_vreg(rv, RegClass.gpr64)!;
+                let r_copy = self.try_copy_gpr(bb.insts, r_v)!;
+                var ret_flags = MachInstFlags.empty();
+                ret_flags.is_terminator = true;
+                let ops = [MachOperand.fixed_use_reg(r_copy, RegClass.gpr64, PReg.gp(0u8).unwrap())];
+                let id = self
+                    .func
+                    .try_push_inst(X86MachOp.ret.code(), ops.as_slice(), .flags = ret_flags)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                bb.insts.try_push(id)!;
+                bb.has_terminator.* = true;
+            }
+        }
+        if not bb.has_terminator.* {
+            var ret_flags = MachInstFlags.empty();
+            ret_flags.is_terminator = true;
+            let empty_ops = Slice<MachOperand>.empty();
+            let id = self.func.try_push_inst(X86MachOp.ret.code(), empty_ops, .flags = ret_flags)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            bb.insts.try_push(id)!;
+            bb.has_terminator.* = true;
+        }
+    }
+
+    fn try_lower_runtime_trap(*self, bb: *IselBlockBuilder<A, alloc>) -> ![AllocErr, X86CodegenErr] void {
+        var flags = MachInstFlags.empty();
+        flags.is_terminator = true;
+        flags.is_cold = true;
+        flags.has_side_effect = true;
+        let id = self
+            .func
+            .try_push_inst(X86MachOp.ud2.code(), Slice<MachOperand>.empty(), .flags = flags)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        bb.insts.try_push(id)!;
+        bb.has_terminator.* = true;
+    }
+}

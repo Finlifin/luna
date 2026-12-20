@@ -1,0 +1,156 @@
+{-
+    `luna_target_x86_64.isel_preanalyze` — O(N) Track-2 ISel pre-analysis pass
+    over `luna_flow_ir.FlowGraph`.
+
+    Computes:
+    1. Per-node total uses vs branch/cmov-predicate uses so `scalar_cmp`/`bit_eq`
+       consumed solely by `gamma_branch`, `cmov_select`, or `theta_loop` elides
+       dead `setcc`.
+    2. Single-use `bit_shl(x, 32)` nodes consumed solely by `bit_sar`/`bit_shr(_, 32..63)`
+       so ISel fuses them directly into `movsxd_rr`/`mov_rr32` without `shl_ri8`.
+    3. `node_max_region_out[owner_slot]` so multi-output `gamma`/`theta` nodes emit
+       exact `join_bb`/`exit_bb` block parameters for every `region_out` projection.
+-}
+use isel_state.IselState;
+use luna_flow_ir.{FlowGraph, FlowIntBinOp, FlowNodeId, FlowPacket, FlowRegionId, FlowValId}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+fn flow_const_u64(graph: *FlowGraph<.A = FA, .allocator = fa>, fv: FlowValId) -> ?u64
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    return null while fv.is_region_arg();
+    let nid? = FlowNodeId.from_index(fv.slot_index()) else { return null; }
+    let hot? = graph.hot_row(nid) else { return null; }
+    return null while hot.flags.is_dead or hot.op != .const_int;
+    hot.data
+}
+
+impl:preanalyze IselState<A, alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn record_shl32_fusible_use(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        pkt: FlowPacket,
+        n_nodes: usize,
+    )
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let sh_lhs? = graph.packet_val_in(pkt, 0usize) else { return; }
+        let sh_rhs? = graph.packet_val_in(pkt, 1usize) else { return; }
+        let sh_amt? = flow_const_u64(graph, sh_rhs) else { return; }
+        return while sh_amt < 32u64 or sh_amt >= 64u64 or sh_lhs.is_region_arg();
+        let ls = sh_lhs.slot_index();
+        return while ls >= n_nodes;
+        let lnid? = FlowNodeId.from_index(ls) else { return; }
+        let lhot? = graph.hot_row(lnid) else { return; }
+        return while lhot.flags.is_dead or not lhot.flags.no_trap or lhot.op != .int_binary;
+        let lpkt? = graph.decode_packet(lnid) else { return; }
+        let lbin_op? = graph.packet_aux(lpkt, 0usize).and_then(|c| FlowIntBinOp.from_code(c)) else {
+            return;
+        }
+        return while lbin_op != .bit_shl;
+        let lrhs? = graph.packet_val_in(lpkt, 1usize) else { return; }
+        return while flow_const_u64(graph, lrhs) != 32u64;
+        self
+            .node_shl32_fusible_use_count
+            .set(ls, self.node_shl32_fusible_use_count.get(ls).unwrap() + 1u32);
+    }
+
+    fn try_preanalyze_isel_flow(*self, graph: *FlowGraph<.A = FA, .allocator = fa>) -> !AllocErr void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let n_nodes = graph.node_count();
+        self.node_use_count.try_reserve(n_nodes)!;
+        self.node_branch_use_count.try_reserve(n_nodes)!;
+        self.node_shl32_fusible_use_count.try_reserve(n_nodes)!;
+        self.node_max_region_out.try_reserve(n_nodes)!;
+        for _ in 0usize..n_nodes {
+            self.node_use_count.try_push(0u32)!;
+            self.node_branch_use_count.try_push(0u32)!;
+            self.node_shl32_fusible_use_count.try_push(0u32)!;
+            self.node_max_region_out.try_push(0u32)!;
+        }
+
+        for ni in 0usize..n_nodes {
+            let nid? = FlowNodeId.from_index(ni) else { continue; }
+            let hot? = graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead;
+            let pkt? = graph.decode_packet(nid) else { continue; }
+
+            let is_gamma_br = hot.op == .gamma_branch;
+            let bin_op = if hot.op == .int_binary {
+                graph.packet_aux(pkt, 0usize).and_then(|c| FlowIntBinOp.from_code(c))
+            } else {
+                null
+            }
+            let is_cmov_sel = bin_op == FlowIntBinOp.cmov_select;
+            if bin_op == FlowIntBinOp.bit_shr or bin_op == FlowIntBinOp.bit_sar {
+                self.record_shl32_fusible_use(graph, pkt, n_nodes);
+            }
+            if hot.op == .region_out {
+                if graph.packet_val_in(pkt, 0usize) is owner_v? do {
+                    if not owner_v.is_region_arg() {
+                        let os = owner_v.slot_index();
+                        let oi = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                        if os < n_nodes and oi > self.node_max_region_out.get(os).unwrap() {
+                            self.node_max_region_out.set(os, oi);
+                        }
+                    }
+                }
+            }
+            for vi in 0usize..pkt.val_in.len_usize() {
+                if graph.packet_val_in(pkt, vi) is fv? do {
+                    if not fv.is_region_arg() {
+                        let s = fv.slot_index();
+                        if s < n_nodes {
+                            self.node_use_count.set(s, self.node_use_count.get(s).unwrap() + 1u32);
+                            if (is_gamma_br or is_cmov_sel) and vi == 0usize {
+                                self
+                                    .node_branch_use_count
+                                    .set(s, self.node_branch_use_count.get(s).unwrap() + 1u32);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for ri in 0usize..graph.region_count() {
+            let rid? = FlowRegionId.from_index(ri) else { continue; }
+            let rrow? = graph.region_row(rid) else { continue; }
+            let rbase = rrow.results.start_usize();
+            let rlen = rrow.results.len_usize();
+            for k in 0usize..rlen {
+                if graph.extra_word(rbase + k) is raw_v? do {
+                    if FlowValId.new(raw_v) is fv? do {
+                        if not fv.is_region_arg() {
+                            let s = fv.slot_index();
+                            if s < n_nodes {
+                                self.node_use_count.set(s, self.node_use_count.get(s).unwrap() + 1u32);
+                                if rrow.kind == .theta and k == 0usize {
+                                    self
+                                        .node_branch_use_count
+                                        .set(s, self.node_branch_use_count.get(s).unwrap() + 1u32);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

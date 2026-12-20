@@ -1,0 +1,976 @@
+{-
+    `luna_target_x86_64.isel_mem` — Track-2 ISel memory loads/stores, pointer
+    and SIB addressing-mode folding, stack/OSDC slots, symbol addresses,
+    `const_str`, `field_get`/`enum_tag_get`, `err_wrap`, and aggregate builders.
+
+    Invariants:
+    - `ptr_field` and `ptr_elem` record addressing-mode metadata for downstream
+      `mem_load`/`mem_store` folding while still defining their SSA pointer vreg.
+    - Multi-word loads/stores (`width > 8B`) lower via `try_emit_multiword_copy`
+      in 8/4/2/1-byte steps preserving the `mem_chain` token.
+-}
+use errors.X86CodegenErr;
+use isel.X86MachOp;
+use isel_state.IselState;
+use luna_flow_ir.{FlowGraph, FlowNodeHotRow, FlowNodeId}
+use luna_mach_ir.{
+    MachInstFlags,
+    MachInstId,
+    MachOperand,
+    MachSymId,
+    RegClass,
+    SpillSlotDesc,
+    SpillSlotKind,
+    VReg,
+}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+impl:mem IselState<A, alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    {- Emit unrolled 8/4/2/1-byte memory copy `[dst_ptr + dst_disp .. +n] = [src_ptr + src_disp .. +n]`. -}
+    fn try_emit_multiword_copy(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        dst_ptr: VReg,
+        dst_disp: i32,
+        src_ptr: VReg,
+        src_disp: i32,
+        byte_len: u32,
+        mem_chain: u16,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        var off: u32 = 0u32;
+        while off < byte_len {
+            let rem = byte_len - off;
+            let (step, ld_op, st_op) = when {
+                rem >= 8u32 => (8u32, X86MachOp.mov_rm64, X86MachOp.mov_mr64),
+                rem >= 4u32 => (4u32, X86MachOp.mov_rm32, X86MachOp.mov_mr32),
+                rem >= 2u32 => (2u32, X86MachOp.movzx_r64_m16, X86MachOp.mov_mr16),
+                else => (1u32, X86MachOp.movzx_r64_m8, X86MachOp.mov_mr8),
+            }
+            let tmp = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            var rf = MachInstFlags.empty();
+            rf.has_mem_read = true;
+            let lid = self
+                .func
+                .try_push_inst(
+                    ld_op.code(),
+                    [
+                        MachOperand.def_reg(tmp, RegClass.gpr64),
+                        MachOperand.use_reg(src_ptr, RegClass.gpr64),
+                        MachOperand.imm_i32(src_disp + off.as(i32)),
+                    ]
+                        .as_slice(),
+                    .flags = rf,
+                    .mem_chain = mem_chain,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            var wf = MachInstFlags.empty();
+            wf.has_mem_write = true;
+            let sid = self
+                .func
+                .try_push_inst(
+                    st_op.code(),
+                    [
+                        MachOperand.use_reg(dst_ptr, RegClass.gpr64),
+                        MachOperand.use_reg(tmp, RegClass.gpr64),
+                        MachOperand.imm_i32(dst_disp + off.as(i32)),
+                    ]
+                        .as_slice(),
+                    .flags = wf,
+                    .mem_chain = mem_chain,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(lid)!;
+            insts.try_push(sid)!;
+            off += step;
+        }
+    }
+
+    fn try_lower_const_str(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        hot: FlowNodeHotRow,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        -- `#212` §3: packet `aux = [ro_sym_imp_idx, byte_len_u32]` -> 16B `{ptr, len}` stack slot;
+        -- legacy inline `hot.data = ro_sym` preserves direct `lea_rip_sym` pointer compatibility.
+        let v = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        if hot.flags.is_packet {
+            let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+            let sym_raw = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+            let byte_len = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+            let sym_id = MachSymId.new(sym_raw).unwrap_or(MachSymId.new(0u32).unwrap());
+            let slot_id = self
+                .func
+                .try_add_spill_slot(
+                    SpillSlotDesc { size_bytes: 16u32, align_bytes: 8u32, kind: SpillSlotKind.local_var },
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let id_lea = self
+                .func
+                .try_push_inst(
+                    X86MachOp.lea_disp.code(),
+                    [MachOperand.def_reg(v, RegClass.gpr64), MachOperand.slot_ref(slot_id, RegClass.gpr64)]
+                        .as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let ptr_v = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            var rflags = MachInstFlags.empty();
+            rflags.is_remat = true;
+            let id_ptr = self
+                .func
+                .try_push_inst(
+                    X86MachOp.lea_rip_sym.code(),
+                    [
+                        MachOperand.def_reg(ptr_v, RegClass.gpr64),
+                        MachOperand.symbol_ref(sym_id),
+                        MachOperand.imm_i32(0i32),
+                    ]
+                        .as_slice(),
+                    .flags = rflags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let len_v = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let id_len = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_ri32.code(),
+                    [
+                        MachOperand.def_reg(len_v, RegClass.gpr64),
+                        MachOperand.imm_i32(byte_len'bitvec.as(i32)),
+                    ]
+                        .as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            var sf = MachInstFlags.empty();
+            sf.has_mem_write = true;
+            let id_s0 = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_mr64.code(),
+                    [
+                        MachOperand.use_reg(v, RegClass.gpr64),
+                        MachOperand.use_reg(ptr_v, RegClass.gpr64),
+                        MachOperand.imm_i32(0i32),
+                    ]
+                        .as_slice(),
+                    .flags = sf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let id_s1 = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_mr64.code(),
+                    [
+                        MachOperand.use_reg(v, RegClass.gpr64),
+                        MachOperand.use_reg(len_v, RegClass.gpr64),
+                        MachOperand.imm_i32(8i32),
+                    ]
+                        .as_slice(),
+                    .flags = sf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id_lea)!;
+            insts.try_push(id_ptr)!;
+            insts.try_push(id_len)!;
+            insts.try_push(id_s0)!;
+            insts.try_push(id_s1)!;
+        } else {
+            let sym_raw = hot.data'bitvec[0..32].as(u32);
+            let sym_id = MachSymId.new(sym_raw).unwrap_or(MachSymId.new(0u32).unwrap());
+            var flags = MachInstFlags.empty();
+            flags.is_remat = true;
+            let id = self
+                .func
+                .try_push_inst(
+                    X86MachOp.lea_rip_sym.code(),
+                    [
+                        MachOperand.def_reg(v, RegClass.gpr64),
+                        MachOperand.symbol_ref(sym_id),
+                        MachOperand.imm_i32(0i32),
+                    ]
+                        .as_slice(),
+                    .flags = flags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+        }
+    }
+
+    fn try_lower_sym_addr(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        hot: FlowNodeHotRow,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        -- RIP-relative symbol address (`lea dst, [rip + sym + addend]` -> `R_X86_64_PC32`).
+        let v = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        let sym_raw = if hot.flags.is_packet {
+            graph.decode_packet(nid).and_then(|p| graph.packet_aux(p, 0usize)).unwrap_or(0u32)
+        } else {
+            hot.data'bitvec[0..32].as(u32)
+        }
+        let addend = if hot.flags.is_packet {
+            graph
+                .decode_packet(nid)
+                .and_then(|p| graph.packet_aux(p, 1usize))
+                .unwrap_or(0u32)'bitvec
+                .as(i32)
+        } else {
+            0i32
+        }
+        let sym_id = MachSymId.new(sym_raw).unwrap_or(MachSymId.new(0u32).unwrap());
+        var flags = MachInstFlags.empty();
+        flags.is_remat = true;
+        let ops =
+            [
+                MachOperand.def_reg(v, RegClass.gpr64),
+                MachOperand.symbol_ref(sym_id),
+                MachOperand.imm_i32(addend),
+            ];
+        let id = self.func.try_push_inst(X86MachOp.lea_rip_sym.code(), ops.as_slice(), .flags = flags)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+    }
+
+    fn try_lower_stack_slot(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        hot: FlowNodeHotRow,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let sz = if hot.data == 0u64 { 8u32 } else { hot.data.as(u32) }
+        let slot_id = self
+            .func
+            .try_add_spill_slot(
+                SpillSlotDesc { size_bytes: sz, align_bytes: 8u32, kind: SpillSlotKind.local_var },
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let v = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        let ops = [MachOperand.def_reg(v, RegClass.gpr64), MachOperand.slot_ref(slot_id, RegClass.gpr64)];
+        let id = self.func.try_push_inst(X86MachOp.lea_disp.code(), ops.as_slice())! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+    }
+
+    fn try_lower_osdc_drop(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        -- Proposal 0004: 32B OSDCU DropNode stack slot (zero ELF TLS!).
+        let slot_id = self
+            .func
+            .try_add_spill_slot(
+                SpillSlotDesc { size_bytes: 32u32, align_bytes: 8u32, kind: SpillSlotKind.osdc_drop_node },
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let v = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        var flags = MachInstFlags.empty();
+        flags.has_side_effect = true;
+        let ops = [MachOperand.def_reg(v, RegClass.gpr64), MachOperand.slot_ref(slot_id, RegClass.gpr64)];
+        let id = self
+            .func
+            .try_push_inst(X86MachOp.osdc_drop_anchor.code(), ops.as_slice(), .flags = flags)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+    }
+
+    fn try_lower_ptr_field(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        -- Record (base, disp) for addressing-mode folding into subsequent `mem_load`/`mem_store`!
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let base_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
+        let base_r = self.try_get_val_vreg(base_v, RegClass.gpr64)!;
+        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        self.node_ptr_field_base.set(out_slot, base_r);
+        self.node_ptr_field_disp.set(out_slot, disp);
+        let ops =
+            [
+                MachOperand.def_reg(dst, RegClass.gpr64),
+                MachOperand.use_reg(base_r, RegClass.gpr64),
+                MachOperand.imm_i32(disp),
+            ];
+        let id = self.func.try_push_inst(X86MachOp.lea_disp.code(), ops.as_slice())! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+    }
+
+    fn try_lower_ptr_elem(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        -- Indexed element addressing: `lea dst, [base + index * scale + disp]` (scales 1/2/4/8).
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let base_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let idx_v? = graph.packet_val_in(pkt, 1usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let elem_sz = graph.packet_aux(pkt, 0usize).unwrap_or(8u32);
+        let disp = graph.packet_aux(pkt, 1usize).unwrap_or(0u32)'bitvec.as(i32);
+        let base_r = self.try_get_val_vreg(base_v, RegClass.gpr64)!;
+        let idx_r = self.try_get_val_vreg(idx_v, RegClass.gpr64)!;
+        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        if elem_sz == 1u32 or elem_sz == 2u32 or elem_sz == 4u32 or elem_sz == 8u32 {
+            -- Record SIB components so subsequent `mem_load`/`mem_store` folds into `[base + idx*scale + disp]`!
+            self.node_sib_base.set(out_slot, base_r);
+            self.node_sib_idx.set(out_slot, idx_r);
+            self.node_sib_scale.set(out_slot, elem_sz.as(u8));
+            self.node_sib_disp.set(out_slot, disp);
+            let ops =
+                [
+                    MachOperand.def_reg(dst, RegClass.gpr64),
+                    MachOperand.use_reg(base_r, RegClass.gpr64),
+                    MachOperand.use_reg(idx_r, RegClass.gpr64),
+                    MachOperand.imm_i32(elem_sz.as(i32)),
+                    MachOperand.imm_i32(disp),
+                ];
+            let id = self.func.try_push_inst(X86MachOp.lea_sib.code(), ops.as_slice())! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+        } else {
+            let scaled = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let mul_ops =
+                [
+                    MachOperand.def_reg(scaled, RegClass.gpr64),
+                    MachOperand.use_reg(idx_r, RegClass.gpr64),
+                    MachOperand.imm_i32(elem_sz.as(i32)),
+                ];
+            let id0 = self.func.try_push_inst(X86MachOp.imul_rri32.code(), mul_ops.as_slice())! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id0)!;
+            let lea_ops =
+                [
+                    MachOperand.def_reg(dst, RegClass.gpr64),
+                    MachOperand.use_reg(base_r, RegClass.gpr64),
+                    MachOperand.use_reg(scaled, RegClass.gpr64),
+                    MachOperand.imm_i32(1i32),
+                    MachOperand.imm_i32(disp),
+                ];
+            let id1 = self.func.try_push_inst(X86MachOp.lea_sib.code(), lea_ops.as_slice())! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id1)!;
+        }
+    }
+
+    fn try_lower_field_get(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        hot: FlowNodeHotRow,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        -- `#212` §3:
+        -- `field_get`:    aux = [field_idx, byte_off_u32, field_width_bytes, is_addr_flag]
+        -- `enum_tag_get`: aux = [tag_byte_off_u32, tag_width_bytes, is_addr_flag]
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let src_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let s_r = self.try_get_val_vreg(src_v, RegClass.gpr64)!;
+        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        let (byte_off, width_bytes, is_addr) = if hot.op == .field_get {
+            (
+                graph.packet_aux(pkt, 1usize).unwrap_or(0u32),
+                graph.packet_aux(pkt, 2usize).unwrap_or(8u32),
+                graph.packet_aux(pkt, 3usize).unwrap_or(0u32) != 0u32,
+            )
+        } else {
+            (
+                graph.packet_aux(pkt, 0usize).unwrap_or(0u32),
+                graph.packet_aux(pkt, 1usize).unwrap_or(8u32),
+                graph.packet_aux(pkt, 2usize).unwrap_or(0u32) != 0u32,
+            )
+        }
+        if is_addr {
+            let disp = byte_off'bitvec.as(i32);
+            if width_bytes == 0u32 {
+                let id = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.mov_ri32.code(),
+                        [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.imm_i32(0i32)].as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+            } else if width_bytes > 8u32 {
+                let id = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.lea_disp.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(s_r, RegClass.gpr64),
+                            MachOperand.imm_i32(disp),
+                        ]
+                            .as_slice(),
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+            } else {
+                var rf = MachInstFlags.empty();
+                rf.has_mem_read = true;
+                let ld_op = width_bytes match {
+                    1u32 => X86MachOp.movzx_r64_m8,
+                    2u32 => X86MachOp.movzx_r64_m16,
+                    4u32 => X86MachOp.mov_rm32,
+                    _ => X86MachOp.mov_rm64,
+                }
+                let id = self
+                    .func
+                    .try_push_inst(
+                        ld_op.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(s_r, RegClass.gpr64),
+                            MachOperand.imm_i32(disp),
+                        ]
+                            .as_slice(),
+                        .flags = rf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(id)!;
+            }
+        } else if width_bytes == 0u32 {
+            let id = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_ri32.code(),
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.imm_i32(0i32)].as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+        } else {
+            -- Packed in-register field: `(val >> (byte_off * 8)) & mask(width_bytes * 8)`.
+            let sh_bits = (byte_off * 8u32).min(63u32);
+            var cur = s_r;
+            if sh_bits > 0u32 {
+                let sh_in = self.try_copy_gpr(insts, s_r)!;
+                let tmp = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                var sf = MachInstFlags.empty();
+                sf.is_two_addr = true;
+                sf.defs_flags = true;
+                let sid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.shr_ri8.code(),
+                        [
+                            MachOperand.def_reg(tmp, RegClass.gpr64),
+                            MachOperand.tied_use(sh_in, RegClass.gpr64, 0u8),
+                            MachOperand.imm_i32(sh_bits.as(i32)),
+                        ]
+                            .as_slice(),
+                        .flags = sf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(sid)!;
+                cur = tmp;
+            }
+            if width_bytes == 1u32 or width_bytes == 2u32 or width_bytes == 4u32 {
+                let mask64: u64 = width_bytes match {
+                    1u32 => 0xFFu64,
+                    2u32 => 0xFFFFu64,
+                    _ => 0xFFFF_FFFFu64,
+                }
+                let mv = self.try_emit_load_imm64(insts, mask64)!;
+                let a_in = self.try_copy_gpr(insts, cur)!;
+                var af = MachInstFlags.empty();
+                af.is_two_addr = true;
+                af.is_commutable = true;
+                af.defs_flags = true;
+                let aid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.and_rr64.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.tied_use(a_in, RegClass.gpr64, 0u8),
+                            MachOperand.use_reg(mv, RegClass.gpr64),
+                        ]
+                            .as_slice(),
+                        .flags = af,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(aid)!;
+            } else {
+                var cf = MachInstFlags.empty();
+                cf.is_copy = true;
+                let cid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.mov_rr64.code(),
+                        [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(cur, RegClass.gpr64)]
+                            .as_slice(),
+                        .flags = cf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(cid)!;
+            }
+        }
+    }
+
+    fn try_lower_mem_load(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        hot: FlowNodeHotRow,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let ptr_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let extra_disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
+        let width_hint = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+        let ptr_slot = ptr_v.slot_index();
+        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        let mem_chain = if pkt.state_in.len_usize() > 0usize {
+            graph.packet_state_in(pkt, 0usize).map(|c| c.raw_u32().as(u16)).unwrap_or(0u16)
+        } else {
+            0u16
+        }
+
+        if width_hint == 0u32 {
+            -- `#212` §3: ZST load -> `const 0`.
+            let zid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_ri32.code(),
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.imm_i32(0i32)].as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(zid)!;
+            return;
+        }
+
+        -- Fold `ptr_elem` SIB addressing `[base + idx*scale + disp]` directly into scalar load!
+        let can_fold_sib =
+            width_hint <= 8u32
+                and not ptr_v.is_region_arg()
+                and ptr_slot < self.node_sib_base.len()
+                and self.node_sib_base.get(ptr_slot).unwrap().is_some();
+        if can_fold_sib {
+            let sb = self.node_sib_base.get(ptr_slot).unwrap().unwrap();
+            let si = self.node_sib_idx.get(ptr_slot).unwrap().unwrap();
+            let sc = self.node_sib_scale.get(ptr_slot).unwrap();
+            let sdisp = self.node_sib_disp.get(ptr_slot).unwrap() + extra_disp;
+            var flags = MachInstFlags.empty();
+            flags.has_mem_read = true;
+            let sib_op = width_hint match {
+                1u32 => X86MachOp.movzx_r64_m8_sib,
+                2u32 => X86MachOp.movzx_r64_m16_sib,
+                4u32 => X86MachOp.mov_rm32_sib,
+                _ => X86MachOp.mov_rm64_sib,
+            }
+            let id = self
+                .func
+                .try_push_inst(
+                    sib_op.code(),
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.use_reg(sb, RegClass.gpr64),
+                        MachOperand.use_reg(si, RegClass.gpr64),
+                        MachOperand.imm_i32(sc.as(i32)),
+                        MachOperand.imm_i32(sdisp),
+                    ]
+                        .as_slice(),
+                    .flags = flags,
+                    .mem_chain = mem_chain,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+            return;
+        }
+
+        -- Fold `ptr_field(base, off)` directly into `mov dst, [base + off + extra_disp]`!
+        let can_fold =
+            not ptr_v.is_region_arg()
+                and ptr_slot < self.node_ptr_field_base.len()
+                and self.node_ptr_field_base.get(ptr_slot).unwrap().is_some();
+        let base_r = if can_fold {
+            self.node_ptr_field_base.get(ptr_slot).unwrap().unwrap()
+        } else {
+            self.try_get_val_vreg(ptr_v, RegClass.gpr64)!
+        }
+        let total_disp = if can_fold {
+            self.node_ptr_field_disp.get(ptr_slot).unwrap() + extra_disp
+        } else {
+            extra_disp
+        }
+        if width_hint > 8u32 {
+            -- `#212` §3: multi-word aggregate load into stack-home slot, yielding slot address.
+            let aligned_sz = (width_hint + 7u32) / 8u32 * 8u32;
+            let slot_id = self
+                .func
+                .try_add_spill_slot(
+                    SpillSlotDesc {
+                        size_bytes: aligned_sz,
+                        align_bytes: 8u32,
+                        kind: SpillSlotKind.local_var,
+                    },
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let lid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.lea_disp.code(),
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.slot_ref(slot_id, RegClass.gpr64),
+                    ]
+                        .as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(lid)!;
+            self.try_emit_multiword_copy(insts, dst, 0i32, base_r, total_disp, width_hint, mem_chain)!;
+        } else {
+            var flags = MachInstFlags.empty();
+            flags.has_mem_read = true;
+            let ld_op = width_hint match {
+                1u32 => X86MachOp.movzx_r64_m8,
+                2u32 => X86MachOp.movzx_r64_m16,
+                4u32 => X86MachOp.mov_rm32,
+                _ => X86MachOp.mov_rm64,
+            }
+            let ops =
+                [
+                    MachOperand.def_reg(dst, RegClass.gpr64),
+                    MachOperand.use_reg(base_r, RegClass.gpr64),
+                    MachOperand.imm_i32(total_disp),
+                ];
+            let id = self
+                .func
+                .try_push_inst(ld_op.code(), ops.as_slice(), .flags = flags, .mem_chain = mem_chain)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+        }
+    }
+
+    fn try_lower_mem_store(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        hot: FlowNodeHotRow,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let ptr_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let val_v? = graph.packet_val_in(pkt, 1usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let extra_disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
+        let width_hint = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+        if width_hint == 0u32 {
+            -- `#212` §3: ZST store is a no-op.
+            return;
+        }
+        let ptr_slot = ptr_v.slot_index();
+        let val_r = self.try_get_val_vreg(val_v, RegClass.gpr64)!;
+        let mem_chain = if pkt.state_in.len_usize() > 0usize {
+            graph.packet_state_in(pkt, 0usize).map(|c| c.raw_u32().as(u16)).unwrap_or(0u16)
+        } else {
+            0u16
+        }
+
+        -- Fold `ptr_elem` SIB addressing `[base + idx*scale + disp]` directly into scalar store!
+        let can_fold_sib =
+            width_hint <= 8u32
+                and not ptr_v.is_region_arg()
+                and ptr_slot < self.node_sib_base.len()
+                and self.node_sib_base.get(ptr_slot).unwrap().is_some();
+        if can_fold_sib {
+            let sb = self.node_sib_base.get(ptr_slot).unwrap().unwrap();
+            let si = self.node_sib_idx.get(ptr_slot).unwrap().unwrap();
+            let sc = self.node_sib_scale.get(ptr_slot).unwrap();
+            let sdisp = self.node_sib_disp.get(ptr_slot).unwrap() + extra_disp;
+            var flags = MachInstFlags.empty();
+            flags.has_mem_write = true;
+            let sib_op = width_hint match {
+                1u32 => X86MachOp.mov_mr8_sib,
+                2u32 => X86MachOp.mov_mr16_sib,
+                4u32 => X86MachOp.mov_mr32_sib,
+                _ => X86MachOp.mov_mr64_sib,
+            }
+            let id = self
+                .func
+                .try_push_inst(
+                    sib_op.code(),
+                    [
+                        MachOperand.use_reg(sb, RegClass.gpr64),
+                        MachOperand.use_reg(si, RegClass.gpr64),
+                        MachOperand.use_reg(val_r, RegClass.gpr64),
+                        MachOperand.imm_i32(sc.as(i32)),
+                        MachOperand.imm_i32(sdisp),
+                    ]
+                        .as_slice(),
+                    .flags = flags,
+                    .mem_chain = mem_chain,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+            return;
+        }
+
+        let can_fold =
+            not ptr_v.is_region_arg()
+                and ptr_slot < self.node_ptr_field_base.len()
+                and self.node_ptr_field_base.get(ptr_slot).unwrap().is_some();
+        let base_r = if can_fold {
+            self.node_ptr_field_base.get(ptr_slot).unwrap().unwrap()
+        } else {
+            self.try_get_val_vreg(ptr_v, RegClass.gpr64)!
+        }
+        let total_disp = if can_fold {
+            self.node_ptr_field_disp.get(ptr_slot).unwrap() + extra_disp
+        } else {
+            extra_disp
+        }
+        if width_hint > 8u32 {
+            self.try_emit_multiword_copy(insts, base_r, total_disp, val_r, 0i32, width_hint, mem_chain)!;
+        } else {
+            var flags = MachInstFlags.empty();
+            flags.has_mem_write = true;
+            let st_op = width_hint match {
+                1u32 => X86MachOp.mov_mr8,
+                2u32 => X86MachOp.mov_mr16,
+                4u32 => X86MachOp.mov_mr32,
+                _ => X86MachOp.mov_mr64,
+            }
+            let ops =
+                [
+                    MachOperand.use_reg(base_r, RegClass.gpr64),
+                    MachOperand.use_reg(val_r, RegClass.gpr64),
+                    MachOperand.imm_i32(total_disp),
+                ];
+            let id = self
+                .func
+                .try_push_inst(st_op.code(), ops.as_slice(), .flags = flags, .mem_chain = mem_chain)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+        }
+    }
+
+    fn try_lower_err_wrap(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        hot: FlowNodeHotRow,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        -- `#212` §3: 16B stack slot `{ [+0]: u64 tag, [+8]: payload }`, yields `slot_ptr`.
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let tag_u32 = graph.packet_aux(pkt, 0usize).unwrap_or(1u32);
+        let payload_w = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+        let slot_sz = if payload_w > 8u32 { 8u32 + (payload_w + 7u32) / 8u32 * 8u32 } else { 16u32 }
+        let slot_id = self
+            .func
+            .try_add_spill_slot(
+                SpillSlotDesc { size_bytes: slot_sz, align_bytes: 8u32, kind: SpillSlotKind.local_var },
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        let lid = self
+            .func
+            .try_push_inst(
+                X86MachOp.lea_disp.code(),
+                [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.slot_ref(slot_id, RegClass.gpr64)]
+                    .as_slice(),
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(lid)!;
+        let tag_v = self.try_emit_load_imm64(insts, tag_u32.as(u64))!;
+        var wf = MachInstFlags.empty();
+        wf.has_mem_write = true;
+        let s0 = self
+            .func
+            .try_push_inst(
+                X86MachOp.mov_mr64.code(),
+                [
+                    MachOperand.use_reg(dst, RegClass.gpr64),
+                    MachOperand.use_reg(tag_v, RegClass.gpr64),
+                    MachOperand.imm_i32(0i32),
+                ]
+                    .as_slice(),
+                .flags = wf,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(s0)!;
+        if graph.packet_val_in(pkt, 0usize) is pv? do {
+            let p_r = self.try_get_val_vreg(pv, RegClass.gpr64)!;
+            if payload_w > 8u32 {
+                self.try_emit_multiword_copy(insts, dst, 8i32, p_r, 0i32, payload_w, 0u16)!;
+            } else if payload_w > 0u32 {
+                let s1 = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.mov_mr64.code(),
+                        [
+                            MachOperand.use_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(p_r, RegClass.gpr64),
+                            MachOperand.imm_i32(8i32),
+                        ]
+                            .as_slice(),
+                        .flags = wf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(s1)!;
+            }
+        }
+    }
+
+    fn try_lower_agg_make(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        -- Scalar/single-word aggregate packing (first word in GPR).
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+        if graph.packet_val_in(pkt, 0usize) is v0? do {
+            let s_r = self.try_get_val_vreg(v0, RegClass.gpr64)!;
+            var flags = MachInstFlags.empty();
+            flags.is_copy = true;
+            let id = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_rr64.code(),
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(s_r, RegClass.gpr64)]
+                        .as_slice(),
+                    .flags = flags,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+        } else {
+            let id = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_ri32.code(),
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.imm_i32(0i32)].as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
+        }
+    }
+}

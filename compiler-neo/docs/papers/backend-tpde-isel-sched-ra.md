@@ -136,19 +136,21 @@ alloc_reg(bank):
 use luna_base.Digest256;
 use soa_kit.SoaVec;
 
-{- 零开销 4B Niche 句柄：最高位留作 ?TpdeValId 的 niche -}
+{- 紧凑 4B 密集句柄（`invalid: 0xFFFF_FFFF, at: 0..0xFFFF_FFFF`） -}
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum TpdeValId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum TpdeBlockId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 {- 单 part 槽位状态打包为 16-bit：寄存器号/有效位/锁定/脏位/组/固定标记 -}
@@ -641,12 +643,13 @@ SSA 退出时，每个合并块入口的 $\phi$ 组（以及调用约定重排�
 ```flurry
 use soa_kit.SoaVec;
 
-{- 零开销 4B VReg 与 1B PReg 句柄 -}
+{- 紧凑 4B VReg 与 1B PReg 句柄 -}
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum VReg {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 ^attrs.layout.base_type(u8)

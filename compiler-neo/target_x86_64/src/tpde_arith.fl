@@ -1,0 +1,1337 @@
+{-
+    `luna_target_x86_64.tpde_arith` — Track-1 TPDE fused emission for integer
+    arithmetic, BMI/POPCNT/LZCNT bit manipulation, `mulhi`, comparisons, boolean
+    logic, scalar conversions, and Flurry `BitVec` extraction/concat/update.
+
+    Invariants:
+    - Uses canonical `FlowIntBinOp` and `FlowCmpKind` enums (zero raw `u32` codes).
+    - Strictly gates hardware `popcnt`/`bmi1`/`bmi2`/`lzcnt`/`pclmul`/`avx2`
+      on `self.features`.
+    - Every `Linear` `TpdeRegLock` guard is unlocked/released on all error paths.
+-}
+use errors.X86CodegenErr;
+use luna_flow_ir.{FlowCmpKind, FlowGraph, FlowIntBinOp, FlowNodeHotRow, FlowNodeId, FlowPacket, FlowValId}
+use regs.{CondCode, Gpr64, MemAddr, XmmReg, YmmReg}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+use tpde_regcache.{TpdeCtx, map_tpde_enc, map_tpde_enc_err}
+
+impl:arith TpdeCtx<A, alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn try_emit_int_binary_unary_bit(
+        *self,
+        bin_op: FlowIntBinOp,
+        lhs_v: FlowValId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let feats = self.features.*;
+
+        -- DR-0017: strictly gate hardware `popcnt`/`tzcnt`/`lzcnt` on `IsaFeatureMask`.
+        if
+            (bin_op == .bit_popcnt and not feats.popcnt)
+                or (bin_op == .bit_tzcnt and not feats.bmi1)
+                or (bin_op == .bit_lzcnt and not feats.lzcnt)
+        {
+            return error X86CodegenErr.UnsupportedFlowOp;
+        }
+        let l_guard = self.try_load_val(self.val_slot_of(lhs_v))!;
+        let dst_reg = self.try_acquire_reg() match {
+            r! => r,
+            error e => {
+                self.release_use(l_guard);
+                return error e;
+            },
+        }
+        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let l_reg = l_guard.reg;
+        let u_res = bin_op match {
+            .bit_blsr => {
+                if feats.bmi1 {
+                    self.code.try_blsr_rr64(dst_reg, l_reg)
+                } else {
+                    let r1 = self.code.try_mov_rr64(Gpr64.r11, l_reg);
+                    if r1 is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        self.release_use(l_guard);
+                        return error e;
+                    }
+                    let r2 = self.code.try_sub_ri32(Gpr64.r11, 1i32);
+                    if r2 is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        self.release_use(l_guard);
+                        return error e;
+                    }
+                    let r3 = self.code.try_mov_rr64(dst_reg, l_reg);
+                    if r3 is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        self.release_use(l_guard);
+                        return error e;
+                    }
+                    self.code.try_and_rr64(dst_reg, Gpr64.r11)
+                }
+            },
+            .bit_blsi => {
+                if feats.bmi1 {
+                    self.code.try_blsi_rr64(dst_reg, l_reg)
+                } else {
+                    let r1 = self.code.try_mov_rr64(Gpr64.r11, l_reg);
+                    if r1 is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        self.release_use(l_guard);
+                        return error e;
+                    }
+                    let r2 = self.code.try_neg_r64(Gpr64.r11);
+                    if r2 is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        self.release_use(l_guard);
+                        return error e;
+                    }
+                    let r3 = self.code.try_mov_rr64(dst_reg, l_reg);
+                    if r3 is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        self.release_use(l_guard);
+                        return error e;
+                    }
+                    self.code.try_and_rr64(dst_reg, Gpr64.r11)
+                }
+            },
+            .bit_popcnt => self.code.try_popcnt_rr64(dst_reg, l_reg),
+            .bit_tzcnt => self.code.try_tzcnt_rr64(dst_reg, l_reg),
+            _ => self.code.try_lzcnt_rr64(dst_reg, l_reg),
+        }
+        self.regs.unlock_reg(d_guard);
+        self.release_use(l_guard);
+        u_res!;
+        self.bind_slot_reg(out_slot, dst_reg, true, false);
+        self.last_written_slot.* = out_slot;
+    }
+
+    fn try_emit_prefix_xor(*self, lhs_v: FlowValId, out_slot: usize) -> ![AllocErr, X86CodegenErr] void {
+        -- `simd_prefix_xor`: 1-inst `pclmulqdq` when `feats.pclmul`, else 6-step shift-xor cascade!
+        let feats = self.features.*;
+        let l_guard = self.try_load_val(self.val_slot_of(lhs_v))!;
+        let dst_reg = self.try_acquire_reg() match {
+            r! => r,
+            error e => {
+                self.release_use(l_guard);
+                return error e;
+            },
+        }
+        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        if feats.pclmul {
+            self.vec_used.* = (self.vec_used.*'bitvec or 0xC000u16'bitvec).as(u16);
+            let x14 = XmmReg.from_u8(14u8).unwrap();
+            let x15 = XmmReg.from_u8(15u8).unwrap();
+            let p0 = self.code.try_movq_xr(x15, l_guard.reg);
+            if p0 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(l_guard);
+                return error e;
+            }
+            let p1 = self.code.try_pcmpeqd_xx(x14, x14);
+            if p1 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(l_guard);
+                return error e;
+            }
+            let p2 = self.code.try_pclmulqdq_xxi(x15, x14, 0u8);
+            if p2 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(l_guard);
+                return error e;
+            }
+            let p3 = self.code.try_movq_rx(dst_reg, x15);
+            self.regs.unlock_reg(d_guard);
+            self.release_use(l_guard);
+            p3!;
+            self.bind_slot_reg(out_slot, dst_reg, true, false);
+            self.last_written_slot.* = out_slot;
+            return;
+        }
+        let r0 = self.code.try_mov_rr64(dst_reg, l_guard.reg);
+        if r0 is error e do {
+            self.regs.unlock_reg(d_guard);
+            self.release_use(l_guard);
+            return error e;
+        }
+        let shifts = [1u8, 2u8, 4u8, 8u8, 16u8, 32u8];
+        for si in 0usize..6usize {
+            let m1 = self.code.try_mov_rr64(Gpr64.r11, dst_reg);
+            if m1 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(l_guard);
+                return error e;
+            }
+            let s1 = self.code.try_shl_ri8(Gpr64.r11, shifts[si].*);
+            if s1 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(l_guard);
+                return error e;
+            }
+            let x1 = self.code.try_xor_rr64(dst_reg, Gpr64.r11);
+            if x1 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(l_guard);
+                return error e;
+            }
+        }
+        self.regs.unlock_reg(d_guard);
+        self.release_use(l_guard);
+        self.bind_slot_reg(out_slot, dst_reg, true, false);
+        self.last_written_slot.* = out_slot;
+    }
+
+    fn try_emit_cmov_select(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        pkt: FlowPacket,
+        cond_v: FlowValId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        -- `cmov_select`: `val_in[0] = cond`, `val_in[1] = then_val`, `val_in[2] = else_val`.
+        let then_v? = graph.packet_val_in(pkt, 1usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let else_v? = graph.packet_val_in(pkt, 2usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let c_guard = self.try_load_val(self.val_slot_of(cond_v))!;
+        let t_guard = self.try_load_val(self.val_slot_of(then_v)) match {
+            g! => g,
+            error e => {
+                self.release_use(c_guard);
+                return error e;
+            },
+        }
+        let e_guard = self.try_load_val(self.val_slot_of(else_v)) match {
+            g! => g,
+            error e => {
+                self.release_use(t_guard);
+                self.release_use(c_guard);
+                return error e;
+            },
+        }
+        let dst_reg = self.try_acquire_reg() match {
+            r! => r,
+            error e => {
+                self.release_use(e_guard);
+                self.release_use(t_guard);
+                self.release_use(c_guard);
+                return error e;
+            },
+        }
+        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let r1 = self.code.try_mov_rr64(Gpr64.r11, e_guard.reg);
+        if r1 is error e do {
+            self.regs.unlock_reg(d_guard);
+            self.release_use(e_guard);
+            self.release_use(t_guard);
+            self.release_use(c_guard);
+            return error e;
+        }
+        let r2 = self.code.try_test_rr64(c_guard.reg, c_guard.reg);
+        if r2 is error e do {
+            self.regs.unlock_reg(d_guard);
+            self.release_use(e_guard);
+            self.release_use(t_guard);
+            self.release_use(c_guard);
+            return error e;
+        }
+        let r3 = self.code.try_cmovcc_rr64(CondCode.ne, Gpr64.r11, t_guard.reg);
+        if r3 is error e do {
+            self.regs.unlock_reg(d_guard);
+            self.release_use(e_guard);
+            self.release_use(t_guard);
+            self.release_use(c_guard);
+            return error e;
+        }
+        let r4 = self.code.try_mov_rr64(dst_reg, Gpr64.r11);
+        self.regs.unlock_reg(d_guard);
+        self.release_use(e_guard);
+        self.release_use(t_guard);
+        self.release_use(c_guard);
+        r4!;
+        self.bind_slot_reg(out_slot, dst_reg, true, false);
+        self.last_written_slot.* = out_slot;
+    }
+
+    fn try_emit_int_binary_imm_alu(
+        *self,
+        bin_op: FlowIntBinOp,
+        lhs_v: FlowValId,
+        imm: i32,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let l_guard = self.try_load_val(self.val_slot_of(lhs_v))!;
+        let dst_reg = self.try_acquire_reg() match {
+            r! => r,
+            error e => {
+                self.release_use(l_guard);
+                return error e;
+            },
+        }
+        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let r_imm = if bin_op == .int_mul {
+            self.code.try_imul_rri32(dst_reg, l_guard.reg, imm)
+        } else {
+            let r0 = self.code.try_mov_rr64(dst_reg, l_guard.reg);
+            if r0 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(l_guard);
+                return error e;
+            }
+            bin_op match {
+                .int_add => self.code.try_add_ri32(dst_reg, imm),
+                .int_sub => self.code.try_sub_ri32(dst_reg, imm),
+                .bit_and => self.code.try_and_ri32(dst_reg, imm),
+                .bit_or => self.code.try_or_ri32(dst_reg, imm),
+                _ => self.code.try_xor_ri32(dst_reg, imm),
+            }
+        }
+        self.regs.unlock_reg(d_guard);
+        self.release_use(l_guard);
+        r_imm!;
+        self.bind_slot_reg(out_slot, dst_reg, true, false);
+        self.last_written_slot.* = out_slot;
+    }
+
+    fn try_emit_int_binary_imm_shift(
+        *self,
+        bin_op: FlowIntBinOp,
+        lhs_v: FlowValId,
+        sh: u8,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let l_guard = self.try_load_val(self.val_slot_of(lhs_v))!;
+        let dst_reg = self.try_acquire_reg() match {
+            r! => r,
+            error e => {
+                self.release_use(l_guard);
+                return error e;
+            },
+        }
+        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let r0 = self.code.try_mov_rr64(dst_reg, l_guard.reg);
+        if r0 is error e do {
+            self.regs.unlock_reg(d_guard);
+            self.release_use(l_guard);
+            return error e;
+        }
+        let r_sh = bin_op match {
+            .bit_shl => self.code.try_shl_ri8(dst_reg, sh),
+            .bit_shr => self.code.try_shr_ri8(dst_reg, sh),
+            .bit_sar => self.code.try_sar_ri8(dst_reg, sh),
+            .bit_rotl => self.code.try_rol_ri8(dst_reg, sh),
+            _ => self.code.try_ror_ri8(dst_reg, sh),
+        }
+        self.regs.unlock_reg(d_guard);
+        self.release_use(l_guard);
+        r_sh!;
+        self.bind_slot_reg(out_slot, dst_reg, true, false);
+        self.last_written_slot.* = out_slot;
+    }
+
+    fn try_emit_int_div_rem(
+        *self,
+        bin_op: FlowIntBinOp,
+        lhs_v: FlowValId,
+        rhs_v: FlowValId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        -- Division/remainder uses fixed `rax`/`rdx`: spill caller-saved, materialize into `rax`/`r11`.
+        self.try_spill_caller_saved()!;
+        self.try_materialize_slot_into(self.val_slot_of(lhs_v), Gpr64.rax)!;
+        self.try_materialize_slot_into(self.val_slot_of(rhs_v), Gpr64.r11)!;
+        if bin_op == .int_sdiv or bin_op == .int_srem {
+            self.code.try_cqo()!;
+            self.code.try_idiv_r64(Gpr64.r11)!;
+        } else {
+            self.code.try_xor_rr32(Gpr64.rdx, Gpr64.rdx)!;
+            self.code.try_div_r64(Gpr64.r11)!;
+        }
+        let res_reg = if bin_op == .int_srem or bin_op == .int_urem { Gpr64.rdx } else { Gpr64.rax }
+        self.bind_slot_reg(out_slot, res_reg, true, false);
+        self.last_written_slot.* = out_slot;
+    }
+
+    fn try_emit_int_binary(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let lhs_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let sub_op_raw = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let bin_op? = FlowIntBinOp.from_code(sub_op_raw) else {
+            return error X86CodegenErr.UnsupportedFlowOp;
+        }
+        let feats = self.features.*;
+
+        bin_op match {
+            .bit_blsr or .bit_blsi or .bit_popcnt or .bit_tzcnt or .bit_lzcnt => {
+                self.try_emit_int_binary_unary_bit(bin_op, lhs_v, out_slot)!;
+                return;
+            },
+            .simd_prefix_xor => {
+                self.try_emit_prefix_xor(lhs_v, out_slot)!;
+                return;
+            },
+            .cmov_select => {
+                self.try_emit_cmov_select(graph, pkt, lhs_v, out_slot)!;
+                return;
+            },
+            _ => {},
+        }
+
+        let rhs_v? = graph.packet_val_in(pkt, 1usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+
+        -- Fast-path 32-bit `const_int` immediate RHS folding in TPDE (fewer instructions & lower reg pressure!).
+        if self.const_i32_of(rhs_v) is imm? do {
+            bin_op match {
+                .int_add or .int_sub or .int_mul or .bit_and or .bit_or or .bit_xor => {
+                    self.try_emit_int_binary_imm_alu(bin_op, lhs_v, imm, out_slot)!;
+                    return;
+                },
+                .bit_shl or .bit_shr or .bit_sar or .bit_rotl or .bit_rotr => {
+                    if imm >= 0i32 and imm < 64i32 {
+                        self.try_emit_int_binary_imm_shift(bin_op, lhs_v, imm.as(u8), out_slot)!;
+                        return;
+                    }
+                },
+                _ => {},
+            }
+        }
+
+        if bin_op.is_div_rem() {
+            self.try_emit_int_div_rem(bin_op, lhs_v, rhs_v, out_slot)!;
+            return;
+        }
+
+        let l_guard = self.try_load_val(self.val_slot_of(lhs_v))!;
+        let r_guard = self.try_load_val(self.val_slot_of(rhs_v)) match {
+            g! => g,
+            error e => {
+                self.release_use(l_guard);
+                return error e;
+            },
+        }
+        let dst_reg = self.try_acquire_reg() match {
+            r! => r,
+            error e => {
+                self.release_use(r_guard);
+                self.release_use(l_guard);
+                return error e;
+            },
+        }
+        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let l_reg = l_guard.reg;
+        let r_reg = r_guard.reg;
+
+        bin_op match {
+            .bit_shl or .bit_shr or .bit_sar or .bit_rotl or .bit_rotr => {
+                if feats.bmi2 and (bin_op == .bit_shl or bin_op == .bit_shr or bin_op == .bit_sar) {
+                    let sh_res = bin_op match {
+                        .bit_shl => self.code.try_shlx_rrr64(dst_reg, l_reg, r_reg),
+                        .bit_shr => self.code.try_shrx_rrr64(dst_reg, l_reg, r_reg),
+                        _ => self.code.try_sarx_rrr64(dst_reg, l_reg, r_reg),
+                    }
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(r_guard);
+                    self.release_use(l_guard);
+                    sh_res!;
+                } else {
+                    -- Baseline x86-64 variable shift/rotate via `cl` without clobbering any live `rcx`.
+                    let r_prep = self.code.try_mov_rr64(Gpr64.r11, l_reg);
+                    if r_prep is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        self.release_use(r_guard);
+                        self.release_use(l_guard);
+                        return error e;
+                    }
+                    let save_rcx = r_reg != Gpr64.rcx and dst_reg != Gpr64.rcx;
+                    if save_rcx {
+                        let p1 = self.code.try_push_r(Gpr64.rcx);
+                        if p1 is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            self.release_use(r_guard);
+                            self.release_use(l_guard);
+                            return error e;
+                        }
+                    }
+                    if r_reg != Gpr64.rcx {
+                        let m1 = self.code.try_mov_rr64(Gpr64.rcx, r_reg);
+                        if m1 is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            self.release_use(r_guard);
+                            self.release_use(l_guard);
+                            return error e;
+                        }
+                    }
+                    let sh_res = bin_op match {
+                        .bit_shl => self.code.try_shl_cl(Gpr64.r11),
+                        .bit_shr => self.code.try_shr_cl(Gpr64.r11),
+                        .bit_sar => self.code.try_sar_cl(Gpr64.r11),
+                        .bit_rotl => self.code.try_rol_cl(Gpr64.r11),
+                        _ => self.code.try_ror_cl(Gpr64.r11),
+                    }
+                    if sh_res is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        self.release_use(r_guard);
+                        self.release_use(l_guard);
+                        return error e;
+                    }
+                    if save_rcx {
+                        let p2 = self.code.try_pop_r(Gpr64.rcx);
+                        if p2 is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            self.release_use(r_guard);
+                            self.release_use(l_guard);
+                            return error e;
+                        }
+                    }
+                    let mv_out = self.code.try_mov_rr64(dst_reg, Gpr64.r11);
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(r_guard);
+                    self.release_use(l_guard);
+                    mv_out!;
+                }
+            },
+            .bit_andn => {
+                -- `bit_andn`: `(~lhs) & rhs`.
+                let an_res = if feats.bmi1 {
+                    self.code.try_andn_rrr64(dst_reg, l_reg, r_reg)
+                } else {
+                    let r1 = self.code.try_mov_rr64(Gpr64.r11, l_reg);
+                    if r1 is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        self.release_use(r_guard);
+                        self.release_use(l_guard);
+                        return error e;
+                    }
+                    let r2 = self.code.try_not_r64(Gpr64.r11);
+                    if r2 is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        self.release_use(r_guard);
+                        self.release_use(l_guard);
+                        return error e;
+                    }
+                    let r3 = self.code.try_mov_rr64(dst_reg, r_reg);
+                    if r3 is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        self.release_use(r_guard);
+                        self.release_use(l_guard);
+                        return error e;
+                    }
+                    self.code.try_and_rr64(dst_reg, Gpr64.r11)
+                }
+                self.regs.unlock_reg(d_guard);
+                self.release_use(r_guard);
+                self.release_use(l_guard);
+                an_res!;
+            },
+            .bit_pext or .bit_pdep => {
+                if not feats.bmi2 {
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(r_guard);
+                    self.release_use(l_guard);
+                    return error X86CodegenErr.UnsupportedFlowOp;
+                }
+                let p_res = if bin_op == .bit_pext {
+                    self.code.try_pext_rrr64(dst_reg, l_reg, r_reg)
+                } else {
+                    self.code.try_pdep_rrr64(dst_reg, l_reg, r_reg)
+                }
+                self.regs.unlock_reg(d_guard);
+                self.release_use(r_guard);
+                self.release_use(l_guard);
+                p_res!;
+            },
+            .int_mulhi_u or .int_mulhi_s => {
+                -- `int_mulhi_u` (`mul r64 -> rdx`), `int_mulhi_s` (`imul r64 -> rdx`).
+                let m_save = self.code.try_mov_rr64(Gpr64.r11, r_reg);
+                self.regs.unlock_reg(d_guard);
+                self.release_use(r_guard);
+                self.release_use(l_guard);
+                m_save!;
+                self.try_spill_reg(Gpr64.rax)!;
+                self.try_spill_reg(Gpr64.rdx)!;
+                if l_reg != Gpr64.rax {
+                    self.code.try_mov_rr64(Gpr64.rax, l_reg)!;
+                }
+                if bin_op == .int_mulhi_u {
+                    self.code.try_mul_r64(Gpr64.r11)!;
+                } else {
+                    self.code.try_imul_r64(Gpr64.r11)!;
+                }
+                self.bind_slot_reg(out_slot, Gpr64.rdx, true, false);
+                self.last_written_slot.* = out_slot;
+                return;
+            },
+            .int_mulhi_u32 or .int_mulhi_s32 => {
+                -- `int_mulhi_u32` (`(zext64(a)*zext64(b))>>u32`), `int_mulhi_s32` (`(sext64(a)*sext64(b))>>s32`).
+                let r0 = if bin_op == .int_mulhi_u32 {
+                    self.code.try_mov_rr32(dst_reg, l_reg)
+                } else {
+                    self.code.try_movsxd_rr(dst_reg, l_reg)
+                }
+                if r0 is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(r_guard);
+                    self.release_use(l_guard);
+                    return error e;
+                }
+                let r1 = if bin_op == .int_mulhi_u32 {
+                    self.code.try_mov_rr32(Gpr64.r11, r_reg)
+                } else {
+                    self.code.try_movsxd_rr(Gpr64.r11, r_reg)
+                }
+                if r1 is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(r_guard);
+                    self.release_use(l_guard);
+                    return error e;
+                }
+                let r2 = self.code.try_imul_rr64(dst_reg, Gpr64.r11);
+                if r2 is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(r_guard);
+                    self.release_use(l_guard);
+                    return error e;
+                }
+                let r3 = if bin_op == .int_mulhi_u32 {
+                    self.code.try_shr_ri8(dst_reg, 32u8)
+                } else {
+                    self.code.try_sar_ri8(dst_reg, 32u8)
+                }
+                self.regs.unlock_reg(d_guard);
+                self.release_use(r_guard);
+                self.release_use(l_guard);
+                r3!;
+            },
+            .simd_byte_lut => {
+                if not feats.avx2 {
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(r_guard);
+                    self.release_use(l_guard);
+                    return error X86CodegenErr.UnsupportedFlowOp;
+                }
+
+                -- `simd_byte_lut`: AVX2 `vmovdqu chunk; vmovdqu lut; vpshufb; vpmaxub; vpmovmskb`.
+                let y0 = YmmReg.from_u8(0u8).unwrap();
+                let y1 = YmmReg.from_u8(1u8).unwrap();
+                let y2 = YmmReg.from_u8(2u8).unwrap();
+                let r0 = map_tpde_enc(self.code.try_vmovdqu_ym(y0, MemAddr.base(l_reg)));
+                if r0 is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(r_guard);
+                    self.release_use(l_guard);
+                    return error e;
+                }
+                let r1 = map_tpde_enc(self.code.try_vmovdqu_ym(y1, MemAddr.base(r_reg)));
+                if r1 is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(r_guard);
+                    self.release_use(l_guard);
+                    return error e;
+                }
+                let r2 = self.code.try_vpshufb_yyy(y2, y1, y0);
+                if r2 is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(r_guard);
+                    self.release_use(l_guard);
+                    return error e;
+                }
+                let r3 = self.code.try_vpmaxub_yyy(y2, y2, y0);
+                if r3 is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(r_guard);
+                    self.release_use(l_guard);
+                    return error e;
+                }
+                let r4 = self.code.try_vpmovmskb_ry(dst_reg, y2);
+                self.regs.unlock_reg(d_guard);
+                self.release_use(r_guard);
+                self.release_use(l_guard);
+                r4!;
+            },
+            .int_add or .int_sub or .int_mul or .bit_and or .bit_or or .bit_xor => {
+                let res1 = self.code.try_mov_rr64(dst_reg, l_reg);
+                if res1 is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(r_guard);
+                    self.release_use(l_guard);
+                    return error e;
+                }
+                let res2 = bin_op match {
+                    .int_add => self.code.try_add_rr64(dst_reg, r_reg),
+                    .int_sub => self.code.try_sub_rr64(dst_reg, r_reg),
+                    .int_mul => self.code.try_imul_rr64(dst_reg, r_reg),
+                    .bit_and => self.code.try_and_rr64(dst_reg, r_reg),
+                    .bit_or => self.code.try_or_rr64(dst_reg, r_reg),
+                    _ => self.code.try_xor_rr64(dst_reg, r_reg),
+                }
+                self.regs.unlock_reg(d_guard);
+                self.release_use(r_guard);
+                self.release_use(l_guard);
+                res2!;
+            },
+            _ => {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(r_guard);
+                self.release_use(l_guard);
+                return error X86CodegenErr.UnsupportedFlowOp;
+            },
+        }
+        self.bind_slot_reg(out_slot, dst_reg, true, false);
+        self.last_written_slot.* = out_slot;
+    }
+
+    fn try_emit_int_unary(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let src_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let sub_op = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let feats = self.features.*;
+        if
+            (sub_op == 2u32 and not feats.popcnt)
+                or (sub_op == 3u32 and not feats.lzcnt)
+                or (sub_op == 4u32 and not feats.bmi1)
+        {
+            return error X86CodegenErr.UnsupportedFlowOp;
+        }
+        let s_guard = self.try_load_val(self.val_slot_of(src_v))!;
+        let dst_reg = self.try_acquire_reg() match {
+            r! => r,
+            error e => {
+                self.release_use(s_guard);
+                return error e;
+            },
+        }
+        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let res2 = sub_op match {
+            2u32 => self.code.try_popcnt_rr64(dst_reg, s_guard.reg),
+            3u32 => self.code.try_lzcnt_rr64(dst_reg, s_guard.reg),
+            4u32 => self.code.try_tzcnt_rr64(dst_reg, s_guard.reg),
+            6u32 => {
+                if feats.bmi1 {
+                    self.code.try_blsr_rr64(dst_reg, s_guard.reg)
+                } else {
+                    let r1 = self.code.try_mov_rr64(Gpr64.r11, s_guard.reg);
+                    if r1 is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        self.release_use(s_guard);
+                        return error e;
+                    }
+                    let r2 = self.code.try_sub_ri32(Gpr64.r11, 1i32);
+                    if r2 is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        self.release_use(s_guard);
+                        return error e;
+                    }
+                    let r3 = self.code.try_mov_rr64(dst_reg, s_guard.reg);
+                    if r3 is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        self.release_use(s_guard);
+                        return error e;
+                    }
+                    self.code.try_and_rr64(dst_reg, Gpr64.r11)
+                }
+            },
+            _ => {
+                let res1 = self.code.try_mov_rr64(dst_reg, s_guard.reg);
+                if res1 is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(s_guard);
+                    return error e;
+                }
+                sub_op match {
+                    1u32 => self.code.try_not_r64(dst_reg),
+                    5u32 => self.code.try_bswap_r64(dst_reg),
+                    _ => self.code.try_neg_r64(dst_reg),
+                }
+            },
+        }
+        self.regs.unlock_reg(d_guard);
+        self.release_use(s_guard);
+        res2!;
+        self.bind_slot_reg(out_slot, dst_reg, true, false);
+        self.last_written_slot.* = out_slot;
+    }
+
+    fn try_emit_bool_logic(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let lhs_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let sub_op = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let l_guard = self.try_load_val(self.val_slot_of(lhs_v))!;
+        let dst_reg = self.try_acquire_reg() match {
+            r! => r,
+            error e => {
+                self.release_use(l_guard);
+                return error e;
+            },
+        }
+        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let r1 = self.code.try_mov_rr64(dst_reg, l_guard.reg);
+        if r1 is error e do {
+            self.regs.unlock_reg(d_guard);
+            self.release_use(l_guard);
+            return error e;
+        }
+        if pkt.val_in.len_usize() == 1usize or sub_op == 0u32 {
+            let r2 = self.code.try_xor_ri32(dst_reg, 1i32);
+            self.regs.unlock_reg(d_guard);
+            self.release_use(l_guard);
+            r2!;
+        } else {
+            let rhs_v? = graph.packet_val_in(pkt, 1usize) else {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(l_guard);
+                return error X86CodegenErr.MalformedFlowGraph;
+            }
+            let r_guard = self.try_load_val(self.val_slot_of(rhs_v)) match {
+                g! => g,
+                error e => {
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(l_guard);
+                    return error e;
+                },
+            }
+            let r2 = if sub_op == 1u32 {
+                self.code.try_and_rr64(dst_reg, r_guard.reg)
+            } else {
+                self.code.try_or_rr64(dst_reg, r_guard.reg)
+            }
+            self.release_use(r_guard);
+            self.regs.unlock_reg(d_guard);
+            self.release_use(l_guard);
+            r2!;
+        }
+        self.bind_slot_reg(out_slot, dst_reg, true, false);
+        self.last_written_slot.* = out_slot;
+    }
+
+    fn try_emit_scalar_conv(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        hot: FlowNodeHotRow,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let src_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let s_guard = self.try_load_val(self.val_slot_of(src_v))!;
+        let dst_reg = self.try_acquire_reg() match {
+            r! => r,
+            error e => {
+                self.release_use(s_guard);
+                return error e;
+            },
+        }
+        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let conv_kind = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let c_res = if hot.op == .scalar_conv and conv_kind == 1u32 {
+            self.code.try_movsxd_rr(dst_reg, s_guard.reg)
+        } else {
+            self.code.try_mov_rr64(dst_reg, s_guard.reg)
+        }
+        self.regs.unlock_reg(d_guard);
+        self.release_use(s_guard);
+        c_res!;
+        self.bind_slot_reg(out_slot, dst_reg, true, false);
+        self.last_written_slot.* = out_slot;
+    }
+
+    fn try_emit_bit_extract(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        hot: FlowNodeHotRow,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        -- Supports runtime `bit_index(word, idx)` and `bit_window(word, lo, hi)` / `(word, lo)`.
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let src_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let feats = self.features.*;
+        if hot.op == .bit_index and pkt.val_in.len_usize() >= 2usize {
+            let idx_v = graph.packet_val_in(pkt, 1usize).unwrap();
+            let s_guard = self.try_load_val(self.val_slot_of(src_v))!;
+            let i_guard = self.try_load_val(self.val_slot_of(idx_v)) match {
+                g! => g,
+                error e => {
+                    self.release_use(s_guard);
+                    return error e;
+                },
+            }
+            let dst_reg = self.try_acquire_reg() match {
+                r! => r,
+                error e => {
+                    self.release_use(i_guard);
+                    self.release_use(s_guard);
+                    return error e;
+                },
+            }
+            let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+            let sh_res = if feats.bmi2 {
+                self.code.try_shrx_rrr64(dst_reg, s_guard.reg, i_guard.reg)
+            } else {
+                let r0 = self.code.try_mov_rr64(Gpr64.r11, s_guard.reg);
+                if r0 is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(i_guard);
+                    self.release_use(s_guard);
+                    return error e;
+                }
+                let save_rcx = i_guard.reg != Gpr64.rcx and dst_reg != Gpr64.rcx;
+                if save_rcx {
+                    let p1 = self.code.try_push_r(Gpr64.rcx);
+                    if p1 is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        self.release_use(i_guard);
+                        self.release_use(s_guard);
+                        return error e;
+                    }
+                }
+                if i_guard.reg != Gpr64.rcx {
+                    let m1 = self.code.try_mov_rr64(Gpr64.rcx, i_guard.reg);
+                    if m1 is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        self.release_use(i_guard);
+                        self.release_use(s_guard);
+                        return error e;
+                    }
+                }
+                let s1 = self.code.try_shr_cl(Gpr64.r11);
+                if s1 is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(i_guard);
+                    self.release_use(s_guard);
+                    return error e;
+                }
+                if save_rcx {
+                    let p2 = self.code.try_pop_r(Gpr64.rcx);
+                    if p2 is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        self.release_use(i_guard);
+                        self.release_use(s_guard);
+                        return error e;
+                    }
+                }
+                self.code.try_mov_rr64(dst_reg, Gpr64.r11)
+            }
+            if sh_res is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(i_guard);
+                self.release_use(s_guard);
+                return error e;
+            }
+            let a_res = self.code.try_and_ri32(dst_reg, 1i32);
+            self.regs.unlock_reg(d_guard);
+            self.release_use(i_guard);
+            self.release_use(s_guard);
+            a_res!;
+            self.bind_slot_reg(out_slot, dst_reg, true, false);
+            self.last_written_slot.* = out_slot;
+            return;
+        }
+        if hot.op == .bit_window and pkt.val_in.len_usize() >= 2usize {
+            -- Runtime `bit_window`: flush caller-saved so `rax`/`rcx`/`rdx` are free for exact shift+mask!
+            self.try_spill_caller_saved()!;
+            self.try_materialize_slot_into(self.val_slot_of(src_v), Gpr64.rax)!;
+            self
+                .try_materialize_slot_into(
+                    self.val_slot_of(graph.packet_val_in(pkt, 1usize).unwrap()),
+                    Gpr64.rcx,
+                )!;
+            self.code.try_shr_cl(Gpr64.rax)!;
+            if pkt.val_in.len_usize() >= 3usize {
+                -- `rdx = hi - lo`, `rcx = 64 - w`, `r11 = (~0u64) >> rcx` with `w==0 => 0`, `w>=64 => ~0`.
+                self
+                    .try_materialize_slot_into(
+                        self.val_slot_of(graph.packet_val_in(pkt, 2usize).unwrap()),
+                        Gpr64.rdx,
+                    )!;
+                let zero_lbl = map_tpde_enc(self.code.try_alloc_label())!;
+                let done_lbl = map_tpde_enc(self.code.try_alloc_label())!;
+                self.code.try_cmp_rr64(Gpr64.rdx, Gpr64.rcx)!;
+                map_tpde_enc(self.code.try_jcc_label(CondCode.be, zero_lbl))!;
+                self.code.try_sub_rr64(Gpr64.rdx, Gpr64.rcx)!;
+                self.code.try_cmp_ri32(Gpr64.rdx, 64i32)!;
+                map_tpde_enc(self.code.try_jcc_label(CondCode.ae, done_lbl))!;
+                self.code.try_mov_ri32(Gpr64.rcx, 64u32)!;
+                self.code.try_sub_rr64(Gpr64.rcx, Gpr64.rdx)!;
+                self.code.try_mov_ri64(Gpr64.r11, 0xFFFF_FFFF_FFFF_FFFFu64)!;
+                self.code.try_shr_cl(Gpr64.r11)!;
+                self.code.try_and_rr64(Gpr64.rax, Gpr64.r11)!;
+                map_tpde_enc(self.code.try_jmp_label(done_lbl))!;
+                map_tpde_enc_err(self.code.bind_label(zero_lbl))!;
+                self.code.try_xor_rr32(Gpr64.rax, Gpr64.rax)!;
+                map_tpde_enc_err(self.code.bind_label(done_lbl))!;
+            } else {
+                let w_const = graph.packet_aux(pkt, 0usize).unwrap_or(8u32);
+                if w_const == 0u32 {
+                    self.code.try_xor_rr32(Gpr64.rax, Gpr64.rax)!;
+                } else if w_const < 64u32 {
+                    self.code.try_mov_ri64(Gpr64.r11, 1u64.wrapping_shl(w_const) - 1u64)!;
+                    self.code.try_and_rr64(Gpr64.rax, Gpr64.r11)!;
+                }
+            }
+            self.bind_slot_reg(out_slot, Gpr64.rax, true, false);
+            self.last_written_slot.* = out_slot;
+            return;
+        }
+        let shift_bits = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).min(63u32);
+        let width_bits = if hot.op == .bit_index {
+            1u32
+        } else {
+            let end_bits = graph.packet_aux(pkt, 1usize).unwrap_or(shift_bits + 8u32);
+            if end_bits > shift_bits { end_bits - shift_bits } else { 0u32 }
+        }
+        let s_guard = self.try_load_val(self.val_slot_of(src_v))!;
+        let dst_reg = self.try_acquire_reg() match {
+            r! => r,
+            error e => {
+                self.release_use(s_guard);
+                return error e;
+            },
+        }
+        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        if width_bits == 0u32 {
+            let rz = self.code.try_xor_rr32(dst_reg, dst_reg);
+            self.regs.unlock_reg(d_guard);
+            self.release_use(s_guard);
+            rz!;
+        } else {
+            let r1 = self.code.try_mov_rr64(dst_reg, s_guard.reg);
+            if r1 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(s_guard);
+                return error e;
+            }
+            if shift_bits > 0u32 {
+                let r2 = self.code.try_shr_ri8(dst_reg, shift_bits.as(u8));
+                if r2 is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(s_guard);
+                    return error e;
+                }
+            }
+            if width_bits <= 30u32 {
+                let mask = (1u32.wrapping_shl(width_bits) - 1u32).as(i32);
+                let r3 = self.code.try_and_ri32(dst_reg, mask);
+                self.regs.unlock_reg(d_guard);
+                self.release_use(s_guard);
+                r3!;
+            } else if width_bits <= 63u32 {
+                let mask64 = 1u64.wrapping_shl(width_bits) - 1u64;
+                let r3 = self.code.try_mov_ri64(Gpr64.r11, mask64);
+                if r3 is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(s_guard);
+                    return error e;
+                }
+                let r4 = self.code.try_and_rr64(dst_reg, Gpr64.r11);
+                self.regs.unlock_reg(d_guard);
+                self.release_use(s_guard);
+                r4!;
+            } else {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(s_guard);
+            }
+        }
+        self.bind_slot_reg(out_slot, dst_reg, true, false);
+        self.last_written_slot.* = out_slot;
+    }
+
+    fn try_emit_bit_combine(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        hot: FlowNodeHotRow,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let v0? = graph.packet_val_in(pkt, 0usize) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let v1? = graph.packet_val_in(pkt, 1usize) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let g0 = self.try_load_val(self.val_slot_of(v0))!;
+        let g1 = self.try_load_val(self.val_slot_of(v1)) match {
+            g! => g,
+            error e => {
+                self.release_use(g0);
+                return error e;
+            },
+        }
+        let dst_reg = self.try_acquire_reg() match {
+            r! => r,
+            error e => {
+                self.release_use(g1);
+                self.release_use(g0);
+                return error e;
+            },
+        }
+        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        if hot.op == .bit_concat {
+            -- MSB-first Flurry `a ++ b` (`iir/src/views.fl:721`): val_in[0] = hi, val_in[1] = lo!
+            let lo_bits = graph.packet_aux(pkt, 0usize).unwrap_or(8u32).min(63u32);
+            let r1 = self.code.try_mov_rr64(dst_reg, g0.reg);
+            if r1 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(g1);
+                self.release_use(g0);
+                return error e;
+            }
+            let r2 = self.code.try_shl_ri8(dst_reg, lo_bits.as(u8));
+            if r2 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(g1);
+                self.release_use(g0);
+                return error e;
+            }
+            let r3 = self.code.try_or_rr64(dst_reg, g1.reg);
+            self.regs.unlock_reg(d_guard);
+            self.release_use(g1);
+            self.release_use(g0);
+            r3!;
+        } else {
+            -- Update bitfield: `aux = [start, width]` -> `(base & ~field_mask) | ((ins & low_mask) << start)`.
+            let start_bits = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).min(63u32);
+            let width_bits =
+                graph.packet_aux(pkt, 1usize).unwrap_or(64u32 - start_bits).min(64u32 - start_bits);
+            if width_bits == 0u32 {
+                let r0 = self.code.try_mov_rr64(dst_reg, g0.reg);
+                self.regs.unlock_reg(d_guard);
+                self.release_use(g1);
+                self.release_use(g0);
+                r0!;
+            } else if width_bits >= 64u32 {
+                let r0 = self.code.try_mov_rr64(dst_reg, g1.reg);
+                self.regs.unlock_reg(d_guard);
+                self.release_use(g1);
+                self.release_use(g0);
+                r0!;
+            } else {
+                let low_mask = 1u64.wrapping_shl(width_bits) - 1u64;
+                let field_mask = low_mask.wrapping_shl(start_bits);
+                let feats = self.features.*;
+                let r1 = self.code.try_mov_rr64(dst_reg, g0.reg);
+                if r1 is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(g1);
+                    self.release_use(g0);
+                    return error e;
+                }
+                let m1 = self.code.try_mov_ri64(Gpr64.r11, field_mask);
+                if m1 is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(g1);
+                    self.release_use(g0);
+                    return error e;
+                }
+                if feats.bmi1 {
+                    let m2 = self.code.try_andn_rrr64(dst_reg, Gpr64.r11, dst_reg);
+                    if m2 is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        self.release_use(g1);
+                        self.release_use(g0);
+                        return error e;
+                    }
+                } else {
+                    let m2 = self.code.try_not_r64(Gpr64.r11);
+                    if m2 is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        self.release_use(g1);
+                        self.release_use(g0);
+                        return error e;
+                    }
+                    let m3 = self.code.try_and_rr64(dst_reg, Gpr64.r11);
+                    if m3 is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        self.release_use(g1);
+                        self.release_use(g0);
+                        return error e;
+                    }
+                }
+                let i1 = self.code.try_mov_ri64(Gpr64.r11, low_mask);
+                if i1 is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(g1);
+                    self.release_use(g0);
+                    return error e;
+                }
+                let i2 = self.code.try_and_rr64(Gpr64.r11, g1.reg);
+                if i2 is error e do {
+                    self.regs.unlock_reg(d_guard);
+                    self.release_use(g1);
+                    self.release_use(g0);
+                    return error e;
+                }
+                if start_bits > 0u32 {
+                    let i3 = self.code.try_shl_ri8(Gpr64.r11, start_bits.as(u8));
+                    if i3 is error e do {
+                        self.regs.unlock_reg(d_guard);
+                        self.release_use(g1);
+                        self.release_use(g0);
+                        return error e;
+                    }
+                }
+                let r2 = self.code.try_or_rr64(dst_reg, Gpr64.r11);
+                self.regs.unlock_reg(d_guard);
+                self.release_use(g1);
+                self.release_use(g0);
+                r2!;
+            }
+        }
+        self.bind_slot_reg(out_slot, dst_reg, true, false);
+        self.last_written_slot.* = out_slot;
+    }
+
+    fn try_emit_scalar_cmp(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+        let lhs_v? = graph.packet_val_in(pkt, 0usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let rhs_v? = graph.packet_val_in(pkt, 1usize) else {
+            return error X86CodegenErr.MalformedFlowGraph;
+        }
+        let cmp_kind =
+            graph.packet_aux(pkt, 0usize).and_then(|c| FlowCmpKind.from_code(c)).unwrap_or(FlowCmpKind.eq);
+        let cc = CondCode.from_u8(cmp_kind.code_u8()).unwrap_or(CondCode.e);
+        let l_guard = self.try_load_val(self.val_slot_of(lhs_v))!;
+        if self.const_i32_of(rhs_v) is imm? do {
+            let dst_reg = self.try_acquire_reg() match {
+                r! => r,
+                error e => {
+                    self.release_use(l_guard);
+                    return error e;
+                },
+            }
+            let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+            let r1 = self.code.try_cmp_ri32(l_guard.reg, imm);
+            if r1 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(l_guard);
+                return error e;
+            }
+            let r2 = self.code.try_setcc_r8(cc, dst_reg);
+            if r2 is error e do {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(l_guard);
+                return error e;
+            }
+            let r3 = self.code.try_movzx_r32_r8(dst_reg, dst_reg);
+            self.regs.unlock_reg(d_guard);
+            self.release_use(l_guard);
+            r3!;
+            self.bind_slot_reg(out_slot, dst_reg, true, false);
+            self.last_written_slot.* = out_slot;
+            return;
+        }
+        let r_guard = self.try_load_val(self.val_slot_of(rhs_v)) match {
+            g! => g,
+            error e => {
+                self.release_use(l_guard);
+                return error e;
+            },
+        }
+        let dst_reg = self.try_acquire_reg() match {
+            r! => r,
+            error e => {
+                self.release_use(r_guard);
+                self.release_use(l_guard);
+                return error e;
+            },
+        }
+        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let r1 = self.code.try_cmp_rr64(l_guard.reg, r_guard.reg);
+        if r1 is error e do {
+            self.regs.unlock_reg(d_guard);
+            self.release_use(r_guard);
+            self.release_use(l_guard);
+            return error e;
+        }
+        let r2 = self.code.try_setcc_r8(cc, dst_reg);
+        if r2 is error e do {
+            self.regs.unlock_reg(d_guard);
+            self.release_use(r_guard);
+            self.release_use(l_guard);
+            return error e;
+        }
+        let r3 = self.code.try_movzx_r32_r8(dst_reg, dst_reg);
+        self.regs.unlock_reg(d_guard);
+        self.release_use(r_guard);
+        self.release_use(l_guard);
+        r3!;
+        self.bind_slot_reg(out_slot, dst_reg, true, false);
+        self.last_written_slot.* = out_slot;
+    }
+}

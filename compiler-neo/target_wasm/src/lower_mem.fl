@@ -1,0 +1,527 @@
+{-
+    Shadow-stack (`$sp`), aggregate, pointer arithmetic, linear memory load/store,
+    and optional/error packet lowering for `luna_target_wasm`.
+-}
+use encode.WasmFuncBody;
+use errors.WasmErr;
+use lower_flow.WasmLowerCtx;
+use luna_flow_ir.{FlowGraph, FlowNodeId, FlowRegionId}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+use types.{BlockType, ValType, WasmOp}
+
+impl:mem WasmLowerCtx<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn try_lower_const_str(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        fallback_data: u64,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        let dst = self.try_ensure_node_out(body, nid)!;
+        if graph.decode_packet(nid) is pkt? do {
+            let sym_id = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+            let byte_len = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+            let slot_off = self.alloc_stack_slot(16u32);
+            self.try_emit_frame_base(body)!;
+            body.try_i64_const(sym_id.as(i64))!;
+            body.try_mem_op(WasmOp.i64_store, 3u32, slot_off)!;
+            self.try_emit_frame_base(body)!;
+            body.try_i64_const(byte_len.as(i64))!;
+            body.try_mem_op(WasmOp.i64_store, 3u32, slot_off + 8u32)!;
+            self.try_emit_slot_addr_i64(body, slot_off)!;
+        } else {
+            body.try_i64_const(fallback_data'bitvec.as(i64))!;
+        }
+        body.try_local_set(dst)!;
+        self.last_written.* = dst;
+    }
+
+    fn try_lower_sym_addr(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        fallback_data: u64,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        let dst = self.try_ensure_node_out(body, nid)!;
+        let imm = if graph.decode_packet(nid) is pkt? do {
+            graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(i64)
+        } else {
+            fallback_data'bitvec.as(i64)
+        }
+        body.try_i64_const(imm)!;
+        body.try_local_set(dst)!;
+        self.last_written.* = dst;
+    }
+
+    fn try_lower_stack_slot(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        fallback_data: u64,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        let size = if graph.decode_packet(nid) is pkt? do {
+            graph.packet_aux(pkt, 0usize).unwrap_or(8u32)
+        } else {
+            let raw = fallback_data.as(u32);
+            if raw == 0u32 { 8u32 } else { raw }
+        }
+        let off = self.alloc_stack_slot(size);
+        let dst = self.try_ensure_node_out(body, nid)!;
+        self.try_emit_slot_addr_i64(body, off)!;
+        body.try_local_set(dst)!;
+        self.last_written.* = dst;
+    }
+
+    fn try_lower_agg_make(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
+        let n = pkt.val_in.len_usize();
+        let bytes = if n == 0usize { 8u32 } else { (n * 8usize).as(u32) }
+        let slot_off = self.alloc_stack_slot(bytes);
+        for fi in 0usize..n {
+            if graph.packet_val_in(pkt, fi) is fv? do {
+                let fl = self.try_ensure_val(body, fv)!;
+                self.try_emit_frame_base(body)!;
+                body.try_local_get(fl)!;
+                body.try_mem_op(WasmOp.i64_store, 3u32, slot_off + (fi * 8usize).as(u32))!;
+            }
+        }
+        let dst = self.try_ensure_node_out(body, nid)!;
+        self.try_emit_slot_addr_i64(body, slot_off)!;
+        body.try_local_set(dst)!;
+        self.last_written.* = dst;
+    }
+
+    fn try_lower_variant_make(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
+        let tag = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let n = pkt.val_in.len_usize();
+        let slot_off = self.alloc_stack_slot(((n + 1usize) * 8usize).as(u32));
+        self.try_emit_frame_base(body)!;
+        body.try_i64_const(tag.as(i64))!;
+        body.try_mem_op(WasmOp.i64_store, 3u32, slot_off)!;
+        for fi in 0usize..n {
+            if graph.packet_val_in(pkt, fi) is fv? do {
+                let fl = self.try_ensure_val(body, fv)!;
+                self.try_emit_frame_base(body)!;
+                body.try_local_get(fl)!;
+                body.try_mem_op(WasmOp.i64_store, 3u32, slot_off + ((fi + 1usize) * 8usize).as(u32))!;
+            }
+        }
+        let dst = self.try_ensure_node_out(body, nid)!;
+        self.try_emit_slot_addr_i64(body, slot_off)!;
+        body.try_local_set(dst)!;
+        self.last_written.* = dst;
+    }
+
+    fn try_lower_field_get(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
+        let base_v? = graph.packet_val_in(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }
+        let b_loc = self.try_ensure_val(body, base_v)!;
+        let dst = self.try_ensure_node_out(body, nid)!;
+        let aux_n = pkt.aux.len_usize();
+        let byte_off = if aux_n >= 3usize {
+            graph.packet_aux(pkt, aux_n - 3usize).unwrap_or(0u32)
+        } else {
+            graph.packet_aux(pkt, 0usize).unwrap_or(0u32)
+        }
+        let width = if aux_n >= 3usize {
+            graph.packet_aux(pkt, aux_n - 2usize).unwrap_or(8u32)
+        } else {
+            8u32
+        }
+        let is_addr = aux_n >= 3usize and graph.packet_aux(pkt, aux_n - 1usize).unwrap_or(0u32) != 0u32;
+
+        when {
+            width == 0u32 => body.try_i64_const(0i64)!,
+            is_addr => {
+                width match {
+                    1u32 => {
+                        body.try_local_get(b_loc)!;
+                        body.try_op(WasmOp.i32_wrap_i64)!;
+                        body.try_mem_op(WasmOp.i64_load8_u, 0u32, byte_off)!;
+                    },
+                    2u32 => {
+                        body.try_local_get(b_loc)!;
+                        body.try_op(WasmOp.i32_wrap_i64)!;
+                        body.try_mem_op(WasmOp.i64_load16_u, 1u32, byte_off)!;
+                    },
+                    4u32 => {
+                        body.try_local_get(b_loc)!;
+                        body.try_op(WasmOp.i32_wrap_i64)!;
+                        body.try_mem_op(WasmOp.i64_load32_u, 2u32, byte_off)!;
+                    },
+                    8u32 => {
+                        body.try_local_get(b_loc)!;
+                        body.try_op(WasmOp.i32_wrap_i64)!;
+                        body.try_mem_op(WasmOp.i64_load, 3u32, byte_off)!;
+                    },
+                    _ => {
+                        body.try_local_get(b_loc)!;
+                        if byte_off != 0u32 {
+                            body.try_i64_const(byte_off.as(i64))!;
+                            body.try_op(WasmOp.i64_add)!;
+                        }
+                    },
+                }
+            },
+            else => {
+                body.try_local_get(b_loc)!;
+                if byte_off > 0u32 and byte_off < 8u32 {
+                    body.try_i64_const((byte_off * 8u32).as(i64))!;
+                    body.try_op(WasmOp.i64_shr_u)!;
+                }
+                if width < 8u32 {
+                    let mask = builtin.math.wrapping_shl(1u64, width * 8u32) - 1u64;
+                    body.try_i64_const(mask'bitvec.as(i64))!;
+                    body.try_op(WasmOp.i64_and)!;
+                }
+            },
+        }
+        body.try_local_set(dst)!;
+        self.last_written.* = dst;
+    }
+
+    fn try_lower_ptr_field(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
+        let base_v? = graph.packet_val_in(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }
+        let offset = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let base_loc = self.try_ensure_val(body, base_v)!;
+        let dst = self.try_ensure_node_out(body, nid)!;
+        body.try_local_get(base_loc)!;
+        body.try_i64_const(offset.as(i64))!;
+        body.try_op(WasmOp.i64_add)!;
+        body.try_local_set(dst)!;
+        self.last_written.* = dst;
+    }
+
+    fn try_lower_ptr_elem(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
+        let base_v? = graph.packet_val_in(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }
+        let idx_v? = graph.packet_val_in(pkt, 1usize) else { return error WasmErr.MalformedFlowGraph; }
+        let elem_sz = graph.packet_aux(pkt, 0usize).unwrap_or(8u32);
+        let disp = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+        let base_loc = self.try_ensure_val(body, base_v)!;
+        let idx_loc = self.try_ensure_val(body, idx_v)!;
+        let dst = self.try_ensure_node_out(body, nid)!;
+        body.try_local_get(base_loc)!;
+        body.try_local_get(idx_loc)!;
+        if elem_sz != 1u32 {
+            body.try_i64_const(elem_sz.as(i64))!;
+            body.try_op(WasmOp.i64_mul)!;
+        }
+        body.try_op(WasmOp.i64_add)!;
+        if disp != 0u32 {
+            body.try_i64_const(disp.as(i64))!;
+            body.try_op(WasmOp.i64_add)!;
+        }
+        body.try_local_set(dst)!;
+        self.last_written.* = dst;
+    }
+
+    fn try_lower_mem_load(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
+        let ptr_v? = graph.packet_val_in(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }
+        let disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let width_hint = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+        let p_loc = self.try_ensure_val(body, ptr_v)!;
+        let dst = self.try_ensure_node_out(body, nid)!;
+        width_hint match {
+            0u32 => body.try_i64_const(0i64)!,
+            1u32 => {
+                body.try_local_get(p_loc)!;
+                body.try_op(WasmOp.i32_wrap_i64)!;
+                body.try_mem_op(WasmOp.i64_load8_u, 0u32, disp)!;
+            },
+            2u32 => {
+                body.try_local_get(p_loc)!;
+                body.try_op(WasmOp.i32_wrap_i64)!;
+                body.try_mem_op(WasmOp.i64_load16_u, 1u32, disp)!;
+            },
+            4u32 => {
+                body.try_local_get(p_loc)!;
+                body.try_op(WasmOp.i32_wrap_i64)!;
+                body.try_mem_op(WasmOp.i64_load32_u, 2u32, disp)!;
+            },
+            8u32 => {
+                body.try_local_get(p_loc)!;
+                body.try_op(WasmOp.i32_wrap_i64)!;
+                body.try_mem_op(WasmOp.i64_load, 3u32, disp)!;
+            },
+            _ => {
+                let slot_off = self.alloc_stack_slot(width_hint);
+                self.try_emit_slot_addr_i32(body, slot_off)!;
+                body.try_local_get(p_loc)!;
+                body.try_op(WasmOp.i32_wrap_i64)!;
+                if disp != 0u32 {
+                    body.try_i32_const(disp'bitvec.as(i32))!;
+                    body.try_op(WasmOp.i32_add)!;
+                }
+                body.try_i32_const(width_hint'bitvec.as(i32))!;
+                body.try_memory_copy()!;
+                self.try_emit_slot_addr_i64(body, slot_off)!;
+            },
+        }
+        body.try_local_set(dst)!;
+        self.last_written.* = dst;
+    }
+
+    fn try_lower_mem_store(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
+        let ptr_v? = graph.packet_val_in(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }
+        let val_v? = graph.packet_val_in(pkt, 1usize) else { return error WasmErr.MalformedFlowGraph; }
+        let disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        let width_hint = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+        let p_loc = self.try_ensure_val(body, ptr_v)!;
+        let v_loc = self.try_ensure_val(body, val_v)!;
+        width_hint match {
+            0u32 => {},
+            1u32 => {
+                body.try_local_get(p_loc)!;
+                body.try_op(WasmOp.i32_wrap_i64)!;
+                body.try_local_get(v_loc)!;
+                body.try_mem_op(WasmOp.i64_store8, 0u32, disp)!;
+            },
+            2u32 => {
+                body.try_local_get(p_loc)!;
+                body.try_op(WasmOp.i32_wrap_i64)!;
+                body.try_local_get(v_loc)!;
+                body.try_mem_op(WasmOp.i64_store16, 1u32, disp)!;
+            },
+            4u32 => {
+                body.try_local_get(p_loc)!;
+                body.try_op(WasmOp.i32_wrap_i64)!;
+                body.try_local_get(v_loc)!;
+                body.try_mem_op(WasmOp.i64_store32, 2u32, disp)!;
+            },
+            8u32 => {
+                body.try_local_get(p_loc)!;
+                body.try_op(WasmOp.i32_wrap_i64)!;
+                body.try_local_get(v_loc)!;
+                body.try_mem_op(WasmOp.i64_store, 3u32, disp)!;
+            },
+            _ => {
+                body.try_local_get(p_loc)!;
+                body.try_op(WasmOp.i32_wrap_i64)!;
+                if disp != 0u32 {
+                    body.try_i32_const(disp'bitvec.as(i32))!;
+                    body.try_op(WasmOp.i32_add)!;
+                }
+                body.try_local_get(v_loc)!;
+                body.try_op(WasmOp.i32_wrap_i64)!;
+                body.try_i32_const(width_hint'bitvec.as(i32))!;
+                body.try_memory_copy()!;
+            },
+        }
+    }
+
+    fn try_lower_opt_some(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        let dst = self.try_ensure_node_out(body, nid)!;
+        if graph.decode_packet(nid) is pkt? do {
+            if graph.packet_val_in(pkt, 0usize) is src_v? do {
+                body.try_local_get(self.try_ensure_val(body, src_v)!)!;
+            } else {
+                body.try_i64_const(0i64)!;
+            }
+        } else {
+            body.try_i64_const(0i64)!;
+        }
+        body.try_local_set(dst)!;
+        self.last_written.* = dst;
+    }
+
+    fn try_lower_err_wrap(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        let dst = self.try_ensure_node_out(body, nid)!;
+        let slot_off = self.alloc_stack_slot(16u32);
+        self.try_emit_frame_base(body)!;
+        if graph.decode_packet(nid) is pkt? do {
+            let tag = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+            body.try_i64_const(tag.as(i64))!;
+            body.try_mem_op(WasmOp.i64_store, 3u32, slot_off)!;
+            self.try_emit_frame_base(body)!;
+            if graph.packet_val_in(pkt, 0usize) is src_v? do {
+                body.try_local_get(self.try_ensure_val(body, src_v)!)!;
+            } else {
+                body.try_i64_const(0i64)!;
+            }
+            body.try_mem_op(WasmOp.i64_store, 3u32, slot_off + 8u32)!;
+        } else {
+            body.try_i64_const(0i64)!;
+            body.try_mem_op(WasmOp.i64_store, 3u32, slot_off)!;
+            self.try_emit_frame_base(body)!;
+            body.try_i64_const(0i64)!;
+            body.try_mem_op(WasmOp.i64_store, 3u32, slot_off + 8u32)!;
+        }
+        self.try_emit_slot_addr_i64(body, slot_off)!;
+        body.try_local_set(dst)!;
+        self.last_written.* = dst;
+    }
+
+    fn try_lower_err_elim(
+        *self,
+        graph: *FlowGraph<.A = GA, .allocator = ga>,
+        nid: FlowNodeId,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        GA: Type,
+        requires GA :- Allocator,
+        quote ga: lift *GA,
+    {
+        let dst = self.try_ensure_node_out(body, nid)!;
+        let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
+        let src_v? = graph.packet_val_in(pkt, 0usize) else { return error WasmErr.MalformedFlowGraph; }
+        let propagates = graph.packet_aux(pkt, 0usize).unwrap_or(0u32) != 0u32;
+        let catch_raw = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+        let s_loc = self.try_ensure_val(body, src_v)!;
+        let tag_loc = body.try_alloc_local(ValType.i64)!;
+
+        body.try_local_get(s_loc)!;
+        body.try_op(WasmOp.i32_wrap_i64)!;
+        body.try_mem_op(WasmOp.i64_load, 3u32, 0u32)!;
+        body.try_local_set(tag_loc)!;
+
+        body.try_local_get(s_loc)!;
+        body.try_op(WasmOp.i32_wrap_i64)!;
+        body.try_mem_op(WasmOp.i64_load, 3u32, 8u32)!;
+        body.try_local_set(dst)!;
+
+        body.try_local_get(tag_loc)!;
+        body.try_i64_const(0i64)!;
+        body.try_op(WasmOp.i64_ne)!;
+        body.try_if(BlockType.empty)!;
+        self.nesting_depth.* += 1u32;
+        when {
+            propagates => {
+                self.try_emit_restore_sp(body)!;
+                body.try_local_get(s_loc)!;
+                body.try_op(WasmOp.ret)!;
+            },
+            catch_raw != 0u32 => {
+                if FlowRegionId.new(catch_raw) is catch_rid? do {
+                    self.try_lower_region(graph, catch_rid, body)!;
+                    body.try_local_get(self.last_written.*)!;
+                    body.try_local_set(dst)!;
+                } else {
+                    body.try_op(WasmOp.unreachable)!;
+                }
+            },
+            else => body.try_op(WasmOp.unreachable)!,
+        }
+        body.try_op(WasmOp.end)!;
+        self.nesting_depth.* -= 1u32;
+        self.last_written.* = dst;
+    }
+}
