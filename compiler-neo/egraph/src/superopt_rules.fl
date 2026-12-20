@@ -1,0 +1,357 @@
+{-
+    `luna_egraph.superopt_rules` — Phase-1 热点基准内置 Tier-0 `ProofCert` 认证规则包。
+
+    覆盖目标工作负载（对齐 Proposal 0008 / 0013 与 Phase-1 `max-opt >= +5% avg / >= +20% peak`）：
+    1. `json_scan`：`vpmaxub + vpshufb` 单表 JSON 字符串停止字节判定；
+    2. `utf8_validate`：ASCII 高位快路径与 UTF-8 续字节符号比较（`x ^ 0x80 < 64`）；
+    3. `bitvec_automata`：BMI1 `blsr`、`andn`、`bextr` 与 `BitRangeFact` 冗余掩码消去；
+    4. `graph_csr` / `simd_memops`：2 的幂取模化掩码（`x % 16 == 0 <=> (x & 15) == 0`）。
+
+    硬契约：
+    - 每条规则均现场通过 Tier-0 `verify_bv8_predicate_rule` 256 态穷举精化验真，绝不伪造静态证书；
+    - 严格遵守 DR-0017（仅准入 `rule.target_features ⊆ active_features` 的规则）。
+-}
+use aegraph.AeSubOp;
+use builtin.math.{bit_and, bit_xor}
+use errors.RulePkgErr;
+use luna_base.{Blake3Hasher, Digest256, SymId, deliver_domain_alloc}
+use luna_pipeline.{IsaFeatureMask, PluginTrustTier, RulePkgId, SandboxLimits}
+use proof_cert.{ProofCert, verify_bv8_predicate_rule}
+use rule_loader.{DeclarativeRule, RulePackageDescriptor, RulePool, features_supported}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+
+pub const PHASE1_RULE_JSON_STOP_LUT: u32 = 1001u32;
+
+pub const PHASE1_RULE_UTF8_ASCII_MSB: u32 = 1002u32;
+
+pub const PHASE1_RULE_UTF8_CONT_CMP: u32 = 1003u32;
+
+pub const PHASE1_RULE_BMI1_BLSR: u32 = 1004u32;
+
+pub const PHASE1_RULE_BMI1_ANDN: u32 = 1005u32;
+
+pub const PHASE1_RULE_POW2_REM_MASK: u32 = 1006u32;
+
+pub const PHASE1_RULE_REDUNDANT_MASK: u32 = 1007u32;
+
+pub const PHASE1_RULE_BMI1_BEXTR: u32 = 1008u32;
+
+pub pure fn phase1_rule_label(id: SymId) -> ?str {
+    id.raw_u32() match {
+        1001u32 => "json_stop_vpmaxub_vpshufb",
+        1002u32 => "utf8_ascii_msb_fastpath",
+        1003u32 => "utf8_continuation_signed_cmp",
+        1004u32 => "bmi1_blsr_power_of_two_or_zero",
+        1005u32 => "bmi1_andn_disjoint_mask_clear",
+        1006u32 => "pow2_rem_to_bitmask",
+        1007u32 => "bitrange_redundant_mask_elim",
+        1008u32 => "bmi1_bextr_mid_nibble",
+        _ => null,
+    }
+}
+
+fn rule_digest_for(tag: str) -> Digest256 {
+    var h = Blake3Hasher.new();
+    h.write_str("FLRULE1.phase1.");
+    h.write_str(tag);
+    h.finish_256()
+}
+
+fn avx2_lut_features() -> IsaFeatureMask {
+    var m = IsaFeatureMask.X86_64_BASELINE;
+    m.ssse3 = true;
+    m.avx2 = true;
+    m
+}
+
+fn bmi1_features() -> IsaFeatureMask {
+    var m = IsaFeatureMask.X86_64_BASELINE;
+    m.bmi1 = true;
+    m
+}
+
+fn try_admit_if_supported(
+    pool: *RulePool<.A = A, .allocator = alloc>,
+    active_features: IsaFeatureMask,
+    rule_id_raw: u32,
+    match_op: AeSubOp,
+    replace_op: AeSubOp,
+    imm_mask: u64,
+    cost_delta: i16,
+    cert: ProofCert,
+) -> ![AllocErr, RulePkgErr] bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(pool, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(pool.rules_view(), .heap)
+            and system(),
+{
+    return false while not features_supported(cert.target_features, active_features);
+    let sym = SymId.new(rule_id_raw).unwrap();
+    let rule = DeclarativeRule {
+        rule_name: sym,
+        match_op: match_op,
+        replace_op: replace_op,
+        imm_mask: imm_mask,
+        cost_delta: cost_delta,
+        cert: cert,
+    }
+    pool.try_admit_rule(rule)!;
+    true
+}
+
+-- 构造并现场穷举验真全部 Phase-1 内置 Tier-0 规则，按 DR-0017 仅准入 active_features 支持的子集
+pub fn try_build_phase1_certified_rule_pool(
+    active_features: IsaFeatureMask,
+    .require_constant_time: bool = false,
+) -> ![AllocErr, RulePkgErr] RulePool<.A = A, .allocator = alloc>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = DefaultAllocator.default,
+{
+    var pool =
+        RulePool<.A = A, .allocator = alloc>
+            .new(
+                active_features,
+                .tier2_authorized = false,
+                .require_constant_time = require_constant_time,
+            );
+
+    -- 1. JSON 字符串停止字节单表加速（vpmaxub + vpshufb）
+    var json_tbl = Array<u8, 16usize>.from_repeat(0u8);
+    for i in 0usize..16usize {
+        json_tbl[i].* = bit_xor(i, 1usize).as(u8);
+    }
+    json_tbl[15usize].* = 31u8;
+    json_tbl[2usize].* = 34u8;
+    json_tbl[12usize].* = 92u8;
+
+    let c1 =
+        verify_bv8_predicate_rule(
+            SymId.new(PHASE1_RULE_JSON_STOP_LUT).unwrap(),
+            rule_digest_for("json_stop_vpmaxub_vpshufb"),
+            avx2_lut_features(),
+            true,
+            |_x: u8| true,
+            |x: u8| x < 32u8 or x == 34u8 or x == 92u8,
+            |x: u8| {
+                let y = if x > 31u8 { x } else { 31u8 }
+                let z = if y >= 128u8 { 0u8 } else { json_tbl[bit_and(y, 15u8).as(usize)].* }
+                y == z
+            },
+        )!;
+    let _ =
+        try_admit_if_supported(
+            pool.ref,
+            active_features,
+            PHASE1_RULE_JSON_STOP_LUT,
+            .bit_or,
+            .simd_byte_lut,
+            0u64,
+            -6i16,
+            c1,
+        )!;
+
+    -- 2. UTF-8 ASCII 高位快路径（x < 128 <=> (x & 0x80) == 0）
+    let c2 =
+        verify_bv8_predicate_rule(
+            SymId.new(PHASE1_RULE_UTF8_ASCII_MSB).unwrap(),
+            rule_digest_for("utf8_ascii_msb_fastpath"),
+            IsaFeatureMask.X86_64_BASELINE,
+            true,
+            |_x: u8| true,
+            |x: u8| x < 128u8,
+            |x: u8| bit_and(x, 0x80u8) == 0u8,
+        )!;
+    let _ =
+        try_admit_if_supported(
+            pool.ref,
+            active_features,
+            PHASE1_RULE_UTF8_ASCII_MSB,
+            .bit_and,
+            .cmov_select,
+            0x80u64,
+            -2i16,
+            c2,
+        )!;
+
+    -- 3. UTF-8 续字节有符号比较快路径（(x & 0xC0) == 0x80 <=> (x ^ 0x80) < 64）
+    let c3 =
+        verify_bv8_predicate_rule(
+            SymId.new(PHASE1_RULE_UTF8_CONT_CMP).unwrap(),
+            rule_digest_for("utf8_continuation_signed_cmp"),
+            IsaFeatureMask.X86_64_BASELINE,
+            true,
+            |_x: u8| true,
+            |x: u8| bit_and(x, 0xC0u8) == 0x80u8,
+            |x: u8| bit_xor(x, 0x80u8) < 64u8,
+        )!;
+    let _ =
+        try_admit_if_supported(
+            pool.ref,
+            active_features,
+            PHASE1_RULE_UTF8_CONT_CMP,
+            .bit_and,
+            .simd_byte_lut,
+            0xC0u64,
+            -3i16,
+            c3,
+        )!;
+
+    -- 4. BMI1 blsr：x & (x - 1) == 0 <=> x == 0 or popcnt(x) == 1
+    let c4 =
+        verify_bv8_predicate_rule(
+            SymId.new(PHASE1_RULE_BMI1_BLSR).unwrap(),
+            rule_digest_for("bmi1_blsr_power_of_two_or_zero"),
+            bmi1_features(),
+            true,
+            |_x: u8| true,
+            |x: u8| x == 0u8 or x.count_ones() == 1u32,
+            |x: u8| bit_and(x, x.wrapping_sub(1u8)) == 0u8,
+        )!;
+    let _ =
+        try_admit_if_supported(
+            pool.ref,
+            active_features,
+            PHASE1_RULE_BMI1_BLSR,
+            .bit_and,
+            .bit_blsr,
+            0u64,
+            -2i16,
+            c4,
+        )!;
+
+    -- 5. BMI1 andn：清除不相交掩码等价性（(x & 0x55) == 0 <=> (x & ~0x55) == x）
+    let c5 =
+        verify_bv8_predicate_rule(
+            SymId.new(PHASE1_RULE_BMI1_ANDN).unwrap(),
+            rule_digest_for("bmi1_andn_disjoint_mask_clear"),
+            bmi1_features(),
+            true,
+            |_x: u8| true,
+            |x: u8| bit_and(x, 0x55u8) == 0u8,
+            |x: u8| bit_and(x, bit_xor(0x55u8, 0xFFu8)) == x,
+        )!;
+    let _ =
+        try_admit_if_supported(
+            pool.ref,
+            active_features,
+            PHASE1_RULE_BMI1_ANDN,
+            .bit_and,
+            .bit_andn,
+            0x55u64,
+            -2i16,
+            c5,
+        )!;
+
+    -- 6. 2 的幂取模化按位与（(x % 16) == 0 <=> (x & 15) == 0）
+    let c6 =
+        verify_bv8_predicate_rule(
+            SymId.new(PHASE1_RULE_POW2_REM_MASK).unwrap(),
+            rule_digest_for("pow2_rem_to_bitmask"),
+            IsaFeatureMask.X86_64_BASELINE,
+            true,
+            |_x: u8| true,
+            |x: u8| (x % 16u8) == 0u8,
+            |x: u8| bit_and(x, 15u8) == 0u8,
+        )!;
+    let _ =
+        try_admit_if_supported(
+            pool.ref,
+            active_features,
+            PHASE1_RULE_POW2_REM_MASK,
+            .int_urem,
+            .bit_and,
+            15u64,
+            -11i16,
+            c6,
+        )!;
+
+    -- 7. BitRangeFact 冗余掩码消去（高位已知为 0 时 (x & 0x0F) == x）
+    let c7 =
+        verify_bv8_predicate_rule(
+            SymId.new(PHASE1_RULE_REDUNDANT_MASK).unwrap(),
+            rule_digest_for("bitrange_redundant_mask_elim"),
+            IsaFeatureMask.X86_64_BASELINE,
+            true,
+            |x: u8| bit_and(x, 0xF0u8) == 0u8,
+            |x: u8| bit_and(x, 0x0Fu8) == x,
+            |_x: u8| true,
+        )!;
+    let _ =
+        try_admit_if_supported(
+            pool.ref,
+            active_features,
+            PHASE1_RULE_REDUNDANT_MASK,
+            .bit_and,
+            .none,
+            0x0Fu64,
+            -1i16,
+            c7,
+        )!;
+
+    -- 8. BMI1 bextr 位段提取融合（((x >> 2) & 0x0F) == 0x0A <=> (x & 0x3C) == 0x28）
+    let c8 =
+        verify_bv8_predicate_rule(
+            SymId.new(PHASE1_RULE_BMI1_BEXTR).unwrap(),
+            rule_digest_for("bmi1_bextr_mid_nibble"),
+            bmi1_features(),
+            true,
+            |_x: u8| true,
+            |x: u8| bit_and(x.wrapping_shr(2u32), 0x0Fu8) == 0x0Au8,
+            |x: u8| bit_and(x, 0x3Cu8) == 0x28u8,
+        )!;
+    let _ =
+        try_admit_if_supported(
+            pool.ref,
+            active_features,
+            PHASE1_RULE_BMI1_BEXTR,
+            .bit_and,
+            .bit_bextr,
+            0x0402u64,
+            -2i16,
+            c8,
+        )!;
+
+    -- 注册规则包描述符（仅记录当前 active_features 下实际准入的规则数）
+    let admitted = pool.rule_count().as(u32);
+    if admitted > 0u32 {
+        let pkg_desc = RulePackageDescriptor {
+            pkg_id: RulePkgId.new(1u32).unwrap(),
+            pkg_name: SymId.new(1000u32).unwrap(),
+            pkg_digest: rule_digest_for("phase1-core-pack"),
+            tier: PluginTrustTier.tier0_declarative,
+            limits: SandboxLimits { fuel_budget: 0u64, max_linear_mem_bytes: 0u32, wall_timeout_ms: 0u32 },
+            target_features: IsaFeatureMask.EMPTY,
+            rule_count: admitted,
+            all_rules_certified: true,
+        }
+        pool.try_load_package(pkg_desc, null)!;
+    }
+
+    pool
+}
+
+pub fn build_phase1_certified_rule_pool(
+    active_features: IsaFeatureMask,
+    .require_constant_time: bool = false,
+) -> !DecideAllocErr(alloc) !RulePkgErr RulePool<.A = A, .allocator = alloc>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = DefaultAllocator.default,
+{
+    deliver_domain_alloc<alloc>(
+        RulePkgErr,
+        try_build_phase1_certified_rule_pool<
+            .A = A,
+            .alloc = alloc>(active_features, .require_constant_time = require_constant_time),
+    )
+}

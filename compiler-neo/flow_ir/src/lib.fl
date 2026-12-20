@@ -17,6 +17,7 @@ pub use ho_dosl.{
     ensure_volatile_chain,
     try_build_state_partition,
 }
+pub use hoist_opt.{HoistReport, hoist_loop_invariants_with_lospre, try_hoist_loop_invariants_with_lospre}
 pub use ids.{DialectOpId, FlowNodeId, FlowRegionId, FlowValId, NestNodeId, SplNodeId, StateChainId}
 pub use inline_summary.{
     DEFAULT_INLINE_COST_BUDGET,
@@ -31,6 +32,7 @@ pub use inline_summary.{
     SpliceReport,
     build_inline_summary,
     check_inline_gates,
+    is_hot_inline_profitable,
     try_build_inline_summary,
     try_splice_lambda_into_call,
 }
@@ -52,7 +54,15 @@ pub use lospre.{
     solve_lospre_candidate,
     try_solve_lospre_candidate,
 }
-pub use lower_iir.{LowerResult, lower_iir_to_flow, map_raw_iir_op, try_lower_iir_to_flow, verify_flow_graph}
+pub use lower_iir.{
+    LowerResult,
+    lower_iir_to_flow,
+    lower_iir_to_flow_structured,
+    map_raw_iir_op,
+    try_lower_iir_to_flow,
+    try_lower_iir_to_flow_structured,
+    verify_flow_graph,
+}
 pub use nesting.{NestNodeRow, NestingTree, NestingTreeDisplay, build_nesting_tree, try_build_nesting_tree}
 pub use ops.{
     EarlyExitKind,

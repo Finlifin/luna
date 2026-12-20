@@ -66,6 +66,7 @@ unsafe impl Send for FrameBudget {}
 unsafe impl Sync for FrameBudget {}
 
 pub struct FrozenFlowNode {
+    pub orig_node_raw: u32,
     pub op: FlowOpKind,
     pub flags: FlowNodeFlags,
     pub result_ty: TypeId,
@@ -90,6 +91,7 @@ where
     pub node_count: u32,
     pub region_count: u32,
     pub state_chain_count: u32,
+    pub arg_vals: Vec<u32, .A = A, .allocator = allocator>,
     pub nodes: Vec<FrozenFlowNode, .A = A, .allocator = allocator>,
     pub extra: Vec<u32, .A = A, .allocator = allocator>,
 }
@@ -182,6 +184,7 @@ where
     let keep_slice = not (hint matches .never) and live_count <= max_slice_nodes;
 
     var has_slice = false;
+    var frozen_args = Vec<u32, .A = A, .allocator = alloc>.new();
     var frozen = Vec<FrozenFlowNode, .A = A, .allocator = alloc>.new();
     var frozen_extra = Vec<u32, .A = A, .allocator = alloc>.new();
     var slice_root = FlowRegionId.from_index(0usize).unwrap();
@@ -189,6 +192,13 @@ where
         if graph.root_region.* is root_r? do {
             slice_root = root_r;
             has_slice = true;
+            if graph.region_row(root_r) is root_row? do {
+                for a_i in 0usize..root_row.args.len_usize() {
+                    if graph.extra_word(root_row.args.start_usize() + a_i) is aw? do {
+                        frozen_args.try_push(aw)!;
+                    }
+                }
+            }
             frozen.try_reserve(live_count.as(usize))!;
             for i in 0usize..graph.node_count() {
                 let nid = FlowNodeId.from_index(i).unwrap();
@@ -217,6 +227,7 @@ where
                 frozen
                     .try_push(
                         FrozenFlowNode {
+                            orig_node_raw: nid.raw_u32(),
                             op: hot.op,
                             flags: hot.flags,
                             result_ty: hot.result_ty,
@@ -234,6 +245,7 @@ where
         node_count: if has_slice { live_count } else { 0u32 },
         region_count: if has_slice { graph.region_count().as(u32) } else { 0u32 },
         state_chain_count: if has_slice { graph.state_chain_count().as(u32) } else { 0u32 },
+        arg_vals: frozen_args,
         nodes: frozen,
         extra: frozen_extra,
     }
@@ -316,6 +328,36 @@ where
     return error FlowErr.InvalidSummary while not summary.has_body_slice.*;
 }
 
+-- Phase-1 热点辅助函数内联收益判定：循环内调用的热点纯/叶小函数（如 fnv_mix/rotl64/xorshift64/short memcpy）
+-- 享受 4x 预算加成，同时严格遵守 DR-0017 ISA 特性、CertifiedBound 帧上界、never/cold 与递归深度门禁！
+pub fn is_hot_inline_profitable(
+    summary: *InlineSummary<.A = A, .allocator = alloc>,
+    cfg: InlineGateConfig,
+    call_in_loop: bool,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var effective_cfg = cfg;
+    if call_in_loop and not cfg.caller_is_cold and not summary.is_recursive.* {
+        effective_cfg.cost_budget = cfg.cost_budget.saturating_mul(4u32);
+    }
+    check_inline_gates(summary, effective_cfg) match {
+        _! => true,
+        error _ => false,
+    }
+}
+
+fn lookup_val_remap(pairs: Slice<Tuple<u32, u32>>, orig_val: u32) -> u32 {
+    for i in 0usize..pairs.len() {
+        let (k, v) = pairs[i].*;
+        return v while k == orig_val;
+    }
+    orig_val
+}
+
 fn try_splice_lambda_body(
     caller: *FlowGraph<.A = A, .allocator = alloc>,
     apply_node: FlowNodeId,
@@ -330,6 +372,22 @@ where
 {
     let target_region = apply_hot.region;
     let slice_ref = callee.body_slice;
+
+    -- β-归约值替换表：先将 callee 根区域形参映射到 apply_direct 实参，再增量登记拼接节点的输出值！
+    var val_remap = Vec<Tuple<u32, u32>, .A = A, .allocator = alloc>.new();
+    if caller.decode_packet(apply_node) is apply_pkt? do {
+        let n_bind = if slice_ref.arg_vals.len() < apply_pkt.val_in.len_usize() {
+            slice_ref.arg_vals.len()
+        } else {
+            apply_pkt.val_in.len_usize()
+        }
+        for k in 0usize..n_bind {
+            let formal_raw = slice_ref.arg_vals[k].*;
+            if caller.packet_val_in(apply_pkt, k) is actual_v? do {
+                val_remap.try_push((formal_raw, actual_v.raw_u32()))!;
+            }
+        }
+    }
 
     var spliced: u32 = 0u32;
     var merged_drops: u32 = 0u32;
@@ -353,6 +411,19 @@ where
             for j in p_start..p_end {
                 if slice_ref.extra.get(j) is w? do {
                     pkt_words.try_push(w)!;
+                }
+            }
+
+            -- 对 Packet 中 [4 .. 4 + n_vin) 段内的所有 FlowValId 执行 β-归约替换！
+            if pkt_words.len() >= 4usize {
+                let n_vin = pkt_words.get(0usize).unwrap().as(usize);
+                let vin_end = 4usize + n_vin;
+                if vin_end <= pkt_words.len() {
+                    for vi in 4usize..vin_end {
+                        let old_v = pkt_words.get(vi).unwrap();
+                        let new_v = lookup_val_remap(val_remap.as_slice(), old_v);
+                        pkt_words.set(vi, new_v);
+                    }
                 }
             }
             let es = caller.try_push_extra_words(pkt_words.as_slice())!;
@@ -390,22 +461,37 @@ where
                     },
                     luna_pool.RuntimeEnvId.empty,
                 )!;
+        if FlowValId.out_at(fnode.orig_node_raw) is old_out? do {
+            if FlowValId.out_at(pushed.raw_u32()) is new_out? do {
+                val_remap.try_push((old_out.raw_u32(), new_out.raw_u32()))!;
+            }
+        }
         spliced_ids.try_push(pushed.raw_u32())!;
         last_node = pushed;
         spliced += 1u32;
     }
 
-    -- 将新拼接节点追加进 target_region.nodes 列表（保证区域节点表与新节点一致）
+    -- 将新拼接节点原位插入 target_region.nodes 中 apply_node 所在位置（保持拓扑支配顺序！）
     if not spliced_ids.is_empty() {
         if caller.region_row(target_region) is prev_rrow? do {
             var merged_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+            var inserted_at_apply = false;
             for k in 0usize..prev_rrow.nodes.len_usize() {
                 if caller.extra_word(prev_rrow.nodes.start_usize() + k) is w? do {
-                    merged_nodes.try_push(w)!;
+                    if w == apply_node.raw_u32() and not inserted_at_apply {
+                        for sk in 0usize..spliced_ids.len() {
+                            merged_nodes.try_push(spliced_ids[sk].*)!;
+                        }
+                        inserted_at_apply = true;
+                    } else {
+                        merged_nodes.try_push(w)!;
+                    }
                 }
             }
-            for k in 0usize..spliced_ids.len() {
-                merged_nodes.try_push(spliced_ids[k].*)!;
+            if not inserted_at_apply {
+                for sk in 0usize..spliced_ids.len() {
+                    merged_nodes.try_push(spliced_ids[sk].*)!;
+                }
             }
             let new_nodes_slice = caller.try_push_extra_words(merged_nodes.as_slice())!;
             var next_rrow = prev_rrow;
@@ -418,6 +504,72 @@ where
     var dead_apply = apply_hot;
     dead_apply.flags = apply_hot.flags.with_dead(true);
     caller.try_update_hot_row(apply_node, dead_apply)!;
+
+    -- 将调用方全图所有引用 out_at(apply_node) 的消费者 val_in 与区域 results 重定向至拼接结果节点！
+    if last_node is res_nid? do {
+        if FlowValId.out_at(apply_node.raw_u32()) is old_apply_v? do {
+            if FlowValId.out_at(res_nid.raw_u32()) is new_res_v? do {
+                let old_raw = old_apply_v.raw_u32();
+                let new_raw = new_res_v.raw_u32();
+                if old_raw != new_raw {
+                    for ni in 0usize..caller.node_count() {
+                        let cnid = FlowNodeId.from_index(ni).ok_or(AllocErr.InvalidLayout)!;
+                        let chot? = caller.hot_row(cnid) else { continue; }
+                        continue while chot.flags.is_dead or not chot.flags.is_packet;
+                        let pstart = chot.data'bitvec[0..32].as(u32).as(usize);
+                        let plen = chot.data'bitvec[32..64].as(u32).as(usize);
+                        continue while plen < 4usize;
+                        let n_vin = caller.extra_word(pstart).unwrap_or(0u32).as(usize);
+                        continue while n_vin == 0usize or 4usize + n_vin > plen;
+                        var hit_use = false;
+                        for vi in 0usize..n_vin {
+                            if caller.extra_word(pstart + 4usize + vi).unwrap_or(0u32) == old_raw {
+                                hit_use = true;
+                                break;
+                            }
+                        }
+                        continue while not hit_use;
+                        var pwords = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(plen)!;
+                        for j in 0usize..plen {
+                            pwords.try_push(caller.extra_word(pstart + j).unwrap_or(0u32))!;
+                        }
+                        for vi in 0usize..n_vin {
+                            if pwords.get(4usize + vi).unwrap() == old_raw {
+                                pwords.set(4usize + vi, new_raw);
+                            }
+                        }
+                        let es = caller.try_push_extra_words(pwords.as_slice())!;
+                        var next_chot = chot;
+                        next_chot.data = pack2(es.start, es.len);
+                        caller.try_update_hot_row(cnid, next_chot)!;
+                    }
+                    for ri in 0usize..caller.region_count() {
+                        let crid = FlowRegionId.from_index(ri).ok_or(AllocErr.InvalidLayout)!;
+                        let crrow? = caller.region_row(crid) else { continue; }
+                        continue while crrow.results.len == 0u32;
+                        let rs = crrow.results.start_usize();
+                        let rl = crrow.results.len_usize();
+                        var hit_res = false;
+                        for j in 0usize..rl {
+                            if caller.extra_word(rs + j).unwrap_or(0u32) == old_raw {
+                                hit_res = true;
+                                break;
+                            }
+                        }
+                        continue while not hit_res;
+                        var rwords = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(rl)!;
+                        for j in 0usize..rl {
+                            let w = caller.extra_word(rs + j).unwrap_or(0u32);
+                            rwords.try_push(if w == old_raw { new_raw } else { w })!;
+                        }
+                        var next_crrow = crrow;
+                        next_crrow.results = caller.try_push_extra_words(rwords.as_slice())!;
+                        caller.try_update_region_row(crid, next_crrow)!;
+                    }
+                }
+            }
+        }
+    }
 
     SpliceReport {
         spliced_nodes: spliced,

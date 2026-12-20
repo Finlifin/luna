@@ -120,6 +120,17 @@ pub pure fn default_microarch_cost(row: ENodeRow) -> MicroArchCost {
         }
     }
     row.sub_op match {
+        .int_sdiv
+        or .int_udiv
+        or .int_srem
+        or .int_urem =>
+            MicroArchCost {
+                latency_x10: 140u32,
+                uops_x10: 100u32,
+                reg_pressure_delta: 2i16,
+                code_bytes: 5u16,
+                frame_delta_bytes: 0u16,
+            },
         .int_mul =>
             MicroArchCost {
                 latency_x10: 30u32,
@@ -128,15 +139,55 @@ pub pure fn default_microarch_cost(row: ENodeRow) -> MicroArchCost {
                 code_bytes: 4u16,
                 frame_delta_bytes: 0u16,
             },
-        .bit_shl or .bit_shr or .int_add or .int_sub or .bit_and or .bit_or or .bit_xor => {
+        .bit_rotl
+        or .bit_rotr
+        or .bit_andn
+        or .bit_blsr
+        or .bit_blsi
+        or .cmov_select =>
+            MicroArchCost {
+                latency_x10: 10u32,
+                uops_x10: 10u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 4u16,
+                frame_delta_bytes: 0u16,
+            },
+        .bit_bextr
+        or .bit_popcnt
+        or .bit_tzcnt
+        or .bit_lzcnt
+        or .bit_pext =>
+            MicroArchCost {
+                latency_x10: 20u32,
+                uops_x10: 10u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 5u16,
+                frame_delta_bytes: 0u16,
+            },
+        .simd_byte_lut
+        or .simd_prefix_xor =>
+            MicroArchCost {
+                latency_x10: 15u32,
+                uops_x10: 10u32,
+                reg_pressure_delta: 0i16,
+                code_bytes: 5u16,
+                frame_delta_bytes: 0u16,
+            },
+        .bit_shl
+        or .bit_shr
+        or .bit_sar
+        or .int_add
+        or .int_sub
+        or .bit_and
+        or .bit_or
+        or .bit_xor =>
             MicroArchCost {
                 latency_x10: 10u32,
                 uops_x10: 10u32,
                 reg_pressure_delta: 0i16,
                 code_bytes: 3u16,
                 frame_delta_bytes: 0u16,
-            }
-        },
+            },
         _ =>
             MicroArchCost {
                 latency_x10: 15u32,

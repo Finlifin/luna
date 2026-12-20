@@ -1,0 +1,437 @@
+{-
+    `luna_flow_ir.hoist_opt` — HO-DOSL `separated` 守卫 + LOSPRE 寄存器压力封顶的循环不变量外提（LICM）。
+
+    核心不变量（对齐 `midend-rvsdg-egraph-cursor.md` §4 & `midend-spl-pcsp-lospre.md` §3）：
+    - 仅在 `RegionKind.theta` 循环子区域内搜索可外提候选，外提目标严格为其词法父区域 `parent_region`；
+    - 两类合法不变量：
+      1. **纯不变量**（`purity >= P4`, `not has_state_edge`, `no_trap`）：所有操作数的 `NestingTree.def_scope_of`
+         均严格位于 `parent_region` 或其祖先；
+      2. **HO-DOSL 分离只读/独立链载荷**（`op == .mem_load`, `not is_volatile`）：地址操作数不变量，
+         且其 `StateChainId` 与循环体内所有写内存/调用/效应/展开节点两两严格不相交（`separated`）；
+    - **LOSPRE 寄存器压力封顶门禁**：实时追踪循环头活跃 GPR 压力，达到 `gpr_budget - pressure_margin`
+      立即停提（`skipped_high_pressure`），根治传统盲目 LICM 撑爆寄存器诱发的 spill 风暴（目标：
+      `graph_csr`、`simd_memops`、`json_scan`、`utf8_validate`）；
+    - 全程包裹 `Linear FlowTx` 事务并校验 `verify_flow_graph`，失败零污染回滚。
+-}
+use errors.FlowErr;
+use graph.FlowGraph;
+use ids.{FlowNodeId, FlowRegionId, NestNodeId}
+use lospre.LospreConfig;
+use lower_iir.verify_flow_graph;
+use luna_base.deliver_domain_alloc;
+use nesting.{NestingTree, try_build_nesting_tree}
+use ops.{FlowOpKind, RegionKind, StateChainKind, purity_rank}
+use std.mem.{AllocErr, Allocator, DecideAllocErr}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub struct HoistReport {
+    pub pure_hoisted: u32,
+    pub separated_loads_hoisted: u32,
+    pub skipped_high_pressure: u32,
+    pub skipped_aliasing: u32,
+    pub skipped_nesting: u32,
+}
+
+derive Clone, Copy, Eq, Debug for HoistReport;
+
+unsafe impl Send for HoistReport {}
+
+unsafe impl Sync for HoistReport {}
+
+impl HoistReport {
+    pub const EMPTY: Self = Self {
+        pure_hoisted: 0u32,
+        separated_loads_hoisted: 0u32,
+        skipped_high_pressure: 0u32,
+        skipped_aliasing: 0u32,
+        skipped_nesting: 0u32,
+    }
+
+    pub pure fn total_hoisted(self) -> u32 = self.pure_hoisted + self.separated_loads_hoisted;
+}
+
+pure fn op_may_mutate_state(op: FlowOpKind) -> bool {
+    op match {
+        .mem_store
+        or .bit_mem_write
+        or .apply_direct
+        or .apply_indirect
+        or .apply_dyn
+        or .intrinsic_call
+        or .handle_scope
+        or .eff_request
+        or .eff_resume
+        or .eff_stack_pool
+        or .osdc_drop_node
+        or .osdc_drop_call
+        or .runtime_trap
+        or .dialect_ext => true,
+        _ => false,
+    }
+}
+
+fn is_opaque_effect_or_call(op: FlowOpKind) -> bool {
+    op match {
+        .apply_direct
+        or .apply_indirect
+        or .apply_dyn
+        or .eff_request
+        or .eff_resume
+        or .osdc_drop_call
+        or .osdc_drop_node
+        or .dialect_ext => true,
+        _ => false,
+    }
+}
+
+fn contains_u32(slice: Slice<u32>, needle: u32) -> bool {
+    for i in 0usize..slice.len() {
+        return true while slice[i].* == needle;
+    }
+    false
+}
+
+-- 检查节点的所有值输入是否均定义在 target_nest（或其祖先）作用域内（含本轮已外提节点）
+fn all_operands_invariant(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nesting: *NestingTree<.A = A, .allocator = alloc>,
+    nid: FlowNodeId,
+    target_nest: NestNodeId,
+    hoisted_nodes: Slice<u32>,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let hot? = graph.hot_row(nid) else { return false; }
+    return true while not hot.flags.is_packet;
+    let pkt? = graph.decode_packet(nid) else { return false; }
+    for k in 0usize..pkt.val_in.len_usize() {
+        let vid? = graph.packet_val_in(pkt, k) else { return false; }
+        if vid.is_node_out() and contains_u32(hoisted_nodes, vid.slot_index().as(u32)) {
+            continue;
+        }
+        let def_n? = nesting.def_scope_of(vid) else { return false; }
+        return false while not nesting.is_ancestor(def_n, target_nest);
+    }
+    true
+}
+
+fn state_chains_strictly_disjoint(a: StateChainKind, b: StateChainKind) -> bool {
+    (a, b) match {
+        (.mem_disjoint(g1), .mem_disjoint(g2)) => g1 != g2,
+        _ => false,
+    }
+}
+
+-- 检查两节点的 state_in / state_out 集合是否严格不相交（HO-DOSL separated 守卫）
+-- 任何不透明调用/效应/方言/volatile/非 mem_disjoint 链（如 system_io/unwind_drop）均与一切带状态 load 保守别名！
+fn nodes_state_separated(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    load_nid: FlowNodeId,
+    writer_nid: FlowNodeId,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let fl? = graph.flags_of(load_nid) else { return false; }
+    let fw? = graph.flags_of(writer_nid) else { return false; }
+    let w_op? = graph.op_of(writer_nid) else { return false; }
+    return false while fl.is_volatile or fw.is_volatile;
+
+    -- 纯只读脱链 load（无状态边）与一切非 volatile 写/调用天然分离！
+    return true while not fl.has_state_edge;
+
+    -- 不透明调用/效应/方言/OSDC drop 可能写任意可变内存，与带状态 load 保守别名！
+    return false while is_opaque_effect_or_call(w_op);
+    return true while not fw.has_state_edge;
+
+    let pl? = graph.decode_packet(load_nid) else { return false; }
+    let pw? = graph.decode_packet(writer_nid) else { return false; }
+    return false while pl.state_in.len_usize() == 0usize;
+    for i in 0usize..pl.state_in.len_usize() {
+        let sl? = graph.packet_state_in(pl, i) else { return false; }
+        let kl? = graph.state_chain_kind(sl) else { return false; }
+        for j in 0usize..pw.state_in.len_usize() {
+            let sw? = graph.packet_state_in(pw, j) else { return false; }
+            let kw? = graph.state_chain_kind(sw) else { return false; }
+            return false while not state_chains_strictly_disjoint(kl, kw);
+        }
+        for j in 0usize..pw.state_out.len_usize() {
+            let sw? = graph.packet_state_out(pw, j) else { return false; }
+            let kw? = graph.state_chain_kind(sw) else { return false; }
+            return false while not state_chains_strictly_disjoint(kl, kw);
+        }
+    }
+    true
+}
+
+-- 收集循环区域（含其所有嵌套子区域）内的全部可能写状态节点
+fn collect_subtree_writers(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nesting: *NestingTree<.A = A, .allocator = alloc>,
+    loop_nest: NestNodeId,
+    out_writers: *Vec<FlowNodeId, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    for r in 0usize..graph.region_count() {
+        let rid = FlowRegionId.from_index(r).ok_or(AllocErr.InvalidLayout)!;
+        let rn? = nesting.nest_for_region(rid) else { continue; }
+        continue while not nesting.is_ancestor(loop_nest, rn);
+        let rrow? = graph.region_row(rid) else { continue; }
+        for k in 0usize..rrow.nodes.len_usize() {
+            let nw? = graph.extra_word(rrow.nodes.start_usize() + k) else { continue; }
+            let nid? = FlowNodeId.new(nw) else { continue; }
+            let hot? = graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead;
+            if op_may_mutate_state(hot.op) {
+                out_writers.try_push(nid)!;
+            }
+        }
+    }
+}
+
+-- 在事务内将 `nid` 从 `loop_rid` 迁出并插入 `parent_rid` 中 `owner_theta` 之前
+fn try_relocate_node_before_theta(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nid: FlowNodeId,
+    loop_rid: FlowRegionId,
+    parent_rid: FlowRegionId,
+    owner_theta: ?FlowNodeId,
+) -> ![AllocErr, FlowErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let hot? = graph.hot_row(nid) else { return error FlowErr.InvalidNodeId; }
+    var moved_hot = hot;
+    moved_hot.region = parent_rid;
+    graph.try_update_hot_row(nid, moved_hot)!;
+
+    -- 1. 从 loop_rid.nodes 移除 nid
+    let lrow? = graph.region_row(loop_rid) else { return error FlowErr.InvalidRegionId; }
+    var next_loop_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+    for k in 0usize..lrow.nodes.len_usize() {
+        if graph.extra_word(lrow.nodes.start_usize() + k) is w? do {
+            if w != nid.raw_u32() {
+                next_loop_nodes.try_push(w)!;
+            }
+        }
+    }
+    let lslice = graph.try_push_extra_words(next_loop_nodes.as_slice())!;
+    var updated_lrow = lrow;
+    updated_lrow.nodes = lslice;
+    graph.try_update_region_row(loop_rid, updated_lrow)!;
+
+    -- 2. 插入 parent_rid.nodes 中 owner_theta 节点之前（保证支配顺序）
+    let prow? = graph.region_row(parent_rid) else { return error FlowErr.InvalidRegionId; }
+    var next_parent_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+    var inserted = false;
+    for k in 0usize..prow.nodes.len_usize() {
+        if graph.extra_word(prow.nodes.start_usize() + k) is w? do {
+            if not inserted {
+                if owner_theta is owner? do {
+                    if w == owner.raw_u32() {
+                        next_parent_nodes.try_push(nid.raw_u32())!;
+                        inserted = true;
+                    }
+                }
+            }
+            next_parent_nodes.try_push(w)!;
+        }
+    }
+    if not inserted {
+        next_parent_nodes.try_push(nid.raw_u32())!;
+    }
+    let pslice = graph.try_push_extra_words(next_parent_nodes.as_slice())!;
+    var updated_prow = prow;
+    updated_prow.nodes = pslice;
+    graph.try_update_region_row(parent_rid, updated_prow)!;
+}
+
+fn try_hoist_body(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    cfg: LospreConfig,
+    base_loop_gpr_pressure: u16,
+) -> ![AllocErr, FlowErr] HoistReport
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var report = HoistReport.EMPTY;
+    let nesting = try_build_nesting_tree(graph)!;
+    let pressure_cap = if cfg.gpr_budget > cfg.pressure_margin {
+        cfg.gpr_budget - cfg.pressure_margin
+    } else {
+        0u16
+    }
+
+    for r in 0usize..graph.region_count() {
+        let loop_rid = FlowRegionId.from_index(r).ok_or(AllocErr.InvalidLayout)!;
+        let lrow? = graph.region_row(loop_rid) else { continue; }
+        continue while not (lrow.kind matches .theta);
+        let parent_rid? = lrow.parent else { continue; }
+        let loop_nest? = nesting.nest_for_region(loop_rid) else { continue; }
+        let parent_nest? = nesting.nest_for_region(parent_rid) else { continue; }
+
+        var writers = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+        collect_subtree_writers(graph, nesting.ref, loop_nest, writers.ref)!;
+
+        -- 估算循环入口当前活跃寄存器压力：外部自由变量数 + 基准压力
+        let fv_live = nesting.free_var_count(loop_nest).as(u16);
+        var cur_pressure = base_loop_gpr_pressure.saturating_add(fv_live);
+
+        -- 快照循环内候选节点，避免边迭代边修改 region.nodes
+        var cands = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+        for k in 0usize..lrow.nodes.len_usize() {
+            if graph.extra_word(lrow.nodes.start_usize() + k) is w? do {
+                if FlowNodeId.new(w) is nid? do {
+                    cands.try_push(nid)!;
+                }
+            }
+        }
+
+        var hoisted_in_loop = Vec<u32, .A = A, .allocator = alloc>.new();
+        for ci in 0usize..cands.len() {
+            let nid = cands[ci].*;
+            let hot? = graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead;
+            continue while hot.op.is_structural();
+            continue while hot.op.is_inline_const();
+            continue while hot.op.code() == FlowOpKind.early_exit.code();
+
+            let is_pure_cand =
+                purity_rank(hot.flags.purity()) >= 4u8
+                    and not hot.flags.has_state_edge
+                    and hot.flags.no_trap;
+
+            -- 硬安全门禁：仅允许无陷阱（no_trap）且非 volatile 的 mem_load 推测外提至 0-trip theta 之前
+            let is_load_cand =
+                hot.op.code() == FlowOpKind.mem_load.code()
+                    and not hot.flags.is_volatile
+                    and hot.flags.no_trap;
+            continue while not is_pure_cand and not is_load_cand;
+
+            -- 1. NestingTree 操作数不变性校验（含本轮已外提节点，支持链式不变量外提）
+            if
+                not all_operands_invariant(graph, nesting.ref, nid, parent_nest, hoisted_in_loop.as_slice())
+            {
+                report.skipped_nesting += 1u32;
+                continue;
+            }
+
+            -- 2. HO-DOSL 分离状态链守卫（仅对 mem_load 校验与循环内全部写操作/调用不相交）
+            if is_load_cand {
+                var aliased = false;
+                for wi in 0usize..writers.len() {
+                    if not nodes_state_separated(graph, nid, writers[wi].*) {
+                        aliased = true;
+                        break;
+                    }
+                }
+                if aliased {
+                    report.skipped_aliasing += 1u32;
+                    continue;
+                }
+            }
+
+            -- 3. LOSPRE 寄存器压力封顶门禁（拒绝会诱发循环内栈 spill 的外提！）
+            if cur_pressure >= pressure_cap {
+                report.skipped_high_pressure += 1u32;
+                continue;
+            }
+
+            -- 4. 执行安全外提（重定位至父区域 owner_theta 之前，保持区域节点顺序与 NestingTree 合法）
+            try_relocate_node_before_theta(graph, nid, loop_rid, parent_rid, lrow.owner_node)!;
+            hoisted_in_loop.try_push(nid.raw_u32())!;
+            cur_pressure = cur_pressure.saturating_add(1u16);
+            if is_load_cand {
+                report.separated_loads_hoisted += 1u32;
+            } else {
+                report.pure_hoisted += 1u32;
+            }
+        }
+    }
+
+    verify_flow_graph(graph)!;
+    report
+}
+
+-- HO-DOSL + LOSPRE 循环不变量安全外提入口（内部走 Linear FlowTx，保证失败原子回滚）
+pub fn try_hoist_loop_invariants_with_lospre(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    cfg: LospreConfig,
+    base_loop_gpr_pressure: u16,
+) -> ![AllocErr, FlowErr] HoistReport
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.region_view(),
+                graph.extra_view(),
+                graph.state_view(),
+                graph.undo_view(),
+                graph.env_view(),
+                .heap,
+            )
+            and system(),
+{
+    let tx = graph.begin_tx();
+    let res = try_hoist_body(graph, cfg, base_loop_gpr_pressure);
+    res match {
+        rep! => {
+            tx.commit(graph);
+            rep
+        },
+        error e => {
+            tx.rollback(graph);
+            error e
+        },
+    }
+}
+
+pub fn hoist_loop_invariants_with_lospre(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    cfg: LospreConfig,
+    base_loop_gpr_pressure: u16,
+) -> !DecideAllocErr(alloc) !FlowErr HoistReport
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.region_view(),
+                graph.extra_view(),
+                graph.state_view(),
+                graph.undo_view(),
+                graph.env_view(),
+                .heap,
+            )
+            and system(),
+{
+    deliver_domain_alloc<
+        alloc>(FlowErr, try_hoist_loop_invariants_with_lospre(graph, cfg, base_loop_gpr_pressure))
+}

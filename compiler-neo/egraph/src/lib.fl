@@ -13,6 +13,10 @@ pub use aegraph.{
     DEFAULT_AE_MAX_NODES,
     MAX_REWRITES_PER_NODE,
     REMAT_COST_THRESHOLD,
+    bit_width_of_ty,
+    cont_low_mask_len,
+    pow2_shift_u64,
+    type_all_ones_mask,
 }
 pub use display.{
     AeGraphDisplay,
@@ -34,6 +38,15 @@ pub use egglog.{
     try_run_bounded_saturation,
 }
 pub use errors.{EGraphErr, RulePkgErr}
+pub use flow_bridge.{
+    FlowRewriteStats,
+    ae_subop_to_flow_aux,
+    apply_aegraph_to_flow,
+    apply_statewalk_extraction_to_flow,
+    flow_subop_from_aux,
+    try_apply_aegraph_to_flow,
+    try_apply_statewalk_extraction_to_flow,
+}
 pub use ids.{AeNodeId, EClassId, ENodeId, SlotId}
 pub use proof_cert.{ProofCert, SmtSolverKind, export_rule_smtlib2, verify_bv8_predicate_rule}
 pub use rule_loader.{
@@ -66,6 +79,19 @@ pub use statewalk_dp.{
     try_extract_reference_fallback,
     try_extract_statewalk_dp,
     verify_effectful_extraction,
+}
+pub use superopt_rules.{
+    PHASE1_RULE_BMI1_ANDN,
+    PHASE1_RULE_BMI1_BEXTR,
+    PHASE1_RULE_BMI1_BLSR,
+    PHASE1_RULE_JSON_STOP_LUT,
+    PHASE1_RULE_POW2_REM_MASK,
+    PHASE1_RULE_REDUNDANT_MASK,
+    PHASE1_RULE_UTF8_ASCII_MSB,
+    PHASE1_RULE_UTF8_CONT_CMP,
+    build_phase1_certified_rule_pool,
+    phase1_rule_label,
+    try_build_phase1_certified_rule_pool,
 }
 
 use tests;

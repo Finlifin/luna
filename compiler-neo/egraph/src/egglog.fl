@@ -10,12 +10,13 @@
     - 半朴素增量轮次（仅扫描 `added_iter >= prev_iter` 的增量节点）+ 严格硬预算熔断
       （`max_iters` / `max_nodes` / `max_classes` / `fuel_limit`），超预算即安全停机保留等价性。
 -}
-use aegraph.AeSubOp;
+use aegraph.{AeSubOp, bit_width_of_ty, cont_low_mask_len, pow2_shift_u64, type_all_ones_mask}
 use builtin.math.{bit_and, bit_or, bit_xor}
 use errors.EGraphErr;
 use ids.{EClassId, ENodeId}
 use luna_base.{Digest128, PurityTier}
 use luna_flow_ir.{FlowOpKind, purity_min}
+use luna_pipeline.IsaFeatureMask;
 use slotted.{AppliedId, SlottedEGraph, SmallSlotMap}
 use std.mem.{AllocErr, Allocator, DefaultAllocator}
 use std.prelude.*;
@@ -26,6 +27,7 @@ pub struct SaturationBudget {
     pub max_nodes: u32,
     pub max_classes: u32,
     pub fuel_limit: u32,
+    pub active_features: IsaFeatureMask = IsaFeatureMask.X86_64_BASELINE,
 }
 
 derive Clone, Copy, Eq, Debug for SaturationBudget;
@@ -40,6 +42,7 @@ impl SaturationBudget {
         max_nodes: 32_768u32,
         max_classes: 16_384u32,
         fuel_limit: 2_000_000u32,
+        active_features: IsaFeatureMask.X86_64_BASELINE,
     }
 }
 
@@ -441,27 +444,39 @@ where
                 }
             }
 
-            if eff_l is a? do {
-                if eff_r is b? do {
-                    let folded: ?u64 = row.sub_op match {
-                        .int_add => a.wrapping_add(b),
-                        .int_sub => a.wrapping_sub(b),
-                        .int_mul => a.wrapping_mul(b),
-                        .bit_and => bit_and(a, b),
-                        .bit_or => bit_or(a, b),
-                        .bit_xor => bit_xor(a, b),
-                        .bit_shl => a.wrapping_shl(bit_and(b, 63u64).as(u32)),
-                        .bit_shr => a.wrapping_shr(bit_and(b, 63u64).as(u32)),
-                        _ => null,
-                    }
-                    if folded is fv? do {
-                        let c_app = eg.try_add_const(row.ty, fv)!;
-                        if eg.find(c_app.class_id).raw_u32() != pc.raw_u32() {
-                            let _ = eg.try_union_applied(p_app, c_app)!;
-                            db.try_assert_bit_range(BitRangeFact.exact_const(eg.find(pc), fv))!;
-                            rewrites += 1u32;
+            if eff_l is raw_a? do {
+                if eff_r is raw_b? do {
+                    if type_all_ones_mask(row.ty) is ty_mask? do {
+                        let bw = bit_width_of_ty(row.ty).unwrap();
+                        let a = bit_and(raw_a, ty_mask);
+                        let b = bit_and(raw_b, ty_mask);
+                        let folded: ?u64 = row.sub_op match {
+                            .int_add => bit_and(a.wrapping_add(b), ty_mask),
+                            .int_sub => bit_and(a.wrapping_sub(b), ty_mask),
+                            .int_mul => bit_and(a.wrapping_mul(b), ty_mask),
+                            .bit_and => bit_and(a, b),
+                            .bit_or => bit_or(a, b),
+                            .bit_xor => bit_xor(a, b),
+                            .bit_shl =>
+                                if b < bw.as(u64) {
+                                    bit_and(a.wrapping_shl(b.as(u32)), ty_mask)
+                                } else {
+                                    null
+                                },
+                            .bit_shr => if b < bw.as(u64) { a.wrapping_shr(b.as(u32)) } else { null },
+                            .int_udiv => if b != 0u64 { a / b } else { null },
+                            .int_urem => if b != 0u64 { a % b } else { null },
+                            _ => null,
                         }
-                        continue;
+                        if folded is fv? do {
+                            let c_app = eg.try_add_const(row.ty, fv)!;
+                            if eg.find(c_app.class_id).raw_u32() != pc.raw_u32() {
+                                let _ = eg.try_union_applied(p_app, c_app)!;
+                                db.try_assert_bit_range(BitRangeFact.exact_const(eg.find(pc), fv))!;
+                                rewrites += 1u32;
+                            }
+                            continue;
+                        }
                     }
                 }
             }
@@ -481,27 +496,418 @@ where
                             let _ = eg.try_union_applied(p_app, l_app)!;
                             rewrites += 1u32;
                         }
-                    } else if eff_r == 2u64 {
-                        let one_app = eg.try_add_const(row.ty, 1u64)!;
-                        let shl_app =
+                    } else if eff_r is rv? do {
+                        if pow2_shift_u64(rv) is sh_amt? do {
+                            let sh_c = eg.try_add_const(row.ty, sh_amt.as(u64))!;
+                            let shl_app =
+                                eg
+                                    .try_add_node(
+                                        .int_binary,
+                                        .bit_shl,
+                                        row.ty,
+                                        AppliedId { class_id: l_root, slots: row.lhs_slots },
+                                        sh_c,
+                                        null,
+                                        0u64,
+                                        0u32,
+                                        .p5,
+                                        false,
+                                        false,
+                                        Digest128.ZERO,
+                                    )!;
+                            if eg.find(shl_app.class_id).raw_u32() != pc.raw_u32() {
+                                let _ = eg.try_union_applied(p_app, shl_app)!;
+                                rewrites += 1u32;
+                            }
+                        }
+                    }
+                },
+                .int_udiv => {
+                    if eff_r == 1u64 and l_root.raw_u32() != pc.raw_u32() {
+                        let _ =
                             eg
-                                .try_add_node(
-                                    .int_binary,
-                                    .bit_shl,
-                                    row.ty,
+                                .try_union_applied(
+                                    p_app,
                                     AppliedId { class_id: l_root, slots: row.lhs_slots },
-                                    one_app,
-                                    null,
-                                    0u64,
-                                    0u32,
-                                    .p5,
-                                    false,
-                                    false,
-                                    Digest128.ZERO,
                                 )!;
-                        if eg.find(shl_app.class_id).raw_u32() != pc.raw_u32() {
-                            let _ = eg.try_union_applied(p_app, shl_app)!;
+                        rewrites += 1u32;
+                    } else if eff_r is rv? do {
+                        if pow2_shift_u64(rv) is sh_amt? do {
+                            if bit_width_of_ty(row.ty) is bw? do {
+                                if sh_amt < bw {
+                                    let sh_c = eg.try_add_const(row.ty, sh_amt.as(u64))!;
+                                    let shr_app =
+                                        eg
+                                            .try_add_node(
+                                                .int_binary,
+                                                .bit_shr,
+                                                row.ty,
+                                                AppliedId { class_id: l_root, slots: row.lhs_slots },
+                                                sh_c,
+                                                null,
+                                                0u64,
+                                                0u32,
+                                                .p5,
+                                                false,
+                                                false,
+                                                Digest128.ZERO,
+                                            )!;
+                                    if eg.find(shr_app.class_id).raw_u32() != pc.raw_u32() {
+                                        let _ = eg.try_union_applied(p_app, shr_app)!;
+                                        rewrites += 1u32;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                .int_urem => {
+                    if eff_r == 1u64 {
+                        let zero_app = eg.try_add_const(row.ty, 0u64)!;
+                        if eg.find(zero_app.class_id).raw_u32() != pc.raw_u32() {
+                            let _ = eg.try_union_applied(p_app, zero_app)!;
                             rewrites += 1u32;
+                        }
+                    } else if eff_r is rv? do {
+                        if pow2_shift_u64(rv) is sh_amt? do {
+                            if bit_width_of_ty(row.ty) is bw? do {
+                                if sh_amt < bw {
+                                    let mask_app = eg.try_add_const(row.ty, rv - 1u64)!;
+                                    let and_app =
+                                        eg
+                                            .try_add_node(
+                                                .int_binary,
+                                                .bit_and,
+                                                row.ty,
+                                                AppliedId { class_id: l_root, slots: row.lhs_slots },
+                                                mask_app,
+                                                null,
+                                                0u64,
+                                                0u32,
+                                                .p5,
+                                                false,
+                                                false,
+                                                Digest128.ZERO,
+                                            )!;
+                                    if eg.find(and_app.class_id).raw_u32() != pc.raw_u32() {
+                                        let _ = eg.try_union_applied(p_app, and_app)!;
+                                        rewrites += 1u32;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+                .int_sdiv => {
+                    if eff_r == 1u64 and l_root.raw_u32() != pc.raw_u32() {
+                        let _ =
+                            eg
+                                .try_union_applied(
+                                    p_app,
+                                    AppliedId { class_id: l_root, slots: row.lhs_slots },
+                                )!;
+                        rewrites += 1u32;
+                    }
+                },
+                .int_srem => {
+                    if eff_r == 1u64 {
+                        let zero_app = eg.try_add_const(row.ty, 0u64)!;
+                        if eg.find(zero_app.class_id).raw_u32() != pc.raw_u32() {
+                            let _ = eg.try_union_applied(p_app, zero_app)!;
+                            rewrites += 1u32;
+                        }
+                    }
+                },
+                .bit_and => {
+                    -- 格传播：x & C => known_zero |= ~C 且 umax <= C；若 x 已有足够 known_zero 则直接消去冗余掩码！
+                    if eff_r is mask_c? do {
+                        let inv_mask = bit_xor(u64.MAX, mask_c);
+                        db
+                            .try_assert_bit_range(
+                                BitRangeFact {
+                                    class_id: pc,
+                                    known_zero: inv_mask,
+                                    known_one: 0u64,
+                                    umin: 0u64,
+                                    umax: mask_c,
+                                },
+                            )!;
+                        if db.lookup_bit_range_canonical(eg, l_root) is lbr? do {
+                            if
+                                bit_and(lbr.known_zero, inv_mask) == inv_mask
+                                    and l_root.raw_u32() != pc.raw_u32()
+                            {
+                                let _ =
+                                    eg
+                                        .try_union_applied(
+                                            p_app,
+                                            AppliedId { class_id: l_root, slots: row.lhs_slots },
+                                        )!;
+                                rewrites += 1u32;
+                            }
+                        }
+
+                        -- DR-0017: 仅当 active_features.bmi1 == true 时发射 BMI1 bextr
+                        if budget.active_features.bmi1 {
+                            if cont_low_mask_len(mask_c) is bit_len? do {
+                                if eg.class_row(l_root) is lcrow? do {
+                                    var cur_ln = lcrow.node_head;
+                                    while cur_ln is lnid? do {
+                                        let lnr = eg.node_row(lnid).unwrap();
+                                        if lnr.sub_op.code() == AeSubOp.bit_shr.code() {
+                                            if lnr.lhs_class is ix_c? do {
+                                                if lnr.rhs_class is is_c? do {
+                                                    if class_const_val(eg, is_c) is start_b? do {
+                                                        if bit_width_of_ty(row.ty) is bw? do {
+                                                            if start_b < bw.as(u64) {
+                                                                let ctrl =
+                                                                    bit_or(
+                                                                        start_b,
+                                                                        bit_len.as(u64).wrapping_shl(8u32),
+                                                                    );
+                                                                let ctrl_app =
+                                                                    eg.try_add_const(row.ty, ctrl)!;
+                                                                let bx_app =
+                                                                    eg
+                                                                        .try_add_node(
+                                                                            .int_binary,
+                                                                            .bit_bextr,
+                                                                            row.ty,
+                                                                            AppliedId {
+                                                                                class_id: eg.find(ix_c),
+                                                                                slots: lnr.lhs_slots,
+                                                                            },
+                                                                            ctrl_app,
+                                                                            null,
+                                                                            0u64,
+                                                                            0u32,
+                                                                            .p5,
+                                                                            false,
+                                                                            false,
+                                                                            Digest128.ZERO,
+                                                                        )!;
+                                                                if
+                                                                    eg.find(bx_app.class_id).raw_u32()
+                                                                        != pc.raw_u32()
+                                                                {
+                                                                    let _ =
+                                                                        eg
+                                                                            .try_union_applied(
+                                                                                p_app,
+                                                                                bx_app,
+                                                                            )!;
+                                                                    rewrites += 1u32;
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        cur_ln = lnr.next_in_class;
+                                    }
+                                }
+                            }
+                        }
+                    } else if eff_r == 0u64 or eff_l == 0u64 {
+                        let zero_app = eg.try_add_const(row.ty, 0u64)!;
+                        if eg.find(zero_app.class_id).raw_u32() != pc.raw_u32() {
+                            let _ = eg.try_union_applied(p_app, zero_app)!;
+                            rewrites += 1u32;
+                        }
+                    }
+
+                    -- DR-0017: 仅当 active_features.bmi1 == true 时发射 BMI1 blsr / andn
+                    if budget.active_features.bmi1 {
+                        let all_ones = type_all_ones_mask(row.ty);
+                        if eg.class_row(r_root) is rcrow? do {
+                            var cur_rn = rcrow.node_head;
+                            while cur_rn is rnid? do {
+                                let rnr = eg.node_row(rnid).unwrap();
+                                if rnr.sub_op.code() == AeSubOp.int_sub.code() {
+                                    if rnr.lhs_class is rl_c? do {
+                                        if rnr.rhs_class is rr_c? do {
+                                            if
+                                                eg.find(rl_c).raw_u32() == l_root.raw_u32()
+                                                    and class_const_val(eg, rr_c) == 1u64
+                                            {
+                                                let blsr_app =
+                                                    eg
+                                                        .try_add_node(
+                                                            .int_binary,
+                                                            .bit_blsr,
+                                                            row.ty,
+                                                            AppliedId {
+                                                                class_id: l_root,
+                                                                slots: row.lhs_slots,
+                                                            },
+                                                            null,
+                                                            null,
+                                                            0u64,
+                                                            0u32,
+                                                            .p5,
+                                                            false,
+                                                            false,
+                                                            Digest128.ZERO,
+                                                        )!;
+                                                if eg.find(blsr_app.class_id).raw_u32() != pc.raw_u32() {
+                                                    let _ = eg.try_union_applied(p_app, blsr_app)!;
+                                                    rewrites += 1u32;
+                                                }
+                                            }
+                                        }
+                                    }
+                                } else if rnr.sub_op.code() == AeSubOp.bit_xor.code() {
+                                    if rnr.lhs_class is rl_c? do {
+                                        if rnr.rhs_class is rr_c? do {
+                                            if class_const_val(eg, rr_c) is xm? do {
+                                                if all_ones == xm {
+                                                    let andn_app =
+                                                        eg
+                                                            .try_add_node(
+                                                                .int_binary,
+                                                                .bit_andn,
+                                                                row.ty,
+                                                                AppliedId {
+                                                                    class_id: eg.find(rl_c),
+                                                                    slots: rnr.lhs_slots,
+                                                                },
+                                                                AppliedId {
+                                                                    class_id: l_root,
+                                                                    slots: row.lhs_slots,
+                                                                },
+                                                                null,
+                                                                0u64,
+                                                                0u32,
+                                                                .p5,
+                                                                false,
+                                                                false,
+                                                                Digest128.ZERO,
+                                                            )!;
+                                                    if
+                                                        eg.find(andn_app.class_id).raw_u32() != pc.raw_u32()
+                                                    {
+                                                        let _ = eg.try_union_applied(p_app, andn_app)!;
+                                                        rewrites += 1u32;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                cur_rn = rnr.next_in_class;
+                            }
+                        }
+                    }
+                },
+                .bit_shr => {
+                    if eff_r is sh_k? do {
+                        if sh_k > 0u64 and sh_k < 64u64 {
+                            let max_v = u64.MAX.wrapping_shr(sh_k.as(u32));
+                            db
+                                .try_assert_bit_range(
+                                    BitRangeFact {
+                                        class_id: pc,
+                                        known_zero: bit_xor(u64.MAX, max_v),
+                                        known_one: 0u64,
+                                        umin: 0u64,
+                                        umax: max_v,
+                                    },
+                                )!;
+                        }
+                    }
+                },
+                .bit_or => {
+                    -- 精确位宽循环左移融合: (x << k) | (x >> (W - k)) => bit_rotl(x, k)
+                    if bit_width_of_ty(row.ty) is bw? do {
+                        let w64 = bw.as(u64);
+                        if eg.class_row(l_root) is lcrow? do {
+                            if eg.class_row(r_root) is rcrow? do {
+                                var cur_ln = lcrow.node_head;
+                                while cur_ln is lnid? do {
+                                    let lnr = eg.node_row(lnid).unwrap();
+                                    if lnr.sub_op.code() == AeSubOp.bit_shl.code() {
+                                        if lnr.lhs_class is lx_c? do {
+                                            if lnr.rhs_class is lk_c? do {
+                                                if class_const_val(eg, lk_c) is kv? do {
+                                                    if kv > 0u64 and kv < w64 {
+                                                        var cur_rn = rcrow.node_head;
+                                                        while cur_rn is rnid? do {
+                                                            let rnr = eg.node_row(rnid).unwrap();
+                                                            if rnr.sub_op.code() == AeSubOp.bit_shr.code() {
+                                                                if rnr.lhs_class is rx_c? do {
+                                                                    if rnr.rhs_class is rk_c? do {
+                                                                        if
+                                                                            eg.find(rx_c).raw_u32()
+                                                                                == eg.find(lx_c).raw_u32()
+                                                                        {
+                                                                            if
+                                                                                class_const_val(
+                                                                                    eg,
+                                                                                    rk_c,
+                                                                                ) is rv? do
+                                                                            {
+                                                                                if kv + rv == w64 {
+                                                                                    let rot_app =
+                                                                                        eg
+                                                                                            .try_add_node(
+                                                                                                .int_binary,
+                                                                                                .bit_rotl,
+                                                                                                row.ty,
+                                                                                                AppliedId {
+                                                                                                    class_id: eg
+                                                                                                        .find(
+                                                                                                            lx_c,
+                                                                                                        ),
+                                                                                                    slots: lnr.lhs_slots,
+                                                                                                },
+                                                                                                AppliedId {
+                                                                                                    class_id: eg
+                                                                                                        .find(
+                                                                                                            lk_c,
+                                                                                                        ),
+                                                                                                    slots: lnr.rhs_slots,
+                                                                                                },
+                                                                                                null,
+                                                                                                0u64,
+                                                                                                0u32,
+                                                                                                .p5,
+                                                                                                false,
+                                                                                                false,
+                                                                                                Digest128.ZERO,
+                                                                                            )!;
+                                                                                    if
+                                                                                        eg
+                                                                                            .find(
+                                                                                                rot_app.class_id,
+                                                                                            )
+                                                                                            .raw_u32()
+                                                                                            != pc.raw_u32()
+                                                                                    {
+                                                                                        let _ =
+                                                                                            eg
+                                                                                                .try_union_applied(
+                                                                                                    p_app,
+                                                                                                    rot_app,
+                                                                                                )!;
+                                                                                        rewrites += 1u32;
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                }
+                                                            }
+                                                            cur_rn = rnr.next_in_class;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    cur_ln = lnr.next_in_class;
+                                }
+                            }
                         }
                     }
                 },

@@ -15,6 +15,7 @@ pub const PACKAGE = {
         std: { namespace: "lang.flurry" },
         luna_base: { path: "../base" },
         luna_pool: { path: "../pool" },
+        luna_iir: { path: "../iir" },
         luna_pipeline: { path: "../pipeline" },
         luna_flow_ir: { path: "../flow_ir" },
         soa_kit: { path: "../../packages/soa_kit" },
