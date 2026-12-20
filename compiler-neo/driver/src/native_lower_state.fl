@@ -245,6 +245,7 @@ impl:state FlowLowerer {
     ) -> FlowValId {
         let term = ty.term();
         if term == TermId.ty_i8 {
+            let ty_i64 = TypeId.from_term(self.fc.*.pool, TermId.ty_i64).unwrap_or(self.ty_u64.*);
             let sh = self.emit_const_int(rid, self.ty_u64.*, 56u64, span);
             let hi =
                 self
@@ -258,9 +259,10 @@ impl:state FlowLowerer {
                         span,
                         null,
                     );
-            return self.emit_int_binop(rid, FlowIntBinOp.bit_sar, .wrapping, ty, hi, sh, span, origin);
+            return self.emit_int_binop(rid, FlowIntBinOp.bit_sar, .wrapping, ty_i64, hi, sh, span, origin);
         }
         if term == TermId.ty_i16 {
+            let ty_i64 = TypeId.from_term(self.fc.*.pool, TermId.ty_i64).unwrap_or(self.ty_u64.*);
             let sh = self.emit_const_int(rid, self.ty_u64.*, 48u64, span);
             let hi =
                 self
@@ -274,7 +276,7 @@ impl:state FlowLowerer {
                         span,
                         null,
                     );
-            return self.emit_int_binop(rid, FlowIntBinOp.bit_sar, .wrapping, ty, hi, sh, span, origin);
+            return self.emit_int_binop(rid, FlowIntBinOp.bit_sar, .wrapping, ty_i64, hi, sh, span, origin);
         }
         if term == TermId.ty_i32 {
             let vin = [val];

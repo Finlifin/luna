@@ -16,7 +16,7 @@
     - `field_get` and `enum_tag_get` attach memory state edges whenever reading from
       address-backed storage (`size > 8B`), and sign-extend narrow signed integers.
 -}
-use luna_base.ItemRelSpan;
+use luna_base.{ItemRelSpan, str_as_bytes}
 use luna_body_ir.{PatId, RawPatOp}
 use luna_flow_ir.{
     FLOW_AGG_PACK_MAGIC,
@@ -26,6 +26,7 @@ use luna_flow_ir.{
     FlowOpKind,
     FlowRegionId,
     FlowValId,
+    OverflowMode,
     StateChainId,
     pack_agg_field_desc,
 }
@@ -61,6 +62,18 @@ use native_lower.{
 }
 use requests.DriverErr;
 use std.prelude.*;
+
+-- Compile-time 32-bit FNV-1a + length-mix tag for O(1) multi-arm `str` literal `match` pre-filtering.
+-- Must match `FlowLowerer.emit_str_match_hash32` bit-for-bit across all UTF-8 byte lengths.
+fn compute_str_match_hash32(text: str) -> u32 {
+    let bytes = str_as_bytes(text);
+    var h: u32 = 0x811C9DC5u32;
+    for i in 0usize..bytes.len() {
+        h = builtin.math.bit_xor(h, bytes[i].*.as(u32)).wrapping_mul(0x01000193u32);
+    }
+    let len_mix = bytes.len().as(u32).wrapping_mul(0x9E3779B9u32);
+    builtin.math.bit_xor(h, len_mix)
+}
 
 -- Structural check whether `term` is a `.vector` type or a transparent single-field
 -- wrapper around a `.vector` type (no library names inspected).
@@ -982,6 +995,173 @@ impl:aggregates FlowLowerer {
                     .result_ty = self.ty_bool.*,
                 )!;
         FlowValId.out_at(outer_gnid.raw_u32()).unwrap()
+    }
+
+    -- Runtime 32-bit FNV-1a + length-mix tag matching `compute_str_match_hash32` bit-for-bit.
+    fn emit_str_match_hash32(
+        *self,
+        rid: FlowRegionId,
+        str_val: FlowValId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> !DriverErr FlowValId {
+        let ptr_v = self.emit_mem_load(rid, str_val, 0i32, self.ty_u64.*, false, span, origin);
+        let len_v = self.emit_mem_load(rid, str_val, 8i32, self.ty_u64.*, false, span, origin);
+
+        let idx_slot = self.alloc_root_stack_slot(8u32, span);
+        let hash_slot = self.alloc_root_stack_slot(8u32, span);
+        let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+        let basis = self.emit_const_int(rid, self.ty_u64.*, 0x811C9DC5u64, span);
+        self.emit_mem_store(rid, idx_slot, zero, self.ty_u64.*, 0i32, false, span, origin);
+        self.emit_mem_store(rid, hash_slot, basis, self.ty_u64.*, 0i32, false, span, origin);
+
+        let has_bytes =
+            self.emit_scalar_cmp(rid, FlowCmpKind.ugt, self.ty_bool.*, len_v, zero, span, origin);
+        let enter_rid = self.alloc_child_region(rid, .gamma);
+        let skip_rid = self.alloc_child_region(rid, .gamma);
+        let body_rid = self.alloc_child_region(enter_rid, .theta);
+
+        let idx_v = self.emit_mem_load(body_rid, idx_slot, 0i32, self.ty_u64.*, false, span, origin);
+        let h_v = self.emit_mem_load(body_rid, hash_slot, 0i32, self.ty_u64.*, false, span, origin);
+        let ptr_in = [ptr_v, idx_v];
+        let ptr_aux = [1u32, 0u32];
+        let bptr =
+            self
+                .emit_pure_packet(
+                    body_rid,
+                    .ptr_elem,
+                    self.ty_u64.*,
+                    ptr_in.as_slice(),
+                    ptr_aux.as_slice(),
+                    span,
+                    origin,
+                );
+        let b_v = self.emit_mem_load(body_rid, bptr, 0i32, self.ty_u8.*, false, span, origin);
+        let h_xor =
+            self
+                .emit_int_binop(
+                    body_rid,
+                    FlowIntBinOp.bit_xor,
+                    OverflowMode.wrapping,
+                    self.ty_u64.*,
+                    h_v,
+                    b_v,
+                    span,
+                    origin,
+                );
+        let prime = self.emit_const_int(body_rid, self.ty_u64.*, 0x01000193u64, span);
+        let h_mul =
+            self
+                .emit_int_binop(
+                    body_rid,
+                    FlowIntBinOp.int_mul,
+                    OverflowMode.wrapping,
+                    self.ty_u64.*,
+                    h_xor,
+                    prime,
+                    span,
+                    origin,
+                );
+        let mask32 = self.emit_const_int(body_rid, self.ty_u64.*, 0xFFFF_FFFFu64, span);
+        let h_next =
+            self
+                .emit_int_binop(
+                    body_rid,
+                    FlowIntBinOp.bit_and,
+                    OverflowMode.wrapping,
+                    self.ty_u64.*,
+                    h_mul,
+                    mask32,
+                    span,
+                    origin,
+                );
+        self.emit_mem_store(body_rid, hash_slot, h_next, self.ty_u64.*, 0i32, false, span, origin);
+
+        let one = self.emit_const_int(body_rid, self.ty_u64.*, 1u64, span);
+        let idx_next =
+            self
+                .emit_int_binop(
+                    body_rid,
+                    FlowIntBinOp.int_add,
+                    OverflowMode.wrapping,
+                    self.ty_u64.*,
+                    idx_v,
+                    one,
+                    span,
+                    origin,
+                );
+        self.emit_mem_store(body_rid, idx_slot, idx_next, self.ty_u64.*, 0i32, false, span, origin);
+        let keep =
+            self.emit_scalar_cmp(body_rid, FlowCmpKind.ult, self.ty_bool.*, idx_next, len_v, span, origin);
+        let kres = [keep];
+        self.set_region_results(body_rid, kres.as_slice())!;
+        let b_rids = [body_rid];
+        let b_aux = [body_rid.raw_u32()];
+        let _ =
+            self
+                .emit_structured_control(
+                    enter_rid,
+                    .theta_loop,
+                    FlowNodeFlags.PURE_PACKET,
+                    Slice<FlowValId>.empty(),
+                    b_rids.as_slice(),
+                    b_aux.as_slice(),
+                    true,
+                    span,
+                    origin,
+                )!;
+
+        let _ = self.emit_gamma_branch(rid, has_bytes, enter_rid, skip_rid, true, span, origin)!;
+        let h_final = self.emit_mem_load(rid, hash_slot, 0i32, self.ty_u64.*, false, span, origin);
+        let golden = self.emit_const_int(rid, self.ty_u64.*, 0x9E3779B9u64, span);
+        let len_mul =
+            self
+                .emit_int_binop(
+                    rid,
+                    FlowIntBinOp.int_mul,
+                    OverflowMode.wrapping,
+                    self.ty_u64.*,
+                    len_v,
+                    golden,
+                    span,
+                    origin,
+                );
+        let mask_end = self.emit_const_int(rid, self.ty_u64.*, 0xFFFF_FFFFu64, span);
+        let len_mix =
+            self
+                .emit_int_binop(
+                    rid,
+                    FlowIntBinOp.bit_and,
+                    OverflowMode.wrapping,
+                    self.ty_u64.*,
+                    len_mul,
+                    mask_end,
+                    span,
+                    origin,
+                );
+        let mixed =
+            self
+                .emit_int_binop(
+                    rid,
+                    FlowIntBinOp.bit_xor,
+                    OverflowMode.wrapping,
+                    self.ty_u64.*,
+                    h_final,
+                    len_mix,
+                    span,
+                    origin,
+                );
+        self
+            .emit_int_binop(
+                rid,
+                FlowIntBinOp.bit_and,
+                OverflowMode.wrapping,
+                self.ty_u32.*,
+                mixed,
+                mask_end,
+                span,
+                origin,
+            )
     }
 
     fn emit_literal_match_cond(

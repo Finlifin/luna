@@ -11,7 +11,7 @@
     - Multi-level `break`/`continue` updates `cont_slot` and `iter_active_slot` from
       innermost loop up to the target label so interior jumps never fall through.
 -}
-use luna_base.{ExtraSlice, ItemRelSpan}
+use luna_base.{ExtraSlice, ItemRelSpan, SymId}
 use luna_body_ir.{DecisionIdx, LocalIdx, Projection, RawPatOp}
 use luna_flow_ir.{FlowCmpKind, FlowNodeFlags, FlowRegionId, FlowValId}
 use luna_iir.{Branch, IirInstId, IirInstView, IirUnit, InstList, Leave, Loop, Switch}
@@ -26,8 +26,26 @@ use native_lower.{
     layout_field_byte_offset,
     layout_member_term,
 }
+use native_lower_aggregates.compute_str_match_hash32;
 use requests.DriverErr;
 use std.prelude.*;
+
+struct StrSwitchEntry {
+    lit_term: TermId,
+    lit_hash: u32,
+    yes: DecisionIdx,
+}
+
+derive Clone, Copy for StrSwitchEntry;
+
+fn decision_paths_equal(u: *IirUnit, a: ExtraSlice, b: ExtraSlice) -> bool {
+    return false while a.len != b.len;
+    let extra = u.extra_slice();
+    for i in 0usize..a.len_usize() {
+        return false while extra.get(a.start_usize() + i) != extra.get(b.start_usize() + i);
+    }
+    true
+}
 
 fn matches_target_or_outer_loop(
     label: LocalIdx,
@@ -587,6 +605,215 @@ impl:loops FlowLowerer {
                 )!;
     }
 
+    fn lower_str_hash_bucket_rec(
+        *self,
+        rid: FlowRegionId,
+        sw: Switch,
+        bucket: Slice<StrSwitchEntry>,
+        idx: usize,
+        proj_v: FlowValId,
+        proj_term: TermId,
+        subject_val: FlowValId,
+        subject_term: TermId,
+        merge_slot: ?FlowValId,
+        handled_slot: ?FlowValId,
+        matched_slot: FlowValId,
+        subj_base: usize,
+        span: ItemRelSpan,
+        origin: IirInstId,
+    ) -> !DriverErr void {
+        return while idx >= bucket.len();
+        let entry = bucket[idx].*;
+        let core_ty = TypeId.from_term(self.fc.*.pool, proj_term).unwrap_or(self.ty_u64.*);
+        let lit_v = self.lower_lit_term(rid, entry.lit_term, core_ty, span, origin)!;
+        let eq_v = self.emit_str_eq(rid, proj_v, lit_v, span, origin)!;
+        let hit_rid = self.alloc_child_region(rid, .gamma);
+        let miss_rid = self.alloc_child_region(rid, .gamma);
+
+        let one = self.emit_const_int(hit_rid, self.ty_bool.*, 1u64, span);
+        self.emit_mem_store(hit_rid, matched_slot, one, self.ty_u64.*, 0i32, false, span, origin);
+        self
+            .lower_decision_rec(
+                hit_rid,
+                sw,
+                entry.yes,
+                subject_val,
+                subject_term,
+                merge_slot,
+                handled_slot,
+                subj_base,
+                span,
+                origin,
+            )!;
+
+        if idx + 1usize < bucket.len() {
+            self
+                .lower_str_hash_bucket_rec(
+                    miss_rid,
+                    sw,
+                    bucket,
+                    idx + 1usize,
+                    proj_v,
+                    proj_term,
+                    subject_val,
+                    subject_term,
+                    merge_slot,
+                    handled_slot,
+                    matched_slot,
+                    subj_base,
+                    span,
+                    origin,
+                )!;
+        }
+        let _ = self.emit_gamma_branch(rid, eq_v, hit_rid, miss_rid, true, span, origin)!;
+    }
+
+    -- O(1) `(len, FNV-1a 32-bit)` `gamma_switch` pre-filter for multi-arm `str` literal `match`
+    -- chains (`>= 5` distinct hash buckets on the same scrutinee path), feeding x86-64 PHF dispatch
+    -- and performing a single `flurry_memcmp` verification per hit (shared single fallback on miss).
+    fn try_lower_str_literal_switch(
+        *self,
+        rid: FlowRegionId,
+        sw: Switch,
+        at: DecisionIdx,
+        base_path: ExtraSlice,
+        proj_v: FlowValId,
+        proj_term: TermId,
+        subject_val: FlowValId,
+        subject_term: TermId,
+        merge_slot: ?FlowValId,
+        handled_slot: ?FlowValId,
+        subj_base: usize,
+        span: ItemRelSpan,
+        origin: IirInstId,
+    ) -> !DriverErr bool {
+        return false while proj_term != TermId.ty_str;
+        let u = self.unit.*;
+        let pool = self.fc.*.pool;
+
+        var entries = Vec<StrSwitchEntry>.new();
+        var cur = at;
+        var fallback_dec = at;
+        for _ in 0usize..1024usize {
+            let d? = u.decision(sw, cur) else { break; }
+            break while not decision_paths_equal(u, d.path, base_path);
+            let .test_literal { literal, yes, no } = d.action else { break; }
+            let pat? = d.pattern else { break; }
+            break while u.pattern_op(pat) != RawPatOp.lit_term;
+            let lit_term? = TermId.from_raw(literal'bitvec[0..32].as(u32)) else { break; }
+            break while pool.tag_of(lit_term) != RawTermTag.val_str;
+            let sym? = SymId.new(pool.data_of(lit_term)) else { break; }
+            let text? = self.fc.*.strings.get(sym) else { break; }
+            entries
+                .push(
+                    StrSwitchEntry {
+                        lit_term: lit_term,
+                        lit_hash: compute_str_match_hash32(text),
+                        yes: yes,
+                    },
+                );
+            cur = no;
+            fallback_dec = no;
+        }
+        return false while entries.len() < 5usize;
+
+        -- Group by distinct 32-bit hash tag (preserves chain order inside any collision bucket).
+        var bucket_hashes = Vec<u32>.with_capacity(entries.len());
+        var buckets = Vec<Vec<StrSwitchEntry>>.with_capacity(entries.len());
+        for i in 0usize..entries.len() {
+            let e = entries.get(i).unwrap();
+            var found_b: ?usize = null;
+            for bi in 0usize..bucket_hashes.len() {
+                if bucket_hashes.get(bi).unwrap() == e.lit_hash {
+                    found_b = bi;
+                    break;
+                }
+            }
+            if found_b is bi? do {
+                buckets[bi].push(e);
+            } else {
+                bucket_hashes.push(e.lit_hash);
+                var bv = Vec<StrSwitchEntry>.with_capacity(1usize);
+                bv.push(e);
+                buckets.push(bv);
+            }
+        }
+        return false while bucket_hashes.len() < 5usize;
+
+        let tag_v = self.emit_str_match_hash32(rid, proj_v, span, origin)!;
+        let matched_slot = self.alloc_root_stack_slot(8u32, span);
+        let zero = self.emit_const_int(rid, self.ty_bool.*, 0u64, span);
+        self.emit_mem_store(rid, matched_slot, zero, self.ty_u64.*, 0i32, false, span, origin);
+
+        let n_cases = bucket_hashes.len();
+        var arm_rids = Vec<FlowRegionId>.with_capacity(n_cases + 1usize);
+        var aux = Vec<u32>.with_capacity(2usize + n_cases * 2usize);
+        aux.push(n_cases.as(u32));
+        aux.push(0u32);
+
+        for bi in 0usize..n_cases {
+            let arm_rid = self.alloc_child_region(rid, .gamma);
+            self
+                .lower_str_hash_bucket_rec(
+                    arm_rid,
+                    sw,
+                    buckets[bi].as_slice(),
+                    0usize,
+                    proj_v,
+                    proj_term,
+                    subject_val,
+                    subject_term,
+                    merge_slot,
+                    handled_slot,
+                    matched_slot,
+                    subj_base,
+                    span,
+                    origin,
+                )!;
+            arm_rids.push(arm_rid);
+            aux.push(bucket_hashes.get(bi).unwrap());
+            aux.push(arm_rid.raw_u32());
+        }
+
+        let def_rid = self.alloc_child_region(rid, .gamma);
+        arm_rids.push(def_rid);
+        aux.set(1usize, def_rid.raw_u32());
+
+        let vin = [tag_v];
+        let _ =
+            self
+                .emit_structured_control(
+                    rid,
+                    .gamma_switch,
+                    FlowNodeFlags.PURE_PACKET,
+                    vin.as_slice(),
+                    arm_rids.as_slice(),
+                    aux.as_slice(),
+                    true,
+                    span,
+                    origin,
+                )!;
+
+        let was_matched = self.emit_mem_load(rid, matched_slot, 0i32, self.ty_u64.*, false, span, origin);
+        let done_rid = self.alloc_child_region(rid, .gamma);
+        let fb_rid = self.alloc_child_region(rid, .gamma);
+        self
+            .lower_decision_rec(
+                fb_rid,
+                sw,
+                fallback_dec,
+                subject_val,
+                subject_term,
+                merge_slot,
+                handled_slot,
+                subj_base,
+                span,
+                origin,
+            )!;
+        let _ = self.emit_gamma_branch(rid, was_matched, done_rid, fb_rid, true, span, origin)!;
+        true
+    }
+
     fn lower_decision_rec(
         *self,
         rid: FlowRegionId,
@@ -709,6 +936,24 @@ impl:loops FlowLowerer {
                 let _ = self.emit_gamma_branch(rid, cond_v, yes_rid, no_rid, true, span, origin)!;
             },
             .test_literal { literal, yes, no } => {
+                let used_str_phf =
+                    self
+                        .try_lower_str_literal_switch(
+                            rid,
+                            sw,
+                            at,
+                            dec.path,
+                            proj_v,
+                            proj_term,
+                            subject_val,
+                            subject_term,
+                            merge_slot,
+                            handled_slot,
+                            subj_base,
+                            span,
+                            origin,
+                        )!;
+                return while used_str_phf;
                 let pat = dec.pattern.ok_or(DriverErr.CompilationFailed)!;
                 let cond_v =
                     self.emit_literal_match_cond(rid, pat, proj_v, proj_term, literal, span, origin)!;
@@ -1429,6 +1674,7 @@ impl:loops FlowLowerer {
         if val_opt.is_none() and self.fc.*.pool.tag_of(self.fn_ret_term.*) == RawTermTag.error_qualified {
             val_opt = self.emit_err_wrap_node(rid, null, 0u32, 0u32, self.fn_ret_ty.*, span, inst);
         }
+        self.emit_restore_all_effect_scopes(rid, span, inst);
         self.emit_early_exit(rid, .ret_val, val_opt, self.fn_ret_ty.*, span, inst);
         self.emit_const_unit(rid, span)
     }

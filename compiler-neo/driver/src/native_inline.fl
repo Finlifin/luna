@@ -21,6 +21,7 @@ use luna_egraph.{
 }
 use luna_flow_ir.{
     DEFAULT_INLINE_COST_BUDGET,
+    DceConfig,
     FLOW_RET_ABI_SRET,
     FlowGraph,
     FlowNodeColdRow,
@@ -37,14 +38,28 @@ use luna_flow_ir.{
     InlineSummary,
     IsaFeatureMask as FlowIsaMask,
     LospreConfig,
+    PreConfig,
+    SccpConfig,
+    SlpConfig,
     StateChainId,
+    TcoConfig,
+    UnrollConfig,
+    VectorizeConfig,
     analyze_flow_liveness,
+    auto_vectorize_loops,
+    auto_vectorize_scan_loops,
     build_inline_summary,
     build_nesting_tree,
+    eliminate_dead_flow_nodes,
+    eliminate_partial_redundancies_with_lospre,
     hoist_loop_invariants_with_lospre,
     if_convert_pure_gammas,
     is_hot_inline_profitable,
+    optimize_tail_calls_and_tre,
     promote_stack_slots_to_ssa,
+    run_flow_sccp_and_copy_prop,
+    slp_vectorize_graph,
+    unroll_counted_loops,
     verify_flow_graph,
 }
 use luna_iir.IirUnit;
@@ -57,7 +72,7 @@ pub const MAX_INLINE_SLICE_NODES: u32 = 48u32;
 pub const MAX_INLINE_ALWAYS_SLICE_NODES: u32 = 96u32;
 pub const MAX_INLINE_ROUNDS: u32 = 2u32;
 
-fn is_direct_self_recursive(unit: *IirUnit<>) -> bool {
+fn is_direct_self_recursive(unit: *IirUnit) -> bool {
     let me = unit.physical_key.*;
     for i in 0usize..unit.callees.len() {
         return true while unit.callees.get(i).unwrap() == me;
@@ -66,18 +81,18 @@ fn is_direct_self_recursive(unit: *IirUnit<>) -> bool {
 }
 
 fn build_unit_summary(
-    unit: *IirUnit<>,
-    graph: *FlowGraph<>,
+    unit: *IirUnit,
+    graph: *FlowGraph,
     hint: InlineHint,
     req_features: FlowIsaMask,
     est_frame_delta: u32,
-) -> InlineSummary<> {
+) -> InlineSummary {
     let is_rec = is_direct_self_recursive(unit);
     let max_nodes = if hint == .always { MAX_INLINE_ALWAYS_SLICE_NODES } else { MAX_INLINE_SLICE_NODES }
     build_inline_summary(graph, hint, req_features, est_frame_delta, is_rec, max_nodes)
 }
 
-fn region_is_inside_loop(graph: *FlowGraph<>, start_rid: FlowRegionId) -> bool {
+fn region_is_inside_loop(graph: *FlowGraph, start_rid: FlowRegionId) -> bool {
     var cur: ?FlowRegionId = start_rid;
     var depth = 0u32;
     while cur is rid? do {
@@ -90,7 +105,7 @@ fn region_is_inside_loop(graph: *FlowGraph<>, start_rid: FlowRegionId) -> bool {
     false
 }
 
-fn graph_has_drop_node(graph: *FlowGraph<>) -> bool {
+fn graph_has_drop_node(graph: *FlowGraph) -> bool {
     for i in 0usize..graph.node_count() {
         let nid = FlowNodeId.from_index(i).unwrap();
         if graph.hot_row(nid) is hot? do {
@@ -133,8 +148,8 @@ impl PacketScratch {
 
 -- Rewrite every reference to `old_val` across all live packets and region result ports to `new_val`.
 fn rewrite_val_uses(
-    pool: *SemanticPool<>,
-    graph: *FlowGraph<>,
+    pool: *SemanticPool,
+    graph: *FlowGraph,
     old_val: FlowValId,
     new_val: FlowValId,
 ) -> !DriverErr void {
@@ -221,14 +236,17 @@ fn rewrite_val_uses(
     }
 }
 
--- Pre-inline FlowIR cleanup (`Mem2Reg` + branchless `Gamma -> cmov_select`) so callee
--- `InlineSummary` costs reflect real post-SSA sizes before cross-CGU inlining runs.
-fn pre_inline_clean_flow(graph: *FlowGraph<>, profile: OptProfile) -> !DriverErr void {
+-- Pre-inline FlowIR cleanup (`Mem2Reg` + branchless `Gamma -> cmov_select` + DCE) so callee
+-- `InlineSummary` costs reflect real post-SSA live sizes before cross-CGU inlining runs.
+fn pre_inline_clean_flow(graph: *FlowGraph, profile: OptProfile) -> !DriverErr void {
     return while profile == .debug;
     let _m2r = promote_stack_slots_to_ssa(graph)! {
         _ => return error DriverErr.CompilationFailed,
     }
     let _ifc = if_convert_pure_gammas(graph)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    let _dce = eliminate_dead_flow_nodes(graph, DceConfig.DEFAULT)! {
         _ => return error DriverErr.CompilationFailed,
     }
 }
@@ -259,7 +277,7 @@ pure fn is_unspliceable_op(op: FlowOpKind) -> bool {
 -- Check whether a frozen callee slice is a clean flat leaf body safe for direct SSA remapping.
 -- Note: `region_count` is append-only in `FlowGraph`, so emptied regions after `if_convert`
 -- leave `region_count > 1` even when zero live structural ops remain; inspect live ops directly.
-fn is_spliceable_leaf_summary(callee: *InlineSummary<>) -> bool {
+fn is_spliceable_leaf_summary(callee: *InlineSummary) -> bool {
     return false while not callee.has_body_slice.*;
     let slice_ref = callee.body_slice;
     let nodes = slice_ref.nodes;
@@ -289,7 +307,7 @@ fn is_spliceable_leaf_summary(callee: *InlineSummary<>) -> bool {
 -- Check whether a full callee `FlowGraph` (1-region leaf OR multi-region structured
 -- `gamma_branch`/`gamma_switch`/`theta_loop`/`seq_node`/`handle_scope`) is safe to splice
 -- directly into a caller region without invalidating early-return control flow.
-fn is_spliceable_callee_graph(callee: *FlowGraph<>) -> bool {
+fn is_spliceable_callee_graph(callee: *FlowGraph) -> bool {
     let root_rid? = callee.root_region.* else { return false; }
     let root_row? = callee.region_row(root_rid) else { return false; }
     var last_live_root_nid: ?FlowNodeId = null;
@@ -368,11 +386,7 @@ fn remap_graph_val(
     val_map[idx].*
 }
 
-fn clamp_callee_state_slice(
-    caller: *FlowGraph<>,
-    callee: *FlowGraph<>,
-    src_slice: ExtraSlice,
-) -> ExtraSlice {
+fn clamp_callee_state_slice(caller: *FlowGraph, callee: *FlowGraph, src_slice: ExtraSlice) -> ExtraSlice {
     return ExtraSlice.EMPTY while src_slice.is_empty();
     var words = Vec<u32>.with_capacity(src_slice.len_usize());
     for i in 0usize..src_slice.len_usize() {
@@ -397,10 +411,10 @@ impl CloneRegionResult {
 }
 
 fn clone_child_region_for_splice(
-    pool: *SemanticPool<>,
-    caller: *FlowGraph<>,
+    pool: *SemanticPool,
+    caller: *FlowGraph,
     caller_root: FlowRegionId,
-    callee: *FlowGraph<>,
+    callee: *FlowGraph,
     src_child_rid: FlowRegionId,
     src_root_rid: FlowRegionId,
     dst_parent_rid: FlowRegionId,
@@ -516,10 +530,10 @@ where
 }
 
 fn clone_child_region_at_aux_slot(
-    pool: *SemanticPool<>,
-    caller: *FlowGraph<>,
+    pool: *SemanticPool,
+    caller: *FlowGraph,
     caller_root: FlowRegionId,
-    callee: *FlowGraph<>,
+    callee: *FlowGraph,
     src_root_rid: FlowRegionId,
     dst_rid: FlowRegionId,
     caller_has_drop: bool,
@@ -567,10 +581,10 @@ where
 
 fn clone_owned_regions_for_op(
     op: FlowOpKind,
-    pool: *SemanticPool<>,
-    caller: *FlowGraph<>,
+    pool: *SemanticPool,
+    caller: *FlowGraph,
     caller_root: FlowRegionId,
-    callee: *FlowGraph<>,
+    callee: *FlowGraph,
     src_root_rid: FlowRegionId,
     dst_rid: FlowRegionId,
     caller_has_drop: bool,
@@ -701,10 +715,10 @@ where
 }
 
 fn clone_packet_node_data(
-    pool: *SemanticPool<>,
-    caller: *FlowGraph<>,
+    pool: *SemanticPool,
+    caller: *FlowGraph,
     caller_root: FlowRegionId,
-    callee: *FlowGraph<>,
+    callee: *FlowGraph,
     src_nid: FlowNodeId,
     op: FlowOpKind,
     src_root_rid: FlowRegionId,
@@ -786,10 +800,10 @@ where
 }
 
 fn clone_callee_region_recursive(
-    pool: *SemanticPool<>,
-    caller: *FlowGraph<>,
+    pool: *SemanticPool,
+    caller: *FlowGraph,
     caller_root: FlowRegionId,
-    callee: *FlowGraph<>,
+    callee: *FlowGraph,
     src_rid: FlowRegionId,
     src_root_rid: FlowRegionId,
     dst_rid: FlowRegionId,
@@ -907,7 +921,7 @@ where
 }
 
 fn replace_apply_in_region_nodes(
-    caller: *FlowGraph<>,
+    caller: *FlowGraph,
     target_region: FlowRegionId,
     apply_nid: FlowNodeId,
     cloned_nids: Slice<u32>,
@@ -931,13 +945,13 @@ fn replace_apply_in_region_nodes(
 }
 
 fn splice_callee_graph_inside_tx(
-    pool: *SemanticPool<>,
-    caller: *FlowGraph<>,
+    pool: *SemanticPool,
+    caller: *FlowGraph,
     apply_nid: FlowNodeId,
     apply_hot: FlowNodeHotRow,
     target_region: FlowRegionId,
     call_args: Slice<FlowValId>,
-    callee: *FlowGraph<>,
+    callee: *FlowGraph,
     caller_has_drop: bool,
 ) -> !DriverErr bool
 where
@@ -1037,11 +1051,11 @@ where
 }
 
 fn try_splice_callee_graph(
-    pool: *SemanticPool<>,
-    caller: *FlowGraph<>,
+    pool: *SemanticPool,
+    caller: *FlowGraph,
     apply_nid: FlowNodeId,
-    callee_graph: *FlowGraph<>,
-    callee_summary: *InlineSummary<>,
+    callee_graph: *FlowGraph,
+    callee_summary: *InlineSummary,
     gate_cfg: InlineGateConfig,
     call_in_loop: bool,
 ) -> !DriverErr bool
@@ -1115,10 +1129,10 @@ fn remap_callee_val(
 }
 
 fn try_splice_single_call(
-    pool: *SemanticPool<>,
-    caller: *FlowGraph<>,
+    pool: *SemanticPool,
+    caller: *FlowGraph,
     apply_nid: FlowNodeId,
-    callee: *InlineSummary<>,
+    callee: *InlineSummary,
     gate_cfg: InlineGateConfig,
     call_in_loop: bool,
 ) -> !DriverErr bool {
@@ -1172,13 +1186,13 @@ fn try_splice_single_call(
 }
 
 fn splice_body_inside_tx(
-    pool: *SemanticPool<>,
-    caller: *FlowGraph<>,
+    pool: *SemanticPool,
+    caller: *FlowGraph,
     apply_nid: FlowNodeId,
     apply_hot: FlowNodeHotRow,
     target_region: FlowRegionId,
     call_args: Slice<FlowValId>,
-    callee: *InlineSummary<>,
+    callee: *InlineSummary,
     caller_has_drop: bool,
 ) -> !DriverErr bool {
     let slice_ref = callee.body_slice;
@@ -1330,16 +1344,16 @@ struct InlineRoundResult {
 derive Clone, Copy for InlineRoundResult;
 
 fn run_cross_cgu_inlining_round(
-    pool: *SemanticPool<>,
-    caller: *FlowGraph<>,
+    pool: *SemanticPool,
+    caller: *FlowGraph,
     caller_imports: Slice<SymId>,
-    caller_plan: *AugmentPlan<>,
+    caller_plan: *AugmentPlan,
     caller_features: FlowIsaMask,
     caller_is_cold: bool,
     caller_frame_est: u32,
     all_syms: Slice<SymId>,
-    callee_graphs: *Vec<?FlowGraph<>>,
-    summaries: *Vec<InlineSummary<>>,
+    callee_graphs: *Vec<?FlowGraph>,
+    summaries: *Vec<InlineSummary>,
     dep_hashes: *Vec<Digest128>,
     round: u32,
 ) -> !DriverErr InlineRoundResult
@@ -1428,20 +1442,30 @@ fn prepare_phase1_rule_pool(active_features: PipelineIsaMask) -> !DriverErr usiz
 }
 
 {-
-    Run Wave-3 mid-end FlowIR pipeline:
+    Run full Wave-8 Stage B mid-end FlowIR pipeline:
       1. `NestingTree` structural analysis;
       2. RVSDG Mem2Reg (`promote_stack_slots_to_ssa`) promoting non-address-taken slots to SSA;
       3. Pure `Gamma -> cmov_select` branchless if-conversion (`if_convert_pure_gammas`);
-      4. Real `FlowGraph -> AtomGenDef` SPL-PCSP $O(n)$ liveness (`analyze_flow_liveness`);
+      4. Joint SCCP + trivial-phi copy propagation + const `gamma_switch` folding
+         (`run_flow_sccp_and_copy_prop`) + pre-EGraph cascading DCE/DSE (`eliminate_dead_flow_nodes`);
       5. Canonical `luna_egraph` `FlowTx` writeback (`apply_aegraph_to_flow` at `-O1`,
          `apply_statewalk_extraction_to_flow` at `max-opt`/`release_safe`/`release_small`);
-      6. HO-DOSL `separated`-guarded + LOSPRE register-pressure-capped loop-invariant hoisting.
+      6. Post-EGraph cascading DCE + self-tail-recursion elimination (`TRE -> theta_loop`) &
+         sibling tail-call flagging (`optimize_tail_calls_and_tre`);
+      7. At `max-opt` / `release_safe`: post-TRE SCCP, SPL-PCSP $O(n)$ liveness, HO-DOSL + LOSPRE
+         LICM (`hoist_loop_invariants_with_lospre`), LOSPRE PRE
+         (`eliminate_partial_redundancies_with_lospre`), AVX2-gated scan/loop/SLP vectorization
+         (`auto_vectorize_scan_loops`, `auto_vectorize_loops`, `slp_vectorize_graph`),
+         frame-budgeted counted loop unrolling (`unroll_counted_loops`), final DCE, and
+         mandatory `verify_flow_graph`.
 -}
 fn optimize_flow_midend(
-    graph: *FlowGraph<>,
-    plan: *AugmentPlan<>,
+    graph: *FlowGraph,
+    plan: *AugmentPlan,
     profile: OptProfile,
     active_features: PipelineIsaMask,
+    .self_sym_raw: ?u32 = null,
+    .frame_est_bytes: u32 = 0u32,
 ) -> !DriverErr void {
     return while profile == .debug;
     let _nest = build_nesting_tree(graph);
@@ -1454,7 +1478,11 @@ fn optimize_flow_midend(
         _ => return error DriverErr.CompilationFailed,
     }
 
-    let live = analyze_flow_liveness(graph)! {
+    let _sccp_pre = run_flow_sccp_and_copy_prop(graph, SccpConfig.DEFAULT)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+
+    let _dce_pre = eliminate_dead_flow_nodes(graph, DceConfig.DEFAULT)! {
         _ => return error DriverErr.CompilationFailed,
     }
 
@@ -1476,10 +1504,20 @@ fn optimize_flow_midend(
         }
     }
 
-    -- HO-DOSL `separated`-guarded + LOSPRE pressure-capped loop-invariant hoisting AFTER
-    -- E-Graph writeback, using fresh post-EGraph SPL-PCSP liveness so newly materialized
-    -- magic-div multipliers and invariant constants hoist cleanly within GPR headroom!
+    let _dce_post = eliminate_dead_flow_nodes(graph, DceConfig.DEFAULT)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+
+    var tco_cfg = TcoConfig.DEFAULT;
+    tco_cfg.self_sym_raw = self_sym_raw;
+    let _tco = optimize_tail_calls_and_tre(graph, tco_cfg)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+
     if profile == .max_opt or profile == .release_safe {
+        let _sccp_post = run_flow_sccp_and_copy_prop(graph, SccpConfig.DEFAULT)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
         let post_live = analyze_flow_liveness(graph)! {
             _ => return error DriverErr.CompilationFailed,
         }
@@ -1488,6 +1526,31 @@ fn optimize_flow_midend(
             LospreConfig.X86_64_DEFAULT,
             post_live.peak_gpr,
         )! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        let _pre = eliminate_partial_redundancies_with_lospre(graph, PreConfig.DEFAULT)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        if active_features.avx2 {
+            let _scan = auto_vectorize_scan_loops(graph)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            let _vloop = auto_vectorize_loops(graph, .config = VectorizeConfig.DEFAULT)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            let _slp = slp_vectorize_graph(graph, .config = SlpConfig.DEFAULT)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+        }
+        var unroll_cfg = UnrollConfig.DEFAULT;
+        unroll_cfg.budget = FrameBudget {
+            current_est_bytes: frame_est_bytes,
+            certified_max_bytes: plan.max_frame_bytes.*,
+        }
+        let _unroll = unroll_counted_loops(graph, .config = unroll_cfg)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        let _dce_final = eliminate_dead_flow_nodes(graph, DceConfig.DEFAULT)! {
             _ => return error DriverErr.CompilationFailed,
         }
     }

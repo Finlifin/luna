@@ -5,10 +5,32 @@
     mid-end optimization, and single-leaf TPDE compilation for `< 5ms` Path-1 hot-patching.
 -}
 use codegen.Bindings;
-use luna_base.{DeclId, Digest128, PackageId, SymId}
+use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, PackageId, PurityTier, SymId}
 use luna_fcu.{Fcu, FnVerificationSummary}
-use luna_flow_ir.{FlowGraph, InlineHint, InlineSummary, IsaFeatureMask as FlowIsaMask}
-use luna_iir.{CodegenMethod, CodegenOptionCase, IirUnit}
+use luna_flow_ir.{
+    FLOW_RET_ABI_SCALAR,
+    FlowAtomicOp,
+    FlowAtomicOrdering,
+    FlowCmpKind,
+    FlowGraph,
+    FlowIntBinOp,
+    FlowNodeColdRow,
+    FlowNodeFlags,
+    FlowNodeHotRow,
+    FlowNodeId,
+    FlowOpKind,
+    FlowRegionId,
+    FlowRegionRow,
+    FlowValId,
+    InlineHint,
+    InlineSummary,
+    IsaFeatureMask as FlowIsaMask,
+    OverflowMode,
+    RegionKind,
+    StateChainId,
+    verify_flow_graph,
+}
+use luna_iir.{CodegenMethod, CodegenOptionCase, EnvAbiKind, IirUnit, PhysicalCodegenKey}
 use luna_pipeline.{
     AtomKind,
     AtomicCguSet,
@@ -23,7 +45,7 @@ use luna_pipeline.{
     TargetLayoutSpec,
     run_compliance_gate,
 }
-use luna_pool.PoolLayoutWorld;
+use luna_pool.{PoolLayoutWorld, RuntimeEnvId, TermId, TypeId}
 use luna_target_x86_64.{CallingConv, TpdeConfig, compile_flow_tpde}
 use native_attrs.{
     HydrateGroupTable,
@@ -42,7 +64,14 @@ use native_inline.{
     prepare_phase1_rule_pool,
     run_cross_cgu_inlining_round,
 }
-use native_lower.{LoweredCallFacts, UnitSymTable, lower_unit_structured, populate_layout_world}
+use native_lower.{
+    EffectSynthContext,
+    LoweredCallFacts,
+    SyntheticFlowUnit,
+    UnitSymTable,
+    lower_unit_structured,
+    populate_layout_world,
+}
 use native_pipeline_hydrate.is_text_section_kind;
 use native_rodata.RodataTable;
 use native_rt.finalize_user_product_pre_seal;
@@ -78,6 +107,8 @@ struct LoweredFlowUnit {
 struct LoweredSession {
     units: Vec<IirUnit>,
     lowered: Vec<LoweredFlowUnit>,
+    synth_helpers: Vec<SyntheticFlowUnit>,
+    uses_capturing_rt: bool,
     rodata: RodataTable,
 }
 
@@ -153,17 +184,17 @@ fn build_track_pass_dag(fc: *Fcu, backend: BackendKind) -> !DriverErr PassDag {
                     d_lower.as_slice(),
                 )!;
             let d_inline = [p_inline];
-            let p_spl =
+            let p_sccp =
                 add_dag_stage(
                     dag.ref,
                     fc,
-                    "flow_spl_liveness",
-                    "luna.pass.flow_spl_liveness.v1",
+                    "flow_sccp_dce",
+                    "luna.pass.flow_sccp_dce.v1",
                     StageKind.flow,
                     StageKind.flow,
                     d_inline.as_slice(),
                 )!;
-            let d_spl = [p_spl];
+            let d_sccp = [p_sccp];
             let p_eg =
                 add_dag_stage(
                     dag.ref,
@@ -172,9 +203,42 @@ fn build_track_pass_dag(fc: *Fcu, backend: BackendKind) -> !DriverErr PassDag {
                     "luna.pass.flow_egraph.v2",
                     StageKind.flow,
                     StageKind.flow,
-                    d_spl.as_slice(),
+                    d_sccp.as_slice(),
                 )!;
             let d_eg = [p_eg];
+            let p_tco =
+                add_dag_stage(
+                    dag.ref,
+                    fc,
+                    "flow_tco_tre",
+                    "luna.pass.flow_tco_tre.v1",
+                    StageKind.flow,
+                    StageKind.flow,
+                    d_eg.as_slice(),
+                )!;
+            let d_tco = [p_tco];
+            let p_spl =
+                add_dag_stage(
+                    dag.ref,
+                    fc,
+                    "flow_spl_lospre_pre",
+                    "luna.pass.flow_spl_lospre_pre.v2",
+                    StageKind.flow,
+                    StageKind.flow,
+                    d_tco.as_slice(),
+                )!;
+            let d_spl = [p_spl];
+            let p_vec =
+                add_dag_stage(
+                    dag.ref,
+                    fc,
+                    "flow_avx2_vec_slp_unroll",
+                    "luna.pass.flow_vec_unroll.v1",
+                    StageKind.flow,
+                    StageKind.flow,
+                    d_spl.as_slice(),
+                )!;
+            let d_vec = [p_vec];
             let p_isel =
                 add_dag_stage(
                     dag.ref,
@@ -183,9 +247,20 @@ fn build_track_pass_dag(fc: *Fcu, backend: BackendKind) -> !DriverErr PassDag {
                     "luna.pass.x86_64_isel.v1",
                     StageKind.flow,
                     StageKind.mach,
-                    d_eg.as_slice(),
+                    d_vec.as_slice(),
                 )!;
             let d_isel = [p_isel];
+            let p_cprop =
+                add_dag_stage(
+                    dag.ref,
+                    fc,
+                    "mach_ssa_copy_prop",
+                    "luna.pass.mach_copy_prop.v1",
+                    StageKind.mach,
+                    StageKind.mach,
+                    d_isel.as_slice(),
+                )!;
+            let d_cprop = [p_cprop];
             let p_ra =
                 add_dag_stage(
                     dag.ref,
@@ -194,7 +269,7 @@ fn build_track_pass_dag(fc: *Fcu, backend: BackendKind) -> !DriverErr PassDag {
                     "luna.pass.mach_ra.v1",
                     StageKind.mach,
                     StageKind.mach,
-                    d_isel.as_slice(),
+                    d_cprop.as_slice(),
                 )!;
             let d_ra = [p_ra];
             let _ =
@@ -370,6 +445,7 @@ where
     var unit_syms = Vec<SymId>.with_capacity(if run_inlining { units.len() } else { 0usize });
     var summaries = Vec<InlineSummary>.with_capacity(if run_inlining { units.len() } else { 0usize });
     var extra_words = Vec<u32>.new();
+    var effect_synth = EffectSynthContext.new();
 
     for i in 0usize..units.len() {
         let u = units[i];
@@ -450,6 +526,7 @@ where
                 layout_world.ref,
                 rodata.ref,
                 is_entry_or_test,
+                .effect_synth = effect_synth.ref,
             )!;
 
         let profile = plan.profile.unwrap_or(.debug);
@@ -513,7 +590,21 @@ where
         var flow = f_val;
         var plan = m.plan;
         let prof = plan.profile.unwrap_or(.debug);
-        optimize_flow_midend(flow.ref, plan.ref, prof, req_features)!;
+        var self_imp_idx: ?u32 = null;
+        for ii in 0usize..m.import_syms.len() {
+            if m.import_syms.get(ii).unwrap() == m.sym {
+                self_imp_idx = ii.as(u32);
+                break;
+            }
+        }
+        optimize_flow_midend(
+            flow.ref,
+            plan.ref,
+            prof,
+            req_features,
+            .self_sym_raw = self_imp_idx,
+            .frame_est_bytes = m.frame_est_bytes,
+        )!;
         lowered
             .push(
                 LoweredFlowUnit {
@@ -531,9 +622,31 @@ where
             );
     }
 
+    -- Phase 2C: Demand-synthesize zero-libc OSDC runtime helpers ONLY when algebraic effects are active.
+    if effect_synth.uses_effect_rt or effect_synth.uses_capturing_rt {
+        synthesize_osdc_runtime_units(
+            fc,
+            effect_synth.uses_effect_rt,
+            effect_synth.uses_capturing_rt,
+            effect_synth.synth_units.ref,
+        )!;
+    }
+    let synth_prof = profile_for_options(backend, opts);
+    for si in 0usize..effect_synth.synth_units.len() {
+        let su = effect_synth.synth_units[si];
+        pre_inline_clean_flow(su.graph, synth_prof)!;
+        optimize_flow_midend(su.graph, default_plan.ref, synth_prof, req_features)!;
+    }
+
     atom_set.canonicalize();
     timings.add_flow_inline_opt_us(prof, t_opt);
-    LoweredSession { units: units, lowered: lowered, rodata: rodata }
+    LoweredSession {
+        units: units,
+        lowered: lowered,
+        synth_helpers: effect_synth.synth_units,
+        uses_capturing_rt: effect_synth.uses_capturing_rt,
+        rodata: rodata,
+    }
 }
 
 {-
@@ -687,4 +800,1319 @@ where
         code_bytes: code_bytes,
         frame_bytes: frame_bytes,
     }
+}
+
+-- =============================================================================
+-- Demand-Synthesized Zero-Libc OSDC Runtime Helpers (`FlowGraph` CGUs)
+-- Byte-for-byte compatible with `flurry_rt/src/abi_types.fl` & `osdc_switch.fl`.
+-- =============================================================================
+const RT_CF_SAVED_SP: i32 = 0i32;
+const RT_CF_PARENT_SP: i32 = 8i32;
+const RT_CF_ENTRY: i32 = 16i32;
+const RT_CF_ENV: i32 = 24i32;
+const RT_CF_OUTPUT: i32 = 32i32;
+const RT_CF_OUTPUT_BYTES: i32 = 40i32;
+const RT_CF_STACK_BASE: i32 = 48i32;
+const RT_CF_STACK_BYTES: i32 = 56i32;
+const RT_CF_POOL: i32 = 64i32;
+const RT_CF_INNER: i32 = 88i32;
+const RT_CF_INNER_ACTIVE: i32 = 96i32;
+const RT_CF_INNER_POOL: i32 = 104i32;
+const RT_CF_INNER_TASK_ID: i32 = 128i32;
+const RT_CF_INNER_EV_HEAD: i32 = 136i32;
+const RT_CF_STATE: i32 = 152i32;
+const RT_CF_ARGS: i32 = 160i32;
+const RT_CF_ANSWER: i32 = 168i32;
+const RT_CF_ANSWER_BYTES: i32 = 176i32;
+const RT_CF_OPERATION: i32 = 184i32;
+const RT_CF_CHILD: i32 = 192i32;
+const RT_CF_RECEIPT: i32 = 200i32;
+const RT_CF_ORIGIN_THREAD: i32 = 224i32;
+
+const RT_CTX_ACTIVE_CONT: i32 = 8i32;
+const RT_CTX_POOL: i32 = 16i32;
+const RT_CTX_STATE_FLAGS: i32 = 24i32;
+const RT_CTX_TASK_ID: i32 = 40i32;
+const RT_CTX_EV_HEAD: i32 = 48i32;
+
+const RT_CANCEL_MASK: u32 = 2u32;
+const RT_KEEP_NON_CANCEL: u32 = u32.MAX - RT_CANCEL_MASK;
+
+const RT_STATE_RUNNING: u32 = 0u32;
+const RT_STATE_SUSPENDED: u32 = 1u32;
+const RT_STATE_COMPLETED: u32 = 2u32;
+const RT_STATE_PREPARED: u32 = 4u32;
+
+const RT_FRAME_RESERVE: u64 = 256u64;
+const RT_STACK_MARGIN: u64 = 512u64;
+const RT_SWITCH_FRAME_BYTES: u64 = 64u64;
+const RT_DEFAULT_STACK_BYTES: u64 = 262144u64;
+const RT_PAGE_SIZE: u64 = 4096u64;
+const RT_ALIGN_DOWN_16: u64 = 0xFFFF_FFFF_FFFF_FFF0u64;
+const RT_MMAP_ERR_LO: u64 = 0xFFFF_FFFF_FFFF_F000u64;
+
+struct RtFlowBuilder {
+    fc: *Fcu,
+    sym: SymId,
+    graph: FlowGraph,
+    root_rid: FlowRegionId,
+    region_nodes: Vec<Vec<u32>>,
+    import_syms: Vec<SymId>,
+    ty_unit: TypeId,
+    ty_u32: TypeId,
+    ty_u64: TypeId,
+    ty_bool: TypeId,
+    has_indirect: bool,
+    frame_est: u32,
+}
+
+impl RtFlowBuilder {
+    fn new(
+        fc: *Fcu,
+        name: str,
+        decl_raw: u32,
+        n_args: usize,
+    ) -> !DriverErr Tuple<RtFlowBuilder, Vec<FlowValId>> {
+        let sym = intern_str(fc, name)!;
+        let pkey = PhysicalCodegenKey {
+            decl: DeclId.new(decl_raw).unwrap(),
+            erased_abi_args: Digest128.ZERO,
+            env_abi_kind: EnvAbiKind.zero_default_alloc,
+            dispatch_hash: Digest128.hash_str(name),
+        }
+        var graph = FlowGraph.new(pkey, sym);
+        let sin = graph.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        var args = Vec<FlowValId>.with_capacity(n_args);
+        var arg_words = Vec<u32>.with_capacity(n_args);
+        for _ in 0usize..n_args {
+            let av = graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            args.push(av);
+            arg_words.push(av.raw_u32());
+        }
+        let arg_slice = graph.push_extra_words(arg_words.as_slice());
+        let root_rid =
+            graph
+                .append_region(
+                    FlowRegionRow {
+                        kind: .fn_region,
+                        purity_bound: PurityTier.p5,
+                        owner_node: null,
+                        parent: null,
+                        args: arg_slice,
+                        results: ExtraSlice.EMPTY,
+                        state_in: sin,
+                        state_out: sin,
+                        nodes: ExtraSlice.EMPTY,
+                    },
+                );
+        graph.root_region = root_rid;
+        var rnodes = Vec<Vec<u32>>.new();
+        rnodes.push(Vec<u32>.new());
+        let b = RtFlowBuilder {
+            fc: fc,
+            sym: sym,
+            graph: graph,
+            root_rid: root_rid,
+            region_nodes: rnodes,
+            import_syms: Vec<SymId>.new(),
+            ty_unit: TypeId.from_term(fc.pool, TermId.ty_unit).unwrap(),
+            ty_u32: TypeId.from_term(fc.pool, TermId.ty_u32).unwrap(),
+            ty_u64: TypeId.from_term(fc.pool, TermId.ty_u64).unwrap(),
+            ty_bool: TypeId.from_term(fc.pool, TermId.ty_bool).unwrap(),
+            has_indirect: false,
+            frame_est: 0u32,
+        };
+        (b, args)
+    }
+
+    fn push_node(*self, rid: FlowRegionId, nid: FlowNodeId) {
+        while self.region_nodes.len() <= rid.index() {
+            self.region_nodes.push(Vec<u32>.new());
+        }
+        self.region_nodes[rid.index()].push(nid.raw_u32());
+    }
+
+    fn intern_import(*self, sym: SymId) -> u32 {
+        for i in 0usize..self.import_syms.len() {
+            return i.as(u32) while self.import_syms.get(i).unwrap() == sym;
+        }
+        let idx = self.import_syms.len().as(u32);
+        self.import_syms.push(sym);
+        idx
+    }
+
+    fn alloc_region(*self, parent: FlowRegionId, kind: RegionKind) -> FlowRegionId {
+        let sin = self.graph.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        let rid =
+            self
+                .graph
+                .append_region(
+                    FlowRegionRow {
+                        kind: kind,
+                        purity_bound: PurityTier.p5,
+                        owner_node: null,
+                        parent: parent,
+                        args: ExtraSlice.EMPTY,
+                        results: ExtraSlice.EMPTY,
+                        state_in: sin,
+                        state_out: sin,
+                        nodes: ExtraSlice.EMPTY,
+                    },
+                );
+        while self.region_nodes.len() <= rid.index() {
+            self.region_nodes.push(Vec<u32>.new());
+        }
+        rid
+    }
+
+    fn emit_inline(*self, rid: FlowRegionId, op: FlowOpKind, ty: TypeId, data: u64) -> FlowValId {
+        let nid =
+            self
+                .graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: op,
+                        flags: FlowNodeFlags.PURE_INLINE,
+                        region: rid,
+                        result_ty: ty,
+                        data: data,
+                    },
+                    FlowNodeColdRow {
+                        span: ItemRelSpan.SYNTHETIC,
+                        origin_inst: null,
+                        dialect_op: null,
+                        proof_tag: 0u32,
+                    },
+                    RuntimeEnvId.empty,
+                );
+        self.push_node(rid, nid);
+        FlowValId.out_at(nid.raw_u32()).unwrap()
+    }
+
+    fn emit_pkt(
+        *self,
+        rid: FlowRegionId,
+        op: FlowOpKind,
+        flags: FlowNodeFlags,
+        ty: TypeId,
+        vin: Slice<FlowValId>,
+        sin: Slice<StateChainId>,
+        vout: Slice<TypeId>,
+        sout: Slice<StateChainId>,
+        aux: Slice<u32>,
+    ) -> Tuple<FlowNodeId, FlowValId> {
+        let data = self.graph.encode_packet(vin, sin, vout, sout, aux);
+        let nid =
+            self
+                .graph
+                .append_node(
+                    FlowNodeHotRow { op: op, flags: flags, region: rid, result_ty: ty, data: data },
+                    FlowNodeColdRow {
+                        span: ItemRelSpan.SYNTHETIC,
+                        origin_inst: null,
+                        dialect_op: null,
+                        proof_tag: 0u32,
+                    },
+                    RuntimeEnvId.empty,
+                );
+        self.push_node(rid, nid);
+        (nid, FlowValId.out_at(nid.raw_u32()).unwrap())
+    }
+
+    fn c64(*self, rid: FlowRegionId, v: u64) -> FlowValId =
+        self.emit_inline(rid, .const_int, self.ty_u64.*, v);
+
+    fn c32(*self, rid: FlowRegionId, v: u32) -> FlowValId =
+        self.emit_inline(rid, .const_int, self.ty_u32.*, v.as(u64));
+
+    fn slot(*self, size_bytes: u32) -> FlowValId {
+        let sz = size_bytes.max(8u32);
+        self.frame_est.* = self.frame_est.*.saturating_add(sz);
+        self.emit_inline(self.root_rid.*, .stack_slot, self.ty_u64.*, sz.as(u64))
+    }
+
+    fn ptr_off(*self, rid: FlowRegionId, ptr: FlowValId, off: i32) -> FlowValId {
+        return ptr while off == 0i32;
+        let vin = [ptr];
+        let vout = [self.ty_u64.*];
+        let aux = [off'bitvec.as(u32)];
+        let (_, fv) =
+            self
+                .emit_pkt(
+                    rid,
+                    .ptr_field,
+                    FlowNodeFlags.PURE_PACKET,
+                    self.ty_u64.*,
+                    vin.as_slice(),
+                    Slice<StateChainId>.empty(),
+                    vout.as_slice(),
+                    Slice<StateChainId>.empty(),
+                    aux.as_slice(),
+                );
+        fv
+    }
+
+    fn ld64(*self, rid: FlowRegionId, ptr: FlowValId, off: i32) -> FlowValId {
+        let st = [StateChainId.root_io];
+        let vin = [ptr];
+        let vout = [self.ty_u64.*];
+        let aux = [off'bitvec.as(u32), 8u32];
+        let (_, fv) =
+            self
+                .emit_pkt(
+                    rid,
+                    .mem_load,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    self.ty_u64.*,
+                    vin.as_slice(),
+                    st.as_slice(),
+                    vout.as_slice(),
+                    st.as_slice(),
+                    aux.as_slice(),
+                );
+        fv
+    }
+
+    fn ld32(*self, rid: FlowRegionId, ptr: FlowValId, off: i32) -> FlowValId {
+        let st = [StateChainId.root_io];
+        let vin = [ptr];
+        let vout = [self.ty_u32.*];
+        let aux = [off'bitvec.as(u32), 4u32];
+        let (_, fv) =
+            self
+                .emit_pkt(
+                    rid,
+                    .mem_load,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    self.ty_u32.*,
+                    vin.as_slice(),
+                    st.as_slice(),
+                    vout.as_slice(),
+                    st.as_slice(),
+                    aux.as_slice(),
+                );
+        fv
+    }
+
+    fn st64(*self, rid: FlowRegionId, ptr: FlowValId, val: FlowValId, off: i32) {
+        let st = [StateChainId.root_io];
+        let vin = [ptr, val];
+        let aux = [off'bitvec.as(u32), 8u32];
+        let _ =
+            self
+                .emit_pkt(
+                    rid,
+                    .mem_store,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    self.ty_unit.*,
+                    vin.as_slice(),
+                    st.as_slice(),
+                    Slice<TypeId>.empty(),
+                    st.as_slice(),
+                    aux.as_slice(),
+                );
+    }
+
+    fn st32(*self, rid: FlowRegionId, ptr: FlowValId, val: FlowValId, off: i32) {
+        let st = [StateChainId.root_io];
+        let vin = [ptr, val];
+        let aux = [off'bitvec.as(u32), 4u32];
+        let _ =
+            self
+                .emit_pkt(
+                    rid,
+                    .mem_store,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    self.ty_unit.*,
+                    vin.as_slice(),
+                    st.as_slice(),
+                    Slice<TypeId>.empty(),
+                    st.as_slice(),
+                    aux.as_slice(),
+                );
+    }
+
+    fn atomic_ld32(*self, rid: FlowRegionId, ptr: FlowValId) -> FlowValId {
+        let st = [StateChainId.root_io];
+        let vin = [ptr];
+        let vout = [self.ty_u32.*];
+        let aux = [FlowAtomicOp.load.code(), 4u32, FlowAtomicOrdering.acquire.code()];
+        let (_, fv) =
+            self
+                .emit_pkt(
+                    rid,
+                    .atomic_op,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    self.ty_u32.*,
+                    vin.as_slice(),
+                    st.as_slice(),
+                    vout.as_slice(),
+                    st.as_slice(),
+                    aux.as_slice(),
+                );
+        fv
+    }
+
+    fn atomic_st32(*self, rid: FlowRegionId, ptr: FlowValId, val: FlowValId) {
+        let st = [StateChainId.root_io];
+        let vin = [ptr, val];
+        let aux = [FlowAtomicOp.store.code(), 4u32, FlowAtomicOrdering.release.code()];
+        let _ =
+            self
+                .emit_pkt(
+                    rid,
+                    .atomic_op,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    self.ty_unit.*,
+                    vin.as_slice(),
+                    st.as_slice(),
+                    Slice<TypeId>.empty(),
+                    st.as_slice(),
+                    aux.as_slice(),
+                );
+    }
+
+    fn atomic_cas32(
+        *self,
+        rid: FlowRegionId,
+        ptr: FlowValId,
+        exp_slot: FlowValId,
+        desired: FlowValId,
+    ) -> FlowValId {
+        let st = [StateChainId.root_io];
+        let vin = [ptr, exp_slot, desired];
+        let vout = [self.ty_bool.*];
+        let aux =
+            [
+                FlowAtomicOp.cmpxchg.code(),
+                4u32,
+                FlowAtomicOrdering.acq_rel.code(),
+                FlowAtomicOrdering.acquire.code(),
+            ];
+        let (_, fv) =
+            self
+                .emit_pkt(
+                    rid,
+                    .atomic_op,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    self.ty_bool.*,
+                    vin.as_slice(),
+                    st.as_slice(),
+                    vout.as_slice(),
+                    st.as_slice(),
+                    aux.as_slice(),
+                );
+        fv
+    }
+
+    fn bin64(*self, rid: FlowRegionId, op: FlowIntBinOp, a: FlowValId, b: FlowValId) -> FlowValId {
+        let vin = [a, b];
+        let vout = [self.ty_u64.*];
+        let aux = [op.code(), OverflowMode.wrapping.code()];
+        let (_, fv) =
+            self
+                .emit_pkt(
+                    rid,
+                    .int_binary,
+                    FlowNodeFlags.PURE_PACKET,
+                    self.ty_u64.*,
+                    vin.as_slice(),
+                    Slice<StateChainId>.empty(),
+                    vout.as_slice(),
+                    Slice<StateChainId>.empty(),
+                    aux.as_slice(),
+                );
+        fv
+    }
+
+    fn bin32(*self, rid: FlowRegionId, op: FlowIntBinOp, a: FlowValId, b: FlowValId) -> FlowValId {
+        let vin = [a, b];
+        let vout = [self.ty_u32.*];
+        let aux = [op.code(), OverflowMode.wrapping.code()];
+        let (_, fv) =
+            self
+                .emit_pkt(
+                    rid,
+                    .int_binary,
+                    FlowNodeFlags.PURE_PACKET,
+                    self.ty_u32.*,
+                    vin.as_slice(),
+                    Slice<StateChainId>.empty(),
+                    vout.as_slice(),
+                    Slice<StateChainId>.empty(),
+                    aux.as_slice(),
+                );
+        fv
+    }
+
+    fn atomic_rmw_bits32(
+        *self,
+        rid: FlowRegionId,
+        ptr: FlowValId,
+        op: FlowIntBinOp,
+        mask: u32,
+    ) -> !DriverErr FlowValId {
+        let exp_slot = self.slot(8u32);
+        let init_v = self.atomic_ld32(rid, ptr);
+        self.st32(rid, exp_slot, init_v, 0i32);
+        let lr = self.alloc_region(rid, .theta);
+        let cur = self.ld32(lr, exp_slot, 0i32);
+        let mask_v = self.c32(lr, mask);
+        let next = self.bin32(lr, op, cur, mask_v);
+        let won = self.atomic_cas32(lr, ptr, exp_slot, next);
+        let f_bool = self.emit_inline(lr, .const_int, self.ty_bool.*, 0u64);
+        let retry = self.cmp(lr, .eq, won, f_bool);
+        self.emit_theta(rid, lr, retry)!;
+        self.ld32(rid, exp_slot, 0i32)
+    }
+
+    fn cmp(*self, rid: FlowRegionId, cc: FlowCmpKind, a: FlowValId, b: FlowValId) -> FlowValId {
+        let vin = [a, b];
+        let vout = [self.ty_bool.*];
+        let aux = [cc.code()];
+        let (_, fv) =
+            self
+                .emit_pkt(
+                    rid,
+                    .scalar_cmp,
+                    FlowNodeFlags.PURE_PACKET,
+                    self.ty_bool.*,
+                    vin.as_slice(),
+                    Slice<StateChainId>.empty(),
+                    vout.as_slice(),
+                    Slice<StateChainId>.empty(),
+                    aux.as_slice(),
+                );
+        fv
+    }
+
+    fn fn_addr(*self, rid: FlowRegionId, name: str) -> !DriverErr FlowValId {
+        let sym = intern_str(self.fc.*, name)!;
+        let idx = self.intern_import(sym);
+        self.emit_inline(rid, .fn_addr, self.ty_u64.*, idx.as(u64))
+    }
+
+    fn call(
+        *self,
+        rid: FlowRegionId,
+        name: str,
+        args: Slice<FlowValId>,
+        ret_ty: TypeId,
+    ) -> !DriverErr FlowValId {
+        let sym = intern_str(self.fc.*, name)!;
+        let idx = self.intern_import(sym);
+        let st = [StateChainId.root_io];
+        let single_ty = [ret_ty];
+        let vout = if ret_ty.term() == TermId.ty_unit or ret_ty.term() == TermId.ty_void {
+            Slice<TypeId>.empty()
+        } else {
+            single_ty.as_slice()
+        }
+        let aux = [idx, FLOW_RET_ABI_SCALAR];
+        let (_, fv) =
+            self
+                .emit_pkt(
+                    rid,
+                    .apply_direct,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    ret_ty,
+                    args,
+                    st.as_slice(),
+                    vout,
+                    st.as_slice(),
+                    aux.as_slice(),
+                );
+        fv
+    }
+
+    fn call_ind(
+        *self,
+        rid: FlowRegionId,
+        fn_ptr: FlowValId,
+        args: Slice<FlowValId>,
+        ret_ty: TypeId,
+    ) -> FlowValId {
+        self.has_indirect.* = true;
+        var vin = Vec<FlowValId>.with_capacity(1usize + args.len());
+        vin.push(fn_ptr);
+        for i in 0usize..args.len() {
+            vin.push(args[i].*);
+        }
+        let st = [StateChainId.root_io];
+        let single_ty = [ret_ty];
+        let vout = if ret_ty.term() == TermId.ty_unit or ret_ty.term() == TermId.ty_void {
+            Slice<TypeId>.empty()
+        } else {
+            single_ty.as_slice()
+        }
+        let aux = [FLOW_RET_ABI_SCALAR];
+        let (_, fv) =
+            self
+                .emit_pkt(
+                    rid,
+                    .apply_indirect,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    ret_ty,
+                    vin.as_slice(),
+                    st.as_slice(),
+                    vout,
+                    st.as_slice(),
+                    aux.as_slice(),
+                );
+        fv
+    }
+
+    fn trap(*self, rid: FlowRegionId) {
+        let st = [StateChainId.root_io];
+        let _ =
+            self
+                .emit_pkt(
+                    rid,
+                    .runtime_trap,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    self.ty_unit.*,
+                    Slice<FlowValId>.empty(),
+                    st.as_slice(),
+                    Slice<TypeId>.empty(),
+                    st.as_slice(),
+                    Slice<u32>.empty(),
+                );
+    }
+
+    fn ret(*self, rid: FlowRegionId, val: ?FlowValId) {
+        let st = [StateChainId.root_io];
+        let aux = [FLOW_RET_ABI_SCALAR];
+        if val is v? do {
+            let vin = [v];
+            let _ =
+                self
+                    .emit_pkt(
+                        rid,
+                        .early_exit,
+                        FlowNodeFlags.STATEFUL_PACKET,
+                        self.ty_u64.*,
+                        vin.as_slice(),
+                        st.as_slice(),
+                        Slice<TypeId>.empty(),
+                        st.as_slice(),
+                        aux.as_slice(),
+                    );
+            return;
+        }
+        let _ =
+            self
+                .emit_pkt(
+                    rid,
+                    .early_exit,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    self.ty_unit.*,
+                    Slice<FlowValId>.empty(),
+                    st.as_slice(),
+                    Slice<TypeId>.empty(),
+                    st.as_slice(),
+                    aux.as_slice(),
+                );
+    }
+
+    fn emit_gamma(
+        *self,
+        rid: FlowRegionId,
+        cond: FlowValId,
+        then_r: FlowRegionId,
+        else_r: FlowRegionId,
+    ) -> !DriverErr void {
+        let st = [StateChainId.root_io];
+        let vin = [cond];
+        let aux = [then_r.raw_u32(), else_r.raw_u32()];
+        let (nid, _) =
+            self
+                .emit_pkt(
+                    rid,
+                    .gamma_branch,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    self.ty_unit.*,
+                    vin.as_slice(),
+                    st.as_slice(),
+                    Slice<TypeId>.empty(),
+                    st.as_slice(),
+                    aux.as_slice(),
+                );
+        let kids = [then_r, else_r];
+        for cr in kids.as_slice() {
+            let row? = self.graph.region_row(cr.*) else { continue; }
+            var upd = row;
+            upd.owner_node = nid;
+            self.graph.try_update_region_row(cr.*, upd)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+        }
+    }
+
+    fn emit_theta(*self, rid: FlowRegionId, body_r: FlowRegionId, keep: FlowValId) -> !DriverErr void {
+        let res_slice = self.graph.push_extra_words([keep.raw_u32()].as_slice());
+        if self.graph.region_row(body_r) is brow? do {
+            var upd = brow;
+            upd.results = res_slice;
+            self.graph.try_update_region_row(body_r, upd)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+        }
+        let st = [StateChainId.root_io];
+        let aux = [body_r.raw_u32()];
+        let (nid, _) =
+            self
+                .emit_pkt(
+                    rid,
+                    .theta_loop,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    self.ty_unit.*,
+                    Slice<FlowValId>.empty(),
+                    st.as_slice(),
+                    Slice<TypeId>.empty(),
+                    st.as_slice(),
+                    aux.as_slice(),
+                );
+        if self.graph.region_row(body_r) is brow2? do {
+            var upd2 = brow2;
+            upd2.owner_node = nid;
+            self.graph.try_update_region_row(body_r, upd2)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+        }
+    }
+
+    fn finish(self) -> !DriverErr SyntheticFlowUnit {
+        var b = self;
+        for ri in 0usize..b.region_nodes.len() {
+            let rid? = FlowRegionId.from_index(ri) else { continue; }
+            let row? = b.graph.region_row(rid) else { continue; }
+            let nslice = b.graph.push_extra_words(b.region_nodes[ri].as_slice());
+            var upd = row;
+            upd.nodes = nslice;
+            b.graph.try_update_region_row(rid, upd)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+        }
+        verify_flow_graph(b.graph.ref)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        SyntheticFlowUnit {
+            sym: b.sym,
+            graph: b.graph,
+            import_syms: b.import_syms,
+            call_facts: LoweredCallFacts {
+                has_indirect_call: b.has_indirect,
+                has_dyn_call: false,
+                osdc_suspend_count: 0u32,
+                osdc_drop_count: 0u32,
+                local_frame_est_bytes: b.frame_est,
+            },
+            is_rt_helper: true,
+        }
+    }
+}
+
+fn synth_flurry_find_operation(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
+    let (b0, args) = RtFlowBuilder.new(fc, "flurry_find_operation", 0x7FFF_FD01u32, 2usize)!;
+    var b = b0;
+    let r = b.root_rid;
+    let ctx = args.get(0usize).unwrap();
+    let target_key = args.get(1usize).unwrap();
+    let p_slot = b.ref.slot(8u32);
+    let head = b.ref.ld64(r, ctx, RT_CTX_EV_HEAD);
+    b.ref.st64(r, p_slot, head, 0i32);
+
+    let lr = b.ref.alloc_region(r, .theta);
+    let p = b.ref.ld64(lr, p_slot, 0i32);
+    let z = b.ref.c64(lr, 0u64);
+    let is_null = b.ref.cmp(lr, .eq, p, z);
+    let null_r = b.ref.alloc_region(lr, .gamma);
+    let nonnull_r = b.ref.alloc_region(lr, .gamma);
+    b.ref.trap(null_r);
+
+    let cand = b.ref.ld64(nonnull_r, p, 8i32);
+    let hit = b.ref.cmp(nonnull_r, .eq, cand, target_key);
+    let hit_r = b.ref.alloc_region(nonnull_r, .gamma);
+    let next_r = b.ref.alloc_region(nonnull_r, .gamma);
+    b.ref.ret(hit_r, p);
+    let prev = b.ref.ld64(next_r, p, 0i32);
+    b.ref.st64(next_r, p_slot, prev, 0i32);
+    b.ref.emit_gamma(nonnull_r, hit, hit_r, next_r)!;
+    b.ref.emit_gamma(lr, is_null, null_r, nonnull_r)!;
+
+    let keep = b.ref.emit_inline(lr, .const_int, b.ty_bool, 1u64);
+    b.ref.emit_theta(r, lr, keep)!;
+    b.ref.trap(r);
+    b.finish()
+}
+
+fn synth_flurry_cont_field_getter(
+    fc: *Fcu,
+    name: str,
+    decl_raw: u32,
+    field_off: i32,
+) -> !DriverErr SyntheticFlowUnit {
+    let (b0, args) = RtFlowBuilder.new(fc, name, decl_raw, 1usize)!;
+    var b = b0;
+    let r = b.root_rid;
+    let k = args.get(0usize).unwrap();
+    let v = b.ref.ld64(r, k, field_off);
+    b.ref.ret(r, v);
+    b.finish()
+}
+
+fn synth_flurry_cont_check_owner(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
+    let (b0, args) = RtFlowBuilder.new(fc, "flurry_cont_check_owner", 0x7FFF_FD05u32, 1usize)!;
+    var b = b0;
+    let r = b.root_rid;
+    let k = args.get(0usize).unwrap();
+    let origin = b.ref.ld64(r, k, RT_CF_ORIGIN_THREAD);
+    let tid = b.ref.call(r, "flurry_sys_gettid", Slice<FlowValId>.empty(), b.ty_u64)!;
+    let bad = b.ref.cmp(r, .ne, origin, tid);
+    let bad_r = b.ref.alloc_region(r, .gamma);
+    let ok_r = b.ref.alloc_region(r, .gamma);
+    b.ref.trap(bad_r);
+    b.ref.emit_gamma(r, bad, bad_r, ok_r)!;
+    b.ref.ret(r, null);
+    b.finish()
+}
+
+fn synth_flurry_cont_claim(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
+    let (b0, args) = RtFlowBuilder.new(fc, "flurry_cont_claim", 0x7FFF_FD06u32, 1usize)!;
+    var b = b0;
+    let r = b.root_rid;
+    let k = args.get(0usize).unwrap();
+    let _ = b.ref.call(r, "flurry_cont_check_owner", [k].as_slice(), b.ty_unit)!;
+    let exp_slot = b.ref.slot(8u32);
+    let s_susp = b.ref.c32(r, RT_STATE_SUSPENDED);
+    let s_run = b.ref.c32(r, RT_STATE_RUNNING);
+    b.ref.st32(r, exp_slot, s_susp, 0i32);
+    let st_ptr = b.ref.ptr_off(r, k, RT_CF_STATE);
+    let won = b.ref.atomic_cas32(r, st_ptr, exp_slot, s_run);
+    let ok_r = b.ref.alloc_region(r, .gamma);
+    let bad_r = b.ref.alloc_region(r, .gamma);
+    b.ref.trap(bad_r);
+    b.ref.emit_gamma(r, won, ok_r, bad_r)!;
+    b.ref.ret(r, null);
+    b.finish()
+}
+
+fn synth_flurry_stack_acquire(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
+    let (b0, args) = RtFlowBuilder.new(fc, "flurry_stack_acquire", 0x7FFF_FD07u32, 4usize)!;
+    var b = b0;
+    let r = b.root_rid;
+    let table = args.get(0usize).unwrap();
+    let req = args.get(1usize).unwrap();
+    let out_n = args.get(2usize).unwrap();
+    let receipt = args.get(3usize).unwrap();
+    let zero = b.ref.c64(r, 0u64);
+
+    let is_custom = b.ref.cmp(r, .ne, table, zero);
+    let cust_r = b.ref.alloc_region(r, .gamma);
+    let sys_r = b.ref.alloc_region(r, .gamma);
+
+    -- Custom stack pool callback `(owner, request, out_n, receipt) -> ptr`.
+    let acq_fn = b.ref.ld64(cust_r, table, 0i32);
+    let owner = b.ref.ld64(cust_r, table, 16i32);
+    let cargs = [owner, req, out_n, receipt];
+    let cmem = b.ref.call_ind(cust_r, acq_fn, cargs.as_slice(), b.ty_u64);
+    b.ref.ret(cust_r, cmem);
+
+    -- Default Linux zero-libc `SYS_mmap` guarded stack (`PROT_NONE` + `mprotect` `PROT_RW`).
+    let n_slot = b.ref.slot(8u32);
+    let z_req = b.ref.c64(sys_r, 0u64);
+    let is_zero_req = b.ref.cmp(sys_r, .eq, req, z_req);
+    let def_r = b.ref.alloc_region(sys_r, .gamma);
+    let keep_r = b.ref.alloc_region(sys_r, .gamma);
+    let def_bytes = b.ref.c64(def_r, RT_DEFAULT_STACK_BYTES);
+    b.ref.st64(def_r, n_slot, def_bytes, 0i32);
+    b.ref.st64(keep_r, n_slot, req, 0i32);
+    b.ref.emit_gamma(sys_r, is_zero_req, def_r, keep_r)!;
+
+    let n = b.ref.ld64(sys_r, n_slot, 0i32);
+    let max_n = b.ref.c64(sys_r, 0x7FFF_FFFF_FFFF_0000u64);
+    let huge = b.ref.cmp(sys_r, .ugt, n, max_n);
+    let huge_r = b.ref.alloc_region(sys_r, .gamma);
+    let ok_n_r = b.ref.alloc_region(sys_r, .gamma);
+    let z_huge = b.ref.c64(huge_r, 0u64);
+    b.ref.ret(huge_r, z_huge);
+    b.ref.emit_gamma(sys_r, huge, huge_r, ok_n_r)!;
+
+    let page_m1 = b.ref.c64(sys_r, RT_PAGE_SIZE - 1u64);
+    let page_mask = b.ref.c64(sys_r, 0u64.wrapping_sub(RT_PAGE_SIZE));
+    let n_up = b.ref.bin64(sys_r, .int_add, n, page_m1);
+    let size = b.ref.bin64(sys_r, .bit_and, n_up, page_mask);
+    b.ref.st64(sys_r, out_n, size, 0i32);
+    let two_pages = b.ref.c64(sys_r, RT_PAGE_SIZE * 2u64);
+    let total = b.ref.bin64(sys_r, .int_add, size, two_pages);
+
+    let z_sys = b.ref.c64(sys_r, 0u64);
+    let prot_none = b.ref.c64(sys_r, 0u64);
+    let map_flags = b.ref.c64(sys_r, 34u64);
+    let neg_one = b.ref.c64(sys_r, u64.MAX);
+    let mm_args = [z_sys, total, prot_none, map_flags, neg_one, z_sys];
+    let base = b.ref.call(sys_r, "flurry_sys_mmap", mm_args.as_slice(), b.ty_u64)!;
+    let err_lo = b.ref.c64(sys_r, RT_MMAP_ERR_LO);
+    let bad_zero = b.ref.cmp(sys_r, .eq, base, z_sys);
+    let bad_err = b.ref.cmp(sys_r, .ugt, base, err_lo);
+    let bad_mm = b.ref.bin64(sys_r, .bit_or, bad_zero, bad_err);
+    let fail_mm_r = b.ref.alloc_region(sys_r, .gamma);
+    let ok_mm_r = b.ref.alloc_region(sys_r, .gamma);
+    let z_fail_mm = b.ref.c64(fail_mm_r, 0u64);
+    b.ref.ret(fail_mm_r, z_fail_mm);
+    b.ref.emit_gamma(sys_r, bad_mm, fail_mm_r, ok_mm_r)!;
+
+    let one_page = b.ref.c64(sys_r, RT_PAGE_SIZE);
+    let lo = b.ref.bin64(sys_r, .int_add, base, one_page);
+    let prot_rw = b.ref.c64(sys_r, 3u64);
+    let mp_args = [lo, size, prot_rw];
+    let rc = b.ref.call(sys_r, "flurry_sys_mprotect", mp_args.as_slice(), b.ty_u64)!;
+    let mp_fail = b.ref.cmp(sys_r, .ne, rc, z_sys);
+    let undo_r = b.ref.alloc_region(sys_r, .gamma);
+    let ready_r = b.ref.alloc_region(sys_r, .gamma);
+    let _ = b.ref.call(undo_r, "flurry_sys_munmap", [base, total].as_slice(), b.ty_u64)!;
+    let z_undo = b.ref.c64(undo_r, 0u64);
+    b.ref.ret(undo_r, z_undo);
+    b.ref.emit_gamma(sys_r, mp_fail, undo_r, ready_r)!;
+    b.ref.ret(sys_r, lo);
+
+    b.ref.emit_gamma(r, is_custom, cust_r, sys_r)!;
+    b.ref.ret(r, zero);
+    b.finish()
+}
+
+fn synth_flurry_stack_release(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
+    let (b0, args) = RtFlowBuilder.new(fc, "flurry_stack_release", 0x7FFF_FD08u32, 4usize)!;
+    var b = b0;
+    let r = b.root_rid;
+    let table = args.get(0usize).unwrap();
+    let stack = args.get(1usize).unwrap();
+    let size = args.get(2usize).unwrap();
+    let receipt = args.get(3usize).unwrap();
+
+    let z0 = b.ref.c64(r, 0u64);
+    let is_custom = b.ref.cmp(r, .ne, table, z0);
+    let cust_r = b.ref.alloc_region(r, .gamma);
+    let sys_r = b.ref.alloc_region(r, .gamma);
+
+    let rel_fn = b.ref.ld64(cust_r, table, 8i32);
+    let owner = b.ref.ld64(cust_r, table, 16i32);
+    let _ = b.ref.call_ind(cust_r, rel_fn, [owner, stack, size, receipt].as_slice(), b.ty_unit);
+
+    let one_page = b.ref.c64(sys_r, RT_PAGE_SIZE);
+    let two_pages = b.ref.c64(sys_r, RT_PAGE_SIZE * 2u64);
+    let base = b.ref.bin64(sys_r, .int_sub, stack, one_page);
+    let total = b.ref.bin64(sys_r, .int_add, size, two_pages);
+    let _ = b.ref.call(sys_r, "flurry_sys_munmap", [base, total].as_slice(), b.ty_u64)!;
+
+    b.ref.emit_gamma(r, is_custom, cust_r, sys_r)!;
+    b.ref.ret(r, null);
+    b.finish()
+}
+
+fn synth_flurry_cont_retire(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
+    let (b0, args) = RtFlowBuilder.new(fc, "flurry_cont_retire", 0x7FFF_FD09u32, 1usize)!;
+    var b = b0;
+    let r = b.root_rid;
+    let k = args.get(0usize).unwrap();
+
+    -- Snapshot stack metadata & custom pool receipt onto caller stack BEFORE releasing `k`'s stack.
+    let s_base = b.ref.ld64(r, k, RT_CF_STACK_BASE);
+    let s_bytes = b.ref.ld64(r, k, RT_CF_STACK_BYTES);
+    let snap_pool = b.ref.slot(24u32);
+    let snap_rec = b.ref.slot(24u32);
+    for wi in 0u32..3u32 {
+        let off = (wi * 8u32).as(i32);
+        let pw = b.ref.ld64(r, k, RT_CF_POOL + off);
+        b.ref.st64(r, snap_pool, pw, off);
+        let rw = b.ref.ld64(r, k, RT_CF_RECEIPT + off);
+        b.ref.st64(r, snap_rec, rw, off);
+    }
+
+    let pool_arg_slot = b.ref.slot(8u32);
+    let acq = b.ref.ld64(r, snap_pool, 0i32);
+    let z0 = b.ref.c64(r, 0u64);
+    let has_pool = b.ref.cmp(r, .ne, acq, z0);
+    let p_yes = b.ref.alloc_region(r, .gamma);
+    let p_no = b.ref.alloc_region(r, .gamma);
+    b.ref.st64(p_yes, pool_arg_slot, snap_pool, 0i32);
+    let z_no = b.ref.c64(p_no, 0u64);
+    b.ref.st64(p_no, pool_arg_slot, z_no, 0i32);
+    b.ref.emit_gamma(r, has_pool, p_yes, p_no)!;
+
+    let pool_ptr = b.ref.ld64(r, pool_arg_slot, 0i32);
+    let _ =
+        b.ref.call(r, "flurry_stack_release", [pool_ptr, s_base, s_bytes, snap_rec].as_slice(), b.ty_unit)!;
+    b.ref.ret(r, null);
+    b.finish()
+}
+
+fn synth_flurry_cont_entry(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
+    let (b0, args) = RtFlowBuilder.new(fc, "flurry_cont_entry", 0x7FFF_FD0Au32, 1usize)!;
+    var b = b0;
+    let r = b.root_rid;
+    let k = args.get(0usize).unwrap();
+    let inner_ctx = b.ref.ptr_off(r, k, RT_CF_INNER);
+    let entry_fn = b.ref.ld64(r, k, RT_CF_ENTRY);
+    let env = b.ref.ld64(r, k, RT_CF_ENV);
+    let out = b.ref.ld64(r, k, RT_CF_OUTPUT);
+    let _ = b.ref.call_ind(r, entry_fn, [env, out, inner_ctx].as_slice(), b.ty_unit);
+    let st_ptr = b.ref.ptr_off(r, k, RT_CF_STATE);
+    let s_done = b.ref.c32(r, RT_STATE_COMPLETED);
+    b.ref.atomic_st32(r, st_ptr, s_done);
+    let parent_sp = b.ref.ld64(r, k, RT_CF_PARENT_SP);
+    let _ = b.ref.call(r, "flurry_ctx_switch", [k, parent_sp].as_slice(), b.ty_unit)!;
+    b.ref.trap(r);
+    b.finish()
+}
+
+fn synth_flurry_cont_drive(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
+    let (b0, args) = RtFlowBuilder.new(fc, "flurry_cont_drive", 0x7FFF_FD0Bu32, 3usize)!;
+    var b = b0;
+    let r = b.root_rid;
+    let k = args.get(0usize).unwrap();
+    let out = args.get(1usize).unwrap();
+    let ctx = args.get(2usize).unwrap();
+
+    let sp = b.ref.ld64(r, k, RT_CF_SAVED_SP);
+    let rp = b.ref.ptr_off(r, k, RT_CF_PARENT_SP);
+    let _ = b.ref.call(r, "flurry_ctx_switch", [rp, sp].as_slice(), b.ty_unit)!;
+    let z0 = b.ref.c64(r, 0u64);
+    b.ref.st64(r, k, z0, RT_CF_PARENT_SP);
+
+    let st_ptr = b.ref.ptr_off(r, k, RT_CF_STATE);
+    let st = b.ref.atomic_ld32(r, st_ptr);
+    let s_susp = b.ref.c32(r, RT_STATE_SUSPENDED);
+    let is_susp = b.ref.cmp(r, .eq, st, s_susp);
+    let susp_r = b.ref.alloc_region(r, .gamma);
+    let not_susp_r = b.ref.alloc_region(r, .gamma);
+    b.ref.ret(susp_r, k);
+
+    let s_done = b.ref.c32(not_susp_r, RT_STATE_COMPLETED);
+    let is_done = b.ref.cmp(not_susp_r, .eq, st, s_done);
+    let done_r = b.ref.alloc_region(not_susp_r, .gamma);
+    let err_r = b.ref.alloc_region(not_susp_r, .gamma);
+
+    let b_ptr = b.ref.ld64(done_r, k, RT_CF_OUTPUT);
+    let b_len = b.ref.ld64(done_r, k, RT_CF_OUTPUT_BYTES);
+    let z_done = b.ref.c64(done_r, 0u64);
+    let has_b = b.ref.cmp(done_r, .ne, b_len, z_done);
+    let cp_r = b.ref.alloc_region(done_r, .gamma);
+    let nocp_r = b.ref.alloc_region(done_r, .gamma);
+    let _ = b.ref.call(cp_r, "flurry_memcpy", [out, b_ptr, b_len].as_slice(), b.ty_unit)!;
+    b.ref.emit_gamma(done_r, has_b, cp_r, nocp_r)!;
+    let _ = b.ref.call(done_r, "flurry_cont_retire", [k].as_slice(), b.ty_unit)!;
+    b.ref.ret(done_r, z_done);
+
+    let _ = b.ref.call(err_r, "flurry_cont_cancel", [k, ctx].as_slice(), b.ty_unit)!;
+    b.ref.trap(err_r);
+
+    b.ref.emit_gamma(not_susp_r, is_done, done_r, err_r)!;
+    b.ref.emit_gamma(r, is_susp, susp_r, not_susp_r)!;
+    b.ref.trap(r);
+    b.finish()
+}
+
+fn synth_flurry_cap_start(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
+    let (b0, args) = RtFlowBuilder.new(fc, "flurry_cap_start", 0x7FFF_FD0Cu32, 6usize)!;
+    var b = b0;
+    let r = b.root_rid;
+    let entry_fn = args.get(0usize).unwrap();
+    let env = args.get(1usize).unwrap();
+    let out = args.get(2usize).unwrap();
+    let ctx = args.get(3usize).unwrap();
+    let need = args.get(4usize).unwrap();
+    let bn = args.get(5usize).unwrap();
+
+    let zero = b.ref.c64(r, 0u64);
+    let pool = b.ref.ld64(r, ctx, RT_CTX_POOL);
+    let cap_slot = b.ref.slot(8u32);
+    let rec_slot = b.ref.slot(24u32);
+    b.ref.st64(r, cap_slot, zero, 0i32);
+    b.ref.st64(r, rec_slot, zero, 0i32);
+    b.ref.st64(r, rec_slot, zero, 8i32);
+    b.ref.st64(r, rec_slot, zero, 16i32);
+
+    let base =
+        b.ref.call(r, "flurry_stack_acquire", [pool, need, cap_slot, rec_slot].as_slice(), b.ty_u64)!;
+    let is_null = b.ref.cmp(r, .eq, base, zero);
+    let oom_r = b.ref.alloc_region(r, .gamma);
+    let chk_r = b.ref.alloc_region(r, .gamma);
+    let one_oom = b.ref.c64(oom_r, 1u64);
+    b.ref.ret(oom_r, one_oom);
+    b.ref.emit_gamma(r, is_null, oom_r, chk_r)!;
+
+    let len = b.ref.ld64(r, cap_slot, 0i32);
+    let hdr_bytes = b.ref.c64(r, RT_FRAME_RESERVE + RT_STACK_MARGIN + RT_SWITCH_FRAME_BYTES);
+    let small = b.ref.cmp(r, .ult, len, need);
+    let tiny = b.ref.cmp(r, .ult, len, hdr_bytes);
+    let avail = b.ref.bin64(r, .int_sub, len, hdr_bytes);
+    let over_bn = b.ref.cmp(r, .ugt, bn, avail);
+    let high = b.ref.bin64(r, .int_add, base, len);
+    let wraps = b.ref.cmp(r, .ult, high, base);
+    let is_custom = b.ref.cmp(r, .ne, pool, zero);
+    let rec_top = b.ref.ld64(r, rec_slot, 0i32);
+    let top_ne = b.ref.cmp(r, .ne, rec_top, high);
+    let bad_top = b.ref.bin64(r, .bit_and, is_custom, top_ne);
+    let bad0 = b.ref.bin64(r, .bit_or, small, tiny);
+    let bad1 = b.ref.bin64(r, .bit_or, over_bn, wraps);
+    let bad01 = b.ref.bin64(r, .bit_or, bad0, bad1);
+    let bad_all = b.ref.bin64(r, .bit_or, bad01, bad_top);
+
+    let rel_r = b.ref.alloc_region(r, .gamma);
+    let build_r = b.ref.alloc_region(r, .gamma);
+    let _ = b.ref.call(rel_r, "flurry_stack_release", [pool, base, len, rec_slot].as_slice(), b.ty_unit)!;
+    let one_rel = b.ref.c64(rel_r, 1u64);
+    b.ref.ret(rel_r, one_rel);
+    b.ref.emit_gamma(r, bad_all, rel_r, build_r)!;
+
+    let align16 = b.ref.c64(r, RT_ALIGN_DOWN_16);
+    let aligned = b.ref.bin64(r, .bit_and, high, align16);
+    let fr_res = b.ref.c64(r, RT_FRAME_RESERVE);
+    let k = b.ref.bin64(r, .int_sub, aligned, fr_res);
+    let buf_raw = b.ref.bin64(r, .int_sub, k, bn);
+    let b_out = b.ref.bin64(r, .bit_and, buf_raw, align16);
+    let sw_bytes = b.ref.c64(r, RT_SWITCH_FRAME_BYTES);
+    let sp = b.ref.bin64(r, .int_sub, b_out, sw_bytes);
+
+    let _ = b.ref.call(r, "flurry_memset", [k, zero, fr_res].as_slice(), b.ty_unit)!;
+    let entry_addr = b.ref.fn_addr(r, "flurry_cont_entry")!;
+    let tramp_addr = b.ref.fn_addr(r, "flurry_ctx_trampoline")!;
+    let _ = b.ref.call(r, "flurry_ctx_seed", [sp, k, entry_addr, tramp_addr].as_slice(), b.ty_unit)!;
+
+    b.ref.st64(r, k, sp, RT_CF_SAVED_SP);
+    b.ref.st64(r, k, entry_fn, RT_CF_ENTRY);
+    b.ref.st64(r, k, env, RT_CF_ENV);
+    b.ref.st64(r, k, b_out, RT_CF_OUTPUT);
+    b.ref.st64(r, k, bn, RT_CF_OUTPUT_BYTES);
+    b.ref.st64(r, k, base, RT_CF_STACK_BASE);
+    b.ref.st64(r, k, len, RT_CF_STACK_BYTES);
+
+    let tid = b.ref.call(r, "flurry_sys_gettid", Slice<FlowValId>.empty(), b.ty_u64)!;
+    b.ref.st64(r, k, tid, RT_CF_ORIGIN_THREAD);
+    b.ref.st64(r, k, k, RT_CF_INNER_ACTIVE);
+    let p_tid = b.ref.ld64(r, ctx, RT_CTX_TASK_ID);
+    b.ref.st64(r, k, p_tid, RT_CF_INNER_TASK_ID);
+    let p_ev = b.ref.ld64(r, ctx, RT_CTX_EV_HEAD);
+    b.ref.st64(r, k, p_ev, RT_CF_INNER_EV_HEAD);
+
+    let cp_pool_r = b.ref.alloc_region(r, .gamma);
+    let no_pool_r = b.ref.alloc_region(r, .gamma);
+    for wi in 0u32..3u32 {
+        let off = (wi * 8u32).as(i32);
+        let rw = b.ref.ld64(cp_pool_r, rec_slot, off);
+        b.ref.st64(cp_pool_r, k, rw, RT_CF_RECEIPT + off);
+        let pw = b.ref.ld64(cp_pool_r, pool, off);
+        b.ref.st64(cp_pool_r, k, pw, RT_CF_POOL + off);
+    }
+    let k_pool_ptr = b.ref.ptr_off(cp_pool_r, k, RT_CF_POOL);
+    b.ref.st64(cp_pool_r, k, k_pool_ptr, RT_CF_INNER_POOL);
+    b.ref.emit_gamma(r, is_custom, cp_pool_r, no_pool_r)!;
+
+    let res = b.ref.call(r, "flurry_cont_drive", [k, out, ctx].as_slice(), b.ty_u64)!;
+    b.ref.ret(r, res);
+    b.finish()
+}
+
+fn synth_flurry_cont_yield(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
+    let (b0, args) = RtFlowBuilder.new(fc, "flurry_cont_yield", 0x7FFF_FD0Du32, 5usize)!;
+    var b = b0;
+    let r = b.root_rid;
+    let ctx = args.get(0usize).unwrap();
+    let y_args = args.get(1usize).unwrap();
+    let slot = args.get(2usize).unwrap();
+    let bytes = args.get(3usize).unwrap();
+    let op = args.get(4usize).unwrap();
+
+    let k = b.ref.ld64(r, ctx, RT_CTX_ACTIVE_CONT);
+    let z0 = b.ref.c64(r, 0u64);
+    let is_null = b.ref.cmp(r, .eq, k, z0);
+    let bad_r = b.ref.alloc_region(r, .gamma);
+    let ok_r = b.ref.alloc_region(r, .gamma);
+    b.ref.trap(bad_r);
+    b.ref.emit_gamma(r, is_null, bad_r, ok_r)!;
+
+    b.ref.st64(r, k, y_args, RT_CF_ARGS);
+    b.ref.st64(r, k, slot, RT_CF_ANSWER);
+    b.ref.st64(r, k, bytes, RT_CF_ANSWER_BYTES);
+    b.ref.st64(r, k, op, RT_CF_OPERATION);
+    let st_ptr = b.ref.ptr_off(r, k, RT_CF_STATE);
+    let s_susp = b.ref.c32(r, RT_STATE_SUSPENDED);
+    b.ref.atomic_st32(r, st_ptr, s_susp);
+    let parent_sp = b.ref.ld64(r, k, RT_CF_PARENT_SP);
+    let _ = b.ref.call(r, "flurry_ctx_switch", [k, parent_sp].as_slice(), b.ty_unit)!;
+    b.ref.ret(r, null);
+    b.finish()
+}
+
+fn synth_flurry_cont_prepare(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
+    let (b0, args) = RtFlowBuilder.new(fc, "flurry_cont_prepare", 0x7FFF_FD0Eu32, 3usize)!;
+    var b = b0;
+    let r = b.root_rid;
+    let k = args.get(0usize).unwrap();
+    let val_ptr = args.get(1usize).unwrap();
+    let size = args.get(2usize).unwrap();
+
+    let _ = b.ref.call(r, "flurry_cont_claim", [k].as_slice(), b.ty_unit)!;
+    let ans_ptr = b.ref.ld64(r, k, RT_CF_ANSWER);
+    let ans_len = b.ref.ld64(r, k, RT_CF_ANSWER_BYTES);
+    let mismatch = b.ref.cmp(r, .ne, ans_len, size);
+    let bad_r = b.ref.alloc_region(r, .gamma);
+    let ok_r = b.ref.alloc_region(r, .gamma);
+    b.ref.trap(bad_r);
+    b.ref.emit_gamma(r, mismatch, bad_r, ok_r)!;
+
+    let z0 = b.ref.c64(r, 0u64);
+    let has_bytes = b.ref.cmp(r, .ne, ans_len, z0);
+    let cp_r = b.ref.alloc_region(r, .gamma);
+    let nocp_r = b.ref.alloc_region(r, .gamma);
+    let _ = b.ref.call(cp_r, "flurry_memcpy", [ans_ptr, val_ptr, ans_len].as_slice(), b.ty_unit)!;
+    b.ref.emit_gamma(r, has_bytes, cp_r, nocp_r)!;
+
+    let st_ptr = b.ref.ptr_off(r, k, RT_CF_STATE);
+    let s_prep = b.ref.c32(r, RT_STATE_PREPARED);
+    b.ref.atomic_st32(r, st_ptr, s_prep);
+    b.ref.ret(r, null);
+    b.finish()
+}
+
+fn synth_flurry_cont_continue(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
+    let (b0, args) = RtFlowBuilder.new(fc, "flurry_cont_continue", 0x7FFF_FD0Fu32, 3usize)!;
+    var b = b0;
+    let r = b.root_rid;
+    let k = args.get(0usize).unwrap();
+    let out = args.get(1usize).unwrap();
+    let ctx = args.get(2usize).unwrap();
+
+    let _ = b.ref.call(r, "flurry_cont_check_owner", [k].as_slice(), b.ty_unit)!;
+    let exp_slot = b.ref.slot(8u32);
+    let s_prep = b.ref.c32(r, RT_STATE_PREPARED);
+    let s_run = b.ref.c32(r, RT_STATE_RUNNING);
+    b.ref.st32(r, exp_slot, s_prep, 0i32);
+    let st_ptr = b.ref.ptr_off(r, k, RT_CF_STATE);
+    let won = b.ref.atomic_cas32(r, st_ptr, exp_slot, s_run);
+    let ok_r = b.ref.alloc_region(r, .gamma);
+    let bad_r = b.ref.alloc_region(r, .gamma);
+    b.ref.trap(bad_r);
+    b.ref.emit_gamma(r, won, ok_r, bad_r)!;
+
+    let next = b.ref.call(r, "flurry_cont_drive", [k, out, ctx].as_slice(), b.ty_u64)!;
+    b.ref.ret(r, next);
+    b.finish()
+}
+
+fn synth_flurry_cont_forward(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
+    let (b0, args) = RtFlowBuilder.new(fc, "flurry_cont_forward", 0x7FFF_FD10u32, 2usize)!;
+    var b = b0;
+    let r = b.root_rid;
+    let ctx = args.get(0usize).unwrap();
+    let k = args.get(1usize).unwrap();
+
+    let parent = b.ref.ld64(r, ctx, RT_CTX_ACTIVE_CONT);
+    let z0 = b.ref.c64(r, 0u64);
+    let is_null = b.ref.cmp(r, .eq, parent, z0);
+    let bad_r = b.ref.alloc_region(r, .gamma);
+    let ok_r = b.ref.alloc_region(r, .gamma);
+    b.ref.trap(bad_r);
+    b.ref.emit_gamma(r, is_null, bad_r, ok_r)!;
+
+    let _ = b.ref.call(r, "flurry_cont_claim", [k].as_slice(), b.ty_unit)!;
+    b.ref.st64(r, parent, k, RT_CF_CHILD);
+    let y = b.ref.ld64(r, k, RT_CF_ANSWER);
+    let yn = b.ref.ld64(r, k, RT_CF_ANSWER_BYTES);
+    let a = b.ref.ld64(r, k, RT_CF_ARGS);
+    let op = b.ref.ld64(r, k, RT_CF_OPERATION);
+    let _ = b.ref.call(r, "flurry_cont_yield", [ctx, a, y, yn, op].as_slice(), b.ty_unit)!;
+    b.ref.st64(r, parent, z0, RT_CF_CHILD);
+    let st_ptr = b.ref.ptr_off(r, k, RT_CF_STATE);
+    let s_prep = b.ref.c32(r, RT_STATE_PREPARED);
+    b.ref.atomic_st32(r, st_ptr, s_prep);
+    b.ref.ret(r, null);
+    b.finish()
+}
+
+fn synth_flurry_cont_cancel(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
+    let (b0, args) = RtFlowBuilder.new(fc, "flurry_cont_cancel", 0x7FFF_FD11u32, 2usize)!;
+    var b = b0;
+    let r = b.root_rid;
+    let k = args.get(0usize).unwrap();
+    let ctx = args.get(1usize).unwrap();
+
+    let child = b.ref.ld64(r, k, RT_CF_CHILD);
+    let z0 = b.ref.c64(r, 0u64);
+    let has_child = b.ref.cmp(r, .ne, child, z0);
+    let rec_r = b.ref.alloc_region(r, .gamma);
+    let cur_r = b.ref.alloc_region(r, .gamma);
+    let z_rec = b.ref.c64(rec_r, 0u64);
+    b.ref.st64(rec_r, k, z_rec, RT_CF_CHILD);
+    let _ = b.ref.call(rec_r, "flurry_cont_cancel", [child, ctx].as_slice(), b.ty_unit)!;
+    b.ref.emit_gamma(r, has_child, rec_r, cur_r)!;
+
+    let inner = b.ref.ptr_off(r, k, RT_CF_INNER);
+    let _ = b.ref.call(r, "flurry_osdc_unwind", [inner, z0].as_slice(), b.ty_u64)!;
+    let _ = b.ref.call(r, "flurry_cont_retire", [k].as_slice(), b.ty_unit)!;
+    b.ref.ret(r, null);
+    b.finish()
+}
+
+fn synth_flurry_cont_abort(fc: *Fcu) -> !DriverErr SyntheticFlowUnit {
+    let (b0, args) = RtFlowBuilder.new(fc, "flurry_cont_abort", 0x7FFF_FD12u32, 2usize)!;
+    var b = b0;
+    let r = b.root_rid;
+    let k = args.get(0usize).unwrap();
+    let ctx = args.get(1usize).unwrap();
+    let flags_ptr = b.ref.ptr_off(r, ctx, RT_CTX_STATE_FLAGS);
+    let old_flags = b.ref.atomic_rmw_bits32(r, flags_ptr, .bit_or, RT_CANCEL_MASK)!;
+    let cmask = b.ref.c32(r, RT_CANCEL_MASK);
+    let already = b.ref.bin32(r, .bit_and, old_flags, cmask);
+    let z32 = b.ref.c32(r, 0u32);
+    let was_busy = b.ref.cmp(r, .ne, already, z32);
+    let _ = b.ref.call(r, "flurry_cont_claim", [k].as_slice(), b.ty_unit)!;
+    let _ = b.ref.call(r, "flurry_cont_cancel", [k, ctx].as_slice(), b.ty_unit)!;
+    let keep_r = b.ref.alloc_region(r, .gamma);
+    let clear_r = b.ref.alloc_region(r, .gamma);
+    let _ = b.ref.atomic_rmw_bits32(clear_r, flags_ptr, .bit_and, RT_KEEP_NON_CANCEL)!;
+    b.ref.emit_gamma(r, was_busy, keep_r, clear_r)!;
+    b.ref.ret(r, null);
+    b.finish()
+}
+
+fn synthesize_osdc_runtime_units(
+    fc: *Fcu,
+    uses_effect_rt: bool,
+    uses_capturing_rt: bool,
+    out: *Vec<SyntheticFlowUnit>,
+) -> !DriverErr void
+where
+    requires separated(fc, out),
+{
+    if uses_effect_rt or uses_capturing_rt {
+        out.push(synth_flurry_find_operation(fc)!);
+    }
+    return while not uses_capturing_rt;
+    out.push(synth_flurry_cont_field_getter(fc, "flurry_cont_args", 0x7FFF_FD02u32, RT_CF_ARGS)!);
+    out.push(synth_flurry_cont_field_getter(fc, "flurry_cont_operation", 0x7FFF_FD03u32, RT_CF_OPERATION)!);
+    out
+        .push(
+            synth_flurry_cont_field_getter(
+                fc,
+                "flurry_cont_origin_thread_id",
+                0x7FFF_FD04u32,
+                RT_CF_ORIGIN_THREAD,
+            )!,
+        );
+    out.push(synth_flurry_cont_check_owner(fc)!);
+    out.push(synth_flurry_cont_claim(fc)!);
+    out.push(synth_flurry_stack_acquire(fc)!);
+    out.push(synth_flurry_stack_release(fc)!);
+    out.push(synth_flurry_cont_retire(fc)!);
+    out.push(synth_flurry_cont_entry(fc)!);
+    out.push(synth_flurry_cont_drive(fc)!);
+    out.push(synth_flurry_cap_start(fc)!);
+    out.push(synth_flurry_cont_yield(fc)!);
+    out.push(synth_flurry_cont_prepare(fc)!);
+    out.push(synth_flurry_cont_continue(fc)!);
+    out.push(synth_flurry_cont_forward(fc)!);
+    out.push(synth_flurry_cont_cancel(fc)!);
+    out.push(synth_flurry_cont_abort(fc)!);
 }

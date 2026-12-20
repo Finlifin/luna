@@ -5,7 +5,7 @@
     `CguProduct` emission with `flurry_rt` demand pulling & Proposal 0004 closure
     certification, and Track 3 (`wasm32`) compilation & merging.
 -}
-use luna_base.SymId;
+use luna_base.{Digest128, SymId}
 use luna_fcu.Fcu;
 use luna_flow_ir.FlowGraph;
 use luna_hydrate.merge_wasm32_modules;
@@ -25,13 +25,25 @@ use luna_mach_ir.{
     elide_redundant_post_ra_moves,
     eliminate_dead_mach_insts,
     materialize_spills_and_remats,
+    propagate_ssa_mach_copies,
     schedule_post_ra,
     schedule_pre_ra,
     verify_allocation,
 }
-use luna_pipeline.{AtomicCguSet, AugmentPlan, CguFactsTable, CguProduct, DomainId}
+use luna_pipeline.{
+    AtomKind,
+    AtomicCguSet,
+    AugmentPlan,
+    CguAtomKey,
+    CguFactsTable,
+    CguProduct,
+    DomainId,
+    EntryRole,
+    HydrateGroupId,
+}
 use luna_target_wasm.{WasmLowerConfig, lower_flow_to_wasm}
 use luna_target_x86_64.{
+    CallingConv,
     EmitMachConfig,
     IselConfig,
     TpdeConfig,
@@ -41,9 +53,11 @@ use luna_target_x86_64.{
     lower_flow_to_mach_x86,
 }
 use native_attrs.x86_features_for;
+use native_lower.SyntheticFlowUnit;
 use native_pipeline_lower.{LoweredFlowUnit, LoweredSession, calling_conv_for}
 use native_rt.{
     CompiledUserMeta,
+    PulledRtSummary,
     certify_user_closure_bounds,
     finalize_user_product_pre_seal,
     pull_required_rt_cgus,
@@ -245,19 +259,28 @@ where
     }
 }
 
+fn fail_mach_stage(fc_opt: ?*Fcu, decl: luna_base.DeclId, stage: str, detail: str) -> DriverErr {
+    if fc_opt is fc? do {
+        return codegen.failure(fc, decl, stage, detail);
+    }
+    DriverErr.CompilationFailed
+}
+
 fn compile_flow_to_allocated_mach(
     unit: *IirUnit,
     flow: *FlowGraph,
     plan: *AugmentPlan,
     opts: SessionOptions,
+    .fc: ?*Fcu = null,
 ) -> !DriverErr MachFunc {
+    let decl = unit.key.decl.*;
     let isel_cfg = IselConfig {
         call_conv: calling_conv_for(unit),
         features: x86_features_for(opts.target_cpu),
         certified_max_frame: plan.max_frame_bytes.*,
     }
     var mfunc = lower_flow_to_mach_x86(flow, isel_cfg)! {
-        _ => return error DriverErr.CompilationFailed,
+        _ => return error fail_mach_stage(fc, decl, "max-opt isel", "lower_flow_to_mach_x86 failed"),
     }
 
     let reg_target = if calling_conv_for(unit) == .sysv64 {
@@ -266,23 +289,29 @@ fn compile_flow_to_allocated_mach(
         RegTargetConfig.x86_64_flurry_fast()
     }
 
-    -- Pre-RA DCE + CC '22 DDG register-pressure-aware list scheduling.
+    -- Pre-RA SSA copy propagation + trivial block-param cleanup + DCE + CC '22 DDG scheduling.
+    let _cprop = propagate_ssa_mach_copies(mfunc.ref)! {
+        _ =>
+            return error fail_mach_stage(fc, decl, "max-opt copy_prop", "propagate_ssa_mach_copies failed"),
+    }
     let _dce_pre = eliminate_dead_mach_insts(mfunc.ref);
     var scratch = BlockOrderScratch.new();
     for bi in 0usize..mfunc.block_count() {
         let bid = MachBlockId.from_index(bi).unwrap();
         continue while mfunc.block_inst_slice(bid).len() <= 1usize;
         let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, x86_pre_ra_latency)! {
-            _ => return error DriverErr.CompilationFailed,
+            _ => return error fail_mach_stage(fc, decl, "max-opt pre_ra_sched", "schedule_pre_ra failed"),
         }
-        apply_block_order(mfunc.ref, bid, pre.order.as_slice(), scratch.ref)!;
+        apply_block_order(mfunc.ref, bid, pre.order.as_slice(), scratch.ref)! {
+            _ => return error fail_mach_stage(fc, decl, "max-opt apply_order", "apply_block_order failed"),
+        }
     }
 
     -- 3-tier hybrid SSA RA: Tier A SPL-DP + Tier B Unison + Tier C Chordal + mandatory verifier.
     let uarch = microarch_for(opts.target_cpu);
     if plan.joint_ra_sched.*.unwrap_or(.auto_select) == .ssa_chordal {
         let _ch = allocate_chordal(mfunc.ref, reg_target)! {
-            _ => return error DriverErr.CompilationFailed,
+            _ => return error fail_mach_stage(fc, decl, "max-opt chordal_ra", "allocate_chordal failed"),
         }
     } else {
         let _hyb = allocate_hybrid_3tier(
@@ -292,16 +321,31 @@ fn compile_flow_to_allocated_mach(
             x86_post_ra_desc,
             .spl_cfg = SplDpConfig {},
         )! {
-            _ => return error DriverErr.CompilationFailed,
+            e => {
+                let dmsg = std.fmt.format("allocate_hybrid_3tier failed: {}", e'tag_name);
+                return error fail_mach_stage(fc, decl, "max-opt hybrid_ra", dmsg.as_str());
+            },
         }
     }
 
     -- Materialize `.stack`/`.remat` operands into physical scratch registers and verify.
     let _mat = materialize_spills_and_remats(mfunc.ref, reg_target)! {
-        _ => return error DriverErr.CompilationFailed,
+        _ =>
+            return error fail_mach_stage(
+                fc,
+                decl,
+                "max-opt spill_mat",
+                "materialize_spills_and_remats failed",
+            ),
     }
     verify_allocation(mfunc.ref, reg_target)! {
-        _ => return error DriverErr.CompilationFailed,
+        _ =>
+            return error fail_mach_stage(
+                fc,
+                decl,
+                "max-opt verify_ra_pre",
+                "verify_allocation pre-sched failed",
+            ),
     }
 
     -- Post-RA 64-cycle reservation-table scheduling + redundant move elision + re-verification.
@@ -309,13 +353,19 @@ fn compile_flow_to_allocated_mach(
         let bid = MachBlockId.from_index(bi).unwrap();
         continue while mfunc.block_inst_slice(bid).len() <= 1usize;
         let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc, .target = reg_target)! {
-            _ => return error DriverErr.CompilationFailed,
+            _ => return error fail_mach_stage(fc, decl, "max-opt post_ra_sched", "schedule_post_ra failed"),
         }
         apply_post_ra_schedule(mfunc.ref, bid, post.ref);
     }
     let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, .target = reg_target);
     verify_allocation(mfunc.ref, reg_target)! {
-        _ => return error DriverErr.CompilationFailed,
+        _ =>
+            return error fail_mach_stage(
+                fc,
+                decl,
+                "max-opt verify_ra_post",
+                "verify_allocation post-sched failed",
+            ),
     }
     mfunc
 }
@@ -389,7 +439,7 @@ fn compile_x86_user_unit(
         return (prod, meta);
     }
 
-    let mfunc = compile_flow_to_allocated_mach(u, item.flow, item.plan, opts)!;
+    let mfunc = compile_flow_to_allocated_mach(u, item.flow, item.plan, opts, .fc = fc)!;
     let reg_target = if calling_conv_for(u) == .sysv64 {
         RegTargetConfig.x86_64_sysv()
     } else {
@@ -429,6 +479,134 @@ fn compile_x86_user_unit(
     (prod, meta)
 }
 
+fn compile_x86_synth_unit(
+    fc: *Fcu,
+    su: *SyntheticFlowUnit,
+    diag_decl: luna_base.DeclId,
+    backend: BackendKind,
+    opts: SessionOptions,
+    x86_feats: luna_target_x86_64.IsaFeatureMask,
+    feat_superset: u64,
+) -> !DriverErr Tuple<CguProduct, PulledRtSummary> {
+    let key = CguAtomKey {
+        domain: DomainId.HOST_NATIVE,
+        role: if su.is_rt_helper.* { EntryRole.rt_primitive } else { EntryRole.normal_fn },
+        kind: AtomKind.fn_unit,
+        augment_hash: Digest128.ZERO,
+        physical: su.graph.physical_key.*,
+    }
+    let cc = if su.is_rt_helper.* { CallingConv.sysv64 } else { CallingConv.flurry_fast }
+    if backend == .tpde {
+        let tcfg = TpdeConfig {
+            key: key,
+            hydrate_group: HydrateGroupId.primary,
+            call_conv: cc,
+            certified_max_frame: null,
+            interface_hash: Digest128.ZERO,
+            is_address_taken: true,
+            features: x86_feats,
+        }
+        let out = compile_flow_tpde(su.graph, tcfg)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        var prod = out.product;
+        finalize_user_product_pre_seal(
+            fc,
+            prod.ref,
+            null,
+            null,
+            false,
+            su.import_syms.as_slice(),
+            feat_superset,
+        )!;
+        return (prod, PulledRtSummary { sym: su.sym.*, frame_bytes: out.frame_bytes });
+    }
+
+    let raw_decl = su.graph.physical_key.*.decl;
+    let decl = if fc.decls.source(raw_decl).is_some() { raw_decl } else { diag_decl }
+    let sname = fc.strings.get(su.sym.*).unwrap_or("<synth>");
+    let isel_cfg = IselConfig { call_conv: cc, features: x86_feats, certified_max_frame: null }
+    var mfunc = lower_flow_to_mach_x86(su.graph, isel_cfg)! {
+        e => {
+            let dmsg = std.fmt.format("{}: {}", sname, e'tag_name);
+            return error codegen.failure(fc, decl, "synth isel", dmsg.as_str());
+        },
+    }
+    let reg_target = if su.is_rt_helper.* {
+        RegTargetConfig.x86_64_sysv()
+    } else {
+        RegTargetConfig.x86_64_flurry_fast()
+    }
+    let _cprop = propagate_ssa_mach_copies(mfunc.ref)! {
+        _ => return error codegen.failure(fc, decl, "synth copy_prop", sname),
+    }
+    let _dce_pre = eliminate_dead_mach_insts(mfunc.ref);
+    var scratch = BlockOrderScratch.new();
+    for bi in 0usize..mfunc.block_count() {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        continue while mfunc.block_inst_slice(bid).len() <= 1usize;
+        let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, x86_pre_ra_latency)! {
+            _ => return error codegen.failure(fc, decl, "synth pre_ra_sched", sname),
+        }
+        apply_block_order(mfunc.ref, bid, pre.order.as_slice(), scratch.ref)! {
+            _ => return error codegen.failure(fc, decl, "synth apply_order", sname),
+        }
+    }
+    let uarch = microarch_for(opts.target_cpu);
+    let _hyb = allocate_hybrid_3tier(
+        mfunc.ref,
+        reg_target,
+        uarch,
+        x86_post_ra_desc,
+        .spl_cfg = SplDpConfig {},
+    )! {
+        e => {
+            let dmsg = std.fmt.format("{}: {}", sname, e'tag_name);
+            return error codegen.failure(fc, decl, "synth hybrid_ra", dmsg.as_str());
+        },
+    }
+    let _mat = materialize_spills_and_remats(mfunc.ref, reg_target)! {
+        _ => return error codegen.failure(fc, decl, "synth spill_mat", sname),
+    }
+    verify_allocation(mfunc.ref, reg_target)! {
+        _ => return error codegen.failure(fc, decl, "synth verify_ra_pre", sname),
+    }
+    for bi in 0usize..mfunc.block_count() {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        continue while mfunc.block_inst_slice(bid).len() <= 1usize;
+        let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc, .target = reg_target)! {
+            _ => return error codegen.failure(fc, decl, "synth post_ra_sched", sname),
+        }
+        apply_post_ra_schedule(mfunc.ref, bid, post.ref);
+    }
+    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, .target = reg_target);
+    verify_allocation(mfunc.ref, reg_target)! {
+        _ => return error codegen.failure(fc, decl, "synth verify_ra_post", sname),
+    }
+    let ecfg = EmitMachConfig {
+        key: key,
+        hydrate_group: HydrateGroupId.primary,
+        target: reg_target,
+        features: x86_feats,
+        interface_hash: Digest128.ZERO,
+        is_address_taken: true,
+    }
+    let out = emit_mach_func_x86(mfunc.ref, ecfg)! {
+        _ => return error codegen.failure(fc, decl, "synth emit_mach", sname),
+    }
+    var prod = out.product;
+    finalize_user_product_pre_seal(
+        fc,
+        prod.ref,
+        null,
+        null,
+        false,
+        su.import_syms.as_slice(),
+        feat_superset,
+    )!;
+    (prod, PulledRtSummary { sym: su.sym.*, frame_bytes: out.layout.total_frame_bytes })
+}
+
 fn compile_x86_products(
     fc: *Fcu,
     session: *LoweredSession,
@@ -443,8 +621,10 @@ where
     requires separated(fc, session),
 {
     let t_cg = timings.mark_opt(prof);
-    var products = Vec<CguProduct>.with_capacity(session.lowered.len() + 4usize);
+    var products =
+        Vec<CguProduct>.with_capacity(session.lowered.len() + session.synth_helpers.len() + 4usize);
     var user_metas = Vec<CompiledUserMeta>.with_capacity(session.lowered.len());
+    var synth_rt = Vec<PulledRtSummary>.with_capacity(session.synth_helpers.len());
     let x86_feats = x86_features_for(opts.target_cpu);
     let feat_superset = x86_feats.to_u64();
 
@@ -455,6 +635,20 @@ where
         let (prod, meta) = compile_x86_user_unit(fc, u, item, backend, opts, x86_feats, feat_superset)!;
         user_metas.push(meta);
         products.push(prod);
+    }
+
+    -- 1b. Emit synthetic OSDC arm/body thunks & demand-synthesized zero-libc runtime helpers.
+    let fallback_decl = if not session.units.is_empty() {
+        session.units[0usize].key.decl.*
+    } else {
+        luna_base.DeclId.new(0u32).unwrap()
+    }
+    for si in 0usize..session.synth_helpers.len() {
+        let su = session.synth_helpers[si];
+        let (sprod, ssum) =
+            compile_x86_synth_unit(fc, su, fallback_decl, backend, opts, x86_feats, feat_superset)!;
+        synth_rt.push(ssum);
+        products.push(sprod);
     }
 
     -- 2. Emit deduplicated `.rodata` `AtomKind.data_unit` CGUs for string literals & constants.
@@ -468,16 +662,19 @@ where
 
     -- 3. Demand-pull strictly required `flurry_rt` atomic CGUs.
     let t_rt = timings.mark_opt(prof);
-    let pulled_rt =
+    var pulled_rt =
         pull_required_rt_cgus(
             fc,
             products.ref,
             entry_sym,
-            atom_set.uses_capturing_continuations(),
+            atom_set.uses_capturing_continuations() or session.uses_capturing_rt.*,
             x86_feats.avx2,
         )!;
+    for si in 0usize..synth_rt.len() {
+        pulled_rt.push(synth_rt.get(si).unwrap());
+    }
 
-    -- 4. Certify static call-closure `bounded_stack_bytes` across user + pulled `flurry_rt` CGUs.
+    -- 4. Certify static call-closure `bounded_stack_bytes` across user + synthetic + pulled `flurry_rt` CGUs.
     certify_user_closure_bounds(fc, user_metas.ref, pulled_rt.as_slice(), facts)!;
     timings.add_codegen_rt_cert_us(prof, t_rt);
     timings.set_products(prof, products.len());

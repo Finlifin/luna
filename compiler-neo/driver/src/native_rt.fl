@@ -29,6 +29,7 @@ use flurry_rt.{
     flurry_memset_avx2_x86_64_bytes,
     flurry_memset_baseline_x86_64_bytes,
     flurry_osdc_drop_noop_x86_64_bytes,
+    flurry_osdc_unwind_x86_64_bytes,
     flurry_runtime_abort_x86_64_bytes,
     flurry_stack_probe_x86_64_bytes,
     flurry_start_stub_bytes,
@@ -109,7 +110,7 @@ fn str_has_prefix(text: str, prefix: str) -> bool {
     true
 }
 
-fn intern_rt_sym(fc: *Fcu<>, text: str) -> !DriverErr SymId {
+fn intern_rt_sym(fc: *Fcu, text: str) -> !DriverErr SymId {
     fc.strings.intern(text)! {
         _ => error DriverErr.CompilationFailed,
     }
@@ -129,8 +130,8 @@ pure fn align_bytes_to_log2(align_bytes: u32) -> u8 {
     - Verifies all `HydrationContract`s via `luna_pipeline.verify_product_contracts`.
 -}
 fn finalize_user_product_pre_seal(
-    fc: *Fcu<>,
-    product: *CguProduct<>,
+    fc: *Fcu,
+    product: *CguProduct,
     plan_section: ?SymId,
     plan_align_section: ?u32,
     plan_is_naked: bool,
@@ -205,12 +206,16 @@ where
     product.header.wire.* = wire;
 
     verify_product_contracts(product.header, target_feature_superset)! {
-        _ => return error DriverErr.CompilationFailed,
+        e => {
+            let decl = product.header.key.*.physical.decl;
+            let dmsg = std.fmt.format("verify_product_contracts failed: {}", e'tag_name);
+            return error codegen.failure(fc, decl, "product contract", dmsg.as_str());
+        },
     }
 }
 
 fn build_rt_code_cgu(
-    fc: *Fcu<>,
+    fc: *Fcu,
     sym_name: str,
     decl_raw: u32,
     sec_kind: SectionKind,
@@ -218,7 +223,7 @@ fn build_rt_code_cgu(
     code_slice: Slice<u8>,
     relocs: Vec<CompactReloc>,
     imports: Vec<ImportedRef>,
-) -> !DriverErr CguProduct<> {
+) -> !DriverErr CguProduct {
     let exp_sym = intern_rt_sym(fc, sym_name)!;
     let text_sym = intern_rt_sym(fc, if sec_kind == .text_cold { ".text.cold" } else { ".text" })!;
     let rt_decl = DeclId.new(decl_raw).unwrap();
@@ -259,7 +264,7 @@ fn build_rt_code_cgu(
         canonical_content_hash: icf_digest,
     }
 
-    var header = CguProductHeader<>.new(key, HydrateGroupId.primary, ProductPayloadKind.native_sections);
+    var header = CguProductHeader.new(key, HydrateGroupId.primary, ProductPayloadKind.native_sections);
     var wire = header.wire;
     wire.region1_offset = FLPROD_PAGE_ALIGN;
     wire.region1_bytes = code.len().as(u64);
@@ -292,17 +297,20 @@ fn build_rt_code_cgu(
         header.imports.push(imports.get(i).unwrap());
     }
 
-    var sections = Vec<SectionBlob<>>.new();
-    sections.push(SectionBlob<> { toc: toc, bytes: code });
+    var sections = Vec<SectionBlob>.new();
+    sections.push(SectionBlob { toc: toc, bytes: code });
 
-    CguProduct<> {
+    CguProduct {
         header: header,
-        payload: ProductPayload<>
-            .native_sections { sections: sections, relocs: relocs, debug_bytes: Vec<u8>.new() },
+        payload: ProductPayload.native_sections {
+            sections: sections,
+            relocs: relocs,
+            debug_bytes: Vec<u8>.new(),
+        },
     }
 }
 
-fn build_rt_start_cgu(fc: *Fcu<>, entry_sym: SymId) -> !DriverErr CguProduct<> {
+fn build_rt_start_cgu(fc: *Fcu, entry_sym: SymId) -> !DriverErr CguProduct {
     let stub = flurry_start_stub_bytes();
     var relocs = Vec<CompactReloc>.new();
     relocs
@@ -487,7 +495,7 @@ struct RtSymIndex {
 }
 
 impl RtSymIndex {
-    fn from_products(products: *Vec<CguProduct<>>) -> Self {
+    fn from_products(products: *Vec<CguProduct>) -> Self {
         let n = products.len();
         var exported = SymSet.with_capacity(n + 16usize);
         var imported = SymSet.with_capacity(n + 32usize);
@@ -503,7 +511,7 @@ impl RtSymIndex {
         Self { exported: exported, imported: imported }
     }
 
-    fn record_product(*self, p: *CguProduct<>) {
+    fn record_product(*self, p: *CguProduct) {
         for ei in 0usize..p.header.exports.len() {
             self.exported.insert(p.header.exports.get(ei).unwrap().name);
         }
@@ -518,8 +526,8 @@ impl RtSymIndex {
 }
 
 fn push_rt_cgu_indexed(
-    fc: *Fcu<>,
-    products: *Vec<CguProduct<>>,
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
     pulled: *Vec<PulledRtSummary>,
     rt_idx: *RtSymIndex,
     sym: SymId,
@@ -554,8 +562,8 @@ where
 }
 
 fn pull_osdc_and_core_rt_cgus(
-    fc: *Fcu<>,
-    products: *Vec<CguProduct<>>,
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
     pulled: *Vec<PulledRtSummary>,
     rt_idx: *RtSymIndex,
     uses_capturing_continuations: bool,
@@ -652,6 +660,24 @@ where
             noop_bytes.as_slice(),
         )!;
     }
+    let unwind_sym = intern_rt_sym(fc, "flurry_osdc_unwind")!;
+    if uses_capturing_continuations or rt_idx.needs(unwind_sym) {
+        if not rt_idx.has_exported(unwind_sym) {
+            let unwind_bytes = flurry_osdc_unwind_x86_64_bytes();
+            push_rt_cgu_indexed(
+                fc,
+                products,
+                pulled,
+                rt_idx,
+                unwind_sym,
+                "flurry_osdc_unwind",
+                0x7FFF_FFE5u32,
+                SectionKind.text_cold,
+                rt_min_frame_for("flurry_osdc_unwind"),
+                unwind_bytes.as_slice(),
+            )!;
+        }
+    }
     let abort_sym = intern_rt_sym(fc, "flurry_runtime_abort")!;
     if rt_idx.needs(abort_sym) {
         let abort_bytes = flurry_runtime_abort_x86_64_bytes();
@@ -687,8 +713,8 @@ where
 }
 
 fn pull_syscall_rt_cgus(
-    fc: *Fcu<>,
-    products: *Vec<CguProduct<>>,
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
     pulled: *Vec<PulledRtSummary>,
     rt_idx: *RtSymIndex,
 ) -> !DriverErr void
@@ -912,8 +938,8 @@ where
 }
 
 fn pull_mem_ops_rt_cgus(
-    fc: *Fcu<>,
-    products: *Vec<CguProduct<>>,
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
     pulled: *Vec<PulledRtSummary>,
     rt_idx: *RtSymIndex,
     use_avx2: bool,
@@ -1066,8 +1092,8 @@ where
     `ctx_seed`, `osdc_drop_noop`, `runtime_abort`, and AVX2 vs baseline `mem_ops`).
 -}
 fn pull_required_rt_cgus(
-    fc: *Fcu<>,
-    products: *Vec<CguProduct<>>,
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
     entry_sym: ?SymId,
     uses_capturing_continuations: bool,
     use_avx2: bool,
@@ -1098,10 +1124,10 @@ where
     and publish through `CguFactsTable` (`Linear FactFlightGuard`).
 -}
 fn certify_user_closure_bounds(
-    fc: *Fcu<>,
+    fc: *Fcu,
     metas: *Vec<CompiledUserMeta>,
     pulled_rt: Slice<PulledRtSummary>,
-    facts: *CguFactsTable<>,
+    facts: *CguFactsTable,
 ) -> !DriverErr void {
     let n_user = metas.len();
     let n_rt = pulled_rt.len();

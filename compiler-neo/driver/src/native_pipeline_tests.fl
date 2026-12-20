@@ -29,7 +29,7 @@ fn read_hotpatch_state(path: str) -> HotpatchState {
 }
 
 fn run_built_elf(path: str) -> i32 {
-    var cmd = Command<>.new(path);
+    var cmd = Command.new(path);
     let status = cmd.status().unwrap();
     linker.exit_code(status)
 }
@@ -43,7 +43,7 @@ test p13_tpde_and_max_opt_compile_hydrate_and_execute_identical_elf64 {
     tpde_opts.no_cache = true;
     tpde_opts.backend = BackendKind.tpde;
     tpde_opts.opt_level = 0u8;
-    var tpde_engine = DriverEngine<>.new(tpde_opts);
+    var tpde_engine = DriverEngine.new(tpde_opts);
     tpde_engine.set_overlay(src_path.as_str(), source).unwrap();
     let tpde_run =
         tpde_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
@@ -56,7 +56,7 @@ test p13_tpde_and_max_opt_compile_hydrate_and_execute_identical_elf64 {
     opt_opts.backend = BackendKind.max_opt;
     opt_opts.opt_level = 3u8;
     opt_opts.target_cpu = TargetCpuProfile.x86_64_v3;
-    var opt_engine = DriverEngine<>.new(opt_opts);
+    var opt_engine = DriverEngine.new(opt_opts);
     opt_engine.set_overlay(src_path.as_str(), source).unwrap();
     let opt_run =
         opt_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
@@ -143,7 +143,7 @@ test p13_multi_function_call_links_and_executes_natively_without_llvm {
         opts.no_cache = true;
         opts.backend = backends[bi].*;
         opts.opt_level = if bi == 0usize { 0u8 } else { 2u8 }
-        var engine = DriverEngine<>.new(opts);
+        var engine = DriverEngine.new(opts);
         engine.set_overlay(src_path.as_str(), source).unwrap();
         let run = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
         std.panic.assert(run.diagnostics.is_empty());
@@ -158,7 +158,7 @@ test p13_sexpr_dumps_cover_flow_ir_mach_ir_flprod_and_wasm {
     var opts = SessionOptions.default_options();
     opts.no_cache = true;
     opts.backend = BackendKind.tpde;
-    var engine = DriverEngine<>.new(opts);
+    var engine = DriverEngine.new(opts);
     engine.set_overlay(src_path.as_str(), source).unwrap();
     let req = SemanticRequest { path: src_path.as_str() }
 
@@ -210,7 +210,7 @@ test p13_max_frame_attribute_enforces_certified_bound_on_native_tracks {
         opts.no_cache = true;
         opts.backend = backends[bi].*;
         opts.opt_level = if bi == 0usize { 0u8 } else { 2u8 }
-        var engine = DriverEngine<>.new(opts);
+        var engine = DriverEngine.new(opts);
 
         -- Tight bound (8B < escaped 16B local array frame) must fail compilation cleanly on both TPDE and max-opt!
         engine
@@ -244,7 +244,7 @@ test p13_structured_if_else_and_while_loop_execute_natively {
     opts.no_cache = true;
     opts.backend = BackendKind.tpde;
     opts.opt_level = 0u8;
-    var engine = DriverEngine<>.new(opts);
+    var engine = DriverEngine.new(opts);
     engine.set_overlay(src_path.as_str(), source).unwrap();
 
     -- FlowIR dump must contain real structured `theta_loop` and `gamma_branch` regions!
@@ -282,7 +282,7 @@ test p13_egraph_writeback_and_cross_cgu_inline_summary {
         opts.no_cache = true;
         opts.backend = BackendKind.max_opt;
         opts.opt_level = levels[li].*;
-        var engine = DriverEngine<>.new(opts);
+        var engine = DriverEngine.new(opts);
         engine.set_overlay(src_path.as_str(), source).unwrap();
 
         -- After cross-CGU inlining + E-Graph writeback, `20 + 22` folds directly to `42`!
@@ -306,7 +306,7 @@ test p13_void_entry_rodata_and_multi_flprod_manifest {
     var opts = SessionOptions.default_options();
     opts.no_cache = true;
     opts.backend = BackendKind.tpde;
-    var engine = DriverEngine<>.new(opts);
+    var engine = DriverEngine.new(opts);
     engine.set_overlay(src_path.as_str(), "pub fn main() {}").unwrap();
     let void_run = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
     std.panic.assert(void_run.diagnostics.is_empty());
@@ -337,7 +337,7 @@ test p13_void_entry_rodata_and_multi_flprod_manifest {
     let manifest_path = std.fmt.format("{}.manifest", out_flprod.as_str());
     let manifest_bytes = std.fs.read_str(manifest_path.as_str()).unwrap();
     std.panic.assert(manifest_bytes.len() > 0usize);
-    let manifest_text = String<>.from_utf8(manifest_bytes.as_slice()).unwrap();
+    let manifest_text = String.from_utf8(manifest_bytes.as_slice()).unwrap();
     std.panic.assert(manifest_text.as_str().contains("__flurry_rodata_"));
 }
 
@@ -346,7 +346,7 @@ test p13_comptime_const_attr_eval_and_official_package_authority {
     var opts = SessionOptions.default_options();
     opts.no_cache = true;
     opts.backend = BackendKind.tpde;
-    var engine = DriverEngine<>.new(opts);
+    var engine = DriverEngine.new(opts);
 
     -- 1. Comptime `const` argument to `__flurry_codegen_max_frame` must evaluate to 8 and fail tight bound!
     let const_src =
@@ -383,7 +383,7 @@ test p13_wave3_warm_hotpatch_in_place_and_no_op_rebuild {
     opts.backend = BackendKind.tpde;
     opts.opt_level = 0u8;
     opts.hydrate_mode = HydrateMode.hotpatch;
-    var engine = DriverEngine<>.new(opts);
+    var engine = DriverEngine.new(opts);
 
     -- 1. Cold Path-1 build: emits ELF64 + canonical ELF64-rebased `.flpatch` (generation 0).
     engine
@@ -445,7 +445,7 @@ test p13_wave3_gamma_switch_multiword_struct_and_err_catch {
         opts.no_cache = true;
         opts.backend = backends[bi].*;
         opts.opt_level = if bi == 0usize { 0u8 } else { 2u8 }
-        var engine = DriverEngine<>.new(opts);
+        var engine = DriverEngine.new(opts);
         engine.set_overlay(src_path.as_str(), source).unwrap();
         let run = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
         std.panic.assert(run.diagnostics.is_empty());
@@ -463,7 +463,7 @@ test p13_wave3_max_opt_mem2reg_if_convert_and_hot_loop_inline {
     opts.backend = BackendKind.max_opt;
     opts.opt_level = 2u8;
     opts.target_cpu = TargetCpuProfile.x86_64_v3;
-    var engine = DriverEngine<>.new(opts);
+    var engine = DriverEngine.new(opts);
     engine.set_overlay(src_path.as_str(), source).unwrap();
 
     let run = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
@@ -481,7 +481,7 @@ test p13_wave4_loop_helper_inlines_zero_calls_and_eliminates_loop_slots {
     tpde_opts.no_cache = true;
     tpde_opts.backend = BackendKind.tpde;
     tpde_opts.opt_level = 0u8;
-    var tpde_engine = DriverEngine<>.new(tpde_opts);
+    var tpde_engine = DriverEngine.new(tpde_opts);
     tpde_engine.set_overlay(src_path.as_str(), source).unwrap();
     let tpde_run =
         tpde_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
@@ -493,7 +493,7 @@ test p13_wave4_loop_helper_inlines_zero_calls_and_eliminates_loop_slots {
     opt_opts.backend = BackendKind.max_opt;
     opt_opts.opt_level = 3u8;
     opt_opts.target_cpu = TargetCpuProfile.x86_64_v3;
-    var opt_engine = DriverEngine<>.new(opt_opts);
+    var opt_engine = DriverEngine.new(opt_opts);
     opt_engine.set_overlay(src_path.as_str(), source).unwrap();
     let opt_run =
         opt_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
@@ -541,7 +541,7 @@ test p13_wave5_loop_inversion_single_latch_and_zero_iter_correctness {
     tpde_opts.no_cache = true;
     tpde_opts.backend = BackendKind.tpde;
     tpde_opts.opt_level = 0u8;
-    var tpde_engine = DriverEngine<>.new(tpde_opts);
+    var tpde_engine = DriverEngine.new(tpde_opts);
     tpde_engine.set_overlay(src_path.as_str(), source).unwrap();
     let tpde_run =
         tpde_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
@@ -554,7 +554,7 @@ test p13_wave5_loop_inversion_single_latch_and_zero_iter_correctness {
     opt_opts.backend = BackendKind.max_opt;
     opt_opts.opt_level = 3u8;
     opt_opts.target_cpu = TargetCpuProfile.x86_64_v3;
-    var opt_engine = DriverEngine<>.new(opt_opts);
+    var opt_engine = DriverEngine.new(opt_opts);
     opt_engine.set_overlay(src_path.as_str(), source).unwrap();
     let opt_run =
         opt_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
@@ -648,7 +648,7 @@ test p13_wave5_multifile_incremental_hotpatch_and_sig_change_fallback {
     opts.backend = BackendKind.tpde;
     opts.opt_level = 0u8;
     opts.hydrate_mode = HydrateMode.hotpatch;
-    var engine = DriverEngine<>.new(opts);
+    var engine = DriverEngine.new(opts);
 
     let req = SemanticRequest {
         path: proj_dir.as_str(),
@@ -690,9 +690,9 @@ test p13_wave5_multifile_incremental_hotpatch_and_sig_change_fallback {
         )
         .unwrap();
     do {
-        var hp_sources = SourceMap<>.new();
-        var hp_strings = StringPool<>.new();
-        var hp_diags = Vec<CompilerDiag<>>.new();
+        var hp_sources = SourceMap.new();
+        var hp_strings = StringPool.new();
+        var hp_diags = Vec<CompilerDiag>.new();
         let hp_proj =
             project
                 .read_project(req, opts, hp_sources.ref, hp_strings.ref, .diagnostics = hp_diags.ref)
@@ -783,8 +783,31 @@ fn assert_native_tpde_and_max_opt_exit(tag: str, source: str, expected: i32) {
         var engine = DriverEngine.new(opts);
         engine.set_overlay(src_path.as_str(), source).unwrap();
         let res = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
-        std.panic.assert(res.diagnostics.is_empty());
-        std.panic.assert_eq(res.exit_code, expected);
+        if not res.diagnostics.is_empty() {
+            let d0 = res.diagnostics[0usize];
+            std
+                .panic
+                .panic(
+                    "wave8 {} backend={} unexpected diag count={} code={} msg={}",
+                    tag,
+                    i,
+                    res.diagnostics.len(),
+                    d0.code.number.*,
+                    d0.message.as_str(),
+                );
+        }
+        if res.exit_code != expected {
+            std
+                .panic
+                .panic(
+                    "wave8 {} backend={} exit_code={} expected={} log={}",
+                    tag,
+                    i,
+                    res.exit_code,
+                    expected,
+                    res.payload.as_str(),
+                );
+        }
     }
 }
 
@@ -909,4 +932,113 @@ test wave8_narrow_signed_int_arithmetic_and_bitops {
 
     -- 60 + (-3) + (-10) + (-3) + (-1) - 1 = 42
     assert_native_tpde_and_max_opt_exit("narrow-signed", source, 42i32);
+}
+
+test wave8_stage_b_midend_sccp_tre_pre_avx2_unroll_e2e {
+    let source =
+        "fn sum_tre(n: u64, acc: u64) -> u64 {\n"
+        "    if n == 0u64 { acc } else { sum_tre(n - 1u64, acc + n) }\n"
+        "}\n"
+        "fn leaf_add(a: u64, b: u64) -> u64 { a + b }\n"
+        "fn sib_tail(x: u64) -> u64 { leaf_add(x, 3u64) }\n"
+        "pub fn main() -> i32 {\n"
+        "    let tre_v = sum_tre(6u64, 0u64);\n"
+        "    let sib_v = sib_tail(2u64);\n"
+        "    let tag: u32 = 2u32;\n"
+        "    let sw = tag match {\n"
+        "        0u32 => 90u64,\n"
+        "        1u32 => 91u64,\n"
+        "        2u32 => 4u64,\n"
+        "        _ => 99u64,\n"
+        "    };\n"
+        "    var acc: u64 = 0u64;\n"
+        "    var i: u64 = 0u64;\n"
+        "    while i < 16u64 {\n"
+        "        acc = acc + (i % 2u64);\n"
+        "        i = i + 1u64;\n"
+        "    }\n"
+        "    let base: u64 = 2u64;\n"
+        "    let pre_v = if sw == 4u64 { base * 2u64 } else { (base * 2u64) + 100u64 };\n"
+        "    (tre_v + sib_v + sw + acc + pre_v).as(i32)\n"
+        "}\n";
+
+    -- 21 + 5 + 4 + 8 + 4 = 42
+    assert_native_tpde_and_max_opt_exit("stage-b-midend", source, 42i32);
+}
+
+test wave8_stage_b_str_match_phf_e2e {
+    let source =
+        "fn score(s: str) -> i32 {\n"
+        "    s match {\n"
+        "        \"\" => 1i32,\n"
+        "        \"alpha\" => 2i32,\n"
+        "        \"beta\" => 3i32,\n"
+        "        \"gamma\" => 4i32,\n"
+        "        \"delta\" => 5i32,\n"
+        "        \"epsilon\" => 6i32,\n"
+        "        \"zeta\" => 7i32,\n"
+        "        \"omega\" => 8i32,\n"
+        "        _ => 3i32,\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    score(\"\") + score(\"alpha\") + score(\"beta\") + score(\"gamma\")\n"
+        "        + score(\"delta\") + score(\"epsilon\") + score(\"zeta\") + score(\"omega\")\n"
+        "        + score(\"unknown\") + score(\"alphab\")\n"
+        "}\n";
+
+    -- (1 + 2 + 3 + 4 + 5 + 6 + 7 + 8) + (3 + 3) = 42
+    assert_native_tpde_and_max_opt_exit("stage-b-str-phf", source, 42i32);
+}
+
+test wave8_stage_b_osdc_effects_direct_and_capturing_e2e {
+    let source =
+        "effect ask(x: i32) -> i32;\n"
+        "effect step(v: i32, catch k: Continuation) -> i32;\n"
+        "effect outer_step(v: i32, catch k: Continuation) -> i32;\n"
+        "fn direct_work(x: i32) -> #ask i32 {\n"
+        "    ask(x)# + ask(x + 1i32)#\n"
+        "}\n"
+        "fn cap_multi(seed: i32) -> #step i32 {\n"
+        "    let a = step(seed)#;\n"
+        "    let b = step(a + 1i32)#;\n"
+        "    let c = step(b + 1i32)#;\n"
+        "    c\n"
+        "}\n"
+        "fn cap_abort(seed: i32) -> #step i32 {\n"
+        "    let a = step(seed)#;\n"
+        "    let b = step(a + 100i32)#;\n"
+        "    b\n"
+        "}\n"
+        "fn nested_fwd(x: i32) -> #[step, outer_step] i32 {\n"
+        "    let s = step(x)#;\n"
+        "    outer_step(s)#\n"
+        "}\n"
+        "fn run_inner(x: i32) -> #outer_step i32 {\n"
+        "    nested_fwd(x)# {\n"
+        "        step(v, k) => { resume (v + 3i32); },\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var calls: i32 = 0i32;\n"
+        "    let d = direct_work(2i32)# {\n"
+        "        ask(v) => {\n"
+        "            calls = calls + 1i32;\n"
+        "            v * 2i32\n"
+        "        },\n"
+        "    };\n"
+        "    let r_multi = cap_multi(1i32)# {\n"
+        "        step(v, k) => { resume (v + 2i32); },\n"
+        "    };\n"
+        "    let r_abort = cap_abort(1i32)# {\n"
+        "        step(v, _) => v + 10i32,\n"
+        "    };\n"
+        "    let r_fwd = run_inner(3i32)# {\n"
+        "        outer_step(v, k) => { resume (v + 4i32); },\n"
+        "    };\n"
+        "    d + calls + r_multi + r_abort + r_fwd\n"
+        "}\n";
+
+    -- (10 + 2) + 9 + 11 + 10 = 42
+    assert_native_tpde_and_max_opt_exit("stage-b-osdc", source, 42i32);
 }

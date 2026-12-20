@@ -42,11 +42,11 @@ struct Project {
     asts: ParsedAstCache = ParsedAstCache.new(),
     key: Digest256,
     configuration: Digest256,
-    eval_name: String<>,
+    eval_name: String,
     original_files: usize,
 }
 
-fn absolute(path: str) -> !DriverErr String<> {
+fn absolute(path: str) -> !DriverErr String {
     return error DriverErr.InvalidRequest while path.is_empty() or path.contains("\0");
     if Path.new(path).is_absolute() {
         return Path.new(path).normalize().into_string();
@@ -80,7 +80,7 @@ fn should_exclude_bin_dir(entry_path: str) -> bool {
 
 fn directory(
     root: str,
-    paths: *Vec<String<>>,
+    paths: *Vec<String>,
     depth: usize,
     .include_manifests: bool = false,
     .exclude_scripts: bool = false,
@@ -135,9 +135,9 @@ fn feed(hash: *Blake3Hasher, text: str) {
     hash.write_str(text);
 }
 
-fn overlay(fs: *Vfs<>, base: *Vfs<>, entry: str, expr: str, name: *String<>) -> !DriverErr void {
+fn overlay(fs: *Vfs, base: *Vfs, entry: str, expr: str, name: *String) -> !DriverErr void {
     var text = if entry == "<eval>" {
-        String<>.new()
+        String.new()
     } else {
         base.read_text(entry)! {
             _ => return error DriverErr.IoFailed,
@@ -158,26 +158,26 @@ fn overlay(fs: *Vfs<>, base: *Vfs<>, entry: str, expr: str, name: *String<>) -> 
 }
 
 fn load_package(
-    pkg: *ResolvedPackage<>,
+    pkg: *ResolvedPackage,
     single: bool,
     eval: str,
-    eval_name: *String<>,
-    map: *SourceMap<>,
-    strings: *StringPool<>,
+    eval_name: *String,
+    map: *SourceMap,
+    strings: *StringPool,
     hash: *Blake3Hasher,
-    vfs: ?*Vfs<>,
+    vfs: ?*Vfs,
     exclusions: Slice<str>,
 ) -> !DriverErr PackageSources {
-    var scratch = Vfs<>.new();
-    var disk = Vfs<>.new();
+    var scratch = Vfs.new();
+    var disk = Vfs.new();
     let base = vfs.unwrap_or(disk.ref);
-    let entry = String<>.from_str(pkg.entry_file.as_str());
+    let entry = String.from_str(pkg.entry_file.as_str());
 
     if not eval.is_empty() {
         overlay(scratch.ref, base, entry.as_str(), eval, eval_name)!;
     }
 
-    var owned = Vec<String<>>.new();
+    var owned = Vec<String>.new();
 
     -- Match Stage-0 (`discover_and_hash_package_sources`): standalone `main.fl` or
     -- `lib.fl` acts as a manifest-less package root and discovers sibling `.fl` modules
@@ -189,7 +189,7 @@ fn load_package(
             and is_package_root_entry_name(entry.as_str())
             and std.fs.path_exists(entry.as_str());
     if single and not discover_standalone_siblings {
-        owned.push(String<>.from_str(entry.as_str()));
+        owned.push(String.from_str(entry.as_str()));
     } else {
         let root? = Path.new(entry.as_str()).parent() else { return error DriverErr.ManifestError; }
         let include_manifests = not single and root.as_str() != pkg.root_dir.as_str();
@@ -213,7 +213,7 @@ fn load_package(
                 }
             }
             if not has_entry {
-                owned.push(String<>.from_str(entry.as_str()));
+                owned.push(String.from_str(entry.as_str()));
             }
         }
         owned.as_slice().sort_unstable_by(|a, b| a.cmp_ref(b));
@@ -285,8 +285,8 @@ fn graph_reason(err: ManifestErr) -> str =
     }
 
 fn graph_error(
-    map: *SourceMap<>,
-    sink: ?*Vec<CompilerDiag<>>,
+    map: *SourceMap,
+    sink: ?*Vec<CompilerDiag>,
     path: str,
     err: ManifestErr,
     cycle: str,
@@ -295,7 +295,7 @@ fn graph_error(
     let out? = sink else { return failure; }
     let leaf = Path.new(path).file_name().unwrap_or("");
     let manifest = if leaf.ends_with(".fl") {
-        String<>.from_str(path)
+        String.from_str(path)
     } else {
         let workspace = join_paths(path, "umbrella.fl");
 
@@ -312,7 +312,7 @@ fn graph_error(
 
     let span = DiagSpan.new(file, 0u32, 0u32);
     let message = std.fmt.format("invalid package dependency graph: {}", graph_reason(err));
-    var diag = CompilerDiag<>.new(diag_codes.E4010, .error_sev, span, message.as_str());
+    var diag = CompilerDiag.new(diag_codes.E4010, .error_sev, span, message.as_str());
     diag.try_add_label(span, "dependency resolution started here", .is_primary = true).unwrap();
 
     if not cycle.is_empty() {
@@ -337,11 +337,11 @@ fn graph_error(
 fn read_project(
     req: SemanticRequest,
     opts: SessionOptions,
-    map: *SourceMap<>,
-    strings: *StringPool<>,
-    .vfs: ?*Vfs<> = null,
+    map: *SourceMap,
+    strings: *StringPool,
+    .vfs: ?*Vfs = null,
     .tests: bool = false,
-    .diagnostics: ?*Vec<CompilerDiag<>> = null,
+    .diagnostics: ?*Vec<CompilerDiag> = null,
 ) -> !DriverErr Project {
     let leaf = Path.new(req.path).file_name().unwrap_or("");
     let single =
@@ -349,13 +349,13 @@ fn read_project(
     let resolved = if single and not req.path.is_empty() {
         absolute(req.path)!
     } else {
-        String<>.from_str(req.path)
+        String.from_str(req.path)
     }
 
     let path = if req.path.is_empty() { "<eval>" } else { resolved.as_str() }
     let sysroot: ?str = if opts.no_sysroot or req.sysroot.is_empty() { null } else { req.sysroot }
     let member: ?str = if req.member.is_empty() { null } else { req.member }
-    var cycle = String<>.new();
+    var cycle = String.new();
 
     let graph = resolve_workspace_graph(
         path,
@@ -405,9 +405,9 @@ fn read_project(
 
     var roots = Vec<PackageId>.new();
     var inputs = Vec<PackageSources>.new();
-    var name = String<>.new();
+    var name = String.new();
 
-    var other_boundaries = Vec<String<>>.new();
+    var other_boundaries = Vec<String>.new();
     for i in 0usize..graph.packages.len() {
         let selected = i == graph.primary_index;
         let expr = if selected { req.expression } else { "" }
@@ -425,12 +425,12 @@ fn read_project(
             if is_package_root_entry_name(other_entry) {
                 if Path.new(other_entry).parent() is p? do {
                     if not p.is_empty() {
-                        other_boundaries.push(String<>.from_str(p.as_str()));
+                        other_boundaries.push(String.from_str(p.as_str()));
                     }
                 }
             }
             if not other.root_dir.is_empty() {
-                other_boundaries.push(String<>.from_str(other.root_dir.as_str()));
+                other_boundaries.push(String.from_str(other.root_dir.as_str()));
             }
         }
         var excl_slices = Vec<str>.with_capacity(other_boundaries.len());
@@ -456,7 +456,7 @@ fn read_project(
                 let span = DiagSpan.new(file, 0u32, 0u32);
                 let message =
                     std.fmt.format("failed to load module sources for {}", pkg.entry_file.as_str());
-                var diag = CompilerDiag<>.new(diag_codes.E4004, .error_sev, span, message.as_str());
+                var diag = CompilerDiag.new(diag_codes.E4004, .error_sev, span, message.as_str());
                 diag
                     .try_add_help(
                         "check that the entry file exists and all module files are readable UTF-8",
@@ -505,11 +505,11 @@ fn read_project(
 
 fn resolve_inputs(
     project: *Project,
-    map: *SourceMap<>,
-    pool: *StringPool<>,
-    diags: *Vec<CompilerDiag<>>,
+    map: *SourceMap,
+    pool: *StringPool,
+    diags: *Vec<CompilerDiag>,
     .recover: bool = false,
-) -> !DriverErr ResolvedPackageSet<> {
+) -> !DriverErr ResolvedPackageSet {
     project.asts.clear();
     let attempt = build_package_set_base_with_asts(
         project.packages.as_slice(),
@@ -526,7 +526,7 @@ fn resolve_inputs(
                 let message = "could not complete name resolution for this package";
                 diags
                     .push(
-                        CompilerDiag<>
+                        CompilerDiag
                             .new(diag_codes.E4009, .error_sev, DiagSpan.new(primary, 0u32, 0u32), message),
                     );
             }
@@ -534,18 +534,18 @@ fn resolve_inputs(
         },
     }
     project.asts.* = built.asts;
-    ResolvedPackageSet<> { tree: built.base.tree, upstream_decl_end: 0u32 }
+    ResolvedPackageSet { tree: built.base.tree, upstream_decl_end: 0u32 }
 }
 
 fn lower_inputs(
     project: *Project,
-    scope: *ResolvedPackageSet<>,
-    sources: *SourceMap<>,
-    pool: *StringPool<>,
-    diags: *Vec<CompilerDiag<>>,
+    scope: *ResolvedPackageSet,
+    sources: *SourceMap,
+    pool: *StringPool,
+    diags: *Vec<CompilerDiag>,
     .recover: bool = false,
-) -> !DriverErr Vec<FileHir<>> {
-    var files = Vec<FileHir<>>.new();
+) -> !DriverErr Vec<FileHir> {
+    var files = Vec<FileHir>.new();
     for i in 0usize..project.original_files.* {
         let raw = FileId.from_raw(i.as(u32)).unwrap();
         let file = scope.tree.expanded_file(raw);
@@ -559,7 +559,7 @@ fn lower_inputs(
             files.push(lowering.lower(tree.ref, scope, pool, pkg, module, diags));
             continue;
         }
-        var parsed = Vec<CompilerDiag<>>.new();
+        var parsed = Vec<CompilerDiag>.new();
         var tokens = scan<sources, file>(pool, parsed.ref)! {
             _ => return error DriverErr.CompilationFailed,
         }
@@ -585,9 +585,9 @@ fn link_owners(input: UnitInput, links: *Vec<?DeclId>) -> !DriverErr void {
 }
 
 test evaluation_overlay_is_in_memory_and_part_of_the_key {
-    var map = SourceMap<>.new();
-    var pool = StringPool<>.new();
-    var diags = Vec<CompilerDiag<>>.new();
+    var map = SourceMap.new();
+    var pool = StringPool.new();
+    var diags = Vec<CompilerDiag>.new();
     let opts = SessionOptions.default_options();
     var input =
         read_project(SemanticRequest { path: "", expression: "2u32 + 4u32" }, opts, map.ref, pool.ref)
@@ -604,14 +604,14 @@ test evaluation_overlay_is_in_memory_and_part_of_the_key {
             files[0usize].owners_slice()[0usize].name.*,
             pool.lookup(input.eval_name.as_str()).unwrap(),
         );
-    var more = SourceMap<>.new();
+    var more = SourceMap.new();
     let changed =
         read_project(SemanticRequest { path: "", expression: "3u32 + 4u32" }, opts, more.ref, pool.ref)
             .unwrap();
     std.panic.assert(changed.key != input.key);
 }
 
-fn package_fixture() -> !std.io.IoErr String<> {
+fn package_fixture() -> !std.io.IoErr String {
     let root = std.fmt.format("/tmp/neo-project-{}", std.process.id());
     std.fs.create_dir(root.as_str())!;
     std.fs.create_dir_all(std.fmt.format("{}/dep/src", root.as_str()).as_str())!;
@@ -651,9 +651,9 @@ test project_walks_source_directories_and_links_packages_before_lowering {
     let root = package_fixture().unwrap();
     let app = std.fmt.format("{}/app", root.as_str());
     let request = SemanticRequest { path: app.as_str() }
-    var map = SourceMap<>.new();
-    var pool = StringPool<>.new();
-    var diags = Vec<CompilerDiag<>>.new();
+    var map = SourceMap.new();
+    var pool = StringPool.new();
+    var diags = Vec<CompilerDiag>.new();
     var input = read_project(request, SessionOptions.default_options(), map.ref, pool.ref).unwrap();
     std.panic.assert_eq(input.packages.len(), 2usize);
     var scope = resolve_inputs(input.ref, map.ref, pool.ref, diags.ref).unwrap();
@@ -662,7 +662,7 @@ test project_walks_source_directories_and_links_packages_before_lowering {
     std.panic.assert(input.asts.is_empty());
     std.panic.assert_eq(files.len(), 3usize);
     std.panic.assert_eq(files[2usize].pkg.*, input.primary);
-    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let _ = fc.ref.decls.add();
     var links = Vec<?DeclId>.new();
     var ranges = Vec<luna_base.ExtraSlice>.new();
@@ -753,8 +753,8 @@ test source_subdirectory_loads_umbrella_module_file {
     std.fs.write_str(lib.as_str(), "pub use umbrella.answer;\npub use info.package.meta;\n").unwrap();
     std.fs.write_str(umbrella.as_str(), "pub fn answer() -> u32 { 42u32 }\n").unwrap();
     std.fs.write_str(nested_pkg_mod.as_str(), "pub fn meta() -> u32 { 7u32 }\n").unwrap();
-    var map = SourceMap<>.new();
-    var strings = StringPool<>.new();
+    var map = SourceMap.new();
+    var strings = StringPool.new();
     var opts = SessionOptions.default_options();
     opts.no_sysroot = true;
     let project =
@@ -868,8 +868,8 @@ test standalone_main_discovers_sibling_modules_and_excludes_subpackages {
     std.panic.assert(checked.diagnostics.is_empty());
 
     -- 2. Arbitrary bare filename `bare_script.fl` loads ONLY itself (never sibling files).
-    var bare_map = SourceMap<>.new();
-    var bare_strings = StringPool<>.new();
+    var bare_map = SourceMap.new();
+    var bare_strings = StringPool.new();
     let _bare_proj =
         read_project(SemanticRequest { path: bare_path.as_str() }, opts, bare_map.ref, bare_strings.ref)
             .unwrap();

@@ -17,7 +17,7 @@
       conversions, and BitVec operations.
 -}
 use builtin.math.{bit_and, bit_xor}
-use luna_base.{DeclId, ExtraSlice, ItemRelSpan, SymId}
+use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, SymId}
 use luna_body_ir.{LocalIdx, PatId, RawOp, RawPatOp}
 use luna_fcu.{Fcu, FnVerificationSummary}
 use luna_flow_ir.{
@@ -36,7 +36,7 @@ use luna_flow_ir.{
     build_state_partition,
     verify_flow_graph,
 }
-use luna_iir.{CodegenDecl, CodegenInfo, IirInstId, IirInstView, IirUnit, PhysicalCodegenKey}
+use luna_iir.{CodegenDecl, CodegenInfo, EnvAbiKind, IirInstId, IirInstView, IirUnit, PhysicalCodegenKey}
 use luna_pool.{LayoutWorld, PoolLayoutWorld, RawTermTag, SemanticPool, TermId, TypeId, TypeRef}
 use native_rodata.RodataTable;
 use requests.DriverErr;
@@ -132,16 +132,28 @@ fn error_row_max_payload_bytes(pool: *SemanticPool, world: *PoolLayoutWorld, row
     max_pay
 }
 
+fn unwrap_effect_term(pool: *SemanticPool, term: TermId) -> TermId {
+    var cur = term;
+    for _ in 0usize..8usize {
+        break while pool.tag_of(cur) != RawTermTag.effect_qualified;
+        let inner_raw? = pool.extra_word(cur, 0usize) else { break; }
+        let inner? = TermId.from_raw(inner_raw) else { break; }
+        cur = inner;
+    }
+    cur
+}
+
 -- FlowIR canonical byte size for a value of type `term`:
 -- `error_qualified` ALWAYS uses the `{ [+0]: u64 tag, [+8]: payload }` (`>= 16B`) slot layout
 -- matching `FlowOpKind.{err_wrap, err_elim}` and `FLOW_RET_ABI_{PAIR16, SRET}`.
 fn flow_value_size_bytes(pool: *SemanticPool, world: *PoolLayoutWorld, term: TermId) -> u32 {
-    return 0u32 while is_void_or_unit_term(term);
-    if pool.tag_of(term) == RawTermTag.error_qualified {
-        let max_pay = error_row_max_payload_bytes(pool, world, term);
+    let eff = unwrap_effect_term(pool, term);
+    return 0u32 while is_void_or_unit_term(eff);
+    if pool.tag_of(eff) == RawTermTag.error_qualified {
+        let max_pay = error_row_max_payload_bytes(pool, world, eff);
         return (8u32 + align_up_8_u32(max_pay)).max(16u32);
     }
-    layout_type_size_bytes(world, term)
+    layout_type_size_bytes(world, eff)
 }
 
 fn effective_return_term(pool: *SemanticPool, unit: *IirUnit) -> TermId {
@@ -162,15 +174,16 @@ fn effective_return_term(pool: *SemanticPool, unit: *IirUnit) -> TermId {
 }
 
 fn ret_abi_for_term(pool: *SemanticPool, world: *PoolLayoutWorld, term: TermId) -> Tuple<u32, u32> {
-    return (FLOW_RET_ABI_SCALAR, 0u32) while is_void_or_unit_term(term);
-    if pool.tag_of(term) == RawTermTag.error_qualified {
-        let max_pay = error_row_max_payload_bytes(pool, world, term);
+    let eff = unwrap_effect_term(pool, term);
+    return (FLOW_RET_ABI_SCALAR, 0u32) while is_void_or_unit_term(eff);
+    if pool.tag_of(eff) == RawTermTag.error_qualified {
+        let max_pay = error_row_max_payload_bytes(pool, world, eff);
         if max_pay <= 8u32 {
             return (FLOW_RET_ABI_PAIR16, 16u32);
         }
         return (FLOW_RET_ABI_SRET, 8u32 + align_up_8_u32(max_pay));
     }
-    let sz = layout_type_size_bytes(world, term);
+    let sz = layout_type_size_bytes(world, eff);
     when {
         sz <= 8u32 => (FLOW_RET_ABI_SCALAR, sz),
         sz <= 16u32 => (FLOW_RET_ABI_PAIR16, 16u32),
@@ -290,6 +303,38 @@ struct StructuredLowerOutput {
     call_facts: LoweredCallFacts,
 }
 
+struct SyntheticFlowUnit {
+    sym: SymId,
+    graph: FlowGraph,
+    import_syms: Vec<SymId>,
+    call_facts: LoweredCallFacts,
+    is_rt_helper: bool,
+}
+
+struct EffectSynthContext {
+    synth_units: Vec<SyntheticFlowUnit>,
+    synth_serial: u32,
+    uses_effect_rt: bool,
+    uses_capturing_rt: bool,
+}
+
+impl EffectSynthContext {
+    fn new() -> Self {
+        Self {
+            synth_units: Vec<SyntheticFlowUnit>.new(),
+            synth_serial: 0u32,
+            uses_effect_rt: false,
+            uses_capturing_rt: false,
+        }
+    }
+
+    fn next_serial(*self) -> u32 {
+        let s = self.synth_serial.*;
+        self.synth_serial.* = s + 1u32;
+        s
+    }
+}
+
 fn is_unsigned_int_term(term: TermId) -> bool {
     term == TermId.ty_u8
         or term == TermId.ty_u16
@@ -343,8 +388,9 @@ fn unsigned_narrow_mask(term: TermId) -> ?u64 {
 }
 
 fn width_hint_for_term(pool: *SemanticPool, world: *PoolLayoutWorld, term: TermId) -> u32 {
-    return 0u32 while is_void_or_unit_term(term);
-    let sz = flow_value_size_bytes(pool, world, term);
+    let eff = unwrap_effect_term(pool, term);
+    return 0u32 while is_void_or_unit_term(eff);
+    let sz = flow_value_size_bytes(pool, world, eff);
     when {
         sz == 0u32 => 0u32,
         sz == 1u32 => 1u32,
@@ -725,6 +771,13 @@ struct DecisionSubjectSlot {
 
 derive Clone, Copy for DecisionSubjectSlot;
 
+enum ActiveEffectScope {
+    stack_pool { ctx: FlowValId, outer_pool: FlowValId },
+    handler { ctx: FlowValId, outer_ev: FlowValId, flags_ptr: FlowValId, saved_busy: FlowValId },
+}
+
+derive Clone, Copy for ActiveEffectScope;
+
 struct FlowLowerer {
     impl use native_lower_state.state;
     impl use native_lower_loops.loops;
@@ -764,6 +817,14 @@ struct FlowLowerer {
     ty_bool: TypeId,
     unit_val: ?FlowValId,
     call_facts: LoweredCallFacts,
+    active_ctx: ?FlowValId,
+    active_cont_cell: ?FlowValId,
+    arm_out_ptr: ?FlowValId,
+    arm_ret_ty: TypeId,
+    arm_ret_bytes: u32,
+    arm_terminated: bool,
+    effect_scopes: Vec<ActiveEffectScope>,
+    effect_synth: ?*EffectSynthContext,
 }
 
 impl FlowLowerer {
@@ -963,10 +1024,12 @@ fn classify_mutated_or_escaped_locals(unit: *IirUnit) -> Vec<bool> {
         needs.push(false);
     }
 
+    var has_effect_handle = false;
     for i in 0usize..unit.inst_count() {
         let iid = IirInstId.from_index(i).unwrap();
         let view = IirInstView<.unit = unit> { id: iid }
         view match {
+            .effect_handle(_) => has_effect_handle = true,
             .assign_local(st) or .assign_place(st) => {
                 let idx = st.target.index();
                 ensure_bool_len(needs.ref, idx);
@@ -1006,19 +1069,126 @@ fn classify_mutated_or_escaped_locals(unit: *IirUnit) -> Vec<bool> {
             _ => {},
         }
     }
+    if has_effect_handle {
+        for li in 0usize..needs.len() {
+            needs.set(li, true);
+        }
+    }
     needs
 }
 
-fn root_ends_with_exit(lowerer: *FlowLowerer) -> bool {
-    let root_list = lowerer.region_nodes[lowerer.root_rid.*.index()];
-    return false while root_list.is_empty();
-    let last_raw = root_list.get(root_list.len() - 1usize).unwrap();
+fn region_ends_with_exit(lowerer: *FlowLowerer, rid: FlowRegionId) -> bool {
+    let list = lowerer.region_nodes[rid.index()];
+    return false while list.is_empty();
+    let last_raw = list.get(list.len() - 1usize).unwrap();
     let last_nid? = FlowNodeId.new(last_raw) else { return false; }
     let lop? = lowerer.graph.op_of(last_nid) else { return false; }
     lop == .early_exit or lop == .runtime_trap
 }
 
+fn root_ends_with_exit(lowerer: *FlowLowerer) -> bool = region_ends_with_exit(lowerer, lowerer.root_rid.*);
+
 impl FlowLowerer {
+    fn new_child_thunk(
+        *self,
+        thunk_name: str,
+        thunk_sym: SymId,
+        n_locals: usize,
+        arm_ret_ty: TypeId,
+        arm_ret_bytes: u32,
+    ) -> !DriverErr FlowLowerer {
+        let pkey = PhysicalCodegenKey {
+            decl: self.unit.*.key.decl.*,
+            erased_abi_args: Digest128.ZERO,
+            env_abi_kind: EnvAbiKind.zero_default_alloc,
+            dispatch_hash: Digest128.hash_str(thunk_name),
+        }
+        var graph = FlowGraph.new(pkey, thunk_sym);
+        let state_plan = build_state_partition(graph.ref, self.unit.*, null, Slice<u32>.empty());
+        var state_words = Vec<u32>.with_capacity(graph.state_chain_count());
+        for s in 0usize..graph.state_chain_count() {
+            let sid = StateChainId.from_index(s).ok_or(DriverErr.CompilationFailed)!;
+            state_words.push(sid.raw_u32());
+        }
+        let sin_slice = graph.push_extra_words(state_words.as_slice());
+        let root_rid =
+            graph
+                .append_region(
+                    FlowRegionRow {
+                        kind: .fn_region,
+                        purity_bound: state_plan.fn_purity,
+                        owner_node: null,
+                        parent: null,
+                        args: ExtraSlice.EMPTY,
+                        results: ExtraSlice.EMPTY,
+                        state_in: sin_slice,
+                        state_out: sin_slice,
+                        nodes: ExtraSlice.EMPTY,
+                    },
+                );
+        graph.root_region = root_rid;
+
+        let cap = n_locals.max(self.local_slots.len());
+        var needs_slot = Vec<bool>.with_capacity(cap);
+        var local_ssa = Vec<?FlowValId>.with_capacity(cap);
+        var local_slots = Vec<?FlowValId>.with_capacity(cap);
+        for _ in 0usize..cap {
+            needs_slot.push(true);
+            local_ssa.push(null);
+            local_slots.push(null);
+        }
+        var region_nodes = Vec<Vec<u32>>.new();
+        region_nodes.push(Vec<u32>.new());
+
+        FlowLowerer {
+            fc: self.fc.*,
+            unit: self.unit.*,
+            unit_syms: self.unit_syms.*,
+            info: self.info.*,
+            layouts: self.layouts.*,
+            rodata: self.rodata.*,
+            graph: graph,
+            state_plan: state_plan,
+            import_syms: Vec<SymId>.new(),
+            import_slots: Vec<u32>.new(),
+            root_rid: root_rid,
+            region_nodes: region_nodes,
+            needs_slot: needs_slot,
+            local_ssa: local_ssa,
+            local_slots: local_slots,
+            loops: Vec<ActiveLoop>.new(),
+            decision_subjects: Vec<DecisionSubjectSlot>.new(),
+            fn_ret_term: TermId.ty_unit,
+            fn_ret_ty: self.ty_unit.*,
+            fn_ret_abi: FLOW_RET_ABI_SCALAR,
+            fn_ret_bytes: 0u32,
+            sret_arg: null,
+            is_entry_or_test: false,
+            ty_unit: self.ty_unit.*,
+            ty_u8: self.ty_u8.*,
+            ty_i32: self.ty_i32.*,
+            ty_u32: self.ty_u32.*,
+            ty_u64: self.ty_u64.*,
+            ty_bool: self.ty_bool.*,
+            unit_val: null,
+            call_facts: LoweredCallFacts {
+                has_indirect_call: false,
+                has_dyn_call: false,
+                osdc_suspend_count: 0u32,
+                osdc_drop_count: 0u32,
+                local_frame_est_bytes: 0u32,
+            },
+            active_ctx: null,
+            active_cont_cell: null,
+            arm_out_ptr: null,
+            arm_ret_ty: arm_ret_ty,
+            arm_ret_bytes: arm_ret_bytes,
+            arm_terminated: false,
+            effect_scopes: Vec<ActiveEffectScope>.new(),
+            effect_synth: self.effect_synth.*,
+        }
+    }
+
     fn lower_unit_body(*self) -> !DriverErr void {
         let root_rid = self.root_rid.*;
         let fn_ret_term = effective_return_term(self.fc.*.pool, self.unit.*);
@@ -1030,10 +1200,15 @@ impl FlowLowerer {
         self.fn_ret_bytes.* = fn_ret_bytes;
         let has_sret = fn_ret_abi == FLOW_RET_ABI_SRET;
 
-        -- 1. Allocate root `fn_region` ABI args: `[sret_ptr?, params..., env_params...]`.
+        -- 1. Allocate root `fn_region` ABI args: `[sret_ptr?, params..., env_params..., ctx_ptr?]`.
         let param_count = self.unit.*.params.len();
         let env_count = self.unit.*.env_params.len();
-        let total_args = (if has_sret { 1usize } else { 0usize }) + param_count + env_count;
+        let needs_ctx = self.unit.*.effect_row.*.term() != TermId.val_empty_effect_row;
+        let total_args =
+            (if has_sret { 1usize } else { 0usize })
+                + param_count
+                + env_count
+                + (if needs_ctx { 1usize } else { 0usize });
         var root_args = Vec<FlowValId>.with_capacity(total_args);
         if has_sret {
             let sv = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
@@ -1049,6 +1224,11 @@ impl FlowLowerer {
         for _ in 0usize..env_count {
             let ev = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
             root_args.push(ev);
+        }
+        if needs_ctx {
+            let cv = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            self.active_ctx.* = cv;
+            root_args.push(cv);
         }
         self.set_region_args(root_rid, root_args.as_slice())!;
 
@@ -1110,6 +1290,7 @@ fn lower_unit_structured(
     layouts: *PoolLayoutWorld,
     rodata: *RodataTable,
     is_entry_or_test: bool,
+    .effect_synth: ?*EffectSynthContext = null,
 ) -> !DriverErr StructuredLowerOutput {
     var graph = FlowGraph.new(unit.physical_key.*, sym);
     let state_plan = build_state_partition(graph.ref, unit, summary, summary_words);
@@ -1188,6 +1369,14 @@ fn lower_unit_structured(
             osdc_drop_count: 0u32,
             local_frame_est_bytes: 0u32,
         },
+        active_ctx: null,
+        active_cont_cell: null,
+        arm_out_ptr: null,
+        arm_ret_ty: init_ret_ty,
+        arm_ret_bytes: 0u32,
+        arm_terminated: false,
+        effect_scopes: Vec<ActiveEffectScope>.new(),
+        effect_synth: effect_synth,
     }
 
     lowerer.ref.lower_unit_body()!;

@@ -975,9 +975,9 @@ impl:exprs FlowLowerer {
             .closure(cl) => self.lower_closure(rid, cl, ty, span, inst)!,
             .error_wrap(ew) => self.lower_error_wrap(rid, ew, ty, span, inst)!,
             .error_elim(ec) => self.lower_error_elim(rid, ec, ty, span, inst)!,
-            .effect_computation(h)
-            or .effect_run(h)
-            or .effect_handle(h) => self.lower_effect_handle(rid, h, ty, span, inst)!,
+            .effect_computation(h) => self.lower_inst(rid, h.computation)!,
+            .effect_run(h) => self.lower_effect_run(rid, h, ty, span, inst)!,
+            .effect_handle(h) => self.lower_effect_handle(rid, h, ty, span, inst)!,
             .effect_request(er) => self.lower_effect_request(rid, er, ty, span, inst)!,
             .effect_resume(arg) => self.lower_effect_resume(rid, arg, ty, span, inst)!,
             .cleanup_scope(cl) => self.lower_cleanup_scope(rid, cl, span, inst)!,

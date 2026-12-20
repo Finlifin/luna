@@ -129,7 +129,7 @@ impl:intrinsics FlowLowerer {
         vin: Slice<FlowValId>,
         has_out: bool,
         span: ItemRelSpan,
-        inst: IirInstId,
+        inst: ?IirInstId,
     ) -> FlowValId {
         let st = [self.state_plan.fallback_mem_chain()];
         let single_ty = [ty];
@@ -181,7 +181,7 @@ impl:intrinsics FlowLowerer {
         ptr_opt: ?FlowValId,
         disp: i32,
         span: ItemRelSpan,
-        inst: IirInstId,
+        inst: ?IirInstId,
     ) -> FlowValId {
         let st = [self.state_plan.io_chain.*];
         if ptr_opt is pv? do {
