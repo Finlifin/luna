@@ -30,6 +30,7 @@ pub enum FlowNodeViewTag {
     bit_op,
     simd_op,
     simd_mem,
+    region_out,
     mem_load,
     mem_store,
     err_elim,
@@ -84,6 +85,7 @@ pub pure comptime fn FlowNodeViewPayload(tag: Symbol) -> Type {
         or .bit_op
         or .simd_op
         or .simd_mem
+        or .region_out
         or .mem_load
         or .mem_store
         or .err_elim
@@ -141,6 +143,7 @@ impl FlowNodeReader {
             .bit_eq or .bit_index or .bit_concat or .bit_slice or .bit_window or .bit_update => .bit_op,
             .simd_op => .simd_op,
             .simd_mem => .simd_mem,
+            .region_out => .region_out,
             .mem_load => .mem_load,
             .mem_store or .bit_mem_write => .mem_store,
             .err_elim => .err_elim,

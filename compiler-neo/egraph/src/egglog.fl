@@ -24,7 +24,17 @@ use ids.{EClassId, ENodeId}
 use luna_base.{Digest128, PurityTier}
 use luna_flow_ir.{FlowOpKind, purity_min}
 use luna_pipeline.IsaFeatureMask;
-use magic_div.{compute_magic_u32, compute_magic_u64, verify_magic_u32_edges, verify_magic_u64_edges}
+use luna_pool.TypeId;
+use magic_div.{
+    compute_magic_i32,
+    compute_magic_i64,
+    compute_magic_u32,
+    compute_magic_u64,
+    verify_magic_i32_edges,
+    verify_magic_i64_edges,
+    verify_magic_u32_edges,
+    verify_magic_u64_edges,
+}
 use slotted.{AppliedId, SlottedEGraph, SmallSlotMap}
 use std.mem.{AllocErr, Allocator, DefaultAllocator}
 use std.prelude.*;
@@ -354,6 +364,209 @@ where
         return nrow.imm while nrow.op.code() == FlowOpKind.const_int.code();
         cur = nrow.next_in_class;
     }
+    null
+}
+
+fn try_add_pure_bin(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    sub: AeSubOp,
+    ty: TypeId,
+    lhs: AppliedId,
+    rhs: AppliedId,
+) -> ![AllocErr, EGraphErr] AppliedId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(eg, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                eg.classes_view(),
+                eg.nodes_view(),
+                eg.uf_view(),
+                eg.uf_undo_view(),
+                eg.class_undo_view(),
+                eg.node_undo_view(),
+                eg.pending_view(),
+                .heap,
+            )
+            and system(),
+{
+    eg.try_add_node(.int_binary, sub, ty, lhs, rhs, null, 0u64, 0u32, .p5, false, false, Digest128.ZERO)
+}
+
+-- 构造 Granlund-Montgomery 无符号商表达式（同时支持 add_indicator == false 与 true，32位用 int_mulhi_u32 零固定寄存器压力）
+fn try_build_unsigned_magic_quotient(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    ty: TypeId,
+    bw: u32,
+    l_app: AppliedId,
+    rv: u64,
+) -> ![AllocErr, EGraphErr] ?AppliedId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(eg, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                eg.classes_view(),
+                eg.nodes_view(),
+                eg.uf_view(),
+                eg.uf_undo_view(),
+                eg.class_undo_view(),
+                eg.node_undo_view(),
+                eg.pending_view(),
+                .heap,
+            )
+            and system(),
+{
+    var m_val: u64 = 0u64;
+    var sh_u8: u8 = 0u8;
+    var add_ind = false;
+    var found = false;
+    var mulhi_op = AeSubOp.int_mulhi_u;
+
+    if bw == 32u32 and rv <= u32.MAX.as(u64) {
+        let d32 = rv.as(u32);
+        if compute_magic_u32(d32) is cfg? do {
+            if verify_magic_u32_edges(d32, cfg) {
+                m_val = cfg.multiplier.as(u64);
+                sh_u8 = cfg.shift;
+                add_ind = cfg.add_indicator;
+                mulhi_op = AeSubOp.int_mulhi_u32;
+                found = true;
+            }
+        }
+    } else if bw == 64u32 {
+        if compute_magic_u64(rv) is cfg? do {
+            if verify_magic_u64_edges(rv, cfg) {
+                m_val = cfg.multiplier;
+                sh_u8 = cfg.shift;
+                add_ind = cfg.add_indicator;
+                mulhi_op = AeSubOp.int_mulhi_u;
+                found = true;
+            }
+        }
+    }
+    return null while not found;
+
+    let m_app = eg.try_add_const(ty, m_val)!;
+    let hi_app = try_add_pure_bin(eg, mulhi_op, ty, l_app, m_app)!;
+    if not add_ind {
+        if sh_u8 == 0u8 {
+            return hi_app;
+        }
+        let s_app = eg.try_add_const(ty, sh_u8.as(u64))!;
+        return try_add_pure_bin(eg, .bit_shr, ty, hi_app, s_app)!;
+    }
+
+    -- add_indicator == true: t = mulhi(x, M); q = (((x_zext - t) >> 1) + t) >> (s - 1)
+    let x_base = if bw == 32u32 {
+        let m32 = eg.try_add_const(ty, 0xFFFF_FFFFu64)!;
+        try_add_pure_bin(eg, .bit_and, ty, l_app, m32)!
+    } else {
+        l_app
+    }
+    let diff = try_add_pure_bin(eg, .int_sub, ty, x_base, hi_app)!;
+    let c1 = eg.try_add_const(ty, 1u64)!;
+    let half = try_add_pure_bin(eg, .bit_shr, ty, diff, c1)!;
+    let avg = try_add_pure_bin(eg, .int_add, ty, half, hi_app)!;
+    if sh_u8 <= 1u8 {
+        return avg;
+    }
+    let s_app = eg.try_add_const(ty, (sh_u8 - 1u8).as(u64))!;
+    try_add_pure_bin(eg, .bit_shr, ty, avg, s_app)!
+}
+
+-- 构造 Granlund-Montgomery 有符号商表达式（32位用 int_mulhi_s32 + 抗 GPR64 高位脏位 (t<<32)>>s(32+s)！）
+fn try_build_signed_magic_quotient(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    ty: TypeId,
+    bw: u32,
+    l_app: AppliedId,
+    rv: u64,
+) -> ![AllocErr, EGraphErr] ?AppliedId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(eg, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                eg.classes_view(),
+                eg.nodes_view(),
+                eg.uf_view(),
+                eg.uf_undo_view(),
+                eg.class_undo_view(),
+                eg.node_undo_view(),
+                eg.pending_view(),
+                .heap,
+            )
+            and system(),
+{
+    if bw == 32u32 {
+        let d32 = rv.as(u32)'bitvec.as(i32);
+        let cfg? = compute_magic_i32(d32) else { return null; }
+        return null while not verify_magic_i32_edges(d32, cfg);
+        let m_bits = cfg.multiplier'bitvec.as(u32).as(u64);
+        let m_app = eg.try_add_const(ty, m_bits)!;
+        let hi_app = try_add_pure_bin(eg, .int_mulhi_s32, ty, l_app, m_app)!;
+        let c63 = eg.try_add_const(ty, 63u64)!;
+        if not cfg.add_fixup and not cfg.sub_fixup {
+            -- hi 已由 int_mulhi_s32 精确符号扩展至 64 位，直接 bit_sar(hi, s) + bit_shr(hi, 63)！
+            let q0 = if cfg.shift == 0u8 {
+                hi_app
+            } else {
+                let s_app = eg.try_add_const(ty, cfg.shift.as(u64))!;
+                try_add_pure_bin(eg, .bit_sar, ty, hi_app, s_app)!
+            }
+            let sign = try_add_pure_bin(eg, .bit_shr, ty, hi_app, c63)!;
+            return try_add_pure_bin(eg, .int_add, ty, q0, sign)!;
+        }
+        let t_app = if cfg.add_fixup {
+            try_add_pure_bin(eg, .int_add, ty, hi_app, l_app)!
+        } else {
+            try_add_pure_bin(eg, .int_sub, ty, hi_app, l_app)!
+        }
+        let c32 = eg.try_add_const(ty, 32u64)!;
+        let t_sh = try_add_pure_bin(eg, .bit_shl, ty, t_app, c32)!;
+        let sh_total = eg.try_add_const(ty, 32u64 + cfg.shift.as(u64))!;
+        let q0 = try_add_pure_bin(eg, .bit_sar, ty, t_sh, sh_total)!;
+        let sign = try_add_pure_bin(eg, .bit_shr, ty, t_sh, c63)!;
+        return try_add_pure_bin(eg, .int_add, ty, q0, sign)!;
+    }
+
+    if bw == 64u32 {
+        let d64 = rv'bitvec.as(i64);
+        let cfg? = compute_magic_i64(d64) else { return null; }
+        return null while not verify_magic_i64_edges(d64, cfg);
+        let m_app = eg.try_add_const(ty, cfg.multiplier'bitvec.as(u64))!;
+        let hi_app = try_add_pure_bin(eg, .int_mulhi_s, ty, l_app, m_app)!;
+        let t_app = if cfg.add_fixup {
+            try_add_pure_bin(eg, .int_add, ty, hi_app, l_app)!
+        } else if cfg.sub_fixup {
+            try_add_pure_bin(eg, .int_sub, ty, hi_app, l_app)!
+        } else {
+            hi_app
+        }
+        let q0 = if cfg.shift == 0u8 {
+            t_app
+        } else {
+            let s_app = eg.try_add_const(ty, cfg.shift.as(u64))!;
+            try_add_pure_bin(eg, .bit_sar, ty, t_app, s_app)!
+        }
+        let c63 = eg.try_add_const(ty, 63u64)!;
+        let sign = try_add_pure_bin(eg, .bit_shr, ty, t_app, c63)!;
+        return try_add_pure_bin(eg, .int_add, ty, q0, sign)!;
+    }
+
     null
 }
 
@@ -717,62 +930,11 @@ where
                                 }
                             }
                         } else if rv > 1u64 {
-                            -- Granlund-Montgomery 无符号常量除法强度削减：mulhi_u(x, magic) >> shift
+                            -- Granlund-Montgomery 无符号常量除法强度削减（32位用 int_mulhi_u32，64位用 int_mulhi_u）
                             if bit_width_of_ty(row.ty) is bw? do {
-                                var magic_pair: ?Tuple<u64, u8> = null;
-                                if bw == 32u32 and rv <= u32.MAX.as(u64) {
-                                    let d32 = rv.as(u32);
-                                    if compute_magic_u32(d32) is cfg? do {
-                                        if not cfg.add_indicator and verify_magic_u32_edges(d32, cfg) {
-                                            magic_pair = (cfg.multiplier.as(u64), cfg.shift);
-                                        }
-                                    }
-                                } else if bw == 64u32 {
-                                    if compute_magic_u64(rv) is cfg? do {
-                                        if not cfg.add_indicator and verify_magic_u64_edges(rv, cfg) {
-                                            magic_pair = (cfg.multiplier, cfg.shift);
-                                        }
-                                    }
-                                }
-                                if magic_pair is (m_val, sh_u8)? do {
-                                    let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
-                                    let m_app = eg.try_add_const(row.ty, m_val)!;
-                                    let hi_app =
-                                        eg
-                                            .try_add_node(
-                                                .int_binary,
-                                                .int_mulhi_u,
-                                                row.ty,
-                                                l_app,
-                                                m_app,
-                                                null,
-                                                0u64,
-                                                0u32,
-                                                .p5,
-                                                false,
-                                                false,
-                                                Digest128.ZERO,
-                                            )!;
-                                    let q_app = if sh_u8 == 0u8 {
-                                        hi_app
-                                    } else {
-                                        let s_app = eg.try_add_const(row.ty, sh_u8.as(u64))!;
-                                        eg
-                                            .try_add_node(
-                                                .int_binary,
-                                                .bit_shr,
-                                                row.ty,
-                                                hi_app,
-                                                s_app,
-                                                null,
-                                                0u64,
-                                                0u32,
-                                                .p5,
-                                                false,
-                                                false,
-                                                Digest128.ZERO,
-                                            )!
-                                    }
+                                let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
+                                let q_opt = try_build_unsigned_magic_quotient(eg, row.ty, bw, l_app, rv)!;
+                                if q_opt is q_app? do {
                                     if eg.find(q_app.class_id).raw_u32() != pc.raw_u32() {
                                         let _ = eg.try_union_applied(p_app, q_app)!;
                                         rewrites += 1u32;
@@ -795,21 +957,13 @@ where
                                 if sh_amt < bw {
                                     let mask_app = eg.try_add_const(row.ty, rv - 1u64)!;
                                     let and_app =
-                                        eg
-                                            .try_add_node(
-                                                .int_binary,
-                                                .bit_and,
-                                                row.ty,
-                                                AppliedId { class_id: l_root, slots: row.lhs_slots },
-                                                mask_app,
-                                                null,
-                                                0u64,
-                                                0u32,
-                                                .p5,
-                                                false,
-                                                false,
-                                                Digest128.ZERO,
-                                            )!;
+                                        try_add_pure_bin(
+                                            eg,
+                                            .bit_and,
+                                            row.ty,
+                                            AppliedId { class_id: l_root, slots: row.lhs_slots },
+                                            mask_app,
+                                        )!;
                                     if eg.find(and_app.class_id).raw_u32() != pc.raw_u32() {
                                         let _ = eg.try_union_applied(p_app, and_app)!;
                                         rewrites += 1u32;
@@ -817,95 +971,20 @@ where
                                 }
                             }
                         } else if rv > 1u64 {
-                            -- Granlund-Montgomery 无符号常量取余：x - ((mulhi_u(x, magic) >> shift) * d)
+                            -- Granlund-Montgomery 无符号常量取余：x_base - q * d
                             if bit_width_of_ty(row.ty) is bw? do {
-                                var magic_pair: ?Tuple<u64, u8> = null;
-                                if bw == 32u32 and rv <= u32.MAX.as(u64) {
-                                    let d32 = rv.as(u32);
-                                    if compute_magic_u32(d32) is cfg? do {
-                                        if not cfg.add_indicator and verify_magic_u32_edges(d32, cfg) {
-                                            magic_pair = (cfg.multiplier.as(u64), cfg.shift);
-                                        }
-                                    }
-                                } else if bw == 64u32 {
-                                    if compute_magic_u64(rv) is cfg? do {
-                                        if not cfg.add_indicator and verify_magic_u64_edges(rv, cfg) {
-                                            magic_pair = (cfg.multiplier, cfg.shift);
-                                        }
-                                    }
-                                }
-                                if magic_pair is (m_val, sh_u8)? do {
-                                    let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
-                                    let m_app = eg.try_add_const(row.ty, m_val)!;
-                                    let hi_app =
-                                        eg
-                                            .try_add_node(
-                                                .int_binary,
-                                                .int_mulhi_u,
-                                                row.ty,
-                                                l_app,
-                                                m_app,
-                                                null,
-                                                0u64,
-                                                0u32,
-                                                .p5,
-                                                false,
-                                                false,
-                                                Digest128.ZERO,
-                                            )!;
-                                    let q_app = if sh_u8 == 0u8 {
-                                        hi_app
-                                    } else {
-                                        let s_app = eg.try_add_const(row.ty, sh_u8.as(u64))!;
-                                        eg
-                                            .try_add_node(
-                                                .int_binary,
-                                                .bit_shr,
-                                                row.ty,
-                                                hi_app,
-                                                s_app,
-                                                null,
-                                                0u64,
-                                                0u32,
-                                                .p5,
-                                                false,
-                                                false,
-                                                Digest128.ZERO,
-                                            )!
-                                    }
+                                let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
+                                let q_opt = try_build_unsigned_magic_quotient(eg, row.ty, bw, l_app, rv)!;
+                                if q_opt is q_app? do {
                                     let d_app = eg.try_add_const(row.ty, rv)!;
-                                    let prod_app =
-                                        eg
-                                            .try_add_node(
-                                                .int_binary,
-                                                .int_mul,
-                                                row.ty,
-                                                q_app,
-                                                d_app,
-                                                null,
-                                                0u64,
-                                                0u32,
-                                                .p5,
-                                                false,
-                                                false,
-                                                Digest128.ZERO,
-                                            )!;
-                                    let rem_app =
-                                        eg
-                                            .try_add_node(
-                                                .int_binary,
-                                                .int_sub,
-                                                row.ty,
-                                                l_app,
-                                                prod_app,
-                                                null,
-                                                0u64,
-                                                0u32,
-                                                .p5,
-                                                false,
-                                                false,
-                                                Digest128.ZERO,
-                                            )!;
+                                    let prod_app = try_add_pure_bin(eg, .int_mul, row.ty, q_app, d_app)!;
+                                    let x_base = if bw == 32u32 {
+                                        let m32 = eg.try_add_const(row.ty, 0xFFFF_FFFFu64)!;
+                                        try_add_pure_bin(eg, .bit_and, row.ty, l_app, m32)!
+                                    } else {
+                                        l_app
+                                    }
+                                    let rem_app = try_add_pure_bin(eg, .int_sub, row.ty, x_base, prod_app)!;
                                     if eg.find(rem_app.class_id).raw_u32() != pc.raw_u32() {
                                         let _ = eg.try_union_applied(p_app, rem_app)!;
                                         rewrites += 1u32;
@@ -924,6 +1003,17 @@ where
                                     AppliedId { class_id: l_root, slots: row.lhs_slots },
                                 )!;
                         rewrites += 1u32;
+                    } else if eff_r is rv? do {
+                        if bit_width_of_ty(row.ty) is bw? do {
+                            let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
+                            let q_opt = try_build_signed_magic_quotient(eg, row.ty, bw, l_app, rv)!;
+                            if q_opt is q_app? do {
+                                if eg.find(q_app.class_id).raw_u32() != pc.raw_u32() {
+                                    let _ = eg.try_union_applied(p_app, q_app)!;
+                                    rewrites += 1u32;
+                                }
+                            }
+                        }
                     }
                 },
                 .int_srem => {
@@ -932,6 +1022,34 @@ where
                         if eg.find(zero_app.class_id).raw_u32() != pc.raw_u32() {
                             let _ = eg.try_union_applied(p_app, zero_app)!;
                             rewrites += 1u32;
+                        }
+                    } else if eff_r is rv? do {
+                        if bit_width_of_ty(row.ty) is bw? do {
+                            let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
+                            let q_opt = try_build_signed_magic_quotient(eg, row.ty, bw, l_app, rv)!;
+                            if q_opt is q_app? do {
+                                let d_norm: u64 = if bw == 32u32 {
+                                    rv.as(u32)'bitvec.as(i32).as(i64)'bitvec.as(u64)
+                                } else {
+                                    rv
+                                }
+                                let d_app = eg.try_add_const(row.ty, d_norm)!;
+                                let prod_app = try_add_pure_bin(eg, .int_mul, row.ty, q_app, d_app)!;
+
+                                -- 32 位有符号取余对 x 做 (x << 32) >>s 32 符号扩展，彻底阻断 GPR64 高 32 位脏位泄漏！
+                                let x_base = if bw == 32u32 {
+                                    let c32 = eg.try_add_const(row.ty, 32u64)!;
+                                    let x_sh = try_add_pure_bin(eg, .bit_shl, row.ty, l_app, c32)!;
+                                    try_add_pure_bin(eg, .bit_sar, row.ty, x_sh, c32)!
+                                } else {
+                                    l_app
+                                }
+                                let rem_app = try_add_pure_bin(eg, .int_sub, row.ty, x_base, prod_app)!;
+                                if eg.find(rem_app.class_id).raw_u32() != pc.raw_u32() {
+                                    let _ = eg.try_union_applied(p_app, rem_app)!;
+                                    rewrites += 1u32;
+                                }
+                            }
                         }
                     }
                 },

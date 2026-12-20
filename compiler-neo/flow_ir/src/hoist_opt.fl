@@ -324,6 +324,7 @@ where
             continue while hot.op.is_structural();
             continue while hot.op.is_inline_const();
             continue while hot.op.code() == FlowOpKind.early_exit.code();
+            continue while hot.op.code() == FlowOpKind.region_out.code();
 
             let is_pure_cand =
                 purity_rank(hot.flags.purity()) >= 4u8

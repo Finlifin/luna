@@ -1646,10 +1646,33 @@ where
                 let width_bytes = graph.packet_aux(pkt, 1usize).ok_or(FlowErr.MalformedPacket)!;
                 return error FlowErr.MalformedPacket while width_bytes != 16u32 and width_bytes != 32u32;
             }
+
+            -- 5. #300 Wave-4 规范 `region_out` (43u8) 多输出投影契约校验：纯、0 状态链、`val_in=[owner]`, `aux=[out_idx>=1]`
+            if hot.op.code() == FlowOpKind.region_out.code() {
+                return error FlowErr.MalformedPacket while hot.flags.has_state_edge;
+                return error FlowErr.MalformedPacket while pkt.state_in.len_usize() != 0usize;
+                return error FlowErr.MalformedPacket while pkt.state_out.len_usize() != 0usize;
+                return error FlowErr.MalformedPacket while pkt.val_in.len_usize() != 1usize;
+                return error FlowErr.MalformedPacket while pkt.aux.len_usize() < 1usize;
+                let out_idx = graph.packet_aux(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
+                return error FlowErr.MalformedPacket while out_idx < 1u32;
+                let owner_v = graph.packet_val_in(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
+                return error FlowErr.MalformedPacket while not owner_v.is_node_out();
+                let own_nid? = FlowNodeId.from_index(owner_v.slot_index()) else {
+                    return error FlowErr.InvalidNodeId;
+                }
+                let own_hot? = graph.hot_row(own_nid) else { return error FlowErr.InvalidNodeId; }
+                return error FlowErr.MalformedPacket while own_hot.flags.is_dead;
+                return error FlowErr.MalformedPacket while own_hot.op.code()
+                    != FlowOpKind.gamma_branch.code()
+                    and own_hot.op.code() != FlowOpKind.gamma_switch.code()
+                    and own_hot.op.code() != FlowOpKind.theta_loop.code();
+            }
         } else {
             return error FlowErr.MalformedPacket while hot.op.code() == FlowOpKind.gamma_switch.code()
                 or hot.op.code() == FlowOpKind.simd_op.code()
-                or hot.op.code() == FlowOpKind.simd_mem.code();
+                or hot.op.code() == FlowOpKind.simd_mem.code()
+                or hot.op.code() == FlowOpKind.region_out.code();
         }
     }
 }

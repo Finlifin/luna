@@ -152,6 +152,7 @@ pub enum FlowOpKind {
     bit_update = 40,
     simd_op = 41,
     simd_mem = 42,
+    region_out = 43,
 
     -- 聚合与内存 (46..58)
     tuple_make = 46,
@@ -262,6 +263,7 @@ impl FlowOpKind {
             .bit_update => "bit_update",
             .simd_op => "simd_op",
             .simd_mem => "simd_mem",
+            .region_out => "region_out",
             .tuple_make => "tuple_make",
             .array_make => "array_make",
             .record_make => "record_make",

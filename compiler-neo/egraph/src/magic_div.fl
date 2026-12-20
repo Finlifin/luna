@@ -38,6 +38,32 @@ unsafe impl Send for MagicU64 {}
 
 unsafe impl Sync for MagicU64 {}
 
+pub struct MagicI32 {
+    pub multiplier: i32,
+    pub shift: u8,
+    pub add_fixup: bool,
+    pub sub_fixup: bool,
+}
+
+derive Clone, Copy, Eq, Debug for MagicI32;
+
+unsafe impl Send for MagicI32 {}
+
+unsafe impl Sync for MagicI32 {}
+
+pub struct MagicI64 {
+    pub multiplier: i64,
+    pub shift: u8,
+    pub add_fixup: bool,
+    pub sub_fixup: bool,
+}
+
+derive Clone, Copy, Eq, Debug for MagicI64;
+
+unsafe impl Send for MagicI64 {}
+
+unsafe impl Sync for MagicI64 {}
+
 -- 精确无溢出 64x64 -> 高 64 位无符号乘法（纯 u64 32 位分块实现）
 pub pure fn mulhi_u64(a: u64, b: u64) -> u64 {
     let al = bit_and(a, 0xFFFF_FFFFu64);
@@ -61,6 +87,24 @@ pub pure fn mulhi_u64(a: u64, b: u64) -> u64 {
 
 pub pure fn mulhi_u32(a: u32, b: u32) -> u32 {
     a.as(u64).wrapping_mul(b.as(u64)).wrapping_shr(32u32).as(u32)
+}
+
+pub pure fn mulhi_i32(a: i32, b: i32) -> i32 {
+    a.as(i64).wrapping_mul(b.as(i64)).wrapping_shr(32u32).as(i32)
+}
+
+-- 精确无溢出 64x64 -> 高 64 位有符号乘法（Warren §8-3：mulhi_s = mulhi_u - (a<0?b:0) - (b<0?a:0)）
+pub pure fn mulhi_i64(a: i64, b: i64) -> i64 {
+    let au = a'bitvec.as(u64);
+    let bu = b'bitvec.as(u64);
+    var hi = mulhi_u64(au, bu);
+    if a < 0i64 {
+        hi = hi.wrapping_sub(bu);
+    }
+    if b < 0i64 {
+        hi = hi.wrapping_sub(au);
+    }
+    hi'bitvec.as(i64)
 }
 
 -- 计算 32 位无符号常量除法的精确 Granlund-Montgomery 魔数（拒绝 0、1 与 2^k）
@@ -221,6 +265,180 @@ pub fn verify_magic_u64_edges(d: u64, cfg: MagicU64) -> bool {
     for i in 0usize..edges.len() {
         let x = edges[i].*;
         return false while eval_magic_u64(x, cfg) != x / d;
+    }
+    true
+}
+
+-- 计算 32 位有符号常量除法的精确 Granlund-Montgomery 魔数（Hacker's Delight Fig 10-1；拒绝 0, ±1, i32.MIN）
+pub pure fn compute_magic_i32(d: i32) -> ?MagicI32 {
+    return null while d == 0i32 or d == 1i32 or d == -1i32 or d == i32.MIN;
+
+    let two31: u32 = 0x8000_0000u32;
+    let ad: u32 = if d < 0i32 { 0u32.wrapping_sub(d'bitvec.as(u32)) } else { d'bitvec.as(u32) }
+    let t: u32 = two31 + if d < 0i32 { 1u32 } else { 0u32 }
+    let anc: u32 = t - 1u32 - (t % ad);
+
+    var p: u32 = 31u32;
+    var q1: u32 = two31 / anc;
+    var r1: u32 = two31 - q1.wrapping_mul(anc);
+    var q2: u32 = two31 / ad;
+    var r2: u32 = two31 - q2.wrapping_mul(ad);
+
+    while true {
+        p += 1u32;
+        q1 = q1.wrapping_add(q1);
+        if r1 >= anc - r1 {
+            q1 = q1.wrapping_add(1u32);
+            r1 = r1 - (anc - r1);
+        } else {
+            r1 = r1 + r1;
+        }
+        q2 = q2.wrapping_add(q2);
+        if r2 >= ad - r2 {
+            q2 = q2.wrapping_add(1u32);
+            r2 = r2 - (ad - r2);
+        } else {
+            r2 = r2 + r2;
+        }
+        let delta = ad - r2;
+        break while not (q1 < delta or (q1 == delta and r1 == 0u32));
+    }
+
+    let m_raw = q2.wrapping_add(1u32)'bitvec.as(i32);
+    let m_signed = if d < 0i32 { 0i32.wrapping_sub(m_raw) } else { m_raw }
+    MagicI32 {
+        multiplier: m_signed,
+        shift: (p - 32u32).as(u8),
+        add_fixup: d > 0i32 and m_signed < 0i32,
+        sub_fixup: d < 0i32 and m_signed > 0i32,
+    }
+}
+
+pub pure fn eval_magic_i32(x: i32, cfg: MagicI32) -> i32 {
+    let hi = mulhi_i32(x, cfg.multiplier);
+    let t = if cfg.add_fixup {
+        hi.wrapping_add(x)
+    } else if cfg.sub_fixup {
+        hi.wrapping_sub(x)
+    } else {
+        hi
+    }
+    let q0 = t.wrapping_shr(cfg.shift.as(u32));
+    let sign = t'bitvec.as(u32).wrapping_shr(31u32).as(i32);
+    q0.wrapping_add(sign)
+}
+
+pub fn verify_magic_i32_edges(d: i32, cfg: MagicI32) -> bool {
+    return false while d == 0i32 or d == 1i32 or d == -1i32 or d == i32.MIN;
+    let ad = if d < 0i32 { 0i32.wrapping_sub(d) } else { d }
+    let edges =
+        [
+            0i32,
+            1i32,
+            -1i32,
+            2i32,
+            -2i32,
+            ad - 1i32,
+            ad,
+            ad.saturating_add(1i32),
+            1i32 - ad,
+            0i32.wrapping_sub(ad),
+            (0i32.wrapping_sub(ad)).saturating_sub(1i32),
+            i32.MIN,
+            i32.MIN + 1i32,
+            i32.MAX - 1i32,
+            i32.MAX,
+        ];
+    for i in 0usize..edges.len() {
+        let x = edges[i].*;
+        return false while eval_magic_i32(x, cfg) != x / d;
+    }
+    true
+}
+
+-- 计算 64 位有符号常量除法的精确 Granlund-Montgomery 魔数（拒绝 0, ±1, i64.MIN）
+pub pure fn compute_magic_i64(d: i64) -> ?MagicI64 {
+    return null while d == 0i64 or d == 1i64 or d == -1i64 or d == i64.MIN;
+
+    let two63: u64 = 0x8000_0000_0000_0000u64;
+    let ad: u64 = if d < 0i64 { 0u64.wrapping_sub(d'bitvec.as(u64)) } else { d'bitvec.as(u64) }
+    let t: u64 = two63 + if d < 0i64 { 1u64 } else { 0u64 }
+    let anc: u64 = t - 1u64 - (t % ad);
+
+    var p: u32 = 63u32;
+    var q1: u64 = two63 / anc;
+    var r1: u64 = two63 - q1.wrapping_mul(anc);
+    var q2: u64 = two63 / ad;
+    var r2: u64 = two63 - q2.wrapping_mul(ad);
+
+    while true {
+        p += 1u32;
+        q1 = q1.wrapping_add(q1);
+        if r1 >= anc - r1 {
+            q1 = q1.wrapping_add(1u64);
+            r1 = r1 - (anc - r1);
+        } else {
+            r1 = r1 + r1;
+        }
+        q2 = q2.wrapping_add(q2);
+        if r2 >= ad - r2 {
+            q2 = q2.wrapping_add(1u64);
+            r2 = r2 - (ad - r2);
+        } else {
+            r2 = r2 + r2;
+        }
+        let delta = ad - r2;
+        break while not (q1 < delta or (q1 == delta and r1 == 0u64));
+    }
+
+    let m_raw = q2.wrapping_add(1u64)'bitvec.as(i64);
+    let m_signed = if d < 0i64 { 0i64.wrapping_sub(m_raw) } else { m_raw }
+    MagicI64 {
+        multiplier: m_signed,
+        shift: (p - 64u32).as(u8),
+        add_fixup: d > 0i64 and m_signed < 0i64,
+        sub_fixup: d < 0i64 and m_signed > 0i64,
+    }
+}
+
+pub pure fn eval_magic_i64(x: i64, cfg: MagicI64) -> i64 {
+    let hi = mulhi_i64(x, cfg.multiplier);
+    let t = if cfg.add_fixup {
+        hi.wrapping_add(x)
+    } else if cfg.sub_fixup {
+        hi.wrapping_sub(x)
+    } else {
+        hi
+    }
+    let q0 = t.wrapping_shr(cfg.shift.as(u32));
+    let sign = t'bitvec.as(u64).wrapping_shr(63u32).as(i64);
+    q0.wrapping_add(sign)
+}
+
+pub fn verify_magic_i64_edges(d: i64, cfg: MagicI64) -> bool {
+    return false while d == 0i64 or d == 1i64 or d == -1i64 or d == i64.MIN;
+    let ad = if d < 0i64 { 0i64.wrapping_sub(d) } else { d }
+    let edges =
+        [
+            0i64,
+            1i64,
+            -1i64,
+            2i64,
+            -2i64,
+            ad - 1i64,
+            ad,
+            ad.saturating_add(1i64),
+            1i64 - ad,
+            0i64.wrapping_sub(ad),
+            (0i64.wrapping_sub(ad)).saturating_sub(1i64),
+            i64.MIN,
+            i64.MIN + 1i64,
+            i64.MAX - 1i64,
+            i64.MAX,
+        ];
+    for i in 0usize..edges.len() {
+        let x = edges[i].*;
+        return false while eval_magic_i64(x, cfg) != x / d;
     }
     true
 }

@@ -15,7 +15,7 @@
     3. 全程包裹 `Linear FlowTx` 事务，提取后对区域内全部候选根执行 `verify_effectful_extraction`，
        提交前强制通过 `verify_flow_graph`；常量物化前先做只读可解析性预检，零孤儿节点。
 -}
-use aegraph.{AeGraph, AeSubOp, DEFAULT_AE_MAX_NODES}
+use aegraph.{AeGraph, AeSubOp, DEFAULT_AE_MAX_NODES, bit_width_of_ty}
 use builtin.math.bit_or;
 use egglog.{EgglogRelDb, SaturationBudget, try_run_bounded_saturation}
 use errors.EGraphErr;
@@ -32,6 +32,7 @@ use luna_flow_ir.{
     FlowRegionId,
     FlowValId,
     OverflowMode,
+    StateChainId,
     verify_flow_graph,
 }
 use luna_pipeline.IsaFeatureMask;
@@ -72,7 +73,7 @@ impl FlowRewriteStats {
     }
 }
 
--- #166 / #212 全仓统一 FlowOpKind.int_binary aux[0] 规范表（0..=26）
+-- #166 / #212 / #300 全仓统一 FlowOpKind.int_binary aux[0] 规范表（0..=30）
 pub pure fn flow_subop_from_aux(code: u32) -> AeSubOp {
     code match {
         0u32 => .int_add,
@@ -102,6 +103,10 @@ pub pure fn flow_subop_from_aux(code: u32) -> AeSubOp {
         24u32 => .simd_prefix_xor,
         25u32 => .cmov_select,
         26u32 => .bit_pdep,
+        27u32 => .int_mulhi_u,
+        28u32 => .int_mulhi_s,
+        29u32 => .int_mulhi_u32,
+        30u32 => .int_mulhi_s32,
         _ => .none,
     }
 }
@@ -135,6 +140,10 @@ pub pure fn ae_subop_to_flow_aux(sub: AeSubOp) -> ?u32 {
         .simd_prefix_xor => 24u32,
         .cmov_select => 25u32,
         .bit_pdep => 26u32,
+        .int_mulhi_u => 27u32,
+        .int_mulhi_s => 28u32,
+        .int_mulhi_u32 => 29u32,
+        .int_mulhi_s32 => 30u32,
         _ => null,
     }
 }
@@ -180,6 +189,22 @@ where
     if sub.code() == AeSubOp.int_udiv.code() or sub.code() == AeSubOp.int_urem.code() {
         if rhs_const is rv? do {
             return rv != 0u64;
+        }
+    }
+
+    -- 有符号 sdiv / srem 当右操作数为已证非 0 且非 -1（且非 MIN）常量时永不除零且永不溢出，可安全摄入改写
+    if sub.code() == AeSubOp.int_sdiv.code() or sub.code() == AeSubOp.int_srem.code() {
+        if rhs_const is rv? do {
+            if bit_width_of_ty(hot.result_ty) is bw? do {
+                if bw == 32u32 {
+                    let d32 = rv.as(u32)'bitvec.as(i32);
+                    return d32 != 0i32 and d32 != -1i32 and d32 != i32.MIN;
+                }
+                if bw == 64u32 {
+                    let d64 = rv'bitvec.as(i64);
+                    return d64 != 0i64 and d64 != -1i64 and d64 != i64.MIN;
+                }
+            }
         }
     }
     false
@@ -240,6 +265,13 @@ fn lookup_applied_map(pairs: Slice<Tuple<u32, AppliedId>>, val_raw: u32) -> ?App
     null
 }
 
+const MAX_MATERIALIZE_DEPTH: usize = 10usize;
+
+-- 防御性纯化门禁：递归实体化仅允许绝对无陷阱/无访存子操（严禁把 div/rem 9..=12 或 simd_byte_lut 23 盖章为 PURE_PACKET）
+pure fn is_safe_pure_materialize_aux(aux0: u32) -> bool {
+    aux0 != 9u32 and aux0 != 10u32 and aux0 != 11u32 and aux0 != 12u32 and aux0 != 23u32
+}
+
 fn try_materialize_const_node(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     region: FlowRegionId,
@@ -280,6 +312,78 @@ where
     FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)
 }
 
+fn try_materialize_binary_node(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    ty: TypeId,
+    aux0: u32,
+    lhs: FlowValId,
+    rhs: ?FlowValId,
+    pre_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+) -> ![AllocErr, EGraphErr] FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, pre_nodes, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.extra_view(),
+                graph.env_view(),
+                pre_nodes.buffer(),
+                .heap,
+            )
+            and system(),
+{
+    let aux = [aux0, OverflowMode.wrapping.code()];
+    let out_tys = [ty];
+    let data = if rhs is rv? do {
+        let vin2 = [lhs, rv];
+        graph
+            .try_encode_packet(
+                vin2.as_slice(),
+                Slice<StateChainId>.empty(),
+                out_tys.as_slice(),
+                Slice<StateChainId>.empty(),
+                aux.as_slice(),
+            )!
+    } else {
+        let vin1 = [lhs];
+        graph
+            .try_encode_packet(
+                vin1.as_slice(),
+                Slice<StateChainId>.empty(),
+                out_tys.as_slice(),
+                Slice<StateChainId>.empty(),
+                aux.as_slice(),
+            )!
+    }
+    let nid =
+        graph
+            .try_append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: region,
+                    result_ty: ty,
+                    data: data,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            )!;
+    pre_nodes.try_push(nid.raw_u32())!;
+    FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)
+}
+
 fn try_rewrite_binary_packet(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     nid: FlowNodeId,
@@ -287,6 +391,7 @@ fn try_rewrite_binary_packet(
     new_lhs: FlowValId,
     new_rhs: FlowValId,
     new_aux0: u32,
+    force_wrapping_no_trap: bool,
 ) -> ![AllocErr, EGraphErr] void
 where
     A: Type,
@@ -325,8 +430,15 @@ where
             or new_aux0 == 6u32
             or new_aux0 == 7u32
             or new_aux0 == 8u32
-            or (new_aux0 >= 13u32 and new_aux0 <= 26u32);
-    if is_never_trapping_aux and aux_off + 1usize < words.len() {
+            or (new_aux0 >= 13u32 and new_aux0 <= 30u32);
+    let clear_trap =
+        is_never_trapping_aux
+            or (force_wrapping_no_trap
+                and new_aux0 != 9u32
+                and new_aux0 != 10u32
+                and new_aux0 != 11u32
+                and new_aux0 != 12u32);
+    if clear_trap and aux_off + 1usize < words.len() {
         if words.get(aux_off + 1usize).unwrap() == OverflowMode.checked_trap.code() {
             words.set(aux_off + 1usize, OverflowMode.wrapping.code());
         }
@@ -335,7 +447,7 @@ where
     let es = graph.try_push_extra_words(words.as_slice())!;
     var next_hot = hot;
     next_hot.data = pack_extra_u64(es.start, es.len);
-    if is_never_trapping_aux {
+    if clear_trap {
         next_hot.flags.no_trap = true;
     }
     graph.try_update_hot_row(nid, next_hot)! {
@@ -501,11 +613,12 @@ struct AeCandidate {
 
 derive Clone, Copy, Eq, Debug for AeCandidate;
 
--- 只读可解析性预检：返回 (resolvable, existing_flow_val_if_not_needing_const_materialization)
+-- 只读递归可解析性预检：支持复合重写树（如小常量乘 (x<<k)+/-x、魔数除余）的零孤儿预检
 fn peek_ae_child_resolution(
     ae: *AeGraph<.A = A, .allocator = alloc>,
     child: AeNodeId,
     ae_to_live_val: Slice<Tuple<u32, u32>>,
+    depth: usize,
 ) -> Tuple<bool, ?FlowValId>
 where
     A: Type,
@@ -523,38 +636,119 @@ where
     if row.op.code() == FlowOpKind.const_int.code() {
         return (true, null);
     }
+    return (false, null) while depth >= MAX_MATERIALIZE_DEPTH;
+    if row.op.code() == FlowOpKind.int_binary.code() {
+        if ae_subop_to_flow_aux(row.sub_op) is sub_aux0? do {
+            if is_safe_pure_materialize_aux(sub_aux0) {
+                if row.lhs is bl? do {
+                    let (l_ok, _) = peek_ae_child_resolution(ae, bl, ae_to_live_val, depth + 1usize);
+                    return (false, null) while not l_ok;
+                    if row.rhs is br? do {
+                        let (r_ok, _) = peek_ae_child_resolution(ae, br, ae_to_live_val, depth + 1usize);
+                        return (r_ok, null);
+                    }
+                    return (true, null);
+                }
+            }
+        }
+    }
     (false, null)
 }
 
+-- 递归 DAG 记忆化实体化 AeGraph 复合子树（共享子表达式仅实体化一次）
 fn try_resolve_ae_child_to_flow_val(
     ae: *AeGraph<.A = A, .allocator = alloc>,
     child: AeNodeId,
     ae_to_live_val: Slice<Tuple<u32, u32>>,
+    mat_memo: *Vec<Tuple<u32, u32>, .A = A, .allocator = alloc>,
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     region: FlowRegionId,
     pre_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+    depth: usize,
 ) -> ![AllocErr, EGraphErr] ?FlowValId
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(graph, pre_nodes, ae, A.as(Allocator).alloc_state_view(alloc))
+        modify(graph, pre_nodes, mat_memo, ae, A.as(Allocator).alloc_state_view(alloc))
             and read(ae_to_live_val, .heap)
             and write(.heap)
-            and kill(graph.hot_view(), graph.cold_view(), graph.env_view(), pre_nodes.buffer(), .heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.extra_view(),
+                graph.env_view(),
+                pre_nodes.buffer(),
+                mat_memo.buffer(),
+                .heap,
+            )
             and system(),
 {
     let rep = ae.best_of(child).unwrap_or(child);
     if lookup_u32_pair(ae_to_live_val, rep.raw_u32()) is live_raw? do {
         return FlowValId.new(live_raw);
     }
+    if lookup_u32_pair(mat_memo.as_slice(), rep.raw_u32()) is memo_raw? do {
+        return FlowValId.new(memo_raw);
+    }
     let row? = ae.row(rep) else { return null; }
     if row.op.code() == FlowOpKind.stack_slot.code() {
         return FlowValId.new(row.data.as(u32));
     }
     if row.op.code() == FlowOpKind.const_int.code() {
-        return try_materialize_const_node(graph, region, row.ty, row.data, pre_nodes)!;
+        let cv = try_materialize_const_node(graph, region, row.ty, row.data, pre_nodes)!;
+        mat_memo.try_push((rep.raw_u32(), cv.raw_u32()))!;
+        return cv;
+    }
+    return null while depth >= MAX_MATERIALIZE_DEPTH;
+    if row.op.code() == FlowOpKind.int_binary.code() {
+        if ae_subop_to_flow_aux(row.sub_op) is sub_aux0? do {
+            if is_safe_pure_materialize_aux(sub_aux0) {
+                if row.lhs is bl? do {
+                    let nl_opt =
+                        try_resolve_ae_child_to_flow_val(
+                            ae,
+                            bl,
+                            ae_to_live_val,
+                            mat_memo,
+                            graph,
+                            region,
+                            pre_nodes,
+                            depth + 1usize,
+                        )!;
+                    let nl? = nl_opt else { return null; }
+                    var nr_opt: ?FlowValId = null;
+                    if row.rhs is br? do {
+                        let nr_res =
+                            try_resolve_ae_child_to_flow_val(
+                                ae,
+                                br,
+                                ae_to_live_val,
+                                mat_memo,
+                                graph,
+                                region,
+                                pre_nodes,
+                                depth + 1usize,
+                            )!;
+                        let nr? = nr_res else { return null; }
+                        nr_opt = nr;
+                    }
+                    let fv =
+                        try_materialize_binary_node(
+                            graph,
+                            region,
+                            row.ty,
+                            sub_aux0,
+                            nl,
+                            nr_opt,
+                            pre_nodes,
+                        )!;
+                    mat_memo.try_push((rep.raw_u32(), fv.raw_u32()))!;
+                    return fv;
+                }
+            }
+        }
     }
     null
 }
@@ -599,6 +793,7 @@ where
         ae.try_push_scope()!;
         var val_to_ae = Vec<Tuple<u32, AeNodeId>, .A = A, .allocator = alloc>.new();
         var ae_to_live_val = Vec<Tuple<u32, u32>, .A = A, .allocator = alloc>.new();
+        var region_seed_live = Vec<Tuple<u32, AeNodeId>, .A = A, .allocator = alloc>.new();
         var val_to_const = Vec<Tuple<u32, u64>, .A = A, .allocator = alloc>.new();
         var cands = Vec<AeCandidate, .A = A, .allocator = alloc>.new();
 
@@ -638,7 +833,7 @@ where
             if hot.op.code() == FlowOpKind.const_int.code() and not hot.flags.is_packet {
                 let ae_c = ae.try_add_const(hot.result_ty, hot.data)!;
                 val_to_ae.try_push((out_val.raw_u32(), ae_c))!;
-                ae_to_live_val.try_push((ae_c.raw_u32(), out_val.raw_u32()))!;
+                region_seed_live.try_push((raw_nid, ae_c))!;
                 val_to_const.try_push((out_val.raw_u32(), hot.data))!;
                 stats.nodes_ingested += 1u32;
                 continue;
@@ -666,7 +861,7 @@ where
                         }
                         let not_ae = ae.try_add_unary(.int_unary, .bit_not, hot.result_ty, src_ae)!;
                         val_to_ae.try_push((out_val.raw_u32(), not_ae))!;
-                        ae_to_live_val.try_push((not_ae.raw_u32(), out_val.raw_u32()))!;
+                        region_seed_live.try_push((raw_nid, not_ae))!;
                         if ae.const_val_of(not_ae) is cv? do {
                             val_to_const.try_push((out_val.raw_u32(), cv))!;
                         }
@@ -734,10 +929,11 @@ where
             }
         }
 
-        -- 2. 按区域顺序原地回写最优代表（先只读预检可解析性与变化性，零孤儿节点！）
+        -- 2. 按区域顺序原地回写最优代表（先只读预检可解析性与变化性，且本区域 const/not 仅在发射后才惰性进入 live 表，严防 use-before-def！）
         var rebuilt_nodes = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n_len)!;
         var region_list_changed = false;
         var cand_cursor: usize = 0usize;
+        var seed_cursor: usize = 0usize;
 
         for idx in 0usize..n_len {
             let raw_nid = graph.extra_word(n_start + idx).ok_or(EGraphErr.InvalidNodeId)!;
@@ -751,6 +947,15 @@ where
             }
             let cand? = matched_cand else {
                 rebuilt_nodes.try_push(raw_nid)!;
+                if seed_cursor < region_seed_live.len() {
+                    let (seed_nid, seed_ae) = region_seed_live[seed_cursor].*;
+                    if seed_nid == raw_nid {
+                        seed_cursor += 1usize;
+                        let best_seed = ae.best_of(seed_ae).unwrap_or(seed_ae);
+                        let seed_out = FlowValId.out_at(raw_nid).ok_or(AllocErr.InvalidLayout)!;
+                        ae_to_live_val.try_push((best_seed.raw_u32(), seed_out.raw_u32()))!;
+                    }
+                }
                 continue;
             }
 
@@ -820,16 +1025,21 @@ where
                 }
             }
 
-            -- Case C: 更优二元/一元位操回写（先只读预检，确保零孤儿常量节点！）
+            -- Case C: 更优二元/一元/复合位操与魔数除余回写（先只读预检 + DAG 记忆化实体化，零孤儿节点！）
             if best_row.op.code() == FlowOpKind.int_binary.code() {
                 if ae_subop_to_flow_aux(best_row.sub_op) is new_aux0? do {
                     if best_row.lhs is bl? do {
                         let (l_ok, l_peek) =
-                            peek_ae_child_resolution(ae.ref, bl, ae_to_live_val.as_slice());
+                            peek_ae_child_resolution(ae.ref, bl, ae_to_live_val.as_slice(), 0usize);
                         if l_ok {
+                            let orig_div_rem =
+                                cand.orig_aux0 == 9u32
+                                    or cand.orig_aux0 == 10u32
+                                    or cand.orig_aux0 == 11u32
+                                    or cand.orig_aux0 == 12u32;
                             if best_row.rhs is br? do {
                                 let (r_ok, r_peek) =
-                                    peek_ae_child_resolution(ae.ref, br, ae_to_live_val.as_slice());
+                                    peek_ae_child_resolution(ae.ref, br, ae_to_live_val.as_slice(), 0usize);
                                 let l_same = if l_peek is lv? do {
                                     lv.raw_u32() == cand.orig_lhs.raw_u32()
                                 } else {
@@ -843,14 +1053,17 @@ where
                                 let will_change = new_aux0 != cand.orig_aux0 or not l_same or not r_same;
                                 if r_ok and will_change {
                                     var pre_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+                                    var mat_memo = Vec<Tuple<u32, u32>, .A = A, .allocator = alloc>.new();
                                     let nl =
                                         try_resolve_ae_child_to_flow_val(
                                             ae.ref,
                                             bl,
                                             ae_to_live_val.as_slice(),
+                                            mat_memo.ref,
                                             graph,
                                             rid,
                                             pre_nodes.ref,
+                                            0usize,
                                         )!
                                             .unwrap();
                                     let nr =
@@ -858,29 +1071,42 @@ where
                                             ae.ref,
                                             br,
                                             ae_to_live_val.as_slice(),
+                                            mat_memo.ref,
                                             graph,
                                             rid,
                                             pre_nodes.ref,
+                                            0usize,
                                         )!
                                             .unwrap();
                                     for pi in 0usize..pre_nodes.len() {
                                         rebuilt_nodes.try_push(pre_nodes[pi].*)!;
                                         region_list_changed = true;
                                     }
-                                    try_rewrite_binary_packet(graph, cand.nid, hot, nl, nr, new_aux0)!;
+                                    try_rewrite_binary_packet(
+                                        graph,
+                                        cand.nid,
+                                        hot,
+                                        nl,
+                                        nr,
+                                        new_aux0,
+                                        orig_div_rem,
+                                    )!;
                                     stats.nodes_rewritten += 1u32;
                                 }
                             } else {
                                 -- 真 1 输入一元重写（如 BMI1 bit_blsr）
                                 var pre_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+                                var mat_memo = Vec<Tuple<u32, u32>, .A = A, .allocator = alloc>.new();
                                 let nl =
                                     try_resolve_ae_child_to_flow_val(
                                         ae.ref,
                                         bl,
                                         ae_to_live_val.as_slice(),
+                                        mat_memo.ref,
                                         graph,
                                         rid,
                                         pre_nodes.ref,
+                                        0usize,
                                     )!
                                         .unwrap();
                                 for pi in 0usize..pre_nodes.len() {
@@ -1005,6 +1231,7 @@ fn peek_eclass_child_resolution(
     chosen_nodes: Slice<?ENodeId>,
     child_cls: EClassId,
     cls_to_live_val: Slice<Tuple<u32, u32>>,
+    depth: usize,
 ) -> Tuple<bool, ?FlowValId>
 where
     A: Type,
@@ -1023,32 +1250,70 @@ where
     if row.op.code() == FlowOpKind.const_int.code() {
         return (true, null);
     }
+    return (false, null) while depth >= MAX_MATERIALIZE_DEPTH;
+    if row.op.code() == FlowOpKind.int_binary.code() {
+        if ae_subop_to_flow_aux(row.sub_op) is sub_aux0? do {
+            if is_safe_pure_materialize_aux(sub_aux0) {
+                if row.lhs_class is lc? do {
+                    let (l_ok, _) =
+                        peek_eclass_child_resolution(eg, chosen_nodes, lc, cls_to_live_val, depth + 1usize);
+                    return (false, null) while not l_ok;
+                    if row.rhs_class is rc? do {
+                        let (r_ok, _) =
+                            peek_eclass_child_resolution(
+                                eg,
+                                chosen_nodes,
+                                rc,
+                                cls_to_live_val,
+                                depth + 1usize,
+                            );
+                        return (r_ok, null);
+                    }
+                    return (true, null);
+                }
+            }
+        }
+    }
     (false, null)
 }
 
+-- 递归 DAG 记忆化实体化 Statewalk DP 复合子树（魔数除余与小常量乘共享子式仅发射一次）
 fn try_resolve_eclass_child_to_flow_val(
     eg: *SlottedEGraph<.A = A, .allocator = alloc>,
     chosen_nodes: Slice<?ENodeId>,
     child_cls: EClassId,
     cls_to_live_val: Slice<Tuple<u32, u32>>,
+    mat_memo: *Vec<Tuple<u32, u32>, .A = A, .allocator = alloc>,
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     region: FlowRegionId,
     pre_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+    depth: usize,
 ) -> ![AllocErr, EGraphErr] ?FlowValId
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(graph, pre_nodes, eg, A.as(Allocator).alloc_state_view(alloc))
+        modify(graph, pre_nodes, mat_memo, eg, A.as(Allocator).alloc_state_view(alloc))
             and read(chosen_nodes, cls_to_live_val, .heap)
             and write(.heap)
-            and kill(graph.hot_view(), graph.cold_view(), graph.env_view(), pre_nodes.buffer(), .heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.extra_view(),
+                graph.env_view(),
+                pre_nodes.buffer(),
+                mat_memo.buffer(),
+                .heap,
+            )
             and system(),
 {
     let root_c = eg.find(child_cls);
     if lookup_u32_pair(cls_to_live_val, root_c.raw_u32()) is live_raw? do {
         return FlowValId.new(live_raw);
+    }
+    if lookup_u32_pair(mat_memo.as_slice(), root_c.raw_u32()) is memo_raw? do {
+        return FlowValId.new(memo_raw);
     }
     let enid? = chosen_nodes.get(root_c.index()).unwrap_or(null) else { return null; }
     let row? = eg.node_row(enid) else { return null; }
@@ -1056,7 +1321,60 @@ where
         return FlowValId.new(row.imm.as(u32));
     }
     if row.op.code() == FlowOpKind.const_int.code() {
-        return try_materialize_const_node(graph, region, row.ty, row.imm, pre_nodes)!;
+        let cv = try_materialize_const_node(graph, region, row.ty, row.imm, pre_nodes)!;
+        mat_memo.try_push((root_c.raw_u32(), cv.raw_u32()))!;
+        return cv;
+    }
+    return null while depth >= MAX_MATERIALIZE_DEPTH;
+    if row.op.code() == FlowOpKind.int_binary.code() {
+        if ae_subop_to_flow_aux(row.sub_op) is sub_aux0? do {
+            if is_safe_pure_materialize_aux(sub_aux0) {
+                if row.lhs_class is lc? do {
+                    let nl_opt =
+                        try_resolve_eclass_child_to_flow_val(
+                            eg,
+                            chosen_nodes,
+                            lc,
+                            cls_to_live_val,
+                            mat_memo,
+                            graph,
+                            region,
+                            pre_nodes,
+                            depth + 1usize,
+                        )!;
+                    let nl? = nl_opt else { return null; }
+                    var nr_opt: ?FlowValId = null;
+                    if row.rhs_class is rc? do {
+                        let nr_res =
+                            try_resolve_eclass_child_to_flow_val(
+                                eg,
+                                chosen_nodes,
+                                rc,
+                                cls_to_live_val,
+                                mat_memo,
+                                graph,
+                                region,
+                                pre_nodes,
+                                depth + 1usize,
+                            )!;
+                        let nr? = nr_res else { return null; }
+                        nr_opt = nr;
+                    }
+                    let fv =
+                        try_materialize_binary_node(
+                            graph,
+                            region,
+                            row.ty,
+                            sub_aux0,
+                            nl,
+                            nr_opt,
+                            pre_nodes,
+                        )!;
+                    mat_memo.try_push((root_c.raw_u32(), fv.raw_u32()))!;
+                    return fv;
+                }
+            }
+        }
     }
     null
 }
@@ -1102,6 +1420,7 @@ where
         var db = EgglogRelDb<.A = A, .allocator = alloc>.new();
         var val_to_app = Vec<Tuple<u32, AppliedId>, .A = A, .allocator = alloc>.new();
         var cls_to_live_val = Vec<Tuple<u32, u32>, .A = A, .allocator = alloc>.new();
+        var region_seed_live = Vec<Tuple<u32, EClassId>, .A = A, .allocator = alloc>.new();
         var val_to_const = Vec<Tuple<u32, u64>, .A = A, .allocator = alloc>.new();
         var cands = Vec<SwCandidate, .A = A, .allocator = alloc>.new();
 
@@ -1141,7 +1460,7 @@ where
             if hot.op.code() == FlowOpKind.const_int.code() and not hot.flags.is_packet {
                 let app_c = eg.try_add_const(hot.result_ty, hot.data)!;
                 val_to_app.try_push((out_val.raw_u32(), app_c))!;
-                cls_to_live_val.try_push((eg.find(app_c.class_id).raw_u32(), out_val.raw_u32()))!;
+                region_seed_live.try_push((raw_nid, app_c.class_id))!;
                 val_to_const.try_push((out_val.raw_u32(), hot.data))!;
                 stats.nodes_ingested += 1u32;
                 continue;
@@ -1201,7 +1520,7 @@ where
                                     Digest128.ZERO,
                                 )!;
                         val_to_app.try_push((out_val.raw_u32(), not_app))!;
-                        cls_to_live_val.try_push((eg.find(not_app.class_id).raw_u32(), out_val.raw_u32()))!;
+                        region_seed_live.try_push((raw_nid, not_app.class_id))!;
                         stats.nodes_ingested += 1u32;
                     }
                 }
@@ -1347,10 +1666,11 @@ where
             }
         }
 
-        -- 3. 按区域顺序原地回写 Statewalk DP 最优解（先只读预检，零孤儿节点！）
+        -- 3. 按区域顺序原地回写 Statewalk DP 最优解（先只读预检，且本区域 const/not 仅在发射后才惰性进入 live 表，严防 use-before-def！）
         var rebuilt_nodes = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n_len)!;
         var region_list_changed = false;
         var cand_cursor: usize = 0usize;
+        var seed_cursor: usize = 0usize;
 
         for idx in 0usize..n_len {
             let raw_nid = graph.extra_word(n_start + idx).ok_or(EGraphErr.InvalidNodeId)!;
@@ -1364,6 +1684,14 @@ where
             }
             let cand? = matched_cand else {
                 rebuilt_nodes.try_push(raw_nid)!;
+                if seed_cursor < region_seed_live.len() {
+                    let (seed_nid, seed_cls) = region_seed_live[seed_cursor].*;
+                    if seed_nid == raw_nid {
+                        seed_cursor += 1usize;
+                        let seed_out = FlowValId.out_at(raw_nid).ok_or(AllocErr.InvalidLayout)!;
+                        live_after_sat.try_push((eg.find(seed_cls).raw_u32(), seed_out.raw_u32()))!;
+                    }
+                }
                 continue;
             }
 
@@ -1439,7 +1767,7 @@ where
                 }
             }
 
-            -- Case C: Statewalk DP 选出的更低微架构代价二元/一元位操原地回写（零孤儿常量节点）
+            -- Case C: Statewalk DP 选出的更低微架构代价二元/一元/复合位操与魔数除余原地回写（DAG 记忆化，零孤儿节点）
             if best_row.op.code() == FlowOpKind.int_binary.code() {
                 if ae_subop_to_flow_aux(best_row.sub_op) is new_aux0? do {
                     if best_row.lhs_class is lc? do {
@@ -1449,8 +1777,14 @@ where
                                 plan.chosen_nodes.as_slice(),
                                 lc,
                                 live_after_sat.as_slice(),
+                                0usize,
                             );
                         if l_ok {
+                            let orig_div_rem =
+                                cand.orig_aux0 == 9u32
+                                    or cand.orig_aux0 == 10u32
+                                    or cand.orig_aux0 == 11u32
+                                    or cand.orig_aux0 == 12u32;
                             if best_row.rhs_class is rc? do {
                                 let (r_ok, r_peek) =
                                     peek_eclass_child_resolution(
@@ -1458,6 +1792,7 @@ where
                                         plan.chosen_nodes.as_slice(),
                                         rc,
                                         live_after_sat.as_slice(),
+                                        0usize,
                                     );
                                 let l_same = if l_peek is lv? do {
                                     lv.raw_u32() == cand.orig_lhs.raw_u32()
@@ -1472,15 +1807,18 @@ where
                                 let will_change = new_aux0 != cand.orig_aux0 or not l_same or not r_same;
                                 if r_ok and will_change {
                                     var pre_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+                                    var mat_memo = Vec<Tuple<u32, u32>, .A = A, .allocator = alloc>.new();
                                     let nl =
                                         try_resolve_eclass_child_to_flow_val(
                                             eg.ref,
                                             plan.chosen_nodes.as_slice(),
                                             lc,
                                             live_after_sat.as_slice(),
+                                            mat_memo.ref,
                                             graph,
                                             rid,
                                             pre_nodes.ref,
+                                            0usize,
                                         )!
                                             .unwrap();
                                     let nr =
@@ -1489,29 +1827,42 @@ where
                                             plan.chosen_nodes.as_slice(),
                                             rc,
                                             live_after_sat.as_slice(),
+                                            mat_memo.ref,
                                             graph,
                                             rid,
                                             pre_nodes.ref,
+                                            0usize,
                                         )!
                                             .unwrap();
                                     for pi in 0usize..pre_nodes.len() {
                                         rebuilt_nodes.try_push(pre_nodes[pi].*)!;
                                         region_list_changed = true;
                                     }
-                                    try_rewrite_binary_packet(graph, cand.nid, hot, nl, nr, new_aux0)!;
+                                    try_rewrite_binary_packet(
+                                        graph,
+                                        cand.nid,
+                                        hot,
+                                        nl,
+                                        nr,
+                                        new_aux0,
+                                        orig_div_rem,
+                                    )!;
                                     stats.nodes_rewritten += 1u32;
                                 }
                             } else {
                                 var pre_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+                                var mat_memo = Vec<Tuple<u32, u32>, .A = A, .allocator = alloc>.new();
                                 let nl =
                                     try_resolve_eclass_child_to_flow_val(
                                         eg.ref,
                                         plan.chosen_nodes.as_slice(),
                                         lc,
                                         live_after_sat.as_slice(),
+                                        mat_memo.ref,
                                         graph,
                                         rid,
                                         pre_nodes.ref,
+                                        0usize,
                                     )!
                                         .unwrap();
                                 for pi in 0usize..pre_nodes.len() {

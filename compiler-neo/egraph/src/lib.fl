@@ -15,6 +15,7 @@ pub use aegraph.{
     REMAT_COST_THRESHOLD,
     bit_width_of_ty,
     cont_low_mask_len,
+    is_signed_int_ty,
     pow2_shift_u64,
     small_const_mul_decomp,
     type_all_ones_mask,
@@ -50,14 +51,24 @@ pub use flow_bridge.{
 }
 pub use ids.{AeNodeId, EClassId, ENodeId, SlotId}
 pub use magic_div.{
+    MagicI32,
+    MagicI64,
     MagicU32,
     MagicU64,
+    compute_magic_i32,
+    compute_magic_i64,
     compute_magic_u32,
     compute_magic_u64,
+    eval_magic_i32,
+    eval_magic_i64,
     eval_magic_u32,
     eval_magic_u64,
+    mulhi_i32,
+    mulhi_i64,
     mulhi_u32,
     mulhi_u64,
+    verify_magic_i32_edges,
+    verify_magic_i64_edges,
     verify_magic_u32_edges,
     verify_magic_u64_edges,
 }

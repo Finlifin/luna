@@ -61,6 +61,9 @@ pub enum AeSubOp {
     bit_pdep,
     bit_not,
     int_mulhi_u,
+    int_mulhi_s,
+    int_mulhi_u32,
+    int_mulhi_s32,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for AeSubOp;
@@ -103,6 +106,14 @@ pub pure fn bit_width_of_ty(ty: TypeId) -> ?u32 {
         raw == TermId.ty_u64.raw_u32() or raw == TermId.ty_i64.raw_u32() => 64u32,
         else => null,
     }
+}
+
+pub pure fn is_signed_int_ty(ty: TypeId) -> bool {
+    let raw = ty.term().raw_u32();
+    raw == TermId.ty_i8.raw_u32()
+        or raw == TermId.ty_i16.raw_u32()
+        or raw == TermId.ty_i32.raw_u32()
+        or raw == TermId.ty_i64.raw_u32()
 }
 
 pub pure fn type_all_ones_mask(ty: TypeId) -> ?u64 {
@@ -152,6 +163,9 @@ impl AeSubOp {
             .bit_pdep => 30u16,
             .bit_not => 31u16,
             .int_mulhi_u => 32u16,
+            .int_mulhi_s => 33u16,
+            .int_mulhi_u32 => 34u16,
+            .int_mulhi_s32 => 35u16,
         }
     }
 
@@ -183,7 +197,7 @@ impl AeSubOp {
             or .bit_pdep
             or .simd_byte_lut
             or .simd_prefix_xor => 2u16,
-            .int_mulhi_u => 3u16,
+            .int_mulhi_u or .int_mulhi_s or .int_mulhi_u32 or .int_mulhi_s32 => 3u16,
             .int_mul => 4u16,
             .int_sdiv or .int_udiv or .int_srem or .int_urem => 12u16,
         }
