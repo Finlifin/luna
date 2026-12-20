@@ -553,27 +553,44 @@ fn check(
     owner: HirNodeId,
     args: Slice<TypeRef>,
     .frames: u32 = 0u32,
+    .receiver: ?TypeRef = null,
+    .parent_inputs: Slice<TypeRef> = Slice<TypeRef>.empty(),
 ) -> !ElabErr void
 where
     quote fc: *Fcu,
     outcomes
         modify(pt, u, b, fc)
-            and read(args, .heap, .external)
+            and read(args, parent_inputs, .heap, .external)
             and write(.heap, .external)
             and kill(.heap, .external)
             and system(),
 {
     let phase: StagePhase = if b.owner.modifiers.is_comptime.* { .comptime_phase } else { .runtime_phase }
-    var req = Requirements<
-        fc> { pt: pt, u: u, binder: b, inputs: args, phase: phase, caller_frames: frames }
+    var req = Requirements<fc> {
+        pt: pt,
+        u: u,
+        binder: b,
+        inputs: args,
+        receiver: receiver,
+        parent_inputs: parent_inputs,
+        phase: phase,
+        caller_frames: frames,
+    }
     req.check(owner)
 }
 
-fn application(caller: *Binder, callee: *Binder, owner: HirNodeId, args: Slice<TypeRef>) -> !ElabErr void
+fn application(
+    caller: *Binder,
+    callee: *Binder,
+    owner: HirNodeId,
+    args: Slice<TypeRef>,
+    .receiver: ?TypeRef = null,
+    .parent_inputs: Slice<TypeRef> = Slice<TypeRef>.empty(),
+) -> !ElabErr void
 where
     outcomes
         modify(caller, callee)
-            and read(args, .heap, .external)
+            and read(args, parent_inputs, .heap, .external)
             and write(.heap, .external)
             and kill(.heap, .external)
             and system(),
@@ -582,11 +599,29 @@ where
     let fc = caller.fc.*;
     var pt = PerThread<fc>.new(0u8);
     if caller.evidence.* is live? do {
-        return check(pt.ref, live, callee, owner, args, .frames = caller.frames.*);
+        return check(
+            pt.ref,
+            live,
+            callee,
+            owner,
+            args,
+            .frames = caller.frames.*,
+            .receiver = receiver,
+            .parent_inputs = parent_inputs,
+        );
     }
     var unit = UnitElab.new(caller.decl.*);
     infra_contracts.bind<fc>(unit.ref, caller.input.*, caller.decl.*, .frames = caller.frames.*)!;
-    check(pt.ref, unit.ref, callee, owner, args, .frames = caller.frames.*)
+    check(
+        pt.ref,
+        unit.ref,
+        callee,
+        owner,
+        args,
+        .frames = caller.frames.*,
+        .receiver = receiver,
+        .parent_inputs = parent_inputs,
+    )
 }
 
 fn dynamic(

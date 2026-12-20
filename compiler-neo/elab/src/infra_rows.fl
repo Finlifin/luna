@@ -175,6 +175,7 @@ impl:rows Binder {
         var args = Vec<TermId>.new();
         var types = Vec<TermId>.new();
         var decl = input.resolved(head);
+        var receiver_type: ?TermId = null;
         let call = hir.node(id).unwrap();
 
         if callee.element is .expr(e) do {
@@ -259,17 +260,18 @@ impl:rows Binder {
                 }
 
                 if not is_view and recv_tag != .resolved_module {
-                    let receiver_type = self.resolve(base)!;
+                    let resolved_receiver = self.resolve(base)!;
                     decl =
                         infra_inherent
                             .lookup(
                                 self,
-                                receiver_type,
+                                resolved_receiver,
                                 name,
                                 false,
                                 .symbol = hir.node(base).unwrap().name,
                             )!;
-                    types.push(receiver_type);
+                    receiver_type = resolved_receiver;
+                    types.push(resolved_receiver);
                 }
             }
         }
@@ -304,8 +306,9 @@ impl:rows Binder {
             return error ElabErr.InvalidCall while not row.modifiers.is_comptime;
         }
 
-        var substitutions = Vec<TypeRef>.new();
+        var method_subst = Vec<TypeRef>.new();
         var invoke = not is_view and not deferred and not row.modifiers.is_pure;
+        var bound = false;
         if applied or invoke {
             var positional = Vec<TermId>.new();
             var names = Vec<SymId>.new();
@@ -325,11 +328,12 @@ impl:rows Binder {
                     names.as_slice(),
                     named.as_slice(),
                     values.ref,
-                    substitutions.ref,
+                    method_subst.ref,
                 )!;
             for i in 0usize..values.len() {
                 types.push(values.get(i).unwrap().core);
             }
+            bound = true;
         }
 
         if
@@ -342,6 +346,23 @@ impl:rows Binder {
             invoke =
                 luna_pool.all_closed(fc.pool, types.as_slice())
                     and luna_pool.all_closed(fc.pool, args.as_slice());
+            if invoke and not bound {
+                var values = Vec<TypeRef>.new();
+                self
+                    .bind_arguments(
+                        binder.ref,
+                        row.node,
+                        false,
+                        Slice<TermId>.empty(),
+                        Slice<SymId>.empty(),
+                        Slice<TermId>.empty(),
+                        values.ref,
+                        method_subst.ref,
+                    )!;
+                for i in 0usize..values.len() {
+                    types.push(values.get(i).unwrap().core);
+                }
+            }
         }
 
         let scope = binder.input.hir;
@@ -364,7 +385,7 @@ impl:rows Binder {
                     or (sort == 2u32 and actual != .runtime_val);
                 if invoke {
                     return error ElabErr.InvalidType while actual == .runtime_val;
-                    substitutions.push(TypeRef.pure_core(arg));
+                    method_subst.push(TypeRef.pure_core(arg));
                 }
             }
 
@@ -372,17 +393,66 @@ impl:rows Binder {
         }
         return error ElabErr.InvalidCall while args.len() != count;
 
+        var parent_inputs = Vec<TypeRef>.new();
+        var impl_parent: ?DeclId = null;
+        var impl_subject: ?TypeRef = null;
+        if invoke {
+            if receiver_type is recv? do {
+                if binder.parent() is parent? do {
+                    if binder.input.owner(parent) is outer? do {
+                        if outer.item_tag == .impl_def {
+                            let subject = TypeRef.pure_core(recv);
+                            var impl_binder = binder.nested(parent)!;
+                            parent_inputs = infra_inherent.receiver_inputs(impl_binder.ref, subject)!;
+                            impl_parent = parent;
+                            impl_subject = subject;
+                        }
+                    }
+                }
+            }
+        }
+
         let expression? = binder.expression(row.node, 0usize) else { return error ElabErr.InvalidType; }
         let raw_domain = binder.result_type(expression)!;
-        let domain = if substitutions.is_empty() {
+        let domain = if impl_parent is parent? do {
+            let subject = impl_subject.unwrap();
+            let level = binder.has_method_frame().select(1u32, 0u32);
+            let outer =
+                fc
+                    .pool
+                    .try_instantiate(
+                        TypeRef.pure_core(raw_domain),
+                        parent_inputs.as_slice(),
+                        .receiver = (parent, subject),
+                        .under = level,
+                    )
+                    .unwrap();
+            if level == 0u32 or method_subst.is_empty() {
+                outer.core
+            } else {
+                fc.pool.try_instantiate(outer, method_subst.as_slice()).unwrap().core
+            }
+        } else if method_subst.is_empty() {
             raw_domain
         } else {
-            fc.pool.subst_term(raw_domain, substitutions.as_slice()).core
+            fc.pool.subst_term(raw_domain, method_subst.as_slice()).core
         }
 
         return error ElabErr.InvalidType while is_view and domain != TermId.ty_memory_view;
         if invoke {
-            requirements.application(self, binder.ref, row.node, substitutions.as_slice())!;
+            requirements
+                .application(
+                    self,
+                    binder.ref,
+                    row.node,
+                    method_subst.as_slice(),
+                    .receiver = impl_subject,
+                    .parent_inputs = parent_inputs.as_slice(),
+                )!;
+
+            var call_subst = Vec<TypeRef>.new();
+            call_subst.extend_from_slice(parent_inputs.as_slice());
+            call_subst.extend_from_slice(method_subst.as_slice());
 
             let calls = self.invocations.*.ok_or(ElabErr.InvalidCall)!;
             let site = infra_invocations.Site {
@@ -392,7 +462,7 @@ impl:rows Binder {
                 domain: domain,
             }
 
-            return calls.demand(site, substitutions.as_slice(), args.as_slice());
+            return calls.demand(site, call_subst.as_slice(), args.as_slice());
         }
         var words = Vec<u32>.new();
         words.push(d.raw_u32());

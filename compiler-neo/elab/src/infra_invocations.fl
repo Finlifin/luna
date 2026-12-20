@@ -9,7 +9,7 @@ use luna_base.{DeclId, emit_diag}
 use luna_comptime.VmBudget;
 use luna_fcu.{Fcu, Observation, PerThread}
 use luna_hir.HirNodeId;
-use luna_pool.{TermId, TypeRef}
+use luna_pool.{FrozenConstant, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
 
@@ -72,6 +72,38 @@ impl Invocations {
         let owner = input.owner(d).ok_or(ElabErr.InvalidDeclaration)!;
         return error ElabErr.InvalidCall while owner.body.is_none();
         pt.observe(Observation.new(.src_body_hash, d.raw_u32().as(u64), owner.body_hash));
+
+        if owner.item_tag == .const_def {
+            var cached_in_fcu = false;
+            let term = if
+                fc.const_value(d)! {
+                    _ => return error ElabErr.InvalidDeclaration,
+                } is cached? do
+            {
+                cached_in_fcu = true;
+                cached.term()
+            } else {
+                let evaluated = infra_eval.elaborate_const_val(pt, input, d, .fuel = self.remaining.*)#! {
+                    err => {
+                        self.diagnosed.* = err == ElabErr.ComptimeFailed;
+                        return error err;
+                    },
+                }
+                if FrozenConstant.from_term(fc.pool, evaluated) is frozen? do {
+                    cached_in_fcu = fc.decls.set_const_value(d, frozen);
+                }
+                evaluated
+            }
+            return error ElabErr.InvalidType while site.domain == TermId.ty_type
+                and fc.pool.sort(term) != .ty;
+            self.remaining.* = self.remaining.*.saturating_sub(1u64);
+            if not cached_in_fcu {
+                self.done.push(Answer { site: site, value: term });
+            }
+            self.pending.* = null;
+            self.cursor.* = 0usize;
+            return;
+        }
 
         var unit = UnitElab.new(d);
         unit.ref.subst.extend_from_slice(self.substitutions.as_slice());

@@ -6,7 +6,7 @@
 use effects as effect_ops;
 use luna_base.{DeclId, FnModifiers, SymId}
 use luna_hir.{HirNode, HirNodeId}
-use luna_pool.{RawTermTag, TermId}
+use luna_pool.{RawTermTag, TermId, TypeRef}
 use sigs.{Binder, lookup, primitive, reference}
 use std.prelude.*;
 use unit_elab.ElabErr;
@@ -645,6 +645,23 @@ impl:types Binder {
                             var target = self.nested(id)!;
                             return target.address(target.child(value, 0usize)!)!;
                         }
+                    }
+
+                    if self.invocations.* is calls? do {
+                        return error ElabErr.BudgetExhausted while id == self.decl.*;
+                        var target = self.nested(id)!;
+                        let domain = if target.expression(owner.node, 0usize) is ann? do {
+                            target.resolve(ann)!
+                        } else {
+                            TermId.ty_any
+                        }
+                        let site = infra_invocations.Site {
+                            caller: self.decl.*,
+                            expression: owner.node,
+                            callee: id,
+                            domain: domain,
+                        }
+                        return calls.demand(site, Slice<TypeRef>.empty(), Slice<TermId>.empty());
                     }
                 }
             }

@@ -537,10 +537,10 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- arguments determine the substitution. Reduce the application when
     -- all its inputs are available, then compare the resulting type.
     fn invoke_type(*self, t: TermId) -> !ElabErr TermId {
-        -- A nested observation can already see frozen arguments from
-        -- an outer expansion. Keep the signature and its local alias
-        -- symbolic together until the branch is actually selected.
-        return t while self.observing_inline.* and self.observed_types.contains(t);
+        -- Inline observation and deferred open inline control can see frozen
+        -- arguments from an outer expansion. Keep the signature and its local
+        -- alias symbolic together until the branch or loop is specialized.
+        return t while self.checking_inline.* and self.observed_types.contains(t);
         let pool = fc.pool;
         let d = DeclId.new(pool.extra_word(t, 0usize).unwrap()).ok_or(ElabErr.InvalidDeclaration)!;
         let n = pool.extra_word(t, 2usize).unwrap().as(usize);
@@ -560,7 +560,6 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let actual =
                 TermId.from_raw(pool.extra_word(t, 4usize + i).unwrap()).ok_or(ElabErr.InvalidCall)!;
             terms.push(actual);
-            invocation.substitutions.push(ty(actual));
 
             if i >= n {
                 invocation.args.push(actual);
@@ -584,7 +583,44 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         source.type_calls = frame.ref;
         var b = sigs.Binder.open(fc, source.for_decl(d).unwrap(), d)!;
         b.evidence = u;
-        requirements.check(self.pt.*, u, b.ref, target.node, invocation.substitutions.as_slice())!;
+        var parent_inputs = Vec<TypeRef>.new();
+        var receiver: ?TypeRef = null;
+        var method_inputs = Vec<TypeRef>.new();
+        if n > 0usize {
+            if b.parent() is parent? do {
+                if b.input.owner(parent) is outer? do {
+                    if outer.item_tag == .impl_def {
+                        let subject = ty(terms.get(0usize).unwrap());
+                        var impl_binder = b.nested(parent)!;
+                        parent_inputs = infra_inherent.receiver_inputs(impl_binder.ref, subject)!;
+                        receiver = subject;
+                        invocation.substitutions.extend_from_slice(parent_inputs.as_slice());
+                        for i in 1usize..n + count {
+                            let actual = ty(terms.get(i).unwrap());
+                            method_inputs.push(actual);
+                            invocation.substitutions.push(actual);
+                        }
+                    }
+                }
+            }
+        }
+        if receiver.is_none() {
+            for i in 0usize..n + count {
+                let actual = ty(terms.get(i).unwrap());
+                method_inputs.push(actual);
+                invocation.substitutions.push(actual);
+            }
+        }
+        requirements
+            .check(
+                self.pt.*,
+                u,
+                b.ref,
+                target.node,
+                method_inputs.as_slice(),
+                .receiver = receiver,
+                .parent_inputs = parent_inputs.as_slice(),
+            )!;
         invocation.remaining = u.budgets.steps.*;
         invocation.pending = infra_invocations.Site {
             caller: self.source_owner(),

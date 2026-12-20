@@ -56,7 +56,8 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     -- Do not enter receiver search here. An implementation on the
     -- pointee cannot authorize observing a different level of storage.
     fn adapt_memory_view(*self, n: HirNode, value: ExprId, t: TypeRef) -> !ElabErr ExprId {
-        let pointer = fc.pool.tag_of(t.core) == RawTermTag.pointer;
+        let carrier = self.value_operand(t).ok_or(ElabErr.InvalidType)!;
+        let pointer = fc.pool.tag_of(carrier.core) == RawTermTag.pointer;
         if pointer and self.input.builtin_root.*.is_none() {
             return self.pointer_cell(n, value);
         }
@@ -65,7 +66,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let name = fc.strings.lookup("as_cell").ok_or(ElabErr.InvalidDeclaration)!;
         let body = self.unit.*.body;
         let mark = body.checkpoint();
-        let invoke = self.commit_method(n, t, name, value, iface, Slice<TypeRef>.empty())! {
+        let invoke = self.commit_method(n, carrier, name, value, iface, Slice<TypeRef>.empty())! {
             .InvalidCall => return error ElabErr.TypeMismatch,
             err => return error err,
         }
@@ -81,7 +82,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
         let receiver = self.component(signature, self.signature_term(sig, 2usize)!);
         let out = self.component(signature, self.signature_term(sig, 0usize)!);
-        return error ElabErr.TypeMismatch while receiver != t or out != ty(TermId.ty_memory_view);
+        return error ElabErr.TypeMismatch while receiver != carrier or out != ty(TermId.ty_memory_view);
 
         if pointer and direct_referent(self.input.*, iface, member) {
             body.rollback(mark);
@@ -123,7 +124,7 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             return item while fc.pool.extra_slice(item.core).len != 3u32
                 or fc.pool.extra_word(item.core, 1usize) != TermId.ty_reachability.raw_u32();
             let base = TermId.from_raw(fc.pool.extra_word(item.core, 0usize)?)?;
-            item = TypeRef.with_env(base, item.env);
+            item = self.component(item, base);
         }
         null
     }
@@ -619,4 +620,30 @@ test scalar_casts_require_evidence_for_every_admissible_endpoint {
     std.panic.assert(expr_tests.program(bad, code.ref).is_err());
     let bad_output = "fn cast(x:u8) -> T where T, requires T == u32 or T == bool { x.as(T) }";
     std.panic.assert(expr_tests.program(bad_output, code.ref).is_err());
+}
+
+test reach_qualified_pointer_adapts_as_cell_memory_view {
+    var code = 0u16;
+    let ok =
+        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
+        "struct Boxed { a: u32, } "
+        "spec fn field_ptr(p: *Boxed) -> &p *u32 { p.a } "
+        "spec fn read_field(p: *Boxed) -> MemoryView { field_ptr(p) }";
+    let body = expr_tests.program(ok, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("reach-qualified AsCell {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.mem_ref_cell_view));
+
+    let bad =
+        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
+        "struct Boxed { a: u32, } "
+        "spec fn copy_field(p: *Boxed) -> &p u32 { p.a.* } "
+        "spec fn bad_view(p: *Boxed) -> MemoryView { copy_field(p) }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad, code.ref, .builtin_protocols = true) matches error ElabErr.TypeMismatch,
+        );
 }

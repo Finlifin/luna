@@ -1176,7 +1176,13 @@ fn expand_body(
         }
         break while scalar and (tag matches .deref or .call or .if_expr or .block_expr);
         if kind == TermId.ty_memory_effect {
-            return original while not (tag matches .call or .binary or .resolved_param or .match_expr);
+            return original while not (tag
+                matches .call
+                or .binary
+                or .resolved_param
+                or .match_expr
+                or .inline_control
+                or .block_expr);
             break;
         }
         return original while not ((tag == .take_view and row.children.len == 2u32)
@@ -1185,6 +1191,8 @@ fn expand_body(
         break;
     }
     return error ElabErr.BudgetExhausted while state.spec_depth.* >= 64u32;
+    let checkpoint = state.unit.*.body.checkpoint();
+    let before = state.unit.*.body.body.expr_count();
     let previous = state.input.*;
     let bound = state.spec_call.*;
     let site = state.site.*;
@@ -1206,6 +1214,17 @@ fn expand_body(
     state.unit.*.slots.truncate(slots);
     state.input.* = previous;
     state.site.* = site;
+    if kind == TermId.ty_memory_effect {
+        if result is _! do {
+            let ops = state.unit.*.body.body.ops_slice();
+            for i in before..ops.len() {
+                if ops[i].* == RawOp.inline_control {
+                    state.unit.*.body.rollback(checkpoint);
+                    return original;
+                }
+            }
+        }
+    }
     result
 }
 
@@ -1364,7 +1383,7 @@ fn referent(
 
     -- A transparent return has the same implicit AsCell conversion as
     -- the checked body. Resolve it on the substituted actual exactly once.
-    return result while state.value_type(result) == output;
+    return result while state.value_operand(state.value_type(result)) == state.value_operand(output);
     return error ElabErr.TypeMismatch while output.core != TermId.ty_memory_view;
     return error ElabErr.BudgetExhausted while state.spec_depth.* >= 64u32;
     state.spec_depth.* += 1u32;
@@ -1882,4 +1901,75 @@ test unoverridden_default_spec_fn_marks_used_spec_override_and_expands {
     checked.unwrap();
     std.panic.assert(unit.used_spec_override);
     std.panic.assert(expr_tests.contains(unit.ref.body.body, RawOp.mem_ref_cell_view));
+}
+
+test inline_control_and_block_eq_effect_expands_and_preserves_deferred_inline_loops {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let src =
+        "pub spec fn none() -> MemoryEffect; "
+        "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
+        "pub trait Eq where .Rhs: Type = Self { "
+        "    spec fn eq_effect(*self, other: *Rhs) -> MemoryEffect; "
+        "    fn eq(*self, other: *Rhs) -> bool where outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other); "
+        "} "
+        "enum Flag { off, on, } "
+        "impl Eq for Flag { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { "
+        "        inline if true { "
+        "            var acc: MemoryEffect = none(); "
+        "            acc = acc and read(self'refcell, other'refcell); "
+        "            acc "
+        "        } else { none() } "
+        "    } "
+        "    fn eq(*self, other: *Self) -> bool { self.* == other.* } "
+        "} "
+        "struct Open where N: usize {} "
+        "impl Eq for Open<N> where N: usize { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { "
+        "        var acc: MemoryEffect = none(); "
+        "        inline for _ in 0usize..N { acc = acc and read(self'refcell); } "
+        "        acc "
+        "    } "
+        "    fn eq(*self, other: *Self) -> bool { true } "
+        "}";
+    let file = expr_tests.frontend(src, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, declarations.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected impl diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let iface = infra_tests.find(fc.ref, input, "Eq");
+    let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
+
+    let concrete_impl = fc.ref.impl_index.entry(0usize).unwrap().impl_decl;
+    var concrete_unit = unit_elab.UnitElab.new(eq_method);
+    concrete_unit.spec_instance = (iface, concrete_impl);
+    let concrete = exprs.elaborate_contract(pt.ref, input, concrete_unit.ref)# {
+        emit_diag(
+            d,
+        ) => std.panic.panic("concrete eq contract failed {} {}", d.code.number, d.message.as_str()),
+    }
+    concrete.unwrap();
+    std.panic.assert(concrete_unit.used_spec_override);
+    std.panic.assert(expr_tests.contains(concrete_unit.ref.body.body, RawOp.mem_ref_cell_view));
+    std.panic.assert(not expr_tests.contains(concrete_unit.ref.body.body, RawOp.inline_control));
+
+    let open_impl = fc.ref.impl_index.entry(1usize).unwrap().impl_decl;
+    var open_unit = unit_elab.UnitElab.new(eq_method);
+    open_unit.spec_instance = (iface, open_impl);
+    let open = exprs.elaborate_contract(pt.ref, input, open_unit.ref)# {
+        emit_diag(d) => std.panic.panic("open eq contract failed {} {}", d.code.number, d.message.as_str()),
+    }
+    open.unwrap();
+    std.panic.assert(open_unit.used_spec_override);
+    std.panic.assert(not expr_tests.contains(open_unit.ref.body.body, RawOp.inline_control));
 }

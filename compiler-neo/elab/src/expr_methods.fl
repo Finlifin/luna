@@ -482,7 +482,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
             return not slot.is_mutable and (not slot.is_param or self.quote_scope.*.is_some());
         }
-        return true while self.observing_inline.* and self.observed_types.contains(term);
+        return true while self.checking_inline.* and self.observed_types.contains(term);
         return false while tag == RawTermTag.function;
 
         if luna_pool.data_is_term(tag) {
@@ -887,11 +887,11 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         arguments: Slice<TypeRef>,
     ) -> !ElabErr ?Invocation {
         if qualified is iface? do {
-            -- Inline observation checks a signature before the generator
-            -- runs. Only its rollback-only trial can use this provisional
-            -- receiver. The selected path must still select a real impl.
-            -- Exhaust pointer lookup before deferring the pointee.
-            let probing = self.observing_inline.* and (receiver.is_none() or self.pointee(t).is_none());
+            -- Inline observation and deferred open inline control check a body
+            -- before the generator runs. Only those non-concrete paths may use
+            -- a provisional frame-dependent receiver; the specialized path must
+            -- still select a real impl. Exhaust pointer lookup before deferring.
+            let probing = self.checking_inline.* and (receiver.is_none() or self.pointee(t).is_none());
             if
                 (self.phase() == .comptime_phase or self.quote_scope.*.is_some() or probing)
                     and not t.has_runtime_env()

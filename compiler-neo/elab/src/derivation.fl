@@ -12,6 +12,29 @@ use sigs.Binder;
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
 
+fn compare_integers(
+    query: *Requirements<fc>,
+    id: HirNodeId,
+    op: str,
+) -> !ElabErr void where quote fc: *Fcu {
+    return error ElabErr.Unsupported while not (op matches ">" or "<" or ">=" or "<=" or "==" or "!=");
+    let b = query.binder.*;
+    let left_term = query.actual(b.child(id, 0usize)!)!;
+    let right_term = query.actual(b.child(id, 1usize)!)!;
+    let lhs = expr_iteration.integer_value(fc, left_term.core)!;
+    let rhs = expr_iteration.integer_value(fc, right_term.core)!;
+    let ok = op match {
+        ">" => lhs > rhs,
+        "<" => lhs < rhs,
+        ">=" => lhs >= rhs,
+        "<=" => lhs <= rhs,
+        "==" => lhs == rhs,
+        "!=" => lhs != rhs,
+        _ => false,
+    }
+    return error ElabErr.TypeMismatch while not ok;
+}
+
 fn prove(query: *Requirements<fc>, id: HirNodeId, depth: u32) -> !ElabErr void where quote fc: *Fcu {
     return error ElabErr.BudgetExhausted while depth >= 128u32;
     let b = query.binder.*;
@@ -33,9 +56,10 @@ fn prove(query: *Requirements<fc>, id: HirNodeId, depth: u32) -> !ElabErr void w
 
                 return;
             }
-            return error ElabErr.Unsupported while not infra_contracts
-                .is_proposition<fc>(file, id, b.decl.*);
-            query.discharge(id)
+            if infra_contracts.is_proposition<fc>(file, id, b.decl.*) {
+                return query.discharge(id);
+            }
+            compare_integers<fc>(query, id, op)
         },
 
         .lit => {

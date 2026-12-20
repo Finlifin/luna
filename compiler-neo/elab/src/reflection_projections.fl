@@ -417,10 +417,10 @@ fn position(
     }
     let result = state.operand_type(out).ok_or(ElabErr.InvalidType)!;
 
-    -- The observation uses a symbolic alias shared with the method
-    -- signature. Revisit the projection in the selected branch, where
-    -- the same field must pass the exact pointee check below.
-    if state.observing_inline.* {
+    -- Inline observation and deferred open inline control use a symbolic alias
+    -- shared with the method signature. Revisit the projection when specialized,
+    -- where the same field must pass the exact pointee check below.
+    if state.checking_inline.* {
         if state.pointee(result) is target? do {
             return null while state.observed_types.contains(target.core);
         }

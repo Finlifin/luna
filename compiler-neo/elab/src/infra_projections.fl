@@ -274,7 +274,8 @@ impl:projections Binder {
         let h = self.input.hir.*;
         let row = h.node(head).unwrap();
         let .expr(e) = row.element else { return null; }
-        return null while h.expr_tag(e) != .path;
+        let tag? = h.expr_tag(e) else { return null; }
+        return null while not (tag matches .path or .resolved_def);
 
         let key? = row.name else { return null; }
         let target? = self.binding(key)! else { return null; }

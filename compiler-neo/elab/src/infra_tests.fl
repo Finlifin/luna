@@ -1939,3 +1939,169 @@ test discrete_pattern_variants_follow_three_way_shape_and_domain_rules {
     }
     std.panic.assert(bad_res matches error ElabErr.InvalidCall);
 }
+
+test open_inline_for_keeps_frame_dependent_const_type_and_rejects_outer_type_param {
+    var code = 0u16;
+    let ok =
+        "pub trait Tag { fn tag() -> u32; } "
+        "pure comptime fn Pick(i: usize) -> Type { u32 } "
+        "fn check_all(comptime n: usize) -> u32 { "
+        "    var acc = 0u32; "
+        "    inline for i in 0usize..n { "
+        "        const Elem: Type = Pick(i); "
+        "        acc = acc + Elem.as(Tag).tag(); "
+        "    } "
+        "    acc "
+        "}";
+    let body = expr_tests.program(ok, code.ref)! {
+        err => std.panic.panic("open inline for const type failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, luna_body_ir.RawOp.inline_control));
+
+    let bad =
+        "pub trait Tag { fn tag() -> u32; } "
+        "fn bad(comptime n: usize) -> u32 where T { "
+        "    var acc = 0u32; "
+        "    inline for _ in 0usize..n { acc = acc + T.as(Tag).tag(); } "
+        "    acc "
+        "}";
+    std.panic.assert(expr_tests.program(bad, code.ref) matches error _);
+}
+
+test inherent_comptime_method_solves_enclosing_impl_parameters_for_direct_and_deferred_calls {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let src =
+        "struct Pair where A, B {} "
+        "impl Pair<A, B> where A, B { "
+        "    pub pure comptime fn Pick(second: bool) -> Type { if second { B } else { A } } "
+        "} "
+        "typealias First = Pair<u16, u64>.Pick(false); "
+        "typealias Second = Pair<u16, u64>.Pick(true);";
+    let file = frontend(src, fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    std.panic.assert_eq(registered_signature(fc.ref, input, "First"), TermId.ty_u16);
+    std.panic.assert_eq(registered_signature(fc.ref, input, "Second"), TermId.ty_u64);
+
+    var code = 0u16;
+    let deferred_ok =
+        "struct Pair where A, B {} "
+        "impl Pair<A, B> where A, B { "
+        "    pub pure comptime fn Pick(second: bool) -> Type { if second { B } else { A } } "
+        "} "
+        "fn take(comptime second: bool, x: Pair<u16, u64>.Pick(second)) -> Pair<u16, u64>.Pick(second) { x } "
+        "fn run() -> u64 { take(true, 9u64) }";
+    let _ = expr_tests.program(deferred_ok, code.ref)! {
+        err => std.panic.panic("deferred inherent comptime call failed {} {}", code, err'tag_name),
+    }
+
+    let deferred_bad =
+        "struct Pair where A, B {} "
+        "impl Pair<A, B> where A, B { "
+        "    pub pure comptime fn Pick(second: bool) -> Type { if second { B } else { A } } "
+        "} "
+        "fn take(comptime second: bool, x: Pair<u16, u64>.Pick(second)) -> Pair<u16, u64>.Pick(second) { x } "
+        "fn run() -> u64 { take(true, 9u16) }";
+    std.panic.assert(expr_tests.program(deferred_bad, code.ref) matches error _);
+}
+
+test derivation_guard_evaluates_integer_size_comparisons_and_rejects_zst {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let src =
+        "trait Marker {} "
+        "struct NonEmpty { v: u32, } "
+        "struct Empty {} "
+        "impl Marker for NonEmpty where requires Type.size_of(Self) > 0usize {} "
+        "impl Marker for Empty where requires Type.size_of(Self) > 0usize {}";
+    let file = frontend(src, fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u8);
+    register(input, pt.ref);
+
+    var checked = 0usize;
+    for i in 0usize..file.owner_count() {
+        let owner = file.owners_slice()[i].*;
+        continue while owner.item_tag != .impl_trait_def;
+        let id = input.decl(i).unwrap();
+        let node = file.ref.node(owner.node).unwrap();
+        for j in 0usize..node.children.len_usize() {
+            let child = file.ref.child(owner.node, j).unwrap();
+            continue while not (file.ref.element(child) matches .clause(.requires_clause)?);
+            let res = derivation.check(fc.ref, input, id, child);
+            if checked == 0usize {
+                res.unwrap();
+            } else {
+                std.panic.assert(res matches error ElabErr.TypeMismatch);
+            }
+            checked += 1usize;
+        }
+    }
+    std.panic.assert_eq(checked, 2usize);
+}
+
+test signature_demands_non_literal_const_type_and_rejects_self_cycle {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let src =
+        "struct Boxed { v: u32, } "
+        "pure comptime fn choose_ty(flag: bool) -> Type { if flag { Boxed } else { u8 } } "
+        "const Chosen: Type = choose_ty(true); "
+        "const ViaBranch: Type = if true { choose_ty(true) } else { u8 }; "
+        "struct Holder { a: Chosen, b: Chosen, c: ViaBranch, }";
+    let file = frontend(src, fc.ref.strings);
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    literals.prepare_literals(fc.ref, input);
+    let boxed = registered_signature(fc.ref, input, "Boxed");
+    let _ = registered_signature(fc.ref, input, "Holder");
+    let holder = find(fc.ref, input, "Holder");
+    let chosen = find(fc.ref, input, "Chosen");
+    std.panic.assert_eq(fc.ref.field_type(holder, 0usize), boxed);
+    std.panic.assert_eq(fc.ref.field_type(holder, 1usize), boxed);
+    std.panic.assert_eq(fc.ref.field_type(holder, 2usize), boxed);
+    std.panic.assert_eq(fc.ref.const_value(chosen).unwrap().unwrap().term(), boxed);
+
+    var bad_fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let bad_file = frontend("const Loop: Type = Loop; struct Bad { x: Loop, }", bad_fc.ref.strings);
+    let bad_input = UnitInput.new(bad_file.ref, ingest_file(bad_fc.ref, bad_file.ref)).unwrap();
+    let bad_struct = find(bad_fc.ref, bad_input, "Bad");
+    var bad_pt = PerThread<bad_fc.ref>.new(0u8);
+    let rejected = elaborate_decl_sig(bad_pt.ref, bad_input, bad_struct)# {
+        emit_diag(_) => {},
+    }
+    std.panic.assert(rejected matches error _);
+}
+
+test associated_resolved_def_type_family_reduces_ordinary_closure_body {
+    var code = 0u16;
+    let ok =
+        "trait Collector { "
+        "    assoc Tmp: pure comptime fn(Type) -> Type; "
+        "    fn init() -> Tmp(S) where S; "
+        "    fn finish(tmp: *Tmp(S), x: S) -> u32 where S; "
+        "} "
+        "struct Bag {} "
+        "impl Collector for Bag { "
+        "    assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { void } "
+        "    fn init() -> Tmp(S) where S { () } "
+        "    fn finish(_tmp: *Tmp(S), _x: S) -> u32 where S { 7u32 } "
+        "} "
+        "fn run() -> u32 { var t = Bag.as(Collector).init<u8>(); Bag.as(Collector).finish(t.ref, 1u8) }";
+    let _ = expr_tests.program(ok, code.ref, .nested_owner = true)! {
+        err => std.panic.panic("ordinary type family impl failed {} {}", code, err'tag_name),
+    }
+
+    let bad =
+        "trait Collector { "
+        "    assoc Tmp: pure comptime fn(Type) -> Type; "
+        "    fn init() -> Tmp(S) where S; "
+        "} "
+        "struct Bag {} "
+        "impl Collector for Bag { "
+        "    assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { void } "
+        "    fn init() -> Tmp(S) where S { 1u32 } "
+        "} "
+        "fn run() {}";
+    std
+        .panic
+        .assert(expr_tests.program(bad, code.ref, .nested_owner = true) matches error ElabErr.TypeMismatch);
+}

@@ -455,12 +455,12 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         return value while fc.pool.tag_of(self.value_type(value).core) == RawTermTag.contextual_code;
         return value while view matches .constant(.type_value(_) or .function(_)) or .quote_op(_);
 
-        -- An observation must check the call but cannot execute it. Keep
-        -- its pure type application as the value of the immutable local,
-        -- so later uses share the same open arguments as a signature.
-        -- The entire observation, including this binding, is rolled back.
+        -- Inline observation and deferred open inline control check the call
+        -- without executing it. Keep its pure type application as the value
+        -- of the immutable local, so later uses share the same open arguments
+        -- as a signature. The surrounding block truncates observed_types.
         if
-            self.observing_inline.*
+            self.checking_inline.*
                 and self.value_type(value) == ty(TermId.ty_type)
                 and self.kind(id) == .call
         {
