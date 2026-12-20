@@ -1,0 +1,696 @@
+{-
+    `WasmFuncBody`: Allocator-parametric Wasm32 instruction stream & local
+    declaration encoder covering MVP, Bulk Memory (`0xFC`), and SIMD128 (`0xFD`).
+-}
+use errors.WasmErr;
+use leb128.{try_encode_sleb32, try_encode_sleb64, try_encode_uleb32}
+use luna_base.deliver_domain_alloc;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use types.{
+    BlockType,
+    ValType,
+    WasmBulkOp,
+    WasmFuncId,
+    WasmGlobalId,
+    WasmLocalId,
+    WasmOp,
+    WasmSimdOp,
+    WasmTypeId,
+}
+
+pub struct LocalRun {
+    pub count: u32,
+    pub ty: ValType,
+}
+
+derive Clone, Copy, Eq, Debug for LocalRun;
+
+{- Owning DOD Wasm32 function body builder (explicit `spec fn -> MemoryView`, no `AsCell`). -}
+pub struct WasmFuncBody
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub param_count: u32,
+    pub total_locals: u32,
+    local_runs: Vec<LocalRun, .A = A, .allocator = allocator>,
+    code: Vec<u8, .A = A, .allocator = allocator>,
+}
+
+impl WasmFuncBody<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn code_view(*self) -> MemoryView = self.code.buffer();
+
+    pub spec fn locals_view(*self) -> MemoryView = self.local_runs.buffer();
+
+    pub fn new(param_count: u32) -> Self {
+        Self {
+            param_count: param_count,
+            total_locals: param_count,
+            local_runs: Vec<LocalRun, .A = A, .allocator = alloc>.new(),
+            code: Vec<u8, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn code_bytes(*self) -> &self.code_view() Slice<u8> = self.code.as_slice();
+
+    pub fn local_runs_slice(*self) -> &self.locals_view() Slice<LocalRun> = self.local_runs.as_slice();
+
+    pub fn code_len(*self) -> usize = self.code.len();
+
+    {- Allocate one function-body local (coalescing contiguous runs of identical `ValType`). -}
+    pub fn try_alloc_local(*self, ty: ValType) -> ![AllocErr, WasmErr] WasmLocalId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.locals_view(), .heap)
+                and system(),
+    {
+        let id? = WasmLocalId.new(self.total_locals.*) else { return error WasmErr.ModuleTooLarge; }
+        self.total_locals.* += 1u32;
+        let n = self.local_runs.len();
+        if n > 0usize {
+            let last = self.local_runs.get(n - 1usize).unwrap();
+            if last.ty == ty {
+                self.local_runs.set(n - 1usize, LocalRun { count: last.count + 1u32, ty: ty });
+                return id;
+            }
+        }
+        self.local_runs.try_push(LocalRun { count: 1u32, ty: ty })!;
+        id
+    }
+
+    pub fn alloc_local(*self, ty: ValType) -> !DecideAllocErr(alloc) !WasmErr WasmLocalId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.locals_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(WasmErr, self.try_alloc_local(ty))
+    }
+
+    pub fn try_op(*self, op: WasmOp) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.code.try_push(op.code())
+    }
+
+    pub fn op(*self, op: WasmOp) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_op(op))
+    }
+
+    fn try_emit_block_type(*self, bt: BlockType) -> !AllocErr void {
+        bt match {
+            .empty => self.code.try_push(0x40u8),
+            .val(vt) => self.code.try_push(vt.code()),
+            .type_idx(tid) => try_encode_sleb32<.A = A, .alloc = alloc>(self.code, tid.raw_u32().as(i32)),
+        }
+    }
+
+    pub fn try_block(*self, bt: BlockType) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_op(WasmOp.block)!;
+        self.try_emit_block_type(bt)
+    }
+
+    pub fn block(*self, bt: BlockType) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_block(bt))
+    }
+
+    pub fn try_loop(*self, bt: BlockType) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_op(WasmOp.loop_op)!;
+        self.try_emit_block_type(bt)
+    }
+
+    pub fn loop_start(*self, bt: BlockType) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_loop(bt))
+    }
+
+    pub fn try_if(*self, bt: BlockType) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_op(WasmOp.if_op)!;
+        self.try_emit_block_type(bt)
+    }
+
+    pub fn if_start(*self, bt: BlockType) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_if(bt))
+    }
+
+    pub fn else_branch(*self) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_op(WasmOp.else_op))
+    }
+
+    pub fn end_block(*self) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_op(WasmOp.end))
+    }
+
+    pub fn try_br(*self, depth: u32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_op(WasmOp.br)!;
+        try_encode_uleb32<.A = A, .alloc = alloc>(self.code, depth)
+    }
+
+    pub fn br(*self, depth: u32) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_br(depth))
+    }
+
+    pub fn try_br_if(*self, depth: u32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_op(WasmOp.br_if)!;
+        try_encode_uleb32<.A = A, .alloc = alloc>(self.code, depth)
+    }
+
+    pub fn br_if(*self, depth: u32) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_br_if(depth))
+    }
+
+    pub fn try_br_table(*self, targets: Slice<u32>, default_depth: u32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(targets, .heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_op(WasmOp.br_table)!;
+        try_encode_uleb32<.A = A, .alloc = alloc>(self.code, targets.len().as(u32))!;
+        for i in 0usize..targets.len() {
+            try_encode_uleb32<.A = A, .alloc = alloc>(self.code, targets[i].*)!;
+        }
+        try_encode_uleb32<.A = A, .alloc = alloc>(self.code, default_depth)
+    }
+
+    pub fn br_table(*self, targets: Slice<u32>, default_depth: u32) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(targets, .heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_br_table(targets, default_depth))
+    }
+
+    pub fn try_call(*self, func_id: WasmFuncId) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_op(WasmOp.call)!;
+        try_encode_uleb32<.A = A, .alloc = alloc>(self.code, func_id.raw_u32())
+    }
+
+    pub fn call(*self, func_id: WasmFuncId) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_call(func_id))
+    }
+
+    pub fn try_call_indirect(*self, type_id: WasmTypeId, table_idx: u32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_op(WasmOp.call_indirect)!;
+        try_encode_uleb32<.A = A, .alloc = alloc>(self.code, type_id.raw_u32())!;
+        try_encode_uleb32<.A = A, .alloc = alloc>(self.code, table_idx)
+    }
+
+    pub fn try_local_get(*self, local: WasmLocalId) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_op(WasmOp.local_get)!;
+        try_encode_uleb32<.A = A, .alloc = alloc>(self.code, local.raw_u32())
+    }
+
+    pub fn local_get(*self, local: WasmLocalId) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_local_get(local))
+    }
+
+    pub fn try_local_set(*self, local: WasmLocalId) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_op(WasmOp.local_set)!;
+        try_encode_uleb32<.A = A, .alloc = alloc>(self.code, local.raw_u32())
+    }
+
+    pub fn local_set(*self, local: WasmLocalId) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_local_set(local))
+    }
+
+    pub fn try_local_tee(*self, local: WasmLocalId) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_op(WasmOp.local_tee)!;
+        try_encode_uleb32<.A = A, .alloc = alloc>(self.code, local.raw_u32())
+    }
+
+    pub fn local_tee(*self, local: WasmLocalId) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_local_tee(local))
+    }
+
+    pub fn try_global_get(*self, g: WasmGlobalId) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_op(WasmOp.global_get)!;
+        try_encode_uleb32<.A = A, .alloc = alloc>(self.code, g.raw_u32())
+    }
+
+    pub fn try_global_set(*self, g: WasmGlobalId) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_op(WasmOp.global_set)!;
+        try_encode_uleb32<.A = A, .alloc = alloc>(self.code, g.raw_u32())
+    }
+
+    pub fn try_i32_const(*self, val: i32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_op(WasmOp.i32_const)!;
+        try_encode_sleb32<.A = A, .alloc = alloc>(self.code, val)
+    }
+
+    pub fn i32_const(*self, val: i32) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_i32_const(val))
+    }
+
+    pub fn try_i64_const(*self, val: i64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_op(WasmOp.i64_const)!;
+        try_encode_sleb64<.A = A, .alloc = alloc>(self.code, val)
+    }
+
+    pub fn i64_const(*self, val: i64) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_i64_const(val))
+    }
+
+    pub fn try_mem_op(*self, op: WasmOp, align_log2: u32, offset: u32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_op(op)!;
+        try_encode_uleb32<.A = A, .alloc = alloc>(self.code, align_log2)!;
+        try_encode_uleb32<.A = A, .alloc = alloc>(self.code, offset)
+    }
+
+    pub fn mem_op(*self, op: WasmOp, align_log2: u32, offset: u32) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_mem_op(op, align_log2, offset))
+    }
+
+    {- Bulk Memory `memory.copy 0 0` (`0xFC 0x0A 0x00 0x00`). -}
+    pub fn try_memory_copy(*self) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_op(WasmOp.prefix_fc)!;
+        try_encode_uleb32<.A = A, .alloc = alloc>(self.code, WasmBulkOp.memory_copy.code())!;
+        self.code.try_push(0u8)!;
+        self.code.try_push(0u8)
+    }
+
+    pub fn memory_copy(*self) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_memory_copy())
+    }
+
+    {- Bulk Memory `memory.fill 0` (`0xFC 0x0B 0x00`). -}
+    pub fn try_memory_fill(*self) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_op(WasmOp.prefix_fc)!;
+        try_encode_uleb32<.A = A, .alloc = alloc>(self.code, WasmBulkOp.memory_fill.code())!;
+        self.code.try_push(0u8)
+    }
+
+    pub fn memory_fill(*self) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_memory_fill())
+    }
+
+    {- Emit a SIMD128 instruction (`0xFD` + ULEB128 sub-opcode). -}
+    pub fn try_simd_op(*self, simd: WasmSimdOp) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_op(WasmOp.prefix_fd)!;
+        try_encode_uleb32<.A = A, .alloc = alloc>(self.code, simd.code())
+    }
+
+    pub fn simd_op(*self, simd: WasmSimdOp) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_simd_op(simd))
+    }
+
+    pub fn try_simd_mem(*self, simd: WasmSimdOp, align_log2: u32, offset: u32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_simd_op(simd)!;
+        try_encode_uleb32<.A = A, .alloc = alloc>(self.code, align_log2)!;
+        try_encode_uleb32<.A = A, .alloc = alloc>(self.code, offset)
+    }
+
+    pub fn simd_mem(*self, simd: WasmSimdOp, align_log2: u32, offset: u32) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_simd_mem(simd, align_log2, offset))
+    }
+
+    pub fn try_simd_v128_const(*self, lanes: Array<u8, 16usize>) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_simd_op(WasmSimdOp.v128_const)!;
+        self.code.try_reserve(16usize)!;
+        for i in 0usize..16usize {
+            self.code.try_push(lanes[i].*)!;
+        }
+    }
+
+    pub fn simd_v128_const(*self, lanes: Array<u8, 16usize>) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_simd_v128_const(lanes))
+    }
+
+    {- Serialize one Code-section entry: `uleb(body_len) || locals_vec || code || 0x0B`. -}
+    pub fn try_encode_code_entry(*self, out: *Vec<u8, .A = OA, .allocator = oa>) -> !AllocErr void
+    where
+        OA: Type,
+        requires OA :- Allocator,
+        quote oa: lift *OA,
+        outcomes
+            modify(out, OA.as(Allocator).alloc_state_view(oa))
+                and read(self, .heap)
+                and write(.heap)
+                and kill(out.buffer(), .heap)
+                and system(),
+    {
+        var body = Vec<u8, .A = OA, .allocator = oa>.new();
+        try_encode_uleb32<.A = OA, .alloc = oa>(body.ref, self.local_runs.len().as(u32))!;
+        for i in 0usize..self.local_runs.len() {
+            let run = self.local_runs.get(i).unwrap();
+            try_encode_uleb32<.A = OA, .alloc = oa>(body.ref, run.count)!;
+            body.try_push(run.ty.code())!;
+        }
+        body.try_reserve(self.code.len() + 1usize)!;
+        for i in 0usize..self.code.len() {
+            body.try_push(self.code.get(i).unwrap())!;
+        }
+        body.try_push(WasmOp.end.code())!;
+
+        try_encode_uleb32<.A = OA, .alloc = oa>(out, body.len().as(u32))!;
+        out.try_reserve(body.len())!;
+        for i in 0usize..body.len() {
+            out.try_push(body.get(i).unwrap())!;
+        }
+    }
+}

@@ -1,0 +1,628 @@
+{-
+    Declarative Intel SDM Vol.2 bit-level prefixes (`REX`, `VEX2`, `VEX3`, `EVEX`),
+    `ModRM` / `SIB` bit-packed layouts, ISA feature flags, and pure memory-operand
+    encoding (zero TableGen, zero C-style magic bitshift hacks).
+-}
+use builtin.fmt.{ByteWriter, Debug}
+use errors.X86EncodeErr;
+use regs.{Gpr64, KMaskReg, MemAddr, Scale}
+use std.prelude.*;
+
+{- LSB-first 1-byte REX prefix: [0100 | W | R | X | B]. -}
+^attrs.packed.bit
+pub struct RexByte {
+    pub b: BitVec<1>,     -- bit 0: ModRM.rm / SIB.base / opcode reg extension
+    pub x: BitVec<1>,     -- bit 1: SIB.index extension
+    pub r: BitVec<1>,     -- bit 2: ModRM.reg extension
+    pub w: BitVec<1>,     -- bit 3: 64-bit operand size
+    pub fixed: BitVec<4>, -- bits 4..8: constant 0b0100
+}
+
+impl Clone for RexByte {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for RexByte {}
+
+impl Eq for RexByte {
+    fn eq(*self, other: *Self) -> bool = self.*.to_u8() == other.*.to_u8();
+}
+
+impl Debug for RexByte {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("RexByte(")!;
+        let v = self.*.to_u8();
+        v.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl RexByte {
+    pub pure fn make(w: BitVec<1>, r: BitVec<1>, x: BitVec<1>, b: BitVec<1>) -> Self {
+        RexByte { b: b, x: x, r: r, w: w, fixed: 0b0100 }
+    }
+
+    pub pure fn to_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn has_any_bit(self) -> bool = self'bitvec[0..4] != 0;
+}
+
+{- LSB-first 1-byte ModRM: [mod: 2 | reg: 3 | rm: 3]. -}
+^attrs.packed.bit
+pub struct ModRmByte {
+    pub rm: BitVec<3>,   -- bits 0..3
+    pub reg: BitVec<3>,  -- bits 3..6
+    pub mode: BitVec<2>, -- bits 6..8 (0b00=mem, 0b01=disp8, 0b10=disp32, 0b11=reg)
+}
+
+impl Clone for ModRmByte {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for ModRmByte {}
+
+impl Eq for ModRmByte {
+    fn eq(*self, other: *Self) -> bool = self.*.to_u8() == other.*.to_u8();
+}
+
+impl Debug for ModRmByte {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("ModRmByte(")!;
+        let v = self.*.to_u8();
+        v.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl ModRmByte {
+    pub pure fn reg_reg(reg: BitVec<3>, rm: BitVec<3>) -> Self {
+        ModRmByte { rm: rm, reg: reg, mode: 0b11 }
+    }
+
+    pub pure fn mem(mode: BitVec<2>, reg: BitVec<3>, rm: BitVec<3>) -> Self {
+        ModRmByte { rm: rm, reg: reg, mode: mode }
+    }
+
+    pub pure fn to_u8(self) -> u8 = self'bitvec.as(u8);
+}
+
+{- LSB-first 1-byte SIB: [scale: 2 | index: 3 | base: 3]. -}
+^attrs.packed.bit
+pub struct SibByte {
+    pub base: BitVec<3>,  -- bits 0..3
+    pub index: BitVec<3>, -- bits 3..6 (0b100 with REX.X=0 encodes no index)
+    pub scale: BitVec<2>, -- bits 6..8 (0=1x, 1=2x, 2=4x, 3=8x)
+}
+
+impl Clone for SibByte {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for SibByte {}
+
+impl Eq for SibByte {
+    fn eq(*self, other: *Self) -> bool = self.*.to_u8() == other.*.to_u8();
+}
+
+impl Debug for SibByte {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("SibByte(")!;
+        let v = self.*.to_u8();
+        v.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl SibByte {
+    pub pure fn make(scale: Scale, index: BitVec<3>, base: BitVec<3>) -> Self {
+        SibByte { base: base, index: index, scale: scale.bits() }
+    }
+
+    pub pure fn to_u8(self) -> u8 = self'bitvec.as(u8);
+}
+
+{- VEX / EVEX opcode map selector (`mmmmm` / `mm`). -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum VexMap {
+    map_0f = 1,
+    map_0f38 = 2,
+    map_0f3a = 3,
+}
+
+derive Clone, Copy, Eq, Debug for VexMap;
+
+impl VexMap {
+    pub pure fn bits5(self) -> BitVec<5> = self'bitvec[0..5];
+
+    pub pure fn bits2(self) -> BitVec<2> = self'bitvec[0..2];
+}
+
+{- VEX / EVEX implied mandatory prefix (`pp`). -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum VexPp {
+    none = 0,
+    p66 = 1,
+    pf3 = 2,
+    pf2 = 3,
+}
+
+derive Clone, Copy, Eq, Debug for VexPp;
+
+impl VexPp {
+    pub pure fn bits2(self) -> BitVec<2> = self'bitvec[0..2];
+}
+
+{- Vector length selector for VEX (`L`) and EVEX (`L'L`). -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum VecLen {
+    l128 = 0,
+    l256 = 1,
+    l512 = 2,
+}
+
+derive Clone, Copy, Eq, Debug for VecLen;
+
+impl VecLen {
+    pub pure fn vex_l(self) -> BitVec<1> = self'bitvec[0..1];
+
+    pub pure fn evex_ll(self) -> BitVec<2> = self'bitvec[0..2];
+}
+
+{- 2-byte VEX payload following 0xC5: [~R | ~vvvv: 4 | L | pp: 2]. -}
+^attrs.packed.bit
+pub struct Vex2Byte1 {
+    pub pp: BitVec<2>,
+    pub l: BitVec<1>,
+    pub vvvv_inv: BitVec<4>,
+    pub r_inv: BitVec<1>,
+}
+
+impl Clone for Vex2Byte1 {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Vex2Byte1 {}
+
+impl Eq for Vex2Byte1 {
+    fn eq(*self, other: *Self) -> bool = self.*.to_u8() == other.*.to_u8();
+}
+
+impl Debug for Vex2Byte1 {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("Vex2Byte1(")!;
+        let v = self.*.to_u8();
+        v.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl Vex2Byte1 {
+    pub pure fn to_u8(self) -> u8 = self'bitvec.as(u8);
+}
+
+{- 3-byte VEX byte 1 following 0xC4: [~R | ~X | ~B | mmmmm: 5]. -}
+^attrs.packed.bit
+pub struct Vex3Byte1 {
+    pub mmmmm: BitVec<5>,
+    pub b_inv: BitVec<1>,
+    pub x_inv: BitVec<1>,
+    pub r_inv: BitVec<1>,
+}
+
+impl Clone for Vex3Byte1 {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Vex3Byte1 {}
+
+impl Eq for Vex3Byte1 {
+    fn eq(*self, other: *Self) -> bool = self.*.to_u8() == other.*.to_u8();
+}
+
+impl Debug for Vex3Byte1 {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("Vex3Byte1(")!;
+        let v = self.*.to_u8();
+        v.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl Vex3Byte1 {
+    pub pure fn to_u8(self) -> u8 = self'bitvec.as(u8);
+}
+
+{- 3-byte VEX byte 2 following 0xC4: [W | ~vvvv: 4 | L | pp: 2]. -}
+^attrs.packed.bit
+pub struct Vex3Byte2 {
+    pub pp: BitVec<2>,
+    pub l: BitVec<1>,
+    pub vvvv_inv: BitVec<4>,
+    pub w: BitVec<1>,
+}
+
+impl Clone for Vex3Byte2 {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Vex3Byte2 {}
+
+impl Eq for Vex3Byte2 {
+    fn eq(*self, other: *Self) -> bool = self.*.to_u8() == other.*.to_u8();
+}
+
+impl Debug for Vex3Byte2 {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("Vex3Byte2(")!;
+        let v = self.*.to_u8();
+        v.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl Vex3Byte2 {
+    pub pure fn to_u8(self) -> u8 = self'bitvec.as(u8);
+}
+
+{- 4-byte EVEX payload bytes P0, P1, P2 following 0x62 (Intel SDM Vol.2 §2.7). -}
+^attrs.packed.bit
+pub struct EvexP0 {
+    pub mm: BitVec<2>,          -- bits 0..2 (1=0F, 2=0F38, 3=0F3A)
+    pub zero_bits: BitVec<2>,   -- bits 2..4 (constant 0b00)
+    pub r_prime_inv: BitVec<1>, -- bit 4: ~R' (reg[4])
+    pub b_inv: BitVec<1>,       -- bit 5: ~B  (rm[3])
+    pub x_inv: BitVec<1>,       -- bit 6: ~X  (index[3] or rm[4] in reg-reg)
+    pub r_inv: BitVec<1>,       -- bit 7: ~R  (reg[3])
+}
+
+impl Clone for EvexP0 {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for EvexP0 {}
+
+impl Eq for EvexP0 {
+    fn eq(*self, other: *Self) -> bool = self.*.to_u8() == other.*.to_u8();
+}
+
+impl Debug for EvexP0 {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("EvexP0(")!;
+        let v = self.*.to_u8();
+        v.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl EvexP0 {
+    pub pure fn to_u8(self) -> u8 = self'bitvec.as(u8);
+}
+
+^attrs.packed.bit
+pub struct EvexP1 {
+    pub pp: BitVec<2>,       -- bits 0..2
+    pub one_bit: BitVec<1>,  -- bit 2 (constant 0b1)
+    pub vvvv_inv: BitVec<4>, -- bits 3..7 (~ndds[0..4])
+    pub w: BitVec<1>,        -- bit 7
+}
+
+impl Clone for EvexP1 {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for EvexP1 {}
+
+impl Eq for EvexP1 {
+    fn eq(*self, other: *Self) -> bool = self.*.to_u8() == other.*.to_u8();
+}
+
+impl Debug for EvexP1 {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("EvexP1(")!;
+        let v = self.*.to_u8();
+        v.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl EvexP1 {
+    pub pure fn to_u8(self) -> u8 = self'bitvec.as(u8);
+}
+
+^attrs.packed.bit
+pub struct EvexP2 {
+    pub aaa: BitVec<3>,         -- bits 0..3: k0..k7 writemask
+    pub v_prime_inv: BitVec<1>, -- bit 3: ~V' (ndds[4])
+    pub broadcast: BitVec<1>,   -- bit 4: b (broadcast / rounding)
+    pub l_bits: BitVec<2>,      -- bits 5..7: L'L (00=128, 01=256, 10=512)
+    pub z_mask: BitVec<1>,      -- bit 7: z (0=merging, 1=zeroing)
+}
+
+impl Clone for EvexP2 {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for EvexP2 {}
+
+impl Eq for EvexP2 {
+    fn eq(*self, other: *Self) -> bool = self.*.to_u8() == other.*.to_u8();
+}
+
+impl Debug for EvexP2 {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("EvexP2(")!;
+        let v = self.*.to_u8();
+        v.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl EvexP2 {
+    pub pure fn to_u8(self) -> u8 = self'bitvec.as(u8);
+}
+
+{- AVX-512 writemask configuration attached to EVEX instructions. -}
+pub struct EvexMask {
+    pub k: KMaskReg = KMaskReg.k0,
+    pub zeroing: bool = false,
+}
+
+derive Clone, Copy, Eq, Debug for EvexMask;
+
+impl EvexMask {
+    pub pure fn none() -> Self = EvexMask { k: KMaskReg.k0, zeroing: false }
+
+    pub pure fn merge(k: KMaskReg) -> Self = EvexMask { k: k, zeroing: false }
+
+    pub pure fn zero(k: KMaskReg) -> Self = EvexMask { k: k, zeroing: true }
+}
+
+{- Target CPU ISA feature mask for x86-64 capability gating and multiversioning. -}
+^attrs.packed.bit
+pub struct IsaFeatureMask {
+    pub sse2: bool,
+    pub ssse3: bool,
+    pub sse41: bool,
+    pub sse42: bool,
+    pub popcnt: bool,
+    pub pclmul: bool,
+    pub avx: bool,
+    pub avx2: bool,
+    pub bmi1: bool,
+    pub bmi2: bool,
+    pub lzcnt: bool,
+    pub fma: bool,
+    pub avx512f: bool,
+    pub avx512bw: bool,
+    pub avx512vl: bool,
+    pub reserved: BitVec<49>,
+}
+
+impl Clone for IsaFeatureMask {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for IsaFeatureMask {}
+
+impl Eq for IsaFeatureMask {
+    fn eq(*self, other: *Self) -> bool = self.*.to_u64() == other.*.to_u64();
+}
+
+impl Debug for IsaFeatureMask {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("IsaFeatureMask(")!;
+        let v = self.*.to_u64();
+        v.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl IsaFeatureMask {
+    pub pure fn baseline_x86_64() -> Self {
+        IsaFeatureMask {
+            sse2: true,
+            ssse3: false,
+            sse41: false,
+            sse42: false,
+            popcnt: false,
+            pclmul: false,
+            avx: false,
+            avx2: false,
+            bmi1: false,
+            bmi2: false,
+            lzcnt: false,
+            fma: false,
+            avx512f: false,
+            avx512bw: false,
+            avx512vl: false,
+            reserved: 0,
+        }
+    }
+
+    pub pure fn x86_64_v3() -> Self {
+        IsaFeatureMask {
+            sse2: true,
+            ssse3: true,
+            sse41: true,
+            sse42: true,
+            popcnt: true,
+            pclmul: true,
+            avx: true,
+            avx2: true,
+            bmi1: true,
+            bmi2: true,
+            lzcnt: true,
+            fma: true,
+            avx512f: false,
+            avx512bw: false,
+            avx512vl: false,
+            reserved: 0,
+        }
+    }
+
+    pub pure fn x86_64_v4() -> Self {
+        IsaFeatureMask {
+            sse2: true,
+            ssse3: true,
+            sse41: true,
+            sse42: true,
+            popcnt: true,
+            pclmul: true,
+            avx: true,
+            avx2: true,
+            bmi1: true,
+            bmi2: true,
+            lzcnt: true,
+            fma: true,
+            avx512f: true,
+            avx512bw: true,
+            avx512vl: true,
+            reserved: 0,
+        }
+    }
+
+    pub pure fn to_u64(self) -> u64 = self'bitvec.as(u64);
+
+    pub pure fn contains(self, required: Self) -> bool {
+        (self'bitvec and required'bitvec) == required'bitvec
+    }
+}
+
+{- Pure stack-allocated result of encoding ModRM + optional SIB + optional disp8/disp32. -}
+pub struct EncodedMem {
+    pub bytes: Array<u8, 6usize>, -- Max: ModRM(1) + SIB(1) + disp32(4) = 6 bytes
+    pub len: u8,
+    pub rex_x: BitVec<1>,
+    pub rex_b: BitVec<1>,
+}
+
+impl Clone for EncodedMem {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for EncodedMem {}
+
+impl Eq for EncodedMem {
+    fn eq(*self, other: *Self) -> bool {
+        return false while self.len.* != other.len.*;
+        return false while self.rex_x.* != other.rex_x.* or self.rex_b.* != other.rex_b.*;
+        for i in 0usize..self.len.*.as(usize) {
+            return false while self.bytes[i].* != other.bytes[i].*;
+        }
+        true
+    }
+}
+
+impl Debug for EncodedMem {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("EncodedMem(len=")!;
+        let l = self.len.*;
+        l.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+pub pure fn fits_i8(v: i32) -> bool = v >= -128i32 and v <= 127i32;
+
+{-
+    Encode ModRM + optional SIB + displacement with Intel SDM Vol.2 §2.7.5
+    EVEX compressed `disp8 * N` scaling (`disp8_scale == 1` gives standard
+    unscaled legacy/VEX displacement; `disp8_scale == 64` for 512-bit Full-Vector
+    EVEX instructions such as `VMOVDQU8 zmm, m512`).
+-}
+pub fn encode_mem_operand_scaled(
+    reg_field: BitVec<3>,
+    addr: MemAddr,
+    disp8_scale: i32,
+) -> !X86EncodeErr EncodedMem {
+    var out = Array<u8, 6usize>.from_repeat(0u8);
+    let scale_n = if disp8_scale > 0i32 { disp8_scale } else { 1i32 }
+    addr match {
+        .rip_rel { disp } => {
+            let modrm = ModRmByte.mem(0b00, reg_field, 0b101);
+            out[0usize].* = modrm.to_u8();
+            let d = disp'bitvec;
+            out[1usize].* = d[0..8].as(u8);
+            out[2usize].* = d[8..16].as(u8);
+            out[3usize].* = d[16..24].as(u8);
+            out[4usize].* = d[24..32].as(u8);
+            EncodedMem { bytes: out, len: 5u8, rex_x: 0, rex_b: 0 }
+        },
+        .base_disp { base, disp } => {
+            var pos = 0usize;
+            let force_disp8 = disp == 0i32 and base.is_rbp_or_r13();
+            let can_compress = (disp % scale_n) == 0i32 and fits_i8(disp / scale_n);
+            let mode: BitVec<2> = when {
+                disp == 0i32 and not force_disp8 => 0b00,
+                can_compress => 0b01,
+                else => 0b10,
+            }
+            let modrm = ModRmByte.mem(mode, reg_field, base.low3());
+            out[pos].* = modrm.to_u8();
+            pos += 1usize;
+
+            -- `rsp` and `r12` (low3 == 0b100) always require a SIB byte encoding index=none (0b100).
+            if base.is_rsp_or_r12() {
+                let sib = SibByte.make(Scale.x1, 0b100, base.low3());
+                out[pos].* = sib.to_u8();
+                pos += 1usize;
+            }
+            if mode == 0b01 {
+                let compressed = disp / scale_n;
+                out[pos].* = compressed'bitvec[0..8].as(u8);
+                pos += 1usize;
+            } else if mode == 0b10 {
+                let d = disp'bitvec;
+                out[pos].* = d[0..8].as(u8);
+                out[pos + 1usize].* = d[8..16].as(u8);
+                out[pos + 2usize].* = d[16..24].as(u8);
+                out[pos + 3usize].* = d[24..32].as(u8);
+                pos += 4usize;
+            }
+            EncodedMem { bytes: out, len: pos.as(u8), rex_x: 0, rex_b: base.hi1() }
+        },
+        .base_index { base, index, scale, disp } => {
+            -- Intel SDM Vol.2 §2.2.1.2: `rsp` (code 4, REX.X=0) cannot be encoded as SIB index;
+            -- `r12` (code 12, REX.X=1) IS a legal index register!
+            if index == Gpr64.rsp {
+                return error X86EncodeErr.InvalidIndexRegister;
+            }
+            var pos = 0usize;
+            let force_disp8 = disp == 0i32 and base.is_rbp_or_r13();
+            let can_compress = (disp % scale_n) == 0i32 and fits_i8(disp / scale_n);
+            let mode: BitVec<2> = when {
+                disp == 0i32 and not force_disp8 => 0b00,
+                can_compress => 0b01,
+                else => 0b10,
+            }
+            let modrm = ModRmByte.mem(mode, reg_field, 0b100);
+            let sib = SibByte.make(scale, index.low3(), base.low3());
+            out[pos].* = modrm.to_u8();
+            out[pos + 1usize].* = sib.to_u8();
+            pos = 2usize;
+            if mode == 0b01 {
+                let compressed = disp / scale_n;
+                out[pos].* = compressed'bitvec[0..8].as(u8);
+                pos += 1usize;
+            } else if mode == 0b10 {
+                let d = disp'bitvec;
+                out[pos].* = d[0..8].as(u8);
+                out[pos + 1usize].* = d[8..16].as(u8);
+                out[pos + 2usize].* = d[16..24].as(u8);
+                out[pos + 3usize].* = d[24..32].as(u8);
+                pos += 4usize;
+            }
+            EncodedMem { bytes: out, len: pos.as(u8), rex_x: index.hi1(), rex_b: base.hi1() }
+        },
+    }
+}
+
+pub fn encode_mem_operand(reg_field: BitVec<3>, addr: MemAddr) -> !X86EncodeErr EncodedMem {
+    encode_mem_operand_scaled(reg_field, addr, 1i32)
+}

@@ -1,0 +1,931 @@
+{-
+    `WasmModule`: Allocator-parametric DOD WebAssembly Core 2.0 binary module
+    builder and serializer (`\0asm\x01\0\0\0` + sections `1..=11` + custom `0`),
+    byte-compatible with `luna_hydrate.wasm_merge.parse_wasm_sections` and
+    enforcing Proposal 0002 Tier-1 Plugin sandbox isolation (zero host imports).
+-}
+use encode.WasmFuncBody;
+use errors.WasmErr;
+use leb128.{try_encode_sleb32, try_encode_sleb64, try_encode_uleb32}
+use luna_base.{ExtraSlice, deliver_domain_alloc, str_as_bytes}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+use types.{
+    ExternKind,
+    FuncType,
+    Limits,
+    SectionId,
+    ValType,
+    WasmFuncId,
+    WasmGlobalId,
+    WasmMemoryId,
+    WasmOp,
+    WasmTypeId,
+}
+
+pub const WASM_MAGIC_0: u8 = 0x00u8;
+pub const WASM_MAGIC_1: u8 = 0x61u8; -- 'a'
+pub const WASM_MAGIC_2: u8 = 0x73u8; -- 's'
+pub const WASM_MAGIC_3: u8 = 0x6Du8; -- 'm'
+pub const WASM_VERSION_0: u8 = 0x01u8;
+
+pub fn verify_wasm_binary_header(bytes: Slice<u8>) -> bool {
+    return false while bytes.len() < 8usize;
+    bytes[0usize].* == WASM_MAGIC_0
+        and bytes[1usize].* == WASM_MAGIC_1
+        and bytes[2usize].* == WASM_MAGIC_2
+        and bytes[3usize].* == WASM_MAGIC_3
+        and bytes[4usize].* == WASM_VERSION_0
+        and bytes[5usize].* == 0u8
+        and bytes[6usize].* == 0u8
+        and bytes[7usize].* == 0u8
+}
+
+pub enum WasmImportDesc {
+    func(WasmTypeId),
+    table { elem_ty: ValType, limits: Limits },
+    memory(Limits),
+    global { ty: ValType, mutable: bool },
+}
+
+derive Clone, Copy, Eq, Debug for WasmImportDesc;
+
+pub struct WasmImport {
+    pub module_name: ExtraSlice,
+    pub field_name: ExtraSlice,
+    pub desc: WasmImportDesc,
+}
+
+derive Clone, Copy, Eq, Debug for WasmImport;
+
+pub struct WasmTableDesc {
+    pub elem_ty: ValType,
+    pub limits: Limits,
+}
+
+derive Clone, Copy, Eq, Debug for WasmTableDesc;
+
+pub struct WasmGlobalDesc {
+    pub ty: ValType,
+    pub mutable: bool,
+    pub init_i64: i64,
+}
+
+derive Clone, Copy, Eq, Debug for WasmGlobalDesc;
+
+pub struct WasmExport {
+    pub name: ExtraSlice,
+    pub kind: ExternKind,
+    pub index: u32,
+}
+
+derive Clone, Copy, Eq, Debug for WasmExport;
+
+pub struct WasmElemSegment {
+    pub table_idx: u32,
+    pub offset_i32: i32,
+    pub funcs: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for WasmElemSegment;
+
+pub struct WasmDataSegment {
+    pub mem_idx: u32,
+    pub offset_i32: i32,
+    pub bytes: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for WasmDataSegment;
+
+pub struct WasmCustomSection {
+    pub name: ExtraSlice,
+    pub payload: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for WasmCustomSection;
+
+{- Flat DOD WebAssembly Core 2.0 module builder (all variable payloads live in contiguous slabs). -}
+pub struct WasmModule
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    val_types: Vec<ValType, .A = A, .allocator = allocator>,
+    str_bytes: Vec<u8, .A = A, .allocator = allocator>,
+    elem_funcs: Vec<u32, .A = A, .allocator = allocator>,
+    data_bytes: Vec<u8, .A = A, .allocator = allocator>,
+    types: Vec<FuncType, .A = A, .allocator = allocator>,
+    imports: Vec<WasmImport, .A = A, .allocator = allocator>,
+    imported_func_count: u32,
+    func_type_indices: Vec<WasmTypeId, .A = A, .allocator = allocator>,
+    tables: Vec<WasmTableDesc, .A = A, .allocator = allocator>,
+    memories: Vec<Limits, .A = A, .allocator = allocator>,
+    globals: Vec<WasmGlobalDesc, .A = A, .allocator = allocator>,
+    exports: Vec<WasmExport, .A = A, .allocator = allocator>,
+    start_func: ?WasmFuncId,
+    elements: Vec<WasmElemSegment, .A = A, .allocator = allocator>,
+    codes: Vec<WasmFuncBody<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    data_segments: Vec<WasmDataSegment, .A = A, .allocator = allocator>,
+    custom_sections: Vec<WasmCustomSection, .A = A, .allocator = allocator>,
+}
+
+fn try_emit_limits(out: *Vec<u8, .A = A, .allocator = alloc>, limits: Limits) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if limits.max is max_val? do {
+        out.try_push(0x01u8)!;
+        try_encode_uleb32<.A = A, .alloc = alloc>(out, limits.min)!;
+        try_encode_uleb32<.A = A, .alloc = alloc>(out, max_val)
+    } else {
+        out.try_push(0x00u8)!;
+        try_encode_uleb32<.A = A, .alloc = alloc>(out, limits.min)
+    }
+}
+
+fn try_emit_section(
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+    sec_id: SectionId,
+    payload: Slice<u8>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    out.try_push(sec_id.code())!;
+    try_encode_uleb32<.A = A, .alloc = alloc>(out, payload.len().as(u32))!;
+    out.try_reserve(payload.len())!;
+    for i in 0usize..payload.len() {
+        out.try_push(payload[i].*)!;
+    }
+}
+
+fn try_emit_name_bytes(
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+    slab: Slice<u8>,
+    slice: ExtraSlice,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    try_encode_uleb32<.A = A, .alloc = alloc>(out, slice.len)!;
+    let start = slice.start_usize();
+    let end = slice.end_usize();
+    out.try_reserve(end - start)!;
+    for i in start..end {
+        out.try_push(slab[i].*)!;
+    }
+}
+
+impl WasmModule<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn val_types_view(*self) -> MemoryView = self.val_types.buffer();
+
+    pub spec fn str_bytes_view(*self) -> MemoryView = self.str_bytes.buffer();
+
+    pub spec fn data_bytes_view(*self) -> MemoryView = self.data_bytes.buffer();
+
+    pub spec fn types_view(*self) -> MemoryView = self.types.buffer();
+
+    pub spec fn imports_view(*self) -> MemoryView = self.imports.buffer();
+
+    pub spec fn exports_view(*self) -> MemoryView = self.exports.buffer();
+
+    pub spec fn codes_view(*self) -> MemoryView = self.codes.buffer();
+
+    pub fn new() -> Self {
+        Self {
+            val_types: Vec<ValType, .A = A, .allocator = alloc>.new(),
+            str_bytes: Vec<u8, .A = A, .allocator = alloc>.new(),
+            elem_funcs: Vec<u32, .A = A, .allocator = alloc>.new(),
+            data_bytes: Vec<u8, .A = A, .allocator = alloc>.new(),
+            types: Vec<FuncType, .A = A, .allocator = alloc>.new(),
+            imports: Vec<WasmImport, .A = A, .allocator = alloc>.new(),
+            imported_func_count: 0u32,
+            func_type_indices: Vec<WasmTypeId, .A = A, .allocator = alloc>.new(),
+            tables: Vec<WasmTableDesc, .A = A, .allocator = alloc>.new(),
+            memories: Vec<Limits, .A = A, .allocator = alloc>.new(),
+            globals: Vec<WasmGlobalDesc, .A = A, .allocator = alloc>.new(),
+            exports: Vec<WasmExport, .A = A, .allocator = alloc>.new(),
+            start_func: null,
+            elements: Vec<WasmElemSegment, .A = A, .allocator = alloc>.new(),
+            codes: Vec<WasmFuncBody<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+            data_segments: Vec<WasmDataSegment, .A = A, .allocator = alloc>.new(),
+            custom_sections: Vec<WasmCustomSection, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn type_count(*self) -> usize = self.types.len();
+
+    pub fn import_count(*self) -> usize = self.imports.len();
+
+    pub fn imported_func_count(*self) -> u32 = self.imported_func_count.*;
+
+    pub fn defined_func_count(*self) -> usize = self.func_type_indices.len();
+
+    pub fn total_func_count(*self) -> usize =
+        self.imported_func_count.*.as(usize) + self.func_type_indices.len();
+
+    pub fn table_count(*self) -> usize = self.tables.len();
+
+    pub fn memory_count(*self) -> usize = self.memories.len();
+
+    pub fn global_count(*self) -> usize = self.globals.len();
+
+    pub fn export_count(*self) -> usize = self.exports.len();
+
+    pub fn data_count(*self) -> usize = self.data_segments.len();
+
+    pub fn custom_count(*self) -> usize = self.custom_sections.len();
+
+    pub fn start_func_id(*self) -> ?WasmFuncId = self.start_func.*;
+
+    pub fn type_at(*self, idx: usize) -> ?FuncType = self.types.get(idx);
+
+    pub fn val_type_at(*self, idx: usize) -> ?ValType = self.val_types.get(idx);
+
+    pub fn str_byte_at(*self, idx: usize) -> ?u8 = self.str_bytes.get(idx);
+
+    pub fn str_bytes_slice(*self) -> &self.str_bytes_view() Slice<u8> = self.str_bytes.as_slice();
+
+    pub fn import_at(*self, idx: usize) -> ?WasmImport = self.imports.get(idx);
+
+    pub fn memory_at(*self, idx: usize) -> ?Limits = self.memories.get(idx);
+
+    pub fn global_at(*self, idx: usize) -> ?WasmGlobalDesc = self.globals.get(idx);
+
+    pub fn export_at(*self, idx: usize) -> ?WasmExport = self.exports.get(idx);
+
+    pub fn func_type_at(*self, defined_idx: usize) -> ?WasmTypeId = self.func_type_indices.get(defined_idx);
+
+    pub fn code_at(
+        *self,
+        defined_idx: usize,
+    ) -> &self.codes_view() ?*WasmFuncBody<.A = A, .allocator = alloc> =
+        self.codes.get_ref(defined_idx);
+
+    fn try_intern_bytes(*self, bytes: Slice<u8>) -> ![AllocErr, WasmErr] ExtraSlice {
+        let start = self.str_bytes.len();
+        let len = bytes.len();
+        return error WasmErr.ModuleTooLarge while start + len > u32.MAX.as(usize);
+        self.str_bytes.try_reserve(len)!;
+        for i in 0usize..len {
+            self.str_bytes.try_push(bytes[i].*)!;
+        }
+        let slice? = ExtraSlice.new(start.as(u32), len.as(u32)) else {
+            return error WasmErr.ModuleTooLarge;
+        }
+        slice
+    }
+
+    fn try_intern_data(*self, bytes: Slice<u8>) -> ![AllocErr, WasmErr] ExtraSlice {
+        let start = self.data_bytes.len();
+        let len = bytes.len();
+        return error WasmErr.ModuleTooLarge while start + len > u32.MAX.as(usize);
+        self.data_bytes.try_reserve(len)!;
+        for i in 0usize..len {
+            self.data_bytes.try_push(bytes[i].*)!;
+        }
+        let slice? = ExtraSlice.new(start.as(u32), len.as(u32)) else {
+            return error WasmErr.ModuleTooLarge;
+        }
+        slice
+    }
+
+    fn try_push_val_types(*self, tys: Slice<ValType>) -> ![AllocErr, WasmErr] ExtraSlice {
+        let start = self.val_types.len();
+        let len = tys.len();
+        return error WasmErr.ModuleTooLarge while start + len > u32.MAX.as(usize);
+        self.val_types.try_reserve(len)!;
+        for i in 0usize..len {
+            self.val_types.try_push(tys[i].*)!;
+        }
+        let slice? = ExtraSlice.new(start.as(u32), len.as(u32)) else {
+            return error WasmErr.ModuleTooLarge;
+        }
+        slice
+    }
+
+    pub fn try_add_type(
+        *self,
+        params: Slice<ValType>,
+        results: Slice<ValType>,
+    ) -> ![AllocErr, WasmErr] WasmTypeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(params, results, .heap)
+                and write(.heap)
+                and kill(self.val_types_view(), self.types_view(), .heap)
+                and system(),
+    {
+        let idx = self.types.len();
+        let id? = WasmTypeId.from_index(idx) else { return error WasmErr.ModuleTooLarge; }
+        let params_slice = self.try_push_val_types(params)!;
+        let results_slice = self.try_push_val_types(results)!;
+        self.types.try_push(FuncType { params: params_slice, results: results_slice })!;
+        id
+    }
+
+    pub fn add_type(
+        *self,
+        params: Slice<ValType>,
+        results: Slice<ValType>,
+    ) -> !DecideAllocErr(alloc) !WasmErr WasmTypeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(params, results, .heap)
+                and write(.heap)
+                and kill(self.val_types_view(), self.types_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(WasmErr, self.try_add_type(params, results))
+    }
+
+    pub fn try_add_import(
+        *self,
+        module_name: str,
+        field_name: str,
+        desc: WasmImportDesc,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(module_name, field_name, .heap)
+                and write(.heap)
+                and kill(self.str_bytes_view(), self.imports_view(), .heap)
+                and system(),
+    {
+        if desc is .func(tid) do {
+            return error WasmErr.InvalidTypeIndex while tid.index() >= self.types.len();
+            self.imported_func_count.* += 1u32;
+        }
+        let mod_slice = self.try_intern_bytes(str_as_bytes(module_name))!;
+        let field_slice = self.try_intern_bytes(str_as_bytes(field_name))!;
+        self.imports.try_push(WasmImport { module_name: mod_slice, field_name: field_slice, desc: desc })!;
+    }
+
+    pub fn add_import(
+        *self,
+        module_name: str,
+        field_name: str,
+        desc: WasmImportDesc,
+    ) -> !DecideAllocErr(alloc) !WasmErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(module_name, field_name, .heap)
+                and write(.heap)
+                and kill(self.str_bytes_view(), self.imports_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(WasmErr, self.try_add_import(module_name, field_name, desc))
+    }
+
+    pub fn try_add_func(
+        *self,
+        type_id: WasmTypeId,
+        body: WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> ![AllocErr, WasmErr] WasmFuncId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.func_type_indices.buffer(), self.codes_view(), .heap)
+                and system(),
+    {
+        return error WasmErr.InvalidTypeIndex while type_id.index() >= self.types.len();
+        let total_idx = self.imported_func_count.*.as(usize) + self.func_type_indices.len();
+        let func_id? = WasmFuncId.from_index(total_idx) else { return error WasmErr.ModuleTooLarge; }
+        self.func_type_indices.try_reserve(1usize)!;
+        self.codes.try_reserve(1usize)!;
+        self.func_type_indices.try_push(type_id)!;
+        self.codes.try_push(body)!;
+        func_id
+    }
+
+    pub fn add_func(
+        *self,
+        type_id: WasmTypeId,
+        body: WasmFuncBody<.A = A, .allocator = alloc>,
+    ) -> !DecideAllocErr(alloc) !WasmErr WasmFuncId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.func_type_indices.buffer(), self.codes_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(WasmErr, self.try_add_func(type_id, body))
+    }
+
+    pub fn try_add_table(*self, elem_ty: ValType, limits: Limits) -> !AllocErr u32
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.tables.buffer(), .heap)
+                and system(),
+    {
+        let idx = self.tables.len().as(u32);
+        self.tables.try_push(WasmTableDesc { elem_ty: elem_ty, limits: limits })!;
+        idx
+    }
+
+    pub fn add_table(*self, elem_ty: ValType, limits: Limits) -> !DecideAllocErr(alloc) u32
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.tables.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_add_table(elem_ty, limits))
+    }
+
+    pub fn try_add_memory(*self, limits: Limits) -> ![AllocErr, WasmErr] WasmMemoryId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.memories.buffer(), .heap)
+                and system(),
+    {
+        let idx = self.memories.len();
+        let id? = WasmMemoryId.from_index(idx) else { return error WasmErr.ModuleTooLarge; }
+        self.memories.try_push(limits)!;
+        id
+    }
+
+    pub fn add_memory(*self, limits: Limits) -> !DecideAllocErr(alloc) !WasmErr WasmMemoryId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.memories.buffer(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(WasmErr, self.try_add_memory(limits))
+    }
+
+    pub fn try_add_global(
+        *self,
+        ty: ValType,
+        mutable: bool,
+        init_i64: i64,
+    ) -> ![AllocErr, WasmErr] WasmGlobalId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.globals.buffer(), .heap)
+                and system(),
+    {
+        let idx = self.globals.len();
+        let id? = WasmGlobalId.from_index(idx) else { return error WasmErr.ModuleTooLarge; }
+        self.globals.try_push(WasmGlobalDesc { ty: ty, mutable: mutable, init_i64: init_i64 })!;
+        id
+    }
+
+    pub fn add_global(
+        *self,
+        ty: ValType,
+        mutable: bool,
+        init_i64: i64,
+    ) -> !DecideAllocErr(alloc) !WasmErr WasmGlobalId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.globals.buffer(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(WasmErr, self.try_add_global(ty, mutable, init_i64))
+    }
+
+    pub fn try_add_export(*self, name: str, kind: ExternKind, index: u32) -> ![AllocErr, WasmErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(name, .heap)
+                and write(.heap)
+                and kill(self.str_bytes_view(), self.exports_view(), .heap)
+                and system(),
+    {
+        let name_slice = self.try_intern_bytes(str_as_bytes(name))!;
+        self.exports.try_push(WasmExport { name: name_slice, kind: kind, index: index })!;
+    }
+
+    pub fn add_export(
+        *self,
+        name: str,
+        kind: ExternKind,
+        index: u32,
+    ) -> !DecideAllocErr(alloc) !WasmErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(name, .heap)
+                and write(.heap)
+                and kill(self.str_bytes_view(), self.exports_view(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(WasmErr, self.try_add_export(name, kind, index))
+    }
+
+    pub fn set_start(*self, func_id: WasmFuncId) -> !WasmErr void {
+        return error WasmErr.InvalidFuncIndex while func_id.index() >= self.total_func_count();
+        self.start_func.* = func_id;
+    }
+
+    pub fn try_add_element(
+        *self,
+        table_idx: u32,
+        offset_i32: i32,
+        funcs: Slice<WasmFuncId>,
+    ) -> ![AllocErr, WasmErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(funcs, .heap)
+                and write(.heap)
+                and kill(self.elem_funcs.buffer(), self.elements.buffer(), .heap)
+                and system(),
+    {
+        let start = self.elem_funcs.len();
+        let len = funcs.len();
+        return error WasmErr.ModuleTooLarge while start + len > u32.MAX.as(usize);
+        self.elem_funcs.try_reserve(len)!;
+        for i in 0usize..len {
+            self.elem_funcs.try_push(funcs[i].*.raw_u32())!;
+        }
+        let slice? = ExtraSlice.new(start.as(u32), len.as(u32)) else {
+            return error WasmErr.ModuleTooLarge;
+        }
+        self
+            .elements
+            .try_push(WasmElemSegment { table_idx: table_idx, offset_i32: offset_i32, funcs: slice })!;
+    }
+
+    pub fn try_add_data(*self, mem_idx: u32, offset_i32: i32, bytes: Slice<u8>) -> ![AllocErr, WasmErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(bytes, .heap)
+                and write(.heap)
+                and kill(self.data_bytes_view(), self.data_segments.buffer(), .heap)
+                and system(),
+    {
+        return error WasmErr.InvalidMemoryIndex while mem_idx.as(usize) >= self.memories.len();
+        let slice = self.try_intern_data(bytes)!;
+        self
+            .data_segments
+            .try_push(WasmDataSegment { mem_idx: mem_idx, offset_i32: offset_i32, bytes: slice })!;
+    }
+
+    pub fn add_data(
+        *self,
+        mem_idx: u32,
+        offset_i32: i32,
+        bytes: Slice<u8>,
+    ) -> !DecideAllocErr(alloc) !WasmErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(bytes, .heap)
+                and write(.heap)
+                and kill(self.data_bytes_view(), self.data_segments.buffer(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(WasmErr, self.try_add_data(mem_idx, offset_i32, bytes))
+    }
+
+    pub fn try_add_custom_section(*self, name: str, payload: Slice<u8>) -> ![AllocErr, WasmErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(name, payload, .heap)
+                and write(.heap)
+                and kill(
+                    self.str_bytes_view(),
+                    self.data_bytes_view(),
+                    self.custom_sections.buffer(),
+                    .heap,
+                )
+                and system(),
+    {
+        let name_slice = self.try_intern_bytes(str_as_bytes(name))!;
+        let payload_slice = self.try_intern_data(payload)!;
+        self.custom_sections.try_push(WasmCustomSection { name: name_slice, payload: payload_slice })!;
+    }
+
+    pub fn add_custom_section(*self, name: str, payload: Slice<u8>) -> !DecideAllocErr(alloc) !WasmErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(name, payload, .heap)
+                and write(.heap)
+                and kill(
+                    self.str_bytes_view(),
+                    self.data_bytes_view(),
+                    self.custom_sections.buffer(),
+                    .heap,
+                )
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(WasmErr, self.try_add_custom_section(name, payload))
+    }
+
+    {-
+        Proposal 0002 Tier-1 Plugin sandbox invariant:
+        pure compiler-plugin Wasm modules MUST NOT import any external WASI or
+        host capability (zero I/O, zero filesystem, zero network).
+    -}
+    pub fn validate_tier1_sandbox(*self) -> !WasmErr void {
+        return error WasmErr.SandboxViolation while not self.imports.is_empty();
+        if self.start_func.* is sf? do {
+            return error WasmErr.InvalidFuncIndex while sf.index() >= self.total_func_count();
+        }
+    }
+
+    {- Serialize the entire module to canonical WebAssembly Core 2.0 binary wire format. -}
+    pub fn try_emit_binary(*self) -> ![AllocErr, WasmErr] Vec<u8, .A = A, .allocator = alloc> {
+        var out = Vec<u8, .A = A, .allocator = alloc>.new();
+        out.try_reserve(64usize)!;
+
+        -- Standard 8-byte Wasm v1 magic + version header: \0asm\x01\0\0\0
+        out.try_push(WASM_MAGIC_0)!;
+        out.try_push(WASM_MAGIC_1)!;
+        out.try_push(WASM_MAGIC_2)!;
+        out.try_push(WASM_MAGIC_3)!;
+        out.try_push(WASM_VERSION_0)!;
+        out.try_push(0u8)!;
+        out.try_push(0u8)!;
+        out.try_push(0u8)!;
+
+        -- Section 1: Type section
+        if not self.types.is_empty() {
+            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, self.types.len().as(u32))!;
+            for i in 0usize..self.types.len() {
+                let ft = self.types.get(i).unwrap();
+                payload.try_push(0x60u8)!; -- functype tag
+                try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, ft.params.len)!;
+                let p_start = ft.params.start_usize();
+                let p_end = ft.params.end_usize();
+                for j in p_start..p_end {
+                    payload.try_push(self.val_types.get(j).unwrap().code())!;
+                }
+                try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, ft.results.len)!;
+                let r_start = ft.results.start_usize();
+                let r_end = ft.results.end_usize();
+                for j in r_start..r_end {
+                    payload.try_push(self.val_types.get(j).unwrap().code())!;
+                }
+            }
+            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.type_sec, payload.as_slice())!;
+        }
+
+        -- Section 2: Import section
+        if not self.imports.is_empty() {
+            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, self.imports.len().as(u32))!;
+            let slab = self.str_bytes.as_slice();
+            for i in 0usize..self.imports.len() {
+                let imp = self.imports.get(i).unwrap();
+                try_emit_name_bytes<.A = A, .alloc = alloc>(payload.ref, slab, imp.module_name)!;
+                try_emit_name_bytes<.A = A, .alloc = alloc>(payload.ref, slab, imp.field_name)!;
+                imp.desc match {
+                    .func(tid) => {
+                        payload.try_push(ExternKind.func.code())!;
+                        try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, tid.raw_u32())!;
+                    },
+                    .table { elem_ty, limits } => {
+                        payload.try_push(ExternKind.table.code())!;
+                        payload.try_push(elem_ty.code())!;
+                        try_emit_limits<.A = A, .alloc = alloc>(payload.ref, limits)!;
+                    },
+                    .memory(limits) => {
+                        payload.try_push(ExternKind.memory.code())!;
+                        try_emit_limits<.A = A, .alloc = alloc>(payload.ref, limits)!;
+                    },
+                    .global { ty, mutable } => {
+                        payload.try_push(ExternKind.global.code())!;
+                        payload.try_push(ty.code())!;
+                        payload.try_push(if mutable { 1u8 } else { 0u8 })!;
+                    },
+                }
+            }
+            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.import_sec, payload.as_slice())!;
+        }
+
+        -- Section 3: Function section
+        if not self.func_type_indices.is_empty() {
+            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, self.func_type_indices.len().as(u32))!;
+            for i in 0usize..self.func_type_indices.len() {
+                let tid = self.func_type_indices.get(i).unwrap();
+                try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, tid.raw_u32())!;
+            }
+            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.function_sec, payload.as_slice())!;
+        }
+
+        -- Section 4: Table section
+        if not self.tables.is_empty() {
+            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, self.tables.len().as(u32))!;
+            for i in 0usize..self.tables.len() {
+                let tbl = self.tables.get(i).unwrap();
+                payload.try_push(tbl.elem_ty.code())!;
+                try_emit_limits<.A = A, .alloc = alloc>(payload.ref, tbl.limits)!;
+            }
+            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.table_sec, payload.as_slice())!;
+        }
+
+        -- Section 5: Memory section
+        if not self.memories.is_empty() {
+            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, self.memories.len().as(u32))!;
+            for i in 0usize..self.memories.len() {
+                let limits = self.memories.get(i).unwrap();
+                try_emit_limits<.A = A, .alloc = alloc>(payload.ref, limits)!;
+            }
+            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.memory_sec, payload.as_slice())!;
+        }
+
+        -- Section 6: Global section
+        if not self.globals.is_empty() {
+            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, self.globals.len().as(u32))!;
+            for i in 0usize..self.globals.len() {
+                let g = self.globals.get(i).unwrap();
+                payload.try_push(g.ty.code())!;
+                payload.try_push(if g.mutable { 1u8 } else { 0u8 })!;
+                g.ty match {
+                    .i32 => {
+                        payload.try_push(WasmOp.i32_const.code())!;
+                        try_encode_sleb32<.A = A, .alloc = alloc>(payload.ref, g.init_i64.as(i32))!;
+                    },
+                    .i64 => {
+                        payload.try_push(WasmOp.i64_const.code())!;
+                        try_encode_sleb64<.A = A, .alloc = alloc>(payload.ref, g.init_i64)!;
+                    },
+                    .f32 => {
+                        payload.try_push(WasmOp.f32_const.code())!;
+                        let raw32 = g.init_i64'bitvec[0..32].as(u32);
+                        payload.try_push(raw32'bitvec[0..8].as(u8))!;
+                        payload.try_push(raw32'bitvec[8..16].as(u8))!;
+                        payload.try_push(raw32'bitvec[16..24].as(u8))!;
+                        payload.try_push(raw32'bitvec[24..32].as(u8))!;
+                    },
+                    .f64 => {
+                        payload.try_push(WasmOp.f64_const.code())!;
+                        let raw64 = g.init_i64'bitvec.as(u64);
+                        payload.try_push(raw64'bitvec[0..8].as(u8))!;
+                        payload.try_push(raw64'bitvec[8..16].as(u8))!;
+                        payload.try_push(raw64'bitvec[16..24].as(u8))!;
+                        payload.try_push(raw64'bitvec[24..32].as(u8))!;
+                        payload.try_push(raw64'bitvec[32..40].as(u8))!;
+                        payload.try_push(raw64'bitvec[40..48].as(u8))!;
+                        payload.try_push(raw64'bitvec[48..56].as(u8))!;
+                        payload.try_push(raw64'bitvec[56..64].as(u8))!;
+                    },
+                    _ => return error WasmErr.UnsupportedFlowOp,
+                }
+                payload.try_push(WasmOp.end.code())!;
+            }
+            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.global_sec, payload.as_slice())!;
+        }
+
+        -- Section 7: Export section
+        if not self.exports.is_empty() {
+            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, self.exports.len().as(u32))!;
+            let slab = self.str_bytes.as_slice();
+            for i in 0usize..self.exports.len() {
+                let exp = self.exports.get(i).unwrap();
+                try_emit_name_bytes<.A = A, .alloc = alloc>(payload.ref, slab, exp.name)!;
+                payload.try_push(exp.kind.code())!;
+                try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, exp.index)!;
+            }
+            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.export_sec, payload.as_slice())!;
+        }
+
+        -- Section 8: Start section
+        if self.start_func.* is sf? do {
+            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, sf.raw_u32())!;
+            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.start_sec, payload.as_slice())!;
+        }
+
+        -- Section 9: Element section (active table 0 segments)
+        if not self.elements.is_empty() {
+            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, self.elements.len().as(u32))!;
+            for i in 0usize..self.elements.len() {
+                let elem = self.elements.get(i).unwrap();
+                if elem.table_idx == 0u32 {
+                    payload.try_push(0x00u8)!; -- active table 0, funcidx vec
+                    payload.try_push(WasmOp.i32_const.code())!;
+                    try_encode_sleb32<.A = A, .alloc = alloc>(payload.ref, elem.offset_i32)!;
+                    payload.try_push(WasmOp.end.code())!;
+                } else {
+                    payload.try_push(0x02u8)!; -- active explicit table index, elemkind + funcidx vec
+                    try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, elem.table_idx)!;
+                    payload.try_push(WasmOp.i32_const.code())!;
+                    try_encode_sleb32<.A = A, .alloc = alloc>(payload.ref, elem.offset_i32)!;
+                    payload.try_push(WasmOp.end.code())!;
+                    payload.try_push(0x00u8)!; -- elemkind = funcref
+                }
+                try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, elem.funcs.len)!;
+                let s = elem.funcs.start_usize();
+                let e = elem.funcs.end_usize();
+                for j in s..e {
+                    try_encode_uleb32<
+                        .A = A,
+                        .alloc = alloc>(payload.ref, self.elem_funcs.get(j).unwrap())!;
+                }
+            }
+            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.element_sec, payload.as_slice())!;
+        }
+
+        -- Section 10: Code section
+        if not self.codes.is_empty() {
+            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, self.codes.len().as(u32))!;
+            for i in 0usize..self.codes.len() {
+                let body = self.codes.get_ref(i).unwrap();
+                body.try_encode_code_entry<.OA = A, .oa = alloc>(payload.ref)!;
+            }
+            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.code_sec, payload.as_slice())!;
+        }
+
+        -- Section 11: Data section (active memory segments)
+        if not self.data_segments.is_empty() {
+            var payload = Vec<u8, .A = A, .allocator = alloc>.new();
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, self.data_segments.len().as(u32))!;
+            for i in 0usize..self.data_segments.len() {
+                let seg = self.data_segments.get(i).unwrap();
+                if seg.mem_idx == 0u32 {
+                    payload.try_push(0x00u8)!; -- active memory 0
+                } else {
+                    payload.try_push(0x02u8)!; -- active explicit memory index
+                    try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, seg.mem_idx)!;
+                }
+                payload.try_push(WasmOp.i32_const.code())!;
+                try_encode_sleb32<.A = A, .alloc = alloc>(payload.ref, seg.offset_i32)!;
+                payload.try_push(WasmOp.end.code())!;
+                try_encode_uleb32<.A = A, .alloc = alloc>(payload.ref, seg.bytes.len)!;
+                let s = seg.bytes.start_usize();
+                let e = seg.bytes.end_usize();
+                payload.try_reserve(e - s)!;
+                for j in s..e {
+                    payload.try_push(self.data_bytes.get(j).unwrap())!;
+                }
+            }
+            try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.data_sec, payload.as_slice())!;
+        }
+
+        -- Section 0: Custom sections (appended deterministically after standard sections)
+        if not self.custom_sections.is_empty() {
+            let slab = self.str_bytes.as_slice();
+            for i in 0usize..self.custom_sections.len() {
+                let custom = self.custom_sections.get(i).unwrap();
+                var payload = Vec<u8, .A = A, .allocator = alloc>.new();
+                try_emit_name_bytes<.A = A, .alloc = alloc>(payload.ref, slab, custom.name)!;
+                let s = custom.payload.start_usize();
+                let e = custom.payload.end_usize();
+                payload.try_reserve(e - s)!;
+                for j in s..e {
+                    payload.try_push(self.data_bytes.get(j).unwrap())!;
+                }
+                try_emit_section<.A = A, .alloc = alloc>(out.ref, SectionId.custom, payload.as_slice())!;
+            }
+        }
+
+        out
+    }
+
+    pub fn emit_binary(*self) -> !DecideAllocErr(alloc) !WasmErr Vec<u8, .A = A, .allocator = alloc> {
+        deliver_domain_alloc<alloc>(WasmErr, self.try_emit_binary())
+    }
+}

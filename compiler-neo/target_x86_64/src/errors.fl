@@ -1,0 +1,33 @@
+{-
+    Structured encoding, addressing, branch-fixup, and codegen error types for `luna_target_x86_64`.
+-}
+use std.prelude.*;
+
+pub enum X86EncodeErr {
+    InvalidLabel,
+    LabelAlreadyBound,
+    UnboundLabel,
+    BranchDisplacementOutOfRange,
+    InvalidIndexRegister,
+    InvalidScale,
+    InvalidRegisterForEncoding,
+    InvalidEvexMask,
+    InvalidImmediateWidth,
+    CodeBufferOverflow,
+    PatchOffsetOutOfBounds,
+}
+
+derive Clone, Copy, Eq, Debug for X86EncodeErr;
+
+pub enum X86CodegenErr {
+    FrameBoundExceeded { actual: u32, limit: u32 },
+    UnsupportedFlowOp,
+    UnsupportedMachOpcode,
+    UnallocatedVReg,
+    MalformedFlowGraph,
+    InvalidMachOperand,
+    MachIrFailure,
+    EncodeFailure(X86EncodeErr),
+}
+
+derive Clone, Copy, Eq, Debug for X86CodegenErr;

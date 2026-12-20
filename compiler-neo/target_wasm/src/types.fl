@@ -1,0 +1,398 @@
+{-
+    Zero-niche `discrete_tag` Wasm32 handles (`Type.size_of(?Id) == 4usize`)
+    and WebAssembly Core 2.0 MVP + Bulk Memory (`0xFC`) + SIMD128 (`0xFD`)
+    `pattern enum` wire encodings.
+-}
+use builtin.fmt.{ByteWriter, Debug}
+use luna_base.ExtraSlice;
+use std.hash.{Hash, Hasher}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+-- Shared 31-bit dense index wrapped in phantom tags (preserves 4B ?WasmId niche).
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum WasmDenseU31 {
+    at: 0b0 (index: BitVec<31>),
+}
+
+impl Clone for WasmDenseU31 {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for WasmDenseU31 {}
+
+pub struct WasmId where Tag {
+    raw: WasmDenseU31,
+}
+
+impl Clone for WasmId<Tag> where Tag {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for WasmId<Tag> where Tag {}
+
+impl Eq for WasmId<Tag> where Tag {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl Ord for WasmId<Tag> where Tag {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.raw_u32();
+        let b = other.*.raw_u32();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for WasmId<Tag> where Tag {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u32(self.*.raw_u32());
+    }
+}
+
+impl Debug for WasmId<Tag> where Tag {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("WasmId(")!;
+        let bits = self.*.raw_u32();
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+unsafe impl Send for WasmId<Tag> where Tag {}
+
+unsafe impl Sync for WasmId<Tag> where Tag {}
+
+impl WasmId<Tag> where Tag {
+    pub pure fn new(raw: u32) -> ?Self {
+        let dense = WasmDenseU31.try_from(raw)?;
+        Self { raw: dense }
+    }
+
+    pub pure fn from_index(i: usize) -> ?Self {
+        return null while i >= 0x8000_0000usize;
+        Self.new(i.as(u32))
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self.raw'bitvec.as(u32);
+
+    pub pure fn index(self) -> usize = self.raw'bitvec.as(usize);
+}
+
+pub struct WasmTypeTag {}
+
+pub struct WasmFuncTag {}
+
+pub struct WasmLocalTag {}
+
+pub struct WasmGlobalTag {}
+
+pub struct WasmMemoryTag {}
+
+pub typealias WasmTypeId = WasmId<WasmTypeTag>;
+pub typealias WasmFuncId = WasmId<WasmFuncTag>;
+pub typealias WasmLocalId = WasmId<WasmLocalTag>;
+pub typealias WasmGlobalId = WasmId<WasmGlobalTag>;
+pub typealias WasmMemoryId = WasmId<WasmMemoryTag>;
+
+{- WebAssembly 2.0 binary value types (1B zero-niche handle). -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum ValType {
+    i32 = 0x7F,
+    i64 = 0x7E,
+    f32 = 0x7D,
+    f64 = 0x7C,
+    v128 = 0x7B,
+    funcref = 0x70,
+    externref = 0x6F,
+}
+
+derive Clone, Copy, Eq, Debug for ValType;
+
+impl ValType {
+    pub pure fn code(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn from_code(raw: u8) -> ?Self = Self.try_from(raw);
+
+    pub pure fn name(self) -> str {
+        self match {
+            .i32 => "i32",
+            .i64 => "i64",
+            .f32 => "f32",
+            .f64 => "f64",
+            .v128 => "v128",
+            .funcref => "funcref",
+            .externref => "externref",
+        }
+    }
+}
+
+pub enum BlockType {
+    empty,
+    val(ValType),
+    type_idx(WasmTypeId),
+}
+
+derive Clone, Copy, Eq, Debug for BlockType;
+
+{- WebAssembly 2.0 standard section IDs (0..=11, 1B zero-niche). -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum SectionId {
+    custom = 0,
+    type_sec = 1,
+    import_sec = 2,
+    function_sec = 3,
+    table_sec = 4,
+    memory_sec = 5,
+    global_sec = 6,
+    export_sec = 7,
+    start_sec = 8,
+    element_sec = 9,
+    code_sec = 10,
+    data_sec = 11,
+}
+
+derive Clone, Copy, Eq, Debug for SectionId;
+
+impl SectionId {
+    pub pure fn code(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn from_code(raw: u8) -> ?Self = Self.try_from(raw);
+}
+
+{- Export / Import external descriptor tag (0..=3, 1B zero-niche). -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum ExternKind {
+    func = 0,
+    table = 1,
+    memory = 2,
+    global = 3,
+}
+
+derive Clone, Copy, Eq, Debug for ExternKind;
+
+impl ExternKind {
+    pub pure fn code(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn name(self) -> str {
+        self match {
+            .func => "func",
+            .table => "table",
+            .memory => "memory",
+            .global => "global",
+        }
+    }
+}
+
+pub struct Limits {
+    pub min: u32,
+    pub max: ?u32 = null,
+}
+
+derive Clone, Copy, Eq, Debug for Limits;
+
+pub struct FuncType {
+    pub params: ExtraSlice,
+    pub results: ExtraSlice,
+}
+
+derive Clone, Copy, Eq, Debug for FuncType;
+
+{- Exact WebAssembly Core 2.0 single-byte opcodes (MVP + 0xFC/0xFD prefix escape). -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum WasmOp {
+    -- Control flow
+    unreachable = 0x00,
+    nop = 0x01,
+    block = 0x02,
+    loop_op = 0x03,
+    if_op = 0x04,
+    else_op = 0x05,
+    end = 0x0B,
+    br = 0x0C,
+    br_if = 0x0D,
+    br_table = 0x0E,
+    ret = 0x0F,
+    call = 0x10,
+    call_indirect = 0x11,
+
+    -- Parametric
+    drop = 0x1A,
+    select = 0x1B,
+
+    -- Variable access
+    local_get = 0x20,
+    local_set = 0x21,
+    local_tee = 0x22,
+    global_get = 0x23,
+    global_set = 0x24,
+
+    -- Linear memory
+    i32_load = 0x28,
+    i64_load = 0x29,
+    f32_load = 0x2A,
+    f64_load = 0x2B,
+    i32_load8_s = 0x2C,
+    i32_load8_u = 0x2D,
+    i32_load16_u = 0x2F,
+    i32_store = 0x36,
+    i64_store = 0x37,
+    f32_store = 0x38,
+    f64_store = 0x39,
+    i32_store8 = 0x3A,
+    i32_store16 = 0x3B,
+    memory_size = 0x3F,
+    memory_grow = 0x40,
+
+    -- Constants
+    i32_const = 0x41,
+    i64_const = 0x42,
+    f32_const = 0x43,
+    f64_const = 0x44,
+
+    -- i32 comparisons
+    i32_eqz = 0x45,
+    i32_eq = 0x46,
+    i32_ne = 0x47,
+    i32_lt_s = 0x48,
+    i32_lt_u = 0x49,
+    i32_gt_s = 0x4A,
+    i32_gt_u = 0x4B,
+    i32_le_s = 0x4C,
+    i32_le_u = 0x4D,
+    i32_ge_s = 0x4E,
+    i32_ge_u = 0x4F,
+
+    -- i64 comparisons
+    i64_eqz = 0x50,
+    i64_eq = 0x51,
+    i64_ne = 0x52,
+    i64_lt_s = 0x53,
+    i64_lt_u = 0x54,
+    i64_gt_s = 0x55,
+    i64_gt_u = 0x56,
+    i64_le_s = 0x57,
+    i64_le_u = 0x58,
+    i64_ge_s = 0x59,
+    i64_ge_u = 0x5A,
+
+    -- i32 arithmetic & bitops
+    i32_clz = 0x67,
+    i32_ctz = 0x68,
+    i32_popcnt = 0x69,
+    i32_add = 0x6A,
+    i32_sub = 0x6B,
+    i32_mul = 0x6C,
+    i32_div_s = 0x6D,
+    i32_div_u = 0x6E,
+    i32_rem_s = 0x6F,
+    i32_rem_u = 0x70,
+    i32_and = 0x71,
+    i32_or = 0x72,
+    i32_xor = 0x73,
+    i32_shl = 0x74,
+    i32_shr_s = 0x75,
+    i32_shr_u = 0x76,
+    i32_rotl = 0x77,
+    i32_rotr = 0x78,
+
+    -- i64 arithmetic & bitops
+    i64_clz = 0x79,
+    i64_ctz = 0x7A,
+    i64_popcnt = 0x7B,
+    i64_add = 0x7C,
+    i64_sub = 0x7D,
+    i64_mul = 0x7E,
+    i64_div_s = 0x7F,
+    i64_div_u = 0x80,
+    i64_rem_s = 0x81,
+    i64_rem_u = 0x82,
+    i64_and = 0x83,
+    i64_or = 0x84,
+    i64_xor = 0x85,
+    i64_shl = 0x86,
+    i64_shr_s = 0x87,
+    i64_shr_u = 0x88,
+    i64_rotl = 0x89,
+    i64_rotr = 0x8A,
+
+    -- f64 arithmetic
+    f64_add = 0xA0,
+    f64_sub = 0xA1,
+    f64_mul = 0xA2,
+    f64_div = 0xA3,
+
+    -- Conversions
+    i32_wrap_i64 = 0xA7,
+    i64_extend_i32_s = 0xAC,
+    i64_extend_i32_u = 0xAD,
+
+    -- Multi-byte prefixes
+    prefix_fc = 0xFC,
+    prefix_fd = 0xFD,
+}
+
+derive Clone, Copy, Eq, Debug for WasmOp;
+
+impl WasmOp {
+    pub pure fn code(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn from_code(raw: u8) -> ?Self = Self.try_from(raw);
+}
+
+{- WebAssembly Bulk Memory sub-opcodes following `0xFC`. -}
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum WasmBulkOp {
+    memory_copy = 10,
+    memory_fill = 11,
+}
+
+derive Clone, Copy, Eq, Debug for WasmBulkOp;
+
+impl WasmBulkOp {
+    pub pure fn code(self) -> u32 = self'bitvec.as(u32);
+}
+
+{- WebAssembly 2.0 SIMD128 sub-opcodes following `0xFD` (LEB128-encoded). -}
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum WasmSimdOp {
+    v128_load = 0,
+    v128_store = 11,
+    v128_const = 12,
+    i8x16_shuffle = 13,
+    i8x16_swizzle = 14,
+    i8x16_splat = 15,
+    i8x16_eq = 35,
+    i8x16_ne = 36,
+    i8x16_lt_u = 38,
+    i8x16_gt_u = 40,
+    v128_not = 77,
+    v128_and = 78,
+    v128_or = 80,
+    v128_xor = 81,
+    v128_any_true = 83,
+    i8x16_bitmask = 100,
+    i8x16_add = 110,
+    i8x16_sub = 113,
+    i8x16_min_u = 119,
+    i8x16_max_u = 121,
+}
+
+derive Clone, Copy, Eq, Debug for WasmSimdOp;
+
+impl WasmSimdOp {
+    pub pure fn code(self) -> u32 = self'bitvec.as(u32);
+}

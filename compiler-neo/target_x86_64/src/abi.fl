@@ -1,0 +1,220 @@
+{-
+    x86-64 calling conventions (`SysV64`, `FlurryFast`, `ColdCc`), allocatable /
+    caller-saved / callee-saved register masks, Linux x86-64 syscall registers,
+    and Proposal 0004 zero-TLS OSDC 64-byte context-switch layout descriptors.
+-}
+use builtin.fmt.{ByteWriter, Debug, Display}
+use regs.{Gpr64, XmmReg}
+use std.prelude.*;
+
+pub enum CallingConv {
+    sysv64,
+    flurry_fast,
+    cold_cc,
+}
+
+derive Clone, Copy, Eq, Debug for CallingConv;
+
+impl CallingConv {
+    pub pure fn name(self) -> str {
+        self match {
+            .sysv64 => "sysv64",
+            .flurry_fast => "flurry_fast",
+            .cold_cc => "cold_cc",
+        }
+    }
+}
+
+{- Compact bitmask specification of an x86-64 calling convention. -}
+pub struct AbiRegSpec {
+    pub cc: CallingConv,
+    pub gp_arg_count: u8,
+    pub gp_ret_count: u8,
+    pub xmm_arg_count: u8,
+    pub xmm_ret_count: u8,
+    pub stack_align: u8,
+    pub red_zone_bytes: u8,
+    pub ipra_shrinkable: bool,
+    pub gp_args: Array<Gpr64, 8usize>,
+    pub gp_rets: Array<Gpr64, 4usize>,
+    pub gp_allocatable: BitVec<16>,
+    pub gp_callee_saved: BitVec<16>,
+    pub gp_caller_saved: BitVec<16>,
+    pub xmm_caller_saved: BitVec<16>,
+}
+
+derive Clone, Copy, Eq for AbiRegSpec;
+
+impl Debug for AbiRegSpec {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("AbiRegSpec(")!;
+        output.write_str(self.cc.*.name())!;
+        output.write_str(")")
+    }
+}
+
+pub pure fn gp_mask_2(a: Gpr64, b: Gpr64) -> BitVec<16> = a.bit_mask() or b.bit_mask();
+
+pub pure fn gp_mask_6(a: Gpr64, b: Gpr64, c: Gpr64, d: Gpr64, e: Gpr64, f: Gpr64) -> BitVec<16> {
+    a.bit_mask() or b.bit_mask() or c.bit_mask() or d.bit_mask() or e.bit_mask() or f.bit_mask()
+}
+
+impl AbiRegSpec {
+    -- Allocatable GPRs exclude `rsp` (stack pointer) and `rbp` (frame pointer).
+    pub pure fn default_gp_allocatable() -> BitVec<16> {
+        let reserved = gp_mask_2(Gpr64.rsp, Gpr64.rbp);
+        not reserved
+    }
+
+    -- Standard System V AMD64 ABI (`^attrs.abi(.c)`).
+    pub pure fn sysv64() -> Self {
+        let callee = gp_mask_6(Gpr64.rbx, Gpr64.rbp, Gpr64.r12, Gpr64.r13, Gpr64.r14, Gpr64.r15);
+        let caller = not (callee or Gpr64.rsp.bit_mask());
+        Self {
+            cc: CallingConv.sysv64,
+            gp_arg_count: 6u8,
+            gp_ret_count: 2u8,
+            xmm_arg_count: 8u8,
+            xmm_ret_count: 2u8,
+            stack_align: 16u8,
+            red_zone_bytes: 128u8,
+            ipra_shrinkable: false,
+            gp_args: [Gpr64.rdi, Gpr64.rsi, Gpr64.rdx, Gpr64.rcx, Gpr64.r8, Gpr64.r9, Gpr64.rax, Gpr64.rax],
+            gp_rets: [Gpr64.rax, Gpr64.rdx, Gpr64.rax, Gpr64.rax],
+            gp_allocatable: Self.default_gp_allocatable(),
+            gp_callee_saved: callee,
+            gp_caller_saved: caller,
+            xmm_caller_saved: 0xFFFF,
+        }
+    }
+
+    -- Package-private Flurry default calling convention: 8 GP args, 4 GP rets, IPRA-shrinkable, zero red zone.
+    pub pure fn flurry_fast() -> Self {
+        let callee = gp_mask_6(Gpr64.rbx, Gpr64.rbp, Gpr64.r12, Gpr64.r13, Gpr64.r14, Gpr64.r15);
+        let caller = not (callee or Gpr64.rsp.bit_mask());
+        Self {
+            cc: CallingConv.flurry_fast,
+            gp_arg_count: 8u8,
+            gp_ret_count: 4u8,
+            xmm_arg_count: 8u8,
+            xmm_ret_count: 4u8,
+            stack_align: 16u8,
+            red_zone_bytes: 0u8,
+            ipra_shrinkable: true,
+            gp_args: [Gpr64.rdi, Gpr64.rsi, Gpr64.rdx, Gpr64.rcx, Gpr64.r8, Gpr64.r9, Gpr64.r10, Gpr64.rax],
+            gp_rets: [Gpr64.rax, Gpr64.rdx, Gpr64.rcx, Gpr64.r8],
+            gp_allocatable: Self.default_gp_allocatable(),
+            gp_callee_saved: callee,
+            gp_caller_saved: caller,
+            xmm_caller_saved: 0xFFFF,
+        }
+    }
+
+    -- Cold path / OSDCU cleanup thunk convention: preserves all GPRs except `r11` scratch.
+    pub pure fn cold_cc() -> Self {
+        let caller = Gpr64.r11.bit_mask();
+        let callee = not (caller or Gpr64.rsp.bit_mask());
+        Self {
+            cc: CallingConv.cold_cc,
+            gp_arg_count: 3u8,
+            gp_ret_count: 0u8,
+            xmm_arg_count: 0u8,
+            xmm_ret_count: 0u8,
+            stack_align: 16u8,
+            red_zone_bytes: 0u8,
+            ipra_shrinkable: true,
+            gp_args: [
+                Gpr64.rdi,
+                Gpr64.rsi,
+                Gpr64.rdx,
+                Gpr64.rax,
+                Gpr64.rax,
+                Gpr64.rax,
+                Gpr64.rax,
+                Gpr64.rax,
+            ],
+            gp_rets: [Gpr64.rax, Gpr64.rax, Gpr64.rax, Gpr64.rax],
+            gp_allocatable: Self.default_gp_allocatable(),
+            gp_callee_saved: callee,
+            gp_caller_saved: caller,
+            xmm_caller_saved: 0,
+        }
+    }
+
+    pub pure fn for_cc(cc: CallingConv) -> Self {
+        cc match {
+            .sysv64 => Self.sysv64(),
+            .flurry_fast => Self.flurry_fast(),
+            .cold_cc => Self.cold_cc(),
+        }
+    }
+
+    pub pure fn is_gp_callee_saved(self, reg: Gpr64) -> bool =
+        (self.gp_callee_saved and reg.bit_mask()) != 0;
+
+    pub pure fn is_gp_caller_saved(self, reg: Gpr64) -> bool =
+        (self.gp_caller_saved and reg.bit_mask()) != 0;
+
+    pub pure fn is_xmm_caller_saved(self, reg: XmmReg) -> bool =
+        (self.xmm_caller_saved and reg.bit_mask()) != 0;
+}
+
+impl Display for AbiRegSpec {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let s = self.*;
+        output.write_str("(x86-abi (cc ")!;
+        output.write_str(s.cc.name())!;
+        output.write_str(") (gp-args ")!;
+        s.gp_arg_count.fmt(output)!;
+        output.write_str(") (gp-rets ")!;
+        s.gp_ret_count.fmt(output)!;
+        output.write_str(") (xmm-args ")!;
+        s.xmm_arg_count.fmt(output)!;
+        output.write_str(") (red-zone ")!;
+        s.red_zone_bytes.fmt(output)!;
+        output.write_str(") (ipra ")!;
+        if s.ipra_shrinkable {
+            output.write_str("true")!;
+        } else {
+            output.write_str("false")!;
+        }
+        output.write_str("))")
+    }
+}
+
+{- Proposal 0004 zero-TLS OSDC x86-64 continuation switch frame & Linux syscall constants. -}
+pub struct OsdcContextLayout {
+    pub frame_bytes: u32,      -- 64B saved context: rbp, rbx, r12..r15, mxcsr/x87cw, rsp/rip
+    pub drop_node_bytes: u32,  -- 32B OSDCU DropNode { prev, thunk, frame_ptr, live_mask, kind }
+    pub c_barrier_bytes: u32,  -- 32B CBarrierNode pushed around ^attrs.abi(.c) calls
+    pub saved_gp_mask: BitVec<16>,
+    pub syscall_clobber_mask: BitVec<16>,
+}
+
+derive Clone, Copy, Eq for OsdcContextLayout;
+
+impl Debug for OsdcContextLayout {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("OsdcContextLayout(frame=")!;
+        let f = self.frame_bytes.*;
+        f.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl OsdcContextLayout {
+    pub pure fn linux_x86_64() -> Self {
+        Self {
+            frame_bytes: 64u32,
+            drop_node_bytes: 32u32,
+            c_barrier_bytes: 32u32,
+            saved_gp_mask: gp_mask_6(Gpr64.rbx, Gpr64.rbp, Gpr64.r12, Gpr64.r13, Gpr64.r14, Gpr64.r15),
+            -- Linux x86-64 `syscall` clobbers `rcx` (saved RIP) and `r11` (saved RFLAGS).
+            syscall_clobber_mask: gp_mask_2(Gpr64.rcx, Gpr64.r11),
+        }
+    }
+
+    pub pure fn linux_syscall_args() -> Array<Gpr64, 6usize> {
+        [Gpr64.rdi, Gpr64.rsi, Gpr64.rdx, Gpr64.r10, Gpr64.r8, Gpr64.r9]
+    }
+}

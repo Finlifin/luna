@@ -1,0 +1,69 @@
+{-
+    `luna_target_wasm` — Native WebAssembly Core 2.0 (MVP + Bulk Memory `0xFC` + SIMD128 `0xFD`)
+    backend for Flurry Proposal 0013 and Proposal 0002 Tier-1 Plugins.
+
+    Architecture:
+    - Direct 1-to-1 structured RVSDG (`luna_flow_ir.FlowGraph`) -> Wasm32 lowering
+      (ZERO Relooper, ZERO Stackifier, ZERO `MachIR` round-trip, ZERO LLVM dependency);
+    - Zero-niche `discrete_tag` handles (`Type.size_of(?WasmFuncId) == 4usize`);
+    - Canonical `\0asm\x01\0\0\0` binary serializer compatible with `luna_hydrate.wasm_merge`;
+    - Tier-1 Plugin sandbox validator enforcing zero host/WASI imports;
+    - Canonical `.flprod` `CguProduct` (`ProductPayload.wasm_module`) output.
+-}
+pub use display.{WasmModuleDisplay, dump_wasm_module, write_wasm_module_sexpr, write_wasm_sexpr_bytes}
+pub use encode.{LocalRun, WasmFuncBody}
+pub use errors.WasmErr;
+pub use leb128.{
+    decode_sleb32,
+    decode_sleb64,
+    decode_uleb32,
+    encode_sleb32,
+    encode_sleb64,
+    encode_uleb32,
+    try_encode_sleb32,
+    try_encode_sleb64,
+    try_encode_uleb32,
+    try_encode_uleb64,
+}
+pub use lower_flow.{WasmLowerConfig, WasmLowerOutput, lower_flow_to_wasm, try_lower_flow_to_wasm}
+pub use module.{
+    WASM_MAGIC_0,
+    WASM_MAGIC_1,
+    WASM_MAGIC_2,
+    WASM_MAGIC_3,
+    WASM_VERSION_0,
+    WasmCustomSection,
+    WasmDataSegment,
+    WasmElemSegment,
+    WasmExport,
+    WasmGlobalDesc,
+    WasmImport,
+    WasmImportDesc,
+    WasmModule,
+    WasmTableDesc,
+    verify_wasm_binary_header,
+}
+pub use types.{
+    BlockType,
+    ExternKind,
+    FuncType,
+    Limits,
+    SectionId,
+    ValType,
+    WasmBulkOp,
+    WasmFuncId,
+    WasmFuncTag,
+    WasmGlobalId,
+    WasmGlobalTag,
+    WasmId,
+    WasmLocalId,
+    WasmLocalTag,
+    WasmMemoryId,
+    WasmMemoryTag,
+    WasmOp,
+    WasmSimdOp,
+    WasmTypeId,
+    WasmTypeTag,
+}
+
+use tests;

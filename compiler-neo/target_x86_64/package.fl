@@ -1,0 +1,22 @@
+{-
+    `luna_target_x86_64`: Pure-Flurry, zero-TableGen declarative x86-64 ISA encoder,
+    Track-1 TPDE single-pass fused emitter (`FlowGraph -> x86-64 + .flprod`),
+    Track-2 `max-opt` ISel (`FlowGraph -> SSA MachFunc`) + post-RA machine emitter,
+    Crocus `QF_BV` SMT-LIB2 verifier exporter, and SysV / FlurryFast / ColdCc / OSDC ABIs.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "luna_target_x86_64",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    description: "Pure-Flurry BitVec x86-64 ISA encoder, TPDE single-pass, max-opt ISel/emitter, and Crocus SMT rules",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        luna_base: { path: "../base" },
+        luna_iir: { path: "../iir" },
+        luna_pool: { path: "../pool" },
+        luna_pipeline: { path: "../pipeline" },
+        luna_flow_ir: { path: "../flow_ir" },
+        luna_mach_ir: { path: "../mach_ir" },
+    },
+}

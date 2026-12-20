@@ -1,0 +1,20 @@
+{-
+    `luna_target_wasm`: Pure-Flurry direct structured RVSDG (`FlowGraph`) ->
+    Wasm32 (MVP + Bulk Memory + SIMD128) binary emitter and Proposal 0002 Tier-1
+    WASM sandbox plugin compiler for `compiler-neo` (zero LLVM, zero Relooper).
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "luna_target_wasm",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    description: "Direct structured FlowIR RVSDG to Wasm32 + SIMD128 binary emitter and Tier-1 plugin target",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        luna_base: { path: "../base" },
+        luna_iir: { path: "../iir" },
+        luna_pool: { path: "../pool" },
+        luna_pipeline: { path: "../pipeline" },
+        luna_flow_ir: { path: "../flow_ir" },
+    },
+}

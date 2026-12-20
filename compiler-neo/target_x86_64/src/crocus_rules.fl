@@ -1,0 +1,207 @@
+{-
+    `luna_target_x86_64.crocus_rules` — Declarative ISel rewrite rule descriptors
+    and ASPLOS '24 `Crocus`-style modular `QF_BV` SMT-LIB2 proof-obligation exporter.
+
+    Core invariants (leveraging Flurry's zero-`undef` / zero-`poison` bitvector semantics):
+    - Every rule is verified independently by asserting `guard(x) and lhs(x) != rhs(x)`;
+      `unsat` certifies exact bitvector equivalence across all 2^W inputs.
+    - Rules carry an explicit `phase_idx` (Isaria phased saturation) and `IsaFeatureMask`
+      so baseline vs BMI1/BMI2 vs AVX2/AVX-512 tiles are cleanly gated.
+-}
+use builtin.fmt.{ByteWriter, Display}
+use isa.IsaFeatureMask;
+use luna_base.{Blake3Hasher, Digest256}
+use std.prelude.*;
+
+pub struct CrocusRule {
+    pub rule_id: u32,
+    pub phase_idx: u8,
+    pub bitwidth: u16,
+    pub cost_uops: u16,
+    pub name: str,
+    pub required_isa: IsaFeatureMask,
+    pub vars_smt: str,
+    pub guard_smt: str,
+    pub lhs_smt: str,
+    pub rhs_smt: str,
+    pub proof_cert: Digest256,
+}
+
+derive Clone, Copy, Eq, Debug for CrocusRule;
+
+impl CrocusRule {
+    pub fn content_digest(self) -> Digest256 {
+        var h = Blake3Hasher.new();
+        h.write_str("luna.crocus.rule.v1");
+        h.write_u32(self.rule_id);
+        h.write_u32(self.phase_idx.as(u32));
+        h.write_u32(self.bitwidth.as(u32));
+        h.write_u64(self.required_isa.to_u64());
+        h.write_str(self.name);
+        h.write_str(self.guard_smt);
+        h.write_str(self.lhs_smt);
+        h.write_str(self.rhs_smt);
+        h.finish_256()
+    }
+
+    pub pure fn is_enabled_for(self, target_features: IsaFeatureMask) -> bool {
+        target_features.contains(self.required_isa)
+    }
+
+    {- Emit a complete standalone SMT-LIB2 `QF_BV` counterexample query (`unsat` => sound). -}
+    pub fn write_smtlib2(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        let r = self.*;
+        output.write_str("; Crocus modular ISel verification query: ")!;
+        output.write_str(r.name)!;
+        output.write_str("\n(set-logic QF_BV)\n")!;
+        output.write_str(r.vars_smt)!;
+        output.write_str("\n(assert ")!;
+        output.write_str(r.guard_smt)!;
+        output.write_str(")\n(assert (not (= ")!;
+        output.write_str(r.lhs_smt)!;
+        output.write_str(" ")!;
+        output.write_str(r.rhs_smt)!;
+        output.write_str(")))\n(check-sat)\n")
+    }
+}
+
+impl Display for CrocusRule {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let r = self.*;
+        output.write_str("(crocus-rule (id ")!;
+        r.rule_id.fmt(output)!;
+        output.write_str(") (name \"")!;
+        output.write_str(r.name)!;
+        output.write_str("\") (phase ")!;
+        r.phase_idx.fmt(output)!;
+        output.write_str(") (bits ")!;
+        r.bitwidth.fmt(output)!;
+        output.write_str(") (uops ")!;
+        r.cost_uops.fmt(output)!;
+        output.write_str("))")
+    }
+}
+
+pub const BUILTIN_CROCUS_RULE_COUNT: usize = 8usize;
+
+{- Built-in verified baseline / BMI1 / BMI2 / AVX2 ISel rewrite catalog. -}
+pub fn builtin_crocus_rules() -> Array<CrocusRule, 8usize> {
+    let base = IsaFeatureMask.baseline_x86_64();
+    let v3 = IsaFeatureMask.x86_64_v3();
+
+    let r0 = CrocusRule {
+        rule_id: 1u32,
+        phase_idx: 0u8,
+        bitwidth: 64u16,
+        cost_uops: 1u16,
+        name: "add_self_to_shl1",
+        required_isa: base,
+        vars_smt: "(declare-const x (_ BitVec 64))",
+        guard_smt: "true",
+        lhs_smt: "(bvadd x x)",
+        rhs_smt: "(bvshl x (_ bv1 64))",
+        proof_cert: Digest256.ZERO,
+    }
+    let r1 = CrocusRule {
+        rule_id: 2u32,
+        phase_idx: 0u8,
+        bitwidth: 64u16,
+        cost_uops: 0u16,
+        name: "sub_self_to_xor_zero",
+        required_isa: base,
+        vars_smt: "(declare-const x (_ BitVec 64))",
+        guard_smt: "true",
+        lhs_smt: "(bvsub x x)",
+        rhs_smt: "(bvxor x x)",
+        proof_cert: Digest256.ZERO,
+    }
+    let r2 = CrocusRule {
+        rule_id: 3u32,
+        phase_idx: 1u8,
+        bitwidth: 64u16,
+        cost_uops: 1u16,
+        name: "lea_base_scaled_index_fold",
+        required_isa: base,
+        vars_smt: "(declare-const b (_ BitVec 64))\n(declare-const i (_ BitVec 64))\n(declare-const d (_ BitVec 64))",
+        guard_smt: "true",
+        lhs_smt: "(bvadd (bvadd b (bvmul i (_ bv8 64))) d)",
+        rhs_smt: "(bvadd b (bvadd (bvshl i (_ bv3 64)) d))",
+        proof_cert: Digest256.ZERO,
+    }
+    let r3 = CrocusRule {
+        rule_id: 4u32,
+        phase_idx: 2u8,
+        bitwidth: 64u16,
+        cost_uops: 1u16,
+        name: "bmi1_blsr_reset_lowest_set_bit",
+        required_isa: v3,
+        vars_smt: "(declare-const x (_ BitVec 64))",
+        guard_smt: "true",
+        lhs_smt: "(bvand x (bvsub x (_ bv1 64)))",
+        rhs_smt: "(bvand (bvadd x #xffffffffffffffff) x)",
+        proof_cert: Digest256.ZERO,
+    }
+    let r4 = CrocusRule {
+        rule_id: 5u32,
+        phase_idx: 2u8,
+        bitwidth: 64u16,
+        cost_uops: 1u16,
+        name: "bmi1_blsi_extract_lowest_set_bit",
+        required_isa: v3,
+        vars_smt: "(declare-const x (_ BitVec 64))",
+        guard_smt: "true",
+        lhs_smt: "(bvand x (bvneg x))",
+        rhs_smt: "(bvand x (bvadd (bvnot x) (_ bv1 64)))",
+        proof_cert: Digest256.ZERO,
+    }
+    let r5 = CrocusRule {
+        rule_id: 6u32,
+        phase_idx: 2u8,
+        bitwidth: 64u16,
+        cost_uops: 1u16,
+        name: "bmi2_bzhi_zero_high_bits",
+        required_isa: v3,
+        vars_smt: "(declare-const x (_ BitVec 64))\n(declare-const n (_ BitVec 64))",
+        guard_smt: "(bvult n (_ bv64 64))",
+        lhs_smt: "(bvand x (bvsub (bvshl (_ bv1 64) n) (_ bv1 64)))",
+        rhs_smt: "(bvand x (bvlshr #xffffffffffffffff (bvsub (_ bv64 64) n)))",
+        proof_cert: Digest256.ZERO,
+    }
+    let r6 = CrocusRule {
+        rule_id: 7u32,
+        phase_idx: 2u8,
+        bitwidth: 64u16,
+        cost_uops: 2u16,
+        name: "bitvec_fixed_slice_to_shr_and",
+        required_isa: base,
+        vars_smt: "(declare-const x (_ BitVec 64))",
+        guard_smt: "true",
+        lhs_smt: "((_ zero_extend 56) ((_ extract 15 8) x))",
+        rhs_smt: "(bvand (bvlshr x (_ bv8 64)) (_ bv255 64))",
+        proof_cert: Digest256.ZERO,
+    }
+    let r7 = CrocusRule {
+        rule_id: 8u32,
+        phase_idx: 3u8,
+        bitwidth: 8u16,
+        cost_uops: 2u16,
+        name: "avx2_vpmaxub_clamp_unsigned",
+        required_isa: v3,
+        vars_smt: "(declare-const a (_ BitVec 8))\n(declare-const b (_ BitVec 8))",
+        guard_smt: "true",
+        lhs_smt: "(ite (bvugt a b) a b)",
+        rhs_smt: "(ite (bvule a b) b a)",
+        proof_cert: Digest256.ZERO,
+    }
+    return [r0, r1, r2, r3, r4, r5, r6, r7];
+}
+
+pub fn count_enabled_rules(rules: Slice<CrocusRule>, features: IsaFeatureMask) -> usize {
+    var n = 0usize;
+    for i in 0usize..rules.len() {
+        if rules[i].*.is_enabled_for(features) {
+            n += 1usize;
+        }
+    }
+    n
+}

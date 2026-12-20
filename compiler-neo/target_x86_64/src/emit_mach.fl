@@ -1,0 +1,1100 @@
+{-
+    `luna_target_x86_64.emit_mach` — Track 2 (`max-opt`) post-RA `MachFunc` ->
+    x86-64 machine bytes + canonical 3-region `.flprod` `CguProduct` emitter.
+
+    Emits:
+    - Exact 16B-aligned frame layout + monotonic `CertifiedBound` check via
+      `luna_mach_ir.compute_frame_layout`;
+    - Callee-saved prologue/epilogue with 16B `PatchPointEntry` IPRA shrink sites;
+    - Per-block `EditMove`, post-RA physical instructions (`X86MachOp`), and `EdgeCopy` moves;
+    - 16B `BbLayoutEntry` + 16B `BbEdgeSummary` for zero-disassembly Propeller `Ext-TSP`;
+    - 16B `IpraFnSummary` clobber bitmask, 56B `SectionToc` (zero-payload Safe ICF BLAKE3),
+      and 16B `CompactReloc` into `luna_pipeline.product.CguProduct`.
+-}
+use abi.CallingConv;
+use encode.CodeBuffer;
+use errors.{X86CodegenErr, X86EncodeErr}
+use fixup.LabelId;
+use isa.IsaFeatureMask;
+use isel.X86MachOp;
+use luna_base.{Digest128, DiskHandle, deliver_domain_alloc}
+use luna_mach_ir.{
+    EdgeCopy,
+    EditMove,
+    FrameLayout,
+    MachBlockId,
+    MachCallConv,
+    MachErr,
+    MachFunc,
+    MachInstId,
+    MachOperand,
+    PReg,
+    PhysLoc,
+    RegTargetConfig,
+    compute_frame_layout,
+    compute_ipra_summary,
+}
+use luna_pipeline.{
+    BB_FLAG_CAN_FALLTHROUGH,
+    BB_FLAG_COLD,
+    BB_FLAG_LOOP_HEADER,
+    BbEdgeSummary,
+    BbLayoutEntry,
+    CguAtomKey,
+    CguProduct,
+    CguProductHeader,
+    CompactReloc,
+    ExportedSymbol,
+    FLPROD_PAGE_ALIGN,
+    HydrateGroupId,
+    HydrationContract,
+    IPRA_FLAG_EXTERN_C,
+    IPRA_FLAG_FLURRY_FAST,
+    IPRA_FLAG_HAS_CERTIFIED_BOUND,
+    IpraFnSummary,
+    PatchPointEntry,
+    ProductPayload,
+    ProductPayloadKind,
+    SECTION_FLAG_ADDRESS_TAKEN,
+    SECTION_FLAG_EXECUTABLE,
+    SECTION_FLAG_ICF_ELIGIBLE,
+    SectionBlob,
+    SectionKind,
+    SectionToc,
+    SymbolVisibility,
+}
+use regs.{CondCode, Gpr64, MemAddr, Scale, YmmReg}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+use tpde.compute_canonical_section_digest;
+
+pub struct EmitMachConfig {
+    pub key: CguAtomKey,
+    pub hydrate_group: HydrateGroupId,
+    pub target: RegTargetConfig = RegTargetConfig.x86_64_flurry_fast(),
+    pub features: IsaFeatureMask = IsaFeatureMask.x86_64_v3(),
+    pub interface_hash: Digest128 = Digest128.ZERO,
+    pub is_address_taken: bool = false,
+}
+
+derive Clone, Copy, Eq, Debug for EmitMachConfig;
+
+pub struct EmitMachOutput
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub product: CguProduct<.A = A, .allocator = allocator>,
+    pub layout: FrameLayout,
+    pub code_bytes: usize,
+    pub patch_point_count: usize,
+}
+
+pure fn preg_to_gpr(p: PReg) -> ?Gpr64 {
+    p match {
+        .gpr { hw } => Gpr64.from_u8(hw.as(u8)),
+        _ => null,
+    }
+}
+
+pure fn preg_to_ymm(p: PReg) -> ?YmmReg {
+    p match {
+        .vec { hw } => YmmReg.from_u8(hw.as(u8)),
+        _ => null,
+    }
+}
+
+fn resolve_operand_gpr(func: *MachFunc<.A = FA, .allocator = fa>, op: MachOperand) -> !X86CodegenErr Gpr64
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    if op.as_fixed_preg() is fp? do {
+        let g? = preg_to_gpr(fp) else { return error X86CodegenErr.InvalidMachOperand; }
+        return g;
+    }
+    let v? = op.as_vreg() else { return error X86CodegenErr.InvalidMachOperand; }
+    let loc? = func.assigned_loc(v) else { return error X86CodegenErr.UnallocatedVReg; }
+    let p? = loc.as_reg() else { return error X86CodegenErr.InvalidMachOperand; }
+    let g? = preg_to_gpr(p) else { return error X86CodegenErr.InvalidMachOperand; }
+    g
+}
+
+fn resolve_operand_ymm(func: *MachFunc<.A = FA, .allocator = fa>, op: MachOperand) -> !X86CodegenErr YmmReg
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    if op.as_fixed_preg() is fp? do {
+        let y? = preg_to_ymm(fp) else { return error X86CodegenErr.InvalidMachOperand; }
+        return y;
+    }
+    let v? = op.as_vreg() else { return error X86CodegenErr.InvalidMachOperand; }
+    let loc? = func.assigned_loc(v) else { return error X86CodegenErr.UnallocatedVReg; }
+    let p? = loc.as_reg() else { return error X86CodegenErr.InvalidMachOperand; }
+    let y? = preg_to_ymm(p) else { return error X86CodegenErr.InvalidMachOperand; }
+    y
+}
+
+fn map_enc(res: ![AllocErr, X86EncodeErr] T) -> ![AllocErr, X86CodegenErr] T where T: Type {
+    res! {
+        AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+        AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+        X86EncodeErr.InvalidLabel => return error X86CodegenErr.EncodeFailure(X86EncodeErr.InvalidLabel),
+        X86EncodeErr.LabelAlreadyBound =>
+            return error X86CodegenErr.EncodeFailure(X86EncodeErr.LabelAlreadyBound),
+        X86EncodeErr.UnboundLabel => return error X86CodegenErr.EncodeFailure(X86EncodeErr.UnboundLabel),
+        X86EncodeErr.BranchDisplacementOutOfRange =>
+            return error X86CodegenErr.EncodeFailure(X86EncodeErr.BranchDisplacementOutOfRange),
+        X86EncodeErr.InvalidIndexRegister =>
+            return error X86CodegenErr.EncodeFailure(X86EncodeErr.InvalidIndexRegister),
+        X86EncodeErr.InvalidScale => return error X86CodegenErr.EncodeFailure(X86EncodeErr.InvalidScale),
+        X86EncodeErr.InvalidRegisterForEncoding =>
+            return error X86CodegenErr.EncodeFailure(X86EncodeErr.InvalidRegisterForEncoding),
+        X86EncodeErr.InvalidEvexMask =>
+            return error X86CodegenErr.EncodeFailure(X86EncodeErr.InvalidEvexMask),
+        X86EncodeErr.InvalidImmediateWidth =>
+            return error X86CodegenErr.EncodeFailure(X86EncodeErr.InvalidImmediateWidth),
+        X86EncodeErr.CodeBufferOverflow =>
+            return error X86CodegenErr.EncodeFailure(X86EncodeErr.CodeBufferOverflow),
+        X86EncodeErr.PatchOffsetOutOfBounds =>
+            return error X86CodegenErr.EncodeFailure(X86EncodeErr.PatchOffsetOutOfBounds),
+    }
+}
+
+fn try_emit_phys_move(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    code: *CodeBuffer<.A = A, .allocator = alloc>,
+    src: PhysLoc,
+    dst: PhysLoc,
+) -> ![AllocErr, X86CodegenErr] void
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if src == dst {
+        return;
+    }
+    if src.as_reg() is sp? do {
+        if dst.as_reg() is dp? do {
+            if preg_to_gpr(sp) is sg? do {
+                if preg_to_gpr(dp) is dg? do {
+                    code.try_mov_rr64(dg, sg)!;
+                    return;
+                }
+            }
+            if preg_to_ymm(sp) is sy? do {
+                if preg_to_ymm(dp) is dy? do {
+                    code.try_vmovdqu_yy(dy, sy)!;
+                    return;
+                }
+            }
+            return error X86CodegenErr.InvalidMachOperand;
+        }
+        if dst.as_stack_slot() is slot_i? do {
+            let off = func.spill_slots.get(slot_i.as(usize)).map(|s| s.rbp_offset).unwrap_or(-8i32);
+            if preg_to_gpr(sp) is sg? do {
+                map_enc(code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, off), sg))!;
+                return;
+            }
+            if preg_to_ymm(sp) is sy? do {
+                map_enc(code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, off), sy))!;
+                return;
+            }
+            return error X86CodegenErr.InvalidMachOperand;
+        }
+    }
+    if src.as_stack_slot() is slot_i? do {
+        let src_off = func.spill_slots.get(slot_i.as(usize)).map(|s| s.rbp_offset).unwrap_or(-8i32);
+        if dst.as_reg() is dp? do {
+            if preg_to_gpr(dp) is dg? do {
+                map_enc(code.try_mov_rm64(dg, MemAddr.disp(Gpr64.rbp, src_off)))!;
+                return;
+            }
+            if preg_to_ymm(dp) is dy? do {
+                map_enc(code.try_vmovdqu_ym(dy, MemAddr.disp(Gpr64.rbp, src_off)))!;
+                return;
+            }
+            return error X86CodegenErr.InvalidMachOperand;
+        }
+        if dst.as_stack_slot() is dst_slot_i? do {
+            let dst_off = func.spill_slots.get(dst_slot_i.as(usize)).map(|s| s.rbp_offset).unwrap_or(-8i32);
+
+            -- Use scratch r11 for stack-to-stack parallel copy lowering.
+            map_enc(code.try_mov_rm64(Gpr64.r11, MemAddr.disp(Gpr64.rbp, src_off)))!;
+            map_enc(code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, dst_off), Gpr64.r11))!;
+            return;
+        }
+    }
+    if src.as_remat() is c_idx? do {
+        if dst.as_reg() is dp? do {
+            if preg_to_gpr(dp) is dg? do {
+                let val = func.imm64_pool.get(c_idx.as(usize)).unwrap_or(c_idx.as(u64));
+                code.try_mov_ri64(dg, val)!;
+                return;
+            }
+        }
+    }
+    error X86CodegenErr.InvalidMachOperand
+}
+
+fn try_emit_epilogue_seq(
+    code: *CodeBuffer<.A = A, .allocator = alloc>,
+    saved_regs: Slice<Gpr64>,
+    has_frame: bool,
+    emit_vzeroupper: bool,
+) -> ![AllocErr, X86CodegenErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    -- Prevent AVX->SSE transition penalty when returning across SysV/C ABI after 256b YMM ops.
+    if emit_vzeroupper {
+        code.try_vzeroupper()!;
+    }
+
+    -- Prologue layout: `push rbp; mov rbp, rsp; push saved_regs[0..k]; sub rsp, local_bytes`.
+    -- Restore `rsp` to `[rbp - 8*k]` BEFORE popping `saved_regs`, then restore `rbp`!
+    if has_frame and not saved_regs.is_empty() {
+        let saved_bytes = (saved_regs.len() * 8usize).as(i32);
+        map_enc(code.try_lea(Gpr64.rsp, MemAddr.disp(Gpr64.rbp, -saved_bytes)))!;
+    }
+    var i = saved_regs.len();
+    while i > 0usize {
+        i -= 1usize;
+        code.try_pop_r(saved_regs[i].*)!;
+    }
+    if has_frame {
+        code.try_mov_rr64(Gpr64.rsp, Gpr64.rbp)!;
+        code.try_pop_r(Gpr64.rbp)!;
+    }
+    code.try_ret()!
+}
+
+fn try_emit_mach_inst(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    inst_id: MachInstId,
+    bb_labels: Slice<LabelId>,
+    saved_regs: Slice<Gpr64>,
+    has_frame: bool,
+    emit_vzeroupper: bool,
+    code: *CodeBuffer<.A = A, .allocator = alloc>,
+) -> ![AllocErr, X86CodegenErr] void
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let row? = func.inst_row(inst_id) else { return error X86CodegenErr.InvalidMachOperand; }
+    let op? = X86MachOp.from_code(row.opcode) else { return error X86CodegenErr.UnsupportedMachOpcode; }
+    let ops = func.inst_operands(inst_id);
+
+    op match {
+        .nop or .osdc_drop_anchor => {},
+
+        .mov_rr64 => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
+            if dst != src {
+                code.try_mov_rr64(dst, src)!;
+            }
+        },
+
+        .mov_ri32 => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let imm = ops[1usize].*.payload;
+            if imm == 0u32 {
+                code.try_xor_rr32(dst, dst)!;
+            } else {
+                code.try_mov_ri32(dst, imm)!;
+            }
+        },
+
+        .mov_ri64 => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let idx = ops[1usize].*.payload.as(usize);
+            let imm = func.imm64_pool.get(idx).unwrap_or(0u64);
+            code.try_mov_ri64(dst, imm)!;
+        },
+
+        .mov_rm64 => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let base = resolve_operand_gpr(func, ops[1usize].*)!;
+            let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            map_enc(code.try_mov_rm64(dst, MemAddr.disp(base, disp)))!;
+        },
+
+        .mov_rm32 => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let base = resolve_operand_gpr(func, ops[1usize].*)!;
+            let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            map_enc(code.try_mov_rm32(dst, MemAddr.disp(base, disp)))!;
+        },
+
+        .movzx_r64_m8 => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let base = resolve_operand_gpr(func, ops[1usize].*)!;
+            let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            map_enc(code.try_movzx_r64_m8(dst, MemAddr.disp(base, disp)))!;
+        },
+
+        .mov_mr64 => {
+            let base = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
+            let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            map_enc(code.try_mov_mr64(MemAddr.disp(base, disp), src))!;
+        },
+
+        .mov_mr32 => {
+            let base = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
+            let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            map_enc(code.try_mov_mr32(MemAddr.disp(base, disp), src))!;
+        },
+
+        .mov_mr8 => {
+            let base = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
+            let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            map_enc(code.try_mov_mr8(MemAddr.disp(base, disp), src))!;
+        },
+
+        .movsxd_rr => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
+            code.try_movsxd_rr(dst, src)!;
+        },
+
+        .lea_disp => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            if ops[1usize].*.role == .mem_slot {
+                let slot_i = ops[1usize].*.payload.as(usize);
+                let off = func.spill_slots.get(slot_i).map(|s| s.rbp_offset).unwrap_or(-8i32);
+                map_enc(code.try_lea(dst, MemAddr.disp(Gpr64.rbp, off)))!;
+            } else {
+                let base = resolve_operand_gpr(func, ops[1usize].*)!;
+                let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
+                map_enc(code.try_lea(dst, MemAddr.disp(base, disp)))!;
+            }
+        },
+
+        .lea_sib => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let base = resolve_operand_gpr(func, ops[1usize].*)!;
+            let index = resolve_operand_gpr(func, ops[2usize].*)!;
+            let scale_f = if ops.len() > 3usize { ops[3usize].*.payload.as(u8) } else { 1u8 }
+            let scale = Scale.from_factor(scale_f).unwrap_or(Scale.x1);
+            let disp = if ops.len() > 4usize { ops[4usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            map_enc(code.try_lea(dst, MemAddr.indexed(base, index, scale, disp)))!;
+        },
+
+        .lea_rip_sym => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let sym_idx = ops[1usize].*.payload;
+            let addend = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            map_enc(code.try_lea_rip_sym(dst, sym_idx, addend))!;
+        },
+
+        .add_rr64 or .sub_rr64 or .imul_rr64 or .and_rr64 or .or_rr64 or .xor_rr64 => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
+            let rhs = resolve_operand_gpr(func, ops[2usize].*)!;
+            if dst != lhs and dst == rhs {
+                -- Guard against `mov dst, lhs` clobbering `rhs`:
+                -- Commutative ops apply directly with `lhs`; `sub` uses `sub dst, lhs; neg dst`
+                -- (exact 2's-complement `-(rhs - lhs) == lhs - rhs`, zero scratch reg needed!).
+                op match {
+                    .add_rr64 => code.try_add_rr64(dst, lhs)!,
+                    .sub_rr64 => {
+                        code.try_sub_rr64(dst, lhs)!;
+                        code.try_neg_r64(dst)!;
+                    },
+                    .imul_rr64 => code.try_imul_rr64(dst, lhs)!,
+                    .and_rr64 => code.try_and_rr64(dst, lhs)!,
+                    .or_rr64 => code.try_or_rr64(dst, lhs)!,
+                    .xor_rr64 => code.try_xor_rr64(dst, lhs)!,
+                    _ => {},
+                }
+            } else {
+                if dst != lhs {
+                    code.try_mov_rr64(dst, lhs)!;
+                }
+                op match {
+                    .add_rr64 => code.try_add_rr64(dst, rhs)!,
+                    .sub_rr64 => code.try_sub_rr64(dst, rhs)!,
+                    .imul_rr64 => code.try_imul_rr64(dst, rhs)!,
+                    .and_rr64 => code.try_and_rr64(dst, rhs)!,
+                    .or_rr64 => code.try_or_rr64(dst, rhs)!,
+                    .xor_rr64 => code.try_xor_rr64(dst, rhs)!,
+                    _ => {},
+                }
+            }
+        },
+
+        .add_ri32 or .sub_ri32 or .and_ri32 or .or_ri32 or .xor_ri32 => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
+            let imm = ops[2usize].*.payload'bitvec.as(i32);
+            if dst != lhs {
+                code.try_mov_rr64(dst, lhs)!;
+            }
+            op match {
+                .add_ri32 => code.try_add_ri32(dst, imm)!,
+                .sub_ri32 => code.try_sub_ri32(dst, imm)!,
+                .and_ri32 => code.try_and_ri32(dst, imm)!,
+                .or_ri32 => code.try_or_ri32(dst, imm)!,
+                _ => code.try_xor_ri32(dst, imm)!,
+            }
+        },
+
+        .imul_rri32 => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
+            let imm = ops[2usize].*.payload'bitvec.as(i32);
+            code.try_imul_rri32(dst, src, imm)!;
+        },
+
+        .shl_ri8 or .shr_ri8 or .sar_ri8 or .rol_ri8 or .ror_ri8 => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
+            let cnt = ops[2usize].*.payload.as(u8);
+            if dst != lhs {
+                code.try_mov_rr64(dst, lhs)!;
+            }
+            op match {
+                .shl_ri8 => code.try_shl_ri8(dst, cnt)!,
+                .shr_ri8 => code.try_shr_ri8(dst, cnt)!,
+                .sar_ri8 => code.try_sar_ri8(dst, cnt)!,
+                .rol_ri8 => code.try_rol_ri8(dst, cnt)!,
+                _ => code.try_ror_ri8(dst, cnt)!,
+            }
+        },
+
+        .shl_cl64 or .shr_cl64 or .sar_cl64 or .rol_cl64 or .ror_cl64 => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let lhs = resolve_operand_gpr(func, ops[1usize].*)!;
+            if dst == Gpr64.rcx and lhs != Gpr64.rcx {
+                -- Preserve `cl` (shift/rotate count) by staging through scratch `r11` before writing `rcx`.
+                code.try_mov_rr64(Gpr64.r11, lhs)!;
+                op match {
+                    .shl_cl64 => code.try_shl_cl(Gpr64.r11)!,
+                    .shr_cl64 => code.try_shr_cl(Gpr64.r11)!,
+                    .sar_cl64 => code.try_sar_cl(Gpr64.r11)!,
+                    .rol_cl64 => code.try_rol_cl(Gpr64.r11)!,
+                    _ => code.try_ror_cl(Gpr64.r11)!,
+                }
+                code.try_mov_rr64(Gpr64.rcx, Gpr64.r11)!;
+            } else {
+                if dst != lhs {
+                    code.try_mov_rr64(dst, lhs)!;
+                }
+                op match {
+                    .shl_cl64 => code.try_shl_cl(dst)!,
+                    .shr_cl64 => code.try_shr_cl(dst)!,
+                    .sar_cl64 => code.try_sar_cl(dst)!,
+                    .rol_cl64 => code.try_rol_cl(dst)!,
+                    _ => code.try_ror_cl(dst)!,
+                }
+            }
+        },
+
+        .shlx_rrr64 or .shrx_rrr64 or .sarx_rrr64 => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
+            let cnt = resolve_operand_gpr(func, ops[2usize].*)!;
+            op match {
+                .shlx_rrr64 => code.try_shlx_rrr64(dst, src, cnt)!,
+                .shrx_rrr64 => code.try_shrx_rrr64(dst, src, cnt)!,
+                _ => code.try_sarx_rrr64(dst, src, cnt)!,
+            }
+        },
+
+        .sdiv_rr64 or .udiv_rr64 or .srem_rr64 or .urem_rr64 => {
+            let raw_div = resolve_operand_gpr(func, ops[2usize].*)!;
+            let div_reg = if raw_div == Gpr64.rdx or raw_div == Gpr64.rax {
+                code.try_mov_rr64(Gpr64.r11, raw_div)!;
+                Gpr64.r11
+            } else {
+                raw_div
+            }
+            if op == .sdiv_rr64 or op == .srem_rr64 {
+                code.try_cqo()!;
+                code.try_idiv_r64(div_reg)!;
+            } else {
+                code.try_xor_rr32(Gpr64.rdx, Gpr64.rdx)!;
+                code.try_div_r64(div_reg)!;
+            }
+        },
+
+        .neg_r64 or .not_r64 or .bswap_r64 => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
+            if dst != src {
+                code.try_mov_rr64(dst, src)!;
+            }
+            op match {
+                .neg_r64 => code.try_neg_r64(dst)!,
+                .not_r64 => code.try_not_r64(dst)!,
+                _ => code.try_bswap_r64(dst)!,
+            }
+        },
+
+        .popcnt_rr64 or .lzcnt_rr64 or .tzcnt_rr64 or .blsr_rr64 => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
+            op match {
+                .popcnt_rr64 => code.try_popcnt_rr64(dst, src)!,
+                .lzcnt_rr64 => code.try_lzcnt_rr64(dst, src)!,
+                .tzcnt_rr64 => code.try_tzcnt_rr64(dst, src)!,
+                _ => code.try_blsr_rr64(dst, src)!,
+            }
+        },
+
+        .andn_rrr64 or .pext_rrr64 or .pdep_rrr64 => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let s1 = resolve_operand_gpr(func, ops[1usize].*)!;
+            let s2 = resolve_operand_gpr(func, ops[2usize].*)!;
+            op match {
+                .andn_rrr64 => code.try_andn_rrr64(dst, s1, s2)!,
+                .pext_rrr64 => code.try_pext_rrr64(dst, s1, s2)!,
+                _ => code.try_pdep_rrr64(dst, s1, s2)!,
+            }
+        },
+
+        .cmp_rr64 => {
+            let lhs = resolve_operand_gpr(func, ops[0usize].*)!;
+            let rhs = resolve_operand_gpr(func, ops[1usize].*)!;
+            code.try_cmp_rr64(lhs, rhs)!;
+        },
+
+        .cmp_ri32 => {
+            let lhs = resolve_operand_gpr(func, ops[0usize].*)!;
+            let imm = ops[1usize].*.payload'bitvec.as(i32);
+            code.try_cmp_ri32(lhs, imm)!;
+        },
+
+        .test_rr64 => {
+            let lhs = resolve_operand_gpr(func, ops[0usize].*)!;
+            let rhs = resolve_operand_gpr(func, ops[1usize].*)!;
+            code.try_test_rr64(lhs, rhs)!;
+        },
+
+        .setcc_r8 => {
+            -- Emit `setcc` BEFORE zero-extension so `RFLAGS` from `cmp` are never clobbered!
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let cc = CondCode.from_u8(ops[1usize].*.payload.as(u8)).unwrap_or(CondCode.e);
+            code.try_setcc_r8(cc, dst)!;
+            code.try_movzx_r32_r8(dst, dst)!;
+        },
+
+        .cmovcc_rr64 => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let else_r = resolve_operand_gpr(func, ops[1usize].*)!;
+            let then_r = resolve_operand_gpr(func, ops[2usize].*)!;
+            let cc = CondCode.from_u8(ops[3usize].*.payload.as(u8)).unwrap_or(CondCode.ne);
+            if dst != else_r {
+                if dst == then_r {
+                    -- Invert condition to avoid clobbering `then_r` when `dst == then_r`.
+                    code.try_cmovcc_rr64(cc.invert(), dst, else_r)!;
+                    return;
+                }
+                code.try_mov_rr64(dst, else_r)!;
+            }
+            code.try_cmovcc_rr64(cc, dst, then_r)!;
+        },
+
+        .vmovdqu_ym => {
+            let dst = resolve_operand_ymm(func, ops[0usize].*)!;
+            let base = resolve_operand_gpr(func, ops[1usize].*)!;
+            let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            map_enc(code.try_vmovdqu_ym(dst, MemAddr.disp(base, disp)))!;
+        },
+
+        .vmovdqu_my => {
+            let base = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_ymm(func, ops[1usize].*)!;
+            let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            map_enc(code.try_vmovdqu_my(MemAddr.disp(base, disp), src))!;
+        },
+
+        .vpbroadcastb_yr => {
+            let dst = resolve_operand_ymm(func, ops[0usize].*)!;
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
+            code.try_vmovq_xr(dst.as_xmm(), src)!;
+            code.try_vpbroadcastb_yx(dst, dst.as_xmm())!;
+        },
+
+        .vpcmpeqb_yyy or .vpmaxub_yyy or .vpshufb_yyy or .vpand_yyy or .vpor_yyy or .vpxor_yyy => {
+            let dst = resolve_operand_ymm(func, ops[0usize].*)!;
+            let s1 = resolve_operand_ymm(func, ops[1usize].*)!;
+            let s2 = resolve_operand_ymm(func, ops[2usize].*)!;
+            op match {
+                .vpcmpeqb_yyy => code.try_vpcmpeqb_yyy(dst, s1, s2)!,
+                .vpmaxub_yyy => code.try_vpmaxub_yyy(dst, s1, s2)!,
+                .vpshufb_yyy => code.try_vpshufb_yyy(dst, s1, s2)!,
+                .vpand_yyy => code.try_vpand_yyy(dst, s1, s2)!,
+                .vpor_yyy => code.try_vpor_yyy(dst, s1, s2)!,
+                _ => code.try_vpxor_yyy(dst, s1, s2)!,
+            }
+        },
+
+        .vpmovmskb_ry => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_ymm(func, ops[1usize].*)!;
+            code.try_vpmovmskb_ry(dst, src)!;
+        },
+
+        .vzeroupper => {
+            code.try_vzeroupper()!;
+        },
+
+        .jmp => {
+            let target_bb? = ops[0usize].*.as_block() else {
+                return error X86CodegenErr.InvalidMachOperand;
+            }
+            map_enc(code.try_jmp_label(bb_labels[target_bb.index()].*))!;
+        },
+
+        .jmp_sym => {
+            let sym_idx = ops[0usize].*.payload;
+            map_enc(code.try_jmp_sym(sym_idx))!;
+        },
+
+        .jmp_r => {
+            let target = resolve_operand_gpr(func, ops[0usize].*)!;
+            code.try_jmp_r(target)!;
+        },
+
+        .jcc_nz or .jcc_z => {
+            let target_bb? = ops[0usize].*.as_block() else {
+                return error X86CodegenErr.InvalidMachOperand;
+            }
+            let cc = if op == .jcc_nz { CondCode.ne } else { CondCode.e }
+            map_enc(code.try_jcc_label(cc, bb_labels[target_bb.index()].*))!;
+        },
+
+        .call_sym => {
+            let sym_idx = ops[1usize].*.payload;
+            map_enc(code.try_call_sym(sym_idx))!;
+        },
+
+        .call_r => {
+            let target = resolve_operand_gpr(func, ops[1usize].*)!;
+            code.try_call_r(target)!;
+        },
+
+        .ret => {
+            try_emit_epilogue_seq(code, saved_regs, has_frame, emit_vzeroupper)!;
+        },
+
+        .ud2 => {
+            code.try_ud2()!;
+        },
+    }
+}
+
+{-
+    Track 2 post-RA emission entry point:
+    computes frame layout (enforcing `CertifiedBound`), encodes every `MachBlock`
+    with IPRA shrink patch points, and packages a canonical `.flprod` `CguProduct`.
+-}
+pub fn try_emit_mach_func_x86(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    config: EmitMachConfig,
+) -> ![AllocErr, X86CodegenErr] EmitMachOutput<.A = A, .allocator = alloc>
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = DefaultAllocator.default,
+    outcomes
+        modify(func, FA.as(Allocator).alloc_state_view(fa), A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(func.spill_slots.buffer(), .heap)
+            and system(),
+{
+    -- 1. Compute exact 16B-aligned frame layout & strictly enforce CertifiedBound!
+    let layout = compute_frame_layout(func, config.target)! {
+        MachErr.FrameBoundExceeded {
+            actual,
+            limit,
+        } => return error X86CodegenErr.FrameBoundExceeded { actual: actual, limit: limit },
+        _ => return error X86CodegenErr.MachIrFailure,
+    }
+    let ipra_mach = compute_ipra_summary(func, layout);
+
+    var code = CodeBuffer<.A = A, .allocator = alloc>.try_with_capacity(128usize)!;
+    var patch_points = Vec<PatchPointEntry, .A = A, .allocator = alloc>.new();
+
+    -- 2. Prologue with callee-saved register saves + IPRA shrink PatchPointEntry records.
+    let has_frame = layout.total_frame_bytes > 0u32;
+    var saved_regs = Vec<Gpr64, .A = A, .allocator = alloc>.new();
+    let callee_used =
+        builtin.math.bit_and(ipra_mach.gpr_clobber_mask.as(u32), config.target.gpr_callee_saved_mask);
+
+    if has_frame {
+        code.try_push_r(Gpr64.rbp)!;
+        code.try_mov_rr64(Gpr64.rbp, Gpr64.rsp)!;
+    }
+
+    var r_bit = 0u8;
+    while r_bit < 16u8 {
+        if r_bit != 5u8 and builtin.math.bit_and(callee_used, 1u32.wrapping_shl(r_bit.as(u32))) != 0u32 {
+            let gpr = Gpr64.from_u8(r_bit).unwrap();
+            let pp_off = code.len().as(u32);
+            code.try_push_r(gpr)!;
+            let pp_len = (code.len().as(u32) - pp_off).as(u16);
+            saved_regs.try_push(gpr)!;
+            patch_points
+                .try_push(
+                    PatchPointEntry {
+                        section_idx: 0u16,
+                        reg_id: r_bit,
+                        patch_kind: 1u8, -- 1 = callee-save push shrinkable by hydration IPRA
+                        offset: pp_off,
+                        byte_len: pp_len,
+                        frame_delta_bytes: 8u16,
+                        _pad0: 0u32,
+                    },
+                )!;
+        }
+        r_bit += 1u8;
+    }
+
+    if layout.total_frame_bytes > layout.callee_save_bytes + 8u32 {
+        let sub_bytes = layout.total_frame_bytes - layout.callee_save_bytes - 8u32;
+        if sub_bytes > 0u32 {
+            code.try_sub_ri32(Gpr64.rsp, sub_bytes.as(i32))!;
+        }
+    }
+
+    -- 3. Pre-allocate block labels for forward/backward branch resolution.
+    let n_blocks = func.block_count();
+    var bb_labels = Vec<LabelId, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
+    for _ in 0usize..n_blocks {
+        let lbl = map_enc(code.try_alloc_label())!;
+        bb_labels.try_push(lbl)!;
+    }
+
+    let emit_vzeroupper =
+        ipra_mach.vec_clobber_mask != 0u32 and (func.call_conv.* == .sysv64 or func.call_conv.* == .c_abi);
+
+    -- 4. Emit every MachBlock + record 16B BbLayoutEntry & BbEdgeSummary for Propeller Ext-TSP.
+    var bb_layout = Vec<BbLayoutEntry, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
+    var bb_edges = Vec<BbEdgeSummary, .A = A, .allocator = alloc>.new();
+    var sec_align_log2: u8 = 4u8;
+    var sec_align_bytes: u32 = 16u32;
+
+    for bi in 0usize..n_blocks {
+        let b_id = MachBlockId.from_index(bi).unwrap();
+        let b_meta = func.blocks.get(bi).unwrap();
+
+        -- Align hot loop headers (or blocks explicitly stamped with >=32B align_bytes) to 32B
+        -- AND promote section/export alignment to 32B so hydration preserves mod-32 alignment!
+        let req_align: usize = if
+            b_meta.align_bytes >= 32u8 or (b_meta.is_loop_header and not b_meta.is_cold)
+        {
+            32usize
+        } else if b_meta.align_bytes >= 16u8 {
+            16usize
+        } else {
+            1usize
+        }
+        if req_align >= 32usize {
+            code.try_align_to(32usize)!;
+            sec_align_log2 = 5u8;
+            sec_align_bytes = 32u32;
+        } else if req_align >= 16usize {
+            code.try_align_to(16usize)!;
+        }
+        code.bind_label(bb_labels.get(bi).unwrap())! {
+            e => return error X86CodegenErr.EncodeFailure(e),
+        }
+        let bb_start = code.cur_offset_u32()! {
+            e => return error X86CodegenErr.EncodeFailure(e),
+        }
+
+        let inst_slice = func.block_inst_slice(b_id);
+        for pos in 0usize..inst_slice.len() {
+            -- Emit pre-instruction RA EditMoves (reloads / splits).
+            for ei in 0usize..func.edits.len() {
+                let ed = func.edits.get(ei).unwrap();
+                if ed.block == b_id and ed.pos_in_block == pos.as(u32) and ed.before_inst {
+                    try_emit_phys_move(func, code.ref, ed.src, ed.dst)!;
+                }
+            }
+            let inst_id = inst_slice[pos].*;
+            let row_opt = func.inst_row(inst_id);
+            let is_term = row_opt.map(|r| r.flags.is_terminator).unwrap_or(false);
+            var handled_term_with_edge_split = false;
+            if is_term {
+                let term_op = row_opt.and_then(|r| X86MachOp.from_code(r.opcode));
+                let ops = func.inst_operands(inst_id);
+                if term_op == .jmp and ops.len() > 0usize {
+                    if ops[0usize].*.as_block() is target_bb? do {
+                        -- Emit ONLY edge copies targeting `target_bb`.
+                        for ci in 0usize..func.edge_copies.len() {
+                            let ec = func.edge_copies.get(ci).unwrap();
+                            if ec.from_block == b_id and ec.to_block == target_bb {
+                                try_emit_phys_move(func, code.ref, ec.src, ec.dst)!;
+                            }
+                        }
+                    }
+                } else if (term_op == .jcc_nz or term_op == .jcc_z) and ops.len() > 0usize {
+                    if ops[0usize].*.as_block() is taken_bb? do {
+                        -- Check whether the taken edge has parallel copies requiring a split trampoline.
+                        var has_taken_copies = false;
+                        for ci in 0usize..func.edge_copies.len() {
+                            let ec = func.edge_copies.get(ci).unwrap();
+                            if ec.from_block == b_id and ec.to_block == taken_bb {
+                                has_taken_copies = true;
+                                break;
+                            }
+                        }
+                        if has_taken_copies {
+                            -- Emit inverted jcc around taken-edge parallel copies + jmp taken_bb.
+                            let skip_lbl = map_enc(code.try_alloc_label())!;
+                            let inv_cc = if term_op == .jcc_nz { CondCode.e } else { CondCode.ne }
+                            map_enc(code.try_jcc_label(inv_cc, skip_lbl))!;
+                            for ci in 0usize..func.edge_copies.len() {
+                                let ec = func.edge_copies.get(ci).unwrap();
+                                if ec.from_block == b_id and ec.to_block == taken_bb {
+                                    try_emit_phys_move(func, code.ref, ec.src, ec.dst)!;
+                                }
+                            }
+                            map_enc(code.try_jmp_label(bb_labels.get(taken_bb.index()).unwrap()))!;
+                            code.bind_label(skip_lbl)! {
+                                e => return error X86CodegenErr.EncodeFailure(e),
+                            }
+                            handled_term_with_edge_split = true;
+                        }
+                    }
+                }
+            }
+            if not handled_term_with_edge_split {
+                try_emit_mach_inst(
+                    func,
+                    inst_id,
+                    bb_labels.as_slice(),
+                    saved_regs.as_slice(),
+                    has_frame,
+                    emit_vzeroupper,
+                    code.ref,
+                )!;
+            }
+
+            -- Emit post-instruction RA EditMoves (spills).
+            for ei in 0usize..func.edits.len() {
+                let ed = func.edits.get(ei).unwrap();
+                if ed.block == b_id and ed.pos_in_block == pos.as(u32) and not ed.before_inst {
+                    try_emit_phys_move(func, code.ref, ed.src, ed.dst)!;
+                }
+            }
+        }
+
+        let bb_end = code.cur_offset_u32()! {
+            e => return error X86CodegenErr.EncodeFailure(e),
+        }
+        var bb_flags = BB_FLAG_CAN_FALLTHROUGH;
+        if b_meta.is_cold {
+            bb_flags = (bb_flags'bitvec or BB_FLAG_COLD'bitvec).as(u16);
+        }
+        if b_meta.is_loop_header {
+            bb_flags = (bb_flags'bitvec or BB_FLAG_LOOP_HEADER'bitvec).as(u16);
+        }
+        bb_layout
+            .try_push(
+                BbLayoutEntry {
+                    section_idx: 0u16,
+                    flags: bb_flags,
+                    rel_offset: bb_start,
+                    byte_len: bb_end - bb_start,
+                    exec_weight: b_meta.exec_weight,
+                },
+            )!;
+
+        let succs = func.block_succ_slice(b_id);
+        for si in 0usize..succs.len() {
+            let succ_bb = succs[si].*;
+            let target_h = DiskHandle.local_at(succ_bb.raw_u32()).unwrap();
+            bb_edges
+                .try_push(
+                    BbEdgeSummary {
+                        from_bb: bi.as(u32),
+                        to_target: target_h,
+                        weight: b_meta.exec_weight,
+                        kind: 0u8,
+                        _pad: [0u8, 0u8, 0u8],
+                    },
+                )!;
+        }
+    }
+
+    code.resolve_fixups()! {
+        e => return error X86CodegenErr.EncodeFailure(e),
+    }
+
+    -- 5. Seal canonical Layer 3A `.flprod` CguProduct.
+    let emitted = code.as_bytes();
+    var sec_bytes = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(emitted.len())!;
+    for i in 0usize..emitted.len() {
+        sec_bytes.try_push(emitted[i].*)!;
+    }
+
+    let raw_relocs = code.relocs();
+    var prod_relocs = Vec<CompactReloc, .A = A, .allocator = alloc>.try_with_capacity(raw_relocs.len())!;
+    for i in 0usize..raw_relocs.len() {
+        let r = raw_relocs[i].*;
+        let target = DiskHandle.imported_at(r.symbol_idx).unwrap_or(DiskHandle.local_at(0u32).unwrap());
+        prod_relocs
+            .try_push(
+                CompactReloc {
+                    section_idx: 0u16,
+                    kind: r.kind.raw_u8(),
+                    _pad0: 0u8,
+                    offset: r.offset,
+                    target: target,
+                    addend: r.addend,
+                },
+            )!;
+    }
+
+    let icf_digest = compute_canonical_section_digest(sec_bytes.as_slice(), prod_relocs.as_slice());
+    var icf_flags = (SECTION_FLAG_EXECUTABLE'bitvec or SECTION_FLAG_ICF_ELIGIBLE'bitvec).as(u8);
+    if config.is_address_taken {
+        icf_flags = (icf_flags'bitvec or SECTION_FLAG_ADDRESS_TAKEN'bitvec).as(u8);
+    }
+    let toc = SectionToc {
+        kind: SectionKind.text_hot,
+        align_log2: sec_align_log2,
+        icf_flags: icf_flags,
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: 0u32,
+        byte_len: sec_bytes.len().as(u32),
+        reloc_start: 0u32,
+        reloc_count: prod_relocs.len().as(u32),
+        canonical_content_hash: icf_digest,
+    }
+
+    var header =
+        CguProductHeader<.A = A, .allocator = alloc>
+            .new(config.key, config.hydrate_group, ProductPayloadKind.native_sections);
+    var wire = header.wire;
+    wire.region1_offset = FLPROD_PAGE_ALIGN;
+    wire.region1_bytes = sec_bytes.len().as(u64);
+    wire.cgu_digest = icf_digest;
+    wire.interface_hash = config.interface_hash;
+    wire.target_feature_mask = config.features.to_u64();
+    wire.section_count = 1u16;
+    wire.export_count = 1u16;
+    wire.bb_count = bb_layout.len().as(u32);
+    wire.bb_edge_count = bb_edges.len().as(u32);
+    header.wire = wire;
+
+    var ipra_flags = when {
+        func.call_conv.* == .flurry_fast => IPRA_FLAG_FLURRY_FAST,
+        func.call_conv.* == .sysv64 or func.call_conv.* == .c_abi => IPRA_FLAG_EXTERN_C,
+        else => 0u8,
+    }
+    var bound_bytes = 0u32;
+    if ipra_mach.certified_bound_bytes is limit? do {
+        ipra_flags = (ipra_flags'bitvec or IPRA_FLAG_HAS_CERTIFIED_BOUND'bitvec).as(u8);
+        bound_bytes = limit;
+        header.try_add_contract(HydrationContract.certified_max_frame { bound_bytes: limit })!;
+    }
+    header.ipra = IpraFnSummary {
+        gpr_clobber_mask: ipra_mach.gpr_clobber_mask,
+        vec_clobber_mask: ipra_mach.vec_clobber_mask'bitvec[0..16].as(u16),
+        kmask_clobber: ipra_mach.kmask_clobber,
+        abi_flags: ipra_flags,
+        callee_count: prod_relocs.len().as(u16),
+        actual_frame_bytes: ipra_mach.actual_frame_bytes,
+        certified_bound_bytes: bound_bytes,
+    }
+    header.section_tocs.try_push(toc)!;
+    header.section_names.try_push(func.name.*)!;
+    header
+        .exports
+        .try_push(
+            ExportedSymbol {
+                name: func.name.*,
+                section_idx: 0u16,
+                visibility: SymbolVisibility.global_export,
+                offset: 0u32,
+                size: sec_bytes.len().as(u32),
+                align: sec_align_bytes,
+            },
+        )!;
+    for bi in 0usize..bb_layout.len() {
+        header.bb_layout.try_push(bb_layout.get(bi).unwrap())!;
+    }
+    for ei in 0usize..bb_edges.len() {
+        header.bb_edges.try_push(bb_edges.get(ei).unwrap())!;
+    }
+    let patch_count = patch_points.len();
+    for pi in 0usize..patch_count {
+        header.patch_points.try_push(patch_points.get(pi).unwrap())!;
+    }
+
+    var sections = Vec<SectionBlob<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
+    sections.try_push(SectionBlob<.A = A, .allocator = alloc> { toc: toc, bytes: sec_bytes })!;
+
+    let code_bytes = emitted.len();
+    let product = CguProduct<.A = A, .allocator = alloc> {
+        header: header,
+        payload: ProductPayload<.A = A, .allocator = alloc>
+            .native_sections {
+            sections: sections,
+            relocs: prod_relocs,
+            debug_bytes: Vec<u8, .A = A, .allocator = alloc>.new(),
+        },
+    }
+    EmitMachOutput<
+        .A = A,
+        .allocator = alloc> {
+        product: product,
+        layout: layout,
+        code_bytes: code_bytes,
+        patch_point_count: patch_count,
+    }
+}
+
+pub fn emit_mach_func_x86(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    config: EmitMachConfig,
+) -> !DecideAllocErr(alloc) !X86CodegenErr EmitMachOutput<.A = A, .allocator = alloc>
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = DefaultAllocator.default,
+    outcomes
+        modify(func, FA.as(Allocator).alloc_state_view(fa), A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(func.spill_slots.buffer(), .heap)
+            and system(),
+{
+    deliver_domain_alloc<
+        alloc>(
+        X86CodegenErr,
+        try_emit_mach_func_x86<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func, config),
+    )
+}

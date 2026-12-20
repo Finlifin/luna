@@ -1,0 +1,23 @@
+{-
+    Structured Wasm32 encoding, LEB128 decoding, RVSDG lowering, and Tier-1
+    sandbox validation error types for `luna_target_wasm`.
+-}
+use std.prelude.*;
+
+pub enum WasmErr {
+    UnexpectedEof,
+    Leb128Overflow,
+    InvalidSectionId,
+    InvalidTypeIndex,
+    InvalidFuncIndex,
+    InvalidLocalIndex,
+    InvalidGlobalIndex,
+    InvalidMemoryIndex,
+    MalformedFlowGraph,
+    UnsupportedFlowOp,
+    InvalidControlNesting,
+    ModuleTooLarge,
+    SandboxViolation,
+}
+
+derive Clone, Copy, Eq, Debug for WasmErr;
