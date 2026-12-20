@@ -1,0 +1,400 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_error_abi_and_alloca_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_error_abi_and_alloca_e2e::closed_error_row_compact_tag_and_entry_hoisted_allocas_in_llvm_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nenum ErrA { A }\nenum ErrB { B }\nenum ErrC { C }\nenum ErrD { D }\n\nenum Val {\n    num(u64),\n    empty,\n}\n\nfn step_single(i: u64) -> !ErrA u64 {\n    if (i % 8u64) == 0u64 {\n        return error ErrA.A;\n    }\n    i + 1u64\n}\n\nfn step_multi(i: u64) -> ![ErrA, ErrB, ErrC, ErrD] u64 {\n    let r = i % 16u64;\n    if r == 0u64 { return error ErrA.A; }\n    if r == 1u64 { return error ErrB.B; }\n    if r == 2u64 { return error ErrC.C; }\n    if r == 3u64 { return error ErrD.D; }\n    i + 2u64\n}\n\nfn step_widen(i: u64) -> ![ErrA, ErrB, ErrC, ErrD] u64 {\n    let x = step_single(i)!;\n    x + 1u64\n}\n\nfn step_u32(i: u32) -> !ErrA u32 {\n    if i == 0u32 { return error ErrA.A; }\n    i + 1u32\n}\n\nfn step_u8(i: u8) -> !ErrA u8 {\n    if i == 0u8 { return error ErrA.A; }\n    i\n}\n\nfn make_val(i: u64) -> Val {\n    if (i % 4u64) == 0u64 { Val.empty } else { Val.num(i) }\n}\n\nfn run_loop(n: u64) -> u64 {\n    var i: u64 = 0u64;\n    var acc: u64 = 0u64;\n    while i < n {\n        let v1 = step_single(i)! { ErrA.A => 1u64 };\n        let v2 = step_multi(i)! {\n            ErrA.A => 1u64,\n            ErrB.B => 2u64,\n            ErrC.C => 3u64,\n            ErrD.D => 4u64,\n        };\n        let v3 = step_widen(i) match {\n            ok! => ok,\n            error _ => 5u64,\n        };\n        let v4 = make_val(i) match {\n            Val.num(k) => k,\n            Val.empty => 0u64,\n        };\n        acc = acc +% v1 +% v2 +% v3 +% v4;\n        i = i + 1u64;\n    }\n    acc\n}\n\nfn main() -> i32 {\n    let a = step_u32(41u32)! { ErrA.A => 0u32 };\n    let b = step_u8(7u8)! { ErrA.A => 0u8 };\n    let total = run_loop(50000000u64);\n    if a == 42u32 and b == 7u8 and total != 0u64 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "{ i8, [1 x i64] }",
+          "{ i8, [1 x i32] }",
+          "{ i8, [1 x i8] }"
+        ],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "step_single",
+            "header_contains": [
+              "{ i8, [1 x i64] }"
+            ]
+          },
+          {
+            "fn": "step_u32",
+            "header_contains": [
+              "{ i8, [1 x i32] }"
+            ]
+          },
+          {
+            "fn": "step_u8",
+            "header_contains": [
+              "{ i8, [1 x i8] }"
+            ]
+          }
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_error_abi_and_alloca_e2e::fifty_million_loop_enum_and_error_match_no_stack_overflow",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nenum ErrA { A }\nenum ErrB { B }\nenum ErrC { C }\nenum ErrD { D }\n\nenum Val {\n    num(u64),\n    empty,\n}\n\nfn step_single(i: u64) -> !ErrA u64 {\n    if (i % 8u64) == 0u64 {\n        return error ErrA.A;\n    }\n    i + 1u64\n}\n\nfn step_multi(i: u64) -> ![ErrA, ErrB, ErrC, ErrD] u64 {\n    let r = i % 16u64;\n    if r == 0u64 { return error ErrA.A; }\n    if r == 1u64 { return error ErrB.B; }\n    if r == 2u64 { return error ErrC.C; }\n    if r == 3u64 { return error ErrD.D; }\n    i + 2u64\n}\n\nfn step_widen(i: u64) -> ![ErrA, ErrB, ErrC, ErrD] u64 {\n    let x = step_single(i)!;\n    x + 1u64\n}\n\nfn step_u32(i: u32) -> !ErrA u32 {\n    if i == 0u32 { return error ErrA.A; }\n    i + 1u32\n}\n\nfn step_u8(i: u8) -> !ErrA u8 {\n    if i == 0u8 { return error ErrA.A; }\n    i\n}\n\nfn make_val(i: u64) -> Val {\n    if (i % 4u64) == 0u64 { Val.empty } else { Val.num(i) }\n}\n\nfn run_loop(n: u64) -> u64 {\n    var i: u64 = 0u64;\n    var acc: u64 = 0u64;\n    while i < n {\n        let v1 = step_single(i)! { ErrA.A => 1u64 };\n        let v2 = step_multi(i)! {\n            ErrA.A => 1u64,\n            ErrB.B => 2u64,\n            ErrC.C => 3u64,\n            ErrD.D => 4u64,\n        };\n        let v3 = step_widen(i) match {\n            ok! => ok,\n            error _ => 5u64,\n        };\n        let v4 = make_val(i) match {\n            Val.num(k) => k,\n            Val.empty => 0u64,\n        };\n        acc = acc +% v1 +% v2 +% v3 +% v4;\n        i = i + 1u64;\n    }\n    acc\n}\n\nfn main() -> i32 {\n    let a = step_u32(41u32)! { ErrA.A => 0u32 };\n    let b = step_u8(7u8)! { ErrA.A => 0u8 };\n    let total = run_loop(50000000u64);\n    if a == 42u32 and b == 7u8 and total != 0u64 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_error_abi_and_alloca_e2e::main_returning_compact_error_result_sets_exit_code",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "enum MyErr { Boom }\nfn main() -> !MyErr u32 { error MyErr.Boom }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_error_abi_and_alloca_e2e::main_returning_compact_error_result_sets_exit_code::sub2",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "enum MyErr { Boom }\nfn main() -> !MyErr u32 { error MyErr.Boom }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 1,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_error_abi_and_alloca_e2e::generic_error_handlers_use_the_complete_instance_after_widening",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "enum RouteErr\nwhere T: Type\n{\n    Rejected,\n}\nenum OtherErr { Empty }\ntypealias Checked = pure fn(u8) -> u8;\ntypealias Unchecked = unsafe fn(u8) -> u8;\n\nfn make(flag: bool) -> ![RouteErr<Checked>, RouteErr<Unchecked>] i32 {\n    if flag { return error RouteErr<Checked>.Rejected; }\n    error RouteErr<Unchecked>.Rejected\n}\n\nfn widen(flag: bool) -> ![RouteErr<Unchecked>, OtherErr, RouteErr<Checked>] i32 {\n    make(flag)\n}\n\nfn classify(flag: bool) -> i32 {\n    widen(flag)! {\n        RouteErr<Unchecked>.Rejected => 2i32,\n        RouteErr<Checked>.Rejected => 1i32,\n        OtherErr.Empty => 3i32,\n    }\n}\n\nfn main() -> i32 {\n    classify(true) * 10i32 + classify(false)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 12,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_error_abi_and_alloca_e2e::generic_error_handlers_use_the_complete_instance_after_widening::sub3",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "enum RouteErr\nwhere T: Type\n{\n    Rejected,\n}\nenum OtherErr { Empty }\ntypealias Checked = pure fn(u8) -> u8;\ntypealias Unchecked = unsafe fn(u8) -> u8;\n\nfn make(flag: bool) -> ![RouteErr<Checked>, RouteErr<Unchecked>] i32 {\n    if flag { return error RouteErr<Checked>.Rejected; }\n    error RouteErr<Unchecked>.Rejected\n}\n\nfn widen(flag: bool) -> ![RouteErr<Unchecked>, OtherErr, RouteErr<Checked>] i32 {\n    make(flag)\n}\n\nfn classify(flag: bool) -> i32 {\n    widen(flag)! {\n        RouteErr<Unchecked>.Rejected => 2i32,\n        _ => 1i32,\n    }\n}\n\nfn main() -> i32 {\n    classify(true) * 10i32 + classify(false)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 12,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_error_abi_and_alloca_e2e::generic_error_handlers_use_the_complete_instance_after_widening::sub4",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "enum RouteErr\nwhere T: Type\n{\n    Rejected(T),\n}\ntypealias Big = u32;\ntypealias Byte = u8;\n\nfn make(flag: bool) -> ![RouteErr<Byte>, RouteErr<Big>] i32 {\n    if flag { return error RouteErr<Byte>.Rejected(1u8); }\n    error RouteErr<Big>.Rejected(2u32)\n}\nfn classify(flag: bool) -> i32 {\n    make(flag)! {\n        RouteErr<Big>.Rejected(x) => x.as(i32),\n        RouteErr<Byte>.Rejected(x) => x.as(i32),\n    }\n}\n\nfn main() -> i32 {\n    classify(true) * 10i32 + classify(false)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 12,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_error_abi_and_alloca_e2e::error_coverage_rejects_missing_foreign_and_ambiguous_instances",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "enum RouteErr\nwhere T: Type\n{\n    Rejected,\n}\n\nfn make(flag: bool) -> ![RouteErr<u8>, RouteErr<u32>] i32 {\n    if flag { return error RouteErr<u8>.Rejected; }\n    error RouteErr<u32>.Rejected\n}\n\nfn classify(flag: bool) -> i32 {\n    make(flag)! {\n        RouteErr.Rejected => 1i32,\n        _ => 2i32,\n    }\n}\nfn main() -> i32 {\n    classify(true) * 10i32 + classify(false)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2243"
+        ],
+        "diag_substrings": [
+          "ambiguous"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_error_abi_and_alloca_e2e::error_coverage_rejects_missing_foreign_and_ambiguous_instances::sub2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "enum RouteErr\nwhere T: Type\n{\n    Rejected,\n}\n\nfn make(flag: bool) -> ![RouteErr<u8>, RouteErr<u32>] i32 {\n    if flag { return error RouteErr<u8>.Rejected; }\n    error RouteErr<u32>.Rejected\n}\n\nfn classify(flag: bool) -> i32 {\n    make(flag)! {\n        RouteErr<u64>.Rejected => 1i32,\n        _ => 2i32,\n    }\n}\nfn main() -> i32 {\n    classify(true) * 10i32 + classify(false)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2243"
+        ],
+        "diag_substrings": [
+          "RouteErr<u64>"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_error_abi_and_alloca_e2e::error_coverage_rejects_missing_foreign_and_ambiguous_instances::sub3",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "enum RouteErr\nwhere T: Type\n{\n    Rejected,\n}\n\nfn make(flag: bool) -> ![RouteErr<u8>, RouteErr<u32>] i32 {\n    if flag { return error RouteErr<u8>.Rejected; }\n    error RouteErr<u32>.Rejected\n}\n\nfn classify(flag: bool) -> i32 {\n    make(flag)! {\n        RouteErr<u8>.Rejected => 1i32,\n        RouteErr<u8>.Rejected => 2i32,\n    }\n}\nfn main() -> i32 {\n    classify(true) * 10i32 + classify(false)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2244"
+        ],
+        "diag_substrings": [
+          "RouteErr<u32>.Rejected"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_error_abi_and_alloca_e2e::struct_error_patterns_select_a_nominal_member_of_a_mixed_row",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct RejectErr {}\nstruct OtherErr {}\nstruct ForeignErr {}\nfn make(flag: bool) -> ![OtherErr, RejectErr] void {\n    if flag { return error RejectErr {}; }\n    error OtherErr {}\n}\nfn main() -> i32 {\n    make(true) match {\n        error RejectErr {} => 1i32,\n        _ => 0i32,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2243"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_error_abi_and_alloca_e2e::struct_error_patterns_select_a_nominal_member_of_a_mixed_row::sub2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct RejectErr {}\nstruct OtherErr {}\nstruct ForeignErr {}\nfn make(flag: bool) -> ![OtherErr, RejectErr] void {\n    if flag { return error RejectErr {}; }\n    error OtherErr {}\n}\nfn main() -> i32 {\n    make(true) match {\n        error OtherErr {} => 1i32,\n        _ => 0i32,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2243"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_error_abi_and_alloca_e2e::struct_error_patterns_select_a_nominal_member_of_a_mixed_row::sub3",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct RejectErr {}\nstruct OtherErr {}\nstruct ForeignErr {}\nfn make(flag: bool) -> ![OtherErr, RejectErr] void {\n    if flag { return error RejectErr {}; }\n    error OtherErr {}\n}\nfn main() -> i32 {\n    make(true) match {\n        error ForeignErr {} => 1i32,\n        _ => 0i32,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2243"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

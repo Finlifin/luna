@@ -1,0 +1,2193 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_diagnostics_e2e.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "fcu_diagnostics_e2e::inline_if_branch_type_assumption_reports_both_errors_with_ariadne_and_ptc_notes",
+      "mode": "check_reject",
+      "files": {
+        "branch_diag.fl": "fn accept_u32(x: u32) -> u32 {\n    x + 1u32\n}\n\nfn broken_branch_type_assumption(value: T) -> u32 where T {\n    inline if T == u32 {\n        let _ = accept_u32(value);\n    } else {\n        return accept_u32(value);\n    }\n\n    accept_u32(value)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "branch_diag.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          ":9:27",
+          ":12:16",
+          "type mismatch: expected `u32`, found `T`",
+          "parameter `x` of `accept_u32` expects `u32`",
+          "type parameter `T` is declared here",
+          "in this `else` branch, `T != u32` is known from this condition",
+          "type refinement `T == u32` only holds inside the `then` branch and is no longer in scope here"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {",
+          "[FnBody#",
+          "luna: error: Error:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Expects 2 independent E2202 errors with PTC notes and zero internal debug leaks."
+    },
+    {
+      "id": "fcu_diagnostics_e2e::multi_statement_block_recovers_and_reports_all_type_mismatches_with_readable_types",
+      "mode": "check_reject",
+      "files": {
+        "multi_stmt.fl": "struct Foo { a: u32 }\nstruct Bar { b: u64 }\n\nfn takes_foo(f: Foo) -> u32 { f.a }\nfn takes_str(s: str) -> u32 { 0u32 }\n\nfn multi_err(b: Bar, n: u64) -> u32 {\n    let _ = takes_foo(b);\n    takes_str(n)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "multi_stmt.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "type mismatch: expected `Foo`, found `Bar`",
+          "type mismatch: expected `str`, found `u64`",
+          "parameter `f` of `takes_foo` expects `Foo`",
+          "parameter `s` of `takes_str` expects `str`"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {",
+          "[FnBody#"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::warm_flimg_cache_runs_upstream_comptime_calls_cleanly",
+      "mode": "check_ok",
+      "files": {
+        "warm_println.fl": "use std.prelude.*;\n\nfn main() {\n    println(\"hello {}\", 42u32)! { _ => builtin.control.runtime_abort() };\n}\n"
+      },
+      "c_sources": {},
+      "entry": "warm_println.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Verifies println with std.prelude.* checks cleanly on cold and warm flimg cache."
+    },
+    {
+      "id": "fcu_diagnostics_e2e::rejects_inline_control_flow_in_comptime_and_inline_post_match::ct_inline",
+      "mode": "check_reject",
+      "files": {
+        "ct_inline.fl": "pure comptime fn bad_if(flag: bool) -> u32 {\n    inline if flag { 1u32 } else { 2u32 }\n}\n\npure comptime fn bad_when(flag: bool) -> u32 {\n    inline when {\n        flag => 1u32,\n        else => 2u32,\n    }\n}\n\npure comptime fn bad_for() -> u32 {\n    var acc = 0u32;\n    inline for _ in 0..3 {\n        acc += 1u32;\n    }\n    acc\n}\n\nfn bad_ct_block() -> u32 {\n    comptime {\n        inline if true { 1u32 } else { 2u32 }\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "ct_inline.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2231"
+        ],
+        "diag_substrings": [
+          "not allowed in `comptime` context"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::rejects_inline_control_flow_in_comptime_and_inline_post_match::inline_post_match",
+      "mode": "check_reject",
+      "files": {
+        "inline_post_match.fl": "fn bad_match(v: T) -> u32 where T: Type {\n    inline T match {\n        'u32 => v,\n        _ => 0u32,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "inline_post_match.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "inline if expr is do"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::generic_type_bind_patterns_in_inline_if_is_do_work_natively",
+      "mode": "build_run",
+      "files": {
+        "generic_type_pat.fl": "use std.mem.{ArenaAllocator, DefaultAllocator, FixedBufferAllocator};\n\nstruct Wrap where T: Type {\n    val: T,\n}\n\nfn classify_alloc() -> u32 where A: Type {\n    inline if A is do {\n        'DefaultAllocator => 10u32,\n        'ArenaAllocator<> => 20u32,\n        'FixedBufferAllocator => 30u32,\n        'Wrap<U> => Type.size_of(U).as(u32),\n        _ => 99u32,\n    }\n}\n\npub fn main() -> i32 {\n    let a = classify_alloc<DefaultAllocator>();\n    let b = classify_alloc<ArenaAllocator<>>();\n    let c = classify_alloc<FixedBufferAllocator>();\n    let d = classify_alloc<Wrap<u64>>();\n    let e = classify_alloc<u32>();\n    if a == 10u32 and b == 20u32 and c == 30u32 and d == 8u32 and e == 99u32 {\n        0i32\n    } else {\n        1i32\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "generic_type_pat.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::forwarded_comptime_type_param_equality_and_size_of_work_natively",
+      "mode": "build_run",
+      "files": {
+        "comptime_type_param_fwd.fl": "use std.mem.{ArenaAllocator, DefaultAllocator, FixedBufferAllocator};\n\nfn is_arena_direct(comptime T: Type) -> bool {\n    T == ArenaAllocator<>\n}\n\nfn classify_via_param(comptime T: Type) -> u32 {\n    inline when {\n        T == DefaultAllocator => 1u32,\n        T == ArenaAllocator<> => 2u32,\n        else => 3u32,\n    }\n}\n\nfn size_via_param(comptime T: Type) -> usize {\n    Type.size_of(T)\n}\n\nfn forward_is_arena() -> bool where A: Type {\n    is_arena_direct(A)\n}\n\nfn forward_classify() -> u32 where A: Type {\n    classify_via_param(A)\n}\n\nfn forward_size() -> usize where A: Type {\n    size_via_param(A)\n}\n\npub fn main() -> i32 {\n    var code: i32 = 0i32;\n    if not forward_is_arena<ArenaAllocator<>>() { code += 1i32; }\n    if forward_is_arena<DefaultAllocator>() { code += 2i32; }\n    if forward_classify<DefaultAllocator>() != 1u32 { code += 4i32; }\n    if forward_classify<ArenaAllocator<>>() != 2u32 { code += 8i32; }\n    if forward_classify<FixedBufferAllocator>() != 3u32 { code += 16i32; }\n    if forward_size<u64>() != 8usize { code += 32i32; }\n    if forward_size<u32>() != 4usize { code += 64i32; }\n    code\n}\n"
+      },
+      "c_sources": {},
+      "entry": "comptime_type_param_fwd.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::noreturn_let_else_with_view_borrows_and_error_qualified_view_return_verify_cleanly::ok_verify",
+      "mode": "build_run",
+      "files": {
+        "ok_verify.fl": "use std.prelude.*;\n\nenum MyErr {\n    Boom,\n}\n\nfn fail() -> NoReturn {\n    builtin.control.runtime_abort()\n}\n\nstruct Buf {\n    val: u8,\n}\n\nimpl Buf {\n    pub fn view_opt(*self) -> &self ?*u8 {\n        self.val\n    }\n\n    pub fn ensure_spare(*self, ok: bool) -> &self !MyErr ?*u8 {\n        if not ok {\n            return error MyErr.Boom;\n        }\n        self.val\n    }\n}\n\nfn check_noreturn_let_else(b: *Buf) -> u8 {\n    let p? = b.view_opt() else { fail() }\n    p.*\n}\n\npub fn propagate_with_bang(b: *Buf) -> !MyErr void {\n    let p? = b.ensure_spare(true)! else { return; }\n    let _ = p.*;\n}\n\npub fn propagate_with_match(b: *Buf) -> !MyErr void {\n    b.ensure_spare(false) match {\n        opt! => {\n            opt match {\n                p? => {\n                    let _ = p.*;\n                },\n                null => {},\n            }\n        },\n        error err => return error err,\n    }\n}\n\npub fn main() -> i32 {\n    var b = Buf { val: 7u8 };\n    let v = check_noreturn_let_else(b.ref);\n    propagate_with_bang(b.ref) match {\n        _! => {},\n        error _ => return 2i32,\n    }\n    propagate_with_match(b.ref) match {\n        _! => return 3i32,\n        error _ => {},\n    }\n    if v == 7u8 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "ok_verify.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::noreturn_let_else_with_view_borrows_and_error_qualified_view_return_verify_cleanly::bad_ok_escape",
+      "mode": "check_reject",
+      "files": {
+        "bad_ok_escape.fl": "enum MyErr {\n    Boom,\n}\n\nstruct Buf {\n    val: u8,\n}\n\nimpl Buf {\n    pub fn ensure_spare(*self) -> &self !MyErr ?*u8 {\n        self.val\n    }\n}\n\npub fn leaks_ok_view(b: *Buf) -> !MyErr ?*u8 {\n    let p = b.ensure_spare()!;\n    p\n}\n"
+      },
+      "c_sources": {},
+      "entry": "bad_ok_escape.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7304"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::writing_pointer_and_optional_pointer_struct_fields_works_natively",
+      "mode": "build_run",
+      "files": {
+        "ptr_field_write.fl": "use builtin.fmt.ByteWriter;\nuse std.mem.{AllocErr, Allocator, DefaultAllocator, Layout, RawBlock};\nuse std.prelude.*;\n\nstruct Cursor {\n    cur: *u8,\n    end: *u8,\n    base: *u8,\n}\n\nstruct GenericCursor where T: Type {\n    cur: *T,\n    end: *T,\n    base: *T,\n}\n\nimpl GenericCursor<T> where T: Type {\n    pub fn set_cur(*self, p: *T)\n    where outcomes write(self) and connect(p, self)\n    {\n        self.cur.* = p;\n    }\n\n    pub unsafe fn set_end_via_write_ptr(*self, p: *T) {\n        self.end.write_ptr(p);\n    }\n\n    pub unsafe fn advance_bytes(*self, n: usize) {\n        self.cur.* = self.cur.*.padding_add(n);\n    }\n\n    pub unsafe fn read_cur(*self) -> &self *T {\n        self.cur.read_ptr()\n    }\n}\n\nfn grow_cursor_generic(sink: *Cursor, len: usize, cap: usize) -> bool\nwhere\n    A: Type,\n    requires A :- Allocator,\n    quote .alloc: lift *A = DefaultAllocator.default,\n{\n    let layout? = Layout.array(u8, cap.as(u64)) else { return false; }\n    let block = alloc.as(Allocator).allocate(layout) match {\n        b! => b,\n        error _ => {\n            return false;\n        },\n    };\n    let new_base = unsafe { block.ptr() };\n    sink.base.* = new_base;\n    sink.cur.* = unsafe { new_base.padding_add(len) };\n    sink.end.* = unsafe { new_base.padding_add(cap) };\n    true\n}\n\nimpl Cursor {\n    pub fn for_vec(vec: *Vec<u8, .A = A, .allocator = alloc>) -> &vec Self\n    where\n        A: Type,\n        requires A :- Allocator,\n        quote alloc: lift *A,\n    {\n        let len = vec.len();\n        let cap = vec.capacity();\n        let base = unsafe { vec.as_ptr() };\n        Cursor {\n            cur: unsafe { base.padding_add(len) },\n            end: unsafe { base.padding_add(cap) },\n            base: base,\n        }\n    }\n\n    pub fn set_cur(*self, p: *u8)\n    where outcomes write(self) and connect(p, self)\n    {\n        self.cur.* = p;\n    }\n\n    pub unsafe fn set_end_via_write_ptr(*self, p: *u8) {\n        self.end.write_ptr(p);\n    }\n\n    pub unsafe fn advance(*self, n: usize) {\n        self.cur.* = self.cur.*.padding_add(n);\n    }\n\n    pub unsafe fn written(*self) -> usize {\n        self.cur.*.byte_diff(self.base.*)\n    }\n\n    pub unsafe fn read_cur_via_read_ptr(*self) -> &self *u8 {\n        self.cur.read_ptr()\n    }\n\n    pub unsafe fn try_ensure(*self, additional: usize) -> &self.cur ?*u8 {\n        let cur = self.cur.*;\n        return cur while self.end.*.byte_diff(cur) >= additional;\n        null\n    }\n\n    pub unsafe fn write_two_and_bump(*self, a: u8, b: u8) -> bool {\n        let dst? = self.try_ensure(2) else { return false; }\n        dst.* = a;\n        dst.padding_add(1).* = b;\n        self.cur.* = dst.padding_add(2);\n        true\n    }\n\n    pub fn cur_byte(*self) -> u8 {\n        self.cur.*.*\n    }\n\n    pub fn end_byte(*self) -> u8 {\n        self.end.*.*\n    }\n}\n\nimpl ByteWriter for Cursor {\n    assoc Err: Type = AllocErr;\n\n    fn write_byte(*self, byte: u8) -> !AllocErr void {\n        unsafe {\n            let dst? = self.try_ensure(1) else { return error AllocErr.OutOfMemory; }\n            dst.* = byte;\n            self.advance(1);\n        }\n    }\n\n    ^attrs.experimental\n    unsafe fn reserve_spare(*self, min_bytes: usize) -> !AllocErr bool {\n        let _? = self.try_ensure(min_bytes) else { return error AllocErr.OutOfMemory; }\n        true\n    }\n\n    ^attrs.experimental\n    unsafe fn spare_ptr(*self) -> &Self.as(ByteWriter).spare_view(self) ?*u8 {\n        self.cur.*\n    }\n\n    ^attrs.experimental\n    unsafe fn advance_spare(*self, written: usize) -> void {\n        self.advance(written);\n    }\n}\n\nfn sink_set_cur(out: *W, new_cur: ?*u8) where W :- ByteWriter {\n    inline if W == Cursor {\n        let p? = new_cur else { return; }\n        out.set_cur(p);\n    }\n}\n\nstruct OuterCursor {\n    inner: Cursor,\n}\n\nimpl OuterCursor {\n    pub fn set_inner_cur(*self, p: *u8)\n    where outcomes write(self) and connect(p, self)\n    {\n        self.inner.cur.* = p;\n    }\n}\n\nstruct OptCursor {\n    cur: ?*u8,\n}\n\nimpl OptCursor {\n    pub fn set_cur(*self, p: ?*u8)\n    where outcomes write(self) and connect(p'cell, self)\n    {\n        self.cur.* = p;\n    }\n\n    pub unsafe fn set_cur_write_ptr(*self, p: ?*u8) {\n        self.cur.write_ptr(p);\n    }\n\n    pub fn clear(*self) {\n        self.cur.* = null;\n    }\n\n    pub unsafe fn read_cur(*self) -> &self ?*u8 {\n        self.cur.read_ptr()\n    }\n}\n\nfn write_opt_ptr(out: *?*u8, p: *u8) {\n    out.* = p;\n}\n\nunsafe fn write_opt_ptr_via_write_ptr(out: *?*u8, p: ?*u8) {\n    out.write_ptr(p);\n}\n\nfn set_generic_cur_free(out: *GenericCursor<T>, p: *T) where T: Type {\n    out.cur.* = p;\n}\n\npub fn main() -> i32 {\n    var buf: Array<u8, 8> = [11u8, 22u8, 33u8, 44u8, 55u8, 66u8, 77u8, 88u8];\n    let base_from_arr = unsafe { buf.as_ptr() };\n    let base = unsafe { buf.ref.as(*u8) };\n    let lit_ptr = unsafe { \"abcd\".ptr() };\n    let end = unsafe { base.padding_add(8) };\n    var cur = Cursor { cur: base, end: end, base: base };\n    unsafe {\n        cur.set_cur(base_from_arr.padding_add(1));\n        cur.ref.set_end_via_write_ptr(base.padding_add(6));\n        cur.ref.advance(1);\n    }\n    let pad_u16 = unsafe { cur.cur.read_padding(0, u16, .aligned = false) };\n    let _ = pad_u16;\n    unsafe {\n        cur.ref.cur.*.write_padding<u16>(0, 0x6463u16, .aligned = false);\n        let _casted = cur.ref.cur.*.cast_ptr(u32, .align = 1);\n        let _as_u32 = cur.ref.cur.*.as(*u32);\n    }\n    var outer = OuterCursor { inner: Cursor { cur: base, end: end, base: base } };\n    outer.ref.set_inner_cur(lit_ptr);\n    let outer_ok = outer.inner.cur.* == 97u8;\n    let p_via_read = unsafe { cur.ref.read_cur_via_read_ptr() };\n    let ok_write = unsafe { cur.ref.write_two_and_bump(99u8, 100u8) };\n    let written = unsafe { cur.ref.written() };\n    sink_set_cur<Cursor>(cur.ref, unsafe { base.padding_add(4) });\n\n    var gcur = GenericCursor<u8> { cur: base, end: end, base: base };\n    unsafe {\n        gcur.ref.set_cur(base.padding_add(2));\n        gcur.ref.set_end_via_write_ptr(base.padding_add(7));\n        gcur.ref.advance_bytes(1);\n    }\n    let gp = unsafe { gcur.ref.read_cur() };\n\n    var heap_cur = Cursor { cur: base, end: end, base: base };\n    let grew = grow_cursor_generic<DefaultAllocator>(heap_cur.ref, 0, 64);\n\n    var ok_bw = false;\n    cur.ref.write_byte(101u8) match {\n        _! => {\n            ok_bw = true;\n        },\n        error _ => {},\n    };\n    let sp_ok = unsafe {\n        cur.ref.spare_ptr() match {\n            p? => p.* == 66u8,\n            null => false,\n        }\n    };\n\n    var direct = Cursor { cur: base, end: end, base: base };\n    direct.cur = unsafe { base.padding_add(3) };\n    unsafe {\n        builtin.mem.write_ptr<*u8>(direct.end.ref, base.padding_add(5));\n        direct.base.ref.write_ptr(base.padding_add(1), .aligned = false);\n    }\n    let direct_unaligned_read = unsafe { direct.base.ref.read_ptr(.aligned = false) };\n    let direct_ok = direct.cur.* == 100u8 and direct.end.* == 66u8 and direct.base.* == 22u8 and direct_unaligned_read.* == 22u8;\n\n    var v = Vec<u8>.new();\n    v.ref.push(7u8)! { _ => builtin.control.runtime_abort() };\n    v.ref.push(8u8)! { _ => builtin.control.runtime_abort() };\n    let vp_autoref = unsafe { v.as_ptr() };\n    var vcur = Cursor.for_vec<DefaultAllocator, DefaultAllocator.default>(v.ref);\n    unsafe {\n        vcur.ref.set_cur(vp_autoref);\n        vcur.ref.advance(1);\n    }\n    let v_ok = vcur.ref.cur_byte() == 8u8;\n\n    var local_p: *u8 = base;\n    local_p.ref.* = unsafe { base.padding_add(1) };\n    unsafe { local_p.ref.write_ptr(base.padding_add(2)); }\n    let pp: **u8 = cur.ref.cur;\n    pp.* = unsafe { base.padding_add(4) };\n    let local_pp_ok = local_p.* == 99u8 and cur.ref.cur_byte() == 101u8;\n\n    var opt_cur_box = Cursor { cur: base, end: end, base: base };\n    let maybe_cur: ?*Cursor = opt_cur_box.ref;\n    let opt_cur_ok = maybe_cur match {\n        c? => {\n            c.cur.* = unsafe { base.padding_add(3) };\n            c.cur.*.* == 100u8\n        },\n        null => false,\n    };\n\n    var opt_p: ?*u8 = null;\n    write_opt_ptr(opt_p.ref, p_via_read);\n    let ok_opt1 = opt_p match {\n        p? => p.* == 99u8,\n        null => false,\n    };\n    unsafe { write_opt_ptr_via_write_ptr(opt_p.ref, base); }\n    let ok_opt2 = opt_p match {\n        p? => p.* == 11u8,\n        null => false,\n    };\n    var oc = OptCursor { cur: null };\n    oc.ref.set_cur(base);\n    let oc_ok1 = oc.cur match {\n        p? => p.* == 11u8,\n        null => false,\n    };\n    unsafe { oc.ref.set_cur_write_ptr(base.padding_add(1)); }\n    let oc_ok2 = unsafe {\n        oc.ref.read_cur() match {\n            p? => p.* == 22u8,\n            null => false,\n        }\n    };\n    oc.ref.clear();\n    let oc_ok3 = oc.cur match {\n        _? => false,\n        null => true,\n    };\n    set_generic_cur_free<u8>(gcur.ref, unsafe { base.padding_add(1) });\n    let gf_ok = gcur.cur.* == 22u8;\n    let ok_opt = ok_opt1 and ok_opt2 and oc_ok1 and oc_ok2 and oc_ok3 and gf_ok;\n    if ok_write and ok_bw and sp_ok and direct_ok and v_ok and local_pp_ok and opt_cur_ok and outer_ok and grew and written == 4 and cur.ref.cur_byte() == 101u8 and cur.ref.end_byte() == 77u8 and gp.* == 100u8 and ok_opt {\n        0i32\n    } else {\n        1i32\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "ptr_field_write.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        3
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::adversarial_runtime_and_comptime_regressions_execute_cleanly",
+      "mode": "build_run",
+      "files": {
+        "adv_runtime_comptime.fl": "use std.mem;\nuse std.string.String;\n\nenum Node {\n    leaf(u64),\n    link(*u64),\n}\n\nenum FirstErr {\n    Boom,\n}\n\nenum SecondErr {\n    Fail,\n}\n\nfn may_fail(flag: u64) -> ![FirstErr, SecondErr] u64 {\n    if flag == 1 {\n        return error FirstErr.Boom;\n    }\n    if flag == 2 {\n        return error SecondErr.Fail;\n    }\n    42\n}\n\nstruct Sample {\n    a: u64,\n    b: u32,\n    c: u8,\n}\n\ncomptime fn build_list_sum(n: u64) -> u64 {\n    var xs: meta.List<u64> = meta.List<u64>.empty();\n    var i: u64 = 0;\n    while i < n {\n        xs.append(i);\n        i += 1;\n    }\n    var sum: u64 = 0;\n    for v in xs.iter() {\n        sum += v;\n    }\n    sum\n}\n\nfn count_fields(comptime T: Type) -> u64 {\n    var n: u64 = 0;\n    inline for fty in meta.reflection.struct_field_types(T) {\n        let _ = fty;\n        n += 1;\n    }\n    n\n}\n\nfn main() -> i32 {\n    -- Stage 1a: -O3 tagged enum with pointer payload\n    var x: u64 = 1234;\n    let node = Node.link(x.ref);\n    let enum_val: u64 = node match {\n        .leaf(v) => v,\n        .link(p) => p.*,\n    };\n\n    -- Stage 1b: String + ArenaAllocator\n    var arena = mem.ArenaAllocator.new();\n    var s = String<.A = mem.ArenaAllocator, .allocator = arena.ref>.new();\n    let _ = s.ref.push_str(\"hello\");\n    let _ = s.ref.push_str(\"_flurry\");\n    let str_ok = s.ref.len() == 12;\n\n    -- Stage 1c: multi-error row dispatch\n    let e1: u64 = may_fail(1)! {\n        FirstErr.Boom => 10,\n        SecondErr.Fail => 20,\n    };\n    let e2: u64 = may_fail(2)! {\n        FirstErr.Boom => 10,\n        SecondErr.Fail => 20,\n    };\n    let e0: u64 = may_fail(0)! {\n        FirstErr.Boom => 10,\n        SecondErr.Fail => 20,\n    };\n\n    -- Stage 2: nested optional coercion\n    let o1: ??u64 = null;\n    let o2: ??u64 = 7u64;\n    let inner_none: ?u64 = null;\n    let o3: ??u64 = inner_none;\n    let opt_ok = (o1 match { null => 1u64, _? => 0u64 }) == 1u64\n        and (o2 match { inner? => inner match { v? => v, null => 0u64 }, null => 0u64 }) == 7u64\n        and (o3 match { inner? => inner match { _? => 0u64, null => 2u64 }, null => 0u64 }) == 2u64;\n\n    -- Stage 5: comptime List.iter() and inline-for over struct_field_types\n    let csum = comptime { build_list_sum(50) };\n    let nfields = count_fields(Sample);\n\n    if enum_val == 1234 and str_ok and e1 == 10 and e2 == 20 and e0 == 42 and opt_ok and csum == 1225 and nfields == 3 {\n        0i32\n    } else {\n        1i32\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "adv_runtime_comptime.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        3
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::adversarial_soundness_rejects_invalid_programs_cleanly::immut_let_assign",
+      "mode": "check_reject",
+      "files": {
+        "immut_let_assign.fl": "fn f() -> u64 {\n    let x: u64 = 1;\n    x = 2;\n    x\n}\n"
+      },
+      "c_sources": {},
+      "entry": "immut_let_assign.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "DeclId(",
+          "TermId("
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::adversarial_soundness_rejects_invalid_programs_cleanly::unsafe_fn_outside_unsafe",
+      "mode": "check_reject",
+      "files": {
+        "unsafe_fn_outside_unsafe.fl": "unsafe fn danger() -> u64 { 1 }\nfn f() -> u64 { danger() }\n"
+      },
+      "c_sources": {},
+      "entry": "unsafe_fn_outside_unsafe.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "DeclId(",
+          "TermId("
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::adversarial_soundness_rejects_invalid_programs_cleanly::ptr_as_outside_unsafe",
+      "mode": "check_reject",
+      "files": {
+        "ptr_as_outside_unsafe.fl": "fn f(p: *u8) -> u64 { p.as(u64) }\n"
+      },
+      "c_sources": {},
+      "entry": "ptr_as_outside_unsafe.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "DeclId(",
+          "TermId("
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::adversarial_soundness_rejects_invalid_programs_cleanly::missing_field",
+      "mode": "check_reject",
+      "files": {
+        "missing_field.fl": "struct S { a: u64 }\nfn f(s: S) -> u64 { s.nope }\n"
+      },
+      "c_sources": {},
+      "entry": "missing_field.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "DeclId(",
+          "TermId("
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::adversarial_soundness_rejects_invalid_programs_cleanly::non_callable_value",
+      "mode": "check_reject",
+      "files": {
+        "non_callable_value.fl": "fn f() -> u64 {\n    let x: u64 = 1;\n    x(2)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "non_callable_value.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "DeclId(",
+          "TermId("
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::adversarial_soundness_rejects_invalid_programs_cleanly::wrong_arity",
+      "mode": "check_reject",
+      "files": {
+        "wrong_arity.fl": "fn g(a: u64, b: u64) -> u64 { a + b }\nfn f() -> u64 { g(1) }\n"
+      },
+      "c_sources": {},
+      "entry": "wrong_arity.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "DeclId(",
+          "TermId("
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::adversarial_soundness_rejects_invalid_programs_cleanly::wrong_arg_type",
+      "mode": "check_reject",
+      "files": {
+        "wrong_arg_type.fl": "fn g(a: u64) -> u64 { a }\nfn f() -> u64 { g(true) }\n"
+      },
+      "c_sources": {},
+      "entry": "wrong_arg_type.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "DeclId(",
+          "TermId("
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::adversarial_soundness_rejects_invalid_programs_cleanly::ptr_arith",
+      "mode": "check_reject",
+      "files": {
+        "ptr_arith.fl": "fn f(p: *u8) -> *u8 { p + 1 }\n"
+      },
+      "c_sources": {},
+      "entry": "ptr_arith.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "DeclId(",
+          "TermId("
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::adversarial_soundness_rejects_invalid_programs_cleanly::dup_struct_field",
+      "mode": "check_reject",
+      "files": {
+        "dup_struct_field.fl": "struct Bad { a: u64, a: u32 }\n"
+      },
+      "c_sources": {},
+      "entry": "dup_struct_field.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "DeclId(",
+          "TermId("
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::adversarial_soundness_rejects_invalid_programs_cleanly::dup_enum_variant",
+      "mode": "check_reject",
+      "files": {
+        "dup_enum_variant.fl": "enum Bad { x, x }\n"
+      },
+      "c_sources": {},
+      "entry": "dup_enum_variant.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "DeclId(",
+          "TermId("
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::adversarial_soundness_rejects_invalid_programs_cleanly::struct_lit_unknown_field",
+      "mode": "check_reject",
+      "files": {
+        "struct_lit_unknown_field.fl": "struct S { a: u64 }\nfn f() -> S { S { a: 1, bogus: 2 } }\n"
+      },
+      "c_sources": {},
+      "entry": "struct_lit_unknown_field.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "DeclId(",
+          "TermId("
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::adversarial_soundness_rejects_invalid_programs_cleanly::struct_lit_missing_field",
+      "mode": "check_reject",
+      "files": {
+        "struct_lit_missing_field.fl": "struct S { a: u64, b: u64 }\nfn f() -> S { S { a: 1 } }\n"
+      },
+      "c_sources": {},
+      "entry": "struct_lit_missing_field.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "DeclId(",
+          "TermId("
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::adversarial_soundness_rejects_invalid_programs_cleanly::incomplete_trait_impl",
+      "mode": "check_reject",
+      "files": {
+        "incomplete_trait_impl.fl": "trait Foo { fn bar(self) -> u64; }\nstruct S {}\nimpl Foo for S {}\n"
+      },
+      "c_sources": {},
+      "entry": "incomplete_trait_impl.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "DeclId(",
+          "TermId("
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::adversarial_soundness_rejects_invalid_programs_cleanly::unsatisfied_trait_bound",
+      "mode": "check_reject",
+      "files": {
+        "unsatisfied_trait_bound.fl": "trait Marker {}\nfn need(x: T) -> u64 where T :- Marker { 1 }\nstruct Plain {}\nfn f() -> u64 { need<Plain>(Plain {}) }\n"
+      },
+      "c_sources": {},
+      "entry": "unsatisfied_trait_bound.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "DeclId(",
+          "TermId("
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::adversarial_soundness_rejects_invalid_programs_cleanly::error_row_narrowing",
+      "mode": "check_reject",
+      "files": {
+        "error_row_narrowing.fl": "enum E1 { A }\nenum E2 { B }\nfn two() -> ![E1, E2] u64 { error E2.B }\nfn one() -> ![E1] u64 { two() }\n"
+      },
+      "c_sources": {},
+      "entry": "error_row_narrowing.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "DeclId(",
+          "TermId("
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::adversarial_soundness_rejects_invalid_programs_cleanly::symbolic_disjunction_type_pat",
+      "mode": "check_reject",
+      "files": {
+        "symbolic_disjunction_type_pat.fl": "fn accept_u8(x: u8) -> u8 { x }\nfn bad(v: T) -> u8 where T {\n    inline if T is do {\n        'u8 or 'u16 => accept_u8(v),\n        _ => 0u8,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "symbolic_disjunction_type_pat.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "DeclId(",
+          "TermId("
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::adversarial_soundness_rejects_invalid_programs_cleanly::capturing_closure_as_plain_fn",
+      "mode": "check_reject",
+      "files": {
+        "capturing_closure_as_plain_fn.fl": "fn apply(f: fn(u64) -> u64, x: u64) -> u64 { f(x) }\nfn bad(k: u64) -> u64 {\n    let c = |x: u64| x + k;\n    apply(c, 1)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "capturing_closure_as_plain_fn.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "DeclId(",
+          "TermId("
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::adversarial_soundness_rejects_invalid_programs_cleanly::missing_comptime_list_new_no_raw_id_leak",
+      "mode": "check_reject",
+      "files": {
+        "missing_comptime_list_new_no_raw_id_leak.fl": "comptime fn bad() -> u64 {\n    let xs = meta.List<u64>.new();\n    0\n}\nfn main() -> u64 { comptime { bad() } }\n"
+      },
+      "c_sources": {},
+      "entry": "missing_comptime_list_new_no_raw_id_leak.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "DeclId(",
+          "TermId("
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::corrupt_flimg_and_flres_auto_recover_cleanly",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "fn main() -> u64 { 42 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Baseline check; Stage-0 also truncated/bitflipped .flimg and .flres in cache_dir to test auto-eviction & rebuild."
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::e7301_field_and_cond",
+      "mode": "check_reject",
+      "files": {
+        "e7301_field_and_cond.fl": "struct Counters {\n    left: i32,\n    right: i32,\n}\n\nimpl Counters {\n    pub fn ok_right(*self)\n    where outcomes write(self.right)\n    {\n        self.right.* = 0i32;\n    }\n\n    pub fn bad_left(*self)\n    where outcomes write(self.right)\n    {\n        self.left.* = 0i32;\n    }\n}\n\npub fn cond_bad(allow_write: bool, p: *i32) -> i32\nwhere outcomes\n    case:can_write allow_write => modify(p),\n    case:ro_branch else => read(p),\n{\n    if allow_write {\n        p.* = 1i32;\n        p.*\n    } else {\n        p.* = 2i32;\n        p.*\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "e7301_field_and_cond.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [
+          "write(self.left)",
+          "case:ro_branch",
+          "write(p)"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::e7301_implicit_drop",
+      "mode": "check_reject",
+      "files": {
+        "e7301_implicit_drop.fl": "struct Trace { id: u32 }\npub fn emit_trace(id: u32) where outcomes system() { let _ = id; }\nimpl Drop for Trace {\n    fn drop(*self) where outcomes read(self) and system() {\n        emit_trace(self.id.*);\n    }\n}\npub fn quiet_body() where outcomes empty_effect() {\n    let value = Trace { id: 7u32 };\n    let _ = value;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "e7301_implicit_drop.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [
+          "local `value`",
+          "`Trace`",
+          "`system()`"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::e7302_realloc_and_loop",
+      "mode": "check_reject",
+      "files": {
+        "e7302_realloc_and_loop.fl": "use std.collections.Vec;\nuse std.mem.AllocErr;\n\nfn bad_realloc() -> !AllocErr usize {\n    var nums = Vec<i32>.new();\n    nums.ref.push(1i32)!;\n    let old_slice = nums.ref.as_slice();\n    nums.ref.push(2i32)!;\n    old_slice.len()\n}\n\nfn bad_loop() -> i32 {\n    var init: i32 = 0i32;\n    var p: *i32 = init.ref;\n    var i: i32 = 0i32;\n    while i < 1i32 {\n        var inner_val: i32 = 42i32;\n        p = inner_val.ref;\n        i += 1i32;\n    }\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "e7302_realloc_and_loop.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [
+          "local `nums`",
+          "local `inner_val`",
+          "re-acquire the view from `nums`",
+          "went out of scope and was killed here"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::e7303_enum_layout",
+      "mode": "check_reject",
+      "files": {
+        "e7303_enum_layout.fl": "enum Value { num(i32), flag(bool) }\nfn bad_enum() -> i32 {\n    var v = Value.num(42i32);\n    let p: *i32 = v match {\n        .num(n) => n.ref,\n        .flag(_) => return 0i32,\n    };\n    v = Value.flag(true);\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "e7303_enum_layout.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7303"
+        ],
+        "diag_substrings": [
+          "local `v`",
+          "overwritten here"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::e7304_reachability",
+      "mode": "check_reject",
+      "files": {
+        "e7304_reachability.fl": "pub fn longer_missing(a: str, b: str) -> str {\n    if a.len() > b.len() { a } else { b }\n}\n\npub fn choose_partial(flag: bool, a: *i32, b: *i32) -> &a *i32 {\n    if flag { a } else { b }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "e7304_reachability.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7304"
+        ],
+        "diag_substrings": [
+          "-> &a &b str",
+          "-> &a &b *i32",
+          "only declares `&a` reachability here"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::e7305_local_reach",
+      "mode": "check_reject",
+      "files": {
+        "e7305_local_reach.fl": "pub fn bad_local_reach(a: *i32, b: *i32) -> i32 {\n    let q: &a *i32 = b;\n    q.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "e7305_local_reach.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7305"
+        ],
+        "diag_substrings": [
+          "parameter `b`",
+          "`&a`",
+          "`&a &b`"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::e7306_escapes",
+      "mode": "check_reject",
+      "files": {
+        "e7306_escapes.fl": "fn escape_opt() -> ?*i32 {\n    var item: i32 = 1i32;\n    item.ref\n}\n\nfn escape_write(out: **i32) {\n    var local: i32 = 7i32;\n    out.* = local.ref;\n}\n\nfn escape_temp_write(out: **i32) {\n    out.* = (1i32 + 2i32).ref;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "e7306_escapes.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [
+          "local `item`",
+          "local `local`",
+          "parameter `out`",
+          "temporary value"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::e7307_separated",
+      "mode": "check_reject",
+      "files": {
+        "e7307_separated.fl": "pub fn disjoint_add(a: *i32, b: *i32) -> i32\nwhere\n    requires:disjoint separated(a, b),\n    outcomes read(a, b) and write(a)\n{\n    a.* = a.* + b.*;\n    a.*\n}\n\nfn bad_alias() -> i32 {\n    var x = 10i32;\n    disjoint_add(x.ref, x.ref)\n}\n\npub fn bad_unproven(left_ptr: *i32, right_ptr: *i32) -> i32 {\n    disjoint_add(left_ptr, right_ptr)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "e7307_separated.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7307"
+        ],
+        "diag_substrings": [
+          "call to `disjoint_add`",
+          "local `x`",
+          "requires separated(left_ptr, right_ptr)"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::e2202_as_cell_hint",
+      "mode": "check_reject",
+      "files": {
+        "e2202_as_cell_hint.fl": "pub fn bad_scalar_view(x: i32) where outcomes read(x) {}\n"
+      },
+      "c_sources": {},
+      "entry": "e2202_as_cell_hint.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "AsCell",
+          "'cell"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::parametric_vec_str_valid_after_vec_push",
+      "mode": "check_ok",
+      "files": {
+        "parametric_vec_str_valid_after_vec_push.fl": "use std.prelude.*;\npub fn main() -> void {\n    var s = String.from_str(\"hello world\")! { _ => std.process.abort() };\n    var v = Vec<str>.new();\n    v.push(s.as_str())! { _ => std.process.abort() };\n    let r = v.get(0usize).unwrap_or(\"\");\n    v.push(\"other\")! { _ => std.process.abort() };\n    let _ = r.len();\n}\n"
+      },
+      "c_sources": {},
+      "entry": "parametric_vec_str_valid_after_vec_push.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::parametric_vec_str_e7302_after_string_push",
+      "mode": "check_reject",
+      "files": {
+        "parametric_vec_str_e7302_after_string_push.fl": "use std.prelude.*;\npub fn main() -> void {\n    var s = String.from_str(\"hello world\")! { _ => std.process.abort() };\n    var v = Vec<str>.new();\n    v.push(s.as_str())! { _ => std.process.abort() };\n    let r = v.get(0usize).unwrap_or(\"\");\n    s.push_str(\"!!!\")! { _ => std.process.abort() };\n    let _ = r.len();\n}\n"
+      },
+      "c_sources": {},
+      "entry": "parametric_vec_str_e7302_after_string_push.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::variadic_longest_slice_valid",
+      "mode": "check_ok",
+      "files": {
+        "variadic_longest_slice_valid.fl": "use std.prelude.*;\npub fn longest(...strs: Slice<str>) -> &strs str {\n    var best = \"\";\n    var i: usize = 0usize;\n    while i < strs.len() {\n        let cur = strs.get(i).unwrap_or(\"\");\n        if cur.len() > best.len() { best = cur; }\n        i = i + 1usize;\n    }\n    best\n}\npub fn main() -> void {\n    var s1 = String.from_str(\"hi\")! { _ => std.process.abort() };\n    var s2 = String.from_str(\"hello world\")! { _ => std.process.abort() };\n    let r = longest(s1.as_str(), s2.as_str());\n    let _ = r.len();\n}\n"
+      },
+      "c_sources": {},
+      "entry": "variadic_longest_slice_valid.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::variadic_longest_slice_e7302",
+      "mode": "check_reject",
+      "files": {
+        "variadic_longest_slice_e7302.fl": "use std.prelude.*;\npub fn longest(...strs: Slice<str>) -> &strs str {\n    var best = \"\";\n    var i: usize = 0usize;\n    while i < strs.len() {\n        let cur = strs.get(i).unwrap_or(\"\");\n        if cur.len() > best.len() { best = cur; }\n        i = i + 1usize;\n    }\n    best\n}\npub fn main() -> void {\n    var s1 = String.from_str(\"hi\")! { _ => std.process.abort() };\n    var s2 = String.from_str(\"hello world\")! { _ => std.process.abort() };\n    let r = longest(s1.as_str(), s2.as_str());\n    s2.push_str(\"!!!\")! { _ => std.process.abort() };\n    let _ = r.len();\n}\n"
+      },
+      "c_sources": {},
+      "entry": "variadic_longest_slice_e7302.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::variadic_longest_slice_e7304_missing_reach",
+      "mode": "check_reject",
+      "files": {
+        "variadic_longest_slice_e7304_missing_reach.fl": "use std.prelude.*;\npub fn longest(...strs: Slice<str>) -> str {\n    var best = \"\";\n    var i: usize = 0usize;\n    while i < strs.len() {\n        let cur = strs.get(i).unwrap_or(\"\");\n        if cur.len() > best.len() { best = cur; }\n        i = i + 1usize;\n    }\n    best\n}\n"
+      },
+      "c_sources": {},
+      "entry": "variadic_longest_slice_e7304_missing_reach.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7304"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::variadic_longest_newtype_strs_e7302",
+      "mode": "check_reject",
+      "files": {
+        "variadic_longest_newtype_strs_e7302.fl": "use std.prelude.*;\nnewtype Strs = Vec<str>;\nimpl VariadicCollector for Strs {\n    assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { void };\n    fn variadic_init() -> Tmp<S> where S { () }\n    fn variadic_collect(_tmp: *Tmp<S>, args: S) -> Self where S {\n        var v = Vec<str>.new();\n        inline if Type.predicates.is_tuple(S) {\n            inline for (_idx, elem) in args'tuple_indexed {\n                inline if elem'type == str {\n                    v.push(elem)! { _ => std.process.abort() };\n                }\n            };\n        }\n        v.as(Strs)\n    }\n}\npub fn longest(...strs: Strs) -> &strs str {\n    let v = strs.as(Vec<str>);\n    var best = \"\";\n    var i: usize = 0usize;\n    while i < v.len() {\n        let cur = v.get(i).unwrap_or(\"\");\n        if cur.len() > best.len() { best = cur; }\n        i = i + 1usize;\n    }\n    best\n}\npub fn main() -> void {\n    var s1 = String.from_str(\"hi\")! { _ => std.process.abort() };\n    var s2 = String.from_str(\"hello world\")! { _ => std.process.abort() };\n    let r = longest(s1.as_str(), s2.as_str());\n    s2.push_str(\"!!!\")! { _ => std.process.abort() };\n    let _ = r.len();\n}\n"
+      },
+      "c_sources": {},
+      "entry": "variadic_longest_newtype_strs_e7302.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::box_str_new_e7302",
+      "mode": "check_reject",
+      "files": {
+        "box_str_new_e7302.fl": "use std.prelude.*;\npub fn main() {\n    var s = String.from_str(\"hello\")! { _ => std.process.abort() };\n    let b = Box<str>.new(s.as_str())! { _ => std.process.abort() };\n    s.push_str(\" world\")! { _ => std.process.abort() };\n    let _ = b.get().len();\n}\n"
+      },
+      "c_sources": {},
+      "entry": "box_str_new_e7302.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::alias_kill_without_separated_e7302",
+      "mode": "check_reject",
+      "files": {
+        "alias_kill_without_separated_e7302.fl": "use std.prelude.*;\npub fn alias_kill(a: *Vec<i32>, b: *Vec<i32>) -> usize\nwhere\n    outcomes modify(a, b) and read(.heap) and write(.heap) and kill(b.buffer()) and kill(.heap) and system(),\n{\n    let sl = a.as_slice();\n    b.push(99i32)! { _ => std.process.abort() };\n    sl.len()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "alias_kill_without_separated_e7302.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::alias_kill_with_separated_e7307",
+      "mode": "check_reject",
+      "files": {
+        "alias_kill_with_separated_e7307.fl": "use std.prelude.*;\npub fn alias_kill(a: *Vec<i32>, b: *Vec<i32>) -> usize\nwhere\n    requires:disjoint separated(a, b),\n    outcomes modify(a, b) and read(.heap) and write(.heap) and kill(b.buffer()) and kill(.heap) and system(),\n{\n    let sl = a.as_slice();\n    b.push(99i32)! { _ => std.process.abort() };\n    sl.len()\n}\npub fn main() {\n    var v = Vec<i32>.new();\n    v.push(1i32)! { _ => std.process.abort() };\n    let _ = alias_kill(v.ref, v.ref);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "alias_kill_with_separated_e7307.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7307"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::effect_reentrancy_e7302",
+      "mode": "check_reject",
+      "files": {
+        "effect_reentrancy_e7302.fl": "use std.prelude.*;\neffect ping() -> void;\nfn use_view_across_effect(s: *String) -> #ping usize {\n    let v = s.as_str();\n    ping()#;\n    v.len()\n}\npub fn main() {\n    var s = String.from_str(\"hello\")! { _ => std.process.abort() };\n    let _ = use_view_across_effect(s.ref)# {\n        ping() => {\n            s.push_str(\" reentrant boom!\")! { _ => std.process.abort() };\n            resume ();\n        }\n    };\n}\n"
+      },
+      "c_sources": {},
+      "entry": "effect_reentrancy_e7302.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::effect_reentrancy_disjoint_ok",
+      "mode": "check_ok",
+      "files": {
+        "effect_reentrancy_disjoint_ok.fl": "use std.prelude.*;\neffect ping() -> void;\nfn use_view_across_effect(s: *String) -> #ping usize {\n    let v = s.as_str();\n    ping()#;\n    v.len()\n}\npub fn main() {\n    var s = String.from_str(\"hello\")! { _ => std.process.abort() };\n    var out = Vec<u32>.new();\n    let _ = use_view_across_effect(s.ref)# {\n        ping() => {\n            out.push(42u32)! { _ => std.process.abort() };\n            resume ();\n        }\n    };\n}\n"
+      },
+      "c_sources": {},
+      "entry": "effect_reentrancy_disjoint_ok.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::e7401_e7406_human_names",
+      "mode": "check_reject",
+      "files": {
+        "e7401_e7406_human_names.fl": "use std.prelude.*;\nfn consume(x: String) {}\npub fn bad_moves(cond: bool) {\n    let my_str = String.from_str(\"hi\")! { _ => std.process.abort() };\n    if cond { consume(my_str); }\n    consume(my_str);\n\n    let loop_str = String.from_str(\"lo\")! { _ => std.process.abort() };\n    var i: usize = 0usize;\n    while i < 2usize {\n        consume(loop_str);\n        i = i + 1usize;\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "e7401_e7406_human_names.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7401",
+          "E7406"
+        ],
+        "diag_substrings": [
+          "`my_str`",
+          "`loop_str`"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::subfield_alias_kill_e7302",
+      "mode": "check_reject",
+      "files": {
+        "subfield_alias_kill_e7302.fl": "use std.prelude.*;\nstruct Wrap { v: Vec<i32> }\npub fn field_alias_kill(w: *Wrap, v: *Vec<i32>) -> usize\nwhere\n    outcomes modify(w, v) and read(.heap) and write(.heap) and kill(v.buffer()) and kill(.heap) and system(),\n{\n    let sl = w.v.as_slice();\n    v.push(99i32)! { _ => std.process.abort() };\n    sl.len()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "subfield_alias_kill_e7302.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::subfield_alias_kill_separated_e7307",
+      "mode": "check_reject",
+      "files": {
+        "subfield_alias_kill_separated_e7307.fl": "use std.prelude.*;\nstruct Wrap { v: Vec<i32> }\npub fn field_alias_kill(w: *Wrap, v: *Vec<i32>) -> usize\nwhere\n    requires:disjoint separated(w, v),\n    outcomes modify(w, v) and read(.heap) and write(.heap) and kill(v.buffer()) and kill(.heap) and system(),\n{\n    let sl = w.v.as_slice();\n    v.push(99i32)! { _ => std.process.abort() };\n    sl.len()\n}\npub fn main() {\n    var w = Wrap { v: Vec<i32>.new() };\n    w.v.push(1i32)! { _ => std.process.abort() };\n    let _ = field_alias_kill(w.ref, w.v.ref);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "subfield_alias_kill_separated_e7307.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7307"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::subfield_alias_kill_separated_disjoint_ok",
+      "mode": "check_ok",
+      "files": {
+        "subfield_alias_kill_separated_disjoint_ok.fl": "use std.prelude.*;\nstruct Wrap { v: Vec<i32> }\npub fn field_alias_kill(w: *Wrap, v: *Vec<i32>) -> usize\nwhere\n    requires:disjoint separated(w, v),\n    outcomes modify(w, v) and read(.heap) and write(.heap) and kill(v.buffer()) and kill(.heap) and system(),\n{\n    let sl = w.v.as_slice();\n    v.push(99i32)! { _ => std.process.abort() };\n    sl.len()\n}\npub fn main() {\n    var w1 = Wrap { v: Vec<i32>.new() };\n    var w2 = Wrap { v: Vec<i32>.new() };\n    w1.v.push(1i32)! { _ => std.process.abort() };\n    let _ = field_alias_kill(w1.ref, w2.v.ref);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "subfield_alias_kill_separated_disjoint_ok.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::closure_reentrancy_e7302",
+      "mode": "check_reject",
+      "files": {
+        "closure_reentrancy_e7302.fl": "use std.prelude.*;\nfn call_with_view(s: *String, cb: %c fn() -> void) -> usize\nwhere\n    c: Type.vars.Closure,\n{\n    let v = s.as_str();\n    cb();\n    v.len()\n}\npub fn main() {\n    var s = String.from_str(\"hello\")! { _ => std.process.abort() };\n    let sp = s.ref;\n    let _ = call_with_view(s.ref, || {\n        sp.push_str(\" closure boom!\")! { _ => std.process.abort() };\n    });\n}\n"
+      },
+      "c_sources": {},
+      "entry": "closure_reentrancy_e7302.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::closure_pure_ok",
+      "mode": "check_ok",
+      "files": {
+        "closure_pure_ok.fl": "use std.prelude.*;\nfn call_with_pure(s: *String, cb: %c pure fn() -> usize) -> usize\nwhere\n    c: Type.vars.Closure,\n{\n    let v = s.as_str();\n    let n = cb();\n    v.len() + n\n}\npub fn main() {\n    var s = String.from_str(\"hello\")! { _ => std.process.abort() };\n    let _ = call_with_pure(s.ref, || 42usize);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "closure_pure_ok.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::indirect_fn_ptr_kill_e7302",
+      "mode": "check_reject",
+      "files": {
+        "indirect_fn_ptr_kill_e7302.fl": "use std.prelude.*;\nfn do_push(v: *Vec<i32>) {\n    v.push(99i32)! { _ => std.process.abort() };\n}\npub fn main() {\n    var v = Vec<i32>.new();\n    v.push(1i32)! { _ => std.process.abort() };\n    let sl = v.as_slice();\n    let f: fn(*Vec<i32>) -> void = do_push;\n    f(v.ref);\n    let _ = sl.len();\n}\n"
+      },
+      "c_sources": {},
+      "entry": "indirect_fn_ptr_kill_e7302.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::indirect_pure_fn_ptr_ok",
+      "mode": "check_ok",
+      "files": {
+        "indirect_pure_fn_ptr_ok.fl": "use std.prelude.*;\npure fn noop(v: *Vec<i32>) -> usize { 0usize }\npub fn main() {\n    var v = Vec<i32>.new();\n    v.push(1i32)! { _ => std.process.abort() };\n    let sl = v.as_slice();\n    let f: pure fn(*Vec<i32>) -> usize = noop;\n    let _ = f(v.ref) + sl.len();\n}\n"
+      },
+      "c_sources": {},
+      "entry": "indirect_pure_fn_ptr_ok.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::enum_overwrite_nested_string_e7302",
+      "mode": "check_reject",
+      "files": {
+        "enum_overwrite_nested_string_e7302.fl": "use std.prelude.*;\nenum E {\n    S(String),\n    N(i32),\n}\npub fn main() {\n    var e = E.S(String.from_str(\"hello\")! { _ => std.process.abort() });\n    let v = e.ref match {\n        E.S(s) => s.as_str(),\n        E.N(_) => \"\",\n    };\n    e = E.N(0i32);\n    let _ = v.len();\n}\n"
+      },
+      "c_sources": {},
+      "entry": "enum_overwrite_nested_string_e7302.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302|E7303"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::string_overwrite_drops_buffer_e7302",
+      "mode": "check_reject",
+      "files": {
+        "string_overwrite_drops_buffer_e7302.fl": "use std.prelude.*;\npub fn main() {\n    var s = String.from_str(\"hello\")! { _ => std.process.abort() };\n    let v = s.as_str();\n    s = String.from_str(\"world\")! { _ => std.process.abort() };\n    let _ = v.len();\n}\n"
+      },
+      "c_sources": {},
+      "entry": "string_overwrite_drops_buffer_e7302.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::memory_effects_and_reachability_diagnostics_have_human_names_spans_and_suggestions::e7403_human_name",
+      "mode": "check_reject",
+      "files": {
+        "e7403_human_name.fl": "use std.prelude.*;\npub fn main() {\n    var my_s = String.from_str(\"hello\")! { _ => std.process.abort() };\n    let p = my_s.ref;\n    let cb = || { let _ = my_s; };\n    let _ = p.len();\n    cb();\n}\n"
+      },
+      "c_sources": {},
+      "entry": "e7403_human_name.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7403"
+        ],
+        "diag_substrings": [
+          "`my_s`"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "(write (param",
+          "(read (param",
+          "local %",
+          "param 0",
+          "Note: note:"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::visibility_errors_keep_failed_bindings_in_scope_and_explain_the_boundary::field_visibility",
+      "mode": "check_reject",
+      "files": {
+        "visibility.fl": "\nuse std.collections.Vec;\n\nfn projection() -> usize {\n    let v = Vec<u32>.new();\n    let x = v.raw_len;\n    let y = x;\n    let independent: bool = 1usize;\n    return y;\n}\n\nfn destructure() -> usize {\n    let v = Vec<u32>.new();\n    let Vec { raw_len, ... } = v;\n    return raw_len;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "visibility.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2271"
+        ],
+        "diag_substrings": [
+          "public accessor",
+          "package-private",
+          "independent"
+        ],
+        "forbid_diag_codes": [
+          "E2201"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Expects 2x E2271 + 1 independent type error (3 total), no spurious E2201."
+    },
+    {
+      "id": "fcu_diagnostics_e2e::visibility_errors_keep_failed_bindings_in_scope_and_explain_the_boundary::glob_pkg_private",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.vec.*; fn main() { let _ = slot_address(u32, 0usize, 0usize); }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E4012"
+        ],
+        "diag_substrings": [
+          "`vec`",
+          "package-private"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::visibility_errors_keep_failed_bindings_in_scope_and_explain_the_boundary::path_pkg_private",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn main() { let _ = std.collections.vec.slot_address(u32, 0usize, 0usize); }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E4012"
+        ],
+        "diag_substrings": [
+          "`vec`",
+          "package-private"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::visibility_errors_keep_failed_bindings_in_scope_and_explain_the_boundary::glob_mod_private",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "mod api { private fn hidden() {} } use api.*; fn main() { hidden(); }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E4012"
+        ],
+        "diag_substrings": [
+          "`hidden`",
+          "private to its declaring module"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_diagnostics_e2e::visibility_errors_keep_failed_bindings_in_scope_and_explain_the_boundary::path_mod_private",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "mod api { private fn hidden() {} } fn main() { api.hidden(); }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E4012"
+        ],
+        "diag_substrings": [
+          "`hidden`",
+          "private to its declaring module"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

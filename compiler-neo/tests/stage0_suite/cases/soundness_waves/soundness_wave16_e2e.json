@@ -1,0 +1,427 @@
+{
+  "source_rs": "compiler/luna/tests/soundness_wave16_e2e.rs",
+  "group": "soundness_waves",
+  "cases": [
+    {
+      "id": "soundness_wave16_e2e::wave16_0176_symbolic_error_row_parametric_soundness::0176_v1_concrete_to_generic",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct AErr { raw: u64 }\nfn make_a(v: u64) -> ![AErr] i32 { error AErr { raw: v } }\npub fn v1_concrete_to_generic(v: u64) -> ![E] i32 where E, {\n    make_a(v)\n}\npub fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0176: symbolic error-row coercion rejection (0176_v1_concrete_to_generic)."
+    },
+    {
+      "id": "soundness_wave16_e2e::wave16_0176_symbolic_error_row_parametric_soundness::0176_v2_generic_to_generic",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn id_rt(x: ![E] i32) -> &x ![E] i32 where E, { x }\npub fn v2_generic_to_generic(x: ![A] i32) -> &x ![B] i32 where A, B, {\n    id_rt(x)\n}\npub fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0176: symbolic error-row coercion rejection (0176_v2_generic_to_generic)."
+    },
+    {
+      "id": "soundness_wave16_e2e::wave16_0176_symbolic_error_row_parametric_soundness::0176_v3_generic_to_concrete",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct BErr { ptr: *i32 }\nfn id_rt(x: ![E] i32) -> &x ![E] i32 where E, { x }\npub fn v3_generic_to_concrete(x: ![E] i32) -> &x ![BErr] i32 where E, {\n    id_rt(x)\n}\npub fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0176: symbolic error-row coercion rejection (0176_v3_generic_to_concrete)."
+    },
+    {
+      "id": "soundness_wave16_e2e::wave16_0176_symbolic_error_row_parametric_soundness::0176_v4_if_join",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct AErr { raw: u64 }\nfn make_a(v: u64) -> ![AErr] i32 { error AErr { raw: v } }\npub fn v4_if_join(c: bool, v: u64) -> ![E] i32 where E, {\n    if c { make_a(v) } else { 0 }\n}\npub fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0176: symbolic error-row coercion rejection (0176_v4_if_join)."
+    },
+    {
+      "id": "soundness_wave16_e2e::wave16_0176_symbolic_error_row_parametric_soundness::0176_ct_transmute_err",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct AErr { raw: u64 }\nstruct BErr { msg: str }\ncomptime fn id_err(x: ![E] i32) -> ![E] i32 where E, { x }\ncomptime fn ct_transmute_err(x: ![A] i32) -> ![B] i32 where A, B, { id_err(x) }\npub fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0176: symbolic error-row coercion rejection (0176_ct_transmute_err)."
+    },
+    {
+      "id": "soundness_wave16_e2e::wave16_0176_symbolic_error_row_parametric_soundness::positive_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.mem.Box;\n\nstruct AErr { code: i32 }\nstruct BErr { code: i32 }\n\nfn make_a(c: i32) -> ![AErr] i32 { error AErr { code: c } }\n\nfn widen_ab(x: ![A] i32) -> &x ![A, B] i32 where A, B, {\n    x\n}\n\nfn widen_ae(c: i32) -> ![AErr, E] i32 where E, {\n    make_a(c)\n}\n\npub fn main() -> i32 {\n    let b = Box<i32>.new(20);\n    let r1 = widen_ab<.A = AErr, .B = BErr>(make_a(12)) match {\n        v! => v,\n        error AErr { code } => code,\n        error BErr { code } => code + 100,\n    };\n    let r2 = widen_ae<.E = BErr>(10) match {\n        v! => v,\n        error AErr { code } => code,\n        error BErr { code } => code + 100,\n    };\n    b.get() + r1 + r2\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0176: sound error-row widening and DecideAllocErr positive controls."
+    },
+    {
+      "id": "soundness_wave16_e2e::wave16_0177_pairwise_separated_must_not_emit_global_noalias::rt",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "const DEF_VAL: i32 = 0;\n\n^attrs.compilation.inline_never\nfn read_write_partial_sep(p0: *i32, p1: *i32, p2: *i32) -> i32\nwhere\n    requires separated(p0, p1),\n{\n    let before = p0.*;\n    p1.* = 1;\n    p2.* = 42;\n    let after = p0.*;\n    if before == 10 { after } else { 0 }\n}\n\n^attrs.compilation.inline_never\nfn write_then_read_alias(p0: *i32, p1: *i32, p2: *i32) -> i32\nwhere\n    requires separated(p0, p1),\n{\n    p1.* = 1;\n    p0.* = 42;\n    p2.*\n}\n\n^attrs.compilation.inline_never\nfn sep_with_quote_env(p0: *i32, p1: *i32) -> i32\nwhere\n    requires separated(p0, p1),\n    quote .env_q: lift *i32 = DEF_VAL.ref,\n{\n    let before = p0.*;\n    p1.* = 1;\n    env_q.* = 42;\n    let after = p0.*;\n    if before == 10 { after } else { 0 }\n}\n\n^attrs.compilation.inline_never\nfn sep_clean_two_params(p0: *i32, p1: *i32) -> i32\nwhere\n    requires separated(p0, p1),\n{\n    let a = p0.*;\n    p1.* = 32;\n    a + p1.*\n}\n\npub fn main() -> i32 {\n    var x: i32 = 10;\n    var y: i32 = 20;\n    let r1 = read_write_partial_sep(x.ref, y.ref, x.ref);\n    if r1 != 42 { return 1; }\n\n    var x2: i32 = 10;\n    var y2: i32 = 20;\n    let r2 = write_then_read_alias(x2.ref, y2.ref, x2.ref);\n    if r2 != 42 { return 2; }\n\n    var x3: i32 = 10;\n    var y3: i32 = 20;\n    let r3 = sep_with_quote_env(x3.ref, y3.ref, .env_q = x3.ref);\n    if r3 != 42 { return 3; }\n\n    var x4: i32 = 10;\n    var y4: i32 = 0;\n    let r4 = sep_clean_two_params(x4.ref, y4.ref);\n    if r4 != 42 { return 4; }\n\n    42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0177: pairwise separated(p0, p1) runtime parity at -O0 and -O2."
+    },
+    {
+      "id": "soundness_wave16_e2e::wave16_0177_pairwise_separated_must_not_emit_global_noalias::ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "const DEF_VAL: i32 = 0;\n\n^attrs.compilation.inline_never\nfn read_write_partial_sep(p0: *i32, p1: *i32, p2: *i32) -> i32\nwhere\n    requires separated(p0, p1),\n{\n    let before = p0.*;\n    p1.* = 1;\n    p2.* = 42;\n    let after = p0.*;\n    if before == 10 { after } else { 0 }\n}\n\n^attrs.compilation.inline_never\nfn write_then_read_alias(p0: *i32, p1: *i32, p2: *i32) -> i32\nwhere\n    requires separated(p0, p1),\n{\n    p1.* = 1;\n    p0.* = 42;\n    p2.*\n}\n\n^attrs.compilation.inline_never\nfn sep_with_quote_env(p0: *i32, p1: *i32) -> i32\nwhere\n    requires separated(p0, p1),\n    quote .env_q: lift *i32 = DEF_VAL.ref,\n{\n    let before = p0.*;\n    p1.* = 1;\n    env_q.* = 42;\n    let after = p0.*;\n    if before == 10 { after } else { 0 }\n}\n\n^attrs.compilation.inline_never\nfn sep_clean_two_params(p0: *i32, p1: *i32) -> i32\nwhere\n    requires separated(p0, p1),\n{\n    let a = p0.*;\n    p1.* = 32;\n    a + p1.*\n}\n\npub fn main() -> i32 {\n    var x: i32 = 10;\n    var y: i32 = 20;\n    let r1 = read_write_partial_sep(x.ref, y.ref, x.ref);\n    if r1 != 42 { return 1; }\n\n    var x2: i32 = 10;\n    var y2: i32 = 20;\n    let r2 = write_then_read_alias(x2.ref, y2.ref, x2.ref);\n    if r2 != 42 { return 2; }\n\n    var x3: i32 = 10;\n    var y3: i32 = 20;\n    let r3 = sep_with_quote_env(x3.ref, y3.ref, .env_q = x3.ref);\n    if r3 != 42 { return 3; }\n\n    var x4: i32 = 10;\n    var y4: i32 = 0;\n    let r4 = sep_clean_two_params(x4.ref, y4.ref);\n    if r4 != 42 { return 4; }\n\n    42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "read_write_partial_sep",
+            "header_absent": [
+              "noalias"
+            ]
+          },
+          {
+            "fn": "write_then_read_alias",
+            "header_absent": [
+              "noalias"
+            ]
+          },
+          {
+            "fn": "sep_with_quote_env",
+            "header_absent": [
+              "noalias"
+            ]
+          },
+          {
+            "fn": "sep_clean_two_params",
+            "header_min_count": {
+              "noalias": 2
+            }
+          }
+        ]
+      },
+      "notes": "issues/0177: LLVM IR confirms noalias only on clean 2-param separated."
+    },
+    {
+      "id": "soundness_wave16_e2e::wave16_0178_verify_separated_default_deny_and_controls::0178_v1_local_struct_fields",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "^attrs.compilation.inline_never\nfn need_sep(p0: *i32, p1: *i32) -> i32\nwhere\n    requires separated(p0, p1),\n{\n    let before = p0.*;\n    p1.* = 42;\n    let after = p0.*;\n    if before == 10 { after } else { 0 }\n}\n\nstruct Pair {\n    a: *i32,\n    b: *i32,\n}\n\nfn v1() -> i32 {\n    var x: i32 = 10;\n    let pr = Pair { a: x.ref, b: x.ref };\n    need_sep(pr.a, pr.b)\n}\npub fn main() -> i32 { v1() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7307"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0178: default-deny verify_separated rejection (0178_v1_local_struct_fields)."
+    },
+    {
+      "id": "soundness_wave16_e2e::wave16_0178_verify_separated_default_deny_and_controls::0178_v2_param_struct_fields",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "^attrs.compilation.inline_never\nfn need_sep(p0: *i32, p1: *i32) -> i32\nwhere\n    requires separated(p0, p1),\n{\n    let before = p0.*;\n    p1.* = 42;\n    let after = p0.*;\n    if before == 10 { after } else { 0 }\n}\n\nstruct Pair {\n    a: *i32,\n    b: *i32,\n}\n\nfn v2(pr: Pair) -> i32 {\n    need_sep(pr.a, pr.b)\n}\npub fn main() -> i32 {\n    var x: i32 = 10;\n    v2(Pair { a: x.ref, b: x.ref })\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7307"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0178: default-deny verify_separated rejection (0178_v2_param_struct_fields)."
+    },
+    {
+      "id": "soundness_wave16_e2e::wave16_0178_verify_separated_default_deny_and_controls::0178_v3_param_vs_quote_env",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "^attrs.compilation.inline_never\nfn need_sep(p0: *i32, p1: *i32) -> i32\nwhere\n    requires separated(p0, p1),\n{\n    let before = p0.*;\n    p1.* = 42;\n    let after = p0.*;\n    if before == 10 { after } else { 0 }\n}\n\nstruct Pair {\n    a: *i32,\n    b: *i32,\n}\n\nfn v3(p: *i32) -> i32\nwhere\n    quote env_q: lift *i32,\n{\n    need_sep(p, env_q)\n}\npub fn main() -> i32 {\n    var x: i32 = 10;\n    v3<.env_q = x.ref>(x.ref)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7307"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0178: default-deny verify_separated rejection (0178_v3_param_vs_quote_env)."
+    },
+    {
+      "id": "soundness_wave16_e2e::wave16_0178_verify_separated_default_deny_and_controls::0178_v4_two_quote_envs",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "^attrs.compilation.inline_never\nfn need_sep(p0: *i32, p1: *i32) -> i32\nwhere\n    requires separated(p0, p1),\n{\n    let before = p0.*;\n    p1.* = 42;\n    let after = p0.*;\n    if before == 10 { after } else { 0 }\n}\n\nstruct Pair {\n    a: *i32,\n    b: *i32,\n}\n\nfn v4() -> i32\nwhere\n    quote e0: lift *i32,\n    quote e1: lift *i32,\n{\n    need_sep(e0, e1)\n}\npub fn main() -> i32 {\n    var x: i32 = 10;\n    v4<.e0 = x.ref, .e1 = x.ref>()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7307"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0178: default-deny verify_separated rejection (0178_v4_two_quote_envs)."
+    },
+    {
+      "id": "soundness_wave16_e2e::wave16_0178_verify_separated_default_deny_and_controls::0178_v5_global_vs_param",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "^attrs.compilation.inline_never\nfn need_sep(p0: *i32, p1: *i32) -> i32\nwhere\n    requires separated(p0, p1),\n{\n    let before = p0.*;\n    p1.* = 42;\n    let after = p0.*;\n    if before == 10 { after } else { 0 }\n}\n\nstruct Pair {\n    a: *i32,\n    b: *i32,\n}\n\nstatic G: i32 = 10;\nfn v5(p: *i32) -> i32 {\n    need_sep(G.ref, p)\n}\npub fn main() -> i32 { v5(G.ref) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7307"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0178: default-deny verify_separated rejection (0178_v5_global_vs_param)."
+    },
+    {
+      "id": "soundness_wave16_e2e::wave16_0178_verify_separated_default_deny_and_controls::positive_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "^attrs.compilation.inline_never\nfn need_sep(p0: *i32, p1: *i32) -> i32\nwhere\n    requires separated(p0, p1),\n{\n    let a = p0.*;\n    p1.* = 32;\n    a + p1.*\n}\n\nstruct Point {\n    x: i32,\n    y: i32,\n}\n\nstatic G1: i32 = 10;\nstatic G2: i32 = 0;\n\nfn forward_sep(a: *i32, b: *i32) -> i32\nwhere\n    requires separated(a, b),\n{\n    need_sep(a, b)\n}\n\npub fn main() -> i32 {\n    var x: i32 = 10;\n    var y: i32 = 0;\n    if need_sep(x.ref, y.ref) != 42 { return 1; }\n\n    var pt = Point { x: 10, y: 0 };\n    if need_sep(pt.x.ref, pt.y.ref) != 42 { return 2; }\n\n    if need_sep(G1.ref, G2.ref) != 42 { return 3; }\n\n    var a: i32 = 10;\n    var b: i32 = 0;\n    if forward_sep(a.ref, b.ref) != 42 { return 4; }\n\n    42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0178: proven disjoint verify_separated positive controls."
+    }
+  ]
+}

@@ -1,0 +1,2409 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_stdlib_soundness_e2e.rs",
+  "group": "soundness_fcu",
+  "cases": [
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0240_variadic_array_buffer_safety::no_write_slot",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn main() -> i32 {\n    var dummy: u64 = 1u64;\n    var buf = builtin.mem.VariadicArrayBuffer<*u64, 2>.uninit();\n    buf.write_slot(1usize, dummy.ref);\n    let arr = buf.into_array();\n    arr[0usize].*.*.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0240: `VariadicArrayBuffer` must enforce strict sequential `push`, consume `self` by value in `into_array`, preserve reachability, and never expose raw `write_slot` arbitrary-index overwrites or double reads."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0240_variadic_array_buffer_safety::double_into_array",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.collections.Vec;\n\nfn main() -> i32 {\n    var v1 = Vec<u64>.new();\n    var v2 = Vec<u64>.new();\n    var buf = builtin.mem.VariadicArrayBuffer<Vec<u64>, 2>.uninit();\n    buf.push(v1);\n    buf.push(v2);\n    let a1 = buf.into_array();\n    let a2 = buf.into_array();\n    let _ = a1;\n    let _ = a2;\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7402"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0240: `VariadicArrayBuffer` must enforce strict sequential `push`, consume `self` by value in `into_array`, preserve reachability, and never expose raw `write_slot` arbitrary-index overwrites or double reads."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0240_variadic_array_buffer_safety::escape_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn forge() -> Array<*u64, 1> {\n    var x: u64 = 1u64;\n    var buf = builtin.mem.VariadicArrayBuffer<*u64, 1>.uninit();\n    buf.push(x.ref);\n    buf.into_array()\n}\nfn main() -> i32 {\n    let a = forge();\n    a[0usize].*.*.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0240: `VariadicArrayBuffer` must enforce strict sequential `push`, consume `self` by value in `into_array`, preserve reachability, and never expose raw `write_slot` arbitrary-index overwrites or double reads."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0240_variadic_array_buffer_safety::ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct DropCount {\n    acc: *i64,\n    id: i64,\n}\n\nimpl Drop for DropCount {\n    fn drop(*self) {\n        self.acc.*.* = self.acc.*.* + self.id.*;\n    }\n}\n\nfn sum_slice(...xs: Slice<i32>) -> i32 {\n    var acc: i32 = 0;\n    var i: usize = 0;\n    while i < xs.len() {\n        acc = acc + xs[i].*;\n        i = i + 1;\n    }\n    acc\n}\n\nfn partial_drop(acc: *i64) {\n    var buf = builtin.mem.VariadicArrayBuffer<DropCount, 3>.uninit();\n    buf.push(DropCount { acc: acc, id: 10i64 });\n    buf.push(DropCount { acc: acc, id: 20i64 });\n    let s = buf.as_slice();\n    if s.len() != 2usize {\n        builtin.control.runtime_abort();\n    }\n}\n\nfn main() -> i32 {\n    var sum: i64 = 0i64;\n    partial_drop(sum.ref);\n    let a = Array<i32, 3>.from_fn(|i: usize| -> i32 { (i + 1usize).as(i32) });\n    let (l, r) = a.split_at<1usize, 2usize>();\n    let total = sum_slice(l[0usize].*, r[0usize].*, r[1usize].*);\n    let refs = r.each_ref();\n    let ref_sum = refs[0usize].*.* + refs[1usize].*.*;\n    if sum == 30i64 and total == 6 and ref_sum == 5 { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0240: `VariadicArrayBuffer` must enforce strict sequential `push`, consume `self` by value in `into_array`, preserve reachability, and never expose raw `write_slot` arbitrary-index overwrites or double reads."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0240_variadic_array_buffer_safety::overpush",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "\nfn main() -> i32 {\n    var buf = builtin.mem.VariadicArrayBuffer<u64, 1>.uninit();\n    buf.push(1u64);\n    buf.push(2u64);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0240: `VariadicArrayBuffer` must enforce strict sequential `push`, consume `self` by value in `into_array`, preserve reachability, and never expose raw `write_slot` arbitrary-index overwrites or double reads."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0240_variadic_array_buffer_safety::underinit",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "\nfn main() -> i32 {\n    var buf = builtin.mem.VariadicArrayBuffer<u64, 2>.uninit();\n    buf.push(1u64);\n    let arr = buf.into_array();\n    arr[0usize].*.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0240: `VariadicArrayBuffer` must enforce strict sequential `push`, consume `self` by value in `into_array`, preserve reachability, and never expose raw `write_slot` arbitrary-index overwrites or double reads."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0249_slice_and_array_mutators_kill_views::slice_swap",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum TagPtr { num(usize), ptr(*u64) }\nfn main() -> i32 {\n    var x: u64 = 42u64;\n    var arr = [TagPtr.num(0x4141414141414141usize), TagPtr.ptr(x.ref)];\n    var s = arr.as_slice();\n    arr[1] match {\n        TagPtr.ptr(q) => {\n            let _ = s.swap(0usize, 1usize);\n            return q.*.*.as(i32);\n        },\n        TagPtr.num(_) => return 0,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0249: `Slice` and `Array` in-place element mutators (`swap`, `swap_with_slice`, `reverse`, `rotate_left`, `rotate_right`, `copy_from_slice`, `sort*`, `select_nth_unstable`) must declare `outcomes ... kill(...)` so live interior enum payload views are rejected with `E7302`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0249_slice_and_array_mutators_kill_views::array_swap",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum TagPtr { num(usize), ptr(*u64) }\nfn main() -> i32 {\n    var x: u64 = 42u64;\n    var arr = [TagPtr.num(0x4141414141414141usize), TagPtr.ptr(x.ref)];\n    arr[1] match {\n        TagPtr.ptr(q) => {\n            let _ = arr.swap(0usize, 1usize);\n            return q.*.*.as(i32);\n        },\n        TagPtr.num(_) => return 0,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0249: `Slice` and `Array` in-place element mutators (`swap`, `swap_with_slice`, `reverse`, `rotate_left`, `rotate_right`, `copy_from_slice`, `sort*`, `select_nth_unstable`) must declare `outcomes ... kill(...)` so live interior enum payload views are rejected with `E7302`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0249_slice_and_array_mutators_kill_views::slice_reverse",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum TagPtr { num(usize), ptr(*u64) }\nfn main() -> i32 {\n    var x: u64 = 42u64;\n    var arr = [TagPtr.num(0x4141414141414141usize), TagPtr.ptr(x.ref)];\n    var s = arr.as_slice();\n    arr[1] match {\n        TagPtr.ptr(q) => {\n            s.reverse();\n            return q.*.*.as(i32);\n        },\n        TagPtr.num(_) => return 0,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0249: `Slice` and `Array` in-place element mutators (`swap`, `swap_with_slice`, `reverse`, `rotate_left`, `rotate_right`, `copy_from_slice`, `sort*`, `select_nth_unstable`) must declare `outcomes ... kill(...)` so live interior enum payload views are rejected with `E7302`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0249_slice_and_array_mutators_kill_views::array_reverse",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum TagPtr { num(usize), ptr(*u64) }\nfn main() -> i32 {\n    var x: u64 = 42u64;\n    var arr = [TagPtr.num(0x4141414141414141usize), TagPtr.ptr(x.ref)];\n    arr[1] match {\n        TagPtr.ptr(q) => {\n            arr.reverse();\n            return q.*.*.as(i32);\n        },\n        TagPtr.num(_) => return 0,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0249: `Slice` and `Array` in-place element mutators (`swap`, `swap_with_slice`, `reverse`, `rotate_left`, `rotate_right`, `copy_from_slice`, `sort*`, `select_nth_unstable`) must declare `outcomes ... kill(...)` so live interior enum payload views are rejected with `E7302`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0249_slice_and_array_mutators_kill_views::slice_rotate_left",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum TagPtr { num(usize), ptr(*u64) }\nfn main() -> i32 {\n    var x: u64 = 42u64;\n    var arr = [TagPtr.num(0x4141414141414141usize), TagPtr.ptr(x.ref)];\n    var s = arr.as_slice();\n    arr[1] match {\n        TagPtr.ptr(q) => {\n            s.rotate_left(1usize);\n            return q.*.*.as(i32);\n        },\n        TagPtr.num(_) => return 0,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0249: `Slice` and `Array` in-place element mutators (`swap`, `swap_with_slice`, `reverse`, `rotate_left`, `rotate_right`, `copy_from_slice`, `sort*`, `select_nth_unstable`) must declare `outcomes ... kill(...)` so live interior enum payload views are rejected with `E7302`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0249_slice_and_array_mutators_kill_views::slice_rotate_right",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum TagPtr { num(usize), ptr(*u64) }\nfn main() -> i32 {\n    var x: u64 = 42u64;\n    var arr = [TagPtr.num(0x4141414141414141usize), TagPtr.ptr(x.ref)];\n    var s = arr.as_slice();\n    arr[1] match {\n        TagPtr.ptr(q) => {\n            s.rotate_right(1usize);\n            return q.*.*.as(i32);\n        },\n        TagPtr.num(_) => return 0,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0249: `Slice` and `Array` in-place element mutators (`swap`, `swap_with_slice`, `reverse`, `rotate_left`, `rotate_right`, `copy_from_slice`, `sort*`, `select_nth_unstable`) must declare `outcomes ... kill(...)` so live interior enum payload views are rejected with `E7302`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0249_slice_and_array_mutators_kill_views::slice_swap_with_slice_lhs",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum TagPtr { num(usize), ptr(*u64) }\nfn main() -> i32 {\n    var x: u64 = 42u64;\n    var a = [TagPtr.ptr(x.ref)];\n    var b = [TagPtr.num(0x4141414141414141usize)];\n    var sa = a.as_slice();\n    var sb = b.as_slice();\n    a[0] match {\n        TagPtr.ptr(q) => {\n            let _ = sa.swap_with_slice(sb.ref);\n            return q.*.*.as(i32);\n        },\n        TagPtr.num(_) => return 0,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0249: `Slice` and `Array` in-place element mutators (`swap`, `swap_with_slice`, `reverse`, `rotate_left`, `rotate_right`, `copy_from_slice`, `sort*`, `select_nth_unstable`) must declare `outcomes ... kill(...)` so live interior enum payload views are rejected with `E7302`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0249_slice_and_array_mutators_kill_views::slice_swap_with_slice_rhs",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum TagPtr { num(usize), ptr(*u64) }\nfn main() -> i32 {\n    var x: u64 = 42u64;\n    var a = [TagPtr.num(0x4141414141414141usize)];\n    var b = [TagPtr.ptr(x.ref)];\n    var sa = a.as_slice();\n    var sb = b.as_slice();\n    b[0] match {\n        TagPtr.ptr(q) => {\n            let _ = sa.swap_with_slice(sb.ref);\n            return q.*.*.as(i32);\n        },\n        TagPtr.num(_) => return 0,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0249: `Slice` and `Array` in-place element mutators (`swap`, `swap_with_slice`, `reverse`, `rotate_left`, `rotate_right`, `copy_from_slice`, `sort*`, `select_nth_unstable`) must declare `outcomes ... kill(...)` so live interior enum payload views are rejected with `E7302`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0249_slice_and_array_mutators_kill_views::slice_copy_from_slice",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum TagPtr { num(usize), ptr(*u64) }\nderive Clone, Copy for TagPtr;\nfn main() -> i32 {\n    var x: u64 = 42u64;\n    var a = [TagPtr.ptr(x.ref)];\n    var b = [TagPtr.num(0x4141414141414141usize)];\n    var sa = a.as_slice();\n    var sb = b.as_slice();\n    a[0] match {\n        TagPtr.ptr(q) => {\n            let _ = sa.copy_from_slice(sb);\n            return q.*.*.as(i32);\n        },\n        TagPtr.num(_) => return 0,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0249: `Slice` and `Array` in-place element mutators (`swap`, `swap_with_slice`, `reverse`, `rotate_left`, `rotate_right`, `copy_from_slice`, `sort*`, `select_nth_unstable`) must declare `outcomes ... kill(...)` so live interior enum payload views are rejected with `E7302`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0249_slice_and_array_mutators_kill_views::slice_sort_unstable_by",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum TagPtr { num(usize), ptr(*u64) }\nfn main() -> i32 {\n    var x: u64 = 42u64;\n    var arr = [TagPtr.num(0x4141414141414141usize), TagPtr.ptr(x.ref)];\n    var s = arr.as_slice();\n    arr[1] match {\n        TagPtr.ptr(q) => {\n            s.sort_unstable_by(|_a: *TagPtr, _b: *TagPtr| -> Order { .greater });\n            return q.*.*.as(i32);\n        },\n        TagPtr.num(_) => return 0,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0249: `Slice` and `Array` in-place element mutators (`swap`, `swap_with_slice`, `reverse`, `rotate_left`, `rotate_right`, `copy_from_slice`, `sort*`, `select_nth_unstable`) must declare `outcomes ... kill(...)` so live interior enum payload views are rejected with `E7302`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0249_slice_and_array_mutators_kill_views::slice_sort_by",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum TagPtr { num(usize), ptr(*u64) }\nfn main() -> i32 {\n    var x: u64 = 42u64;\n    var arr = [TagPtr.num(0x4141414141414141usize), TagPtr.ptr(x.ref)];\n    var s = arr.as_slice();\n    arr[1] match {\n        TagPtr.ptr(q) => {\n            s.sort_by(|_a: *TagPtr, _b: *TagPtr| -> Order { .greater });\n            return q.*.*.as(i32);\n        },\n        TagPtr.num(_) => return 0,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0249: `Slice` and `Array` in-place element mutators (`swap`, `swap_with_slice`, `reverse`, `rotate_left`, `rotate_right`, `copy_from_slice`, `sort*`, `select_nth_unstable`) must declare `outcomes ... kill(...)` so live interior enum payload views are rejected with `E7302`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0249_slice_and_array_mutators_kill_views::ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nfn main() -> i32 {\n    var arr = [3i32, 1i32, 4i32, 2i32];\n    let _ = arr.swap(0usize, 1usize);\n    arr.reverse();\n    var s = arr.as_slice();\n    s.rotate_left(1usize);\n    s.rotate_right(1usize);\n    s.sort();\n    var other = [10i32, 20i32, 30i32, 40i32];\n    var s2 = other.as_slice();\n    let _ = s.swap_with_slice(s2.ref);\n    let _ = s.copy_from_slice(s2);\n    s.sort_unstable();\n    let mid = s.select_nth_unstable(2usize);\n    let ok = mid match {\n        (_, p, _)? => p.* == 3i32,\n        null => false,\n    };\n    if ok { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0249: `Slice` and `Array` in-place element mutators (`swap`, `swap_with_slice`, `reverse`, `rotate_left`, `rotate_right`, `copy_from_slice`, `sort*`, `select_nth_unstable`) must declare `outcomes ... kill(...)` so live interior enum payload views are rejected with `E7302`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0222_linux_unix_fcntl_and_close_require_unsafe::safe_linux_fcntl",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.os.linux;\nuse std.collections.Vec;\n\nfn main() -> i32 {\n    var buf = Vec<u8>.new();\n    buf.push(1u8);\n    let _ = linux.fcntl(0, 5, buf.as_addr().as(u64));\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0222: `std.os.linux.fcntl`, `std.os.linux.close`, and `std.os.unix.close` must require `unsafe` so safe code cannot perform kernel-assisted raw-pointer writes (`F_GETLK`) or hijack owned file descriptors."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0222_linux_unix_fcntl_and_close_require_unsafe::safe_linux_close",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.os.linux;\n\nfn main() -> i32 {\n    let _ = linux.close(999);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0222: `std.os.linux.fcntl`, `std.os.linux.close`, and `std.os.unix.close` must require `unsafe` so safe code cannot perform kernel-assisted raw-pointer writes (`F_GETLK`) or hijack owned file descriptors."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0222_linux_unix_fcntl_and_close_require_unsafe::safe_unix_close",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.os.unix;\n\nfn main() -> i32 {\n    let _ = unix.close(999);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0222: `std.os.linux.fcntl`, `std.os.linux.close`, and `std.os.unix.close` must require `unsafe` so safe code cannot perform kernel-assisted raw-pointer writes (`F_GETLK`) or hijack owned file descriptors."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0222_linux_unix_fcntl_and_close_require_unsafe::ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.net.UnixStream;\nuse std.os.linux;\n\nfn main() -> i32 {\n    let (a, b) = UnixStream.pair() match {\n        p! => p,\n        error _ => return 1,\n    };\n    let flags = unsafe { linux.fcntl(a.as_raw_fd().as(i32), linux.F_GETFL, 0u64) };\n    let _ = b;\n    if flags >= 0i64 { 0 } else { 2 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0222: `std.os.linux.fcntl`, `std.os.linux.close`, and `std.os.unix.close` must require `unsafe` so safe code cannot perform kernel-assisted raw-pointer writes (`F_GETLK`) or hijack owned file descriptors."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0104_ioslice_reachability_and_unsafe_raw_parts::raw_parts_ro",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.io.IoSlice;\nfn main() -> i32 {\n    let _ = IoSlice.from_raw_parts(0x1000usize, 8usize);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0104: `IoSlice`/`IoSliceMut` must gate `from_raw_parts` behind `unsafe fn`, carry `&slice`/`&text` reachability through `Slice<u8>` so dangling local escapes (`E7306`) and stale backing buffers (`E7302`) are rejected, while preserving Linux `struct iovec` ABI compatibility."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0104_ioslice_reachability_and_unsafe_raw_parts::raw_parts_mut",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.io.IoSliceMut;\nfn main() -> i32 {\n    let _ = IoSliceMut.from_raw_parts(0x1000usize, 8usize);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0104: `IoSlice`/`IoSliceMut` must gate `from_raw_parts` behind `unsafe fn`, carry `&slice`/`&text` reachability through `Slice<u8>` so dangling local escapes (`E7306`) and stale backing buffers (`E7302`) are rejected, while preserving Linux `struct iovec` ABI compatibility."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0104_ioslice_reachability_and_unsafe_raw_parts::escape_from_str",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.io.IoSlice;\nuse std.string.String;\nfn make_dangling() -> IoSlice {\n    var s = String.from_str(\"AAAAAAAAAAAAAAAA\");\n    IoSlice.from_str(s.as_str())\n}\nfn main() -> i32 {\n    let iov = make_dangling();\n    iov.len().as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0104: `IoSlice`/`IoSliceMut` must gate `from_raw_parts` behind `unsafe fn`, carry `&slice`/`&text` reachability through `Slice<u8>` so dangling local escapes (`E7306`) and stale backing buffers (`E7302`) are rejected, while preserving Linux `struct iovec` ABI compatibility."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0104_ioslice_reachability_and_unsafe_raw_parts::escape_from_slice",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.io.IoSlice;\nfn make_dangling() -> IoSlice {\n    var arr = [65u8, 66u8, 67u8, 68u8];\n    IoSlice.from_slice(arr.as_slice())\n}\nfn main() -> i32 {\n    let iov = make_dangling();\n    iov.len().as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0104: `IoSlice`/`IoSliceMut` must gate `from_raw_parts` behind `unsafe fn`, carry `&slice`/`&text` reachability through `Slice<u8>` so dangling local escapes (`E7306`) and stale backing buffers (`E7302`) are rejected, while preserving Linux `struct iovec` ABI compatibility."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0104_ioslice_reachability_and_unsafe_raw_parts::escape_mut_from_slice",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.io.IoSliceMut;\nuse std.collections.Vec;\nfn make_dangling() -> IoSliceMut {\n    var v = Vec<u8>.new();\n    v.push(65u8);\n    IoSliceMut.from_slice(v.as_slice())\n}\nfn main() -> i32 {\n    let iov = make_dangling();\n    iov.len().as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0104: `IoSlice`/`IoSliceMut` must gate `from_raw_parts` behind `unsafe fn`, carry `&slice`/`&text` reachability through `Slice<u8>` so dangling local escapes (`E7306`) and stale backing buffers (`E7302`) are rejected, while preserving Linux `struct iovec` ABI compatibility."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0104_ioslice_reachability_and_unsafe_raw_parts::stale_vec_ioslice",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.io.IoSlice;\nuse std.collections.Vec;\nuse std.net.UnixStream;\nuse std.string.String;\n\nfn main() -> i32 {\n    var s = String.from_str(\"AAAAAAAAAAAAAAAA\");\n    let iov = IoSlice.from_str(s.as_str());\n    var iovs = Vec<IoSlice>.new();\n    iovs.push(iov);\n    s.clear();\n    let (a, _b) = UnixStream.pair() match {\n        p! => p,\n        error _ => return 1,\n    };\n    let _ = a.write_vectored(iovs.as_slice());\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0104: `IoSlice`/`IoSliceMut` must gate `from_raw_parts` behind `unsafe fn`, carry `&slice`/`&text` reachability through `Slice<u8>` so dangling local escapes (`E7306`) and stale backing buffers (`E7302`) are rejected, while preserving Linux `struct iovec` ABI compatibility."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0104_ioslice_reachability_and_unsafe_raw_parts::ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.io.{IoSlice, IoSliceMut};\nuse std.net.UnixStream;\nuse std.string.String;\n\nfn main() -> i32 {\n    let (a, b) = UnixStream.pair() match {\n        p! => p,\n        error _ => return 1,\n    };\n    let s = String.from_str(\"hello\");\n    var tail = [33u8, 63u8];\n    var wiovs = [IoSlice.from_str(s.as_str()), IoSlice.from_slice(tail.as_slice())];\n    let wn = a.write_vectored(wiovs.as_slice()) match {\n        n! => n,\n        error _ => return 2,\n    };\n    if wn != 7usize { return 3; }\n\n    var r1 = [0u8, 0u8, 0u8];\n    var r2 = [0u8, 0u8, 0u8, 0u8];\n    var riovs = [IoSliceMut.from_slice(r1.as_slice()), IoSliceMut.from_slice(r2.as_slice())];\n    let rn = b.read_vectored(riovs.as_slice()) match {\n        n! => n,\n        error _ => return 4,\n    };\n    if rn != 7usize { return 5; }\n    if r1[0usize].* == 104u8 and r1[2usize].* == 108u8 and r2[2usize].* == 33u8 and r2[3usize].* == 63u8 {\n        0\n    } else {\n        6\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0104: `IoSlice`/`IoSliceMut` must gate `from_raw_parts` behind `unsafe fn`, carry `&slice`/`&text` reachability through `Slice<u8>` so dangling local escapes (`E7306`) and stale backing buffers (`E7302`) are rejected, while preserving Linux `struct iovec` ABI compatibility."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0137_0174_0191_0241_dr0012_allocator_safety::safe_impl_allocator",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.{AllocErr, Allocator, Layout, RawBlock};\n\nstruct BadAlloc {}\n\nimpl Allocator for BadAlloc {\n    fn allocate(*self, _layout: Layout) -> !AllocErr RawBlock {\n        error AllocErr.OutOfMemory\n    }\n    fn allocate_zeroed(*self, _layout: Layout) -> !AllocErr RawBlock {\n        error AllocErr.OutOfMemory\n    }\n    unsafe fn deallocate(*self, _block: RawBlock) {}\n    unsafe fn reallocate(*self, _block: RawBlock, _new_layout: Layout) -> !AllocErr RawBlock {\n        error AllocErr.OutOfMemory\n    }\n}\n\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0137, #0174, #0191, #0241 (DR-0012): - `Allocator` is `pub unsafe trait` (safe `impl Allocator` rejected). - `RawBlock.from_raw_parts` requires `unsafe`. - Bulk reclamation (`reset`/`reset_retain`/`rewind`) on `ArenaAllocator`, `FixedBufferAllocator`, `PoolAllocator`, `ScratchAllocator`, and `CursorAllocator` requires `unsafe`. - `CursorAllocator.allocate` rejects alignment wraparound instead of returning NULL `0x0` or corrupting `cursor_addr`. - `Box.{into_raw, leak}` declare `&alloc *T` reachability and still allow escaping allocations from global `DefaultAllocator.default`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0137_0174_0191_0241_dr0012_allocator_safety::safe_raw_block",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.{Layout, RawBlock};\nfn main() -> i32 {\n    let l? = Layout.of(u64) else { return 1; }\n    let _ = RawBlock.from_raw_parts(0x1000usize, l);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0137, #0174, #0191, #0241 (DR-0012): - `Allocator` is `pub unsafe trait` (safe `impl Allocator` rejected). - `RawBlock.from_raw_parts` requires `unsafe`. - Bulk reclamation (`reset`/`reset_retain`/`rewind`) on `ArenaAllocator`, `FixedBufferAllocator`, `PoolAllocator`, `ScratchAllocator`, and `CursorAllocator` requires `unsafe`. - `CursorAllocator.allocate` rejects alignment wraparound instead of returning NULL `0x0` or corrupting `cursor_addr`. - `Box.{into_raw, leak}` declare `&alloc *T` reachability and still allow escaping allocations from global `DefaultAllocator.default`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0137_0174_0191_0241_dr0012_allocator_safety::arena_reset",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.ArenaAllocator;\nfn main() -> i32 {\n    var a = ArenaAllocator.new();\n    a.reset();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0137, #0174, #0191, #0241 (DR-0012): - `Allocator` is `pub unsafe trait` (safe `impl Allocator` rejected). - `RawBlock.from_raw_parts` requires `unsafe`. - Bulk reclamation (`reset`/`reset_retain`/`rewind`) on `ArenaAllocator`, `FixedBufferAllocator`, `PoolAllocator`, `ScratchAllocator`, and `CursorAllocator` requires `unsafe`. - `CursorAllocator.allocate` rejects alignment wraparound instead of returning NULL `0x0` or corrupting `cursor_addr`. - `Box.{into_raw, leak}` declare `&alloc *T` reachability and still allow escaping allocations from global `DefaultAllocator.default`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0137_0174_0191_0241_dr0012_allocator_safety::arena_reset_retain",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.ArenaAllocator;\nfn main() -> i32 {\n    var a = ArenaAllocator.new();\n    a.reset_retain();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0137, #0174, #0191, #0241 (DR-0012): - `Allocator` is `pub unsafe trait` (safe `impl Allocator` rejected). - `RawBlock.from_raw_parts` requires `unsafe`. - Bulk reclamation (`reset`/`reset_retain`/`rewind`) on `ArenaAllocator`, `FixedBufferAllocator`, `PoolAllocator`, `ScratchAllocator`, and `CursorAllocator` requires `unsafe`. - `CursorAllocator.allocate` rejects alignment wraparound instead of returning NULL `0x0` or corrupting `cursor_addr`. - `Box.{into_raw, leak}` declare `&alloc *T` reachability and still allow escaping allocations from global `DefaultAllocator.default`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0137_0174_0191_0241_dr0012_allocator_safety::arena_rewind",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.ArenaAllocator;\nfn main() -> i32 {\n    var a = ArenaAllocator.new();\n    let m = a.mark();\n    a.rewind(m);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0137, #0174, #0191, #0241 (DR-0012): - `Allocator` is `pub unsafe trait` (safe `impl Allocator` rejected). - `RawBlock.from_raw_parts` requires `unsafe`. - Bulk reclamation (`reset`/`reset_retain`/`rewind`) on `ArenaAllocator`, `FixedBufferAllocator`, `PoolAllocator`, `ScratchAllocator`, and `CursorAllocator` requires `unsafe`. - `CursorAllocator.allocate` rejects alignment wraparound instead of returning NULL `0x0` or corrupting `cursor_addr`. - `Box.{into_raw, leak}` declare `&alloc *T` reachability and still allow escaping allocations from global `DefaultAllocator.default`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0137_0174_0191_0241_dr0012_allocator_safety::fixed_reset",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.{FixedBufferAllocator, Layout, RawBlock};\nfn main() -> i32 {\n    var buf = Array<u8, 64>.from_repeat(0u8);\n    let l? = Layout.new(64u64, 1u64) else { return 1; }\n    var a = unsafe { FixedBufferAllocator.from_raw_block(RawBlock.from_raw_parts(builtin.mem.ptr_addr(buf.as_ptr()), l)) };\n    a.reset();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0137, #0174, #0191, #0241 (DR-0012): - `Allocator` is `pub unsafe trait` (safe `impl Allocator` rejected). - `RawBlock.from_raw_parts` requires `unsafe`. - Bulk reclamation (`reset`/`reset_retain`/`rewind`) on `ArenaAllocator`, `FixedBufferAllocator`, `PoolAllocator`, `ScratchAllocator`, and `CursorAllocator` requires `unsafe`. - `CursorAllocator.allocate` rejects alignment wraparound instead of returning NULL `0x0` or corrupting `cursor_addr`. - `Box.{into_raw, leak}` declare `&alloc *T` reachability and still allow escaping allocations from global `DefaultAllocator.default`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0137_0174_0191_0241_dr0012_allocator_safety::fixed_rewind",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.{FixedBufferAllocator, Layout, RawBlock};\nfn main() -> i32 {\n    var buf = Array<u8, 64>.from_repeat(0u8);\n    let l? = Layout.new(64u64, 1u64) else { return 1; }\n    var a = unsafe { FixedBufferAllocator.from_raw_block(RawBlock.from_raw_parts(builtin.mem.ptr_addr(buf.as_ptr()), l)) };\n    let m = a.mark();\n    a.rewind(m);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0137, #0174, #0191, #0241 (DR-0012): - `Allocator` is `pub unsafe trait` (safe `impl Allocator` rejected). - `RawBlock.from_raw_parts` requires `unsafe`. - Bulk reclamation (`reset`/`reset_retain`/`rewind`) on `ArenaAllocator`, `FixedBufferAllocator`, `PoolAllocator`, `ScratchAllocator`, and `CursorAllocator` requires `unsafe`. - `CursorAllocator.allocate` rejects alignment wraparound instead of returning NULL `0x0` or corrupting `cursor_addr`. - `Box.{into_raw, leak}` declare `&alloc *T` reachability and still allow escaping allocations from global `DefaultAllocator.default`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0137_0174_0191_0241_dr0012_allocator_safety::pool_reset",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.PoolAllocator;\nfn main() -> i32 {\n    var p = PoolAllocator<i32>.new();\n    p.reset();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0137, #0174, #0191, #0241 (DR-0012): - `Allocator` is `pub unsafe trait` (safe `impl Allocator` rejected). - `RawBlock.from_raw_parts` requires `unsafe`. - Bulk reclamation (`reset`/`reset_retain`/`rewind`) on `ArenaAllocator`, `FixedBufferAllocator`, `PoolAllocator`, `ScratchAllocator`, and `CursorAllocator` requires `unsafe`. - `CursorAllocator.allocate` rejects alignment wraparound instead of returning NULL `0x0` or corrupting `cursor_addr`. - `Box.{into_raw, leak}` declare `&alloc *T` reachability and still allow escaping allocations from global `DefaultAllocator.default`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0137_0174_0191_0241_dr0012_allocator_safety::pool_reset_retain",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.PoolAllocator;\nfn main() -> i32 {\n    var p = PoolAllocator<i32>.new();\n    p.reset_retain();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0137, #0174, #0191, #0241 (DR-0012): - `Allocator` is `pub unsafe trait` (safe `impl Allocator` rejected). - `RawBlock.from_raw_parts` requires `unsafe`. - Bulk reclamation (`reset`/`reset_retain`/`rewind`) on `ArenaAllocator`, `FixedBufferAllocator`, `PoolAllocator`, `ScratchAllocator`, and `CursorAllocator` requires `unsafe`. - `CursorAllocator.allocate` rejects alignment wraparound instead of returning NULL `0x0` or corrupting `cursor_addr`. - `Box.{into_raw, leak}` declare `&alloc *T` reachability and still allow escaping allocations from global `DefaultAllocator.default`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0137_0174_0191_0241_dr0012_allocator_safety::scratch_reset",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.ScratchAllocator;\nfn main() -> i32 {\n    var buf = Array<u8, 64>.from_repeat(0u8);\n    var s = unsafe { ScratchAllocator.from_raw_parts(builtin.mem.ptr_addr(buf.as_ptr()), 64usize) };\n    s.reset();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0137, #0174, #0191, #0241 (DR-0012): - `Allocator` is `pub unsafe trait` (safe `impl Allocator` rejected). - `RawBlock.from_raw_parts` requires `unsafe`. - Bulk reclamation (`reset`/`reset_retain`/`rewind`) on `ArenaAllocator`, `FixedBufferAllocator`, `PoolAllocator`, `ScratchAllocator`, and `CursorAllocator` requires `unsafe`. - `CursorAllocator.allocate` rejects alignment wraparound instead of returning NULL `0x0` or corrupting `cursor_addr`. - `Box.{into_raw, leak}` declare `&alloc *T` reachability and still allow escaping allocations from global `DefaultAllocator.default`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0137_0174_0191_0241_dr0012_allocator_safety::scratch_rewind",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.ScratchAllocator;\nfn main() -> i32 {\n    var buf = Array<u8, 64>.from_repeat(0u8);\n    var s = unsafe { ScratchAllocator.from_raw_parts(builtin.mem.ptr_addr(buf.as_ptr()), 64usize) };\n    let m = s.mark();\n    s.rewind(m);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0137, #0174, #0191, #0241 (DR-0012): - `Allocator` is `pub unsafe trait` (safe `impl Allocator` rejected). - `RawBlock.from_raw_parts` requires `unsafe`. - Bulk reclamation (`reset`/`reset_retain`/`rewind`) on `ArenaAllocator`, `FixedBufferAllocator`, `PoolAllocator`, `ScratchAllocator`, and `CursorAllocator` requires `unsafe`. - `CursorAllocator.allocate` rejects alignment wraparound instead of returning NULL `0x0` or corrupting `cursor_addr`. - `Box.{into_raw, leak}` declare `&alloc *T` reachability and still allow escaping allocations from global `DefaultAllocator.default`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0137_0174_0191_0241_dr0012_allocator_safety::cursor_reset",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.CursorAllocator;\nfn main() -> i32 {\n    var buf = Array<u8, 64>.from_repeat(0u8);\n    var c = unsafe { CursorAllocator.from_raw_parts(builtin.mem.ptr_addr(buf.as_ptr()), 64usize) };\n    c.reset();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0137, #0174, #0191, #0241 (DR-0012): - `Allocator` is `pub unsafe trait` (safe `impl Allocator` rejected). - `RawBlock.from_raw_parts` requires `unsafe`. - Bulk reclamation (`reset`/`reset_retain`/`rewind`) on `ArenaAllocator`, `FixedBufferAllocator`, `PoolAllocator`, `ScratchAllocator`, and `CursorAllocator` requires `unsafe`. - `CursorAllocator.allocate` rejects alignment wraparound instead of returning NULL `0x0` or corrupting `cursor_addr`. - `Box.{into_raw, leak}` declare `&alloc *T` reachability and still allow escaping allocations from global `DefaultAllocator.default`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0137_0174_0191_0241_dr0012_allocator_safety::ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.mem.{Allocator, Box, CursorAllocator, Layout};\n\nfn leak_global() -> *i32 {\n    let b = Box<i32>.new(42);\n    b.leak()\n}\n\nfn main() -> i32 {\n    -- #0241 alignment wraparound near usize::MAX must return OutOfMemory, not 0x0!\n    let hi_base: usize = 0xFFFFFFFFFFFFFF01usize;\n    var hi_cur = unsafe { CursorAllocator.from_raw_parts(hi_base, 128usize) };\n    let big_layout? = Layout.new(8u64, 256u64) else { return 1; }\n    let wrap_rejected = hi_cur.allocate(big_layout) match {\n        _! => false,\n        error _ => true,\n    };\n    if not wrap_rejected or hi_cur.cursor_addr() != hi_base {\n        return 2;\n    }\n\n    -- Normal CursorAllocator + unsafe reset + global Box.leak.\n    var backing = Array<u8, 256>.from_repeat(0u8);\n    let base = unsafe { builtin.mem.ptr_addr(backing.as_ptr()) };\n    var cur = unsafe { CursorAllocator.from_raw_parts(base, 256usize) };\n    do {\n        let b = Box<u64, .A = CursorAllocator, .allocator = cur.ref>.try_new(77u64) match {\n            v! => v,\n            error _ => return 3,\n        };\n        if b.into_inner() != 77u64 { return 4; }\n    };\n    unsafe { cur.reset(); }\n    if cur.used() != 0usize { return 5; }\n\n    let leaked = leak_global();\n    if leaked.* == 42 { 0 } else { 6 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0137, #0174, #0191, #0241 (DR-0012): - `Allocator` is `pub unsafe trait` (safe `impl Allocator` rejected). - `RawBlock.from_raw_parts` requires `unsafe`. - Bulk reclamation (`reset`/`reset_retain`/`rewind`) on `ArenaAllocator`, `FixedBufferAllocator`, `PoolAllocator`, `ScratchAllocator`, and `CursorAllocator` requires `unsafe`. - `CursorAllocator.allocate` rejects alignment wraparound instead of returning NULL `0x0` or corrupting `cursor_addr`. - `Box.{into_raw, leak}` declare `&alloc *T` reachability and still allow escaping allocations from global `DefaultAllocator.default`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0285_barrier_wait_no_race_deadlock_or_dup_leader::barrier",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.mem.Arc;\nuse std.sync.Barrier;\nuse std.sync.atomics.{AtomicUsize, AtomicOrdering};\nuse std.sync.thread;\n\nfn worker_4x200(b: Arc<Barrier>, leaders: Arc<AtomicUsize>, stage: Arc<AtomicUsize>) -> i32 {\n    var r: usize = 0usize;\n    while r < 200usize {\n        let _ = unsafe { stage.as_ptr().fetch_add(1usize, AtomicOrdering.acq_rel) };\n        let res = unsafe { b.as_ptr().wait() };\n        let seen = unsafe { stage.as_ptr().load(AtomicOrdering.acquire) };\n        if seen < (r + 1usize) * 4usize {\n            return 77;\n        }\n        if res.is_leader() {\n            let _ = unsafe { leaders.as_ptr().fetch_add(1usize, AtomicOrdering.acq_rel) };\n        }\n        r = r + 1usize;\n    }\n    0\n}\n\nfn worker_race_pair(b: Arc<Barrier>, leaders: Arc<AtomicUsize>) -> i32 {\n    let res = unsafe { b.as_ptr().wait() };\n    if res.is_leader() {\n        let _ = unsafe { leaders.as_ptr().fetch_add(1usize, AtomicOrdering.acq_rel) };\n    }\n    0\n}\n\nfn main() -> i32 {\n    let b4 = Arc<Barrier>.new(Barrier.new(4usize));\n    let l4 = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));\n    let st = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));\n    let b4_1 = b4.clone(); let l4_1 = l4.clone(); let st_1 = st.clone();\n    let b4_2 = b4.clone(); let l4_2 = l4.clone(); let st_2 = st.clone();\n    let b4_3 = b4.clone(); let l4_3 = l4.clone(); let st_3 = st.clone();\n    let b4_4 = b4.clone(); let l4_4 = l4.clone(); let st_4 = st.clone();\n    let h1 = thread.spawn(|| -> i32 { worker_4x200(b4_1, l4_1, st_1) }) match { ok! => ok, error _ => return 11 };\n    let h2 = thread.spawn(|| -> i32 { worker_4x200(b4_2, l4_2, st_2) }) match { ok! => ok, error _ => return 12 };\n    let h3 = thread.spawn(|| -> i32 { worker_4x200(b4_3, l4_3, st_3) }) match { ok! => ok, error _ => return 13 };\n    let h4 = thread.spawn(|| -> i32 { worker_4x200(b4_4, l4_4, st_4) }) match { ok! => ok, error _ => return 14 };\n    let r1 = h1.join() match { v! => v, error _ => return 15 };\n    let r2 = h2.join() match { v! => v, error _ => return 16 };\n    let r3 = h3.join() match { v! => v, error _ => return 17 };\n    let r4 = h4.join() match { v! => v, error _ => return 18 };\n    if r1 != 0 or r2 != 0 or r3 != 0 or r4 != 0 { return 19; }\n    if unsafe { l4.as_ptr().load(AtomicOrdering.acquire) } != 200usize { return 20; }\n\n    let b2 = Arc<Barrier>.new(Barrier.new(2usize));\n    let l2 = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));\n    var iter: usize = 0usize;\n    while iter < 20usize {\n        let p1 = b2.clone(); let lp1 = l2.clone();\n        let p2 = b2.clone(); let lp2 = l2.clone();\n        let p3 = b2.clone(); let lp3 = l2.clone();\n        let p4 = b2.clone(); let lp4 = l2.clone();\n        let t1 = thread.spawn(|| -> i32 { worker_race_pair(p1, lp1) }) match { ok! => ok, error _ => return 31 };\n        let t2 = thread.spawn(|| -> i32 { worker_race_pair(p2, lp2) }) match { ok! => ok, error _ => return 32 };\n        let t3 = thread.spawn(|| -> i32 { worker_race_pair(p3, lp3) }) match { ok! => ok, error _ => return 33 };\n        let t4 = thread.spawn(|| -> i32 { worker_race_pair(p4, lp4) }) match { ok! => ok, error _ => return 34 };\n        let _ = t1.join();\n        let _ = t2.join();\n        let _ = t3.join();\n        let _ = t4.join();\n        iter = iter + 1usize;\n    }\n    if unsafe { l2.as_ptr().load(AtomicOrdering.acquire) } != 40usize { return 35; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0285: `std.sync.Barrier.wait` must serialize `(count, generation_id)` under `Mutex<BarrierState>` + `Condvar` so there are no duplicate leaders, premature barrier releases, lost arrivals, or deadlocks across reuse and `k > n` concurrent arrivals."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0220_vecdeque_zst_index_and_as_slices::zst",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.collections.VecDeque;\n\n^attrs.compilation.inline_never\nfn test_zst_deque() -> i32 {\n    var d = VecDeque<void>.new();\n    d.push_back(());\n    d.push_back(());\n    let p0: *void = d[0usize];\n    let p1: *void = d[1usize];\n    let slices = d.as_slices();\n    let addr0 = unsafe { builtin.mem.ptr_addr(p0) };\n    let addr1 = unsafe { builtin.mem.ptr_addr(p1) };\n    if d.len() == 2usize and slices.len() == 2usize and addr0 != 0usize and addr1 != 0usize {\n        0\n    } else {\n        1\n    }\n}\n\nfn main() -> i32 {\n    test_zst_deque()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0220: `VecDeque<Zst>[idx]` must not trap with `SIGILL` (`cap == 0` is the valid ZST invariant) and `as_slices()` must use non-null aligned `Type.align_of(T)` rather than `0usize`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0250_string_no_safe_as_ref_vec_u8::as_ref_vec_rejected",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.collections.Vec;\nuse std.string.String;\n\nfn main() -> i32 {\n    var s = String.from_str(\"hello\");\n    let raw_vec = s.as(AsRef<Vec<u8>>).as_ref();\n    raw_vec.push(0xFFu8);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0250: `String` must not implement safe `AsRef<Vec<u8>>` (which would expose a writable `*Vec<u8>` breaking the UTF-8 invariant); mutable backing access is gated behind `unsafe fn as_mut_vec`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0250_string_no_safe_as_ref_vec_u8::safe_as_mut_vec_rejected",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.string.String;\n\nfn main() -> i32 {\n    var s = String.from_str(\"hello\");\n    let _ = s.as_mut_vec();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0250: `String` must not implement safe `AsRef<Vec<u8>>` (which would expose a writable `*Vec<u8>` breaking the UTF-8 invariant); mutable backing access is gated behind `unsafe fn as_mut_vec`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0250_string_no_safe_as_ref_vec_u8::ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.string.String;\n\nfn main() -> i32 {\n    var s = String.from_str(\"hi\");\n    unsafe {\n        s.as_mut_vec().push(33u8);\n    }\n    if s.is_valid_utf8() and s.len() == 3usize { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0250: `String` must not implement safe `AsRef<Vec<u8>>` (which would expose a writable `*Vec<u8>` breaking the UTF-8 invariant); mutable backing access is gated behind `unsafe fn as_mut_vec`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0209_channel_zst_send_does_not_drop_on_send::zst_drop_check",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse std.sync.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64};\nuse std.sync.{mpsc_channel, mpmc_channel, Send};\n\nstatic MPSC_DROPS: AtomicU64 = static_atomic_u64(0u64);\nstatic MPMC_DROPS: AtomicU64 = static_atomic_u64(0u64);\n\nstruct ZstDropMpsc {}\nunsafe impl Send for ZstDropMpsc {}\nimpl Drop for ZstDropMpsc {\n    fn drop(*self) { let _ = MPSC_DROPS.fetch_add(1u64, AtomicOrdering.acq_rel); }\n}\n\nstruct ZstDropMpmc {}\nunsafe impl Send for ZstDropMpmc {}\nimpl Drop for ZstDropMpmc {\n    fn drop(*self) { let _ = MPMC_DROPS.fetch_add(1u64, AtomicOrdering.acq_rel); }\n}\n\nfn main() -> i32 {\n    let (tx, rx) = mpsc_channel<ZstDropMpsc>();\n    let _ = tx.try_send(ZstDropMpsc {});\n    let _ = rx.try_recv();\n    let (tx2, rx2) = mpmc_channel<ZstDropMpmc>(4usize);\n    let _ = tx2.try_send(ZstDropMpmc {});\n    let _ = rx2.try_recv();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0209: `MpscSender.try_send` and `MpmcSender.try_send` must transfer ZST ownership with `builtin.mem.forget(value)` rather than dropping `value` on send (preventing double-drop on receive or channel teardown)."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0209_channel_zst_send_does_not_drop_on_send::ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.sync.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64};\nuse std.sync.{mpsc_channel, mpmc_channel, Send};\n\nstatic BOX_DROPS: AtomicU64 = static_atomic_u64(0u64);\n\nstruct CountDrop {\n    tag: u64,\n}\nunsafe impl Send for CountDrop {}\nimpl Drop for CountDrop {\n    fn drop(*self) {\n        let _ = BOX_DROPS.fetch_add(1u64, AtomicOrdering.acq_rel);\n    }\n}\n\nfn main() -> i32 {\n    do {\n        let (tx, rx) = mpsc_channel<void>();\n        tx.try_send(())! { _ => return 1, };\n        let _ = rx.try_recv()! { _ => return 2, };\n    };\n    do {\n        let (tx2, rx2) = mpmc_channel<void>(4usize);\n        tx2.try_send(())! { _ => return 3, };\n        let _ = rx2.try_recv()! { _ => return 4, };\n    };\n    do {\n        let (tx3, rx3) = mpsc_channel<CountDrop>();\n        tx3.try_send(CountDrop { tag: 1u64 })! { _ => return 5, };\n        let v = rx3.try_recv()! { _ => return 6, };\n        let _ = v;\n    };\n    do {\n        let (tx4, rx4) = mpmc_channel<CountDrop>(4usize);\n        tx4.try_send(CountDrop { tag: 2u64 })! { _ => return 7, };\n        let v2 = rx4.try_recv()! { _ => return 8, };\n        let _ = v2;\n    };\n    if BOX_DROPS.load(AtomicOrdering.acquire) == 2u64 { 0 } else { 9 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0209: `MpscSender.try_send` and `MpmcSender.try_send` must transfer ZST ownership with `builtin.mem.forget(value)` rather than dropping `value` on send (preventing double-drop on receive or channel teardown)."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0201_stm_refcounted_tvar_cell_prevents_uaf_and_type_confusion::stm",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.sync.{Send, Sync};\nuse std.mem.Box;\nuse std.sync.stm.{StmErr, TVar, Tx, atomically};\nuse std.sync.atomics.{AtomicOrdering, AtomicU32, static_atomic_u32};\n\nstatic DROPS: AtomicU32 = static_atomic_u32(0u32);\n\nstruct TrackBox {\n    b: Box<i32>,\n}\n\nimpl Clone for TrackBox {\n    fn clone(*self) -> Self {\n        TrackBox { b: Box<i32>.new(self.b.get()) }\n    }\n}\n\nimpl Drop for TrackBox {\n    fn drop(*self) {\n        let _ = DROPS.fetch_add(1u32, AtomicOrdering.relaxed);\n    }\n}\n\nunsafe impl Send for TrackBox {}\nunsafe impl Sync for TrackBox {}\n\nstruct FakeWords {\n    w0: usize,\n    w1: usize,\n    w2: usize,\n}\nderive Clone, Copy for FakeWords;\nunsafe impl Send for FakeWords {}\nunsafe impl Sync for FakeWords {}\n\nstruct RealBox {\n    bx: Box<u64>,\n}\nimpl Clone for RealBox {\n    fn clone(*self) -> Self {\n        RealBox { bx: Box<u64>.new(self.bx.get()) }\n    }\n}\nunsafe impl Send for RealBox {}\nunsafe impl Sync for RealBox {}\n\nfn main() -> i32 {\n    let d_before = DROPS.load(AtomicOrdering.acquire);\n    let r = atomically(|tx: *Tx| -> !StmErr i32 {\n        do {\n            let local_tv = TVar<TrackBox>.new(TrackBox { b: Box<i32>.new(111) });\n            tx.write(local_tv.ref, TrackBox { b: Box<i32>.new(222) })!;\n        };\n        42\n    });\n    let d_after = DROPS.load(AtomicOrdering.acquire);\n    if r != 42 or (d_after - d_before) != 2u32 {\n        return 1;\n    }\n\n    let r2 = atomically(|tx: *Tx| -> !StmErr u64 {\n        do {\n            let tv1 = TVar<FakeWords>.new(FakeWords { w0: 1usize, w1: 2usize, w2: 3usize });\n            tx.write(tv1.ref, FakeWords { w0: 0x4141414141414141usize, w1: 8usize, w2: 8usize })!;\n        };\n        let tv2 = TVar<RealBox>.new(RealBox { bx: Box<u64>.new(99u64) });\n        let got = tx.read(tv2.ref)!;\n        got.bx.get()\n    });\n    if r2 != 99u64 { 2 } else { 0 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0201: `std.sync.stm` must retain `TVarCell<T>` via atomic refcounting across active `Tx.reads`/`Tx.writes` so dropping a local `TVar` inside `atomically` cannot cause heap UAF, double-free, or address-reuse type confusion (`SIGSEGV`)."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0071_0175_0189_0210_rc_and_locks_shared_mut_safety::rc_as_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.Rc;\nfn main() -> i32 {\n    let r = Rc<i32>.new(10);\n    r.as_ptr().*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0071, #0175, #0189, #0210: - `Rc.{as_ptr, with_ref}` require `unsafe`; safe code uses `RcRef<T>`, `get`, `clone_inner`, or unique `get_mut` (invalidated by `Rc.clone` with `E7302`, matching `Arc`). - `Mutex.get_mut`, `RwLock.get_mut`, `RwLockReadGuard.as_ptr`, `OnceLock.{take, get, get_or_init, get_or_try_init, with_ref}`, and `LazyLock.{force, get, with_ref}` require `unsafe`; safe read-only value accessors work without `unsafe`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0071_0175_0189_0210_rc_and_locks_shared_mut_safety::rc_with_ref",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.Rc;\nfn main() -> i32 {\n    let r = Rc<i32>.new(10);\n    r.with_ref(|p: *i32| -> i32 { p.* })\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0071, #0175, #0189, #0210: - `Rc.{as_ptr, with_ref}` require `unsafe`; safe code uses `RcRef<T>`, `get`, `clone_inner`, or unique `get_mut` (invalidated by `Rc.clone` with `E7302`, matching `Arc`). - `Mutex.get_mut`, `RwLock.get_mut`, `RwLockReadGuard.as_ptr`, `OnceLock.{take, get, get_or_init, get_or_try_init, with_ref}`, and `LazyLock.{force, get, with_ref}` require `unsafe`; safe read-only value accessors work without `unsafe`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0071_0175_0189_0210_rc_and_locks_shared_mut_safety::mutex_get_mut",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.sync.Mutex;\nfn main() -> i32 {\n    let m = Mutex<i32>.new(10);\n    m.get_mut().* = 20;\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0071, #0175, #0189, #0210: - `Rc.{as_ptr, with_ref}` require `unsafe`; safe code uses `RcRef<T>`, `get`, `clone_inner`, or unique `get_mut` (invalidated by `Rc.clone` with `E7302`, matching `Arc`). - `Mutex.get_mut`, `RwLock.get_mut`, `RwLockReadGuard.as_ptr`, `OnceLock.{take, get, get_or_init, get_or_try_init, with_ref}`, and `LazyLock.{force, get, with_ref}` require `unsafe`; safe read-only value accessors work without `unsafe`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0071_0175_0189_0210_rc_and_locks_shared_mut_safety::rwlock_get_mut",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.sync.RwLock;\nfn main() -> i32 {\n    let rw = RwLock<i32>.new(10);\n    rw.get_mut().* = 20;\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0071, #0175, #0189, #0210: - `Rc.{as_ptr, with_ref}` require `unsafe`; safe code uses `RcRef<T>`, `get`, `clone_inner`, or unique `get_mut` (invalidated by `Rc.clone` with `E7302`, matching `Arc`). - `Mutex.get_mut`, `RwLock.get_mut`, `RwLockReadGuard.as_ptr`, `OnceLock.{take, get, get_or_init, get_or_try_init, with_ref}`, and `LazyLock.{force, get, with_ref}` require `unsafe`; safe read-only value accessors work without `unsafe`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0071_0175_0189_0210_rc_and_locks_shared_mut_safety::rwlock_read_guard_as_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.sync.RwLock;\nfn main() -> i32 {\n    let rw = RwLock<i32>.new(10);\n    let g = rw.read();\n    g.as_ptr().* = 20;\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0071, #0175, #0189, #0210: - `Rc.{as_ptr, with_ref}` require `unsafe`; safe code uses `RcRef<T>`, `get`, `clone_inner`, or unique `get_mut` (invalidated by `Rc.clone` with `E7302`, matching `Arc`). - `Mutex.get_mut`, `RwLock.get_mut`, `RwLockReadGuard.as_ptr`, `OnceLock.{take, get, get_or_init, get_or_try_init, with_ref}`, and `LazyLock.{force, get, with_ref}` require `unsafe`; safe read-only value accessors work without `unsafe`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0071_0175_0189_0210_rc_and_locks_shared_mut_safety::oncelock_take",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.sync.OnceLock;\nfn main() -> i32 {\n    let c = OnceLock<i32>.new();\n    let _ = c.set(10);\n    let _ = c.take();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0071, #0175, #0189, #0210: - `Rc.{as_ptr, with_ref}` require `unsafe`; safe code uses `RcRef<T>`, `get`, `clone_inner`, or unique `get_mut` (invalidated by `Rc.clone` with `E7302`, matching `Arc`). - `Mutex.get_mut`, `RwLock.get_mut`, `RwLockReadGuard.as_ptr`, `OnceLock.{take, get, get_or_init, get_or_try_init, with_ref}`, and `LazyLock.{force, get, with_ref}` require `unsafe`; safe read-only value accessors work without `unsafe`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0071_0175_0189_0210_rc_and_locks_shared_mut_safety::oncelock_get",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.sync.OnceLock;\nfn main() -> i32 {\n    let c = OnceLock<i32>.new();\n    let _ = c.set(10);\n    let _ = c.get();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0071, #0175, #0189, #0210: - `Rc.{as_ptr, with_ref}` require `unsafe`; safe code uses `RcRef<T>`, `get`, `clone_inner`, or unique `get_mut` (invalidated by `Rc.clone` with `E7302`, matching `Arc`). - `Mutex.get_mut`, `RwLock.get_mut`, `RwLockReadGuard.as_ptr`, `OnceLock.{take, get, get_or_init, get_or_try_init, with_ref}`, and `LazyLock.{force, get, with_ref}` require `unsafe`; safe read-only value accessors work without `unsafe`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0071_0175_0189_0210_rc_and_locks_shared_mut_safety::lazylock_force",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.sync.LazyLock;\nfn main() -> i32 {\n    let l = LazyLock<i32, _>.new(|| -> i32 { 10 });\n    l.force().* = 20;\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0071, #0175, #0189, #0210: - `Rc.{as_ptr, with_ref}` require `unsafe`; safe code uses `RcRef<T>`, `get`, `clone_inner`, or unique `get_mut` (invalidated by `Rc.clone` with `E7302`, matching `Arc`). - `Mutex.get_mut`, `RwLock.get_mut`, `RwLockReadGuard.as_ptr`, `OnceLock.{take, get, get_or_init, get_or_try_init, with_ref}`, and `LazyLock.{force, get, with_ref}` require `unsafe`; safe read-only value accessors work without `unsafe`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0071_0175_0189_0210_rc_and_locks_shared_mut_safety::rc_get_mut_clone_invalidated",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.Rc;\nfn main() -> i32 {\n    let r = Rc<i32>.new(10);\n    let p? = r.get_mut() else { return 1; }\n    let r2 = r.clone();\n    p.* = 55;\n    let _ = r2.get();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0071, #0175, #0189, #0210: - `Rc.{as_ptr, with_ref}` require `unsafe`; safe code uses `RcRef<T>`, `get`, `clone_inner`, or unique `get_mut` (invalidated by `Rc.clone` with `E7302`, matching `Arc`). - `Mutex.get_mut`, `RwLock.get_mut`, `RwLockReadGuard.as_ptr`, `OnceLock.{take, get, get_or_init, get_or_try_init, with_ref}`, and `LazyLock.{force, get, with_ref}` require `unsafe`; safe read-only value accessors work without `unsafe`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0071_0175_0189_0210_rc_and_locks_shared_mut_safety::ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.mem.Rc;\nuse std.sync.{LazyLock, OnceLock, RwLock};\n\nfn main() -> i32 {\n    let r = Rc<i32>.new(10);\n    r.get_mut() match {\n        p? => { p.* = 25; },\n        null => return 1,\n    };\n    let r2 = r.clone();\n    if r.get_mut().is_some() { return 2; }\n    let view = r2.as_ref();\n    if view.get() != 25 { return 3; }\n\n    let rw = RwLock<i32>.new(7);\n    let rg = rw.read();\n    if rg.get() != 7 { return 4; }\n\n    let cell = OnceLock<i32>.new();\n    let _ = cell.set(9);\n    if cell.get_copy().unwrap_or(0) != 9 { return 5; }\n    if cell.into_inner().unwrap_or(0) != 9 { return 6; }\n\n    let lz = LazyLock<i32, _>.new(|| -> i32 { 11 });\n    if lz.force_copy() != 11 { return 7; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0071, #0175, #0189, #0210: - `Rc.{as_ptr, with_ref}` require `unsafe`; safe code uses `RcRef<T>`, `get`, `clone_inner`, or unique `get_mut` (invalidated by `Rc.clone` with `E7302`, matching `Arc`). - `Mutex.get_mut`, `RwLock.get_mut`, `RwLockReadGuard.as_ptr`, `OnceLock.{take, get, get_or_init, get_or_try_init, with_ref}`, and `LazyLock.{force, get, with_ref}` require `unsafe`; safe read-only value accessors work without `unsafe`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0078_0199_0205_raw_ptr_accessors_require_unsafe::vec_as_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.collections.Vec;\nfn main() -> i32 { Vec<i32>.new().as_ptr().* }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0078, #0199, #0205: raw pointer accessors that can yield NULL, uninitialized, one-past-the-end, `.rodata`, or invariant-breaking writable pointers (`Vec.as_ptr`, `Slice.{ptr, as_ptr, as_ptr_range}`, `str.ptr`, `CowStr.ptr`, `CStr.as_ptr`, `CString.as_ptr`) must require `unsafe`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0078_0199_0205_raw_ptr_accessors_require_unsafe::cowstr_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.string.CowStr;\nfn main() -> i32 { CowStr.empty().ptr().*.as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0078, #0199, #0205: raw pointer accessors that can yield NULL, uninitialized, one-past-the-end, `.rodata`, or invariant-breaking writable pointers (`Vec.as_ptr`, `Slice.{ptr, as_ptr, as_ptr_range}`, `str.ptr`, `CowStr.ptr`, `CStr.as_ptr`, `CString.as_ptr`) must require `unsafe`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0078_0199_0205_raw_ptr_accessors_require_unsafe::slice_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn main() -> i32 { Slice<i32>.empty().ptr().* }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0078, #0199, #0205: raw pointer accessors that can yield NULL, uninitialized, one-past-the-end, `.rodata`, or invariant-breaking writable pointers (`Vec.as_ptr`, `Slice.{ptr, as_ptr, as_ptr_range}`, `str.ptr`, `CowStr.ptr`, `CStr.as_ptr`, `CString.as_ptr`) must require `unsafe`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0078_0199_0205_raw_ptr_accessors_require_unsafe::slice_as_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn main() -> i32 { Slice<i32>.empty().as_ptr().* }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0078, #0199, #0205: raw pointer accessors that can yield NULL, uninitialized, one-past-the-end, `.rodata`, or invariant-breaking writable pointers (`Vec.as_ptr`, `Slice.{ptr, as_ptr, as_ptr_range}`, `str.ptr`, `CowStr.ptr`, `CStr.as_ptr`, `CString.as_ptr`) must require `unsafe`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0078_0199_0205_raw_ptr_accessors_require_unsafe::slice_as_ptr_range",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn main() -> i32 {\n    var arr = [10i32, 20i32];\n    let (_, end_ptr) = arr.as_slice().as_ptr_range();\n    end_ptr.* = 999i32;\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0078, #0199, #0205: raw pointer accessors that can yield NULL, uninitialized, one-past-the-end, `.rodata`, or invariant-breaking writable pointers (`Vec.as_ptr`, `Slice.{ptr, as_ptr, as_ptr_range}`, `str.ptr`, `CowStr.ptr`, `CStr.as_ptr`, `CString.as_ptr`) must require `unsafe`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0078_0199_0205_raw_ptr_accessors_require_unsafe::str_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn main() -> i32 {\n    let s: str = \"hello\";\n    s.ptr().* = 0xffu8;\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0078, #0199, #0205: raw pointer accessors that can yield NULL, uninitialized, one-past-the-end, `.rodata`, or invariant-breaking writable pointers (`Vec.as_ptr`, `Slice.{ptr, as_ptr, as_ptr_range}`, `str.ptr`, `CowStr.ptr`, `CStr.as_ptr`, `CString.as_ptr`) must require `unsafe`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0078_0199_0205_raw_ptr_accessors_require_unsafe::cstring_as_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.ffi.CString;\nfn main() -> i32 {\n    let c = CString.new(\"hello\")! { _ => return 1, };\n    c.as_ptr().* = 0xffu8;\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0078, #0199, #0205: raw pointer accessors that can yield NULL, uninitialized, one-past-the-end, `.rodata`, or invariant-breaking writable pointers (`Vec.as_ptr`, `Slice.{ptr, as_ptr, as_ptr_range}`, `str.ptr`, `CowStr.ptr`, `CStr.as_ptr`, `CString.as_ptr`) must require `unsafe`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0078_0199_0205_raw_ptr_accessors_require_unsafe::cstr_as_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.ffi.CString;\nfn main() -> i32 {\n    let c = CString.new(\"hello\")! { _ => return 1, };\n    let cs = c.as_c_str();\n    cs.as_ptr().* = 0u8;\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0078, #0199, #0205: raw pointer accessors that can yield NULL, uninitialized, one-past-the-end, `.rodata`, or invariant-breaking writable pointers (`Vec.as_ptr`, `Slice.{ptr, as_ptr, as_ptr_range}`, `str.ptr`, `CowStr.ptr`, `CStr.as_ptr`, `CString.as_ptr`) must require `unsafe`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0078_0199_0205_raw_ptr_accessors_require_unsafe::ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.collections.Vec;\nuse std.ffi.CString;\n\nfn main() -> i32 {\n    var v = Vec<i32>.new();\n    v.push(10);\n    v.push(20);\n    let first = v.get_ref(0usize) match { p? => p.*, null => 0 };\n    let s = \"hello\";\n    let b0 = s.byte(0u64).unwrap_or(0u8);\n    let c = CString.new(\"abc\")! { _ => return 1, };\n    let cb = c.byte_at(1usize).unwrap_or(0u8);\n    let csb = c.as_c_str().byte_at(2usize).unwrap_or(0u8);\n    let raw_v = unsafe { v.as_ptr().* };\n    if first == 10 and raw_v == 10 and b0 == 104u8 and cb == 98u8 and csb == 99u8 {\n        0\n    } else {\n        2\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issues #0078, #0199, #0205: raw pointer accessors that can yield NULL, uninitialized, one-past-the-end, `.rodata`, or invariant-breaking writable pointers (`Vec.as_ptr`, `Slice.{ptr, as_ptr, as_ptr_range}`, `str.ptr`, `CowStr.ptr`, `CStr.as_ptr`, `CString.as_ptr`) must require `unsafe`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0130_dr0014_send_sync_require_unsafe_impl::safe_send_rc_wrapper",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.Rc;\nuse std.sync.Send;\nstruct Bad { r: Rc<i32> }\nimpl Send for Bad {}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0130 (DR-0014): `std.sync.Send` and `std.sync.Sync` must be `pub unsafe trait`, rejecting safe `impl Send` / `impl Sync` forgery on structs wrapping `!Send` fields (`Rc`, `*T`) as well as directly on `Rc<Local>`, `*Local`, and `MutexGuard<Local>`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0130_dr0014_send_sync_require_unsafe_impl::safe_sync_rc_wrapper",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.Rc;\nuse std.sync.Sync;\nstruct Bad { r: Rc<i32> }\nimpl Sync for Bad {}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0130 (DR-0014): `std.sync.Send` and `std.sync.Sync` must be `pub unsafe trait`, rejecting safe `impl Send` / `impl Sync` forgery on structs wrapping `!Send` fields (`Rc`, `*T`) as well as directly on `Rc<Local>`, `*Local`, and `MutexGuard<Local>`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0130_dr0014_send_sync_require_unsafe_impl::safe_send_raw_ptr_wrapper",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.sync.Send;\nstruct BadPtr { p: *i32 }\nimpl Send for BadPtr {}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0130 (DR-0014): `std.sync.Send` and `std.sync.Sync` must be `pub unsafe trait`, rejecting safe `impl Send` / `impl Sync` forgery on structs wrapping `!Send` fields (`Rc`, `*T`) as well as directly on `Rc<Local>`, `*Local`, and `MutexGuard<Local>`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0130_dr0014_send_sync_require_unsafe_impl::safe_send_rc_local",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.Rc;\nuse std.sync.Send;\nstruct Local { x: i32 }\nimpl Send for Rc<Local> {}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0130 (DR-0014): `std.sync.Send` and `std.sync.Sync` must be `pub unsafe trait`, rejecting safe `impl Send` / `impl Sync` forgery on structs wrapping `!Send` fields (`Rc`, `*T`) as well as directly on `Rc<Local>`, `*Local`, and `MutexGuard<Local>`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0130_dr0014_send_sync_require_unsafe_impl::safe_send_ptr_local",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.sync.Send;\nstruct Local { x: i32 }\nimpl Send for *Local {}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0130 (DR-0014): `std.sync.Send` and `std.sync.Sync` must be `pub unsafe trait`, rejecting safe `impl Send` / `impl Sync` forgery on structs wrapping `!Send` fields (`Rc`, `*T`) as well as directly on `Rc<Local>`, `*Local`, and `MutexGuard<Local>`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0130_dr0014_send_sync_require_unsafe_impl::safe_send_mutex_guard_local",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.sync.{MutexGuard, Send};\nstruct Local { x: i32 }\nunsafe impl Send for Local {}\nimpl Send for MutexGuard<Local> {}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0130 (DR-0014): `std.sync.Send` and `std.sync.Sync` must be `pub unsafe trait`, rejecting safe `impl Send` / `impl Sync` forgery on structs wrapping `!Send` fields (`Rc`, `*T`) as well as directly on `Rc<Local>`, `*Local`, and `MutexGuard<Local>`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0130_dr0014_send_sync_require_unsafe_impl::ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.sync.{Send, Sync, thread};\n\nstruct Counter { v: i32 }\nunsafe impl Send for Counter {}\nunsafe impl Sync for Counter {}\n\nfn main() -> i32 {\n    let c = Counter { v: 42 };\n    let h = thread.spawn(|| -> i32 { c.v }) match {\n        ok! => ok,\n        error _ => return 1,\n    };\n    let got = h.join() match { v! => v, error _ => return 2 };\n    if got == 42 { 0 } else { 3 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0130 (DR-0014): `std.sync.Send` and `std.sync.Sync` must be `pub unsafe trait`, rejecting safe `impl Send` / `impl Sync` forgery on structs wrapping `!Send` fields (`Rc`, `*T`) as well as directly on `Rc<Local>`, `*Local`, and `MutexGuard<Local>`."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::dr0014_negative_send_sync_impls_block_coherence_forgery::unsafe_send_rc_local",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.Rc;\nuse std.sync.Send;\nstruct Local { x: i32 }\nunsafe impl Send for Rc<Local> {}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2601"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "DR-0014: Explicit `impl not Send` / `impl not Sync` in `std.sync.marker` must block even `unsafe impl Send`/`Sync` forgery on external `!Send`/`!Sync` wrappers parameterized by a local type (`Rc<Local>`, `*Local`, `MutexGuard<Local>`, `Slice<Local>`) via coherence (`E2601`), while making `requires not (T :- Send)` / `requires not (T :- Sync)` provable in open-world generic code."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::dr0014_negative_send_sync_impls_block_coherence_forgery::unsafe_sync_rc_local",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.mem.Rc;\nuse std.sync.Sync;\nstruct Local { x: i32 }\nunsafe impl Sync for Rc<Local> {}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2601"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "DR-0014: Explicit `impl not Send` / `impl not Sync` in `std.sync.marker` must block even `unsafe impl Send`/`Sync` forgery on external `!Send`/`!Sync` wrappers parameterized by a local type (`Rc<Local>`, `*Local`, `MutexGuard<Local>`, `Slice<Local>`) via coherence (`E2601`), while making `requires not (T :- Send)` / `requires not (T :- Sync)` provable in open-world generic code."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::dr0014_negative_send_sync_impls_block_coherence_forgery::unsafe_send_ptr_local",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.sync.Send;\nstruct Local { x: i32 }\nunsafe impl Send for *Local {}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2601"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "DR-0014: Explicit `impl not Send` / `impl not Sync` in `std.sync.marker` must block even `unsafe impl Send`/`Sync` forgery on external `!Send`/`!Sync` wrappers parameterized by a local type (`Rc<Local>`, `*Local`, `MutexGuard<Local>`, `Slice<Local>`) via coherence (`E2601`), while making `requires not (T :- Send)` / `requires not (T :- Sync)` provable in open-world generic code."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::dr0014_negative_send_sync_impls_block_coherence_forgery::unsafe_sync_ptr_local",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.sync.Sync;\nstruct Local { x: i32 }\nunsafe impl Sync for *Local {}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2601"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "DR-0014: Explicit `impl not Send` / `impl not Sync` in `std.sync.marker` must block even `unsafe impl Send`/`Sync` forgery on external `!Send`/`!Sync` wrappers parameterized by a local type (`Rc<Local>`, `*Local`, `MutexGuard<Local>`, `Slice<Local>`) via coherence (`E2601`), while making `requires not (T :- Send)` / `requires not (T :- Sync)` provable in open-world generic code."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::dr0014_negative_send_sync_impls_block_coherence_forgery::unsafe_send_mutex_guard_local",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.sync.{MutexGuard, Send};\nstruct Local { x: i32 }\nunsafe impl Send for Local {}\nunsafe impl Send for MutexGuard<Local> {}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2601"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "DR-0014: Explicit `impl not Send` / `impl not Sync` in `std.sync.marker` must block even `unsafe impl Send`/`Sync` forgery on external `!Send`/`!Sync` wrappers parameterized by a local type (`Rc<Local>`, `*Local`, `MutexGuard<Local>`, `Slice<Local>`) via coherence (`E2601`), while making `requires not (T :- Send)` / `requires not (T :- Sync)` provable in open-world generic code."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::dr0014_negative_send_sync_impls_block_coherence_forgery::unsafe_sync_mutex_guard_local",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.sync.{MutexGuard, Send, Sync};\nstruct Local { x: i32 }\nunsafe impl Send for Local {}\nunsafe impl Sync for MutexGuard<Local> {}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2601"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "DR-0014: Explicit `impl not Send` / `impl not Sync` in `std.sync.marker` must block even `unsafe impl Send`/`Sync` forgery on external `!Send`/`!Sync` wrappers parameterized by a local type (`Rc<Local>`, `*Local`, `MutexGuard<Local>`, `Slice<Local>`) via coherence (`E2601`), while making `requires not (T :- Send)` / `requires not (T :- Sync)` provable in open-world generic code."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::dr0014_negative_send_sync_impls_block_coherence_forgery::unsafe_send_slice_local",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.sync.Send;\nstruct Local { x: i32 }\nunsafe impl Send for Slice<Local> {}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2601"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "DR-0014: Explicit `impl not Send` / `impl not Sync` in `std.sync.marker` must block even `unsafe impl Send`/`Sync` forgery on external `!Send`/`!Sync` wrappers parameterized by a local type (`Rc<Local>`, `*Local`, `MutexGuard<Local>`, `Slice<Local>`) via coherence (`E2601`), while making `requires not (T :- Send)` / `requires not (T :- Sync)` provable in open-world generic code."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::dr0014_negative_send_sync_impls_block_coherence_forgery::unsafe_sync_slice_local",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.sync.Sync;\nstruct Local { x: i32 }\nunsafe impl Sync for Slice<Local> {}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2601"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "DR-0014: Explicit `impl not Send` / `impl not Sync` in `std.sync.marker` must block even `unsafe impl Send`/`Sync` forgery on external `!Send`/`!Sync` wrappers parameterized by a local type (`Rc<Local>`, `*Local`, `MutexGuard<Local>`, `Slice<Local>`) via coherence (`E2601`), while making `requires not (T :- Send)` / `requires not (T :- Sync)` provable in open-world generic code."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::dr0014_negative_send_sync_impls_block_coherence_forgery::neg_bound_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.mem.Rc;\nuse std.sync.{MutexGuard, Send, Sync};\n\nfn require_not_send() -> i32 where T, requires not (T :- Send) { 1 }\nfn require_not_sync() -> i32 where T, requires not (T :- Sync) { 1 }\n\nfn main() -> i32 {\n    let sum = require_not_send<*i32>()\n        + require_not_sync<*i32>()\n        + require_not_send<Rc<i32>>()\n        + require_not_sync<Rc<i32>>()\n        + require_not_send<MutexGuard<i32>>()\n        + require_not_sync<MutexGuard<i32>>()\n        + require_not_send<Slice<i32>>()\n        + require_not_sync<Slice<i32>>()\n        + require_not_send<builtin.Continuation>()\n        + require_not_sync<builtin.Continuation>();\n    if sum == 10 { 0 } else { sum }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "DR-0014: Explicit `impl not Send` / `impl not Sync` in `std.sync.marker` must block even `unsafe impl Send`/`Sync` forgery on external `!Send`/`!Sync` wrappers parameterized by a local type (`Rc<Local>`, `*Local`, `MutexGuard<Local>`, `Slice<Local>`) via coherence (`E2601`), while making `requires not (T :- Send)` / `requires not (T :- Sync)` provable in open-world generic code."
+    },
+    {
+      "id": "fcu_stdlib_soundness_e2e::issue_0219_packed_struct_derives_unaligned_safe::packed",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.simd.Simd;\nuse std.string.String;\nuse std.hash.DefaultHasher;\nuse std.mem.Box;\nuse std.sync.atomics.{AtomicOrdering, AtomicU32, static_atomic_u32};\n\nstatic PACKED_DROPS: AtomicU32 = static_atomic_u32(0u32);\n\nstruct TrackDrop {\n    bx: Box<i32>,\n}\n\nimpl Clone for TrackDrop {\n    fn clone(*self) -> Self {\n        TrackDrop { bx: Box<i32>.new(self.bx.get()) }\n    }\n}\n\nimpl Eq for TrackDrop {\n    fn eq(*self, other: *Self) -> bool {\n        self.bx.get() == other.bx.get()\n    }\n}\n\nimpl Drop for TrackDrop {\n    fn drop(*self) {\n        let _ = PACKED_DROPS.fetch_add(1u32, AtomicOrdering.relaxed);\n    }\n}\n\n^attrs.packed.byte\nstruct PackedSimd {\n    tag: u8,\n    vec: Simd<f64, 4>,\n}\n\nderive Clone, Copy, Eq, Debug for PackedSimd;\n\n^attrs.packed.byte\nstruct PackedOrd {\n    tag: u8,\n    val: u128,\n}\n\nderive Clone, Copy, Eq, Ord, Hash, Debug for PackedOrd;\n\n^attrs.packed.byte\nstruct PackedDrop {\n    tag: u8,\n    td: TrackDrop,\n}\n\nderive Clone, Eq for PackedDrop;\n\n^attrs.compilation.inline_never\nfn run_checks(a: *PackedSimd, b: *PackedSimd, c: *PackedOrd, d: *PackedOrd) -> i32 {\n    if not a.as(Eq).eq(b) { return 1; }\n    let cloned = b.as(Clone).clone();\n    if not cloned.ref.as(Eq).eq(a) { return 2; }\n    var out = String.new();\n    b.as(builtin.fmt.Debug).write_debug(out.ref)! { _ => return 3, };\n    if out.len() == 0usize { return 4; }\n    if not (c.as(Ord).cmp(d) matches .less) { return 5; }\n    var h = DefaultHasher.new();\n    d.as(Hash).hash(h.ref);\n    let _ = h.finish();\n    0\n}\n\nfn main() -> i32 {\n    let arr: Array<PackedSimd, 2> = [\n        PackedSimd { tag: 1u8, vec: Simd<f64, 4>.splat(3.25f64) },\n        PackedSimd { tag: 1u8, vec: Simd<f64, 4>.splat(3.25f64) },\n    ];\n    let ord_arr: Array<PackedOrd, 2> = [\n        PackedOrd { tag: 1u8, val: 10u128 },\n        PackedOrd { tag: 1u8, val: 20u128 },\n    ];\n    let rc = run_checks(arr[0usize], arr[1usize], ord_arr[0usize], ord_arr[1usize]);\n    if rc != 0 { return rc; }\n\n    let before = PACKED_DROPS.load(AtomicOrdering.acquire);\n    do {\n        let p1 = PackedDrop { tag: 1u8, td: TrackDrop { bx: Box<i32>.new(7) } };\n        let p2 = p1.as(Clone).clone();\n        if not p1.as(Eq).eq(p2.ref) { return 6; }\n    };\n    let after = PACKED_DROPS.load(AtomicOrdering.acquire);\n    if (after - before) != 2u32 { return 7; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue #0219: Built-in `derive Eq`, `Clone`, `Debug`, `Hash`, `Ord` on `^attrs.packed.byte` structs must copy misaligned fields (`align_of(F) > align_of(Self)`) via `read_unaligned` into aligned `ManuallyDrop<F>` locals instead of passing unaligned `*F` pointers that trigger `#GP`/`SIGSEGV`."
+    }
+  ]
+}

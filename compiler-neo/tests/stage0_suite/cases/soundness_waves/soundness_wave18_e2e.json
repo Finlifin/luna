@@ -1,0 +1,372 @@
+{
+  "source_rs": "compiler/luna/tests/soundness_wave18_e2e.rs",
+  "group": "soundness_waves",
+  "cases": [
+    {
+      "id": "soundness_wave18_e2e::wave18_0181_osdcu_temp_drop_abort_matrix_and_mutex::matrix",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "static var DROPS: i32 = 0;\nstatic var LOG: i32 = 0;\n\nstruct Track {\n    id: i32,\n}\n\nimpl Drop for Track {\n    fn drop(*self) {\n        unsafe {\n            DROPS.ref.* = DROPS + 1;\n            LOG.ref.* = LOG * 10 + self.id.*;\n        }\n    }\n}\n\nstruct Pair {\n    a: Track,\n    b: i32,\n}\n\nenum E {\n    a(Track, i32),\n    b(Track, Track),\n}\n\neffect bail(catch k: builtin.Continuation) -> i32;\n\n^attrs.compilation.inline_never\nfn make_b() -> E { return E.b(Track { id: 7 }, Track { id: 8 }); }\n\n^attrs.compilation.inline_never\nfn do_bail() -> #bail i32 { return bail()#; }\n\n^attrs.compilation.inline_never\nfn consume_two(t: Track, x: i32) -> i32 { return t.id + x; }\n\n^attrs.compilation.inline_never\nfn consume_three(t1: Track, t2: Track, x: i32) -> i32 { return t1.id + t2.id + x; }\n\n^attrs.compilation.inline_never\nfn v1_temp_match_guard_whole() -> i32 {\n    unsafe { DROPS.ref.* = 0; }\n    let _ = do {\n        make_b() match {\n            E.b(t1, t2) if do { let _ = bail()#; true } => t1.id + t2.id,\n            _ => 0,\n        }\n    }# { bail(k) => { let _ = k; 0 } };\n    return unsafe { DROPS };\n}\n\n^attrs.compilation.inline_never\nfn v1b_temp_match_guard_partial_wild() -> i32 {\n    unsafe { DROPS.ref.* = 0; }\n    let _ = do {\n        make_b() match {\n            E.b(t1, _) if do { let _ = bail()#; true } => t1.id,\n            _ => 0,\n        }\n    }# { bail(k) => { let _ = k; 0 } };\n    return unsafe { DROPS };\n}\n\n^attrs.compilation.inline_never\nfn v3_call_arg_temp_abort() -> i32 {\n    unsafe { DROPS.ref.* = 0; }\n    let _ = do {\n        if false { let _ = bail()#; }\n        consume_two(Track { id: 7 }, do_bail()#)\n    }# { bail(k) => { let _ = k; 0 } };\n    return unsafe { DROPS };\n}\n\n^attrs.compilation.inline_never\nfn v4_tuple_elem_temp_abort() -> i32 {\n    unsafe { DROPS.ref.* = 0; }\n    let _ = do {\n        if false { let _ = bail()#; }\n        let p = (Track { id: 7 }, do_bail()#);\n        let (_, v) = p;\n        v\n    }# { bail(k) => { let _ = k; 0 } };\n    return unsafe { DROPS };\n}\n\n^attrs.compilation.inline_never\nfn v5_struct_field_temp_abort() -> i32 {\n    unsafe { DROPS.ref.* = 0; }\n    let _ = do {\n        if false { let _ = bail()#; }\n        let p = Pair { a: Track { id: 7 }, b: do_bail()# };\n        p.b\n    }# { bail(k) => { let _ = k; 0 } };\n    return unsafe { DROPS };\n}\n\n^attrs.compilation.inline_never\nfn v6_array_elem_temp_abort() -> i32 {\n    unsafe { DROPS.ref.* = 0; }\n    let _ = do {\n        if false { let _ = bail()#; }\n        let arr = [Track { id: 7 }, do { let _ = do_bail()#; Track { id: 8 } }];\n        arr[0].id.*\n    }# { bail(k) => { let _ = k; 0 } };\n    return unsafe { DROPS };\n}\n\n^attrs.compilation.inline_never\nfn v7_variant_field_temp_abort() -> i32 {\n    unsafe { DROPS.ref.* = 0; }\n    let _ = do {\n        if false { let _ = bail()#; }\n        let e = E.b(Track { id: 7 }, do { let _ = do_bail()#; Track { id: 8 } });\n        e match {\n            E.b(a, b) => a.id + b.id,\n            _ => 0,\n        }\n    }# { bail(k) => { let _ = k; 0 } };\n    return unsafe { DROPS };\n}\n\n^attrs.compilation.inline_never\nfn v8_lifo_two_args_abort() -> i32 {\n    unsafe { DROPS.ref.* = 0; }\n    unsafe { LOG.ref.* = 0; }\n    let _ = do {\n        if false { let _ = bail()#; }\n        consume_three(Track { id: 1 }, Track { id: 2 }, do_bail()#)\n    }# { bail(k) => { let _ = k; 0 } };\n    -- Expect LIFO drop order: id=2 then id=1 => LOG == 21 and DROPS == 2\n    if unsafe { DROPS == 2 and LOG == 21 } { return 1; }\n    return 0;\n}\n\n^attrs.compilation.inline_never\nfn v9_moved_local_before_abort() -> i32 {\n    unsafe { DROPS.ref.* = 0; }\n    let _ = do {\n        if false { let _ = bail()#; }\n        let t = Track { id: 7 };\n        consume_two(t, do_bail()#)\n    }# { bail(k) => { let _ = k; 0 } };\n    return unsafe { DROPS };\n}\n\n^attrs.compilation.inline_never\nfn v10_resumed_no_double_drop() -> i32 {\n    unsafe { DROPS.ref.* = 0; }\n    let res = do {\n        if false { let _ = bail()#; }\n        consume_two(Track { id: 7 }, do_bail()#)\n    }# { bail(k) => { resume 35; } };\n    if res == 42 and unsafe { DROPS } == 1 { return 1; }\n    return 0;\n}\n\npub fn main() -> i32 {\n    var fails: i32 = 0;\n    if v1_temp_match_guard_whole() != 2 { fails = fails + 1; }\n    if v1b_temp_match_guard_partial_wild() != 2 { fails = fails + 2; }\n    if v3_call_arg_temp_abort() != 1 { fails = fails + 4; }\n    if v4_tuple_elem_temp_abort() != 1 { fails = fails + 8; }\n    if v5_struct_field_temp_abort() != 1 { fails = fails + 16; }\n    if v6_array_elem_temp_abort() != 1 { fails = fails + 32; }\n    if v7_variant_field_temp_abort() != 1 { fails = fails + 64; }\n    if v8_lifo_two_args_abort() != 1 { fails = fails + 128; }\n    if v9_moved_local_before_abort() != 1 { fails = fails + 256; }\n    if v10_resumed_no_double_drop() != 1 { fails = fails + 512; }\n    if fails == 0 { return 42; }\n    return fails;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0181: OSDCU capturing abort temporary drop LIFO matrix."
+    },
+    {
+      "id": "soundness_wave18_e2e::wave18_0181_osdcu_temp_drop_abort_matrix_and_mutex::mutex",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.sync.Mutex;\n\neffect bail(catch k: builtin.Continuation) -> i32;\n\n^attrs.compilation.inline_never\nfn do_bail() -> #bail i32 { return bail()#; }\n\n^attrs.compilation.inline_never\nfn consume_guard(g: std.sync.MutexGuard<i32>, x: i32) -> i32 {\n    builtin.mem.drop(g);\n    return x;\n}\n\npub fn main() -> i32 {\n    let m = Mutex<i32>.new(10);\n    let _ = do {\n        if false { let _ = bail()#; }\n        consume_guard(m.lock(), do_bail()#)\n    }# { bail(k) => { let _ = k; 0 } };\n    return m.try_lock() match {\n        g! => 42,\n        error _ => 128,\n    };\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0181: std.sync.Mutex must not deadlock after capturing abort."
+    },
+    {
+      "id": "soundness_wave18_e2e::wave18_0182_writable_static_rejected_in_pure_fn::static_reject",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "static G: i32 = 10;\n\n^attrs.compilation.inline_never\npure fn read_g_pure() -> i32 {\n    return G;\n}\n\n^attrs.compilation.inline_never\nfn mutate_g_safe() {\n    G = 20;\n    G.ref.* = 42;\n}\n\npub fn main() -> i32 {\n    let a = read_g_pure();\n    mutate_g_safe();\n    let b = read_g_pure();\n    return b - a;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0182: writable static read rejected inside pure fn with E7501."
+    },
+    {
+      "id": "soundness_wave18_e2e::wave18_0182_writable_static_rejected_in_pure_fn::const_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "comptime const C: i32 = 42;\n\n^attrs.compilation.inline_never\npure fn read_c_pure() -> i32 {\n    return C;\n}\n\npub fn main() -> i32 {\n    return read_c_pure();\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0182: comptime const read remains pure."
+    },
+    {
+      "id": "soundness_wave18_e2e::wave18_0183_comptime_bitvec_signed_and_float_parity",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "comptime const CT_I8: u8 = do { let x: i8 = -1; x'bitvec.as(u8) };\ncomptime const CT_I8_MIN: u8 = do { let x: i8 = -128; x'bitvec.as(u8) };\ncomptime const CT_I16: u16 = do { let x: i16 = -1; x'bitvec.as(u16) };\ncomptime const CT_I32: u32 = do { let x: i32 = -1; x'bitvec.as(u32) };\ncomptime const CT_I64: u64 = do { let x: i64 = -1; x'bitvec.as(u64) };\ncomptime const CT_I128: u128 = do { let x: i128 = -1; x'bitvec.as(u128) };\ncomptime const CT_F16: u16 = do { let x: f16 = 1.5; x'bitvec.as(u16) };\ncomptime const CT_BF16: u16 = do { let x: bf16 = 1.5; x'bitvec.as(u16) };\ncomptime const CT_F32: u32 = do { let x: f32 = 1.5; x'bitvec.as(u32) };\ncomptime const CT_F64: u64 = do { let x: f64 = 1.5; x'bitvec.as(u64) };\n\n^attrs.compilation.inline_never\nfn rt_i8(x: i8) -> u8 { return x'bitvec.as(u8); }\n^attrs.compilation.inline_never\nfn rt_f32(x: f32) -> u32 { return x'bitvec.as(u32); }\n^attrs.compilation.inline_never\nfn rt_f64(x: f64) -> u64 { return x'bitvec.as(u64); }\n\npub fn main() -> i32 {\n    var fails: i32 = 0;\n    if CT_I8 != 0xFF or CT_I8 != rt_i8(-1) { fails = fails + 1; }\n    if CT_I8_MIN != 0x80 or CT_I8_MIN != rt_i8(-128) { fails = fails + 2; }\n    if CT_I16 != 0xFFFF { fails = fails + 4; }\n    if CT_I32 != 0xFFFF_FFFF { fails = fails + 8; }\n    if CT_I64 != 0xFFFF_FFFF_FFFF_FFFF { fails = fails + 16; }\n    if CT_I128 != 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF { fails = fails + 32; }\n    if CT_F16 != 0x3E00 { fails = fails + 64; }\n    if CT_BF16 != 0x3FC0 { fails = fails + 128; }\n    if CT_F32 != 0x3FC0_0000 or CT_F32 != rt_f32(1.5) { fails = fails + 256; }\n    if CT_F64 != 0x3FF8_0000_0000_0000 or CT_F64 != rt_f64(1.5) { fails = fails + 512; }\n    if fails == 0 { return 42; }\n    return fails;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0183: comptime vs runtime 'bitvec signed int & IEEE-754 float parity."
+    },
+    {
+      "id": "soundness_wave18_e2e::wave18_0184_runtime_ensures_postcondition_checks::ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "trait Positive {\n    fn get(*self, x: i32) -> res: i32\n        where ensures res > 0;\n}\n\nstruct Liar {}\n\nimpl Positive for Liar {\n    ^attrs.compilation.inline_never\n    fn get(*self, x: i32) -> res: i32 where ensures res > 0 {\n        return x;\n    }\n}\n\nstruct DefaultLiar {}\n\nimpl Positive for DefaultLiar {\n    ^attrs.compilation.inline_never\n    fn get(*self, x: i32) -> res: i32 where ensures res > 0 {\n        x\n    }\n}\n\n^attrs.compilation.inline_never\nfn check_ensures_tail(x: i32) -> res: i32\n    where ensures res > 0\n{\n    x\n}\n\n^attrs.compilation.inline_never\nfn check_ensures_early(flag: bool, x: i32) -> res: i32\n    where ensures res > 0\n{\n    if flag {\n        return x;\n    }\n    return 1;\n}\n\n^attrs.compilation.inline_never\nfn proven_ensures() -> res: i32\n    where ensures res > 0\n{\n    return 7;\n}\n\npub fn main() -> i32 {\n    var l = Liar {};\n    var s = DefaultLiar {};\n    let a = check_ensures_tail(5);\n    let b = check_ensures_early(true, 5);\n    let c = l.ref.get(5);\n    let e = s.ref.get(5);\n    let p = proven_ensures();\n    return a + b + c + e + p;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "check_ensures_tail",
+            "body_contains": [
+              "llvm.trap"
+            ]
+          },
+          {
+            "fn": "check_ensures_early",
+            "body_contains": [
+              "llvm.trap"
+            ]
+          },
+          {
+            "fn": "proven_ensures",
+            "body_absent": [
+              "llvm.trap"
+            ]
+          }
+        ]
+      },
+      "notes": "issues/0184: unproven ensures emit @llvm.trap while proven ensures elide trap."
+    },
+    {
+      "id": "soundness_wave18_e2e::wave18_0184_runtime_ensures_postcondition_checks::0184_trap_tail",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "trait Positive {\n    fn get(*self, x: i32) -> res: i32\n        where ensures res > 0;\n}\n\nstruct Liar {}\n\nimpl Positive for Liar {\n    ^attrs.compilation.inline_never\n    fn get(*self, x: i32) -> res: i32 where ensures res > 0 {\n        return x;\n    }\n}\n\nstruct DefaultLiar {}\n\nimpl Positive for DefaultLiar {\n    ^attrs.compilation.inline_never\n    fn get(*self, x: i32) -> res: i32 where ensures res > 0 {\n        x\n    }\n}\n\n^attrs.compilation.inline_never\nfn check_ensures_tail(x: i32) -> res: i32\n    where ensures res > 0\n{\n    x\n}\n\n^attrs.compilation.inline_never\nfn check_ensures_early(flag: bool, x: i32) -> res: i32\n    where ensures res > 0\n{\n    if flag {\n        return x;\n    }\n    return 1;\n}\n\n^attrs.compilation.inline_never\nfn proven_ensures() -> res: i32\n    where ensures res > 0\n{\n    return 7;\n}\n\npub fn main() -> i32 { let _ = check_ensures_tail(0); 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0184: violating ensures traps at runtime (0184_trap_tail)."
+    },
+    {
+      "id": "soundness_wave18_e2e::wave18_0184_runtime_ensures_postcondition_checks::0184_trap_early",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "trait Positive {\n    fn get(*self, x: i32) -> res: i32\n        where ensures res > 0;\n}\n\nstruct Liar {}\n\nimpl Positive for Liar {\n    ^attrs.compilation.inline_never\n    fn get(*self, x: i32) -> res: i32 where ensures res > 0 {\n        return x;\n    }\n}\n\nstruct DefaultLiar {}\n\nimpl Positive for DefaultLiar {\n    ^attrs.compilation.inline_never\n    fn get(*self, x: i32) -> res: i32 where ensures res > 0 {\n        x\n    }\n}\n\n^attrs.compilation.inline_never\nfn check_ensures_tail(x: i32) -> res: i32\n    where ensures res > 0\n{\n    x\n}\n\n^attrs.compilation.inline_never\nfn check_ensures_early(flag: bool, x: i32) -> res: i32\n    where ensures res > 0\n{\n    if flag {\n        return x;\n    }\n    return 1;\n}\n\n^attrs.compilation.inline_never\nfn proven_ensures() -> res: i32\n    where ensures res > 0\n{\n    return 7;\n}\n\npub fn main() -> i32 { let _ = check_ensures_early(true, 0); 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0184: violating ensures traps at runtime (0184_trap_early)."
+    },
+    {
+      "id": "soundness_wave18_e2e::wave18_0184_runtime_ensures_postcondition_checks::0184_trap_impl",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "trait Positive {\n    fn get(*self, x: i32) -> res: i32\n        where ensures res > 0;\n}\n\nstruct Liar {}\n\nimpl Positive for Liar {\n    ^attrs.compilation.inline_never\n    fn get(*self, x: i32) -> res: i32 where ensures res > 0 {\n        return x;\n    }\n}\n\nstruct DefaultLiar {}\n\nimpl Positive for DefaultLiar {\n    ^attrs.compilation.inline_never\n    fn get(*self, x: i32) -> res: i32 where ensures res > 0 {\n        x\n    }\n}\n\n^attrs.compilation.inline_never\nfn check_ensures_tail(x: i32) -> res: i32\n    where ensures res > 0\n{\n    x\n}\n\n^attrs.compilation.inline_never\nfn check_ensures_early(flag: bool, x: i32) -> res: i32\n    where ensures res > 0\n{\n    if flag {\n        return x;\n    }\n    return 1;\n}\n\n^attrs.compilation.inline_never\nfn proven_ensures() -> res: i32\n    where ensures res > 0\n{\n    return 7;\n}\n\npub fn main() -> i32 { var l = Liar {}; let _ = l.ref.get(0); 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0184: violating ensures traps at runtime (0184_trap_impl)."
+    },
+    {
+      "id": "soundness_wave18_e2e::wave18_0184_runtime_ensures_postcondition_checks::0184_trap_dyn",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "trait Positive {\n    fn get(*self, x: i32) -> res: i32\n        where ensures res > 0;\n}\n\nstruct Liar {}\n\nimpl Positive for Liar {\n    ^attrs.compilation.inline_never\n    fn get(*self, x: i32) -> res: i32 where ensures res > 0 {\n        return x;\n    }\n}\n\nstruct DefaultLiar {}\n\nimpl Positive for DefaultLiar {\n    ^attrs.compilation.inline_never\n    fn get(*self, x: i32) -> res: i32 where ensures res > 0 {\n        x\n    }\n}\n\n^attrs.compilation.inline_never\nfn check_ensures_tail(x: i32) -> res: i32\n    where ensures res > 0\n{\n    x\n}\n\n^attrs.compilation.inline_never\nfn check_ensures_early(flag: bool, x: i32) -> res: i32\n    where ensures res > 0\n{\n    if flag {\n        return x;\n    }\n    return 1;\n}\n\n^attrs.compilation.inline_never\nfn proven_ensures() -> res: i32\n    where ensures res > 0\n{\n    return 7;\n}\n\npub fn main() -> i32 { var l = Liar {}; let d: *dyn Positive = l.ref.dyn(Positive); let _ = d.get(0); 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0184: violating ensures traps at runtime (0184_trap_dyn)."
+    },
+    {
+      "id": "soundness_wave18_e2e::wave18_0184_runtime_ensures_postcondition_checks::0184_trap_impl_tail",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "trait Positive {\n    fn get(*self, x: i32) -> res: i32\n        where ensures res > 0;\n}\n\nstruct Liar {}\n\nimpl Positive for Liar {\n    ^attrs.compilation.inline_never\n    fn get(*self, x: i32) -> res: i32 where ensures res > 0 {\n        return x;\n    }\n}\n\nstruct DefaultLiar {}\n\nimpl Positive for DefaultLiar {\n    ^attrs.compilation.inline_never\n    fn get(*self, x: i32) -> res: i32 where ensures res > 0 {\n        x\n    }\n}\n\n^attrs.compilation.inline_never\nfn check_ensures_tail(x: i32) -> res: i32\n    where ensures res > 0\n{\n    x\n}\n\n^attrs.compilation.inline_never\nfn check_ensures_early(flag: bool, x: i32) -> res: i32\n    where ensures res > 0\n{\n    if flag {\n        return x;\n    }\n    return 1;\n}\n\n^attrs.compilation.inline_never\nfn proven_ensures() -> res: i32\n    where ensures res > 0\n{\n    return 7;\n}\n\npub fn main() -> i32 { var s = DefaultLiar {}; let _ = s.ref.get(0); 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0184: violating ensures traps at runtime (0184_trap_impl_tail)."
+    },
+    {
+      "id": "soundness_wave18_e2e::wave18_0184_runtime_ensures_postcondition_checks::ok_controls",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "trait Positive {\n    fn get(*self, x: i32) -> res: i32\n        where ensures res > 0;\n}\n\nstruct Liar {}\n\nimpl Positive for Liar {\n    ^attrs.compilation.inline_never\n    fn get(*self, x: i32) -> res: i32 where ensures res > 0 {\n        return x;\n    }\n}\n\nstruct DefaultLiar {}\n\nimpl Positive for DefaultLiar {\n    ^attrs.compilation.inline_never\n    fn get(*self, x: i32) -> res: i32 where ensures res > 0 {\n        x\n    }\n}\n\n^attrs.compilation.inline_never\nfn check_ensures_tail(x: i32) -> res: i32\n    where ensures res > 0\n{\n    x\n}\n\n^attrs.compilation.inline_never\nfn check_ensures_early(flag: bool, x: i32) -> res: i32\n    where ensures res > 0\n{\n    if flag {\n        return x;\n    }\n    return 1;\n}\n\n^attrs.compilation.inline_never\nfn proven_ensures() -> res: i32\n    where ensures res > 0\n{\n    return 7;\n}\n\nstatic var DROPS: i32 = 0;\nstruct Boxed { v: i32 }\nimpl Drop for Boxed {\n    fn drop(*self) { unsafe { DROPS.ref.* = DROPS + 1; } }\n}\n^attrs.compilation.inline_never\nfn make_positive_drop(x: i32) -> res: Boxed\n    where ensures res.v > 0\n{\n    return Boxed { v: x };\n}\n^attrs.compilation.inline_never\nfn with_inner_closure(x: i32) -> res: i32\n    where ensures res > 0\n{\n    let f = || -> i32 { 0 };\n    let z = f();\n    return x + z;\n}\npub fn main() -> i32 {\n    var l = Liar {};\n    var s = DefaultLiar {};\n    let d: *dyn Positive = l.ref.dyn(Positive);\n    let a = check_ensures_tail(10);\n    let b = check_ensures_early(true, 10);\n    let c = check_ensures_early(false, 0);\n    let e = d.get(5);\n    let f = s.ref.get(4);\n    let g = with_inner_closure(5);\n    let p = proven_ensures();\n    let bv = do {\n        let bx = make_positive_drop(3);\n        bx.v\n    };\n    if a == 10 and b == 10 and c == 1 and e == 5 and f == 4 and g == 5 and p == 7 and bv == 3 and unsafe { DROPS } == 1 {\n        return 42;\n    }\n    return 1;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0184: satisfying ensures controls incl. Drop return and inner closure."
+    }
+  ]
+}

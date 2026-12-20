@@ -1,0 +1,675 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_backend_codegen_soundness_e2e.rs",
+  "group": "soundness_fcu",
+  "cases": [
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::issue_0197_store_place_byte_packed_simd_u128_and_nested_uses_align_1::emit_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nuse std.simd.Simd;\n\n^attrs.layout.byte\nstruct PackedU128 {\n    tag: u8,\n    v: u128,\n}\n\n^attrs.layout.byte\nstruct PackedSimd {\n    tag: u8,\n    v: Simd<i32, 8>,\n}\n\nstruct Inner {\n    x: u64,\n    y: u64,\n}\n\n^attrs.layout.byte\nstruct PackedOuter {\n    tag: u8,\n    inner: Inner,\n}\n\n^attrs.compilation.inline_never\npub fn write_packed_simd(x: Simd<i32, 8>) -> i32 {\n    var s = PackedSimd { tag: 1u8, v: Simd<i32, 8>.splat(0) };\n    s.v = x;\n    let out = s.v;\n    out.to_array()[0usize].*\n}\n\n^attrs.compilation.inline_never\npub fn write_packed_u128(x: u128) -> u128 {\n    var s = PackedU128 { tag: 1u8, v: 0u128 };\n    s.v = x;\n    s.v\n}\n\n^attrs.compilation.inline_never\npub fn write_packed_nested(v: u64) -> u64 {\n    var s = PackedOuter { tag: 1u8, inner: Inner { x: 0u64, y: 0u64 } };\n    s.inner.x = v;\n    s.inner.x\n}\n\npub fn main() -> i32 {\n    let v = Simd<i32, 8>.splat(42);\n    let r = write_packed_simd(v);\n    let u = write_packed_u128(123u128);\n    let n = write_packed_nested(99u64);\n    if r == 42 and u == 123u128 and n == 99u64 { 42 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          ", ptr %place_gep, align 1"
+        ],
+        "ir_absent": [
+          ", ptr %place_gep, align 32",
+          ", ptr %place_gep, align 16",
+          ", ptr %place_gep1, align 8"
+        ]
+      },
+      "notes": "Issue 0197: StorePlace into byte-packed struct must emit align 1 stores, never align 8/16/32"
+    },
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::issue_0197_store_place_byte_packed_simd_u128_and_nested_uses_align_1::run",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.simd.Simd;\n\n^attrs.layout.byte\nstruct PackedU128 {\n    tag: u8,\n    v: u128,\n}\n\n^attrs.layout.byte\nstruct PackedSimd {\n    tag: u8,\n    v: Simd<i32, 8>,\n}\n\nstruct Inner {\n    x: u64,\n    y: u64,\n}\n\n^attrs.layout.byte\nstruct PackedOuter {\n    tag: u8,\n    inner: Inner,\n}\n\n^attrs.compilation.inline_never\npub fn write_packed_simd(x: Simd<i32, 8>) -> i32 {\n    var s = PackedSimd { tag: 1u8, v: Simd<i32, 8>.splat(0) };\n    s.v = x;\n    let out = s.v;\n    out.to_array()[0usize].*\n}\n\n^attrs.compilation.inline_never\npub fn write_packed_u128(x: u128) -> u128 {\n    var s = PackedU128 { tag: 1u8, v: 0u128 };\n    s.v = x;\n    s.v\n}\n\n^attrs.compilation.inline_never\npub fn write_packed_nested(v: u64) -> u64 {\n    var s = PackedOuter { tag: 1u8, inner: Inner { x: 0u64, y: 0u64 } };\n    s.inner.x = v;\n    s.inner.x\n}\n\npub fn main() -> i32 {\n    let v = Simd<i32, 8>.splat(42);\n    let r = write_packed_simd(v);\n    let u = write_packed_u128(123u128);\n    let n = write_packed_nested(99u64);\n    if r == 42 and u == 123u128 and n == 99u64 { 42 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::issue_0208_enum_with_zst_drop_payload_compiles_and_drops_cleanly::issue_0208",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstatic var DROPS: i32 = 0i32;\n\nstruct Zst {}\nimpl Drop for Zst {\n    fn drop(*self) {\n        unsafe { DROPS = DROPS + 1i32; }\n    }\n}\n\nenum E {\n    A(Zst),\n    B(Zst),\n}\n\n^attrs.compilation.inline_never\nfn check_enum() -> i32 {\n    let e = E.A(Zst {});\n    e match {\n        .A(_) => 10i32,\n        .B(_) => 20i32,\n    }\n}\n\npub fn main() -> i32 {\n    let r = check_enum();\n    let d = unsafe { DROPS };\n    if r == 10i32 and d == 1i32 { 42i32 } else { d }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::issue_0283_bit_packed_zero_width_newtype_float_and_ptr_field::issue_0283",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nnewtype MyF32 = f32;\n\n^attrs.packed.bit\nstruct BitWithZero {\n    flag: bool,\n    empty: BitVec<0>,\n    val: u8,\n}\n\n^attrs.packed.bit\nstruct BitWithNewtypeFloat {\n    flag: bool,\n    x: MyF32,\n}\n\n^attrs.packed.bit\nstruct BitFlags {\n    flag: bool,\n    val: u8,\n}\n\n^attrs.compilation.inline_never\nfn test_zero_field() -> u8 {\n    let b1: BitVec<1> = 0b0;\n    let z: BitVec<0> = b1[0..0];\n    var s = BitWithZero { flag: true, empty: z, val: 0xFFu8 };\n    s.empty = z;\n    let _e = s.empty;\n    s.val\n}\n\n^attrs.compilation.inline_never\nfn test_newtype_float() -> i32 {\n    var s = BitWithNewtypeFloat { flag: true, x: MyF32(42.0f32) };\n    let f: f32 = s.x.as(f32);\n    f.as(i32)\n}\n\n^attrs.compilation.inline_never\nfn test_ptr_field() -> u8 {\n    var bf = BitFlags { flag: true, val: 40u8 };\n    let p: *BitFlags = bf.ref;\n    p.val.* = 42u8;\n    p.val.*\n}\n\npub fn main() -> i32 {\n    let a = test_zero_field();\n    let b = test_newtype_float();\n    let c = test_ptr_field();\n    if a == 0xFFu8 and b == 42i32 and c == 42u8 { 42i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::issue_0247_unsafe_union_pattern_reads_offset_zero_by_ptr_and_by_value::issue_0247_backend",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nunion BitPun {\n    f: f64,\n    bits: u64,\n}\n\n^attrs.compilation.inline_never\nfn test_union_patterns() -> i32 {\n    let u1 = BitPun { f: 1.0f64 };\n    let by_ptr = unsafe {\n        let BitPun { bits } = u1.ref;\n        bits.*\n    };\n    let u2 = BitPun { f: 1.0f64 };\n    let by_val = unsafe {\n        let BitPun { bits } = u2;\n        bits\n    };\n    let u3 = BitPun { f: 1.0f64 };\n    let matched = unsafe {\n        u3 match {\n            BitPun { bits } => bits,\n        }\n    };\n    let expected = 0x3FF0000000000000u64;\n    if by_ptr == expected and by_val == expected and matched == expected {\n        42i32\n    } else {\n        1i32\n    }\n}\n\npub fn main() -> i32 {\n    test_union_patterns()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::issue_0292_const_payload_enums_arrays_error_results_and_records::issue_0292",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nenum SafeVal {\n    ptr(*i32),\n    num(i32),\n}\n\nenum Msg {\n    empty,\n    num(i32),\n    pair(i32, i32),\n}\n\nenum BoomErr {\n    Fail(i32),\n}\n\nconst C_SAFE: SafeVal = SafeVal.num(42i32);\nconst C_ENUM: Msg = Msg.num(42i32);\nconst C_PAIR: Msg = Msg.pair(10i32, 20i32);\nconst C_ARR: Array<i32, 3> = [11i32, 22i32, 33i32];\nconst C_ERR: !BoomErr i32 = error BoomErr.Fail(7i32);\nconst C_OK: !BoomErr i32 = 12i32;\n\npub fn main() -> i32 {\n    let s = C_SAFE match {\n        SafeVal.ptr(p) => p.*,\n        SafeVal.num(v) => v,\n    };\n    let a = C_ENUM match {\n        Msg.empty => 1i32,\n        Msg.num(v) => v,\n        Msg.pair(x, y) => x + y,\n    };\n    let b = C_PAIR match {\n        Msg.empty => 2i32,\n        Msg.num(v) => v,\n        Msg.pair(x, y) => x + y,\n    };\n    let c = C_ARR[0usize].* + C_ARR[1usize].* + C_ARR[2usize].*;\n    let e = C_ERR match {\n        v! => 100i32 + v,\n        error BoomErr.Fail(k) => k,\n    };\n    let ok = C_OK match {\n        v! => v,\n        error BoomErr.Fail(_) => 0i32,\n    };\n    var mask = 0i32;\n    if s != 42i32 { mask = mask + 1i32; }\n    if a != 42i32 { mask = mask + 2i32; }\n    if b != 30i32 { mask = mask + 4i32; }\n    if c != 66i32 { mask = mask + 8i32; }\n    if e != 7i32 { mask = mask + 16i32; }\n    if ok != 12i32 { mask = mask + 32i32; }\n    if mask == 0i32 { 42i32 } else { mask }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::issue_0202_cross_allocator_method_preserves_receiver_allocator::issue_0202",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.mem.{AllocErr, Allocator, DefaultAllocator, Layout, RawBlock};\nuse std.sync.stm.{StmErr, TVar, Tx, atomically_bounded};\n\nstruct BudgetAlloc {\n    remaining: usize,\n}\n\nunsafe impl Allocator for BudgetAlloc {\n    fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {\n        if self.remaining.* == 0usize {\n            return error AllocErr.OutOfMemory;\n        }\n        self.remaining.* = self.remaining.* - 1usize;\n        DefaultAllocator.default.as(Allocator).allocate(layout)\n    }\n\n    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {\n        if self.remaining.* == 0usize {\n            return error AllocErr.OutOfMemory;\n        }\n        self.remaining.* = self.remaining.* - 1usize;\n        DefaultAllocator.default.as(Allocator).allocate_zeroed(layout)\n    }\n\n    unsafe fn deallocate(*self, block: RawBlock) {\n        DefaultAllocator.default.as(Allocator).deallocate(block);\n    }\n\n    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {\n        if self.remaining.* == 0usize {\n            return error AllocErr.OutOfMemory;\n        }\n        self.remaining.* = self.remaining.* - 1usize;\n        DefaultAllocator.default.as(Allocator).reallocate(block, new_layout)\n    }\n}\n\npub fn main() -> i32 {\n    let tv0 = TVar<i32>.new(10i32);\n    let p0 = tv0.ref;\n    var alloc = BudgetAlloc { remaining: 100usize };\n    let r = atomically_bounded<.A = BudgetAlloc, .allocator = alloc.ref>(\n        0usize,\n        |tx: *Tx<.A = BudgetAlloc, .allocator = alloc.ref>| -> !StmErr i32 {\n            tx.write(p0, 42i32)!;\n            tx.read(p0)!\n        },\n    ) match {\n        v! => v,\n        error _ => 1i32,\n    };\n    if r == 42i32 { 42i32 } else { 2i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::issue_0185_temp_drop_operand_in_null_comparison_drops_before_branch::issue_0185_temp_cmp",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstatic var DROPS: i32 = 0i32;\n\nstruct Track { id: i32 }\nimpl Drop for Track {\n    fn drop(*self) {\n        unsafe { DROPS = DROPS + 1i32; }\n    }\n}\n\n^attrs.compilation.inline_never\nfn make_track_opt(id: i32) -> ?Track {\n    Track { id }\n}\n\npub fn main() -> i32 {\n    var observed_in_branch = -1i32;\n    if make_track_opt(1i32) == null {\n        return 99i32;\n    } else {\n        observed_in_branch = unsafe { DROPS };\n    }\n    if make_track_opt(2i32) != null {\n        let mid = unsafe { DROPS };\n        if observed_in_branch == 1i32 and mid == 2i32 {\n            return 42i32;\n        }\n        return mid;\n    }\n    3i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::issue_0185_borrowed_field_null_comparison_drops_exactly_once::issue_0185_borrowed_field_cmp",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstatic var DROPS: i32 = 0i32;\n\nstruct Track { id: i32 }\nimpl Drop for Track {\n    fn drop(*self) {\n        unsafe { DROPS = DROPS + 1i32; }\n    }\n}\n\nstruct Holder {\n    opt: ?Track,\n}\n\n^attrs.compilation.inline_never\nfn check_holder_ptr() -> i32 {\n    let h = Holder { opt: Track { id: 1i32 } };\n    var during = -1i32;\n    unsafe {\n        let p = h.opt.ref;\n        if p.* == null {\n            return 99i32;\n        } else {\n            during = DROPS;\n        }\n    }\n    during\n}\n\n^attrs.compilation.inline_never\nfn check_holder_field() -> i32 {\n    let h = Holder { opt: Track { id: 2i32 } };\n    var during = -1i32;\n    if h.opt == null {\n        return 98i32;\n    } else {\n        during = unsafe { DROPS };\n    }\n    during\n}\n\npub fn main() -> i32 {\n    let d1 = check_holder_ptr();\n    let a1 = unsafe { DROPS };\n    if d1 != 0i32 or a1 != 1i32 {\n        return d1 * 10i32 + a1 + 100i32;\n    }\n    unsafe { DROPS = 0i32; }\n    let d2 = check_holder_field();\n    let a2 = unsafe { DROPS };\n    if d2 == 0i32 and a2 == 1i32 {\n        return 42i32;\n    }\n    d2 * 10i32 + a2\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::issue_0218_construct_struct_rejects_arity_and_field_type_mismatches::transmute",
+      "mode": "build_fail",
+      "files": {
+        "main.fl": "\nstruct PtrU64 { p: *u64 }\n\npub fn main() -> i32 {\n    var tiny: u8 = 0x5Au8;\n    let confused: PtrU64 = meta.structs.construct_struct(PtrU64, (tiny.ref,));\n    let _ = confused;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "construct_struct must reject *u8 -> *u64 field type mismatch"
+    },
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::issue_0218_construct_struct_rejects_arity_and_field_type_mismatches::arity",
+      "mode": "build_fail",
+      "files": {
+        "main.fl": "\nstruct PtrU64 { p: *u64 }\n\npub fn main() -> i32 {\n    let uninit: PtrU64 = meta.structs.construct_struct(PtrU64, ());\n    let _ = uninit;\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "construct_struct must reject wrong field arity ()"
+    },
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::issue_0218_construct_struct_rejects_arity_and_field_type_mismatches::non_nominal",
+      "mode": "build_fail",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    let bad: i32 = meta.structs.construct_struct(i32, (1i32,));\n    bad\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "construct_struct must reject non-nominal primitive target i32"
+    },
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::issue_0246_aligned_newtype_no_oob_or_stack_corruption::issue_0246_ptr_nt",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\n^attrs.layout.align(64)\nnewtype AlignedPtrNt64 = *u64;\n\nimpl Clone for AlignedPtrNt64 {\n    fn clone(*self) -> Self {\n        let p: *u64 = self.*.as(*u64);\n        return p.as(AlignedPtrNt64);\n    }\n}\nimpl Copy for AlignedPtrNt64 {}\n\n^attrs.compilation.inline_never\nfn trigger_oob(p: *u64) -> u64 {\n    let poison1 = [\n        0x4141414141414141u64, 0x4141414141414141u64,\n        0x4141414141414141u64, 0x4141414141414141u64,\n        0x4141414141414141u64, 0x4141414141414141u64,\n        0x4141414141414141u64, 0x4141414141414141u64,\n    ];\n    let nt_arr = [p.as(AlignedPtrNt64), p.as(AlignedPtrNt64)];\n    let poison2 = [\n        0x4141414141414141u64, 0x4141414141414141u64,\n        0x4141414141414141u64, 0x4141414141414141u64,\n        0x4141414141414141u64, 0x4141414141414141u64,\n        0x4141414141414141u64, 0x4141414141414141u64,\n    ];\n    let s = nt_arr.as_slice();\n    let p0 = unsafe { s[0].as(usize) };\n    let p1 = unsafe { s[1].as(usize) };\n    if p0 % 64usize != 0usize or (p1 - p0) != 64usize {\n        return 99u64;\n    }\n    let val_ptr: *u64 = s[1].*.as(*u64);\n    return val_ptr.* + poison1[0].* - poison2[0].*;\n}\n\npub fn main() -> i32 {\n    var x: u64 = 42u64;\n    return trigger_oob(x.ref).as(i32);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::issue_0246_aligned_newtype_no_oob_or_stack_corruption::issue_0246_byte_nt",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\n^attrs.layout.align(32)\nnewtype AlignedByte32 = u8;\n\nimpl Clone for AlignedByte32 {\n    fn clone(*self) -> Self {\n        return self.*.as(u8).as(AlignedByte32);\n    }\n}\nimpl Copy for AlignedByte32 {}\n\n^attrs.compilation.inline_never\nfn trigger_stack_corruption() -> i32 {\n    var guard1: u64 = 0x1111111111111111u64;\n    var guard2: u64 = 0x2222222222222222u64;\n    var nt_arr = [1u8.as(AlignedByte32), 2u8.as(AlignedByte32)];\n    var guard3: u64 = 0x3333333333333333u64;\n    var guard4: u64 = 0x4444444444444444u64;\n    var guard5: u64 = 0x5555555555555555u64;\n    var guard6: u64 = 0x6666666666666666u64;\n    var s = nt_arr.as_slice();\n    s[1].* = 0xFFu8.as(AlignedByte32);\n    let raw_1: u8 = nt_arr[1].*.as(u8);\n    let intact = guard1 == 0x1111111111111111u64\n        and guard2 == 0x2222222222222222u64\n        and guard3 == 0x3333333333333333u64\n        and guard4 == 0x4444444444444444u64\n        and guard5 == 0x5555555555555555u64\n        and guard6 == 0x6666666666666666u64;\n    if raw_1 == 0xFFu8 and intact {\n        return 42i32;\n    }\n    1i32\n}\n\npub fn main() -> i32 {\n    trigger_stack_corruption()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::issue_0246_aligned_enum_layout_stride_and_match_parity::issue_0246_enum_align",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\n^attrs.layout.align(32)\nenum AlignedTagged {\n    a(u8),\n    b(u16),\n}\n\n^attrs.layout.align(64)\nenum AlignedUnit {\n    first,\n    second,\n    third,\n}\n\nstruct SmallPair { x: u8, y: u8 }\n\n^attrs.layout.align(32)\nenum AlignedSingleScalar {\n    only(u16),\n}\n\n^attrs.layout.align(32)\nenum AlignedSingleStruct {\n    only(SmallPair),\n}\n\n^attrs.compilation.inline_never\nfn check_tagged() -> i32 {\n    let arr = [AlignedTagged.a(10u8), AlignedTagged.b(32u16)];\n    let p0 = unsafe { arr[0].as(usize) };\n    let p1 = unsafe { arr[1].as(usize) };\n    let stride = builtin.mem.stride_of(AlignedTagged);\n    let align = builtin.mem.align_of(AlignedTagged);\n    if align != 32usize or stride != 32usize or p0 % 32usize != 0usize or (p1 - p0) != stride {\n        return 1i32;\n    }\n    let s = arr.as_slice();\n    let v0 = s[0] match {\n        .a(x) => x.*.as(i32),\n        .b(y) => y.*.as(i32),\n    };\n    let v1 = s[1] match {\n        .a(x) => x.*.as(i32),\n        .b(y) => y.*.as(i32),\n    };\n    if v0 + v1 == 42i32 { 0i32 } else { 2i32 }\n}\n\n^attrs.compilation.inline_never\nfn check_unit() -> i32 {\n    let arr = [AlignedUnit.first, AlignedUnit.third];\n    let p0 = unsafe { arr[0].as(usize) };\n    let p1 = unsafe { arr[1].as(usize) };\n    let stride = builtin.mem.stride_of(AlignedUnit);\n    let align = builtin.mem.align_of(AlignedUnit);\n    if align != 64usize or stride != 64usize or p0 % 64usize != 0usize or (p1 - p0) != stride {\n        return 10i32;\n    }\n    let u = AlignedUnit.second;\n    let code = u match {\n        .first => 1i32,\n        .second => 2i32,\n        .third => 3i32,\n    };\n    let s = arr.as_slice();\n    let c1 = s[1] match {\n        .first => 1i32,\n        .second => 2i32,\n        .third => 3i32,\n    };\n    if code == 2i32 and c1 == 3i32 { 0i32 } else { 11i32 }\n}\n\n^attrs.compilation.inline_never\nfn check_single() -> i32 {\n    let a1 = [AlignedSingleScalar.only(7u16), AlignedSingleScalar.only(13u16)];\n    let p0 = unsafe { a1[0].as(usize) };\n    let p1 = unsafe { a1[1].as(usize) };\n    let st1 = builtin.mem.stride_of(AlignedSingleScalar);\n    if builtin.mem.align_of(AlignedSingleScalar) != 32usize or st1 != 32usize or (p1 - p0) != st1 {\n        return 20i32;\n    }\n    let v1 = AlignedSingleScalar.only(15u16) match {\n        .only(x) => x.as(i32),\n    };\n    let a2 = [\n        AlignedSingleStruct.only(SmallPair { x: 1u8, y: 2u8 }),\n        AlignedSingleStruct.only(SmallPair { x: 3u8, y: 4u8 }),\n    ];\n    let q0 = unsafe { a2[0].as(usize) };\n    let q1 = unsafe { a2[1].as(usize) };\n    let st2 = builtin.mem.stride_of(AlignedSingleStruct);\n    if builtin.mem.align_of(AlignedSingleStruct) != 32usize or st2 != 32usize or (q1 - q0) != st2 {\n        return 21i32;\n    }\n    let v2 = AlignedSingleStruct.only(SmallPair { x: 10u8, y: 17u8 }) match {\n        .only(p) => p.x.as(i32) + p.y.as(i32),\n    };\n    if v1 + v2 == 42i32 { 0i32 } else { 22i32 }\n}\n\npub fn main() -> i32 {\n    let r1 = check_tagged();\n    if r1 != 0i32 { return r1; }\n    let r2 = check_unit();\n    if r2 != 0i32 { return r2; }\n    let r3 = check_single();\n    if r3 != 0i32 { return r3; }\n    42i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::dr0015_volatile_field_and_newtype_emit_volatile_ir_without_nosync_or_readonly::emit_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nstruct MmioReg {\n    ^attrs.mem.volatile\n    ctrl: u32,\n}\n\n^attrs.mem.volatile\nnewtype Reg32 = u32;\n\nimpl Clone for Reg32 {\n    fn clone(*self) -> Self {\n        self.*.as(u32).as(Reg32)\n    }\n}\nimpl Copy for Reg32 {}\n\n^attrs.abi(.c)\npub fn touch_volatile_field(r: *MmioReg) -> u32 {\n    r.ctrl.* = 1u32;\n    r.ctrl.* = 2u32;\n    r.ctrl.*\n}\n\n^attrs.abi(.c)\npub fn touch_volatile_newtype(p: *Reg32) -> u32 {\n    p.* = 1u32.as(Reg32);\n    p.* = 2u32.as(Reg32);\n    p.*.as(u32)\n}\n\npub fn main() -> i32 {\n    var r = MmioReg { ctrl: 0u32 };\n    var n = 0u32.as(Reg32);\n    let a = touch_volatile_field(r.ref);\n    let b = touch_volatile_newtype(n.ref);\n    if a == 2u32 and b == 2u32 { 42i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "@touch_volatile_field(",
+          "@touch_volatile_newtype(",
+          "store volatile i32 1",
+          "store volatile i32 2",
+          "load volatile i32"
+        ],
+        "ir_absent": []
+      },
+      "notes": "DR-0015: @touch_volatile_field & @touch_volatile_newtype emit volatile loads/stores and must not carry readonly/nosync/memory(none)/memory(read) on their fn header/attr group"
+    },
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::dr0017_target_feature_suppresses_incompatible_cross_boundary_inlining::emit_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\n^attrs.compilation.target_feature(\"+avx2\")\n^attrs.abi(.c)\npub fn avx2_step(x: i32) -> i32 {\n    x + 7i32\n}\n\n^attrs.abi(.c)\npub fn baseline_caller(x: i32) -> i32 {\n    unsafe { avx2_step(x) }\n}\n\n^attrs.compilation.target_feature(\"+avx2,+fma\")\n^attrs.abi(.c)\npub fn avx2_superset_caller(x: i32) -> i32 {\n    unsafe { avx2_step(x) }\n}\n\npub fn main() -> i32 {\n    baseline_caller(35i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [
+        "--target",
+        "x86_64-unknown-linux-gnu"
+      ],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "@baseline_caller(",
+          "@avx2_step(",
+          "@avx2_superset_caller("
+        ],
+        "ir_absent": []
+      },
+      "notes": "DR-0017: @baseline_caller must NOT inline +avx2 callee @avx2_step at -O2; @avx2_superset_caller (+avx2,+fma) should inline @avx2_step"
+    },
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::dr0013_issue_0120_specialization_and_drop_do_not_inherit_blanket_memory_none_or_readonly::dr0013_issue_0120",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};\n\nstatic COUNTER: AtomicU64 = static_atomic_u64(0u64);\n\ntrait Act {\n    fn run() -> i32;\n}\nimpl Act for T where T {\n    fn run() -> i32 { 1i32 }\n}\nimpl Act for u64 {\n    fn run() -> i32 {\n        let _ = COUNTER.fetch_add(20u64, AtomicOrdering.relaxed);\n        1i32\n    }\n}\n\ntrait Touch {\n    fn touch(p: *Self) -> i32;\n}\nimpl Touch for T where T {\n    fn touch(p: *Self) -> i32 {\n        let _ = p;\n        0i32\n    }\n}\nimpl Touch for u64 {\n    fn touch(p: *u64) -> i32 {\n        p.* = 21u64;\n        1i32\n    }\n}\n\nstruct DropBump {\n    delta: u64,\n}\nimpl Drop for DropBump {\n    fn drop(*self) {\n        let _ = COUNTER.fetch_add(self.delta.*, AtomicOrdering.relaxed);\n    }\n}\n\n^attrs.compilation.inline_never\nfn call_act() -> i32 where T {\n    T.as(Act).run()\n}\n\n^attrs.compilation.inline_never\nfn wrapper_act() -> i32 {\n    let _ = call_act<u64>();\n    0i32\n}\n\n^attrs.compilation.inline_never\nfn call_touch(p: *T) -> i32 where T {\n    T.as(Touch).touch(p)\n}\n\n^attrs.compilation.inline_never\nfn consume_generic(x: T) -> i32 where T {\n    let _ = x;\n    0i32\n}\n\npub fn main() -> i32 {\n    let _ = wrapper_act();\n    var slot: u64 = 0u64;\n    let _ = call_touch(slot.ref);\n    let _ = consume_generic(DropBump { delta: 1u64 });\n    let c = COUNTER.load(AtomicOrdering.relaxed);\n    (c + slot).as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::issue_0207_i686_linux_layout_matches_llvm_datalayout::emit_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nstruct Pair64 {\n    tag: u8,\n    val: u64,\n}\n\nstruct PairF64 {\n    tag: u8,\n    val: f64,\n}\n\nconst SZ_U64_STRUCT: usize = Type.size_of(Pair64);\nconst AL_U64_STRUCT: usize = Type.align_of(Pair64);\nconst AL_U64: usize = Type.align_of(u64);\nconst SZ_F64_STRUCT: usize = Type.size_of(PairF64);\nconst AL_F64_STRUCT: usize = Type.align_of(PairF64);\nconst AL_F64: usize = Type.align_of(f64);\n\n^attrs.abi(.c)\npub fn layout_code() -> i32 {\n    (SZ_U64_STRUCT * 10000usize\n        + AL_U64_STRUCT * 1000usize\n        + AL_U64 * 100usize\n        + SZ_F64_STRUCT * 10usize\n        + AL_F64_STRUCT\n        + AL_F64)\n        .as(i32)\n}\n\n^attrs.abi(.c)\npub fn u64_field_offset(p: *Pair64) -> usize {\n    let base = unsafe { builtin.mem.ptr_addr(p) };\n    let fptr = unsafe { builtin.mem.ptr_addr(p.val) };\n    fptr - base\n}\n\n^attrs.abi(.c)\npub fn f64_field_offset(p: *PairF64) -> usize {\n    let base = unsafe { builtin.mem.ptr_addr(p) };\n    let fptr = unsafe { builtin.mem.ptr_addr(p.val) };\n    fptr - base\n}\n\npub fn main() -> i32 {\n    var x = Pair64 { tag: 1u8, val: 2u64 };\n    var y = PairF64 { tag: 1u8, val: 2.0f64 };\n    layout_code() + u64_field_offset(x.ref).as(i32) + f64_field_offset(y.ref).as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [
+        "--target",
+        "i686-unknown-linux-gnu"
+      ],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "target triple = \"i686-unknown-linux-gnu\"",
+          "ret i32 124528",
+          "@u64_field_offset(",
+          "@f64_field_offset(",
+          "ret i32 4"
+        ],
+        "ir_absent": []
+      },
+      "notes": "Issue 0207: i686-unknown-linux-gnu layout_code() == 124528 (size=12, align=4) and u64/f64 field offsets fold to 4"
+    },
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::issue_0198_field_level_align_layout_offset_and_runtime_parity::issue_0198_field_align_parity",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct FieldAligned {\n    tag: u8,\n    ^attrs.layout.align(64)\n    val: u64,\n}\n\nstruct ThreeFields {\n    tag: u8,\n    ^attrs.layout.align(64)\n    val: u64,\n    tail: u8,\n}\n\nstruct FirstAligned {\n    ^attrs.layout.align(32)\n    head: u16,\n    tail: u8,\n}\n\n^attrs.layout.base_type(u8)\nenum MiniState {\n    idle = 0b0000_0001,\n    busy = 0b0000_0010,\n}\n\nstruct WithNiche {\n    tag: u8,\n    ^attrs.layout.align(32)\n    state: MiniState,\n    tail: u8,\n}\n\nconst CONST_THREE: ThreeFields = ThreeFields { tag: 7u8, val: 99u64, tail: 13u8 };\n\nfn check_match(x: ThreeFields) -> i32 {\n    x match {\n        ThreeFields { tag, val, tail } => {\n            if tag == 7u8 and val == 99u64 and tail == 13u8 {\n                0i32\n            } else {\n                20i32\n            }\n        }\n    }\n}\n\nfn check_niche(opt: ?WithNiche) -> i32 {\n    opt match {\n        null => 1i32,\n        w? => {\n            if w.tag == 5u8 and w.tail == 9u8 {\n                w.state match {\n                    .busy => 2i32,\n                    .idle => 30i32,\n                }\n            } else {\n                31i32\n            }\n        }\n    }\n}\n\npub fn main() -> i32 {\n    -- 1. Comptime/IIR layout reflection parity\n    if Type.align_of(FieldAligned) != 64usize or Type.size_of(FieldAligned) != 128usize {\n        return 1i32;\n    }\n    if Type.align_of(ThreeFields) != 64usize or Type.size_of(ThreeFields) != 128usize {\n        return 2i32;\n    }\n    if Type.align_of(FirstAligned) != 32usize or Type.size_of(FirstAligned) != 32usize {\n        return 3i32;\n    }\n    if builtin.mem.stride_of(FirstAligned) != 32usize {\n        return 4i32;\n    }\n    if Type.align_of(WithNiche) != 32usize or Type.size_of(WithNiche) != 64usize {\n        return 5i32;\n    }\n    if Type.size_of(?WithNiche) != 64usize or Type.align_of(?WithNiche) != 32usize {\n        return 6i32;\n    }\n\n    -- 2. Runtime field offsets, pointer alignment, mutation, and reads\n    var fa = FieldAligned { tag: 1u8, val: 77u64 };\n    let fa_base = unsafe { builtin.mem.ptr_addr(fa.ref) };\n    let fa_val = unsafe { builtin.mem.ptr_addr(fa.val.ref) };\n    if fa_base % 64usize != 0usize or fa_val % 64usize != 0usize {\n        return 7i32;\n    }\n    if fa_val - fa_base != 64usize {\n        return 8i32;\n    }\n\n    var tf = ThreeFields { tag: 3u8, val: 11u64, tail: 5u8 };\n    tf.tag = 7u8;\n    tf.val = 99u64;\n    tf.tail = 13u8;\n    let tf_base = unsafe { builtin.mem.ptr_addr(tf.ref) };\n    let tf_val = unsafe { builtin.mem.ptr_addr(tf.val.ref) };\n    let tf_tail = unsafe { builtin.mem.ptr_addr(tf.tail.ref) };\n    if tf_base % 64usize != 0usize or tf_val % 64usize != 0usize {\n        return 9i32;\n    }\n    if tf_val - tf_base != 64usize {\n        return 10i32;\n    }\n    -- Crucial: tail follows val directly at 64 + 8 = 72 (not 128).\n    if tf_tail - tf_base != 72usize {\n        return 11i32;\n    }\n    if tf.tag != 7u8 or tf.val != 99u64 or tf.tail != 13u8 {\n        return 12i32;\n    }\n\n    -- 3. Pattern match + const initializer parity\n    let m1 = check_match(tf);\n    if m1 != 0i32 {\n        return m1;\n    }\n    let m2 = check_match(CONST_THREE);\n    if m2 != 0i32 {\n        return m2 + 1i32;\n    }\n\n    -- 4. Leading over-aligned field + array element stride parity\n    var arr = [\n        FirstAligned { head: 100u16, tail: 1u8 },\n        FirstAligned { head: 200u16, tail: 2u8 },\n    ];\n    let a0 = unsafe { builtin.mem.ptr_addr(arr[0usize]) };\n    let a0_head = unsafe { builtin.mem.ptr_addr(arr[0usize].head) };\n    let a0_tail = unsafe { builtin.mem.ptr_addr(arr[0usize].tail) };\n    let a1 = unsafe { builtin.mem.ptr_addr(arr[1usize]) };\n    if a0 % 32usize != 0usize or a1 % 32usize != 0usize {\n        return 13i32;\n    }\n    if a0_head - a0 != 0usize or a0_tail - a0 != 2usize or a1 - a0 != 32usize {\n        return 14i32;\n    }\n    if arr[0usize].head.* != 100u16 or arr[0usize].tail.* != 1u8 or arr[1usize].head.* != 200u16 or arr[1usize].tail.* != 2u8 {\n        return 15i32;\n    }\n\n    -- 5. Structural pattern-enum niche following an over-aligned field\n    let opt_none: ?WithNiche = null;\n    let opt_some: ?WithNiche = WithNiche { tag: 5u8, state: .busy, tail: 9u8 };\n    if check_niche(opt_none) != 1i32 {\n        return 16i32;\n    }\n    if check_niche(opt_some) != 2i32 {\n        return 17i32;\n    }\n\n    42i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::dr0016_static_rodata_constant_vs_writable_global_ir::emit_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nuse std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};\n\nstruct AtomicWrap {\n    cnt: AtomicU64,\n}\nderive std.sync.Sync for AtomicWrap;\n\nstruct UserAtomicCell {\n    raw: u64,\n}\nunsafe impl std.sync.Sync for UserAtomicCell {}\n\n^attrs.mem.volatile\nstruct MmioReg {\n    bits: u32,\n}\nunsafe impl std.sync.Sync for MmioReg {}\n\nstatic IMMUT_SCALAR: i32 = 42i32;\nstatic IMMUT_LUT: Array<u8, 4usize> = [1u8, 2u8, 3u8, 4u8];\nstatic var MUT_COUNTER: i32 = 5i32;\nstatic ATOMIC_CELL: AtomicU64 = static_atomic_u64(7u64);\nstatic ATOMIC_WRAP: AtomicWrap = AtomicWrap { cnt: static_atomic_u64(9u64) };\nstatic USER_CELL: UserAtomicCell = UserAtomicCell { raw: 2u64 };\nstatic VOL_REG: MmioReg = MmioReg { bits: 11u32 };\n\npub fn main() -> i32 {\n    let a = IMMUT_SCALAR;\n    let b = IMMUT_LUT[2usize].*.as(i32);\n    let c = unsafe {\n        MUT_COUNTER = MUT_COUNTER + 1i32;\n        MUT_COUNTER\n    };\n    let d = ATOMIC_CELL.fetch_add(1u64, AtomicOrdering.seq_cst).as(i32);\n    let e = ATOMIC_WRAP.cnt.fetch_add(1u64, AtomicOrdering.seq_cst).as(i32);\n    let u = unsafe {\n        builtin.atomics.atomic_store(USER_CELL.raw.ref, 4u64, 5u8);\n        builtin.atomics.atomic_load(USER_CELL.raw.ref, 5u8).as(i32)\n    };\n    let f = VOL_REG.bits.as(i32);\n    -- 42 + 3 + 6 + 7 + 9 + 4 + 11 = 82\n    a + b + c + d + e + u + f\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "IMMUT_SCALAR",
+          "IMMUT_LUT",
+          " constant ",
+          "MUT_COUNTER",
+          "ATOMIC_CELL",
+          "ATOMIC_WRAP",
+          "USER_CELL",
+          "VOL_REG",
+          " global "
+        ],
+        "ir_absent": []
+      },
+      "notes": "DR-0016: IMMUT_SCALAR/IMMUT_LUT emit as LLVM `constant` (.rodata); MUT_COUNTER/ATOMIC_CELL/ATOMIC_WRAP/USER_CELL/VOL_REG emit as writable LLVM `global`"
+    },
+    {
+      "id": "fcu_backend_codegen_soundness_e2e::dr0016_static_rodata_constant_vs_writable_global_ir::run",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};\n\nstruct AtomicWrap {\n    cnt: AtomicU64,\n}\nderive std.sync.Sync for AtomicWrap;\n\nstruct UserAtomicCell {\n    raw: u64,\n}\nunsafe impl std.sync.Sync for UserAtomicCell {}\n\n^attrs.mem.volatile\nstruct MmioReg {\n    bits: u32,\n}\nunsafe impl std.sync.Sync for MmioReg {}\n\nstatic IMMUT_SCALAR: i32 = 42i32;\nstatic IMMUT_LUT: Array<u8, 4usize> = [1u8, 2u8, 3u8, 4u8];\nstatic var MUT_COUNTER: i32 = 5i32;\nstatic ATOMIC_CELL: AtomicU64 = static_atomic_u64(7u64);\nstatic ATOMIC_WRAP: AtomicWrap = AtomicWrap { cnt: static_atomic_u64(9u64) };\nstatic USER_CELL: UserAtomicCell = UserAtomicCell { raw: 2u64 };\nstatic VOL_REG: MmioReg = MmioReg { bits: 11u32 };\n\npub fn main() -> i32 {\n    let a = IMMUT_SCALAR;\n    let b = IMMUT_LUT[2usize].*.as(i32);\n    let c = unsafe {\n        MUT_COUNTER = MUT_COUNTER + 1i32;\n        MUT_COUNTER\n    };\n    let d = ATOMIC_CELL.fetch_add(1u64, AtomicOrdering.seq_cst).as(i32);\n    let e = ATOMIC_WRAP.cnt.fetch_add(1u64, AtomicOrdering.seq_cst).as(i32);\n    let u = unsafe {\n        builtin.atomics.atomic_store(USER_CELL.raw.ref, 4u64, 5u8);\n        builtin.atomics.atomic_load(USER_CELL.raw.ref, 5u8).as(i32)\n    };\n    let f = VOL_REG.bits.as(i32);\n    -- 42 + 3 + 6 + 7 + 9 + 4 + 11 = 82\n    a + b + c + d + e + u + f\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 82,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

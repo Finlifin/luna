@@ -1,0 +1,440 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_variant_pattern_view_e2e.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "fcu_variant_pattern_view_e2e::variant_pattern_view_dod_ir_runtime_dependent_and_dag_e2e::llvm_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nenum NodeTag {\n    function,\n    eff_decl,\n    add,\n    lit,\n    nop,\n}\n\nimpl Clone for NodeTag {\n    fn clone(*self) -> NodeTag {\n        self.* match {\n            .function => NodeTag.function,\n            .eff_decl => NodeTag.eff_decl,\n            .add => NodeTag.add,\n            .lit => NodeTag.lit,\n            .nop => NodeTag.nop,\n        }\n    }\n}\nimpl Copy for NodeTag {}\n\nstruct IR {\n    tags: Array<NodeTag, 6>,\n    col_a: Array<u32, 6>,\n    col_b: Array<u32, 6>,\n    col_c: Array<u32, 6>,\n    void_ty: u32,\n    tag_calls: *u32,\n    payload_calls: *u32,\n    body_reads: *u32,\n}\n\nstruct NodeIndex where quote ir: lift *IR {\n    raw: usize,\n}\n\nimpl Clone for NodeIndex<ir> where quote ir: lift *IR {\n    fn clone(*self) -> NodeIndex<ir> { NodeIndex<ir> { raw: self.raw.* } }\n}\nimpl Copy for NodeIndex<ir> where quote ir: lift *IR {}\n\nstruct FunctionView where quote ir: lift *IR {\n    raw: usize,\n}\n\nimpl Clone for FunctionView<ir> where quote ir: lift *IR {\n    fn clone(*self) -> FunctionView<ir> { FunctionView<ir> { raw: self.raw.* } }\n}\nimpl Copy for FunctionView<ir> where quote ir: lift *IR {}\n\npure comptime fn fn_view_field_type(field: Symbol) -> Type {\n    field match {\n        .name => u32,\n        .return_type => u32,\n        .body => u32,\n        _ => NoReturn,\n    }\n}\n\nimpl StructPatternView for FunctionView<ir> where quote ir: lift *IR {\n    assoc FieldType: pure comptime fn(Symbol) -> Type = fn_view_field_type;\n\n    fn struct_pattern_view_get(*self, comptime field: Symbol) -> FieldType(field) {\n        let idx = self.raw.*;\n        inline if field is do {\n            .name => ir.col_a[idx].*,\n            .return_type => ir.col_b[idx].*,\n            _ => {\n                ir.body_reads.*.* = ir.body_reads.*.* + 1u32;\n                ir.col_c[idx].*\n            }\n        }\n    }\n}\n\nunsafe impl StableStructPatternView for FunctionView<ir> where quote ir: lift *IR {}\n\nstruct EffectView where quote ir: lift *IR {\n    raw: usize,\n}\n\nimpl Clone for EffectView<ir> where quote ir: lift *IR {\n    fn clone(*self) -> EffectView<ir> { EffectView<ir> { raw: self.raw.* } }\n}\nimpl Copy for EffectView<ir> where quote ir: lift *IR {}\n\npure comptime fn eff_view_field_type(field: Symbol) -> Type {\n    field match {\n        .name => u32,\n        .arity => u32,\n        _ => NoReturn,\n    }\n}\n\nimpl StructPatternView for EffectView<ir> where quote ir: lift *IR {\n    assoc FieldType: pure comptime fn(Symbol) -> Type = eff_view_field_type;\n\n    fn struct_pattern_view_get(*self, comptime field: Symbol) -> FieldType(field) {\n        let idx = self.raw.*;\n        inline if field is do {\n            .name => ir.col_a[idx].*,\n            _ => ir.col_b[idx].*,\n        }\n    }\n}\n\nunsafe impl StableStructPatternView for EffectView<ir> where quote ir: lift *IR {}\n\npure comptime fn node_view_type(tag: Symbol) -> Type where quote ir: lift *IR {\n    tag match {\n        .function => FunctionView<ir>,\n        .eff_decl => EffectView<ir>,\n        .add => Tuple<u32, u32>,\n        .lit => u32,\n        .nop => void,\n        _ => NoReturn,\n    }\n}\n\nimpl VariantPatternView for NodeIndex<ir> where quote ir: lift *IR {\n    assoc Tag: Type = NodeTag;\n    assoc View: pure comptime fn(Symbol) -> Type = node_view_type<ir>;\n\n    fn variant_pattern_view_tag(*self) -> NodeTag {\n        ir.tag_calls.*.* = ir.tag_calls.*.* + 1u32;\n        ir.tags[self.raw.*].*\n    }\n\n    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n        ir.payload_calls.*.* = ir.payload_calls.*.* + 1u32;\n        let idx = self.raw.*;\n        inline if tag is do {\n            .function => FunctionView<ir> { raw: idx },\n            .eff_decl => EffectView<ir> { raw: idx },\n            .add => (ir.col_a[idx].*, ir.col_b[idx].*),\n            .lit => ir.col_a[idx].*,\n            _ => (),\n        }\n    }\n}\n\nunsafe impl StableVariantPatternView for NodeIndex<ir> where quote ir: lift *IR {}\n\n-- Exhaustive closed-Tag match with NO `_` wildcard arm!\n-- Covers extended application (`.function { ... }`, `.eff_decl { ... }`),\n-- multi-arg application (`.add(lhs, rhs)`), single-arg application (`.lit(v)`),\n-- and bare unit tag (`.nop`).\nfn inspect_dod_node(node: NodeIndex<ir>) -> u32 where quote ir: lift *IR {\n    if node is do {\n        .function { name, return_type: 0u32, ... } => name + 100u32,\n        .function { name, return_type, ... } => name + return_type,\n        .eff_decl { name, ... } => name + 200u32,\n        .add(lhs, rhs) => lhs + rhs,\n        .lit(v) => v * 10u32,\n        .nop => 999u32,\n    }\n}\n\n-- Bare `.function` acts as payload-skipping wildcard for remaining `.function` values.\nfn inspect_bare_fallback(node: NodeIndex<ir>) -> u32 where quote ir: lift *IR {\n    if node is do {\n        .function { name, return_type: 0u32, ... } => name,\n        .function => 77u32,\n        .eff_decl => 88u32,\n        .add => 66u32,\n        .lit => 55u32,\n        .nop => 44u32,\n    }\n}\n\nfn main() -> i32 {\n    var tag_calls = 0u32;\n    var payload_calls = 0u32;\n    var body_reads = 0u32;\n    let ir = IR {\n        tags: [NodeTag.function, NodeTag.function, NodeTag.eff_decl, NodeTag.add, NodeTag.lit, NodeTag.nop],\n        col_a: [7u32, 12u32, 9u32, 20u32, 6u32, 0u32],\n        col_b: [0u32, 30u32, 3u32, 22u32, 0u32, 0u32],\n        col_c: [555u32, 666u32, 0u32, 0u32, 0u32, 0u32],\n        void_ty: 0u32,\n        tag_calls: tag_calls.ref,\n        payload_calls: payload_calls.ref,\n        body_reads: body_reads.ref,\n    };\n    let n0 = NodeIndex<ir.ref> { raw: 0usize };\n    let n1 = NodeIndex<ir.ref> { raw: 1usize };\n    let n2 = NodeIndex<ir.ref> { raw: 2usize };\n    let n3 = NodeIndex<ir.ref> { raw: 3usize };\n    let n4 = NodeIndex<ir.ref> { raw: 4usize };\n    let n5 = NodeIndex<ir.ref> { raw: 5usize };\n\n    if inspect_dod_node<ir.ref>(n0) != 107u32 { return 1i32; }\n    -- Arm 1 fails on return_type (30 != 0) and falls through to Arm 2:\n    -- tag & payload must each be evaluated only ONCE, and omitted `.body` NEVER read!\n    tag_calls = 0u32;\n    payload_calls = 0u32;\n    body_reads = 0u32;\n    if inspect_dod_node<ir.ref>(n1) != 42u32 { return 2i32; }\n    if tag_calls != 1u32 { return 20i32; }\n    if payload_calls != 1u32 { return 21i32; }\n    if body_reads != 0u32 { return 22i32; }\n\n    if inspect_dod_node<ir.ref>(n2) != 209u32 { return 3i32; }\n    if inspect_dod_node<ir.ref>(n3) != 42u32 { return 4i32; }\n    if inspect_dod_node<ir.ref>(n4) != 60u32 { return 5i32; }\n\n    -- Unit `.nop` must read tag once and skip payload completely!\n    tag_calls = 0u32;\n    payload_calls = 0u32;\n    if inspect_dod_node<ir.ref>(n5) != 999u32 { return 6i32; }\n    if tag_calls != 1u32 { return 23i32; }\n    if payload_calls != 0u32 { return 24i32; }\n\n    if inspect_bare_fallback<ir.ref>(n0) != 7u32 { return 7i32; }\n    if inspect_bare_fallback<ir.ref>(n1) != 77u32 { return 8i32; }\n    if inspect_bare_fallback<ir.ref>(n2) != 88u32 { return 9i32; }\n    if inspect_bare_fallback<ir.ref>(n3) != 66u32 { return 10i32; }\n    if inspect_bare_fallback<ir.ref>(n4) != 55u32 { return 11i32; }\n    if inspect_bare_fallback<ir.ref>(n5) != 44u32 { return 12i32; }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "switch ",
+          "dag_arm"
+        ],
+        "ir_absent": [
+          "arm_test"
+        ]
+      },
+      "notes": "Decision DAG switch + dag_arm at -O0 without arm_test fallback in inspect_dod_node."
+    },
+    {
+      "id": "fcu_variant_pattern_view_e2e::variant_pattern_view_dod_ir_runtime_dependent_and_dag_e2e::native",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nenum NodeTag {\n    function,\n    eff_decl,\n    add,\n    lit,\n    nop,\n}\n\nimpl Clone for NodeTag {\n    fn clone(*self) -> NodeTag {\n        self.* match {\n            .function => NodeTag.function,\n            .eff_decl => NodeTag.eff_decl,\n            .add => NodeTag.add,\n            .lit => NodeTag.lit,\n            .nop => NodeTag.nop,\n        }\n    }\n}\nimpl Copy for NodeTag {}\n\nstruct IR {\n    tags: Array<NodeTag, 6>,\n    col_a: Array<u32, 6>,\n    col_b: Array<u32, 6>,\n    col_c: Array<u32, 6>,\n    void_ty: u32,\n    tag_calls: *u32,\n    payload_calls: *u32,\n    body_reads: *u32,\n}\n\nstruct NodeIndex where quote ir: lift *IR {\n    raw: usize,\n}\n\nimpl Clone for NodeIndex<ir> where quote ir: lift *IR {\n    fn clone(*self) -> NodeIndex<ir> { NodeIndex<ir> { raw: self.raw.* } }\n}\nimpl Copy for NodeIndex<ir> where quote ir: lift *IR {}\n\nstruct FunctionView where quote ir: lift *IR {\n    raw: usize,\n}\n\nimpl Clone for FunctionView<ir> where quote ir: lift *IR {\n    fn clone(*self) -> FunctionView<ir> { FunctionView<ir> { raw: self.raw.* } }\n}\nimpl Copy for FunctionView<ir> where quote ir: lift *IR {}\n\npure comptime fn fn_view_field_type(field: Symbol) -> Type {\n    field match {\n        .name => u32,\n        .return_type => u32,\n        .body => u32,\n        _ => NoReturn,\n    }\n}\n\nimpl StructPatternView for FunctionView<ir> where quote ir: lift *IR {\n    assoc FieldType: pure comptime fn(Symbol) -> Type = fn_view_field_type;\n\n    fn struct_pattern_view_get(*self, comptime field: Symbol) -> FieldType(field) {\n        let idx = self.raw.*;\n        inline if field is do {\n            .name => ir.col_a[idx].*,\n            .return_type => ir.col_b[idx].*,\n            _ => {\n                ir.body_reads.*.* = ir.body_reads.*.* + 1u32;\n                ir.col_c[idx].*\n            }\n        }\n    }\n}\n\nunsafe impl StableStructPatternView for FunctionView<ir> where quote ir: lift *IR {}\n\nstruct EffectView where quote ir: lift *IR {\n    raw: usize,\n}\n\nimpl Clone for EffectView<ir> where quote ir: lift *IR {\n    fn clone(*self) -> EffectView<ir> { EffectView<ir> { raw: self.raw.* } }\n}\nimpl Copy for EffectView<ir> where quote ir: lift *IR {}\n\npure comptime fn eff_view_field_type(field: Symbol) -> Type {\n    field match {\n        .name => u32,\n        .arity => u32,\n        _ => NoReturn,\n    }\n}\n\nimpl StructPatternView for EffectView<ir> where quote ir: lift *IR {\n    assoc FieldType: pure comptime fn(Symbol) -> Type = eff_view_field_type;\n\n    fn struct_pattern_view_get(*self, comptime field: Symbol) -> FieldType(field) {\n        let idx = self.raw.*;\n        inline if field is do {\n            .name => ir.col_a[idx].*,\n            _ => ir.col_b[idx].*,\n        }\n    }\n}\n\nunsafe impl StableStructPatternView for EffectView<ir> where quote ir: lift *IR {}\n\npure comptime fn node_view_type(tag: Symbol) -> Type where quote ir: lift *IR {\n    tag match {\n        .function => FunctionView<ir>,\n        .eff_decl => EffectView<ir>,\n        .add => Tuple<u32, u32>,\n        .lit => u32,\n        .nop => void,\n        _ => NoReturn,\n    }\n}\n\nimpl VariantPatternView for NodeIndex<ir> where quote ir: lift *IR {\n    assoc Tag: Type = NodeTag;\n    assoc View: pure comptime fn(Symbol) -> Type = node_view_type<ir>;\n\n    fn variant_pattern_view_tag(*self) -> NodeTag {\n        ir.tag_calls.*.* = ir.tag_calls.*.* + 1u32;\n        ir.tags[self.raw.*].*\n    }\n\n    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n        ir.payload_calls.*.* = ir.payload_calls.*.* + 1u32;\n        let idx = self.raw.*;\n        inline if tag is do {\n            .function => FunctionView<ir> { raw: idx },\n            .eff_decl => EffectView<ir> { raw: idx },\n            .add => (ir.col_a[idx].*, ir.col_b[idx].*),\n            .lit => ir.col_a[idx].*,\n            _ => (),\n        }\n    }\n}\n\nunsafe impl StableVariantPatternView for NodeIndex<ir> where quote ir: lift *IR {}\n\n-- Exhaustive closed-Tag match with NO `_` wildcard arm!\n-- Covers extended application (`.function { ... }`, `.eff_decl { ... }`),\n-- multi-arg application (`.add(lhs, rhs)`), single-arg application (`.lit(v)`),\n-- and bare unit tag (`.nop`).\nfn inspect_dod_node(node: NodeIndex<ir>) -> u32 where quote ir: lift *IR {\n    if node is do {\n        .function { name, return_type: 0u32, ... } => name + 100u32,\n        .function { name, return_type, ... } => name + return_type,\n        .eff_decl { name, ... } => name + 200u32,\n        .add(lhs, rhs) => lhs + rhs,\n        .lit(v) => v * 10u32,\n        .nop => 999u32,\n    }\n}\n\n-- Bare `.function` acts as payload-skipping wildcard for remaining `.function` values.\nfn inspect_bare_fallback(node: NodeIndex<ir>) -> u32 where quote ir: lift *IR {\n    if node is do {\n        .function { name, return_type: 0u32, ... } => name,\n        .function => 77u32,\n        .eff_decl => 88u32,\n        .add => 66u32,\n        .lit => 55u32,\n        .nop => 44u32,\n    }\n}\n\nfn main() -> i32 {\n    var tag_calls = 0u32;\n    var payload_calls = 0u32;\n    var body_reads = 0u32;\n    let ir = IR {\n        tags: [NodeTag.function, NodeTag.function, NodeTag.eff_decl, NodeTag.add, NodeTag.lit, NodeTag.nop],\n        col_a: [7u32, 12u32, 9u32, 20u32, 6u32, 0u32],\n        col_b: [0u32, 30u32, 3u32, 22u32, 0u32, 0u32],\n        col_c: [555u32, 666u32, 0u32, 0u32, 0u32, 0u32],\n        void_ty: 0u32,\n        tag_calls: tag_calls.ref,\n        payload_calls: payload_calls.ref,\n        body_reads: body_reads.ref,\n    };\n    let n0 = NodeIndex<ir.ref> { raw: 0usize };\n    let n1 = NodeIndex<ir.ref> { raw: 1usize };\n    let n2 = NodeIndex<ir.ref> { raw: 2usize };\n    let n3 = NodeIndex<ir.ref> { raw: 3usize };\n    let n4 = NodeIndex<ir.ref> { raw: 4usize };\n    let n5 = NodeIndex<ir.ref> { raw: 5usize };\n\n    if inspect_dod_node<ir.ref>(n0) != 107u32 { return 1i32; }\n    -- Arm 1 fails on return_type (30 != 0) and falls through to Arm 2:\n    -- tag & payload must each be evaluated only ONCE, and omitted `.body` NEVER read!\n    tag_calls = 0u32;\n    payload_calls = 0u32;\n    body_reads = 0u32;\n    if inspect_dod_node<ir.ref>(n1) != 42u32 { return 2i32; }\n    if tag_calls != 1u32 { return 20i32; }\n    if payload_calls != 1u32 { return 21i32; }\n    if body_reads != 0u32 { return 22i32; }\n\n    if inspect_dod_node<ir.ref>(n2) != 209u32 { return 3i32; }\n    if inspect_dod_node<ir.ref>(n3) != 42u32 { return 4i32; }\n    if inspect_dod_node<ir.ref>(n4) != 60u32 { return 5i32; }\n\n    -- Unit `.nop` must read tag once and skip payload completely!\n    tag_calls = 0u32;\n    payload_calls = 0u32;\n    if inspect_dod_node<ir.ref>(n5) != 999u32 { return 6i32; }\n    if tag_calls != 1u32 { return 23i32; }\n    if payload_calls != 0u32 { return 24i32; }\n\n    if inspect_bare_fallback<ir.ref>(n0) != 7u32 { return 7i32; }\n    if inspect_bare_fallback<ir.ref>(n1) != 77u32 { return 8i32; }\n    if inspect_bare_fallback<ir.ref>(n2) != 88u32 { return 9i32; }\n    if inspect_bare_fallback<ir.ref>(n3) != 66u32 { return 10i32; }\n    if inspect_bare_fallback<ir.ref>(n4) != 55u32 { return 11i32; }\n    if inspect_bare_fallback<ir.ref>(n5) != 44u32 { return 12i32; }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_variant_pattern_view_e2e::variant_pattern_view_symbol_tag_comptime_and_impure_e2e::llvm_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nstruct HeaderData {\n    id: i32,\n    flag: bool,\n}\n\nimpl Clone for HeaderData {\n    fn clone(*self) -> HeaderData { HeaderData { id: self.id.*, flag: self.flag.* } }\n}\nimpl Copy for HeaderData {}\n\nstruct DynEvent {\n    kind: Symbol,\n    a: i32,\n    b: i32,\n}\n\nimpl Clone for DynEvent {\n    fn clone(*self) -> DynEvent { DynEvent { kind: self.kind.*, a: self.a.*, b: self.b.* } }\n}\nimpl Copy for DynEvent {}\n\npure comptime fn dyn_event_view(tag: Symbol) -> Type {\n    tag match {\n        .header => HeaderData,\n        .pair => Tuple<i32, i32>,\n        .num => i32,\n        .ping => void,\n        _ => NoReturn,\n    }\n}\n\nimpl VariantPatternView for DynEvent {\n    assoc Tag: Type = Symbol;\n    assoc View: pure comptime fn(Symbol) -> Type = dyn_event_view;\n\n    fn variant_pattern_view_tag(*self) -> Symbol {\n        self.kind.*\n    }\n\n    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n        inline if tag is do {\n            .header => HeaderData { id: self.a.*, flag: self.b.* != 0i32 },\n            .pair => (self.a.*, self.b.*),\n            .num => self.a.*,\n            _ => (),\n        }\n    }\n}\n\nunsafe impl StableVariantPatternView for DynEvent {}\n\ncomptime impl VariantPatternView for DynEvent {\n    assoc TagComptime: Type = Symbol;\n    assoc ViewComptime: pure comptime fn(Symbol) -> Type = dyn_event_view;\n\n    comptime fn variant_pattern_view_tag_comptime(self) -> Symbol {\n        self.kind\n    }\n\n    comptime fn variant_pattern_view_payload_comptime(self, tag: Symbol) -> ViewComptime(tag) {\n        tag match {\n            .header => HeaderData { id: self.a, flag: self.b != 0i32 },\n            .pair => (self.a, self.b),\n            .num => self.a,\n            _ => (),\n        }\n    }\n}\n\nfn dispatch_dyn_event(ev: DynEvent) -> i32 {\n    if ev is do {\n        .header { id, flag: true } => id + 10i32,\n        .header { id, ... } => id,\n        .pair(x, y) => x * y,\n        .num(n) => n + 1i32,\n        .ping => 42i32,\n        _ => -1i32,\n    }\n}\n\ncomptime fn eval_comptime_event(ev: DynEvent) -> i32 {\n    if ev is do {\n        .header { id, flag: true } => id + 100i32,\n        .pair(x, y) => x + y,\n        .num(n) => n * 2i32,\n        .ping => 7i32,\n        _ => -99i32,\n    }\n}\n\n-- Impure (non-Stable, non-P3) VariantPatternView verifying sequential fallback + `_`.\nenum SmallTag { one, two }\nimpl Clone for SmallTag {\n    fn clone(*self) -> SmallTag {\n        self.* match {\n            .one => SmallTag.one,\n            .two => SmallTag.two,\n        }\n    }\n}\nimpl Copy for SmallTag {}\n\nstruct CountingTagged {\n    tag: SmallTag,\n    val: i32,\n    reads: *i32,\n}\n\npure comptime fn counting_view(tag: Symbol) -> Type {\n    tag match {\n        .one => i32,\n        .two => Tuple<i32, i32>,\n        _ => NoReturn,\n    }\n}\n\nimpl VariantPatternView for CountingTagged {\n    assoc Tag: Type = SmallTag;\n    assoc View: pure comptime fn(Symbol) -> Type = counting_view;\n\n    fn variant_pattern_view_tag(*self) -> SmallTag {\n        let cur = self.reads.*.*;\n        self.reads.*.* = cur + 1i32;\n        self.tag.*\n    }\n\n    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n        inline if tag is do {\n            .one => self.val.*,\n            _ => (self.val.*, self.val.* + 1i32),\n        }\n    }\n}\n\nfn dispatch_impure(c: CountingTagged) -> i32 {\n    if c is do {\n        .one(10i32) => 1i32,\n        .one(x) => x,\n        .two(a, b) => a + b,\n        _ => -1i32,\n    }\n}\n\nfn main() -> i32 {\n    let e1 = DynEvent { kind: .header, a: 5i32, b: 1i32 };\n    let e2 = DynEvent { kind: .header, a: 5i32, b: 0i32 };\n    let e3 = DynEvent { kind: .pair, a: 6i32, b: 7i32 };\n    let e4 = DynEvent { kind: .num, a: 9i32, b: 0i32 };\n    let e5 = DynEvent { kind: .ping, a: 0i32, b: 0i32 };\n    let e6 = DynEvent { kind: .other, a: 0i32, b: 0i32 };\n\n    if dispatch_dyn_event(e1) != 15i32 { return 1i32; }\n    if dispatch_dyn_event(e2) != 5i32 { return 2i32; }\n    if dispatch_dyn_event(e3) != 42i32 { return 3i32; }\n    if dispatch_dyn_event(e4) != 10i32 { return 4i32; }\n    if dispatch_dyn_event(e5) != 42i32 { return 5i32; }\n    if dispatch_dyn_event(e6) != -1i32 { return 6i32; }\n\n    let ct1 = comptime { eval_comptime_event(DynEvent { kind: .header, a: 5i32, b: 1i32 }) };\n    let ct2 = comptime { eval_comptime_event(DynEvent { kind: .pair, a: 11i32, b: 22i32 }) };\n    let ct3 = comptime { eval_comptime_event(DynEvent { kind: .num, a: 8i32, b: 0i32 }) };\n    let ct4 = comptime { eval_comptime_event(DynEvent { kind: .ping, a: 0i32, b: 0i32 }) };\n    if ct1 != 105i32 { return 7i32; }\n    if ct2 != 33i32 { return 8i32; }\n    if ct3 != 16i32 { return 9i32; }\n    if ct4 != 7i32 { return 10i32; }\n\n    var reads = 0i32;\n    let c = CountingTagged { tag: SmallTag.two, val: 20i32, reads: reads.ref };\n    if dispatch_impure(c) != 41i32 { return 11i32; }\n    -- Impure view must re-observe per arm (3 arms tried before `.two` matches).\n    if reads != 3i32 { return 12i32; }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "switch ",
+          "dag_arm"
+        ],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_variant_pattern_view_e2e::variant_pattern_view_symbol_tag_comptime_and_impure_e2e::native",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct HeaderData {\n    id: i32,\n    flag: bool,\n}\n\nimpl Clone for HeaderData {\n    fn clone(*self) -> HeaderData { HeaderData { id: self.id.*, flag: self.flag.* } }\n}\nimpl Copy for HeaderData {}\n\nstruct DynEvent {\n    kind: Symbol,\n    a: i32,\n    b: i32,\n}\n\nimpl Clone for DynEvent {\n    fn clone(*self) -> DynEvent { DynEvent { kind: self.kind.*, a: self.a.*, b: self.b.* } }\n}\nimpl Copy for DynEvent {}\n\npure comptime fn dyn_event_view(tag: Symbol) -> Type {\n    tag match {\n        .header => HeaderData,\n        .pair => Tuple<i32, i32>,\n        .num => i32,\n        .ping => void,\n        _ => NoReturn,\n    }\n}\n\nimpl VariantPatternView for DynEvent {\n    assoc Tag: Type = Symbol;\n    assoc View: pure comptime fn(Symbol) -> Type = dyn_event_view;\n\n    fn variant_pattern_view_tag(*self) -> Symbol {\n        self.kind.*\n    }\n\n    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n        inline if tag is do {\n            .header => HeaderData { id: self.a.*, flag: self.b.* != 0i32 },\n            .pair => (self.a.*, self.b.*),\n            .num => self.a.*,\n            _ => (),\n        }\n    }\n}\n\nunsafe impl StableVariantPatternView for DynEvent {}\n\ncomptime impl VariantPatternView for DynEvent {\n    assoc TagComptime: Type = Symbol;\n    assoc ViewComptime: pure comptime fn(Symbol) -> Type = dyn_event_view;\n\n    comptime fn variant_pattern_view_tag_comptime(self) -> Symbol {\n        self.kind\n    }\n\n    comptime fn variant_pattern_view_payload_comptime(self, tag: Symbol) -> ViewComptime(tag) {\n        tag match {\n            .header => HeaderData { id: self.a, flag: self.b != 0i32 },\n            .pair => (self.a, self.b),\n            .num => self.a,\n            _ => (),\n        }\n    }\n}\n\nfn dispatch_dyn_event(ev: DynEvent) -> i32 {\n    if ev is do {\n        .header { id, flag: true } => id + 10i32,\n        .header { id, ... } => id,\n        .pair(x, y) => x * y,\n        .num(n) => n + 1i32,\n        .ping => 42i32,\n        _ => -1i32,\n    }\n}\n\ncomptime fn eval_comptime_event(ev: DynEvent) -> i32 {\n    if ev is do {\n        .header { id, flag: true } => id + 100i32,\n        .pair(x, y) => x + y,\n        .num(n) => n * 2i32,\n        .ping => 7i32,\n        _ => -99i32,\n    }\n}\n\n-- Impure (non-Stable, non-P3) VariantPatternView verifying sequential fallback + `_`.\nenum SmallTag { one, two }\nimpl Clone for SmallTag {\n    fn clone(*self) -> SmallTag {\n        self.* match {\n            .one => SmallTag.one,\n            .two => SmallTag.two,\n        }\n    }\n}\nimpl Copy for SmallTag {}\n\nstruct CountingTagged {\n    tag: SmallTag,\n    val: i32,\n    reads: *i32,\n}\n\npure comptime fn counting_view(tag: Symbol) -> Type {\n    tag match {\n        .one => i32,\n        .two => Tuple<i32, i32>,\n        _ => NoReturn,\n    }\n}\n\nimpl VariantPatternView for CountingTagged {\n    assoc Tag: Type = SmallTag;\n    assoc View: pure comptime fn(Symbol) -> Type = counting_view;\n\n    fn variant_pattern_view_tag(*self) -> SmallTag {\n        let cur = self.reads.*.*;\n        self.reads.*.* = cur + 1i32;\n        self.tag.*\n    }\n\n    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n        inline if tag is do {\n            .one => self.val.*,\n            _ => (self.val.*, self.val.* + 1i32),\n        }\n    }\n}\n\nfn dispatch_impure(c: CountingTagged) -> i32 {\n    if c is do {\n        .one(10i32) => 1i32,\n        .one(x) => x,\n        .two(a, b) => a + b,\n        _ => -1i32,\n    }\n}\n\nfn main() -> i32 {\n    let e1 = DynEvent { kind: .header, a: 5i32, b: 1i32 };\n    let e2 = DynEvent { kind: .header, a: 5i32, b: 0i32 };\n    let e3 = DynEvent { kind: .pair, a: 6i32, b: 7i32 };\n    let e4 = DynEvent { kind: .num, a: 9i32, b: 0i32 };\n    let e5 = DynEvent { kind: .ping, a: 0i32, b: 0i32 };\n    let e6 = DynEvent { kind: .other, a: 0i32, b: 0i32 };\n\n    if dispatch_dyn_event(e1) != 15i32 { return 1i32; }\n    if dispatch_dyn_event(e2) != 5i32 { return 2i32; }\n    if dispatch_dyn_event(e3) != 42i32 { return 3i32; }\n    if dispatch_dyn_event(e4) != 10i32 { return 4i32; }\n    if dispatch_dyn_event(e5) != 42i32 { return 5i32; }\n    if dispatch_dyn_event(e6) != -1i32 { return 6i32; }\n\n    let ct1 = comptime { eval_comptime_event(DynEvent { kind: .header, a: 5i32, b: 1i32 }) };\n    let ct2 = comptime { eval_comptime_event(DynEvent { kind: .pair, a: 11i32, b: 22i32 }) };\n    let ct3 = comptime { eval_comptime_event(DynEvent { kind: .num, a: 8i32, b: 0i32 }) };\n    let ct4 = comptime { eval_comptime_event(DynEvent { kind: .ping, a: 0i32, b: 0i32 }) };\n    if ct1 != 105i32 { return 7i32; }\n    if ct2 != 33i32 { return 8i32; }\n    if ct3 != 16i32 { return 9i32; }\n    if ct4 != 7i32 { return 10i32; }\n\n    var reads = 0i32;\n    let c = CountingTagged { tag: SmallTag.two, val: 20i32, reads: reads.ref };\n    if dispatch_impure(c) != 41i32 { return 11i32; }\n    -- Impure view must re-observe per arm (3 arms tried before `.two` matches).\n    if reads != 3i32 { return 12i32; }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_variant_pattern_view_e2e::variant_pattern_view_compile_time_rejections::missing_variant",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum NodeTag {\n    function,\n    eff_decl,\n    add,\n    nop,\n}\nimpl Clone for NodeTag {\n    fn clone(*self) -> NodeTag {\n        self.* match {\n            .function => NodeTag.function,\n            .eff_decl => NodeTag.eff_decl,\n            .add => NodeTag.add,\n            .nop => NodeTag.nop,\n        }\n    }\n}\nimpl Copy for NodeTag {}\n\nstruct FnData { name: i32, ret: i32 }\nimpl Clone for FnData {\n    fn clone(*self) -> FnData { FnData { name: self.name.*, ret: self.ret.* } }\n}\nimpl Copy for FnData {}\n\nstruct Node { tag: NodeTag, a: i32, b: i32 }\nimpl Clone for Node {\n    fn clone(*self) -> Node { Node { tag: self.tag.*, a: self.a.*, b: self.b.* } }\n}\nimpl Copy for Node {}\n\npure comptime fn node_view(tag: Symbol) -> Type {\n    tag match {\n        .function => FnData,\n        .eff_decl => FnData,\n        .add => Tuple<i32, i32>,\n        .nop => void,\n        _ => NoReturn,\n    }\n}\n\nimpl VariantPatternView for Node {\n    assoc Tag: Type = NodeTag;\n    assoc View: pure comptime fn(Symbol) -> Type = node_view;\n\n    fn variant_pattern_view_tag(*self) -> NodeTag { self.tag.* }\n    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n        inline if tag is do {\n            .function => FnData { name: self.a.*, ret: self.b.* },\n            .eff_decl => FnData { name: self.a.*, ret: self.b.* },\n            .add => (self.a.*, self.b.*),\n            _ => (),\n        }\n    }\n}\nunsafe impl StableVariantPatternView for Node {}\n\nfn f(n: Node) -> i32 { if n is do { .function { name, ... } => name, .eff_decl { name, ... } => name, .add(x, y) => x + y } }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "nop"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_variant_pattern_view_e2e::variant_pattern_view_compile_time_rejections::unknown_tag",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum NodeTag {\n    function,\n    eff_decl,\n    add,\n    nop,\n}\nimpl Clone for NodeTag {\n    fn clone(*self) -> NodeTag {\n        self.* match {\n            .function => NodeTag.function,\n            .eff_decl => NodeTag.eff_decl,\n            .add => NodeTag.add,\n            .nop => NodeTag.nop,\n        }\n    }\n}\nimpl Copy for NodeTag {}\n\nstruct FnData { name: i32, ret: i32 }\nimpl Clone for FnData {\n    fn clone(*self) -> FnData { FnData { name: self.name.*, ret: self.ret.* } }\n}\nimpl Copy for FnData {}\n\nstruct Node { tag: NodeTag, a: i32, b: i32 }\nimpl Clone for Node {\n    fn clone(*self) -> Node { Node { tag: self.tag.*, a: self.a.*, b: self.b.* } }\n}\nimpl Copy for Node {}\n\npure comptime fn node_view(tag: Symbol) -> Type {\n    tag match {\n        .function => FnData,\n        .eff_decl => FnData,\n        .add => Tuple<i32, i32>,\n        .nop => void,\n        _ => NoReturn,\n    }\n}\n\nimpl VariantPatternView for Node {\n    assoc Tag: Type = NodeTag;\n    assoc View: pure comptime fn(Symbol) -> Type = node_view;\n\n    fn variant_pattern_view_tag(*self) -> NodeTag { self.tag.* }\n    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n        inline if tag is do {\n            .function => FnData { name: self.a.*, ret: self.b.* },\n            .eff_decl => FnData { name: self.a.*, ret: self.b.* },\n            .add => (self.a.*, self.b.*),\n            _ => (),\n        }\n    }\n}\nunsafe impl StableVariantPatternView for Node {}\n\nfn f(n: Node) -> i32 { if n is do { .typo { name, ... } => name, _ => 0i32 } }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "has no variant `typo`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_variant_pattern_view_e2e::variant_pattern_view_compile_time_rejections::non_sym_ext_app",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum NodeTag {\n    function,\n    eff_decl,\n    add,\n    nop,\n}\nimpl Clone for NodeTag {\n    fn clone(*self) -> NodeTag {\n        self.* match {\n            .function => NodeTag.function,\n            .eff_decl => NodeTag.eff_decl,\n            .add => NodeTag.add,\n            .nop => NodeTag.nop,\n        }\n    }\n}\nimpl Copy for NodeTag {}\n\nstruct FnData { name: i32, ret: i32 }\nimpl Clone for FnData {\n    fn clone(*self) -> FnData { FnData { name: self.name.*, ret: self.ret.* } }\n}\nimpl Copy for FnData {}\n\nstruct Node { tag: NodeTag, a: i32, b: i32 }\nimpl Clone for Node {\n    fn clone(*self) -> Node { Node { tag: self.tag.*, a: self.a.*, b: self.b.* } }\n}\nimpl Copy for Node {}\n\npure comptime fn node_view(tag: Symbol) -> Type {\n    tag match {\n        .function => FnData,\n        .eff_decl => FnData,\n        .add => Tuple<i32, i32>,\n        .nop => void,\n        _ => NoReturn,\n    }\n}\n\nimpl VariantPatternView for Node {\n    assoc Tag: Type = NodeTag;\n    assoc View: pure comptime fn(Symbol) -> Type = node_view;\n\n    fn variant_pattern_view_tag(*self) -> NodeTag { self.tag.* }\n    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n        inline if tag is do {\n            .function => FnData { name: self.a.*, ret: self.b.* },\n            .eff_decl => FnData { name: self.a.*, ret: self.b.* },\n            .add => (self.a.*, self.b.*),\n            _ => (),\n        }\n    }\n}\nunsafe impl StableVariantPatternView for Node {}\n\nfn f(n: Node) -> i32 { if n is do { FnData { name, ... } => name, _ => 0i32 } }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "requires a `.symbol` head"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_variant_pattern_view_e2e::variant_pattern_view_compile_time_rejections::non_sym_app",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum NodeTag {\n    function,\n    eff_decl,\n    add,\n    nop,\n}\nimpl Clone for NodeTag {\n    fn clone(*self) -> NodeTag {\n        self.* match {\n            .function => NodeTag.function,\n            .eff_decl => NodeTag.eff_decl,\n            .add => NodeTag.add,\n            .nop => NodeTag.nop,\n        }\n    }\n}\nimpl Copy for NodeTag {}\n\nstruct FnData { name: i32, ret: i32 }\nimpl Clone for FnData {\n    fn clone(*self) -> FnData { FnData { name: self.name.*, ret: self.ret.* } }\n}\nimpl Copy for FnData {}\n\nstruct Node { tag: NodeTag, a: i32, b: i32 }\nimpl Clone for Node {\n    fn clone(*self) -> Node { Node { tag: self.tag.*, a: self.a.*, b: self.b.* } }\n}\nimpl Copy for Node {}\n\npure comptime fn node_view(tag: Symbol) -> Type {\n    tag match {\n        .function => FnData,\n        .eff_decl => FnData,\n        .add => Tuple<i32, i32>,\n        .nop => void,\n        _ => NoReturn,\n    }\n}\n\nimpl VariantPatternView for Node {\n    assoc Tag: Type = NodeTag;\n    assoc View: pure comptime fn(Symbol) -> Type = node_view;\n\n    fn variant_pattern_view_tag(*self) -> NodeTag { self.tag.* }\n    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n        inline if tag is do {\n            .function => FnData { name: self.a.*, ret: self.b.* },\n            .eff_decl => FnData { name: self.a.*, ret: self.b.* },\n            .add => (self.a.*, self.b.*),\n            _ => (),\n        }\n    }\n}\nunsafe impl StableVariantPatternView for Node {}\n\nfn f(n: Node) -> i32 { if n is do { FnData(x, y) => x + y, _ => 0i32 } }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "requires a `.symbol` head"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_variant_pattern_view_e2e::variant_pattern_view_compile_time_rejections::no_impl",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Plain { x: i32 }\nfn f(p: Plain) -> i32 {\n    if p is do {\n        .foo { x } => x,\n        _ => 0i32,\n    }\n}\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "does not implement `VariantPatternView`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_variant_pattern_view_e2e::variant_pattern_view_compile_time_rejections::arity_mismatch",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum NodeTag {\n    function,\n    eff_decl,\n    add,\n    nop,\n}\nimpl Clone for NodeTag {\n    fn clone(*self) -> NodeTag {\n        self.* match {\n            .function => NodeTag.function,\n            .eff_decl => NodeTag.eff_decl,\n            .add => NodeTag.add,\n            .nop => NodeTag.nop,\n        }\n    }\n}\nimpl Copy for NodeTag {}\n\nstruct FnData { name: i32, ret: i32 }\nimpl Clone for FnData {\n    fn clone(*self) -> FnData { FnData { name: self.name.*, ret: self.ret.* } }\n}\nimpl Copy for FnData {}\n\nstruct Node { tag: NodeTag, a: i32, b: i32 }\nimpl Clone for Node {\n    fn clone(*self) -> Node { Node { tag: self.tag.*, a: self.a.*, b: self.b.* } }\n}\nimpl Copy for Node {}\n\npure comptime fn node_view(tag: Symbol) -> Type {\n    tag match {\n        .function => FnData,\n        .eff_decl => FnData,\n        .add => Tuple<i32, i32>,\n        .nop => void,\n        _ => NoReturn,\n    }\n}\n\nimpl VariantPatternView for Node {\n    assoc Tag: Type = NodeTag;\n    assoc View: pure comptime fn(Symbol) -> Type = node_view;\n\n    fn variant_pattern_view_tag(*self) -> NodeTag { self.tag.* }\n    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n        inline if tag is do {\n            .function => FnData { name: self.a.*, ret: self.b.* },\n            .eff_decl => FnData { name: self.a.*, ret: self.b.* },\n            .add => (self.a.*, self.b.*),\n            _ => (),\n        }\n    }\n}\nunsafe impl StableVariantPatternView for Node {}\n\nfn f(n: Node) -> i32 { if n is do { .add(x) => x, _ => 0i32 } }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "expects 2 field(s), found 1"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_variant_pattern_view_e2e::variant_pattern_view_compile_time_rejections::unit_tuple",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum NodeTag {\n    function,\n    eff_decl,\n    add,\n    nop,\n}\nimpl Clone for NodeTag {\n    fn clone(*self) -> NodeTag {\n        self.* match {\n            .function => NodeTag.function,\n            .eff_decl => NodeTag.eff_decl,\n            .add => NodeTag.add,\n            .nop => NodeTag.nop,\n        }\n    }\n}\nimpl Copy for NodeTag {}\n\nstruct FnData { name: i32, ret: i32 }\nimpl Clone for FnData {\n    fn clone(*self) -> FnData { FnData { name: self.name.*, ret: self.ret.* } }\n}\nimpl Copy for FnData {}\n\nstruct Node { tag: NodeTag, a: i32, b: i32 }\nimpl Clone for Node {\n    fn clone(*self) -> Node { Node { tag: self.tag.*, a: self.a.*, b: self.b.* } }\n}\nimpl Copy for Node {}\n\npure comptime fn node_view(tag: Symbol) -> Type {\n    tag match {\n        .function => FnData,\n        .eff_decl => FnData,\n        .add => Tuple<i32, i32>,\n        .nop => void,\n        _ => NoReturn,\n    }\n}\n\nimpl VariantPatternView for Node {\n    assoc Tag: Type = NodeTag;\n    assoc View: pure comptime fn(Symbol) -> Type = node_view;\n\n    fn variant_pattern_view_tag(*self) -> NodeTag { self.tag.* }\n    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n        inline if tag is do {\n            .function => FnData { name: self.a.*, ret: self.b.* },\n            .eff_decl => FnData { name: self.a.*, ret: self.b.* },\n            .add => (self.a.*, self.b.*),\n            _ => (),\n        }\n    }\n}\nunsafe impl StableVariantPatternView for Node {}\n\nfn f(n: Node) -> i32 { if n is do { .nop(x) => x, _ => 0i32 } }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "unit variant `.nop` cannot be matched with a tuple payload pattern"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_variant_pattern_view_e2e::variant_pattern_view_compile_time_rejections::unit_struct",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum NodeTag {\n    function,\n    eff_decl,\n    add,\n    nop,\n}\nimpl Clone for NodeTag {\n    fn clone(*self) -> NodeTag {\n        self.* match {\n            .function => NodeTag.function,\n            .eff_decl => NodeTag.eff_decl,\n            .add => NodeTag.add,\n            .nop => NodeTag.nop,\n        }\n    }\n}\nimpl Copy for NodeTag {}\n\nstruct FnData { name: i32, ret: i32 }\nimpl Clone for FnData {\n    fn clone(*self) -> FnData { FnData { name: self.name.*, ret: self.ret.* } }\n}\nimpl Copy for FnData {}\n\nstruct Node { tag: NodeTag, a: i32, b: i32 }\nimpl Clone for Node {\n    fn clone(*self) -> Node { Node { tag: self.tag.*, a: self.a.*, b: self.b.* } }\n}\nimpl Copy for Node {}\n\npure comptime fn node_view(tag: Symbol) -> Type {\n    tag match {\n        .function => FnData,\n        .eff_decl => FnData,\n        .add => Tuple<i32, i32>,\n        .nop => void,\n        _ => NoReturn,\n    }\n}\n\nimpl VariantPatternView for Node {\n    assoc Tag: Type = NodeTag;\n    assoc View: pure comptime fn(Symbol) -> Type = node_view;\n\n    fn variant_pattern_view_tag(*self) -> NodeTag { self.tag.* }\n    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n        inline if tag is do {\n            .function => FnData { name: self.a.*, ret: self.b.* },\n            .eff_decl => FnData { name: self.a.*, ret: self.b.* },\n            .add => (self.a.*, self.b.*),\n            _ => (),\n        }\n    }\n}\nunsafe impl StableVariantPatternView for Node {}\n\nfn f(n: Node) -> i32 { if n is do { .nop { x } => x, _ => 0i32 } }\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "unit variant `.nop` has no fields"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_variant_pattern_view_e2e::variant_pattern_view_compile_time_rejections::open_missing_wild",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct OpenBox { tag: Symbol, v: i32 }\nimpl Clone for OpenBox {\n    fn clone(*self) -> OpenBox { OpenBox { tag: self.tag.*, v: self.v.* } }\n}\nimpl Copy for OpenBox {}\npure comptime fn open_view(t: Symbol) -> Type {\n    t match {\n        .a => i32,\n        _ => NoReturn,\n    }\n}\nimpl VariantPatternView for OpenBox {\n    assoc Tag: Type = Symbol;\n    assoc View: pure comptime fn(Symbol) -> Type = open_view;\n    fn variant_pattern_view_tag(*self) -> Symbol { self.tag.* }\n    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) { self.v.* }\n}\nunsafe impl StableVariantPatternView for OpenBox {}\nfn f(b: OpenBox) -> i32 {\n    if b is do {\n        .a(x) => x,\n    }\n}\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "non-exhaustive"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_variant_pattern_view_e2e::issue_0381_variant_pattern_view_cross_module_enum_insertion_invalidates_cgu_cache::before_insert",
+      "mode": "build_run",
+      "files": {
+        "package.fl": "pub const PACKAGE = { namespace: \"case\", name: \"incremental\", version: \"0.1.0\", entry: \"src/main.fl\" }",
+        "src/main.fl": "use tokens.Token;\n\npub fn main() -> i32 {\n    let item = Token { value: 42i32 }\n    item match {\n        .value(v) => v,\n        _ => 7i32,\n    }\n}\n",
+        "src/tokens.fl": "pub enum TokenTag {\n    empty,\n    value,\n    other,\n}\n\npub struct Token {\n    pub value: i32,\n}\n\npub pure comptime fn Payload(tag: Symbol) -> Type {\n    if tag == .value { i32 } else { void }\n}\n\nimpl VariantPatternView for Token {\n    assoc Tag: Type = TokenTag;\n    assoc View: pure comptime fn(Symbol) -> Type = Payload;\n\n    fn variant_pattern_view_tag(*self) -> TokenTag {\n        if self.value.* > 0i32 { .value } else { .empty }\n    }\n\n    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n        inline if tag == .value { self.value.* } else { () }\n    }\n}\n\nunsafe impl StableVariantPatternView for Token {}\n"
+      },
+      "c_sources": {},
+      "entry": ".",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue 0381 initial build before enum variant insertion."
+    },
+    {
+      "id": "fcu_variant_pattern_view_e2e::issue_0381_variant_pattern_view_cross_module_enum_insertion_invalidates_cgu_cache::after_insert",
+      "mode": "build_run",
+      "files": {
+        "package.fl": "pub const PACKAGE = { namespace: \"case\", name: \"incremental\", version: \"0.1.0\", entry: \"src/main.fl\" }",
+        "src/main.fl": "use tokens.Token;\n\npub fn main() -> i32 {\n    let item = Token { value: 42i32 }\n    item match {\n        .value(v) => v,\n        _ => 7i32,\n    }\n}\n",
+        "src/tokens.fl": "pub enum TokenTag {\n    empty,\n    marker,\n    value,\n    other,\n}\n\npub struct Token {\n    pub value: i32,\n}\n\npub pure comptime fn Payload(tag: Symbol) -> Type {\n    if tag == .value { i32 } else { void }\n}\n\nimpl VariantPatternView for Token {\n    assoc Tag: Type = TokenTag;\n    assoc View: pure comptime fn(Symbol) -> Type = Payload;\n\n    fn variant_pattern_view_tag(*self) -> TokenTag {\n        if self.value.* > 0i32 { .value } else { .empty }\n    }\n\n    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n        inline if tag == .value { self.value.* } else { () }\n    }\n}\n\nunsafe impl StableVariantPatternView for Token {}\n"
+      },
+      "c_sources": {},
+      "entry": ".",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue 0381 rebuild after inserting `marker` enum variant before `value` (must invalidate CGU cache and still exit 42)."
+    }
+  ]
+}

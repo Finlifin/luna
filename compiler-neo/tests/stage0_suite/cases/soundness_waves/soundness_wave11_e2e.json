@@ -1,0 +1,35 @@
+{
+  "source_rs": "compiler/luna/tests/soundness_wave11_e2e.rs",
+  "group": "soundness_waves",
+  "cases": [
+    {
+      "id": "soundness_wave11_e2e::wave11_0159_returned_multi_allocator_tuples_o0_and_o2",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.mem.{AllocErr, Allocator, Box, Layout, RawBlock, DefaultAllocator};\n\nstruct TrackAlloc { dealloc_sum: i32, tag: i32 }\nunsafe impl Allocator for TrackAlloc {\n    fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.allocate(layout)\n    }\n    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.allocate_zeroed(layout)\n    }\n    unsafe fn deallocate(*self, block: RawBlock) {\n        self.dealloc_sum.* = self.dealloc_sum.* + self.tag.*;\n        DefaultAllocator.default.deallocate(block);\n    }\n    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.reallocate(block, new_layout)\n    }\n}\n\nfn make_pair() -> Tuple<Box<i32, .A = TrackAlloc, .allocator = a1>, Box<i32, .A = TrackAlloc, .allocator = a2>>\nwhere\n    quote a1: lift *TrackAlloc,\n    quote a2: lift *TrackAlloc,\n{\n    let b1 = Box<i32, .A = TrackAlloc, .allocator = a1>.new(10) match {\n        b! => b,\n        error _ => builtin.control.runtime_abort(),\n    };\n    let b2 = Box<i32, .A = TrackAlloc, .allocator = a2>.new(32) match {\n        b! => b,\n        error _ => builtin.control.runtime_abort(),\n    };\n    (b1, b2)\n}\n\nfn try_make_pair() -> !AllocErr Tuple<Box<i32, .A = TrackAlloc, .allocator = a1>, Box<i32, .A = TrackAlloc, .allocator = a2>>\nwhere\n    quote a1: lift *TrackAlloc,\n    quote a2: lift *TrackAlloc,\n{\n    let b1 = Box<i32, .A = TrackAlloc, .allocator = a1>.new(10)!;\n    let b2 = Box<i32, .A = TrackAlloc, .allocator = a2>.new(32)!;\n    (b1, b2)\n}\n\nfn maybe_make_pair() -> ?Tuple<Box<i32, .A = TrackAlloc, .allocator = a1>, Box<i32, .A = TrackAlloc, .allocator = a2>>\nwhere\n    quote a1: lift *TrackAlloc,\n    quote a2: lift *TrackAlloc,\n{\n    make_pair<a1, a2>()\n}\n\npub fn main() -> i32 {\n    var a1 = TrackAlloc { dealloc_sum: 0, tag: 10 };\n    var a2 = TrackAlloc { dealloc_sum: 0, tag: 32 };\n\n    -- 1. Repro A (b6g): Direct returned Tuple dropped without destructuring.\n    if true {\n        let pair = make_pair<a1.ref, a2.ref>();\n        let _ = pair;\n    }\n    if a1.dealloc_sum != 10 or a2.dealloc_sum != 32 { return 1; }\n\n    -- 2. Repro B (b6d): `!AllocErr Tuple` matched out and destructured.\n    if true {\n        let pair = try_make_pair<a1.ref, a2.ref>() match {\n            p! => p,\n            error _ => return 2,\n        };\n        let (x1, x2) = pair;\n        if x1.as_ptr().* + x2.as_ptr().* != 42 { return 3; }\n    }\n    if a1.dealloc_sum != 20 or a2.dealloc_sum != 64 { return 4; }\n\n    -- 3. `!AllocErr Tuple` dropped directly without matching out.\n    if true {\n        let _ = try_make_pair<a1.ref, a2.ref>();\n    }\n    if a1.dealloc_sum != 30 or a2.dealloc_sum != 96 { return 5; }\n\n    -- 4. `?Tuple` dropped directly without matching out.\n    if true {\n        let opt_pair = maybe_make_pair<a1.ref, a2.ref>();\n        let _ = opt_pair;\n    }\n    if a1.dealloc_sum != 40 or a2.dealloc_sum != 128 { return 6; }\n\n    -- 5. Partial wildcard match on returned multi-allocator Tuple (`(_, x2)` drops elem 0 into `a1`).\n    if true {\n        let v = make_pair<a1.ref, a2.ref>() match {\n            (_, x2) => x2.as_ptr().*,\n        };\n        if v != 32 { return 7; }\n    }\n    if a1.dealloc_sum != 50 or a2.dealloc_sum != 160 { return 8; }\n\n    42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0159: returned multi-allocator Tuple/?Tuple/!AllocErr Tuple drop glue."
+    }
+  ]
+}

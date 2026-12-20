@@ -1,0 +1,38 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_synth_isolation_e2e.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "fcu_synth_isolation_e2e::two_modules_with_identical_dynamic_link_do_not_collide",
+      "mode": "build_run",
+      "files": {
+        "package.fl": "pub const PACKAGE = {\n    namespace: \"test.synth\",\n    name: \"dual_dynlink\",\n    version: \"0.1.0\",\n    entry: \"src/main.fl\",\n    bin: \"src/main.fl\",\n    implicit_prelude: false,\n    dependencies: {\n        std: {\n            namespace: \"lang.flurry\",\n        },\n    },\n}\n",
+        "src/mod_a.fl": "use std.ffi.c.DynamicLink;\n\nconst LibA: Type = DynamicLink {\n    strlen: fn(usize) -> usize,\n} match {\n    t! => t,\n    error _ => builtin.compiler.compile_error(\"invalid dynamic library descriptor\"),\n};\n\npub fn probe_a() -> i32 {\n    let lib = LibA.instantiate(\"libc.so.6\")! {\n        _ => return 1i32,\n    };\n    let _ = lib;\n    10i32\n}\n",
+        "src/mod_b.fl": "use std.ffi.c.DynamicLink;\n\nconst LibB: Type = DynamicLink {\n    strlen: fn(usize) -> usize,\n} match {\n    t! => t,\n    error _ => builtin.compiler.compile_error(\"invalid dynamic library descriptor\"),\n};\n\npub fn probe_b() -> i32 {\n    let lib = LibB.instantiate(\"libc.so.6\")! {\n        _ => return 2i32,\n    };\n    let _ = lib;\n    32i32\n}\n",
+        "src/main.fl": "mod mod_a;\nmod mod_b;\n\npub fn main() -> i32 {\n    let sum = mod_a.probe_a() + mod_b.probe_b();\n    if sum == 42i32 {\n        0i32\n    } else {\n        sum\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": ".",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Synthesized nominal & impl method isolation across identical DynamicLink modules."
+    }
+  ]
+}

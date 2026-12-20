@@ -1,0 +1,2389 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_gap_wave1_coherence_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_01_blanket_inherent_and_closure_impls_rejected::blanket_inherent_impl",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nimpl T\nwhere T\n{\n    fn bad(self) {}\n}\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "orphan|inherent|unconstrained"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "============================================================================= 1. SND-02-01 / DIV-02-02: Coherence, Orphan Rules, Blanket Inherent, Closure ============================================================================= [any-of: orphan, inherent, unconstrained]"
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_01_blanket_inherent_and_closure_impls_rejected::inherent_typealias_builtin",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntypealias LocalAlias = u32;\nimpl LocalAlias {\n    fn bad(self) -> u32 { self }\n}\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "orphan|inherent|builtin|foreign"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "============================================================================= 1. SND-02-01 / DIV-02-02: Coherence, Orphan Rules, Blanket Inherent, Closure ============================================================================= [any-of: orphan, inherent, builtin, foreign]"
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_01_blanket_inherent_and_closure_impls_rejected::inherent_newtype_local",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nnewtype LocalWord = u32;\nimpl LocalWord {\n    pub fn raw(self) -> u32 { self.as(u32) }\n}\npub fn main() -> i32 {\n    let w = 7u32.as(LocalWord);\n    if w.raw() == 7u32 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "============================================================================= 1. SND-02-01 / DIV-02-02: Coherence, Orphan Rules, Blanket Inherent, Closure ============================================================================="
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_01_blanket_inherent_and_closure_impls_rejected::closure_subject_trait_impl",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Tag {\n    fn tag(*self) -> i32;\n}\nimpl Tag for %{ x: i32 } fn() -> i32 {\n    fn tag(*self) -> i32 { 1i32 }\n}\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "closure"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "============================================================================= 1. SND-02-01 / DIV-02-02: Coherence, Orphan Rules, Blanket Inherent, Closure ============================================================================="
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_01_blanket_inherent_and_closure_impls_rejected::closure_subject_inherent_impl",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nimpl %{ x: i32 } fn() -> i32 {\n    fn bad(*self) -> i32 { 1i32 }\n}\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "closure"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "============================================================================= 1. SND-02-01 / DIV-02-02: Coherence, Orphan Rules, Blanket Inherent, Closure ============================================================================="
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_01_blanket_inherent_and_closure_impls_rejected::closure_subject_named_impl",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Tag {\n    fn tag(*self) -> i32;\n}\nimpl:bad_clos Tag for %{ x: i32 } fn() -> i32 {\n    fn tag(*self) -> i32 { 1i32 }\n}\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "closure"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "============================================================================= 1. SND-02-01 / DIV-02-02: Coherence, Orphan Rules, Blanket Inherent, Closure ============================================================================="
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_01_ordered_local_identity_and_overlap_coherence::ordered_local_first_ok",
+      "mode": "check_ok",
+      "files": {
+        "base/package.fl": "pub const PACKAGE = {\n    namespace: \"test.coherence\",\n    name: \"base\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    implicit_prelude: false,\n    dependencies: {\n        std: {\n            namespace: \"lang.flurry\",\n        },\n    },\n}\n",
+        "base/src/lib.fl": "\npub trait Label {\n    fn label(*self) -> i32;\n}\n\npub trait PairTrait\nwhere R: Type\n{\n    fn tag(*self) -> i32;\n}\n\npub struct Pair\nwhere A, B\n{\n    pub first: A,\n    pub second: B,\n}\n",
+        "app/package.fl": "pub const PACKAGE = {\n    namespace: \"test.coherence\",\n    name: \"app\",\n    version: \"0.1.0\",\n    entry: \"src/main.fl\",\n    implicit_prelude: false,\n    dependencies: {\n        std: {\n            namespace: \"lang.flurry\",\n        },\n        base: {\n            namespace: \"test.coherence\",\n            version: \"^0.1.0\",\n            path: \"../base\",\n        },\n    },\n}\n",
+        "app/src/main.fl": "\nuse base.{Label, Pair};\n\nstruct LocalA {}\n\nimpl Label for Pair<LocalA, T>\nwhere T\n{\n    fn label(*self) -> i32 { 10i32 }\n}\n\npub fn main() -> i32 {\n    let p = Pair<LocalA, i32> { first: LocalA {}, second: 1i32 };\n    if p.label() == 10i32 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "app",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_01_ordered_local_identity_and_overlap_coherence::ordered_open_before_local_reject",
+      "mode": "check_reject",
+      "files": {
+        "base/package.fl": "pub const PACKAGE = {\n    namespace: \"test.coherence\",\n    name: \"base\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    implicit_prelude: false,\n    dependencies: {\n        std: {\n            namespace: \"lang.flurry\",\n        },\n    },\n}\n",
+        "base/src/lib.fl": "\npub trait Label {\n    fn label(*self) -> i32;\n}\n\npub trait PairTrait\nwhere R: Type\n{\n    fn tag(*self) -> i32;\n}\n\npub struct Pair\nwhere A, B\n{\n    pub first: A,\n    pub second: B,\n}\n",
+        "app/package.fl": "pub const PACKAGE = {\n    namespace: \"test.coherence\",\n    name: \"app\",\n    version: \"0.1.0\",\n    entry: \"src/main.fl\",\n    implicit_prelude: false,\n    dependencies: {\n        std: {\n            namespace: \"lang.flurry\",\n        },\n        base: {\n            namespace: \"test.coherence\",\n            version: \"^0.1.0\",\n            path: \"../base\",\n        },\n    },\n}\n",
+        "app/src/main.fl": "\nuse base.{Label, Pair};\n\nstruct LocalB {}\n\nimpl Label for Pair<U, LocalB>\nwhere U\n{\n    fn label(*self) -> i32 { 20i32 }\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "app",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "orphan|uncovered type parameter|precedes local"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "[any-of: orphan, uncovered type parameter, precedes local]"
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_01_ordered_local_identity_and_overlap_coherence::ordered_trait_arg_local_ok",
+      "mode": "check_ok",
+      "files": {
+        "base/package.fl": "pub const PACKAGE = {\n    namespace: \"test.coherence\",\n    name: \"base\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    implicit_prelude: false,\n    dependencies: {\n        std: {\n            namespace: \"lang.flurry\",\n        },\n    },\n}\n",
+        "base/src/lib.fl": "\npub trait Label {\n    fn label(*self) -> i32;\n}\n\npub trait PairTrait\nwhere R: Type\n{\n    fn tag(*self) -> i32;\n}\n\npub struct Pair\nwhere A, B\n{\n    pub first: A,\n    pub second: B,\n}\n",
+        "app/package.fl": "pub const PACKAGE = {\n    namespace: \"test.coherence\",\n    name: \"app\",\n    version: \"0.1.0\",\n    entry: \"src/main.fl\",\n    implicit_prelude: false,\n    dependencies: {\n        std: {\n            namespace: \"lang.flurry\",\n        },\n        base: {\n            namespace: \"test.coherence\",\n            version: \"^0.1.0\",\n            path: \"../base\",\n        },\n    },\n}\n",
+        "app/src/main.fl": "\nuse base.PairTrait;\n\nstruct LocalArg {}\n\nimpl PairTrait<LocalArg> for u32 {\n    fn tag(*self) -> i32 { 42i32 }\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "app",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_01_ordered_local_identity_and_overlap_coherence::ordered_open_subj_before_local_trait_arg_reject",
+      "mode": "check_reject",
+      "files": {
+        "base/package.fl": "pub const PACKAGE = {\n    namespace: \"test.coherence\",\n    name: \"base\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    implicit_prelude: false,\n    dependencies: {\n        std: {\n            namespace: \"lang.flurry\",\n        },\n    },\n}\n",
+        "base/src/lib.fl": "\npub trait Label {\n    fn label(*self) -> i32;\n}\n\npub trait PairTrait\nwhere R: Type\n{\n    fn tag(*self) -> i32;\n}\n\npub struct Pair\nwhere A, B\n{\n    pub first: A,\n    pub second: B,\n}\n",
+        "app/package.fl": "pub const PACKAGE = {\n    namespace: \"test.coherence\",\n    name: \"app\",\n    version: \"0.1.0\",\n    entry: \"src/main.fl\",\n    implicit_prelude: false,\n    dependencies: {\n        std: {\n            namespace: \"lang.flurry\",\n        },\n        base: {\n            namespace: \"test.coherence\",\n            version: \"^0.1.0\",\n            path: \"../base\",\n        },\n    },\n}\n",
+        "app/src/main.fl": "\nuse base.PairTrait;\n\nstruct LocalArg {}\n\nimpl PairTrait<LocalArg> for U\nwhere U\n{\n    fn tag(*self) -> i32 { 42i32 }\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "app",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "orphan|uncovered type parameter|precedes local"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "[any-of: orphan, uncovered type parameter, precedes local]"
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_01_ordered_local_identity_and_overlap_coherence::overlap_equal_precision_pairs",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Merge {\n    fn code(*self) -> i32;\n}\nstruct BoxPair where A, B { a: A, b: B }\n\nimpl Merge for BoxPair<T, T>\nwhere T\n{\n    fn code(*self) -> i32 { 1i32 }\n}\n\nimpl Merge for BoxPair<A, B>\nwhere A, B\n{\n    fn code(*self) -> i32 { 2i32 }\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "coherence_overlap|overlapping"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "[any-of: coherence_overlap, overlapping]"
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_01_ordered_local_identity_and_overlap_coherence::ordered_specialization_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\ntrait Score {\n    fn score(*self) -> i32;\n}\nstruct Wrap where T { val: T }\n\nimpl Score for Wrap<T>\nwhere T\n{\n    fn score(*self) -> i32 { 1i32 }\n}\n\nimpl Score for Wrap<i32> {\n    fn score(*self) -> i32 { 42i32 }\n}\n\npub fn main() -> i32 {\n    let a = Wrap<i32> { val: 0i32 };\n    let b = Wrap<bool> { val: true };\n    if a.score() == 42i32 and b.score() == 1i32 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_01_dyn_trait_object_safety_dispatch_validation::dyn_non_receiver_self",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Same {\n    fn eq_self(*self, other: *Self) -> bool;\n}\nstruct Item { v: i32 }\nimpl Same for Item {\n    fn eq_self(*self, other: *Self) -> bool { self.v.* == other.v.* }\n}\npub fn main() -> i32 {\n    let a = Item { v: 1i32 };\n    let b = Item { v: 1i32 };\n    let da: *dyn Same = a.ref.dyn(Same);\n    let db: *dyn Same = b.ref.dyn(Same);\n    if da.eq_self(db) { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2268"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "[any-of: E2268, non-receiver parameter references `Self`]"
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_01_dyn_trait_object_safety_dispatch_validation::dyn_generic_method",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Gen {\n    fn map(*self, x: T) -> i32 where T;\n}\nstruct S {}\nimpl Gen for S {\n    fn map(*self, _x: T) -> i32 where T { 1i32 }\n}\npub fn main() -> i32 {\n    let s = S {};\n    let d: *dyn Gen = s.ref.dyn(Gen);\n    d.map(42i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2268"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "[any-of: E2268, cannot be dynamically dispatched]"
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_03_generic_as_cast_soundness::generic_cast_t_to_char",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn bad(x: T) -> char\nwhere T\n{\n    x.as(char)\n}\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "============================================================================= 2. SND-02-03: Generic `.as(...)` Cast Soundness ============================================================================= [any-of: E2269, invalid conversion]"
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_03_generic_as_cast_soundness::generic_cast_t_to_struct",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct MyStruct { v: i32 }\nfn bad(x: T) -> MyStruct\nwhere T\n{\n    x.as(MyStruct)\n}\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "============================================================================= 2. SND-02-03: Generic `.as(...)` Cast Soundness ============================================================================= [any-of: E2269, invalid conversion]"
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_03_generic_as_cast_soundness::generic_cast_i32_to_t",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn bad(x: i32) -> T\nwhere T\n{\n    x.as(T)\n}\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "============================================================================= 2. SND-02-03: Generic `.as(...)` Cast Soundness ============================================================================= [any-of: E2269, invalid conversion]"
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_03_generic_as_cast_soundness::generic_cast_t_to_u32",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn bad(x: T) -> u32\nwhere T\n{\n    x.as(u32)\n}\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "============================================================================= 2. SND-02-03: Generic `.as(...)` Cast Soundness ============================================================================= [any-of: E2269, invalid conversion]"
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_03_generic_as_cast_soundness::generic_cast_mixed_or_pattern_rejected",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct MyStruct { v: i32 }\nfn bad(v: T) -> u32\nwhere T: Type\n{\n    inline if T is do {\n        'u8 or 'MyStruct => v.as(u32),\n        _ => 0u32,\n    }\n}\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "============================================================================= 2. SND-02-03: Generic `.as(...)` Cast Soundness ============================================================================= [any-of: E2269, invalid conversion]"
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_03_generic_as_cast_soundness::generic_cast_valid_cases",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nnewtype Boxed<T> = T;\n\nfn refl(x: T) -> T\nwhere T\n{\n    x.as(T)\n}\n\nfn unwrap_box(b: Boxed<T>) -> T\nwhere T\n{\n    b.as(T)\n}\n\nfn wrap_box(x: T) -> Boxed<T>\nwhere T\n{\n    x.as(Boxed<T>)\n}\n\nfn widen_small_uint(v: T) -> u32\nwhere T: Type\n{\n    inline if T is do {\n        'u8 or 'u16 => v.as(u32),\n        _ => 0u32,\n    }\n}\n\nfn zero_for(comptime T: Type) -> T {\n    inline when {\n        T == i32 => 0i32,\n        else => 0u8.as(T),\n    }\n}\n\npub fn main() -> i32 {\n    let a = refl(10i32);\n    let b = unwrap_box(wrap_box(22i32));\n    let w = widen_small_uint(10u8).as(i32);\n    let z = zero_for(i32);\n    if a + b + w + z == 42i32 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "============================================================================= 2. SND-02-03: Generic `.as(...)` Cast Soundness ============================================================================="
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_04_any_type_leak_points_rejected::var_any_pointer_forgery",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    var x: Any = 0x1000usize;\n    let p: *i32 = x;\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "============================================================================= 3. SND-02-04: `TermId::ANY_TYPE` Leak Point Sealing ============================================================================="
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_04_any_type_leak_points_rejected::dyn_non_trait_type",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn bad(x: dyn u32) -> i32 {\n    x\n}\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "expected a trait after `dyn`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "============================================================================= 3. SND-02-04: `TermId::ANY_TYPE` Leak Point Sealing ============================================================================="
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::snd_02_04_any_type_leak_points_rejected::index_non_indexable_primitive",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    let x: i32 = 42i32;\n    let _y = x[0usize];\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "cannot index into value of type"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "============================================================================= 3. SND-02-04: `TermId::ANY_TYPE` Leak Point Sealing ============================================================================="
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::gap_02_22_runtime_holes_and_local_hole_trait_bound_discharge::runtime_holes_fn_and_closure_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Storage {\n    value: i32,\n}\n\ntrait Reading {\n    fn read(*self) -> i32;\n}\n\nstruct Handle\nwhere quote store: lift *Storage\n{\n    bias: i32,\n}\n\nimpl Reading for Handle<store>\nwhere quote store: lift *Storage\n{\n    fn read(*self) -> i32 {\n        store.value.* + self.bias.*\n    }\n}\n\nfn read_via_fn(h: *Handle<store>) -> i32\nwhere quote store: lift *Storage\n{\n    h.read()\n}\n\npub fn main() -> i32 {\n    let s = Storage { value: 30i32 };\n    let h = Handle<s.ref> { bias: 12i32 };\n    let f_val = read_via_fn(h.ref);\n    let get = || -> i32 { h.read() };\n    if f_val == 42i32 and get() == 42i32 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "============================================================================= 4. GAP-02-22 / #18: Runtime Holes in Fn/Closure/Dyn & Local-Hole Trait Bounds ============================================================================="
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::gap_02_22_runtime_holes_and_local_hole_trait_bound_discharge::runtime_holes_contextual_dyn_ok",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Storage {\n    value: i32,\n}\n\ntrait Reading {\n    fn read(*self) -> i32;\n}\n\nstruct Handle\nwhere quote store: lift *Storage\n{\n    bias: i32,\n}\n\nimpl Reading for Handle<store>\nwhere quote store: lift *Storage\n{\n    fn read(*self) -> i32 {\n        store.value.* + self.bias.*\n    }\n}\n\nfn relay_reading(r: %c *dyn Reading) -> %c *dyn Reading\nwhere c: Type.vars.Closure\n{\n    r\n}\n\nfn read_contextual(r: %c *dyn Reading) -> i32\nwhere c: Type.vars.Closure\n{\n    r.read()\n}\n\npub fn main() -> i32 {\n    let s = Storage { value: 30i32 };\n    let h = Handle<s.ref> { bias: 12i32 };\n    read_contextual(relay_reading(h.ref.dyn(Reading)))\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "============================================================================= 4. GAP-02-22 / #18: Runtime Holes in Fn/Closure/Dyn & Local-Hole Trait Bounds ============================================================================="
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::gap_02_22_runtime_holes_and_local_hole_trait_bound_discharge::runtime_hole_distinct_identity_reject",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Storage {\n    value: i32,\n}\n\nstruct Handle\nwhere quote store: lift *Storage\n{\n    bias: i32,\n}\n\nfn take_handle(h: Handle<s>) -> i32\nwhere quote s: lift *Storage\n{\n    h.bias\n}\n\npub fn main() -> i32 {\n    let s1 = Storage { value: 1i32 };\n    let s2 = Storage { value: 2i32 };\n    let h1: Handle<s1.ref> = Handle<s1.ref> { bias: 1i32 };\n    let h2: Handle<s2.ref> = h1;\n    take_handle(h2)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202|mismatch|identity"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "============================================================================= 4. GAP-02-22 / #18: Runtime Holes in Fn/Closure/Dyn & Local-Hole Trait Bounds ============================================================================= [any-of: E2202, mismatch, identity]"
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::gap_02_22_runtime_holes_and_local_hole_trait_bound_discharge::local_runtime_hole_unsatisfied_trait_bound_rejected",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait MarkerSend {}\ntrait MarkerSync {}\n\nstruct NonSyncAlloc {\n    cap: usize,\n}\n\nstruct SyncAlloc {\n    cap: usize,\n}\n\nimpl MarkerSync for SyncAlloc {}\n\nstruct AllocBox\nwhere T, A: Type, quote alloc: lift *A\n{\n    val: T,\n}\n\nimpl MarkerSend for i32 {}\n\nimpl MarkerSend for AllocBox<T, A, alloc>\nwhere\n    T :- MarkerSend,\n    A: Type,\n    requires A :- MarkerSync,\n    quote alloc: lift *A,\n{}\n\nfn require_send(x: X) -> i32\nwhere X :- MarkerSend\n{\n    let _ = x;\n    0i32\n}\n\npub fn main() -> i32 {\n    let local_alloc = NonSyncAlloc { cap: 64usize };\n    let b = AllocBox<i32, NonSyncAlloc, local_alloc.ref> { val: 7i32 };\n    require_send(b)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2237"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "============================================================================= 4. GAP-02-22 / #18: Runtime Holes in Fn/Closure/Dyn & Local-Hole Trait Bounds ============================================================================= [any-of: E2237, trait bound not satisfied]"
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::gap_02_22_runtime_holes_and_local_hole_trait_bound_discharge::local_runtime_hole_satisfied_trait_bound_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\ntrait MarkerSend {}\ntrait MarkerSync {}\n\nstruct SyncAlloc {\n    cap: usize,\n}\n\nimpl MarkerSync for SyncAlloc {}\n\nstruct AllocBox\nwhere T, A: Type, quote alloc: lift *A\n{\n    val: T,\n}\n\nimpl MarkerSend for i32 {}\n\nimpl MarkerSend for AllocBox<T, A, alloc>\nwhere\n    T :- MarkerSend,\n    A: Type,\n    requires A :- MarkerSync,\n    quote alloc: lift *A,\n{}\n\nfn require_send(x: X) -> i32\nwhere X :- MarkerSend\n{\n    let _ = x;\n    0i32\n}\n\npub fn main() -> i32 {\n    let local_alloc = SyncAlloc { cap: 64usize };\n    let b = AllocBox<i32, SyncAlloc, local_alloc.ref> { val: 7i32 };\n    require_send(b)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "============================================================================= 4. GAP-02-22 / #18: Runtime Holes in Fn/Closure/Dyn & Local-Hole Trait Bounds ============================================================================="
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0346_qualified_calls_require_receiver_evidence::nominal",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Record { n: i32, }\ntrait Read { fn read(self) -> i32 { 42i32 } }\ntrait Number { fn number() -> i32 { 42i32 } }\ntrait Label where T: Type { fn label(self) -> i32 { 1i32 } }\nimpl Label<i32> for Record {}\n pub fn bad(x: Record) -> i32 { x.as(Read).read() }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2237"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0346_qualified_calls_require_receiver_evidence::different_args",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Record { n: i32, }\ntrait Read { fn read(self) -> i32 { 42i32 } }\ntrait Number { fn number() -> i32 { 42i32 } }\ntrait Label where T: Type { fn label(self) -> i32 { 1i32 } }\nimpl Label<i32> for Record {}\n pub fn bad(x: Record) -> i32 { x.as(Label<bool>).label() }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2237"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0346_qualified_calls_require_receiver_evidence::primitive",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Record { n: i32, }\ntrait Read { fn read(self) -> i32 { 42i32 } }\ntrait Number { fn number() -> i32 { 42i32 } }\ntrait Label where T: Type { fn label(self) -> i32 { 1i32 } }\nimpl Label<i32> for Record {}\n pub fn bad(x: Record) -> i32 { 1i32.as(Read).read() }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2237"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0346_qualified_calls_require_receiver_evidence::tuple",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Record { n: i32, }\ntrait Read { fn read(self) -> i32 { 42i32 } }\ntrait Number { fn number() -> i32 { 42i32 } }\ntrait Label where T: Type { fn label(self) -> i32 { 1i32 } }\nimpl Label<i32> for Record {}\n pub fn bad(x: Record) -> i32 { (1i32, true).as(Read).read() }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2237"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0346_qualified_calls_require_receiver_evidence::associated",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Record { n: i32, }\ntrait Read { fn read(self) -> i32 { 42i32 } }\ntrait Number { fn number() -> i32 { 42i32 } }\ntrait Label where T: Type { fn label(self) -> i32 { 1i32 } }\nimpl Label<i32> for Record {}\n pub fn bad(x: Record) -> i32 { Record.as(Number).number() }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2237"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0346_qualified_calls_require_receiver_evidence::primitive_associated",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Record { n: i32, }\ntrait Read { fn read(self) -> i32 { 42i32 } }\ntrait Number { fn number() -> i32 { 42i32 } }\ntrait Label where T: Type { fn label(self) -> i32 { 1i32 } }\nimpl Label<i32> for Record {}\n pub fn bad(x: Record) -> i32 { i32.as(Number).number() }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2237"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0346_qualified_calls_accept_defaults_and_lexical_bounds",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Record { n: i32, }\ntrait Read { fn read(self) -> i32 { 20i32 } }\ntrait Number { fn number() -> i32 { 22i32 } }\nimpl Read for Record {}\nimpl Number for Record {}\nfn total(x: T) -> i32\nwhere T, requires T :- Read, requires T :- Number\n{\n    x.as(Read).read() + T.as(Number).number()\n}\npub fn main() -> i32 {\n    let x = Record { n: 1i32 };\n    if total(x) == 42i32 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0354_trait_methods_require_the_promised_purity_tier::insufficient_purity",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Query {\n    ^attrs.purity.p1\n    fn read(*self) -> i32;\n}\nstruct Reader {}\nimpl Query for Reader {\n    \n    fn read(*self) -> i32 { 7 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0354_trait_methods_require_the_promised_purity_tier::insufficient_purity_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Query {\n    ^attrs.purity.p2\n    fn read(*self) -> i32;\n}\nstruct Reader {}\nimpl Query for Reader {\n    \n    fn read(*self) -> i32 { 7 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0354_trait_methods_require_the_promised_purity_tier::insufficient_purity_3",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Query {\n    ^attrs.purity.p3\n    fn read(*self) -> i32;\n}\nstruct Reader {}\nimpl Query for Reader {\n    \n    fn read(*self) -> i32 { 7 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0354_trait_methods_require_the_promised_purity_tier::insufficient_purity_4",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Query {\n    ^attrs.purity.p4\n    fn read(*self) -> i32;\n}\nstruct Reader {}\nimpl Query for Reader {\n    \n    fn read(*self) -> i32 { 7 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0354_trait_methods_require_the_promised_purity_tier::insufficient_purity_5",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Query {\n    ^attrs.purity.p5\n    fn read(*self) -> i32;\n}\nstruct Reader {}\nimpl Query for Reader {\n    \n    fn read(*self) -> i32 { 7 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0354_trait_methods_require_the_promised_purity_tier::insufficient_purity_6",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Query {\n    ^attrs.purity.p5\n    fn read(*self) -> i32;\n}\nstruct Reader {}\nimpl Query for Reader {\n    pure\n    fn read(*self) -> i32 { 7 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0354_trait_methods_require_the_promised_purity_tier::insufficient_purity_7",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Query {\n    ^attrs.purity.p5\n    fn read(*self) -> i32;\n}\nstruct Reader {}\nimpl Query for Reader {\n    ^attrs.purity.p4\n    fn read(*self) -> i32 { 7 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0354_trait_methods_require_the_promised_purity_tier::insufficient_purity_8",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Query {\n    ^attrs.purity.p3\n    fn read(*self) -> i32;\n}\nstruct Reader {}\nimpl Query for Reader {\n    ^attrs.purity.p2\n    fn read(*self) -> i32 { 7 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0354_equal_and_stronger_purity_satisfy_the_interface",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\ntrait Query {\n    fn ordinary(*self) -> i32;\n    ^attrs.purity.p3\n    fn stable(*self) -> i32;\n    ^attrs.purity.p4\n    fn value(*self) -> i32;\n    ^attrs.purity.p5\n    fn total(*self) -> i32;\n    pure fn declared(*self) -> i32;\n}\nstruct Reader {}\nimpl Query for Reader {\n    fn ordinary(*self) -> i32 { 0 }\n    pure fn stable(*self) -> i32 { 3 }\n    pure fn value(*self) -> i32 { 4 }\n    ^attrs.purity.p5\n    fn total(*self) -> i32 { 5 }\n    ^attrs.purity.p5\n    fn declared(*self) -> i32 { 5 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0352_supertraits_require_evidence_for_every_instance::blanket",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Base {} trait Child :- Base {} impl Child for T where T {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "required supertrait `Base`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0352_supertraits_require_evidence_for_every_instance::absent",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Base where U {} trait Child :- Base<U> where U {} struct A {} impl Child<i32> for A {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "required supertrait `Base`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0352_supertraits_require_evidence_for_every_instance::different",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Base where U {} trait Child :- Base<U> where U {} struct A {} impl Base<bool> for A {} impl Child<i32> for A {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "required supertrait `Base`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0352_supertraits_require_evidence_for_every_instance::unbounded",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Base {} trait Child :- Base {} struct Boxed where T { x: T } impl Base for Boxed<T> where T, requires T :- Base {} impl Child for Boxed<T> where T {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "required supertrait `Base`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0352_supertraits_require_evidence_for_every_instance::conjunction",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait First {} trait Base {} trait Child :- First + Base {} struct A {} impl First for A {} impl Child for A {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "required supertrait `Base`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0352_supertraits_require_evidence_for_every_instance::cycle",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Base {} trait Child :- Base {} struct A {} impl Base for T where T, requires T :- Child {} impl Child for A {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "required supertrait `Base`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0352_supertraits_require_evidence_for_every_instance::wrong_order",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Base where U, V {} trait Child :- Base<V, U> where U, V {} struct A {} impl Base<i32, bool> for A {} impl Child<i32, bool> for A {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "required supertrait `Base`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0352_supertraits_use_lexical_and_specialized_evidence::nested_super_arguments",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\ntrait Base where U, V {}\ntrait Child :- Base<?V, U> where U, V {}\nstruct A {}\nimpl Base<?bool, i32> for A {}\nimpl Child<i32, bool> for A {}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0352_supertraits_use_lexical_and_specialized_evidence::default_super_argument",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\ntrait Base where U {}\ntrait Child :- Base<U> where .U: Type = Self {}\nstruct A {}\nimpl Base<A> for A {}\nimpl Child for A {}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0352_supertraits_use_lexical_and_specialized_evidence::super_arguments",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\ntrait Base where U {}\ntrait Child :- Base<U> where U {}\nstruct A {}\nimpl Base<i32> for A {}\nimpl Child<i32> for A {}\nstruct Boxed where T { x: T }\nimpl Base<U> for Boxed<T> where T, U, requires T :- Base<U> {}\nimpl Child<U> for Boxed<T> where T, U, requires T :- Child<U> {}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0352_supertraits_use_lexical_and_specialized_evidence::super_blanket",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\ntrait Base {}\ntrait Child :- Base {}\nimpl Child for T where T, requires T :- Base {}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0353_methods_check_function_types_and_universal_parameters::callback_result",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Query { fn value(*self) -> fn() -> i32; } struct Data where T { item: T } impl Query for Data<T> where T { fn value(*self) -> i32 { 1 } }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "return type of method"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0353_methods_check_function_types_and_universal_parameters::callback_input",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Query { fn value(*self, f: fn() -> i32) -> i32; } struct Data where T { item: T } impl Query for Data<T> where T { fn value(*self, f: i32) -> i32 { f } }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "parameter 2 of method"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0353_methods_check_function_types_and_universal_parameters::generic_result",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Query { fn value(self) -> i32; } struct Data where T { item: T } impl Query for Data<T> where T { fn value(self) -> T { self.item } }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "return type of method"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0353_methods_check_function_types_and_universal_parameters::generic_input",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Query { fn value(self, f: i32) -> i32; } struct Data where T { item: T } impl Query for Data<T> where T { fn value(self, f: T) -> i32 { 1 } }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "parameter 2 of method"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0353_methods_check_function_types_and_universal_parameters::phase",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Query { fn value(self, n: i32) -> i32; } struct Data where T { item: T } impl Query for Data<T> where T { fn value(self, comptime n: i32) -> i32 { n } }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "incompatible evaluation phase"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0353_methods_check_function_types_and_universal_parameters::arity",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Query { fn value(self) -> i32; } struct Data where T { item: T } impl Query for Data<T> where T { fn value(self) -> i32 where X { 0 } }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "incompatible generic parameters"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0353_methods_check_function_types_and_universal_parameters::nested",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Query { fn value(self) -> ?i32; } struct Data where T { item: T } impl Query for Data<T> where T { fn value(self) -> ?T { null } }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "return type of method"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0353_methods_check_function_types_and_universal_parameters::domain",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Query { fn value(self) -> i32 where N: i32; } struct Data where T { item: T } impl Query for Data<T> where T { fn value(self) -> i32 where N: bool { 0 } }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "incompatible generic parameters"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0353_methods_substitute_trait_arguments_and_rename_binders::rebase_method",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\ntrait Read where U {\n    fn run(*self, f: fn(U) -> U, x: X) -> X where X;\n}\nstruct Reader {}\nimpl Read<i32> for Reader {\n    fn run(*self, f: fn(i32) -> i32, x: Y) -> Y where Y { x }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0353_methods_substitute_trait_arguments_and_rename_binders::proven_equality",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\ntrait Read { fn read(self) -> i32; }\nstruct Reader where T { value: T }\nimpl Read for Reader<T>\nwhere T, requires T == i32\n{\n    fn read(self) -> T { self.value }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0353_methods_substitute_trait_arguments_and_rename_binders::method_arguments",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\ntrait Query where U {\n    fn read(self) -> U;\n    fn forward(*self, x: X) -> X where X;\n    fn callback(*self, f: fn() -> i32) -> i32;\n}\nstruct Data where T { item: T }\nimpl Query<T> for Data<T> where T {\n    fn read(self) -> T { self.item }\n    fn forward(*self, x: Y) -> Y where Y { x }\n    fn callback(*self, f: fn() -> i32) -> i32 { f() }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0353_compatible_callback_survives_dynamic_dispatch",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\ntrait Apply {\n    fn apply(*self, f: fn(i32) -> i32) -> i32;\n}\nstruct Data where T { item: T }\nimpl Apply for Data<i32> {\n    fn apply(*self, f: fn(i32) -> i32) -> i32 { f(self.item.*) }\n}\nfn twice(x: i32) -> i32 { x + x }\npub fn main() -> i32 {\n    let data = Data<i32> { item: 21 };\n    let view: *dyn Apply = data.ref.dyn(Apply);\n    if view.apply(twice) == 42 { 0 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0355_anonymous_impls_stay_in_their_defining_subtree::named_foreign",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "impl:foreign i32 { fn extra(self) -> i32 { self } }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "orphan inherent impl"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0355_anonymous_impls_stay_in_their_defining_subtree::sibling",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "mod a { pub struct A {} } mod b { use .a.A; impl A {} }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "module subtree"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0355_anonymous_impls_stay_in_their_defining_subtree::root_child",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct A {} mod child { use .A; impl A {} }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "module subtree"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0355_anonymous_impls_stay_in_their_defining_subtree::sibling_trait",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "mod a { pub struct A {} } mod b { use .a.A; impl Clone for A { fn clone(*self) -> A { A {} } } }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "module subtree"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0355_anonymous_impls_stay_in_their_defining_subtree::blanket",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Tag {} mod child { use .Tag; impl Tag for T where T {} }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "module subtree"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0355_anonymous_impls_stay_in_their_defining_subtree::derive",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "mod a { pub struct A {} } mod b { use .a.A; derive Clone for A; }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "module subtree"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0355_anonymous_impls_accept_either_nonroot_anchor",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nmod model {\n    pub struct Item {}\n    mod ops {\n        use ..model.Item;\n        impl Item { fn score(*self) -> i32 { 1 } }\n    }\n}\nmod protocol {\n    pub trait Score { fn score(*self) -> i32; }\n    mod ops {\n        use ..model.Item;\n        use ..protocol.Score;\n        impl Score for Item { fn score(*self) -> i32 { 2 } }\n    }\n}\nmod other {\n    use .model.Item;\n    impl:alt Item { fn other(*self) -> i32 { 3 } }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0355_assoc_checks_unused_value_expressions::name",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\ntrait HasCap { assoc CAP: i32; }\nconst BAD: str = \"hello\";\npure comptime fn bad() -> str { BAD }\nstruct S {}\nimpl HasCap for S { assoc CAP: i32 = BAD; }\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "type mismatch"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0355_assoc_checks_unused_value_expressions::call",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\ntrait HasCap { assoc CAP: i32; }\nconst BAD: str = \"hello\";\npure comptime fn bad() -> str { BAD }\nstruct S {}\nimpl HasCap for S { assoc CAP: i32 = bad(); }\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "type mismatch"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0355_assoc_checks_unused_value_expressions::object",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\ntrait HasCap { assoc CAP: i32; }\nconst BAD: str = \"hello\";\npure comptime fn bad() -> str { BAD }\nstruct S {}\nimpl HasCap for S { assoc CAP: i32 = { BAD }; }\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "type mismatch"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0355_assoc_checks_unused_value_expressions::block",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\ntrait HasCap { assoc CAP: i32; }\nconst BAD: str = \"hello\";\npure comptime fn bad() -> str { BAD }\nstruct S {}\nimpl HasCap for S { assoc CAP: i32 = do { BAD }; }\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "type mismatch"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0355_assoc_checks_unused_value_expressions::literal",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\ntrait HasCap { assoc CAP: i32; }\nconst BAD: str = \"hello\";\npure comptime fn bad() -> str { BAD }\nstruct S {}\nimpl HasCap for S { assoc CAP: i32 = true; }\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "type mismatch"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0355_assoc_rejects_invalid_value_at_use",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\ntrait HasCap { assoc CAP: i32; }\nconst BAD: str = \"hello\";\nstruct S {}\nimpl HasCap for S { assoc CAP: i32 = BAD; }\nfn main() -> i32 { S.CAP }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::issue_0355_assoc_value_reaches_native_code",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\ntrait HasCap { assoc CAP: i32; }\nconst BASE: i32 = 40;\npure comptime fn cap() -> i32 { BASE + 2 }\nstruct S {}\nimpl HasCap for S { assoc CAP: i32 = do { cap() }; }\nstruct Other {}\nimpl HasCap for Other { assoc CAP: i32 = BASE; }\nfn main() -> i32 { if S.CAP == 42 and Other.CAP == 40 { 0 } else { 1 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::unsafe_trait_contract_is_checked_at_the_impl::missing_unsafe",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "unsafe trait Stable {} struct S {} impl Stable for S {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "requires `unsafe impl`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::unsafe_trait_contract_is_checked_at_the_impl::missing_unsafe_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "unsafe trait Stable {} struct S {} impl:plain Stable for S {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "requires `unsafe impl`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::unsafe_trait_contract_is_checked_at_the_impl::missing_unsafe_3",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "unsafe trait Stable {} struct S {} comptime impl Stable for S {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "requires `unsafe impl`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::unsafe_trait_contract_is_checked_at_the_impl::extra_unsafe",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Ordinary {} struct S {} unsafe impl Ordinary for S {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "only an unsafe trait"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_coherence_e2e::unsafe_trait_contract_is_checked_at_the_impl::marked_impl",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nunsafe trait Stable { fn value(*self) -> i32; }\nstruct S {}\nunsafe impl Stable for S { fn value(*self) -> i32 { 42 } }\nunsafe trait Marker {}\ncomptime unsafe impl Marker for S {}\npub fn main() -> i32 { let s = S {}; s.value() - 42 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

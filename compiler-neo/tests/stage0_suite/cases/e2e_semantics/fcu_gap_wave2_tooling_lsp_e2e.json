@@ -1,0 +1,170 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_gap_wave2_tooling_lsp_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_gap_wave2_tooling_lsp_e2e::lsp_check_and_stdio_match_luna_check_on_syntax_type_effect_and_move_errors::syntax",
+      "mode": "cli",
+      "files": {
+        "broken/main.fl": "pub fn broken( -> i32 {\n    let x = ;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "broken/main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "lsp",
+        "--check",
+        "{entry}",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 1,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "LSP --check must reject broken syntax with FCU parity."
+    },
+    {
+      "id": "fcu_gap_wave2_tooling_lsp_e2e::lsp_check_and_stdio_match_luna_check_on_syntax_type_effect_and_move_errors::type_err",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn bad_type() -> i32 {\n    \"not_an_int\"\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "LSP/check parity on type error."
+    },
+    {
+      "id": "fcu_gap_wave2_tooling_lsp_e2e::lsp_stdio_live_overlays_fcu_diagnostics_hover_and_luna_settings",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "pub fn add_one(x: i32) -> i32 {\n    x + 1i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Baseline clean file for LSP stdio live overlay & hover parity test (interactive JSON-RPC tested in compiler-neo/driver/src/overlay_tests.fl)."
+    },
+    {
+      "id": "fcu_gap_wave2_tooling_lsp_e2e::build_target_drives_both_comptime_build_target_and_llvm_target_triple::comptime_macos",
+      "mode": "cli",
+      "files": {
+        "main.fl": "pub pure comptime fn selected_os() -> Symbol {\n    if build.target.is_os(.macos) {\n        .macos\n    } else if build.target.is_os(.windows) {\n        .windows\n    } else {\n        .linux\n    }\n}\n\npub fn pick_by_target() -> i32 {\n    inline when {\n        build.target.is_arch(.aarch64) => 64i32,\n        build.target.is_os(.windows) => 77i32,\n        build.target.is_os(.macos) => 33i32,\n        _ => 11i32,\n    }\n}\n\npub fn main() -> i32 {\n    pick_by_target()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "comptime",
+        "{entry}",
+        "--entry",
+        "selected_os",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "--build-target",
+        "aarch64",
+        "macos",
+        "64"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          ".macos"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Verify --build-target drives comptime build.target.is_os(.macos)."
+    },
+    {
+      "id": "fcu_gap_wave2_tooling_lsp_e2e::build_target_drives_both_comptime_build_target_and_llvm_target_triple::emit_ir_windows",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "pub pure comptime fn selected_os() -> Symbol {\n    if build.target.is_os(.macos) {\n        .macos\n    } else if build.target.is_os(.windows) {\n        .windows\n    } else {\n        .linux\n    }\n}\n\npub fn pick_by_target() -> i32 {\n    inline when {\n        build.target.is_arch(.aarch64) => 64i32,\n        build.target.is_os(.windows) => 77i32,\n        build.target.is_os(.macos) => 33i32,\n        _ => 11i32,\n    }\n}\n\npub fn main() -> i32 {\n    pick_by_target()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [
+        "--build-target",
+        "x86_64",
+        "windows",
+        "64"
+      ],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "windows"
+        ],
+        "ir_absent": []
+      },
+      "notes": "Verify --build-target drives LLVM target triple for x86_64 windows 64."
+    }
+  ]
+}

@@ -1,0 +1,2327 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_verify_wave2_soundness_e2e.rs",
+  "group": "soundness_fcu",
+  "cases": [
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0259_effect_handler_diverging_arm_checks_guard_and_pre_resume_moves::bad_guard_diverge",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Track { id: u64 }\nimpl Drop for Track {\n    fn drop(*self) -> void {}\n}\n\neffect ping(n: u64) -> u64;\n\nfn consume_false(t: Track) -> bool {\n    let _ = t;\n    return false;\n}\n\nfn check_guard_diverge() -> u64 {\n    let outer = Track { id: 10u64 };\n    let _ = do {\n        let _ = ping(1u64)#;\n        0u64\n    }# {\n        ping(_n) if consume_false(outer) => return 99u64,\n        ping(n) => resume(n),\n    };\n    let _second = outer;\n    0u64\n}\n\nfn main() -> i32 {\n    let _ = check_guard_diverge();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7406|E7401"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Original OR assertion: E7406 || E7401"
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0259_effect_handler_diverging_arm_checks_guard_and_pre_resume_moves::bad_resume_diverge",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Track { id: u64 }\nimpl Drop for Track {\n    fn drop(*self) -> void {}\n}\n\neffect ping(n: u64) -> u64;\n\nfn check_resume_then_return() -> u64 {\n    let outer = Track { id: 10u64 };\n    let _ = do {\n        let a = ping(1u64)#;\n        let b = ping(2u64)#;\n        a + b\n    }# {\n        ping(n) => {\n            let _moved = outer;\n            resume(n);\n            return 0u64;\n        },\n    };\n    1u64\n}\n\nfn main() -> i32 {\n    let _ = check_resume_then_return();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7406"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0259_effect_handler_diverging_arm_checks_guard_and_pre_resume_moves::good_abort_move",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Track { id: u64 }\nimpl Drop for Track {\n    fn drop(*self) -> void {}\n}\n\neffect ping(n: u64) -> u64;\n\nfn check_abort_move() -> u64 {\n    let outer = Track { id: 10u64 };\n    let _ = do {\n        let _ = ping(1u64)#;\n        0u64\n    }# {\n        ping(_n) => {\n            let _moved = outer;\n            return 99u64;\n        },\n    };\n    0u64\n}\n\nfn main() -> i32 {\n    let _ = check_abort_move();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0234_0263_deep_local_and_rvalue_field_moves_enforce_drop_and_linear::bad_depth3_drop",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Track { id: u64 }\nimpl Drop for Track {\n    fn drop(*self) -> void {}\n}\n\nstruct Level3Drop { keep: Track, sibling: Track }\nimpl Drop for Level3Drop {\n    fn drop(*self) -> void {}\n}\nstruct Level2Drop { inner: Level3Drop }\nstruct Level1Drop { mid: Level2Drop }\n\nfn move_depth3() -> u64 {\n    let o = Level1Drop {\n        mid: Level2Drop {\n            inner: Level3Drop { keep: Track { id: 10u64 }, sibling: Track { id: 20u64 } },\n        },\n    };\n    let k = o.mid.inner.keep;\n    let _ = k;\n    0u64\n}\n\nfn main() -> i32 {\n    let _ = move_depth3();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7408"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0234_0263_deep_local_and_rvalue_field_moves_enforce_drop_and_linear::bad_depth3_linear",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Track { id: u64 }\nimpl Drop for Track {\n    fn drop(*self) -> void {}\n}\nstruct Token { id: i32 }\nimpl Linear for Token {}\n\nstruct Level3Lin { keep: Track, tok: Token }\nstruct Level2Lin { inner: Level3Lin }\nstruct Level1Lin { mid: Level2Lin }\n\nfn move_depth3_lin() -> u64 {\n    let o = Level1Lin {\n        mid: Level2Lin {\n            inner: Level3Lin { keep: Track { id: 5u64 }, tok: Token { id: 7 } },\n        },\n    };\n    let k = o.mid.inner.keep;\n    let _ = k;\n    0u64\n}\n\nfn main() -> i32 {\n    let _ = move_depth3_lin();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7409"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0234_0263_deep_local_and_rvalue_field_moves_enforce_drop_and_linear::bad_rvalue_depth2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Track { id: u64 }\nimpl Drop for Track {\n    fn drop(*self) -> void {}\n}\n\nstruct Inner { keep: Track, sibling: Track }\nimpl Drop for Inner {\n    fn drop(*self) -> void {}\n}\nstruct Outer { mid: Inner }\n\nfn make_outer() -> Outer {\n    Outer { mid: Inner { keep: Track { id: 10u64 }, sibling: Track { id: 20u64 } } }\n}\n\nfn main() -> i32 {\n    let k = make_outer().mid.keep;\n    let _ = k;\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7408"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0234_0263_deep_local_and_rvalue_field_moves_enforce_drop_and_linear::good_depth3_copy_siblings",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Track { id: u64 }\nimpl Drop for Track {\n    fn drop(*self) -> void {}\n}\nstruct L3 { keep: Track, tag: u64 }\nstruct L2 { inner: L3, tag: u64 }\nstruct L1 { mid: L2, other: Track }\n\nfn main() -> i32 {\n    let o = L1 {\n        mid: L2 { inner: L3 { keep: Track { id: 1u64 }, tag: 2u64 }, tag: 3u64 },\n        other: Track { id: 4u64 },\n    };\n    let k = o.mid.inner.keep;\n    let _ = k;\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0235_0262_assign_place_checks_moved_root_and_cond_moved_parent::bad_cond_nested",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Track { id: u64 }\nimpl Drop for Track {\n    fn drop(*self) -> void {}\n}\nstruct Inner { header: u64, leaf: Track }\nstruct Outer { mid: Inner, other: u64 }\n\nfn check_cond(flag: bool) -> i32 {\n    var o = Outer {\n        mid: Inner { header: 1u64, leaf: Track { id: 10u64 } },\n        other: 2u64,\n    };\n    if flag {\n        let _moved = o.mid;\n    }\n    o.mid.leaf = Track { id: 20u64 };\n    0\n}\n\nfn main() -> i32 { check_cond(true) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7401"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0235_0262_assign_place_checks_moved_root_and_cond_moved_parent::bad_moved_root_drop",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Track { id: u64 }\nimpl Drop for Track {\n    fn drop(*self) -> void {}\n}\nstruct Pair { a: Track, b: Track }\n\nfn main() -> i32 {\n    var p = Pair { a: Track { id: 10u64 }, b: Track { id: 20u64 } };\n    let _moved = p;\n    p.a = Track { id: 99u64 };\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7401|E7402"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Original OR assertion: E7401 || E7402"
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0235_0262_assign_place_checks_moved_root_and_cond_moved_parent::bad_moved_root_linear",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Token { id: i32 }\nimpl Linear for Token {}\nstruct Holder { tok: Token, tag: u64 }\n\nfn consume_holder(h: Holder) -> i32 {\n    let Holder { tok, tag } = h;\n    let Token { id } = tok;\n    id + tag.as(i32)\n}\n\nfn main() -> i32 {\n    var h = Holder { tok: Token { id: 1 }, tag: 2u64 };\n    let r = consume_holder(h);\n    h.tok = Token { id: 99 };\n    r\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7401|E7402|E7409"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Original OR assertion: E7401 || E7402 || E7409"
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0235_0262_assign_place_checks_moved_root_and_cond_moved_parent::good_partial_reinit",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Track { id: u64 }\nimpl Drop for Track {\n    fn drop(*self) -> void {}\n}\nstruct Pair { a: Track, b: Track }\n\nfn main() -> i32 {\n    var p = Pair { a: Track { id: 10u64 }, b: Track { id: 20u64 } };\n    let _a = p.a;\n    p.a = Track { id: 30u64 };\n    let _all = p;\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0194_loop_back_edge_partial_moved_and_reinit_fixed_point::bad_partial_loop",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Track { id: i32 }\nimpl Drop for Track {\n    fn drop(*self) -> void {}\n}\nstruct TrackPair { a: Track, b: Track }\n\nfn main() -> i32 {\n    let s = TrackPair { a: Track { id: 1 }, b: Track { id: 2 } };\n    let _a = s.a;\n    var i: i32 = 0;\n    while i < 3 {\n        let _b = s.b;\n        i = i + 1;\n    }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7406"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0194_loop_back_edge_partial_moved_and_reinit_fixed_point::bad_linear_reinit_loop",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct LinToken { id: i32 }\nimpl Linear for LinToken {}\nfn consume_lin(t: LinToken) -> i32 { let { id } = t; id }\n\nfn main() -> i32 {\n    var tok = LinToken { id: 0 };\n    let _ = consume_lin(tok);\n    var i: i32 = 0;\n    while i < 3 {\n        if i >= 1 {\n            tok = LinToken { id: i };\n        }\n        i = i + 1;\n    }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7409"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0194_loop_back_edge_partial_moved_and_reinit_fixed_point::run_track_reinit_loop",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\n\nstatic var DROPS: i32 = 0;\nstruct Track { id: i32 }\nimpl Drop for Track {\n    fn drop(*self) -> void {\n        unsafe { DROPS = DROPS + 1; }\n    }\n}\n\nfn test_track_loop_reinit() -> i32 {\n    unsafe { DROPS = 0; };\n    do {\n        var x = Track { id: 0 };\n        let _m = x;\n        var i: i32 = 0;\n        while i < 6 {\n            if i >= 1 {\n                x = Track { id: i };\n            }\n            i = i + 1;\n        }\n    };\n    unsafe { DROPS }\n}\n\nfn main() -> i32 {\n    test_track_loop_reinit()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 6,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0192_match_guard_cannot_overwrite_scrutinee_directly_or_via_ptr::bad_direct_overwrite",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Track { id: i32 }\nimpl Drop for Track { fn drop(*self) {} }\nenum ETrack { a(Track), b(i32) }\n\nfn main() -> i32 {\n    var e: ETrack = ETrack.a(Track { id: 10 });\n    let r = e match {\n        ETrack.a(_) if do { e = ETrack.b(99); false } => 0,\n        ETrack.a(t) => t.id + 100,\n        ETrack.b(n) => n,\n    };\n    r\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7403|E7303"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Original OR assertion: E7403 || E7303"
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0192_match_guard_cannot_overwrite_scrutinee_directly_or_via_ptr::bad_ptr_overwrite",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nuse std.mem.Box;\n\nenum EBox { a(Box<i32>), b(i32) }\nfn overwrite_ptr(p: *EBox) { p.* = EBox.b(99); }\n\nfn main() -> i32 {\n    var e: EBox = EBox.a(Box<i32>.new(12345));\n    let r = e match {\n        EBox.a(_) if do { overwrite_ptr(e.ref); false } => 0,\n        EBox.a(bx) => bx.get(),\n        EBox.b(n) => n,\n    };\n    r\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7303"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0255_match_guard_cannot_mutate_non_copy_pattern_binding_but_allows_reads::bad_vec_mutate_guard",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nuse std.collections.Vec;\n\nenum VecEnum { holding(Vec<u64>), empty }\n\nfn push_and_false(v: *Vec<u64>) -> bool {\n    v.push(777u64);\n    false\n}\n\nfn main() -> i32 {\n    var v = Vec<u64>.new();\n    v.push(11u64);\n    let e = VecEnum.holding(v);\n    e match {\n        VecEnum.holding(inner) if push_and_false(inner.ref) => { let _ = inner; 0 },\n        VecEnum.holding(inner2) => inner2.len().as(i32),\n        VecEnum.empty => 0,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7303"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0255_match_guard_cannot_mutate_non_copy_pattern_binding_but_allows_reads::bad_overwrite_binding_guard",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Track { id: u64 }\nimpl Drop for Track { fn drop(*self) {} }\nenum Two { a(Track), b(u64) }\n\nfn overwrite_and_false(p: *Track) -> bool {\n    p.* = Track { id: 0u64 };\n    false\n}\n\nfn main() -> i32 {\n    let e = Two.a(Track { id: 10u64 });\n    e match {\n        Two.a(t) if overwrite_and_false(t.ref) => { let _ = t; 0 },\n        other => { let _ = other; 1 },\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7303"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0255_match_guard_cannot_mutate_non_copy_pattern_binding_but_allows_reads::good_readonly_guard",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nuse std.collections.Vec;\n\nenum VecEnum { holding(Vec<u64>), empty }\n\nfn main() -> i32 {\n    var v = Vec<u64>.new();\n    v.push(11u64);\n    let e = VecEnum.holding(v);\n    e match {\n        VecEnum.holding(inner) if inner.ref.len() > 0usize => { let _ = inner; 1 },\n        VecEnum.holding(inner2) => { let _ = inner2; 2 },\n        VecEnum.empty => 0,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0256_let_pattern_else_diverge_guard_moves_and_unmatched_drop::bad_nondiv_else",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Track { id: u64 }\nimpl Drop for Track { fn drop(*self) {} }\nenum Two { a(Track), b(u64) }\n\nfn non_div(e: Two) -> i32 {\n    let Two.a(_t) = e else {\n        let _ = 1;\n    };\n    42\n}\n\nfn main() -> i32 { non_div(Two.b(99u64)) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0256_let_pattern_else_diverge_guard_moves_and_unmatched_drop::bad_guard_outer_move",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Track { id: u64 }\nimpl Drop for Track { fn drop(*self) {} }\nenum One { a(u64), b }\n\nfn consume_false(t: Track) -> bool { let _ = t; false }\n\nfn main() -> i32 {\n    let outer = Track { id: 10u64 };\n    let e = One.a(1u64);\n    let One.a(_n) if consume_false(outer) = e else {\n        let _again = outer;\n        return 1;\n    };\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7401"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0256_let_pattern_else_diverge_guard_moves_and_unmatched_drop::run_else_drops_scrut",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstatic var DROPS: i32 = 0;\n\nstruct Track { id: i32 }\nimpl Drop for Track {\n    fn drop(*self) -> void {\n        unsafe { DROPS = DROPS + self.id.*; }\n    }\n}\nenum Two { a(Track), b(Track) }\n\nfn run_mismatch() -> i32 {\n    let e = Two.b(Track { id: 7 });\n    let Two.a(t) = e else { return 1; };\n    let _ = t;\n    2\n}\n\nfn run_guard_fail() -> i32 {\n    let e = Two.a(Track { id: 13 });\n    let Two.a(t) if false = e else { return 1; };\n    let _ = t;\n    2\n}\n\nfn main() -> i32 {\n    unsafe { DROPS = 0; }\n    let _ = run_mismatch();\n    let d1 = unsafe { DROPS };\n    let _ = run_guard_fail();\n    let d2 = unsafe { DROPS };\n    if d1 == 7 and d2 == 20 { return 0; }\n    100 + d1 + d2\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0257_computed_then_pattern_rejects_linear_and_owning_drop_intermediates::bad_then_lin_wild",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Lin { x: i32 }\nimpl Linear for Lin {}\nfn make_lin() -> Lin { Lin { x: 42 } }\n\nfn main() -> i32 {\n    1 match {\n        _ and make_lin() is _ => 42,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7409"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0257_computed_then_pattern_rejects_linear_and_owning_drop_intermediates::bad_then_lin_mismatch",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Lin { x: i32 }\nimpl Linear for Lin {}\nenum LinEnum { a(Lin), b(Lin) }\nfn make_lin_b() -> LinEnum { LinEnum.b(Lin { x: 7 }) }\n\nfn main() -> i32 {\n    1 match {\n        _ and make_lin_b() is LinEnum.a(l) => { let Lin { x } = l; x },\n        _ => 42,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7409"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0257_computed_then_pattern_rejects_linear_and_owning_drop_intermediates::bad_then_drop",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Track { id: u64 }\nimpl Drop for Track { fn drop(*self) {} }\nenum Two { a(Track), b(Track) }\nfn make_two_b() -> Two { Two.b(Track { id: 7u64 }) }\n\nfn main() -> i32 {\n    let x = 1u64;\n    x match {\n        _ and make_two_b() is Two.a(t) => { let _ = t; 1 },\n        _ => 2,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7408"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0257_computed_then_pattern_rejects_linear_and_owning_drop_intermediates::good_then_copy",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nfn double(n: i32) -> i32 { n * 2 }\n\nfn main() -> i32 {\n    21 match {\n        x and double(x) is 42 => 0,\n        _ => 1,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0190_moving_local_allocator_while_runtime_dependent_box_live_fails::bad_move_arena",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nuse std.mem.{AllocErr, Box, ArenaAllocator};\n\nfn consume_arena(a: ArenaAllocator) { let _ = a; }\n\nfn test_arena_move() -> !AllocErr i32 {\n    var arena = ArenaAllocator.new();\n    let b = Box<i32, .A = ArenaAllocator, .allocator = arena.ref>.new(12345)!;\n    consume_arena(arena);\n    b.get()\n}\n\nfn main() -> i32 {\n    test_arena_move() match {\n        error _ => 1,\n        v! => v,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7403"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0190_moving_local_allocator_while_runtime_dependent_box_live_fails::good_consume_order",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nuse std.mem.{AllocErr, Box, ArenaAllocator};\n\nfn consume_arena(a: ArenaAllocator) { let _ = a; }\n\nfn test_good_order() -> !AllocErr i32 {\n    var arena = ArenaAllocator.new();\n    let b = Box<i32, .A = ArenaAllocator, .allocator = arena.ref>.new(12345)!;\n    let v = b.into_inner();\n    consume_arena(arena);\n    v\n}\n\nfn main() -> i32 {\n    test_good_order() match {\n        error _ => 1,\n        v! => v,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0211_box_leak_and_into_raw_preserve_parametric_pointer_provenance::bad_stack_leak",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nuse std.mem.Box;\n\nfn make_dangling_stack() -> *(*i32) {\n    var local_x = 12345;\n    let b = Box<*i32>.new(local_x.ref);\n    b.into_raw()\n}\n\nfn main() -> i32 {\n    let _ = make_dangling_stack();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0211_box_leak_and_into_raw_preserve_parametric_pointer_provenance::bad_str_leak",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nuse std.mem.Box;\nuse std.string.String;\n\nfn launder_freed_str() -> *str {\n    let s = String.from_str(\"hello_freed_heap_string\");\n    let view: str = s.as_str();\n    Box<str>.new(view).leak()\n}\n\nfn main() -> i32 {\n    let _ = launder_freed_str();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0211_box_leak_and_into_raw_preserve_parametric_pointer_provenance::good_owned_leak",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nuse std.mem.Box;\n\nfn leak_owned() -> *i32 {\n    Box<i32>.new(42).leak()\n}\n\nfn main() -> i32 {\n    let p = leak_owned();\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0193_linear_locals_rejected_across_indirect_capturing_effect_calls::bad_helper",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct LinToken { id: i32 }\nimpl Linear for LinToken {}\nfn consume_lin(t: LinToken) -> i32 { let { id } = t; id }\neffect bail(catch k: builtin.Continuation) -> i32;\nfn do_bail() -> #bail i32 { bail()# }\n\nfn body_helper_bail() -> #bail i32 {\n    let tok = LinToken { id: 1 };\n    let _ = do_bail();\n    consume_lin(tok)\n}\nfn main() -> i32 {\n    body_helper_bail()# { bail(k) => { let _ = k; 10 } }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7409"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0193_linear_locals_rejected_across_indirect_capturing_effect_calls::bad_fn_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct LinToken { id: i32 }\nimpl Linear for LinToken {}\nfn consume_lin(t: LinToken) -> i32 { let { id } = t; id }\neffect bail(catch k: builtin.Continuation) -> i32;\nfn do_bail() -> #bail i32 { bail()# }\n\nfn body_closure_bail(f: fn() -> #bail i32) -> #bail i32 {\n    let tok = LinToken { id: 2 };\n    let _ = f();\n    consume_lin(tok)\n}\nfn main() -> i32 {\n    body_closure_bail(do_bail)# { bail(k) => { let _ = k; 20 } }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7409"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0193_linear_locals_rejected_across_indirect_capturing_effect_calls::bad_dyn_trait",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct LinToken { id: i32 }\nimpl Linear for LinToken {}\nfn consume_lin(t: LinToken) -> i32 { let { id } = t; id }\neffect bail(catch k: builtin.Continuation) -> i32;\n\ntrait Bailer {\n    fn go(*self) -> #bail i32;\n}\nstruct B {}\nimpl Bailer for B {\n    fn go(*self) -> #bail i32 { bail()# }\n}\n\nfn body_dyn_bail(d: *dyn Bailer) -> #bail i32 {\n    let tok = LinToken { id: 3 };\n    let _ = d.go();\n    consume_lin(tok)\n}\nfn main() -> i32 {\n    var b = B {};\n    let d: *dyn Bailer = b.ref.dyn(Bailer);\n    body_dyn_bail(d)# { bail(k) => { let _ = k; 30 } }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7409"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0193_linear_locals_rejected_across_indirect_capturing_effect_calls::good_dp",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct LinToken { id: i32 }\nimpl Linear for LinToken {}\nfn consume_lin(t: LinToken) -> i32 { let { id } = t; id }\n^attrs.effects.direct_passing\neffect ask() -> i32;\nfn read_ask() -> #ask i32 { ask()# }\n\nfn body_dp() -> #ask i32 {\n    let tok = LinToken { id: 7 };\n    let n = read_ask();\n    n + consume_lin(tok)\n}\nfn main() -> i32 {\n    body_dp()# { ask() => 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0185_eq_and_null_cmp_borrow_locals_without_moving_linear_or_dropping_skip::bad_linear_null_cmp",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct LinToken {}\nimpl Linear for LinToken {}\n\nfn test_linear_discharge() -> i32 {\n    let tok: ?LinToken = LinToken {};\n    if tok == null {\n        return 1;\n    }\n    0\n}\nfn main() -> i32 { test_linear_discharge() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7409"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0185_eq_and_null_cmp_borrow_locals_without_moving_linear_or_dropping_skip::run_opt_null_cmp_drop",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstatic var DROPS: i32 = 0;\nstruct Track { id: i32 }\nimpl Drop for Track {\n    fn drop(*self) -> void {\n        unsafe { DROPS = DROPS + 1; }\n    }\n}\n\nfn test_occ_narrow_use() -> i32 {\n    let o: ?Track = Track { id: 7 };\n    if o != null {\n        let t: Track = o;\n        return t.id;\n    }\n    0\n}\n\nfn test_local_ne_null_drop() -> i32 {\n    unsafe { DROPS = 0; };\n    do {\n        let o: ?Track = Track { id: 1 };\n        if o != null { let _z = 1; }\n    };\n    unsafe { DROPS }\n}\n\nfn main() -> i32 {\n    let r1 = test_occ_narrow_use();\n    let d = test_local_ne_null_drop();\n    if r1 == 7 and d == 1 { return 0; }\n    10 + d\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0191_box_leak_and_into_raw_enforce_local_allocator_reachability::bad_arena_leak",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nuse std.mem.{AllocErr, ArenaAllocator, Box};\n\nfn escape_arena_leak() -> !AllocErr *i32 {\n    var arena = ArenaAllocator.new();\n    let b = Box<i32, .A = ArenaAllocator, .allocator = arena.ref>.new(12345)!;\n    b.leak()\n}\n\nfn main() -> i32 {\n    let _ = escape_arena_leak();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0191_box_leak_and_into_raw_enforce_local_allocator_reachability::bad_arena_into_raw",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nuse std.mem.{AllocErr, ArenaAllocator, Box};\n\nfn escape_arena_into_raw() -> !AllocErr *i32 {\n    var arena = ArenaAllocator.new();\n    let b = Box<i32, .A = ArenaAllocator, .allocator = arena.ref>.new(12345)!;\n    b.into_raw()\n}\n\nfn main() -> i32 {\n    let _ = escape_arena_into_raw();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0191_box_leak_and_into_raw_enforce_local_allocator_reachability::good_default_leak_write",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nuse std.mem.Box;\n\nfn leak_global_box() -> *i32 {\n    Box<i32>.new(42).leak()\n}\n\nfn main() -> i32 {\n    let p = leak_global_box();\n    p.* = 99;\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::dr_0015_volatile_p0_purity_and_no_safe_field_ptr_escape::bad_pure_vol_field",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Regs {\n    ^attrs.mem.volatile\n    status: u32,\n    normal: u32,\n}\n\npure fn read_mmio(r: *Regs) -> u32 {\n    r.status.*\n}\n\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::dr_0015_volatile_p0_purity_and_no_safe_field_ptr_escape::bad_pure_vol_newtype",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\n^attrs.mem.volatile\nnewtype Reg32 = u32;\nderive Clone, Copy for Reg32;\n\npure fn touch_reg(p: *Reg32) -> u32 {\n    let v = p.*;\n    v.as(u32)\n}\n\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::dr_0015_volatile_p0_purity_and_no_safe_field_ptr_escape::bad_escape_vol_field_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Regs {\n    ^attrs.mem.volatile\n    status: u32,\n    normal: u32,\n}\n\nfn leak_mmio_ptr(r: *Regs) -> &r *u32 {\n    r.status\n}\n\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2263|E73"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Original OR assertion: E2263 || E73"
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::dr_0015_volatile_p0_purity_and_no_safe_field_ptr_escape::good_volatile",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\n^attrs.mem.volatile\nnewtype Reg32 = u32;\nderive Clone, Copy for Reg32;\n\nstruct Regs {\n    ^attrs.mem.volatile\n    status: u32,\n    reg: Reg32,\n    normal: u32,\n}\n\nfn rw_direct(r: *Regs) -> u32 {\n    r.status.* = 1u32;\n    r.status.*\n}\n\nfn borrow_vol_newtype(r: *Regs) -> &r *Reg32 {\n    r.reg\n}\n\npure fn read_normal() -> u32 {\n    let r = Regs { status: 0u32, reg: Reg32(5u32), normal: 7u32 };\n    r.normal\n}\n\nfn main() -> i32 {\n    var r = Regs { status: 0u32, reg: Reg32(5u32), normal: 7u32 };\n    let _ = rw_direct(r.ref);\n    let p = borrow_vol_newtype(r.ref);\n    let _ = p.*;\n    read_normal().as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::dr_0013_issue_0120_blanket_impl_does_not_leak_purity_or_memory_none::bad_pure_blanket",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Act {\n    fn run() -> i32;\n}\nimpl Act for T where T {\n    pure fn run() -> i32 { 1 }\n}\n\npure fn call_act() -> i32 where T {\n    T.as(Act).run()\n}\n\nfn main() -> i32 { call_act<i32>() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::dr_0013_issue_0120_blanket_impl_does_not_leak_purity_or_memory_none::run_spec_atomic",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};\nstatic COUNTER: AtomicU64 = static_atomic_u64(0u64);\n\ntrait Act {\n    fn run() -> i32;\n}\nimpl Act for T where T {\n    fn run() -> i32 { 1 }\n}\nimpl Act for u64 {\n    fn run() -> i32 {\n        let _ = COUNTER.fetch_add(41u64, AtomicOrdering.relaxed);\n        1\n    }\n}\n\nfn call_act() -> i32 where T {\n    T.as(Act).run()\n}\n\nfn wrapper() -> i32 {\n    let _ = call_act<u64>();\n    1\n}\n\nfn main() -> i32 {\n    let a = wrapper();\n    let c = COUNTER.load(AtomicOrdering.relaxed).as(i32);\n    a + c\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::dr_0018_stack_pool_acquire_stack_reachability_enforced::bad_escape_slot",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.runtime.{GuardedStackPool, StackPool, StackPoolErr, StackSlot};\n\nfn escape_slot() -> !StackPoolErr StackSlot {\n    var pool = GuardedStackPool.new(65536usize)!;\n    pool.ref.as(StackPool).acquire_stack(4096usize)\n}\n\nfn main() -> i32 {\n    let _ = escape_slot();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::dr_0018_stack_pool_acquire_stack_reachability_enforced::bad_block_uaf_slot",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.runtime.{GuardedStackPool, StackPool, StackPoolErr, StackSlot};\n\nfn use_after_pool_drop() -> !StackPoolErr usize {\n    var escaped: ?StackSlot = null;\n    do {\n        var pool = GuardedStackPool.new(65536usize)!;\n        let slot = pool.ref.as(StackPool).acquire_stack(4096usize)!;\n        escaped = slot;\n    };\n    escaped match {\n        s? => s.base_addr(),\n        null => 0usize,\n    }\n}\n\nfn main() -> i32 {\n    let _ = use_after_pool_drop();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::dr_0018_stack_pool_acquire_stack_reachability_enforced::bad_undeclared_wrapper",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.runtime.{StackPool, StackPoolErr, StackSlot};\n\npub fn wrap_bad(p: *P) -> !StackPoolErr StackSlot\nwhere\n    P: Type,\n    requires P :- StackPool,\n{\n    p.as(StackPool).acquire_stack(4096usize)\n}\n\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7304"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::dr_0018_stack_pool_acquire_stack_reachability_enforced::good_pool_usage",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse std.runtime.{GuardedStackPool, StackPool, StackPoolErr, StackSlot};\n\npub fn wrap_ok(p: *P) -> &p !StackPoolErr StackSlot\nwhere\n    P: Type,\n    requires P :- StackPool,\n{\n    p.as(StackPool).acquire_stack(4096usize)\n}\n\nfn use_two_slots() -> !StackPoolErr usize {\n    var pool = GuardedStackPool.new(65536usize)!;\n    let s1 = wrap_ok(pool.ref)!;\n    let s2 = wrap_ok(pool.ref)!;\n    let total = s1.size_bytes() + s2.size_bytes();\n    unsafe {\n        pool.ref.as(StackPool).release_stack(s2);\n        pool.ref.as(StackPool).release_stack(s1);\n    }\n    total\n}\n\nfn main() -> i32 {\n    let _ = use_two_slots();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::trait_static_view_override_and_nested_kill_depth_soundness::alloc_view_static_cell",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};\nuse std.mem.{Allocator, AllocErr, DefaultAllocator, Layout, RawBlock};\n\nstatic DEALLOCS: AtomicU64 = static_atomic_u64(0u64);\nstatic OTHER: AtomicU64 = static_atomic_u64(0u64);\n\nstruct TrackAlloc {}\nunsafe impl Allocator for TrackAlloc {\n    spec fn alloc_state_view(*self) -> MemoryView { DEALLOCS'cell }\n    fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.allocate(layout)\n    }\n    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.allocate_zeroed(layout)\n    }\n    unsafe fn deallocate(*self, block: RawBlock) {\n        let _ = DEALLOCS.fetch_add(1u64, AtomicOrdering.seq_cst);\n        unsafe { DefaultAllocator.default.deallocate(block); }\n    }\n    unsafe fn reallocate(*self, block: RawBlock, layout: Layout) -> !AllocErr RawBlock {\n        unsafe { DefaultAllocator.default.reallocate(block, layout) }\n    }\n}\n\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::trait_static_view_override_and_nested_kill_depth_soundness::alloc_view_union",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};\nuse std.mem.{Allocator, AllocErr, DefaultAllocator, Layout, RawBlock};\n\nstatic DEALLOCS: AtomicU64 = static_atomic_u64(0u64);\nstatic OTHER: AtomicU64 = static_atomic_u64(0u64);\n\nstruct TrackAlloc {}\nunsafe impl Allocator for TrackAlloc {\n    spec fn alloc_state_view(*self) -> MemoryView { union_view(self, DEALLOCS'cell) }\n    fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.allocate(layout)\n    }\n    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.allocate_zeroed(layout)\n    }\n    unsafe fn deallocate(*self, block: RawBlock) {\n        let _ = DEALLOCS.fetch_add(1u64, AtomicOrdering.seq_cst);\n        unsafe { DefaultAllocator.default.deallocate(block); }\n    }\n    unsafe fn reallocate(*self, block: RawBlock, layout: Layout) -> !AllocErr RawBlock {\n        unsafe { DefaultAllocator.default.reallocate(block, layout) }\n    }\n}\n\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::trait_static_view_override_and_nested_kill_depth_soundness::alloc_view_global_root",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};\nuse std.mem.{Allocator, AllocErr, DefaultAllocator, Layout, RawBlock};\n\nstatic DEALLOCS: AtomicU64 = static_atomic_u64(0u64);\nstatic OTHER: AtomicU64 = static_atomic_u64(0u64);\n\nstruct TrackAlloc {}\nunsafe impl Allocator for TrackAlloc {\n    spec fn alloc_state_view(*self) -> MemoryView { .global }\n    fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.allocate(layout)\n    }\n    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.allocate_zeroed(layout)\n    }\n    unsafe fn deallocate(*self, block: RawBlock) {\n        let _ = DEALLOCS.fetch_add(1u64, AtomicOrdering.seq_cst);\n        unsafe { DefaultAllocator.default.deallocate(block); }\n    }\n    unsafe fn reallocate(*self, block: RawBlock, layout: Layout) -> !AllocErr RawBlock {\n        unsafe { DefaultAllocator.default.reallocate(block, layout) }\n    }\n}\n\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::trait_static_view_override_and_nested_kill_depth_soundness::alloc_view_missing",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};\nuse std.mem.{Allocator, AllocErr, DefaultAllocator, Layout, RawBlock};\n\nstatic DEALLOCS: AtomicU64 = static_atomic_u64(0u64);\nstatic OTHER: AtomicU64 = static_atomic_u64(0u64);\n\nstruct TrackAlloc {}\nunsafe impl Allocator for TrackAlloc {\n    \n    fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.allocate(layout)\n    }\n    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.allocate_zeroed(layout)\n    }\n    unsafe fn deallocate(*self, block: RawBlock) {\n        let _ = DEALLOCS.fetch_add(1u64, AtomicOrdering.seq_cst);\n        unsafe { DefaultAllocator.default.deallocate(block); }\n    }\n    unsafe fn reallocate(*self, block: RawBlock, layout: Layout) -> !AllocErr RawBlock {\n        unsafe { DefaultAllocator.default.reallocate(block, layout) }\n    }\n}\n\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7308"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::trait_static_view_override_and_nested_kill_depth_soundness::alloc_view_wrong_static",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};\nuse std.mem.{Allocator, AllocErr, DefaultAllocator, Layout, RawBlock};\n\nstatic DEALLOCS: AtomicU64 = static_atomic_u64(0u64);\nstatic OTHER: AtomicU64 = static_atomic_u64(0u64);\n\nstruct TrackAlloc {}\nunsafe impl Allocator for TrackAlloc {\n    spec fn alloc_state_view(*self) -> MemoryView { OTHER'cell }\n    fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.allocate(layout)\n    }\n    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.allocate_zeroed(layout)\n    }\n    unsafe fn deallocate(*self, block: RawBlock) {\n        let _ = DEALLOCS.fetch_add(1u64, AtomicOrdering.seq_cst);\n        unsafe { DefaultAllocator.default.deallocate(block); }\n    }\n    unsafe fn reallocate(*self, block: RawBlock, layout: Layout) -> !AllocErr RawBlock {\n        unsafe { DefaultAllocator.default.reallocate(block, layout) }\n    }\n}\n\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7308"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::trait_static_view_override_and_nested_kill_depth_soundness::vec_clear_nested_uaf",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.collections.Vec;\nuse std.mem.Box;\n\nfn main() -> i32 {\n    var v = Vec<Box<i32>>.new();\n    v.push(Box<i32>.new(42));\n    let elem_p? = v.get_ref(0usize) else { return 1; };\n    let inner_p: *i32 = elem_p.as_ptr();\n    v.clear();\n    inner_p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7302"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::trait_static_view_override_and_nested_kill_depth_soundness::vec_push_keeps_nested",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse std.collections.Vec;\nuse std.mem.Box;\n\nfn main() -> i32 {\n    var v = Vec<Box<i32>>.new();\n    v.push(Box<i32>.new(42));\n    let elem_p? = v.get_ref(0usize) else { return 1; };\n    let inner_p: *i32 = elem_p.as_ptr();\n    v.push(Box<i32>.new(7));\n    inner_p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::dr_0016_issue_0182_static_purity_and_interprocedural_readonly_soundness::bad_pure_static_var",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstatic var G: i32 = 10;\n\npure fn read_g_pure() -> i32 {\n    unsafe { G }\n}\n\nfn main() -> i32 { read_g_pure() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::dr_0016_issue_0182_static_purity_and_interprocedural_readonly_soundness::bad_pure_helper_static_var",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstatic var G: i32 = 10;\n\nfn read_g() -> i32 { unsafe { G } }\n\npure fn caller_pure() -> i32 { read_g() }\n\nfn main() -> i32 { caller_pure() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::dr_0016_issue_0182_static_purity_and_interprocedural_readonly_soundness::bad_pure_atomic",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};\n\nstatic C: AtomicU64 = static_atomic_u64(1u64);\n\npure fn read_atomic_pure() -> u64 {\n    C.load(AtomicOrdering.relaxed)\n}\n\nfn main() -> i32 { read_atomic_pure().as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::dr_0016_issue_0182_static_purity_and_interprocedural_readonly_soundness::bad_interproc_write",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstatic IMM: i32 = 10;\n\nfn smash(p: *i32) {\n    p.* = 42;\n}\n\nfn main() -> i32 {\n    smash(IMM.ref);\n    IMM\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7305"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::dr_0016_issue_0182_static_purity_and_interprocedural_readonly_soundness::bad_interproc_array_write",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstatic ARR: Array<i32, 2> = [1, 2];\n\nfn smash(p: *i32) {\n    p.* = 99;\n}\n\nfn main() -> i32 {\n    let q = ARR.ref[0usize];\n    smash(q);\n    ARR[0usize].*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7305"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::dr_0016_issue_0182_static_purity_and_interprocedural_readonly_soundness::bad_laundered_write",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstatic IMM: i32 = 10;\n\nfn get_imm() -> *i32 { IMM.ref }\n\nfn smash(p: *i32) { p.* = 42; }\n\nfn main() -> i32 {\n    smash(get_imm());\n    IMM\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7305"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::dr_0016_issue_0182_static_purity_and_interprocedural_readonly_soundness::bad_pure_nominal",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct UserCell { val: i32 }\nunsafe impl std.sync.Sync for UserCell {}\n\nstatic CELL: UserCell = UserCell { val: 7 };\n\npure fn read_cell_pure() -> i32 {\n    CELL.val\n}\n\nfn main() -> i32 { read_cell_pure() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::dr_0016_issue_0182_static_purity_and_interprocedural_readonly_soundness::good_dr0016",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};\n\nstatic K: i32 = 12;\nstatic LUT: Array<u8, 4> = [1u8, 2u8, 3u8, 4u8];\nstatic P: Tuple<i32, i32> = (10, 20);\nstatic C: AtomicU64 = static_atomic_u64(0u64);\nstatic var V: i32 = 0;\n\npure fn pure_sum() -> i32 {\n    let _lut = LUT;\n    let (pa, pb) = P;\n    K + pa + pb\n}\n\nfn smash(p: *i32) {\n    p.* = p.* + 5;\n}\n\nfn main() -> i32 {\n    let s = pure_sum();\n    let _ = C.fetch_add(7u64, AtomicOrdering.seq_cst);\n    let c = C.load(AtomicOrdering.seq_cst).as(i32);\n    unsafe {\n        V = 1;\n        smash(V.ref);\n    }\n    let v = unsafe { V };\n    if s == 42 and c == 7 and v == 6 {\n        return 0;\n    }\n    1\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::dr_0016_ground_static_array_indexing_preserves_impl_readonly_outcomes::good_static_index",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstatic LUT: Array<i32, 4> = [10, 20, 30, 40];\nstatic LUT2D: Array<Array<u8, 4>, 2> = [\n    [1u8, 2u8, 3u8, 4u8],\n    [5u8, 6u8, 7u8, 8u8],\n];\n\nfn lookup_1d(i: usize) -> i32 {\n    LUT[i].*\n}\n\nfn lookup_2d(r: usize, c: usize) -> u8 {\n    LUT2D[r][c].*\n}\n\nfn main() -> i32 {\n    let a = lookup_1d(2usize);\n    let b = lookup_2d(1usize, 3usize).as(i32);\n    if a == 30 and b == 8 {\n        return 0;\n    }\n    1\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::dr_0016_ground_static_array_indexing_preserves_impl_readonly_outcomes::bad_unannotated_impl",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstatic LUT: Array<i32, 4> = [10, 20, 30, 40];\n\ntrait Probe {\n    fn touch(*self) -> i32;\n}\n\nimpl Probe for Array<T, N> where T, N: usize {\n    fn touch(*self) -> i32 { 1 }\n}\n\nfn main() -> i32 {\n    LUT.touch()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7305"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::dr_0016_ground_static_array_indexing_preserves_impl_readonly_outcomes::bad_write_via_index",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstatic LUT: Array<i32, 4> = [10, 20, 30, 40];\n\nfn main() -> i32 {\n    let p = LUT[1usize];\n    p.* = 99;\n    LUT[1usize].*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7305"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0423_empty_carried_record_and_noncapturing_closure_separation::good_records",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse std.collections.Vec;\n\nstruct Item {\n    index: u32,\n}\n\nstruct Idx where Tag {\n    raw: u32,\n}\n\nstruct DefTag {}\n\nstruct Meta {\n    bits: u8,\n    range: Tuple<u32, u32>,\n}\n\nenum Definition {\n    empty,\n    coded(Idx<DefTag>, ?Meta, Array<u8, 2>),\n}\n\nfn accept_item(p: *Vec<Item>, value: Item)\nwhere\n    requires separated(p.buffer(), value'reach),\n{}\n\nfn accept_def(p: *Vec<Definition>, value: Definition)\nwhere\n    requires separated(p.buffer(), value'reach),\n{}\n\npub fn store_local(p: *Vec<Item>, n: u32) {\n    let value = Item { index: n };\n    accept_item(p, value);\n}\n\npub fn store_param(p: *Vec<Item>, value: Item) {\n    accept_item(p, value);\n}\n\npub fn store_def(p: *Vec<Definition>, def: Definition) {\n    accept_def(p, def);\n}\n\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0423_empty_carried_record_and_noncapturing_closure_separation::good_closure",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nfn accept(p: *i32, f: %c fn(i32) -> i32)\nwhere\n    c: Type.vars.Closure,\n    requires separated(p, f'reach),\n{}\n\nfn inc(n: i32) -> i32 { n + 1i32 }\n\npub fn store(p: *i32) {\n    accept(p, |n: i32| n + 1i32);\n    let cb = |n: i32| n + 2i32;\n    accept(p, cb);\n    accept(p, inc);\n}\n\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0423_empty_carried_record_and_noncapturing_closure_separation::good_stm",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.sync.stm.{StmErr, TVar, Tx, atomically};\n\npub fn main() -> i32 {\n    var cell = TVar<i32>.new(20i32);\n    let p = cell.ref;\n    atomically(\n        |tx: *Tx| -> !StmErr i32 {\n            p.modify(tx, |n: i32| n + 1i32)!;\n            tx.modify(p, |n: i32| n * 2i32)!;\n            p.read(tx)!\n        },\n    )\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0423_empty_carried_record_and_noncapturing_closure_separation::bad_alias_closure",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn accept(p: *i32, f: %c fn(i32) -> i32)\nwhere\n    c: Type.vars.Closure,\n    requires separated(p, f'reach),\n{}\n\npub fn store(p: *i32) {\n    accept(p, |n: i32| n + p.*);\n}\n\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7307"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0423_empty_carried_record_and_noncapturing_closure_separation::bad_ptr_record",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.collections.Vec;\n\nstruct Carrying {\n    ptr: *i32,\n}\n\nfn accept(p: *Vec<Carrying>, value: Carrying)\nwhere\n    requires separated(p.buffer(), value'reach),\n{}\n\npub fn store(p: *Vec<Carrying>, value: Carrying) {\n    accept(p, value);\n}\n\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7307"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0423_empty_carried_record_and_noncapturing_closure_separation::bad_opaque_generic",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn accept(p: *i32, f: %c fn(i32) -> i32)\nwhere\n    c: Type.vars.Closure,\n    requires separated(p, f'reach),\n{}\n\npub fn forward(p: *i32, f: %c fn(i32) -> i32)\nwhere\n    c: Type.vars.Closure,\n{\n    accept(p, f);\n}\n\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7307"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0422_drop_outcomes_projection_and_branch_soundness::good_drop_outcomes",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nenum MyErr { Fail }\n\npub fn discard(value: T)\nwhere\n    T,\n    outcomes value'drop_outcomes,\n{}\n\npub fn forward_discard(value: T)\nwhere\n    T,\n    outcomes value'drop_outcomes,\n{\n    discard(value);\n}\n\npure fn pure_discard_copy() -> i32 {\n    discard(42i32);\n    forward_discard(10i32);\n    42\n}\n\npure fn pure_opt_map_both(x: ?i32) -> i32 {\n    x.map(|n: i32| n + 1) match {\n        v? => v,\n        null => 0,\n    }\n}\n\nfn check_both_branches() -> i32 {\n    let some_v: ?i32 = 10;\n    let none_v: ?i32 = null;\n    let a = pure_opt_map_both(some_v);\n    let b = pure_opt_map_both(none_v);\n    let c = some_v.map_or(7, |n: i32| n + 2);\n    let d = none_v.map_or(7, |n: i32| n + 2);\n    let e = some_v.zip_with(none_v, |x: i32, y: i32| x + y) match {\n        v? => v,\n        null => 3,\n    };\n    let ok_r: !MyErr i32 = 5!;\n    let err_r: !MyErr i32 = error MyErr.Fail;\n    let f = if ok_r.is_ok_and(|n: i32| n == 5) { 1 } else { 0 };\n    let g = if err_r.is_ok_and(|n: i32| n == 5) { 100 } else { 2 };\n    if pure_discard_copy() == 42 and a == 11 and b == 0 and c == 12 and d == 7 and e == 3 and f == 1 and g == 2 {\n        return 0;\n    }\n    1\n}\n\nfn main() -> i32 {\n    check_both_branches()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0422_drop_outcomes_projection_and_branch_soundness::bad_discard_empty",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn discard_empty(value: T)\nwhere\n    T,\n    outcomes empty_effect(),\n{}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0422_drop_outcomes_projection_and_branch_soundness::bad_wrong_param",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn discard_wrong(a: T, b: U)\nwhere\n    T, U,\n    outcomes a'drop_outcomes,\n{}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0422_drop_outcomes_projection_and_branch_soundness::bad_call_under_drop",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn call_under_drop(f: %c fn() -> i32) -> i32\nwhere\n    c: Type.vars.Closure,\n    outcomes f'drop_outcomes,\n{\n    f()\n}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0422_drop_outcomes_projection_and_branch_soundness::bad_system_under_drop",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn do_io() where outcomes system() {}\n\npub fn system_under_drop(value: T)\nwhere\n    T,\n    outcomes value'drop_outcomes,\n{\n    do_io();\n}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0422_drop_outcomes_projection_and_branch_soundness::bad_missing_null_drop",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn bad_map(opt: ?T, f: %c fn(T) -> i32) -> i32\nwhere\n    T,\n    c: Type.vars.Closure,\n    outcomes opt match {\n        value? => f(value)'call_outcomes,\n        null => empty_effect(),\n    },\n{\n    opt match {\n        value? => f(value),\n        null => 0,\n    }\n}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0422_drop_outcomes_projection_and_branch_soundness::bad_missing_default_drop",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn bad_map_or(opt: ?T, default_val: U, f: %c fn(T) -> U) -> U\nwhere\n    T, U,\n    c: Type.vars.Closure,\n    outcomes opt match {\n        value? => f(value)'call_outcomes,\n        null => f'drop_outcomes,\n    },\n{\n    opt match {\n        value? => f(value),\n        null => default_val,\n    }\n}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0422_drop_outcomes_projection_and_branch_soundness::bad_pure_generic_drop",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn discard(value: T)\nwhere\n    T,\n    outcomes value'drop_outcomes,\n{}\n\npure fn bad_pure(value: T) where T {\n    discard(value);\n}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0422_drop_outcomes_projection_and_branch_soundness::bad_concrete_io_drop",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn do_io() where outcomes system() {}\n\nstruct IoDrop { id: i32 }\nimpl Drop for IoDrop {\n    fn drop(*self) where outcomes system() {\n        do_io();\n    }\n}\n\npub fn discard(value: T)\nwhere\n    T,\n    outcomes value'drop_outcomes,\n{}\n\nfn bad_caller() where outcomes empty_effect() {\n    let g = IoDrop { id: 1 };\n    discard(g);\n}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_verify_wave2_soundness_e2e::issue_0422_drop_outcomes_projection_and_branch_soundness::bad_pure_capture_io_drop",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn do_io() where outcomes system() {}\n\nstruct IoDrop { id: i32 }\nimpl Drop for IoDrop {\n    fn drop(*self) where outcomes system() {\n        do_io();\n    }\n}\n\npure fn bad_pure_opt_map() -> i32 {\n    let g = IoDrop { id: 1 };\n    let opt: ?i32 = null;\n    opt.map(|n: i32| { let _ = g; n + 1 }) match {\n        v? => v,\n        null => 0,\n    }\n}\nfn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7501"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

@@ -1,0 +1,405 @@
+{
+  "source_rs": "compiler/luna/tests/soundness_wave6_e2e.rs",
+  "group": "soundness_waves",
+  "cases": [
+    {
+      "id": "soundness_wave6_e2e::evaluated_abi_controls_external_linkage",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use attrs.abi as convention;\n^convention(.c)\nunsafe fn abs(value: i32) -> i32;\nfn main() -> i32 { unsafe { abs(-42) } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Aliased ^convention(.c) controls external C linkage."
+    },
+    {
+      "id": "soundness_wave6_e2e::wave6_runtime_soundness_o0_and_o2::combined",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.collections.Vec;\nuse std.mem.Box;\nuse std.simd.Simd;\nuse std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};\n\nstatic DROPS_0113: AtomicU64 = static_atomic_u64(0u64);\nstatic COUNTER_0120: AtomicU64 = static_atomic_u64(0u64);\nstatic DROPS_0124: AtomicU64 = static_atomic_u64(0u64);\n\n-- \u2500\u2500 Issue 0107: Saturating float-to-int & Simd.cast \u2500\u2500\nfn f2i(x: f64) -> i32 { x.as(i32) }\nfn f2u(x: f64) -> u32 { x.as(u32) }\nfn simd_f2i(v: Simd<f32, 4>) -> Simd<i32, 4> { v.cast(i32) }\nfn simd_f2u(v: Simd<f32, 4>) -> Simd<u32, 4> { v.cast(u32) }\n\nfn test_0107() -> i32 {\n    let z: f64 = 0.0;\n    let r_nan = f2i(z / z);\n    let r_neg = f2u(-1.0);\n    let r_inf = f2i(1.0 / z);\n    let r_ninf = f2i(-1.0 / z);\n    let r_big = f2i(1.0e20);\n\n    let zf: f32 = 0.0f32;\n    let sn = simd_f2i(Simd<f32, 4>.splat(zf / zf)).get(0usize).unwrap_or(99);\n    let su = simd_f2u(Simd<f32, 4>.splat(-1.0f32)).get(0usize).unwrap_or(99u32);\n    let si = simd_f2i(Simd<f32, 4>.splat(1.0f32 / zf)).get(0usize).unwrap_or(0);\n\n    if r_nan != 0 { return 1; }\n    if r_neg != 0u32 { return 2; }\n    if r_inf != 2147483647 { return 3; }\n    if r_ninf != -2147483648 { return 4; }\n    if r_big != 2147483647 { return 5; }\n    if sn != 0 { return 6; }\n    if su != 0u32 { return 7; }\n    if si != 2147483647 { return 8; }\n    0\n}\n\n-- \u2500\u2500 Issue 0111: Occurrence-typed ?T narrowing \u2500\u2500\nstruct Pair111 { a: i32, b: i32 }\nderive Clone, Copy for Pair111;\n\nfn read_pair_ptr(p: *Pair111) -> i32 { p.a.* + p.b.* }\n\nfn test_0111() -> i32 {\n    var v: i32 = 42;\n    let xp: ?*i32 = v.ref;\n    let got_ptr = if xp != null { xp.* } else { 0 };\n    if got_ptr != 42 { return 11; }\n\n    let xi: ?i32 = 42;\n    let got_i = if xi != null { xi + 1 } else { 0 };\n    if got_i != 43 { return 12; }\n\n    let op: ?Pair111 = Pair111 { a: 30, b: 12 };\n    let got_struct = if op != null {\n        op.a + op.b\n    } else {\n        0\n    };\n    if got_struct != 42 { return 13; }\n\n    let nested: ??i32 = 42;\n    let got_nested = if nested != null {\n        if nested != null { nested + 1 } else { 0 }\n    } else {\n        0\n    };\n    if got_nested != 43 { return 14; }\n    0\n}\n\n-- \u2500\u2500 Issue 0114: C ABI large struct sret/byval \u2500\u2500\n^attrs.abi(.c)\nstruct BigC {\n    a: u64,\n    b: u64,\n    c: u64,\n    d: u64,\n}\nderive Clone, Copy for BigC;\n\n^attrs.abi(.c)\nfn add_big(x: BigC, y: BigC) -> BigC {\n    BigC { a: x.a + y.a, b: x.b + y.b, c: x.c + y.c, d: x.d + y.d }\n}\n\nfn test_0114() -> i32 {\n    let r = add_big(\n        BigC { a: 1u64, b: 2u64, c: 3u64, d: 4u64 },\n        BigC { a: 10u64, b: 10u64, c: 10u64, d: 2u64 },\n    );\n    if (r.a + r.b + r.c + r.d).as(i32) != 42 { return 21; }\n    0\n}\n\n-- \u2500\u2500 Issue 0113: ErrorResult wildcard & let-else drops \u2500\u2500\nstruct DropErr113 { code: i32 }\nimpl Drop for DropErr113 {\n    fn drop(*self) { let _ = DROPS_0113.fetch_add(1u64, AtomicOrdering.relaxed); }\n}\nstruct DropOk113 { val: i32 }\nimpl Drop for DropOk113 {\n    fn drop(*self) { let _ = DROPS_0113.fetch_add(10u64, AtomicOrdering.relaxed); }\n}\nenum SimpleErr113 { Fail }\n\nfn fail_113() -> !DropErr113 i32 { error DropErr113 { code: 5 } }\nfn ok_113() -> !SimpleErr113 DropOk113 { DropOk113 { val: 7 } }\nfn both_ok_113() -> !DropErr113 DropOk113 { DropOk113 { val: 9 } }\n\nfn let_else_fail_113() -> i32 {\n    let v! = fail_113() else { return 10; };\n    v\n}\n\nfn let_else_ok_113() -> i32 {\n    let v! = both_ok_113() else { return 0; };\n    v.val\n}\n\nfn test_0113() -> i32 {\n    -- 1) Temporary error wildcard: +1\n    let _ = fail_113() match { v! => v, error _ => 10 };\n    if DROPS_0113.load(AtomicOrdering.relaxed) != 1u64 { return 31; }\n\n    -- 2) Temporary ok wildcard: +10 (total 11)\n    let _ = ok_113() match { _! => 10, error _ => 0 };\n    if DROPS_0113.load(AtomicOrdering.relaxed) != 11u64 { return 32; }\n\n    -- 3) Named error binding (must drop exactly once, not twice!): +1 (total 12)\n    let _ = fail_113() match { v! => v, error e => e.code };\n    if DROPS_0113.load(AtomicOrdering.relaxed) != 12u64 { return 33; }\n\n    -- 4) `let v! = fail() else { return 10; };`: +1 (total 13)\n    let r1 = let_else_fail_113();\n    if r1 != 10 or DROPS_0113.load(AtomicOrdering.relaxed) != 13u64 { return 34; }\n\n    -- 5) `let v! = both_ok() else { ... }` moving DropOk113 (must drop once at fn exit, not twice!): +10 (total 23)\n    let r2 = let_else_ok_113();\n    if r2 != 9 or DROPS_0113.load(AtomicOrdering.relaxed) != 23u64 { return 35; }\n\n    -- 6) Named local in inner block with error wildcard (drops once at block exit!): +1 (total 24)\n    if true {\n        let res = fail_113();\n        let _ = res match { v! => v, error _ => 10 };\n    }\n    if DROPS_0113.load(AtomicOrdering.relaxed) != 24u64 { return 36; }\n    0\n}\n\n-- \u2500\u2500 Issue 0120: Trait specialization side effects preserved at -O2 \u2500\u2500\ntrait Act120 { fn run() -> i32; }\nimpl Act120 for T where T { fn run() -> i32 { 1 } }\nimpl Act120 for u64 {\n    fn run() -> i32 {\n        let _ = COUNTER_0120.fetch_add(41u64, AtomicOrdering.relaxed);\n        1\n    }\n}\nfn call_act_120() -> i32 where T { T.as(Act120).run() }\nfn wrapper_120() -> i32 {\n    let _ = call_act_120<u64>();\n    1\n}\n\nfn test_0120() -> i32 {\n    let a = wrapper_120();\n    let c = COUNTER_0120.load(AtomicOrdering.relaxed).as(i32);\n    if a + c != 42 { return 41; }\n    0\n}\n\n-- \u2500\u2500 Issue 0124: Vec self-append & self-extend_from_slice \u2500\u2500\nstruct Tracked124 { id: i32 }\nimpl Drop for Tracked124 {\n    fn drop(*self) { let _ = DROPS_0124.fetch_add(1u64, AtomicOrdering.relaxed); }\n}\n\nfn test_0124() -> i32 {\n    -- Self-append on non-Copy Drop element: must be no-op and drop exactly once!\n    if true {\n        var vt = Vec<Tracked124>.new();\n        vt.push(Tracked124 { id: 1 });\n        vt.append(vt.ref);\n        if vt.len() != 1usize { return 51; }\n    }\n    if DROPS_0124.load(AtomicOrdering.relaxed) != 1u64 { return 52; }\n\n    -- Self-append on Vec<Box<i32>>: no double-free!\n    if true {\n        var vb = Vec<Box<i32>>.new();\n        vb.push(Box<i32>.new(11));\n        vb.append(vb.ref);\n        if vb.len() != 1usize { return 53; }\n        let got = vb.get_ref(0usize) match { b? => b.get(), null => 0 };\n        if got != 11 { return 54; }\n    }\n\n    -- Self-overlapping extend_from_slice when len == cap == 4 (reallocates!)\n    var vn = Vec<i32>.with_capacity(4usize);\n    vn.push(10);\n    vn.push(20);\n    vn.push(30);\n    vn.push(40);\n    vn.extend_from_slice(vn.as_slice());\n    if vn.len() != 8usize { return 55; }\n    if vn.get(0usize).unwrap_or(0) != 10 or vn.get(4usize).unwrap_or(0) != 10 { return 56; }\n    if vn.get(3usize).unwrap_or(0) != 40 or vn.get(7usize).unwrap_or(0) != 40 { return 57; }\n\n    -- for_each_ref + with_ref safe usage\n    var sum: i32 = 0;\n    vn.for_each_ref(|p: *i32| { sum = sum + p.*; });\n    if sum != 200 { return 58; }\n    let first = vn.with_ref(0usize, |p: *i32| -> i32 { p.* }).unwrap_or(0);\n    if first != 10 { return 59; }\n    0\n}\n\n-- \u2500\u2500 Issue 0110: Direct struct literal with capturing contextual closure \u2500\u2500\nstruct Holder110 where c: Type.vars.Closure {\n    f: %c fn(i32) -> i32,\n}\n\nfn test_0110() -> i32 {\n    let base: i32 = 10;\n    let h = Holder110 { f: |x: i32| -> i32 { x + base } };\n    if (h.f)(32) != 42 { return 61; }\n    0\n}\n\n-- \u2500\u2500 Issue 0112: Closure mutating outer `var` locals (including Box replacement!) \u2500\u2500\nstruct Pair112 { a: i32, b: i32 }\n\nfn test_0112() -> i32 {\n    var n: i32 = 10;\n    let set = || { n = 42; };\n    set();\n    if n != 42 { return 62; }\n\n    var m: i32 = 10;\n    let inc = || { m += 32; };\n    inc();\n    if m != 42 { return 63; }\n\n    var p = Pair112 { a: 10, b: 20 };\n    let mut_fld = || { p.a = 42; };\n    mut_fld();\n    if p.a != 42 { return 64; }\n\n    var b = Box<i32>.new(10);\n    let replace = || { b = Box<i32>.new(42); };\n    replace();\n    if b.get() != 42 { return 65; }\n    0\n}\n\n-- \u2500\u2500 Issue 0115: Value-to-dyn Trait `.as(dyn Trait)` local drop + `%c dyn Trait` \u2500\u2500\nstatic DROPS_0115: AtomicU64 = static_atomic_u64(0u64);\ntrait Speak115 { fn val(*self) -> i32; }\nstruct Loud115 { n: i32 }\nimpl Drop for Loud115 {\n    fn drop(*self) { let _ = DROPS_0115.fetch_add(1u64, AtomicOrdering.relaxed); }\n}\nimpl Speak115 for Loud115 {\n    fn val(*self) -> i32 { self.n.* }\n}\nfn use_dyn_115(d: %c *dyn Speak115) -> i32 where c: Type.vars.Closure { d.val() }\n\nfn test_0115() -> i32 {\n    let r = if true {\n        let l1 = Loud115 { n: 10 };\n        let d = l1.ref.as(*dyn Speak115);\n        d.val()\n    } else {\n        0\n    };\n    if r != 10 or DROPS_0115.load(AtomicOrdering.relaxed) != 1u64 { return 66; }\n    let r2 = if true {\n        let l2 = Loud115 { n: 32 };\n        use_dyn_115(l2.ref.as(*dyn Speak115))\n    } else {\n        0\n    };\n    if r2 != 32 or DROPS_0115.load(AtomicOrdering.relaxed) != 2u64 { return 67; }\n    0\n}\n\n-- \u2500\u2500 Issue 0119: Float range patterns match actual bounds (not Wild) \u2500\u2500\nfn classify_f64(x: f64) -> i32 {\n    x match {\n        ..0.0 => 1,\n        0.0..10.0 => 2,\n        10.0.. => 3,\n        _ => 4,\n    }\n}\n\nfn test_0119() -> i32 {\n    let z: f64 = 0.0;\n    if classify_f64(-1.5) != 1 { return 68; }\n    if classify_f64(5.0) != 2 { return 69; }\n    if classify_f64(25.0) != 3 { return 70; }\n    if classify_f64(z / z) != 4 { return 71; }\n    0\n}\n\n-- \u2500\u2500 Issue 0120 Repro B: Generic `x.as(Pick).val()` on `*T` dispatches specialized impl \u2500\u2500\ntrait Pick120 { fn val(*self) -> i32; }\nimpl Pick120 for T where T { fn val(*self) -> i32 { 10 } }\nimpl Pick120 for i32 { fn val(*self) -> i32 { 20 } }\nfn call_pick_gen(x: *T) -> i32 where T { x.as(Pick120).val() }\n\nfn test_0120_dispatch() -> i32 {\n    var n: i32 = 5;\n    let direct = n.as(Pick120).val();\n    let via_gen = call_pick_gen(n.ref);\n    if direct != 20 or via_gen != 20 { return 72; }\n    0\n}\n\npub fn main() -> i32 {\n    let r1 = test_0107();\n    if r1 != 0 { return r1; }\n    let r2 = test_0111();\n    if r2 != 0 { return r2; }\n    let r3 = test_0114();\n    if r3 != 0 { return r3; }\n    let r4 = test_0113();\n    if r4 != 0 { return r4; }\n    let r5 = test_0120();\n    if r5 != 0 { return r5; }\n    let r6 = test_0124();\n    if r6 != 0 { return r6; }\n    let r7 = test_0110();\n    if r7 != 0 { return r7; }\n    let r8 = test_0112();\n    if r8 != 0 { return r8; }\n    let r9 = test_0115();\n    if r9 != 0 { return r9; }\n    let r10 = test_0119();\n    if r10 != 0 { return r10; }\n    let r11 = test_0120_dispatch();\n    if r11 != 0 { return r11; }\n    42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 6 runtime soundness (0107, 0110, 0111, 0112, 0113, 0114, 0115, 0119, 0120, 0124)."
+    },
+    {
+      "id": "soundness_wave6_e2e::wave6_runtime_soundness_o0_and_o2::0120_spec_trap",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "trait Bad120 {\n    assoc Out: Type;\n    fn make(x: usize) -> Self.as(Bad120).Out;\n}\nimpl Bad120 for T where T {\n    assoc Out: Type = usize;\n    fn make(x: usize) -> usize { x }\n}\nimpl Bad120 for u64 {\n    assoc Out: Type = *i32;\n    fn make(x: usize) -> *i32 {\n        let _ = x;\n        builtin.control.runtime_abort()\n    }\n}\nfn call_gen(x: usize) -> T.as(Bad120).Out where T {\n    T.as(Bad120).make(x)\n}\npub fn main() -> i32 {\n    let p: *i32 = call_gen<u64>(0x1000usize);\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0120: specialized impl calling runtime_abort() must trap at -O0 and -O2."
+    },
+    {
+      "id": "soundness_wave6_e2e::wave6_compile_time_soundness_rejections::0109_pathbuf_as_path_push",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.path.PathBuf;\npub fn main() -> i32 {\n    var pb = PathBuf.from_str(\"hello\");\n    let p = pb.as_path();\n    pb.push(\"world\");\n    p.as_str().byte(0u64).unwrap_or(0u8).as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 6 compile-time soundness rejection (0109_pathbuf_as_path_push)."
+    },
+    {
+      "id": "soundness_wave6_e2e::wave6_compile_time_soundness_rejections::0109_pathbuf_as_str_pop",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.path.PathBuf;\npub fn main() -> i32 {\n    var pb = PathBuf.from_str(\"/a/b\");\n    let s = pb.as_str();\n    let _ = pb.pop();\n    s.byte(0u64).unwrap_or(0u8).as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 6 compile-time soundness rejection (0109_pathbuf_as_str_pop)."
+    },
+    {
+      "id": "soundness_wave6_e2e::wave6_compile_time_soundness_rejections::0121_atomic_ptr_new_safe",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.sync.atomics.{AtomicPtr, AtomicOrdering};\npub fn main() -> i32 {\n    var x: i32 = 42;\n    let ap = AtomicPtr<i32>.new(x.ref);\n    ap.load(AtomicOrdering.relaxed).*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 6 compile-time soundness rejection (0121_atomic_ptr_new_safe)."
+    },
+    {
+      "id": "soundness_wave6_e2e::wave6_compile_time_soundness_rejections::0121_atomic_ptr_rc_send_sync",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.sync.atomics.AtomicPtr;\nuse std.sync.{Send, Sync};\nuse std.mem.Rc;\nfn require_send(x: T) where T :- Send { let _ = x; }\npub fn main() -> i32 {\n    var r = Rc<i32>.new(42);\n    let ap = unsafe { AtomicPtr<Rc<i32>>.new(r.ref) };\n    require_send(ap);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 6 compile-time soundness rejection (0121_atomic_ptr_rc_send_sync)."
+    },
+    {
+      "id": "soundness_wave6_e2e::wave6_compile_time_soundness_rejections::0124_vec_pop_invalidates_ref",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.Vec;\npub fn main() -> i32 {\n    var v = Vec<i32>.new();\n    v.push(11);\n    let p? = v.get_ref(0usize) else { return 0; };\n    let _ = v.pop();\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 6 compile-time soundness rejection (0124_vec_pop_invalidates_ref)."
+    },
+    {
+      "id": "soundness_wave6_e2e::wave6_compile_time_soundness_rejections::0124_vec_truncate_invalidates_ref",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.Vec;\npub fn main() -> i32 {\n    var v = Vec<i32>.new();\n    v.push(11);\n    let p? = v.get_ref(0usize) else { return 0; };\n    v.truncate(0usize);\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 6 compile-time soundness rejection (0124_vec_truncate_invalidates_ref)."
+    },
+    {
+      "id": "soundness_wave6_e2e::wave6_compile_time_soundness_rejections::0124_vec_set_invalidates_ref",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.Vec;\npub fn main() -> i32 {\n    var v = Vec<i32>.new();\n    v.push(11);\n    let p? = v.get_ref(0usize) else { return 0; };\n    let _ = v.set(0usize, 22);\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 6 compile-time soundness rejection (0124_vec_set_invalidates_ref)."
+    },
+    {
+      "id": "soundness_wave6_e2e::wave6_compile_time_soundness_rejections::0124_vec_append_invalidates_ref",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.Vec;\npub fn main() -> i32 {\n    var v = Vec<i32>.new();\n    var other = Vec<i32>.new();\n    v.push(11);\n    other.push(22);\n    let p? = v.get_ref(0usize) else { return 0; };\n    v.append(other.ref);\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 6 compile-time soundness rejection (0124_vec_append_invalidates_ref)."
+    },
+    {
+      "id": "soundness_wave6_e2e::wave6_compile_time_soundness_rejections::0124_vec_remove_invalidates_ref",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.Vec;\npub fn main() -> i32 {\n    var v = Vec<i32>.new();\n    v.push(11);\n    let p? = v.get_ref(0usize) else { return 0; };\n    let _ = v.remove(0usize);\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 6 compile-time soundness rejection (0124_vec_remove_invalidates_ref)."
+    },
+    {
+      "id": "soundness_wave6_e2e::wave6_compile_time_soundness_rejections::0124_vec_shrink_invalidates_ref",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.Vec;\npub fn main() -> i32 {\n    var v = Vec<i32>.with_capacity(16usize);\n    v.push(11);\n    let p? = v.get_ref(0usize) else { return 0; };\n    v.shrink_to_fit();\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 6 compile-time soundness rejection (0124_vec_shrink_invalidates_ref)."
+    },
+    {
+      "id": "soundness_wave6_e2e::wave6_compile_time_soundness_rejections::0124_vec_with_ref_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.Vec;\npub fn main() -> i32 {\n    var v = Vec<i32>.new();\n    v.push(11);\n    let p? = v.with_ref(0usize, |ptr: *i32| -> *i32 { ptr }) else { return 0; };\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 6 compile-time soundness rejection (0124_vec_with_ref_escape)."
+    },
+    {
+      "id": "soundness_wave6_e2e::wave6_compile_time_soundness_rejections::0124_vec_extend_from_slice_invalidates_slice",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.Vec;\npub fn main() -> i32 {\n    var v = Vec<i32>.new();\n    v.push(11);\n    let sl = v.as_slice();\n    v.extend_from_slice(sl);\n    sl[0usize].*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 6 compile-time soundness rejection (0124_vec_extend_from_slice_invalidates_slice)."
+    }
+  ]
+}

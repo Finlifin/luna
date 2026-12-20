@@ -1,0 +1,453 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_bitvec_opt_codegen_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_bitvec_opt_codegen_e2e::bitvec_opt_ir_o0_and_assembly_o2_verify_mechanical_idioms::idioms_ir_o0",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\npub pure fn bv_xor_u8(a: u8, b: u8) -> u8 {\n    let ab = a'bitvec;\n    let bb = b'bitvec;\n    ((ab and (not bb)) or ((not ab) and bb)).as(u8)\n}\n\npub pure fn bv_bswap16_inline(w: u16) -> u16 {\n    (w'bitvec[0..8] ++ w'bitvec[8..16]).as(u16)\n}\n\npub pure fn bv_bswap16_via_lets(w: u16) -> u16 {\n    let bits = w'bitvec;\n    let lo = bits[0..8];\n    let hi = bits[8..16];\n    (lo ++ hi).as(u16)\n}\n\npub pure fn bv_bswap32(w: u32) -> u32 {\n    let b = w'bitvec;\n    (b[0..8] ++ b[8..16] ++ b[16..24] ++ b[24..32]).as(u32)\n}\n\npub pure fn bv_rotr32_by7(w: u32) -> u32 {\n    let b = w'bitvec;\n    (b[0..7] ++ b[7..32]).as(u32)\n}\n\npub pure fn bv_cross_slice(a: u8, b: u8, c: u8) -> u8 {\n    ((a'bitvec ++ b'bitvec) ++ c'bitvec)[4..12].as(u8)\n}\n\npub pure fn bv_pack_hex4(d0: u32, d1: u32, d2: u32, d3: u32) -> u32 {\n    (d0'bitvec[0..4] ++ d1'bitvec[0..4] ++ d2'bitvec[0..4] ++ d3'bitvec[0..4]).as(u32)\n}\n\npub pure fn bv_pack_utf8_4(ws: BitVec<3>, xs: BitVec<6>, ys: BitVec<6>, zs: BitVec<6>) -> u32 {\n    (ws ++ xs ++ ys ++ zs).as(u32)\n}\n\npub pure fn bv_multi_out(a: u8, b: u8) -> Tuple<u8, u8> {\n    let ab = a'bitvec;\n    let bb = b'bitvec;\n    let x = (ab and (not bb)) or ((not ab) and bb);\n    (x.as(u8), (x and ab).as(u8))\n}\n\npub fn main() -> i32 {\n    if bv_xor_u8(0xAAu8, 0x0Fu8) != 0xA5u8 { return 1i32; }\n    if bv_xor_u8(0x5Cu8, 0x5Cu8) != 0x00u8 { return 2i32; }\n\n    if bv_bswap16_inline(0x1234u16) != 0x3412u16 { return 3i32; }\n    if bv_bswap16_via_lets(0xBEEFu16) != 0xEFBEu16 { return 4i32; }\n\n    if bv_bswap32(0x12345678u32) != 0x78563412u32 { return 5i32; }\n\n    -- 0x00000081 rotated right by 7 => bit 0 moves to bit 25 (0x02000000), bit 7 moves to bit 0 (0x1)\n    if bv_rotr32_by7(0x00000081u32) != 0x02000001u32 { return 6i32; }\n\n    -- 0xABCDEF[4..12] == 0xDE\n    if bv_cross_slice(0xABu8, 0xCDu8, 0xEFu8) != 0xDEu8 { return 7i32; }\n\n    if bv_pack_hex4(0xAu32, 0xBu32, 0xCu32, 0xDu32) != 0xABCDu32 { return 8i32; }\n\n    -- U+1F600: ws=0, xs=0x1F, ys=0x18, zs=0x00\n    if bv_pack_utf8_4(0u3'bitvec, 0x1Fu6'bitvec, 0x18u6'bitvec, 0u6'bitvec) != 0x1F600u32 {\n        return 9i32;\n    }\n\n    let (m0, m1) = bv_multi_out(0xCAu8, 0x35u8);\n    if m0 != 0xFFu8 or m1 != 0xCAu8 { return 10i32; }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "xor i8",
+          "%bv_xor",
+          "llvm.bswap.i32",
+          "llvm.fshr.i32",
+          "bv_shl",
+          "bv_or",
+          "bv_mo",
+          "bv_xor"
+        ],
+        "ir_absent": [
+          "i24",
+          "bitcat"
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_bitvec_opt_codegen_e2e::bitvec_opt_ir_o0_and_assembly_o2_verify_mechanical_idioms::idioms_asm_o2",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\npub pure fn bv_xor_u8(a: u8, b: u8) -> u8 {\n    let ab = a'bitvec;\n    let bb = b'bitvec;\n    ((ab and (not bb)) or ((not ab) and bb)).as(u8)\n}\n\npub pure fn bv_bswap16_inline(w: u16) -> u16 {\n    (w'bitvec[0..8] ++ w'bitvec[8..16]).as(u16)\n}\n\npub pure fn bv_bswap16_via_lets(w: u16) -> u16 {\n    let bits = w'bitvec;\n    let lo = bits[0..8];\n    let hi = bits[8..16];\n    (lo ++ hi).as(u16)\n}\n\npub pure fn bv_bswap32(w: u32) -> u32 {\n    let b = w'bitvec;\n    (b[0..8] ++ b[8..16] ++ b[16..24] ++ b[24..32]).as(u32)\n}\n\npub pure fn bv_rotr32_by7(w: u32) -> u32 {\n    let b = w'bitvec;\n    (b[0..7] ++ b[7..32]).as(u32)\n}\n\npub pure fn bv_cross_slice(a: u8, b: u8, c: u8) -> u8 {\n    ((a'bitvec ++ b'bitvec) ++ c'bitvec)[4..12].as(u8)\n}\n\npub pure fn bv_pack_hex4(d0: u32, d1: u32, d2: u32, d3: u32) -> u32 {\n    (d0'bitvec[0..4] ++ d1'bitvec[0..4] ++ d2'bitvec[0..4] ++ d3'bitvec[0..4]).as(u32)\n}\n\npub pure fn bv_pack_utf8_4(ws: BitVec<3>, xs: BitVec<6>, ys: BitVec<6>, zs: BitVec<6>) -> u32 {\n    (ws ++ xs ++ ys ++ zs).as(u32)\n}\n\npub pure fn bv_multi_out(a: u8, b: u8) -> Tuple<u8, u8> {\n    let ab = a'bitvec;\n    let bb = b'bitvec;\n    let x = (ab and (not bb)) or ((not ab) and bb);\n    (x.as(u8), (x and ab).as(u8))\n}\n\npub fn main() -> i32 {\n    if bv_xor_u8(0xAAu8, 0x0Fu8) != 0xA5u8 { return 1i32; }\n    if bv_xor_u8(0x5Cu8, 0x5Cu8) != 0x00u8 { return 2i32; }\n\n    if bv_bswap16_inline(0x1234u16) != 0x3412u16 { return 3i32; }\n    if bv_bswap16_via_lets(0xBEEFu16) != 0xEFBEu16 { return 4i32; }\n\n    if bv_bswap32(0x12345678u32) != 0x78563412u32 { return 5i32; }\n\n    -- 0x00000081 rotated right by 7 => bit 0 moves to bit 25 (0x02000000), bit 7 moves to bit 0 (0x1)\n    if bv_rotr32_by7(0x00000081u32) != 0x02000001u32 { return 6i32; }\n\n    -- 0xABCDEF[4..12] == 0xDE\n    if bv_cross_slice(0xABu8, 0xCDu8, 0xEFu8) != 0xDEu8 { return 7i32; }\n\n    if bv_pack_hex4(0xAu32, 0xBu32, 0xCu32, 0xDu32) != 0xABCDu32 { return 8i32; }\n\n    -- U+1F600: ws=0, xs=0x1F, ys=0x18, zs=0x00\n    if bv_pack_utf8_4(0u3'bitvec, 0x1Fu6'bitvec, 0x18u6'bitvec, 0u6'bitvec) != 0x1F600u32 {\n        return 9i32;\n    }\n\n    let (m0, m1) = bv_multi_out(0xCAu8, 0x35u8);\n    if m0 != 0xFFu8 or m1 != 0xCAu8 { return 10i32; }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [
+        "--emit",
+        "asm"
+      ],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "bswapl"
+        ],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_bitvec_opt_codegen_e2e::bitvec_opt_ir_o0_and_assembly_o2_verify_mechanical_idioms::idioms_run_o0",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npub pure fn bv_xor_u8(a: u8, b: u8) -> u8 {\n    let ab = a'bitvec;\n    let bb = b'bitvec;\n    ((ab and (not bb)) or ((not ab) and bb)).as(u8)\n}\n\npub pure fn bv_bswap16_inline(w: u16) -> u16 {\n    (w'bitvec[0..8] ++ w'bitvec[8..16]).as(u16)\n}\n\npub pure fn bv_bswap16_via_lets(w: u16) -> u16 {\n    let bits = w'bitvec;\n    let lo = bits[0..8];\n    let hi = bits[8..16];\n    (lo ++ hi).as(u16)\n}\n\npub pure fn bv_bswap32(w: u32) -> u32 {\n    let b = w'bitvec;\n    (b[0..8] ++ b[8..16] ++ b[16..24] ++ b[24..32]).as(u32)\n}\n\npub pure fn bv_rotr32_by7(w: u32) -> u32 {\n    let b = w'bitvec;\n    (b[0..7] ++ b[7..32]).as(u32)\n}\n\npub pure fn bv_cross_slice(a: u8, b: u8, c: u8) -> u8 {\n    ((a'bitvec ++ b'bitvec) ++ c'bitvec)[4..12].as(u8)\n}\n\npub pure fn bv_pack_hex4(d0: u32, d1: u32, d2: u32, d3: u32) -> u32 {\n    (d0'bitvec[0..4] ++ d1'bitvec[0..4] ++ d2'bitvec[0..4] ++ d3'bitvec[0..4]).as(u32)\n}\n\npub pure fn bv_pack_utf8_4(ws: BitVec<3>, xs: BitVec<6>, ys: BitVec<6>, zs: BitVec<6>) -> u32 {\n    (ws ++ xs ++ ys ++ zs).as(u32)\n}\n\npub pure fn bv_multi_out(a: u8, b: u8) -> Tuple<u8, u8> {\n    let ab = a'bitvec;\n    let bb = b'bitvec;\n    let x = (ab and (not bb)) or ((not ab) and bb);\n    (x.as(u8), (x and ab).as(u8))\n}\n\npub fn main() -> i32 {\n    if bv_xor_u8(0xAAu8, 0x0Fu8) != 0xA5u8 { return 1i32; }\n    if bv_xor_u8(0x5Cu8, 0x5Cu8) != 0x00u8 { return 2i32; }\n\n    if bv_bswap16_inline(0x1234u16) != 0x3412u16 { return 3i32; }\n    if bv_bswap16_via_lets(0xBEEFu16) != 0xEFBEu16 { return 4i32; }\n\n    if bv_bswap32(0x12345678u32) != 0x78563412u32 { return 5i32; }\n\n    -- 0x00000081 rotated right by 7 => bit 0 moves to bit 25 (0x02000000), bit 7 moves to bit 0 (0x1)\n    if bv_rotr32_by7(0x00000081u32) != 0x02000001u32 { return 6i32; }\n\n    -- 0xABCDEF[4..12] == 0xDE\n    if bv_cross_slice(0xABu8, 0xCDu8, 0xEFu8) != 0xDEu8 { return 7i32; }\n\n    if bv_pack_hex4(0xAu32, 0xBu32, 0xCu32, 0xDu32) != 0xABCDu32 { return 8i32; }\n\n    -- U+1F600: ws=0, xs=0x1F, ys=0x18, zs=0x00\n    if bv_pack_utf8_4(0u3'bitvec, 0x1Fu6'bitvec, 0x18u6'bitvec, 0u6'bitvec) != 0x1F600u32 {\n        return 9i32;\n    }\n\n    let (m0, m1) = bv_multi_out(0xCAu8, 0x35u8);\n    if m0 != 0xFFu8 or m1 != 0xCAu8 { return 10i32; }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_bitvec_opt_codegen_e2e::bitvec_opt_forced_budget_exhaustion_and_generic_target_fallbacks::fallback_budget_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\npub pure fn bv_xor_u8(a: u8, b: u8) -> u8 {\n    let ab = a'bitvec;\n    let bb = b'bitvec;\n    ((ab and (not bb)) or ((not ab) and bb)).as(u8)\n}\n\npub pure fn bv_bswap16_inline(w: u16) -> u16 {\n    (w'bitvec[0..8] ++ w'bitvec[8..16]).as(u16)\n}\n\npub pure fn bv_bswap16_via_lets(w: u16) -> u16 {\n    let bits = w'bitvec;\n    let lo = bits[0..8];\n    let hi = bits[8..16];\n    (lo ++ hi).as(u16)\n}\n\npub pure fn bv_bswap32(w: u32) -> u32 {\n    let b = w'bitvec;\n    (b[0..8] ++ b[8..16] ++ b[16..24] ++ b[24..32]).as(u32)\n}\n\npub pure fn bv_rotr32_by7(w: u32) -> u32 {\n    let b = w'bitvec;\n    (b[0..7] ++ b[7..32]).as(u32)\n}\n\npub pure fn bv_cross_slice(a: u8, b: u8, c: u8) -> u8 {\n    ((a'bitvec ++ b'bitvec) ++ c'bitvec)[4..12].as(u8)\n}\n\npub pure fn bv_pack_hex4(d0: u32, d1: u32, d2: u32, d3: u32) -> u32 {\n    (d0'bitvec[0..4] ++ d1'bitvec[0..4] ++ d2'bitvec[0..4] ++ d3'bitvec[0..4]).as(u32)\n}\n\npub pure fn bv_pack_utf8_4(ws: BitVec<3>, xs: BitVec<6>, ys: BitVec<6>, zs: BitVec<6>) -> u32 {\n    (ws ++ xs ++ ys ++ zs).as(u32)\n}\n\npub pure fn bv_multi_out(a: u8, b: u8) -> Tuple<u8, u8> {\n    let ab = a'bitvec;\n    let bb = b'bitvec;\n    let x = (ab and (not bb)) or ((not ab) and bb);\n    (x.as(u8), (x and ab).as(u8))\n}\n\npub fn main() -> i32 {\n    if bv_xor_u8(0xAAu8, 0x0Fu8) != 0xA5u8 { return 1i32; }\n    if bv_xor_u8(0x5Cu8, 0x5Cu8) != 0x00u8 { return 2i32; }\n\n    if bv_bswap16_inline(0x1234u16) != 0x3412u16 { return 3i32; }\n    if bv_bswap16_via_lets(0xBEEFu16) != 0xEFBEu16 { return 4i32; }\n\n    if bv_bswap32(0x12345678u32) != 0x78563412u32 { return 5i32; }\n\n    -- 0x00000081 rotated right by 7 => bit 0 moves to bit 25 (0x02000000), bit 7 moves to bit 0 (0x1)\n    if bv_rotr32_by7(0x00000081u32) != 0x02000001u32 { return 6i32; }\n\n    -- 0xABCDEF[4..12] == 0xDE\n    if bv_cross_slice(0xABu8, 0xCDu8, 0xEFu8) != 0xDEu8 { return 7i32; }\n\n    if bv_pack_hex4(0xAu32, 0xBu32, 0xCu32, 0xDu32) != 0xABCDu32 { return 8i32; }\n\n    -- U+1F600: ws=0, xs=0x1F, ys=0x18, zs=0x00\n    if bv_pack_utf8_4(0u3'bitvec, 0x1Fu6'bitvec, 0x18u6'bitvec, 0u6'bitvec) != 0x1F600u32 {\n        return 9i32;\n    }\n\n    let (m0, m1) = bv_multi_out(0xCAu8, 0x35u8);\n    if m0 != 0xFFu8 or m1 != 0xCAu8 { return 10i32; }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "bv_bswap16_inline",
+            "body_contains": [
+              "llvm.bswap.i16"
+            ]
+          },
+          {
+            "fn": "bv_bswap32",
+            "body_contains": [
+              "llvm.bswap.i32"
+            ]
+          },
+          {
+            "fn": "bv_rotr32_by7",
+            "body_contains": [
+              "llvm.fshr.i32"
+            ]
+          },
+          {
+            "fn": "bv_xor_u8",
+            "body_contains": [
+              "%bv_xor"
+            ]
+          }
+        ]
+      },
+      "notes": "Default CLI profile verifies bitvec idiom lowering; Rust-API BitVecOptConfig::exhausted_budget() and generic_target() knobs are driver-level unit checks."
+    },
+    {
+      "id": "fcu_bitvec_opt_codegen_e2e::bitvec_opt_forced_budget_exhaustion_and_generic_target_fallbacks::fallback_budget_run_o0",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npub pure fn bv_xor_u8(a: u8, b: u8) -> u8 {\n    let ab = a'bitvec;\n    let bb = b'bitvec;\n    ((ab and (not bb)) or ((not ab) and bb)).as(u8)\n}\n\npub pure fn bv_bswap16_inline(w: u16) -> u16 {\n    (w'bitvec[0..8] ++ w'bitvec[8..16]).as(u16)\n}\n\npub pure fn bv_bswap16_via_lets(w: u16) -> u16 {\n    let bits = w'bitvec;\n    let lo = bits[0..8];\n    let hi = bits[8..16];\n    (lo ++ hi).as(u16)\n}\n\npub pure fn bv_bswap32(w: u32) -> u32 {\n    let b = w'bitvec;\n    (b[0..8] ++ b[8..16] ++ b[16..24] ++ b[24..32]).as(u32)\n}\n\npub pure fn bv_rotr32_by7(w: u32) -> u32 {\n    let b = w'bitvec;\n    (b[0..7] ++ b[7..32]).as(u32)\n}\n\npub pure fn bv_cross_slice(a: u8, b: u8, c: u8) -> u8 {\n    ((a'bitvec ++ b'bitvec) ++ c'bitvec)[4..12].as(u8)\n}\n\npub pure fn bv_pack_hex4(d0: u32, d1: u32, d2: u32, d3: u32) -> u32 {\n    (d0'bitvec[0..4] ++ d1'bitvec[0..4] ++ d2'bitvec[0..4] ++ d3'bitvec[0..4]).as(u32)\n}\n\npub pure fn bv_pack_utf8_4(ws: BitVec<3>, xs: BitVec<6>, ys: BitVec<6>, zs: BitVec<6>) -> u32 {\n    (ws ++ xs ++ ys ++ zs).as(u32)\n}\n\npub pure fn bv_multi_out(a: u8, b: u8) -> Tuple<u8, u8> {\n    let ab = a'bitvec;\n    let bb = b'bitvec;\n    let x = (ab and (not bb)) or ((not ab) and bb);\n    (x.as(u8), (x and ab).as(u8))\n}\n\npub fn main() -> i32 {\n    if bv_xor_u8(0xAAu8, 0x0Fu8) != 0xA5u8 { return 1i32; }\n    if bv_xor_u8(0x5Cu8, 0x5Cu8) != 0x00u8 { return 2i32; }\n\n    if bv_bswap16_inline(0x1234u16) != 0x3412u16 { return 3i32; }\n    if bv_bswap16_via_lets(0xBEEFu16) != 0xEFBEu16 { return 4i32; }\n\n    if bv_bswap32(0x12345678u32) != 0x78563412u32 { return 5i32; }\n\n    -- 0x00000081 rotated right by 7 => bit 0 moves to bit 25 (0x02000000), bit 7 moves to bit 0 (0x1)\n    if bv_rotr32_by7(0x00000081u32) != 0x02000001u32 { return 6i32; }\n\n    -- 0xABCDEF[4..12] == 0xDE\n    if bv_cross_slice(0xABu8, 0xCDu8, 0xEFu8) != 0xDEu8 { return 7i32; }\n\n    if bv_pack_hex4(0xAu32, 0xBu32, 0xCu32, 0xDu32) != 0xABCDu32 { return 8i32; }\n\n    -- U+1F600: ws=0, xs=0x1F, ys=0x18, zs=0x00\n    if bv_pack_utf8_4(0u3'bitvec, 0x1Fu6'bitvec, 0x18u6'bitvec, 0u6'bitvec) != 0x1F600u32 {\n        return 9i32;\n    }\n\n    let (m0, m1) = bv_multi_out(0xCAu8, 0x35u8);\n    if m0 != 0xFFu8 or m1 != 0xCAu8 { return 10i32; }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_bitvec_opt_codegen_e2e::bitvec_opt_preserves_side_effects_and_distinct_impure_calls",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nfn produce_bits(counter: *u32, step: u8) -> BitVec<8> {\n    let cur = counter.*;\n    counter.* = cur.wrapping_add(1u32);\n    let v = (cur.wrapping_mul(17u32)).as(u8).wrapping_add(step);\n    v'bitvec\n}\n\npub fn dead_rhs_must_still_run(counter: *u32) -> u8 {\n    -- `0 and produce_bits(...)` algebraically folds to 0, but `produce_bits` MUST still run once!\n    (0u8'bitvec and produce_bits(counter, 0x5Au8)).as(u8)\n}\n\npub fn distinct_calls_must_not_alias(counter: *u32) -> u8 {\n    -- Two calls to `produce_bits` produce DIFFERENT values (0x0F then 0x20);\n    -- `bitvec_opt` must give them distinct InputIdentities and NEVER collapse `call() and not call()` to 0!\n    let r = produce_bits(counter, 0x0Fu8) and (not produce_bits(counter, 0x0Fu8));\n    r.as(u8)\n}\n\npub fn main() -> i32 {\n    var c1: u32 = 0u32;\n    let r1 = dead_rhs_must_still_run(c1.ref);\n    if r1 != 0u8 { return 1i32; }\n    if c1 != 1u32 { return 2i32; }\n\n    var c2: u32 = 0u32;\n    -- Call 1: cur=0 -> v=0x0F; Call 2: cur=1 -> v=17+15=32=0x20; 0x0F & !0x20 = 0x0F\n    let r2 = distinct_calls_must_not_alias(c2.ref);\n    if r2 != 0x0Fu8 { return 3i32; }\n    if c2 != 2u32 { return 4i32; }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_bitvec_opt_codegen_e2e::bitvec_opt_std_text_utf8_real_sysroot_e2e::std_utf8_ir_o0",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nuse std.text.utf8.{\n    parse_hex4_bytes,\n    decode_utf16_surrogate_pair,\n    decode_utf8_step,\n    encode_utf8_raw,\n};\n\npub pure fn check_hex4(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {\n    let v? = parse_hex4_bytes(b0, b1, b2, b3) else { return 0xFFFF_FFFFu32; };\n    v\n}\n\npub fn main() -> i32 {\n    -- 1. parse_hex4_bytes\n    if check_hex4(0x31u8, 0x61u8, 0x46u8, 0x39u8) != 0x1AF9u32 { return 1i32; }\n    if check_hex4(0x30u8, 0x30u8, 0x30u8, 0x30u8) != 0u32 { return 2i32; }\n    if check_hex4(0x66u8, 0x46u8, 0x66u8, 0x46u8) != 0xFFFFu32 { return 3i32; }\n    if check_hex4(0x47u8, 0x30u8, 0x30u8, 0x30u8) != 0xFFFF_FFFFu32 { return 4i32; }\n\n    -- 2. decode_utf16_surrogate_pair (U+D83D + U+DE00 => U+1F600)\n    let cp_surr? = decode_utf16_surrogate_pair(0xD83Du32, 0xDE00u32) else { return 5i32; };\n    if cp_surr != 0x1F600u32 { return 6i32; }\n    let bad_surr = decode_utf16_surrogate_pair(0x0041u32, 0xDE00u32);\n    if (bad_surr match { null => false, _ => true }) { return 7i32; }\n\n    -- 3. encode_utf8_raw + decode_utf8_step roundtrip across 1-, 2-, 3-, 4-byte scalars\n    var buf: Array<u8, 4> = [0u8, 0u8, 0u8, 0u8];\n    let samples: Array<u32, 5> = [0x41u32, 0x00E9u32, 0x4E2Du32, 0x1F600u32, 0x10FFFFu32];\n    let expected_lens: Array<usize, 5> = [1usize, 2usize, 3usize, 4usize, 4usize];\n\n    var idx: usize = 0usize;\n    while idx < 5usize {\n        let cp = samples[idx].*;\n        let want_len = expected_lens[idx].*;\n        let n = unsafe { encode_utf8_raw(buf.as_ptr(), cp) };\n        if n != want_len { return 10i32 + idx.as(i32); }\n        let (dec_cp, dec_len)? = unsafe { decode_utf8_step(buf.as_ptr(), n) } else { return 20i32 + idx.as(i32); };\n        if dec_cp != cp or dec_len != want_len { return 30i32 + idx.as(i32); }\n        idx = idx.wrapping_add(1usize);\n    }\n\n    -- Overlong 2-byte sequence C0 80 must be rejected\n    let overlong: Array<u8, 2> = [0xC0u8, 0x80u8];\n    if (unsafe { decode_utf8_step(overlong.as_ptr(), 2usize) } match { null => false, _ => true }) {\n        return 40i32;\n    }\n\n    -- Surrogate 3-byte sequence ED A0 80 (U+D800) must be rejected\n    let surr_utf8: Array<u8, 3> = [0xEDu8, 0xA0u8, 0x80u8];\n    if (unsafe { decode_utf8_step(surr_utf8.as_ptr(), 3usize) } match { null => false, _ => true }) {\n        return 41i32;\n    }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "bv_shl",
+          "bv_or"
+        ],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_bitvec_opt_codegen_e2e::bitvec_opt_std_text_utf8_real_sysroot_e2e::std_utf8_run_o0",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.text.utf8.{\n    parse_hex4_bytes,\n    decode_utf16_surrogate_pair,\n    decode_utf8_step,\n    encode_utf8_raw,\n};\n\npub pure fn check_hex4(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {\n    let v? = parse_hex4_bytes(b0, b1, b2, b3) else { return 0xFFFF_FFFFu32; };\n    v\n}\n\npub fn main() -> i32 {\n    -- 1. parse_hex4_bytes\n    if check_hex4(0x31u8, 0x61u8, 0x46u8, 0x39u8) != 0x1AF9u32 { return 1i32; }\n    if check_hex4(0x30u8, 0x30u8, 0x30u8, 0x30u8) != 0u32 { return 2i32; }\n    if check_hex4(0x66u8, 0x46u8, 0x66u8, 0x46u8) != 0xFFFFu32 { return 3i32; }\n    if check_hex4(0x47u8, 0x30u8, 0x30u8, 0x30u8) != 0xFFFF_FFFFu32 { return 4i32; }\n\n    -- 2. decode_utf16_surrogate_pair (U+D83D + U+DE00 => U+1F600)\n    let cp_surr? = decode_utf16_surrogate_pair(0xD83Du32, 0xDE00u32) else { return 5i32; };\n    if cp_surr != 0x1F600u32 { return 6i32; }\n    let bad_surr = decode_utf16_surrogate_pair(0x0041u32, 0xDE00u32);\n    if (bad_surr match { null => false, _ => true }) { return 7i32; }\n\n    -- 3. encode_utf8_raw + decode_utf8_step roundtrip across 1-, 2-, 3-, 4-byte scalars\n    var buf: Array<u8, 4> = [0u8, 0u8, 0u8, 0u8];\n    let samples: Array<u32, 5> = [0x41u32, 0x00E9u32, 0x4E2Du32, 0x1F600u32, 0x10FFFFu32];\n    let expected_lens: Array<usize, 5> = [1usize, 2usize, 3usize, 4usize, 4usize];\n\n    var idx: usize = 0usize;\n    while idx < 5usize {\n        let cp = samples[idx].*;\n        let want_len = expected_lens[idx].*;\n        let n = unsafe { encode_utf8_raw(buf.as_ptr(), cp) };\n        if n != want_len { return 10i32 + idx.as(i32); }\n        let (dec_cp, dec_len)? = unsafe { decode_utf8_step(buf.as_ptr(), n) } else { return 20i32 + idx.as(i32); };\n        if dec_cp != cp or dec_len != want_len { return 30i32 + idx.as(i32); }\n        idx = idx.wrapping_add(1usize);\n    }\n\n    -- Overlong 2-byte sequence C0 80 must be rejected\n    let overlong: Array<u8, 2> = [0xC0u8, 0x80u8];\n    if (unsafe { decode_utf8_step(overlong.as_ptr(), 2usize) } match { null => false, _ => true }) {\n        return 40i32;\n    }\n\n    -- Surrogate 3-byte sequence ED A0 80 (U+D800) must be rejected\n    let surr_utf8: Array<u8, 3> = [0xEDu8, 0xA0u8, 0x80u8];\n    if (unsafe { decode_utf8_step(surr_utf8.as_ptr(), 3usize) } match { null => false, _ => true }) {\n        return 41i32;\n    }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_bitvec_opt_codegen_e2e::issue_0215_wide_and_empty_bit_ranges",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nfn empty(calls: *u32) -> BitVec<0> {\n    calls.* = calls.* + 1u32;\n    0u8'bitvec[0..0]\n}\n\n^attrs.compilation.inline_never\nfn replace(x: u128, y: u128) -> u128 {\n    var bits = x'bitvec;\n    bits[8..88] = y'bitvec[0..80];\n    bits.as(u128)\n}\n\nfn main() -> i32 {\n    var errors = 0i32;\n    if replace(0xFE00000000000000000000ABu128, 0x123456789ABCDEF01122u128)\n        != 0xFE123456789ABCDEF01122ABu128 { errors = errors + 1i32; }\n    if replace(0xFFFFFFFFFFFFFFFFFFFFFFFFu128, 0u128)\n        != 0xFF00000000000000000000FFu128 { errors = errors + 2i32; }\n    var calls = 0u32;\n    var byte = 0x5Au8'bitvec;\n    byte[4..4] = empty(calls.ref);\n    if byte.as(u8) != 0x5Au8 { errors = errors + 4i32; }\n    if (byte ++ empty(calls.ref)).as(u8) != 0x5Au8 { errors = errors + 8i32; }\n    if (empty(calls.ref) ++ byte).as(u8) != 0x5Au8 { errors = errors + 16i32; }\n    if calls != 3u32 { errors = errors + 32i32; }\n    errors\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_bitvec_opt_codegen_e2e::issue_0215_projected_bit_assignment",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Reg { tag: u64, bits: BitVec<32>, tail: u64 }\nstruct Frame { prefix: u32, reg: Reg }\n^attrs.packed.bit\nstruct Packed { prefix: u8, bits: BitVec<16>, tail: u8 }\n\nfn main() -> i32 {\n    var f = Frame {\n        prefix: 7u32,\n        reg: Reg { tag: 1u64, bits: 0x1234560Au32'bitvec, tail: 2u64 },\n    };\n    f.reg.bits[4..8] = f.reg.bits[0..4];\n    if f.reg.bits.as(u32) != 0x123456AAu32 { return 1i32; }\n    if f.prefix != 7u32 or f.reg.tag != 1u64 or f.reg.tail != 2u64 { return 2i32; }\n    var p = Packed { prefix: 1u8, bits: 0xABCDu16'bitvec, tail: 2u8 };\n    p.bits[4..12] = 0x12u8'bitvec;\n    if p.bits.as(u16) != 0xA12Du16 or p.prefix != 1u8 or p.tail != 2u8 { return 3i32; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_bitvec_opt_codegen_e2e::issue_0215_bit_selection_storage",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Reg { prefix: u8, bits: BitVec<32> }\n\n^attrs.compilation.inline_never\nfn patch(p: *BitVec<32>, i: usize) {\n    p.*[12..20] = 0xA5u8'bitvec;\n    p.*[i] = 1u8'bitvec[0..1];\n}\n\n^attrs.compilation.inline_never\nfn update(i: usize) -> u32 {\n    var r = Reg { prefix: 0x42u8, bits: 0x12345678u32'bitvec };\n    r.bits[i] = 0u8'bitvec[0..1];\n    patch(r.bits.ref, 31usize);\n    if r.prefix != 0x42u8 { return 0u32; }\n    r.bits.as(u32)\n}\n\nfn main() -> i32 {\n    if update(3usize) != 0x923A5670u32 { return 1i32; }\n    if update(30usize) != 0x923A5678u32 { return 2i32; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_bitvec_opt_codegen_e2e::issue_0215_bit_selection_checks_before_narrowing",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\n^attrs.compilation.inline_never\nfn patch(i: u128) -> u8 {\n    var bits = 0u8'bitvec;\n    bits[i] = 1u8'bitvec[0..1];\n    bits.as(u8)\n}\nfn main() -> i32 { patch(0x10000000000000001u128).as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": -1,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_bitvec_opt_codegen_e2e::issue_0215_dynamic_windows",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\n^attrs.compilation.inline_never\nfn window(p: *BitVec<16>, start: usize, end: usize) -> u16 {\n    p.*[start..end] = 0x5Au8'bitvec;\n    var word = p.*;\n    word[(start + 1usize)..(start + 5usize)] = 0xFu8'bitvec[0..4];\n    let nibble = word[start..(start + 4usize)];\n    if nibble.as(u8) != 0xEu8 { return 0u16; }\n    word[end..end] = 0u8'bitvec[0..0];\n    word.as(u16)\n}\n\nfn main() -> i32 {\n    var bits = 0xC003u16'bitvec;\n    if window(bits.ref, 4usize, 12usize) != 0xC5E3u16 { return 1i32; }\n    if bits.as(u16) != 0xC5A3u16 { return 2i32; }\n    if window(bits.ref, 8usize, 16usize) != 0x5EA3u16 { return 3i32; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_bitvec_opt_codegen_e2e::issue_0215_nested_and_compound_places",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Toggle { mask: BitVec<4> }\n\nimpl Add<.Rhs = Toggle> for BitVec<4> {\n    assoc Output: Type = BitVec<4>;\n    fn add(self, rhs: Toggle) -> BitVec<4> {\n        (self or rhs.mask) and (not (self and rhs.mask))\n    }\n}\n\nfn mark(calls: *u32) -> usize {\n    calls.* = calls.* + 1u32;\n    4usize\n}\n\nfn change(p: *BitVec<16>) -> Toggle {\n    p.* = 0x1234u16'bitvec;\n    Toggle { mask: 0xFu8'bitvec[0..4] }\n}\n\nfn main() -> i32 {\n    var bits = 0xABCDu16'bitvec;\n    var calls = 0u32;\n    bits[4..12][2..6] = 0u8'bitvec[0..4];\n    if bits.as(u16) != 0xA80Du16 { return 1i32; }\n    let p = bits.ref;\n    p.*[4..12][mark(calls.ref)..8] += change(p);\n    if calls != 1u32 { return 2i32; }\n    if bits.as(u16) != 0x1734u16 { return 3i32; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

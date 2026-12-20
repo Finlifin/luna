@@ -1,0 +1,654 @@
+{
+  "source_rs": "compiler/luna/tests/soundness_wave5_e2e.rs",
+  "group": "soundness_waves",
+  "cases": [
+    {
+      "id": "soundness_wave5_e2e::issue_0094_match_dag_mutating_guards_and_never_variant_o0_and_o2::repro_a1",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.prelude.*;\nuse builtin.{ListPatternView, StableListPatternView};\n\npub struct VecHandle {\n    v: *Vec<i32>,\n}\nderive Clone, Copy for VecHandle;\n\nimpl ListPatternView for VecHandle {\n    assoc Element: Type = i32;\n    assoc Rest: Type = Slice<i32>;\n\n    fn list_pattern_view_get_len(*self) -> usize { self.v.*.len() }\n    unsafe fn list_pattern_view_get_element(*self, comptime index: usize) -> i32 {\n        self.v.*.as(ListPatternView).list_pattern_view_get_element(index)\n    }\n    fn list_pattern_view_rest(*self, comptime start: usize) -> &self.v.*.buffer() Slice<i32> {\n        self.v.*.as(ListPatternView).list_pattern_view_rest(start)\n    }\n}\n\nunsafe impl StableListPatternView for VecHandle {}\n\npub fn main() -> i32 {\n    var v = Vec<i32>.new();\n    v.push(10);\n    v.push(20);\n    let h = VecHandle { v: v.ref };\n    h match {\n        [_, _] if do {\n            h.v.* = Vec<i32>.new();\n            false\n        } => 1,\n        [a, b] => a + b,\n        _ => 77,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 77,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0094: match DAG mutating guard / NoReturn PHI (repro_a1)."
+    },
+    {
+      "id": "soundness_wave5_e2e::issue_0094_match_dag_mutating_guards_and_never_variant_o0_and_o2::repro_a2",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use builtin.{VariantPatternView, StableVariantPatternView};\n\npub enum MyTag { a, b }\nderive Clone, Copy, Eq for MyTag;\n\npub struct IR { t: MyTag, x: i32 }\npub struct NodeHandle { ir: *IR }\nderive Clone, Copy for NodeHandle;\n\npure comptime fn node_view(tag: Symbol) -> Type {\n    tag match { .a => i32, .b => i32, _ => NoReturn }\n}\n\nimpl VariantPatternView for NodeHandle {\n    assoc Tag: Type = MyTag;\n    assoc View: pure comptime fn(Symbol) -> Type = node_view;\n    fn variant_pattern_view_tag(*self) -> MyTag { self.ir.*.t.* }\n    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {\n        inline if tag is do { .a => self.ir.*.x.*, _ => self.ir.*.x.* + 100 }\n    }\n}\nunsafe impl StableVariantPatternView for NodeHandle {}\n\npub fn main() -> i32 {\n    var ir = IR { t: MyTag.a, x: 5 };\n    let h = NodeHandle { ir: ir.ref };\n    h match {\n        .a(_) if do { h.ir.t.* = MyTag.b; h.ir.x.* = 50; false } => 1,\n        .a(v) => v,\n        .b(v) => v,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 150,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0094: match DAG mutating guard / NoReturn PHI (repro_a2)."
+    },
+    {
+      "id": "soundness_wave5_e2e::issue_0094_match_dag_mutating_guards_and_never_variant_o0_and_o2::repro_a3",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\npub fn main() -> i32 {\n    var v = Vec<i32>.new();\n    v.push(10);\n    v.push(20);\n    v match {\n        [_, _] if do {\n            v.clear();\n            v.shrink_to_fit();\n            false\n        } => 1,\n        [a, b] => a + b,\n        _ => 77,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 77,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0094: match DAG mutating guard / NoReturn PHI (repro_a3)."
+    },
+    {
+      "id": "soundness_wave5_e2e::issue_0094_match_dag_mutating_guards_and_never_variant_o0_and_o2::repro_b",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "pub enum OnlyA {\n    a(i32),\n    impossible(NoReturn),\n}\n\npub fn main() -> i32 {\n    let x = OnlyA.a(42);\n    let v = x match {\n        .a(n) => n,\n        .impossible(n) => n,\n    };\n    v\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0094: match DAG mutating guard / NoReturn PHI (repro_b)."
+    },
+    {
+      "id": "soundness_wave5_e2e::issue_0091_0092_0074_runtime_soundness_o0_and_o2",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use builtin.Linear;\nuse builtin.OptionCase;\nuse std.mem.{Layout, RawBlock};\n\npub trait MustConsume {}\npub struct Boxy where T { val: T }\nimpl Linear for Boxy<T> where T :- MustConsume {}\n\npub trait Marker {}\npub struct Wrap where T { val: i32, _m: builtin.mem.TypeMarker<T> }\nunsafe impl OptionCase for Wrap<T> where T :- Marker {\n    pure fn option_case_is_some(*self) -> bool { self.val.* != 0 }\n    unsafe fn option_case_null() -> Self { Wrap<T> { val: 0, _m: builtin.mem.make_type_marker<T>() } }\n}\n\npub fn main() -> i32 {\n    -- 0091: Boxy<i32> is affine (NOT Linear) because i32 !:- MustConsume.\n    let b = Boxy<i32> { val: 10 };\n    let x = b.val;\n\n    -- 0092: ?Wrap<i32> must NOT use OptionCase niche (i32 !:- Marker).\n    let w: ?Wrap<i32> = Wrap<i32> { val: 32, _m: builtin.mem.make_type_marker<i32>() };\n    let y = w match {\n        v? => v.val,\n        null => 99,\n    };\n\n    -- 0074: RawBlock.dangling must return null for non-ZST layout, Some for ZST layout.\n    let non_zst = Layout.new(8u64, 8u64).unwrap();\n    let bad_is_null = RawBlock.dangling(non_zst) match {\n        _? => false,\n        null => true,\n    };\n    if not bad_is_null { return 101; }\n\n    let zst = Layout.new(0u64, 1u64).unwrap();\n    let zst_ok = RawBlock.dangling(zst) match {\n        _? => true,\n        null => false,\n    };\n    if not zst_ok { return 102; }\n\n    x + y -- 42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0091/0092/0074: conditional Linear/OptionCase bounds and RawBlock.dangling ZST check."
+    },
+    {
+      "id": "soundness_wave5_e2e::issue_0093_finite_list_element_requires_unsafe_even_for_valid_indices::vec_reject",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\nuse builtin.ListPatternView;\npub fn main() -> i32 {\n    var v = Vec<i32>.new(); v.push(42);\n    v.as(ListPatternView).list_pattern_view_get_element(0usize)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "unsafe",
+          "list_pattern_view_get_element"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0093: list_pattern_view_get_element requires unsafe (vec)."
+    },
+    {
+      "id": "soundness_wave5_e2e::issue_0093_finite_list_element_requires_unsafe_even_for_valid_indices::array_reject",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\nuse builtin.ListPatternView;\npub fn main() -> i32 {\n    let v: Array<i32, 2> = [42, 22];\n    v.as(ListPatternView).list_pattern_view_get_element(0usize)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "unsafe",
+          "list_pattern_view_get_element"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0093: list_pattern_view_get_element requires unsafe (array)."
+    },
+    {
+      "id": "soundness_wave5_e2e::issue_0093_finite_list_element_requires_unsafe_even_for_valid_indices::unsafe_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use builtin.ListPatternView;\npub fn main() -> i32 {\n    let v: Array<i32, 2> = [42, 22];\n    unsafe { v.as(ListPatternView).list_pattern_view_get_element(0usize) }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0093: unsafe list_pattern_view_get_element succeeds."
+    },
+    {
+      "id": "soundness_wave5_e2e::wave5_compile_time_soundness_rejections::0091_reverse_vec_double_move",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\nuse std.cmp.Reverse;\npub fn main() -> i32 {\n    var v = Vec<i32>.new();\n    v.push(42);\n    let r = Reverse<Vec<i32>>.new(v);\n    let r1 = r;\n    let r2 = r;\n    let _ = r1.into_inner().len() + r2.into_inner().len();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 5 compile-time soundness rejection (0091_reverse_vec_double_move)."
+    },
+    {
+      "id": "soundness_wave5_e2e::wave5_compile_time_soundness_rejections::0093b_vec_rest_push",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\npub fn main() -> i32 {\n    var v = Vec<i32>.new();\n    v.push(10);\n    v.push(20);\n    v match {\n        [_, ...rest] => {\n            v.push(30);\n            rest.get(0usize).unwrap_or(0)\n        },\n        _ => 0,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 5 compile-time soundness rejection (0093b_vec_rest_push)."
+    },
+    {
+      "id": "soundness_wave5_e2e::wave5_compile_time_soundness_rejections::0093b_slice_rest_push",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\npub fn main() -> i32 {\n    var v = Vec<i32>.new();\n    v.push(10);\n    v.push(20);\n    v.as_slice() match {\n        [_, ...rest] => {\n            v.push(30);\n            rest.get(0usize).unwrap_or(0)\n        },\n        _ => 0,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 5 compile-time soundness rejection (0093b_slice_rest_push)."
+    },
+    {
+      "id": "soundness_wave5_e2e::wave5_compile_time_soundness_rejections::0093b_vecdeque_rest_push",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.VecDeque;\npub fn main() -> i32 {\n    var d = VecDeque<i32>.new();\n    d.push_back(10);\n    d.push_back(20);\n    d match {\n        [_, ...rest] => {\n            d.push_back(30);\n            rest.first().unwrap_or(0)\n        },\n        _ => 0,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 5 compile-time soundness rejection (0093b_vecdeque_rest_push)."
+    },
+    {
+      "id": "soundness_wave5_e2e::wave5_compile_time_soundness_rejections::0103_box_with_ref_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.mem.Box;\nfn make_dangling() -> *i32 {\n    let b = Box<i32>.new(42);\n    b.with_ref(|p| p)\n}\npub fn main() -> i32 {\n    make_dangling().*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 5 compile-time soundness rejection (0103_box_with_ref_escape)."
+    },
+    {
+      "id": "soundness_wave5_e2e::wave5_compile_time_soundness_rejections::0103_rc_with_ref_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.mem.Rc;\nfn make_dangling() -> *i32 {\n    let r = Rc<i32>.new(42);\n    unsafe { r.with_ref(|p| p) }\n}\npub fn main() -> i32 {\n    make_dangling().*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 5 compile-time soundness rejection (0103_rc_with_ref_escape)."
+    },
+    {
+      "id": "soundness_wave5_e2e::wave5_compile_time_soundness_rejections::0103_arc_with_view_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.mem.{Arc, ArcRef};\nfn make_dangling() -> ArcRef<i32> {\n    let a = Arc<i32>.new(42);\n    a.with_view(|v| v)\n}\npub fn main() -> i32 {\n    make_dangling().get()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 5 compile-time soundness rejection (0103_arc_with_view_escape)."
+    },
+    {
+      "id": "soundness_wave5_e2e::wave5_compile_time_soundness_rejections::0090_binary_heap_peek_ref_push",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.collections.BinaryHeap;\npub fn main() -> i32 {\n    var h = BinaryHeap<i32>.new();\n    h.push(10);\n    let p? = h.peek_ref() else { return 0; };\n    h.push(20);\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 5 compile-time soundness rejection (0090_binary_heap_peek_ref_push)."
+    },
+    {
+      "id": "soundness_wave5_e2e::wave5_compile_time_soundness_rejections::0090_cstring_as_ptr_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.ffi.CString;\nfn make_dangling() -> *u8 {\n    let cs = CString.new(\"hello\")! { _ => builtin.control.runtime_abort() };\n    unsafe { cs.as_ptr() }\n}\npub fn main() -> i32 {\n    make_dangling().*.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 5 compile-time soundness rejection (0090_cstring_as_ptr_escape)."
+    },
+    {
+      "id": "soundness_wave5_e2e::wave5_compile_time_soundness_rejections::0070_mutex_guard_as_ptr_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.sync.Mutex;\npub fn main() -> i32 {\n    let m = Mutex<i32>.new(42);\n    let p: *i32 = do {\n        let g = m.lock();\n        g.as_ptr()\n    };\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 5 compile-time soundness rejection (0070_mutex_guard_as_ptr_escape)."
+    },
+    {
+      "id": "soundness_wave5_e2e::wave5_compile_time_soundness_rejections::0070_mutex_unlock_raw_safe",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.sync.Mutex;\npub fn main() -> i32 {\n    let m = Mutex<i32>.new(42);\n    m.unlock_raw();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 5 compile-time soundness rejection (0070_mutex_unlock_raw_safe)."
+    },
+    {
+      "id": "soundness_wave5_e2e::wave5_compile_time_soundness_rejections::0070_lazylock_non_send_closure",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.mem.Rc;\nuse std.sync.{LazyLock, Send};\nfn require_send(v: T) where T :- Send { let _ = v; }\nfn wrap_lazy(f: %c fn() -> T) -> LazyLock<T, c> where T: Type, c: Type.vars.Closure {\n    LazyLock<T, c>.new(f)\n}\npub fn main() -> i32 {\n    let r = Rc<i32>.new(42);\n    let lz = wrap_lazy(|| -> i32 { r.get() });\n    require_send(lz);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 5 compile-time soundness rejection (0070_lazylock_non_send_closure)."
+    },
+    {
+      "id": "soundness_wave5_e2e::wave5_compile_time_soundness_rejections::0074_raw_block_from_raw_parts_safe",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.mem.{Layout, RawBlock};\npub fn main() -> i32 {\n    let l = Layout.new(8u64, 8u64).unwrap();\n    let _b = RawBlock.from_raw_parts(0x1000usize, l);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 5 compile-time soundness rejection (0074_raw_block_from_raw_parts_safe)."
+    },
+    {
+      "id": "soundness_wave5_e2e::wave5_compile_time_soundness_rejections::0105_scratch_from_raw_parts_safe",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.mem.ScratchAllocator;\npub fn main() -> i32 {\n    let _s = ScratchAllocator.from_raw_parts(0x1000usize, 64usize);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 5 compile-time soundness rejection (0105_scratch_from_raw_parts_safe)."
+    },
+    {
+      "id": "soundness_wave5_e2e::wave5_compile_time_soundness_rejections::0105_fba_from_raw_block_safe",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.mem.{FixedBufferAllocator, Layout, RawBlock};\npub fn main() -> i32 {\n    let l = Layout.new(0u64, 1u64).unwrap();\n    let b = RawBlock.dangling(l).unwrap();\n    let _fba = FixedBufferAllocator.from_raw_block(b);\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 5 compile-time soundness rejection (0105_fba_from_raw_block_safe)."
+    },
+    {
+      "id": "soundness_wave5_e2e::wave5_compile_time_soundness_rejections::0121_with_cstr_ptr_escape",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.ffi.with_cstr;\npub fn main() -> i32 {\n    let p: *u8 = with_cstr(\"hello\", |s| s)! { _ => builtin.control.runtime_abort() };\n    p.*.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 5 compile-time soundness rejection (0121_with_cstr_ptr_escape)."
+    }
+  ]
+}

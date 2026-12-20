@@ -1,0 +1,695 @@
+{
+  "source_rs": "compiler/luna/tests/ho_dosl_verification_e2e.rs",
+  "group": "soundness_fcu",
+  "cases": [
+    {
+      "id": "ho_dosl_verification_e2e::ho_dosl_sysroot_dag_and_verification_prelude_e2e::verification_prelude_and_explicit_paths",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\npub spec fn helper_view() -> verification.MemoryView = verification.empty_view();\npub spec fn helper_effect() -> verification.MemoryEffect = verification.empty_effect();\n\npub fn check_prelude(p: *i32, q: *i32) -> i32\nwhere\n    requires separated(p, q),\n    requires sub_view(p'reach, p'reach),\n    outcomes read(p'reach),\n{\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::ho_dosl_sysroot_dag_and_verification_prelude_e2e::immortal_accepts_scalar_global_and_constant",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstatic GLOBAL_NUM: i32 = 42;\n\npub fn require_immortal(v: T)\nwhere\n    T,\n    requires sub_view(v'reach, .immortal),\n{}\n\npub fn require_static_sugar(v: T)\nwhere\n    T,\n    requires reach_static(v),\n{}\n\npub fn test_ok() {\n    require_immortal(123);\n    require_immortal(GLOBAL_NUM.ref);\n    require_immortal(\"hello\");\n    require_static_sugar(456);\n    require_static_sugar(GLOBAL_NUM.ref);\n    require_static_sugar(\"world\");\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::ho_dosl_sysroot_dag_and_verification_prelude_e2e::immortal_rejects_local_pointer",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn require_immortal(v: T)\nwhere\n    T,\n    requires sub_view(v'reach, .immortal),\n{}\n\npub fn test_bad() {\n    let local: i32 = 7;\n    require_immortal(local.ref);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::ho_dosl_sysroot_dag_and_verification_prelude_e2e::immortal_rejects_struct_carrying_local_pointer",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Holder {\n    p: *i32,\n}\n\npub fn require_static_sugar(v: T)\nwhere\n    T,\n    requires reach_static(v),\n{}\n\npub fn test_bad() {\n    let local: i32 = 7;\n    let h = Holder { p: local.ref };\n    require_static_sugar(h);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::ho_dosl_sysroot_dag_and_verification_prelude_e2e::immortal_rejects_opaque_generic_not_silently_empty",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn require_immortal(v: T)\nwhere\n    T,\n    requires sub_view(v'reach, .immortal),\n{}\n\npub fn forward_unproven(x: T)\nwhere\n    T,\n{\n    require_immortal(x);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::ho_dosl_sysroot_dag_and_verification_prelude_e2e::sub_view_transitivity_and_separated_monotonicity_ok",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\npub fn need_sub(x: *i32, y: *i32)\nwhere\n    requires sub_view(x, y),\n{}\n\npub fn need_immortal(x: *i32)\nwhere\n    requires sub_view(x'reach, .immortal),\n{}\n\npub fn need_sep(x: *i32, y: *i32)\nwhere\n    requires separated(x, y),\n{}\n\npub fn transitive_ok(a: *i32, b: *i32, c: *i32)\nwhere\n    requires sub_view(a, b),\n    requires sub_view(b, c),\n    requires sub_view(c, .immortal),\n{\n    need_sub(a, c);\n    need_immortal(a);\n}\n\npub fn unified_sugar_ok(a: *i32, b: *i32)\nwhere\n    requires reach_subset(a, b),\n    requires reach_static(b),\n{\n    need_immortal(a);\n}\n\npub fn downward_sep_ok(a: *i32, b: *i32, c: *i32)\nwhere\n    requires sub_view(a, b),\n    requires separated(b, c),\n{\n    need_sep(a, c);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::ho_dosl_sysroot_dag_and_verification_prelude_e2e::sub_view_cycle_never_fabricates_immortal",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn need_immortal(x: *i32)\nwhere\n    requires sub_view(x'reach, .immortal),\n{}\n\npub fn cycle_bad(a: *i32, b: *i32)\nwhere\n    requires sub_view(a, b),\n    requires sub_view(b, a),\n{\n    need_immortal(a);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::ho_dosl_sysroot_dag_and_verification_prelude_e2e::separated_without_sub_view_rejected",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn need_sep(x: *i32, y: *i32)\nwhere\n    requires separated(x, y),\n{}\n\npub fn missing_sub_view_bad(a: *i32, b: *i32, c: *i32)\nwhere\n    requires separated(b, c),\n{\n    need_sep(a, c);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7307"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::ho_dosl_cap_fact_and_higher_order_call_spec_e2e::cap_fact_writable_inherited_but_alignment_proved_on_receiver",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\npub fn need_writable(p: *i32)\nwhere\n    requires p.ghost.mutability == .writable,\n    outcomes write(p),\n{\n    p.* = 10;\n}\n\npub fn need_align4(p: *i32)\nwhere\n    requires p.ghost.alignment >= 4,\n    outcomes empty_effect(),\n{}\n\npub fn forward_caps_ok(a: *i32, b: *i32)\nwhere\n    requires sub_view(a, b),\n    requires b.ghost.mutability == .writable,\n    requires a.ghost.alignment >= 8,\n    outcomes write(a),\n{\n    need_writable(a);\n    need_align4(a);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::ho_dosl_cap_fact_and_higher_order_call_spec_e2e::cap_fact_readonly_inherited_rejects_write",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn write_through_sub_readonly_bad(a: *i32, b: *i32)\nwhere\n    requires sub_view(a, b),\n    requires b.ghost.mutability == .read_only,\n    outcomes write(a),\n{\n    a.* = 1;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "read-only"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::ho_dosl_cap_fact_and_higher_order_call_spec_e2e::cap_fact_insufficient_alignment_rejected",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn need_align8(p: *i32)\nwhere\n    requires p.ghost.alignment >= 8,\n{}\n\npub fn align_too_weak_bad(a: *i32, b: *i32)\nwhere\n    requires sub_view(a, b),\n    requires b.ghost.alignment >= 8,\n{\n    need_align8(a);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7305"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::ho_dosl_cap_fact_and_higher_order_call_spec_e2e::optional_map_pure_closure_stays_pure",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\npub pure fn inc_opt(opt: ?i32) -> ?i32 =\n    opt.map(|x: i32| x + 1);\n\npub fn read_opt(opt: ?*i32) -> ?i32\nwhere\n    outcomes read(opt'reach),\n= opt.map(|p: *i32| p.*);\n\npub fn passthrough_opt(p: *i32) -> &p ?*i32 {\n    let opt: ?*i32 = p;\n    opt.map(|q: *i32| q)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::ho_dosl_cap_fact_and_higher_order_call_spec_e2e::optional_map_rejects_local_escape_via_call_view",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn escape_through_map_bad() -> ?*i32 {\n    let local: i32 = 99;\n    let opt: ?*i32 = local.ref;\n    opt.map(|p: *i32| p)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::ho_dosl_cap_fact_and_higher_order_call_spec_e2e::optional_map_rejects_undeclared_write_outcome",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn mutate_through_map_bad(opt: ?*i32) -> ?i32\nwhere\n    outcomes read(opt'reach),\n{\n    opt.map(|p: *i32| {\n        p.* = 5;\n        0\n    })\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::ho_dosl_cap_fact_and_higher_order_call_spec_e2e::custom_hof_call_outcomes_and_call_view",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\npub fn apply(x: T, f: %c fn(T) -> U) -> &f(x)'call_view U\nwhere\n    T,\n    U,\n    c: Type.vars.Closure,\n    outcomes f(x)'call_outcomes,\n{\n    f(x)\n}\n\npub pure fn apply_pure_ok(v: i32) -> i32 = apply(v, |n: i32| n * 2);\n\npub fn apply_read_ok(p: *i32) -> i32\nwhere\n    outcomes read(p),\n= apply(p, |q: *i32| q.*);\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::ho_dosl_cap_fact_and_higher_order_call_spec_e2e::custom_hof_rejects_local_escape_via_call_view",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn apply(x: T, f: %c fn(T) -> U) -> &f(x)'call_view U\nwhere\n    T,\n    U,\n    c: Type.vars.Closure,\n    outcomes f(x)'call_outcomes,\n{\n    f(x)\n}\n\npub fn apply_escape_bad() -> *i32 {\n    let local: i32 = 1;\n    apply(local.ref, |p: *i32| p)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::ho_dosl_cap_fact_and_higher_order_call_spec_e2e::custom_hof_opaque_callback_conservative_sound_fallback",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn apply(x: T, f: %c fn(T) -> U) -> &f(x)'call_view U\nwhere\n    T,\n    U,\n    c: Type.vars.Closure,\n    outcomes f(x)'call_outcomes,\n{\n    f(x)\n}\n\npub fn opaque_in_empty_outcomes_bad(x: i32, f: %c fn(i32) -> i32) -> i32\nwhere\n    c: Type.vars.Closure,\n    outcomes empty_effect(),\n{\n    apply(x, f)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [
+          "read(.external)",
+          "write(.external)",
+          "kill(.external)",
+          "system()"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::ho_dosl_cap_fact_and_higher_order_call_spec_e2e::refined_callback_param_and_struct_field_ok",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct CallbackHolder {\n    cb: refines { repeatable(itself) and nonescaping_args(itself) } (fn(*i32) -> i32),\n}\n\nfn read_only_cb(p: *i32) -> i32\nwhere\n    outcomes read(p),\n= p.*;\n\npub fn accept_refined(\n    f: refines { repeatable(itself) and nonescaping_args(itself) } (%c fn(*i32) -> i32),\n) -> i32\nwhere\n    c: Type.vars.Closure,\n    outcomes system() and read(.external),\n{\n    let local: i32 = 5;\n    let _holder = CallbackHolder { cb: read_only_cb };\n    f(local.ref)\n}\n\npub fn test_refined_ok() -> i32\nwhere\n    outcomes system() and read(.external),\n{\n    accept_refined(|p: *i32| p.*)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::ho_dosl_cap_fact_and_higher_order_call_spec_e2e::refined_callback_field_rejects_escaping_fn",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstatic var STASH: ?*i32 = null;\n\nstruct CallbackHolder {\n    cb: refines { repeatable(itself) and nonescaping_args(itself) } (fn(*i32) -> i32),\n}\n\nfn escaping_cb(p: *i32) -> i32\nwhere\n    outcomes write(.global) and connect(p, .global),\n{\n    unsafe { STASH = p; }\n    0\n}\n\npub fn build_bad_holder() -> CallbackHolder {\n    CallbackHolder { cb: escaping_cb }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "nonescaping_args"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::ho_dosl_cap_fact_and_higher_order_call_spec_e2e::refined_callback_param_rejects_non_repeatable_closure",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Token {\n    id: i32,\n}\n\nfn consume(t: Token) -> i32 = t.id;\n\npub fn accept_repeatable(\n    f: refines { repeatable(itself) } (%c fn() -> i32),\n) -> i32\nwhere\n    c: Type.vars.Closure,\n    outcomes f()'call_outcomes,\n{\n    f()\n}\n\npub fn pass_once_closure_bad() -> i32 {\n    let tok = Token { id: 1 };\n    accept_repeatable(|| consume(tok))\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "repeatable"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::projected_call_does_not_authorize_the_wrapper_to_write::extra_write",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn bad(f: fn(*i32) -> void, p: *i32, other: *i32)\nwhere outcomes f(p)'call_outcomes\n{\n    other.* = 2;\n    f(p);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::projected_call_does_not_authorize_the_wrapper_to_write::same_argument_write",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn bad(f: fn(*i32) -> void, p: *i32)\nwhere outcomes f(p)'call_outcomes\n{\n    p.* = 2;\n    f(p);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7301"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::projected_call_does_not_authorize_the_wrapper_to_write::projected_call",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\npub fn forward(f: fn(*i32) -> void, p: *i32)\nwhere outcomes f(p)'call_outcomes\n{\n    f(p);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::returns_only_allows_a_declared_borrow_but_forbids_retention::retain",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn retain(p: *i32) -> i32\nwhere\n    outcomes connect(p'cell, .external),\n{\n    1i32\n}\n\npub fn relay(p: *i32, f: fn(*i32) -> i32) -> i32\nwhere\n    requires returns_only(f),\n{\n    f(p)\n}\n\npub fn forward(p: *i32) -> i32 {\n    relay(p, retain)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [
+          "returns_only"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "ho_dosl_verification_e2e::returns_only_allows_a_declared_borrow_but_forbids_retention::returned",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\npub fn relay(p: *i32, f: %c fn(*i32) -> *i32) -> &p &f *i32\nwhere c: Type.vars.Closure, requires returns_only(f)\n{\n    f(p)\n}\npub fn example(p: *i32) -> &p *i32 {\n    relay(p, |x: *i32| x)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

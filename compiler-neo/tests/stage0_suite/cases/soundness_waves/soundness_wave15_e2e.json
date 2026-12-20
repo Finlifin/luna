@@ -1,0 +1,399 @@
+{
+  "source_rs": "compiler/luna/tests/soundness_wave15_e2e.rs",
+  "group": "soundness_waves",
+  "cases": [
+    {
+      "id": "soundness_wave15_e2e::wave15_0168_sysv_amd64_c_abi_register_spilling::rt",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "^attrs.abi(.c)\nstruct TwoI64 { a: i64, b: i64 }\n\n^attrs.abi(.c)\nstruct TwoF64 { a: f64, b: f64 }\n\n^attrs.abi(.c)\nstruct MixedI64F64 { a: i64, b: f64 }\n\n^attrs.abi(.c)\nstruct F32F64 { a: f32, b: f64 }\n\n^attrs.abi(.c)\nstruct Big24 { a: u64, b: u64, c: u64 }\n\n^attrs.abi(.c)\npub fn fl_gp_split(p0: i64, p1: i64, p2: i64, p3: i64, p4: i64, s: TwoI64, p6: i64) -> i64 {\n    let _ = p0 + p1 + p2 + p3 + p4;\n    s.a * 100i64 + s.b * 10i64 + p6\n}\n\n^attrs.abi(.c)\npub fn fl_sse_split(f0: f64, f1: f64, f2: f64, f3: f64, f4: f64, f5: f64, f64_6: f64, s: TwoF64) -> i64 {\n    let _ = f0 + f1 + f2 + f3 + f4 + f5 + f64_6;\n    s.a.as(i64) * 10i64 + s.b.as(i64)\n}\n\n^attrs.abi(.c)\npub fn fl_sret_gp_split(p0: i64, p1: i64, p2: i64, p3: i64, s: TwoI64) -> Big24 {\n    let _ = p0 + p1 + p2 + p3;\n    Big24 { a: s.a.as(u64), b: s.b.as(u64), c: 0u64 }\n}\n\n^attrs.abi(.c)\npub fn fl_mixed_split(p0: i64, p1: i64, p2: i64, p3: i64, p4: i64, p5: i64, s: MixedI64F64) -> i64 {\n    let _ = p0 + p1 + p2 + p3 + p4 + p5;\n    s.a * 10i64 + s.b.as(i64)\n}\n\n^attrs.abi(.c)\npub fn fl_f32_f64(s: F32F64) -> i64 {\n    s.a.as(i64) * 10i64 + s.b.as(i64)\n}\n\npub fn main() -> i32 {\n    let r1 = fl_gp_split(1i64, 2i64, 3i64, 4i64, 5i64, TwoI64 { a: 4i64, b: 2i64 }, 7i64);\n    if r1 != 427i64 { return 1; }\n    let r2 = fl_sse_split(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, TwoF64 { a: 4.0, b: 2.0 });\n    if r2 != 42i64 { return 2; }\n    let r3 = fl_sret_gp_split(1i64, 2i64, 3i64, 4i64, TwoI64 { a: 4i64, b: 2i64 });\n    if r3.a != 4u64 or r3.b != 2u64 { return 3; }\n    let r4 = fl_mixed_split(1i64, 2i64, 3i64, 4i64, 5i64, 6i64, MixedI64F64 { a: 4i64, b: 2.0 });\n    if r4 != 42i64 { return 4; }\n    let r5 = fl_f32_f64(F32F64 { a: 4.0f32, b: 2.0 });\n    if r5 != 42i64 { return 5; }\n    42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0168: SysV AMD64 C ABI register spilling Flurry-to-Flurry execution."
+    },
+    {
+      "id": "soundness_wave15_e2e::wave15_0168_sysv_amd64_c_abi_register_spilling::ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "^attrs.abi(.c)\nstruct TwoI64 { a: i64, b: i64 }\n\n^attrs.abi(.c)\nstruct TwoF64 { a: f64, b: f64 }\n\n^attrs.abi(.c)\nstruct MixedI64F64 { a: i64, b: f64 }\n\n^attrs.abi(.c)\nstruct F32F64 { a: f32, b: f64 }\n\n^attrs.abi(.c)\nstruct Big24 { a: u64, b: u64, c: u64 }\n\n^attrs.abi(.c)\npub fn fl_gp_split(p0: i64, p1: i64, p2: i64, p3: i64, p4: i64, s: TwoI64, p6: i64) -> i64 {\n    let _ = p0 + p1 + p2 + p3 + p4;\n    s.a * 100i64 + s.b * 10i64 + p6\n}\n\n^attrs.abi(.c)\npub fn fl_sse_split(f0: f64, f1: f64, f2: f64, f3: f64, f4: f64, f5: f64, f64_6: f64, s: TwoF64) -> i64 {\n    let _ = f0 + f1 + f2 + f3 + f4 + f5 + f64_6;\n    s.a.as(i64) * 10i64 + s.b.as(i64)\n}\n\n^attrs.abi(.c)\npub fn fl_sret_gp_split(p0: i64, p1: i64, p2: i64, p3: i64, s: TwoI64) -> Big24 {\n    let _ = p0 + p1 + p2 + p3;\n    Big24 { a: s.a.as(u64), b: s.b.as(u64), c: 0u64 }\n}\n\n^attrs.abi(.c)\npub fn fl_mixed_split(p0: i64, p1: i64, p2: i64, p3: i64, p4: i64, p5: i64, s: MixedI64F64) -> i64 {\n    let _ = p0 + p1 + p2 + p3 + p4 + p5;\n    s.a * 10i64 + s.b.as(i64)\n}\n\n^attrs.abi(.c)\npub fn fl_f32_f64(s: F32F64) -> i64 {\n    s.a.as(i64) * 10i64 + s.b.as(i64)\n}\n\npub fn main() -> i32 {\n    let r1 = fl_gp_split(1i64, 2i64, 3i64, 4i64, 5i64, TwoI64 { a: 4i64, b: 2i64 }, 7i64);\n    if r1 != 427i64 { return 1; }\n    let r2 = fl_sse_split(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, TwoF64 { a: 4.0, b: 2.0 });\n    if r2 != 42i64 { return 2; }\n    let r3 = fl_sret_gp_split(1i64, 2i64, 3i64, 4i64, TwoI64 { a: 4i64, b: 2i64 });\n    if r3.a != 4u64 or r3.b != 2u64 { return 3; }\n    let r4 = fl_mixed_split(1i64, 2i64, 3i64, 4i64, 5i64, 6i64, MixedI64F64 { a: 4i64, b: 2.0 });\n    if r4 != 42i64 { return 4; }\n    let r5 = fl_f32_f64(F32F64 { a: 4.0f32, b: 2.0 });\n    if r5 != 42i64 { return 5; }\n    42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "fl_gp_split",
+            "header_contains": [
+              "byval(",
+              "i64 %6"
+            ]
+          },
+          {
+            "fn": "fl_sse_split",
+            "header_contains": [
+              "byval("
+            ]
+          },
+          {
+            "fn": "fl_sret_gp_split",
+            "header_contains": [
+              "sret(",
+              "byval("
+            ]
+          },
+          {
+            "fn": "fl_mixed_split",
+            "header_contains": [
+              "byval("
+            ]
+          },
+          {
+            "fn": "fl_f32_f64",
+            "header_contains": [
+              "float",
+              "double"
+            ]
+          }
+        ]
+      },
+      "notes": "issues/0168: SysV AMD64 C ABI LLVM IR byval/sret/float+double signature checks."
+    },
+    {
+      "id": "soundness_wave15_e2e::wave15_0168_sysv_amd64_c_abi_register_spilling::clang_interop",
+      "mode": "c_abi_link",
+      "files": {
+        "lib.fl": "^attrs.abi(.c)\nstruct TwoI64 { a: i64, b: i64 }\n\n^attrs.abi(.c)\nstruct TwoF64 { a: f64, b: f64 }\n\n^attrs.abi(.c)\nstruct MixedI64F64 { a: i64, b: f64 }\n\n^attrs.abi(.c)\nstruct F32F64 { a: f32, b: f64 }\n\n^attrs.abi(.c)\nstruct Big24 { a: u64, b: u64, c: u64 }\n\n^attrs.abi(.c)\npub fn w15_fl_gp_split(p0: i64, p1: i64, p2: i64, p3: i64, p4: i64, s: TwoI64, p6: i64) -> i64 {\n    let _ = p0 + p1 + p2 + p3 + p4;\n    s.a * 100i64 + s.b * 10i64 + p6\n}\n\n^attrs.abi(.c)\npub fn w15_fl_sse_split(f0: f64, f1: f64, f2: f64, f3: f64, f4: f64, f5: f64, f6: f64, s: TwoF64) -> i64 {\n    let _ = f0 + f1 + f2 + f3 + f4 + f5 + f6;\n    s.a.as(i64) * 10i64 + s.b.as(i64)\n}\n\n^attrs.abi(.c)\npub fn w15_fl_sret_gp_split(p0: i64, p1: i64, p2: i64, p3: i64, s: TwoI64) -> Big24 {\n    let _ = p0 + p1 + p2 + p3;\n    Big24 { a: s.a.as(u64), b: s.b.as(u64), c: 0u64 }\n}\n\n^attrs.abi(.c)\npub fn w15_fl_mixed_split(p0: i64, p1: i64, p2: i64, p3: i64, p4: i64, p5: i64, s: MixedI64F64) -> i64 {\n    let _ = p0 + p1 + p2 + p3 + p4 + p5;\n    s.a * 10i64 + s.b.as(i64)\n}\n\n^attrs.abi(.c)\npub fn w15_fl_f32_f64(s: F32F64) -> i64 {\n    s.a.as(i64) * 10i64 + s.b.as(i64)\n}\n"
+      },
+      "c_sources": {
+        "driver.c": "#include <stdint.h>\ntypedef struct { int64_t a, b; } TwoI64;\ntypedef struct { double a, b; } TwoF64;\ntypedef struct { int64_t a; double b; } MixedI64F64;\ntypedef struct { float a; double b; } F32F64;\ntypedef struct { uint64_t a, b, c; } Big24;\n\nextern int64_t w15_fl_gp_split(int64_t, int64_t, int64_t, int64_t, int64_t, TwoI64, int64_t);\nextern int64_t w15_fl_sse_split(double, double, double, double, double, double, double, TwoF64);\nextern Big24 w15_fl_sret_gp_split(int64_t, int64_t, int64_t, int64_t, TwoI64);\nextern int64_t w15_fl_mixed_split(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, MixedI64F64);\nextern int64_t w15_fl_f32_f64(F32F64);\n\nint main(void) {\n    TwoI64 s_i = {4, 2};\n    TwoF64 s_f = {4.0, 2.0};\n    MixedI64F64 s_m = {4, 2.0};\n    F32F64 s_ff = {4.0f, 2.0};\n    if (w15_fl_gp_split(1, 2, 3, 4, 5, s_i, 7) != 427) return 11;\n    if (w15_fl_sse_split(1, 2, 3, 4, 5, 6, 7, s_f) != 42) return 12;\n    Big24 b = w15_fl_sret_gp_split(1, 2, 3, 4, s_i);\n    if (b.a != 4 || b.b != 2 || b.c != 0) return 13;\n    if (w15_fl_mixed_split(1, 2, 3, 4, 5, 6, s_m) != 42) return 14;\n    if (w15_fl_f32_f64(s_ff) != 42) return 15;\n    return 42;\n}\n"
+      },
+      "entry": "lib.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0168: live Clang-linked C <-> Flurry ABI interop."
+    },
+    {
+      "id": "soundness_wave15_e2e::wave15_0169_simd_scan_and_digit_chunk_bounds_o0_and_o2",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.prelude.*;\n\nfn find_x_get(s: Slice<u8>, limit_n: usize) -> usize {\n    var i: usize = 0;\n    while i < limit_n {\n        let b: u8 = s.get(i) match {\n            p? => p,\n            null => break,\n        };\n        if b == 120 {\n            break;\n        }\n        i = i + 1;\n    }\n    i\n}\n\nfn find_x_get_with_null_flag(s: Slice<u8>, limit_n: usize, saw_null: *bool) -> usize {\n    var i: usize = 0;\n    while i < limit_n {\n        let b: u8 = s.get(i) match {\n            p? => p,\n            null => {\n                saw_null.* = true;\n                break;\n            },\n        };\n        if b == 120 {\n            break;\n        }\n        i = i + 1;\n    }\n    i\n}\n\nfn find_in_s2_bounded_by_s1(s1: Slice<u8>, s2: Slice<u8>) -> usize {\n    let n: usize = s1.len();\n    var i: usize = 0;\n    while i < n {\n        let b: u8 = s2.get(i) match {\n            p? => p,\n            null => break,\n        };\n        if b == 120 {\n            break;\n        }\n        i = i + 1;\n    }\n    i\n}\n\nfn parse_str_digits(s: str, limit_n: u64) -> u64 {\n    var i: u64 = 0;\n    var acc: u64 = 0;\n    while i < limit_n {\n        let b: u8 = s.byte(i) match {\n            v? => v,\n            null => break,\n        };\n        if b < 48 or b > 57 {\n            break;\n        }\n        acc = acc.wrapping_mul(10).wrapping_add((b - 48).as(u64));\n        i = i + 1;\n    }\n    acc\n}\n\nfn parse_s2_digits_bounded_by_s1(s1: str, s2: str) -> u64 {\n    let n: u64 = s1.byte_length().as(u64);\n    var i: u64 = 0;\n    var acc: u64 = 0;\n    while i < n {\n        let b: u8 = s2.byte(i) match {\n            v? => v,\n            null => break,\n        };\n        if b < 48 or b > 57 {\n            break;\n        }\n        acc = acc.wrapping_mul(10).wrapping_add((b - 48).as(u64));\n        i = i + 1;\n    }\n    acc\n}\n\nfn main() -> i32 {\n    let arr: Array<u8, 20> = [\n        97, 97, 97, 97, 97, 97, 97, 97,\n        97, 97, 97, 97, 97, 97, 97, 97,\n        120, 97, 97, 97,\n    ];\n    let full: Slice<u8> = arr.as_slice();\n    let sub4: Slice<u8> = full.slice(0, 4) match {\n        x? => x,\n        null => return 1,\n    };\n    let sub2: Slice<u8> = full.slice(0, 2) match {\n        x? => x,\n        null => return 2,\n    };\n\n    -- Repro A (w44_2d): 4-byte subslice with limit_n = 16 -> MUST return 4, NOT 16!\n    if find_x_get(sub4, 16) != 4 { return 10; }\n    -- Valid in-bounds SIMD control: full 20-byte slice finds 'x' at index 16!\n    if find_x_get(full, 20) != 16 { return 11; }\n    -- PureBreakFastPath null-arm side effect preservation when s.len() < limit_n!\n    var saw_null: bool = false;\n    if find_x_get_with_null_flag(sub4, 16, saw_null.ref) != 4 or not saw_null { return 12; }\n\n    -- Repro B (w44_2f): two-slice loop bounded by s1.len() -> MUST stop at s2.len() == 2!\n    if find_in_s2_bounded_by_s1(full, sub2) != 2 { return 13; }\n\n    -- Repro C (w44_2e): empty Vec<u8>.with_capacity(0).as_slice() -> MUST return 0, NOT SIGSEGV!\n    var empty_v: Vec<u8> = Vec<u8>.with_capacity(0usize);\n    let empty_sl: Slice<u8> = empty_v.as_slice();\n    if find_x_get(empty_sl, 16) != 0 { return 14; }\n\n    -- Repro D (w44_1k): 4-byte str slice \"1234\" with limit_n = 8 -> MUST return 1234, NOT 12349999!\n    let full_s: str = \"12349999xxxx\";\n    let sub_s: str = full_s.slice(0, 4) match {\n        x? => x,\n        null => return 15,\n    };\n    if parse_str_digits(sub_s, 8) != 1234 { return 16; }\n    -- Valid in-bounds 8-digit SWAR control:\n    if parse_str_digits(full_s, 12) != 12349999 { return 17; }\n\n    -- Repro E (w44_1l): two-str loop bounded by s1.byte_length() -> MUST stop at s2 len 4!\n    if parse_s2_digits_bounded_by_s1(full_s, sub_s) != 1234 { return 18; }\n\n    42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0169: SIMD byte-scan and SWAR digit-chunk bounds clamping."
+    },
+    {
+      "id": "soundness_wave15_e2e::wave15_0170_str_match_emit_alias_record_closure_o0_and_o2",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "struct RefBox {\n    p: *bool,\n}\n\n-- Vector A: `mp` aliases `matched` BEFORE the `if not matched` run!\nfn dispatch_alias(s_in: str) -> i32 {\n    var matched: bool = false;\n    var s: str = s_in;\n    var out: i32 = 0;\n    let mp: *bool = matched.ref;\n    if not matched and s == \"a\" {\n        matched = true;\n        out = out + 10;\n        mp.* = false;\n        s = \"b\";\n    }\n    if not matched and s == \"b\" {\n        matched = true;\n        out = out + 32;\n    }\n    out\n}\n\n-- Vector B: `matched.ref` taken INSIDE `then_br` wrapped in a `Record`!\nfn dispatch_record_ref(s_in: str) -> i32 {\n    var matched: bool = false;\n    var s: str = s_in;\n    var out: i32 = 0;\n    if not matched and s == \"a\" {\n        matched = true;\n        out = out + 10;\n        let b = RefBox { p: matched.ref };\n        b.p.* = false;\n        s = \"b\";\n    }\n    if not matched and s == \"b\" {\n        matched = true;\n        out = out + 32;\n    }\n    out\n}\n\n-- Vector C: closure captures `matched` and resets it to `false` when called!\nfn dispatch_closure_reset(s_in: str) -> i32 {\n    var matched: bool = false;\n    var s: str = s_in;\n    var out: i32 = 0;\n    let reset = || { matched = false; };\n    if not matched and s == \"a\" {\n        matched = true;\n        out = out + 10;\n        reset();\n        s = \"b\";\n    }\n    if not matched and s == \"b\" {\n        matched = true;\n        out = out + 32;\n    }\n    out\n}\n\n-- Positive non-aliased control: still dispatches cleanly!\nfn dispatch_clean(s_in: str) -> i32 {\n    var matched: bool = false;\n    var out: i32 = 0;\n    if not matched and s_in == \"a\" {\n        matched = true;\n        out = 10;\n    }\n    if not matched and s_in == \"b\" {\n        matched = true;\n        out = 42;\n    }\n    out\n}\n\nfn main() -> i32 {\n    if dispatch_alias(\"a\") != 42 { return 1; }\n    if dispatch_record_ref(\"a\") != 42 { return 2; }\n    if dispatch_closure_reset(\"a\") != 42 { return 3; }\n    if dispatch_clean(\"b\") != 42 { return 4; }\n    if dispatch_clean(\"a\") != 10 { return 5; }\n    42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0170: str_match_emit whole-unit escape/capture scan."
+    },
+    {
+      "id": "soundness_wave15_e2e::wave15_0171_noalias_quote_env_params_o0_and_o2_and_ir::rt",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};\n\nstatic G: AtomicU64 = static_atomic_u64(0u64);\nconst DEF_VAL: i32 = 0;\n\nfn env_aliases_param(p: *i32) -> i32\nwhere\n    quote .env_q: lift *i32 = DEF_VAL.ref,\n{\n    let a: i32 = p.*;\n    env_q.* = a + 32;\n    let b: i32 = p.*;\n    a + b\n}\n\nfn read_write_env(p: *i32, n: i32) -> i32\nwhere\n    quote .env_q: lift *i32 = DEF_VAL.ref,\n{\n    var acc: i32 = 0;\n    var i: i32 = 0;\n    while i < n {\n        let before: i32 = p.*;\n        env_q.* = before + 32;\n        let after: i32 = p.*;\n        acc = acc + before + after;\n        i = i + 1;\n    }\n    acc\n}\n\nfn dse_env(p: *i32, n: i32) -> i32\nwhere\n    quote .env_q: lift *i32 = DEF_VAL.ref,\n{\n    var acc: i32 = 0;\n    var i: i32 = 0;\n    while i < n {\n        p.* = 42;\n        acc = acc + env_q.*;\n        p.* = 7;\n        i = i + 1;\n    }\n    acc\n}\n\nfn main() -> i32 {\n    var x: i32 = 10;\n    var dummy: i32 = 999;\n    let n: i32 = (G.load(AtomicOrdering.seq_cst) + 1u64).as(i32);\n    let p_ptr: *i32 = if n == 1 { x.ref } else { dummy.ref };\n    let q_ptr: *i32 = if n == 1 { x.ref } else { dummy.ref };\n\n    if env_aliases_param(p_ptr, .env_q = q_ptr) != 52 { return 1; }\n    x = 10;\n    if read_write_env(p_ptr, n, .env_q = q_ptr) != 52 { return 2; }\n    x = 10;\n    if dse_env(p_ptr, n, .env_q = q_ptr) != 42 { return 3; }\n    42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0171: no unsound noalias alongside quote env_params."
+    },
+    {
+      "id": "soundness_wave15_e2e::wave15_0171_noalias_quote_env_params_o0_and_o2_and_ir::ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "use std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};\n\nstatic G: AtomicU64 = static_atomic_u64(0u64);\nconst DEF_VAL: i32 = 0;\n\nfn env_aliases_param(p: *i32) -> i32\nwhere\n    quote .env_q: lift *i32 = DEF_VAL.ref,\n{\n    let a: i32 = p.*;\n    env_q.* = a + 32;\n    let b: i32 = p.*;\n    a + b\n}\n\nfn read_write_env(p: *i32, n: i32) -> i32\nwhere\n    quote .env_q: lift *i32 = DEF_VAL.ref,\n{\n    var acc: i32 = 0;\n    var i: i32 = 0;\n    while i < n {\n        let before: i32 = p.*;\n        env_q.* = before + 32;\n        let after: i32 = p.*;\n        acc = acc + before + after;\n        i = i + 1;\n    }\n    acc\n}\n\nfn dse_env(p: *i32, n: i32) -> i32\nwhere\n    quote .env_q: lift *i32 = DEF_VAL.ref,\n{\n    var acc: i32 = 0;\n    var i: i32 = 0;\n    while i < n {\n        p.* = 42;\n        acc = acc + env_q.*;\n        p.* = 7;\n        i = i + 1;\n    }\n    acc\n}\n\nfn main() -> i32 {\n    var x: i32 = 10;\n    var dummy: i32 = 999;\n    let n: i32 = (G.load(AtomicOrdering.seq_cst) + 1u64).as(i32);\n    let p_ptr: *i32 = if n == 1 { x.ref } else { dummy.ref };\n    let q_ptr: *i32 = if n == 1 { x.ref } else { dummy.ref };\n\n    if env_aliases_param(p_ptr, .env_q = q_ptr) != 52 { return 1; }\n    x = 10;\n    if read_write_env(p_ptr, n, .env_q = q_ptr) != 52 { return 2; }\n    x = 10;\n    if dse_env(p_ptr, n, .env_q = q_ptr) != 42 { return 3; }\n    42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "env_aliases_param",
+            "header_absent": [
+              "noalias"
+            ]
+          },
+          {
+            "fn": "read_write_env",
+            "header_absent": [
+              "noalias"
+            ]
+          },
+          {
+            "fn": "dse_env",
+            "header_absent": [
+              "noalias"
+            ]
+          }
+        ]
+      },
+      "notes": "issues/0171: LLVM IR confirms zero noalias on functions with unseparated quote env_params."
+    },
+    {
+      "id": "soundness_wave15_e2e::wave15_0172_comptime_ensures_and_requires_e2e::broken_storage_reject",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "enum StorageKind { integer, real }\n\npure comptime fn BrokenStorageType(kind: StorageKind) -> result: Type\nwhere ensures result == u32 or result == f32\n{\n    kind match {\n        .integer => u32,\n        .real => bool,\n    }\n}\n\nfn main() -> i32 {\n    let sz: usize = comptime { Type.size_of(BrokenStorageType(.real)) };\n    sz.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0172: comptime ensures/requires rejection (broken_storage)."
+    },
+    {
+      "id": "soundness_wave15_e2e::wave15_0172_comptime_ensures_and_requires_e2e::lie_pos_reject",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn LiePos(x: Integer) -> result: Integer\nwhere ensures result > 0\n{\n    x - 100\n}\n\nfn main() -> i32 {\n    let v: i32 = comptime { LiePos(1).as(i32) };\n    v\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0172: comptime ensures/requires rejection (lie_pos)."
+    },
+    {
+      "id": "soundness_wave15_e2e::wave15_0172_comptime_ensures_and_requires_e2e::req_div0_reject",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn bad_req(d: i32) -> i32\nwhere requires (10 / d) == 5\n{\n    42\n}\n\nfn main() -> i32 {\n    let r: i32 = comptime { bad_req(0) };\n    r\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0172: comptime ensures/requires rejection (req_div0)."
+    },
+    {
+      "id": "soundness_wave15_e2e::wave15_0172_comptime_ensures_and_requires_e2e::positive_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "enum StorageKind { integer, real }\n\npure comptime fn BrokenStorageType(kind: StorageKind) -> result: Type\nwhere ensures result == u32 or result == f32\n{\n    kind match {\n        .integer => u32,\n        .real => bool,\n    }\n}\n\npure comptime fn LiePos(x: Integer) -> result: Integer\nwhere ensures result > 0\n{\n    x - 100\n}\n\npure comptime fn bad_req(d: i32) -> i32\nwhere requires (10 / d) == 5\n{\n    42\n}\n\nfn main() -> i32 {\n    let sz: usize = comptime { Type.size_of(BrokenStorageType(.integer)) };\n    let pos: i32 = comptime { LiePos(200).as(i32) };\n    let ok: i32 = comptime { bad_req(2) };\n    if sz == 4usize and pos == 100 and ok == 42 { 42 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0172: comptime ensures/requires positive controls."
+    },
+    {
+      "id": "soundness_wave15_e2e::wave15_0173_match_moving_arm_clears_scrutinee_osdcu_live_bit",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.mem.{Allocator, AllocErr, Box, DefaultAllocator, Layout, RawBlock};\nuse std.sync.RwLock;\nuse std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};\n\nstatic DEALLOCS: AtomicU64 = static_atomic_u64(0u64);\n\nstruct TrackAlloc {}\nunsafe impl Allocator for TrackAlloc {\n    spec fn alloc_state_view(*self) -> MemoryView {\n        DEALLOCS'cell\n    }\n    fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.allocate(layout)\n    }\n    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.allocate_zeroed(layout)\n    }\n    unsafe fn deallocate(*self, block: RawBlock) {\n        let _ = DEALLOCS.fetch_add(1u64, AtomicOrdering.seq_cst);\n        unsafe { DefaultAllocator.default.deallocate(block); }\n    }\n    unsafe fn reallocate(*self, block: RawBlock, layout: Layout) -> !AllocErr RawBlock {\n        unsafe { DefaultAllocator.default.reallocate(block, layout) }\n    }\n}\n\neffect inner_eff(catch k: builtin.Continuation) -> i32;\neffect outer_bail(catch k: builtin.Continuation) -> i32;\n\n-- Repro A (v14_so10): single capturing abort after moving `Box` out of rvalue `match` scrutinee!\nfn single_cap_abort_rvalue_box(a: *TrackAlloc) -> i32 {\n    do {\n        let bx = Box<i32, .A = TrackAlloc, .allocator = a>.new(42) match {\n            v! => v,\n            error _ => std.process.abort(),\n        };\n        let v = outer_bail()#;\n        v + bx.get()\n    }# {\n        outer_bail(k) => {\n            let _ = k;\n            40\n        },\n    }\n}\n\n-- Repro B (v14_so12): 100%-safe RwLock exclusivity after moving `RwLockReadGuard` out of rvalue `match`!\nfn single_cap_abort_rvalue_rwlock(rw: *RwLock<i32>) -> i32 {\n    do {\n        let r = rw.try_read() match {\n            g! => g,\n            error _ => std.process.abort(),\n        };\n        let v = outer_bail()#;\n        v + r.get()\n    }# {\n        outer_bail(k) => {\n            let _ = k;\n            40\n        },\n    }\n}\n\n-- Repro C (w42_35e): two-effect capturing abort with custom-allocator `Box` inside `k`!\nfn two_effect_cap_abort_box(a: *TrackAlloc) -> i32 {\n    do {\n        do {\n            let bx = Box<i32, .A = TrackAlloc, .allocator = a>.new(99) match {\n                v! => v,\n                error _ => std.process.abort(),\n            };\n            let v = inner_eff()#;\n            v + bx.get()\n        }# {\n            inner_eff(k) => {\n                let x = outer_bail()#;\n                let _ = k;\n                x\n            },\n        }\n    }# {\n        outer_bail(k) => {\n            let _ = k;\n            40\n        },\n    }\n}\n\n-- Repro D: user-local scrutinee `let res = rw.try_read(); res match { g! => g, ... }`!\nfn single_cap_abort_local_rwlock(rw: *RwLock<i32>) -> i32 {\n    do {\n        let res = rw.try_read();\n        let r = res match {\n            g! => g,\n            error _ => std.process.abort(),\n        };\n        let v = outer_bail()#;\n        v + r.get()\n    }# {\n        outer_bail(k) => {\n            let _ = k;\n            40\n        },\n    }\n}\n\nfn main() -> i32 {\n    let a = TrackAlloc {};\n\n    -- Repro A: DEALLOCS MUST be exact 1 (never 2)!\n    DEALLOCS.store(0u64, AtomicOrdering.seq_cst);\n    if single_cap_abort_rvalue_box(a.ref) != 40 { return 1; }\n    if DEALLOCS.load(AtomicOrdering.seq_cst) != 1u64 { return 2; }\n\n    -- Repro C (w42_35e): DEALLOCS MUST be exact 1 (never 0 or 2)!\n    DEALLOCS.store(0u64, AtomicOrdering.seq_cst);\n    if two_effect_cap_abort_box(a.ref) != 40 { return 3; }\n    if DEALLOCS.load(AtomicOrdering.seq_cst) != 1u64 { return 4; }\n\n    -- Repro B: RwLock exclusivity MUST hold while r_main is alive!\n    var rw = RwLock<i32>.new(10);\n    let r_main = rw.read();\n    if single_cap_abort_rvalue_rwlock(rw.ref) != 40 { return 5; }\n    let blocked1 = rw.try_write() match {\n        w! => {\n            w.as_ptr().* = 999;\n            false\n        },\n        error _ => true,\n    };\n    if not blocked1 { return 6; }\n\n    -- Repro D: user-local scrutinee RwLock exclusivity MUST hold!\n    if single_cap_abort_local_rwlock(rw.ref) != 40 { return 7; }\n    let blocked2 = rw.try_write() match {\n        w! => {\n            w.as_ptr().* = 999;\n            false\n        },\n        error _ => true,\n    };\n    if not blocked2 { return 8; }\n    if r_main.get() != 10 { return 9; }\n\n    42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0173: match moving arm clears scrutinee OSDCU live bit."
+    }
+  ]
+}

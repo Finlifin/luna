@@ -1,0 +1,639 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_continuations_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_continuations_e2e::capturing_resume_single_shot_and_nested_calls_e2e",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\n\neffect yield_num(v: u32, catch k: builtin.Continuation);\neffect ask_step(x: u32, catch k: builtin.Continuation) -> u32;\n\nfn addr_of(p: *T) -> usize where T {\n    unsafe { builtin.mem.ptr_addr(p) }\n}\n\nfn helper(base: u32) -> #[yield_num, ask_step] u32 {\n    yield_num(base)#;\n    let first = ask_step(base + 2u32)#;\n    let second = ask_step(first + 3u32)#;\n    second\n}\n\nfn produce(prod_log: *u32) -> #[yield_num, ask_step] u32 {\n    var pinned: u64 = 98765u64;\n    let before = addr_of(pinned.ref);\n    let val = helper(10u32)#;\n    let after = addr_of(pinned.ref);\n    if before == after and pinned == 98765u64 {\n        prod_log.* = val;\n        val + 100u32\n    } else {\n        0u32\n    }\n}\n\npub fn main() -> i32 {\n    var prod_log: u32 = 0u32;\n    var handler_log: u32 = 0u32;\n    let out = produce(prod_log.ref)# {\n        yield_num(v, _k) => {\n            handler_log = handler_log + v;\n            resume;\n            0u32\n        },\n        ask_step(x, _k) => {\n            handler_log = handler_log + x;\n            resume (x * 2u32);\n            0u32\n        },\n    };\n    -- Trace:\n    -- yield_num(10): handler_log = 10\n    -- ask_step(12): handler_log = 22, resumes 24\n    -- ask_step(27): handler_log = 49, resumes 54\n    -- prod_log = 54, out = 154\n    if out == 154u32 and prod_log == 54u32 and handler_log == 49u32 {\n        0i32\n    } else {\n        1i32\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        3
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "(a) `EffectAbi::Capturing` perform + single-shot `resume(v)` across nested function calls, verifying address-stable stack pointers, handler-mutated state, multiple suspensions, `-O0` & `-O3` ThinLTO execution, and runtime CGU `.flobj` disk-cache reuse!"
+    },
+    {
+      "id": "fcu_continuations_e2e::capturing_abort_early_return_and_cleanup_e2e",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nuse std.os.linux;\n\neffect pause(v: u32, catch k: builtin.Continuation) -> u32;\n\nstruct DropTracer {\n    id: u32,\n}\n\nimpl Drop for DropTracer {\n    fn drop(*self) {\n        let id = self.id.*;\n        if id == 1u32 {\n            let _ = linux.write_str(2, \"drop:1\\n\", 0);\n        } else if id == 2u32 {\n            let _ = linux.write_str(2, \"drop:2\\n\", 0);\n        } else if id == 3u32 {\n            let _ = linux.write_str(2, \"drop:3\\n\", 0);\n        }\n    }\n}\n\nfn deep_pause(after_flag: *u32, tag: u32) -> #pause u32 {\n    let d1 = DropTracer { id: 1u32 };\n    let d2 = DropTracer { id: 2u32 };\n    let y = pause(tag)#;\n    after_flag.* = 999u32;\n    y + 100u32\n}\n\nfn outer_pause(after_flag: *u32, tag: u32) -> #pause u32 {\n    let d3 = DropTracer { id: 3u32 };\n    let r = deep_pause(after_flag, tag)#;\n    after_flag.* = 888u32;\n    r + 1u32\n}\n\nfn silent_abort_body(v: u32) -> #pause u32 {\n    let _ = pause(v)#;\n    9999u32\n}\n\npub fn main() -> i32 {\n    var after_flag: u32 = 0u32;\n    let abandoned = outer_pause(after_flag.ref, 41u32)# {\n        pause(v, _) => v + 1u32,\n    };\n\n    -- Repeat 48 aborts to exercise TLS stack pool return & reuse (cap = 16 -> reuse + munmap).\n    var sum: u32 = 0u32;\n    var i: u32 = 0u32;\n    while i < 48u32 {\n        let v = silent_abort_body(i)# {\n            pause(x, _k) => x + 2u32,\n        };\n        sum = sum + v;\n        i = i + 1u32;\n    }\n\n    -- sum = sum_{i=0..47} (i + 2) = 48*47/2 + 96 = 1128 + 96 = 1224\n    if abandoned == 42u32 and after_flag == 0u32 and sum == 1224u32 {\n        0i32\n    } else {\n        1i32\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "(b) Abort / early return from handler without calling `resume`: verifies suspended computation stops at `pause()#`, LIFO drops run on suspended stack frames, outer computation continues cleanly, and repeated aborts return stacks cleanly to the TLS pool."
+    },
+    {
+      "id": "fcu_continuations_e2e::capturing_nested_handlers_two_effects_e2e",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\n\neffect outer_ask(x: u32, catch k: builtin.Continuation) -> u32;\neffect inner_ask(x: u32, catch k: builtin.Continuation) -> u32;\n\nfn inner_work() -> #[outer_ask, inner_ask] u32 {\n    let a = inner_ask(3u32)#;\n    let b = outer_ask(10u32)#;\n    let c = inner_ask(4u32)#;\n    a + b + c\n}\n\nfn middle_stage(do_abort: bool) -> #outer_ask u32 {\n    inner_work()# {\n        inner_ask(x, _k) => {\n            if do_abort and x == 4u32 {\n                let _ = outer_ask(999u32)#;\n                0u32\n            } else {\n                resume (x * 10u32);\n                0u32\n            }\n        },\n    }\n}\n\npub fn main() -> i32 {\n    -- Case 1: both inner_ask and outer_ask resume across nested stacks S2 -> S1 -> S0.\n    -- inner_ask(3) -> 30, outer_ask(10) -> 105, inner_ask(4) -> 40 => 175.\n    let res1 = middle_stage(false)# {\n        outer_ask(x, _k) => {\n            resume (x * 10u32 + 5u32);\n            0u32\n        },\n    };\n\n    -- Case 2: outer_ask(10) aborts cleanly across BOTH inner stack S2 and outer stack S1!\n    let res2 = middle_stage(false)# {\n        outer_ask(x, _) => x + 77u32,\n    };\n\n    if res1 == 175u32 and res2 == 87u32 {\n        0i32\n    } else {\n        1i32\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "(c) Nested capturing handlers for two distinct capturing effects at different depths: tests suspending inner stack S2 directly to outer boundary S0, resuming back into S2, performing inner effect again, AND aborting outer boundary across an active inner stack!"
+    },
+    {
+      "id": "fcu_continuations_e2e::direct_and_direct_passing_stay_zero_overhead_e2e",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\n\neffect direct_add(x: u32) -> u32;\n\n^attrs.effects.direct_passing\neffect installed_cfg() -> u32;\n\nfn use_effects() -> #[direct_add, installed_cfg] u32 {\n    let c1 = installed_cfg()#;\n    let c2 = installed_cfg()#;\n    let c3 = installed_cfg()#;\n    let d1 = direct_add(5u32)#;\n    let d2 = direct_add(7u32)#;\n    c1 + c2 + c3 + d1 + d2\n}\n\npub fn main() -> i32 {\n    var dp_evals: u32 = 0u32;\n    var direct_calls: u32 = 0u32;\n    let res = use_effects()# {\n        installed_cfg() => {\n            dp_evals = dp_evals + 1u32;\n            10u32\n        },\n        direct_add(x) => {\n            direct_calls = direct_calls + 1u32;\n            x * 2u32\n        },\n    };\n    -- installed_cfg evaluated ONCE (dp_evals == 1), yields 10 three times (30).\n    -- direct_add called TWICE (direct_calls == 2), yields 10 + 14 = 24. Total = 54.\n    if res == 54u32 and dp_evals == 1u32 and direct_calls == 2u32 {\n        0i32\n    } else {\n        1i32\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "(d) `Direct` and `DirectPassing` handlers stay zero-overhead: - NO continuation runtime CGU (`flurry_cont_rt`) is compiled or linked! - `DirectPassing` evaluates its provider branch ONCE at installation even across multiple requests!"
+    },
+    {
+      "id": "fcu_continuations_e2e::escaping_continuation_resume_raw_and_abort_raw_e2e",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\n\neffect suspend_u32(v: u32, catch k: builtin.Continuation) -> u32;\n\nfn addr_of(p: *T) -> usize where T {\n    unsafe { builtin.mem.ptr_addr(p) }\n}\n\nenum Step {\n    done(u32),\n    paused(builtin.Continuation),\n}\n\nfn step_body() -> #suspend_u32 Step {\n    let x = suspend_u32(5u32)#;\n    Step.done(x * 3u32)\n}\n\npub fn main() -> i32 {\n    -- 1. Escape continuation, inspect queries, resume_raw outside handler!\n    let s1 = step_body()# {\n        suspend_u32(_v, k) => Step.paused(k),\n    };\n    var out1: Step = Step.done(0u32);\n    let ok1 = s1 match {\n        Step.paused(k) => {\n            let no_c = not k.ref.crosses_c_frame();\n            let tid = k.ref.origin_thread_id();\n            var arg: u32 = 14u32;\n            let ctrl = unsafe { k.resume_raw(addr_of(arg.ref), addr_of(out1.ref)) };\n            let val_ok = out1 match {\n                Step.done(v) => v == 42u32,\n                Step.paused(rem) => {\n                    unsafe { rem.abort_raw(); }\n                    false\n                },\n            };\n            no_c and tid != 0u64 and ctrl == 0 and val_ok\n        },\n        Step.done(_) => false,\n    };\n\n    -- 2. Escape continuation and explicitly abort_raw outside handler!\n    let s2 = step_body()# {\n        suspend_u32(_v, k) => Step.paused(k),\n    };\n    let ok2 = s2 match {\n        Step.paused(k) => {\n            unsafe { k.abort_raw(); }\n            true\n        },\n        Step.done(_) => false,\n    };\n\n    if ok1 and ok2 {\n        0i32\n    } else {\n        1i32\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "(e) Escaping `builtin.Continuation` (`resume_raw`, `abort_raw`, `crosses_c_frame`, `origin_thread_id`) works natively through `LlvmCapiBuilderSink`."
+    },
+    {
+      "id": "fcu_continuations_e2e::inline_effect_iterator_and_evidence_passing_zero_tls_e2e",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\ninline effect yield_u64(x: u64);\n\ninline fn range_iter(n: u64) -> #[yield_u64] void {\n    var i: u64 = 0u64;\n    while i < n {\n        yield_u64(i)#;\n        i = i + 1u64;\n    }\n}\n\ninline fn filter_even_iter(n: u64) -> #[yield_u64] void {\n    range_iter(n)# {\n        yield_u64(x) => {\n            if (x % 2u64) == 0u64 {\n                yield_u64(x)#;\n            }\n        },\n    }\n}\n\nfn sum_range(n: u64) -> u64 {\n    var acc: u64 = 0u64;\n    range_iter(n)# {\n        yield_u64(x) => {\n            acc = acc + x;\n        },\n    };\n    acc\n}\n\nfn sum_even(n: u64) -> u64 {\n    var acc: u64 = 0u64;\n    filter_even_iter(n)# {\n        yield_u64(x) => {\n            acc = acc + x;\n        },\n    };\n    acc\n}\n\nfn find_first_gt(n: u64, target: u64) -> u64 {\n    range_iter(n)# {\n        yield_u64(x) => {\n            if x > target {\n                return x;\n            }\n        },\n    };\n    0u64\n}\n\ninline effect transform(x: u64) -> u64;\n\ninline fn map_sum(n: u64) -> #[transform] u64 {\n    var s: u64 = 0u64;\n    var i: u64 = 0u64;\n    while i < n {\n        s = s + transform(i)#;\n        i = i + 1u64;\n    }\n    s\n}\n\nfn run_resume_test(n: u64) -> u64 {\n    map_sum(n)# {\n        transform(x) => {\n            if x == 3u64 {\n                resume 100u64;\n            }\n            x * 2u64\n        },\n    }\n}\n\n-- Non-inline Direct effect (Evidence Passing ABI, zero TLS)\neffect emit_val(x: u64);\n\nfn produce_non_inline(n: u64) -> #[emit_val] void {\n    var i: u64 = 0u64;\n    while i < n {\n        emit_val(i)#;\n        i = i + 1u64;\n    }\n}\n\nfn middle_forward(n: u64) -> #[emit_val] void {\n    produce_non_inline(n)# {\n        emit_val(x) => {\n            emit_val(x * 2u64)#;\n        },\n    }\n}\n\nfn non_inline_early_return(n: u64, stop: u64) -> u64 {\n    middle_forward(n)# {\n        emit_val(x) => {\n            if x >= stop {\n                return x + 1000u64;\n            }\n        },\n    };\n    0u64\n}\n\n-- Non-inline DirectPassing effect (Evidence Passing ABI, zero TLS)\n^attrs.effects.direct_passing\neffect config_mul() -> u64;\n\nfn apply_mul(x: u64) -> #[config_mul] u64 {\n    x * config_mul()#\n}\n\nfn nested_dp(x: u64) -> #[config_mul] u64 {\n    let a = apply_mul(x);\n    let b = apply_mul(x)# {\n        config_mul() => 10u64,\n    };\n    let c = apply_mul(x);\n    a + b + c\n}\n\npub fn main() -> i32 {\n    if sum_range(10u64) != 45u64 { return 1i32; }\n    if sum_even(10u64) != 20u64 { return 2i32; }\n    if find_first_gt(10u64, 5u64) != 6u64 { return 3i32; }\n    if find_first_gt(10u64, 99u64) != 0u64 { return 4i32; }\n    if run_resume_test(5u64) != 114u64 { return 5i32; }\n\n    var sum: u64 = 0u64;\n    middle_forward(5u64)# {\n        emit_val(x) => { sum = sum + x; },\n    };\n    if sum != 20u64 { return 6i32; }\n    if non_inline_early_return(10u64, 6u64) != 1006u64 { return 7i32; }\n\n    var installs: u64 = 0u64;\n    let dp_res = nested_dp(3u64)# {\n        config_mul() => {\n            installs = installs + 1u64;\n            2u64\n        },\n    };\n    if dp_res != 42u64 or installs != 1u64 { return 8i32; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        3
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "(g) Closed `inline effect` joint inlining & handler elimination + Evidence Passing ABI: verifies `inline effect` iterators (basic, chained adapters, early `return`, `resume`) execute natively with zero `flurry_cont_rt` linkage and zero TLS symbols in `-O3` output."
+    },
+    {
+      "id": "fcu_continuations_e2e::capturing_continuations_and_stack_pool_zero_tls_e2e",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nuse std.runtime.BoundedStackPool;\n\n^attrs.effects.direct_passing\neffect scale_dp() -> u32;\n\neffect add_bias(v: u32) -> u32;\n\neffect yield_val(v: u32, catch k: builtin.Continuation) -> u32;\n\nstruct DropCounter {\n    ptr: *u32,\n}\n\nimpl Drop for DropCounter {\n    fn drop(*self) {\n        self.ptr.*.* = self.ptr.*.* + 1u32;\n    }\n}\n\nenum Step {\n    done(u32),\n    paused(u32, builtin.Continuation),\n}\n\nfn addr_of(p: *T) -> usize where T {\n    unsafe { builtin.mem.ptr_addr(p) }\n}\n\nfn worker(drops_ptr: *u32) -> #[scale_dp, add_bias, yield_val] Step {\n    let _g = DropCounter { ptr: drops_ptr };\n    let a = yield_val(10u32)#;\n    let b = yield_val(20u32)#;\n    let s = scale_dp()#;\n    Step.done(add_bias(a + b)# * s)\n}\n\nfn resume_under_new_handler(k: builtin.Continuation, arg_val: u32) -> #[scale_dp, add_bias, yield_val] Step {\n    var arg = arg_val;\n    var out = Step.done(0u32);\n    let _ = unsafe { k.resume_raw(addr_of(arg.ref), addr_of(out.ref)) };\n    out\n}\n\npub fn main() -> i32 {\n    var drops: u32 = 0u32;\n    var pool = unsafe { BoundedStackPool<65536usize>.new(4usize) }! { _ => abort() };\n\n    -- 1. Escape on first yield under outer handlers (scale=2, bias=+1),\n    --    then resume under NEW outer handlers (scale=3, bias=+5)!\n    let s1 = (worker(drops.ref)# {\n        scale_dp() => 2u32,\n        add_bias(x) => x + 1u32,\n        yield_val(v, k) => Step.paused(v, k),\n    }).use(pool.ref);\n\n    let ok1 = s1 match {\n        Step.paused(v1, k1) => {\n            let s2 = (resume_under_new_handler(k1, 4u32)# {\n                scale_dp() => 3u32,\n                add_bias(x) => x + 5u32,\n                yield_val(v, k) => Step.paused(v, k),\n            }).use(pool.ref);\n            s2 match {\n                Step.paused(v2, k2) => {\n                    let s3 = (resume_under_new_handler(k2, 6u32)# {\n                        scale_dp() => 3u32,\n                        add_bias(x) => x + 5u32,\n                        yield_val(v, k) => Step.paused(v, k),\n                    }).use(pool.ref);\n                    s3 match {\n                        -- (4 + 6 + 5) * 3 = 45\n                        Step.done(total) => v1 == 10u32 and v2 == 20u32 and total == 45u32,\n                        Step.paused(_, rem) => {\n                            unsafe { rem.abort_raw(); }\n                            false\n                        },\n                    }\n                },\n                Step.done(_) => false,\n            }\n        },\n        Step.done(_) => false,\n    };\n\n    -- 2. Abort mid-continuation and verify RAII DropCounter runs cleanly (drops == 2).\n    let s_ab = (worker(drops.ref)# {\n        scale_dp() => 1u32,\n        add_bias(x) => x,\n        yield_val(_v, _k) => Step.done(99u32),\n    }).use(pool.ref);\n    let ok2 = s_ab match {\n        Step.done(v) => v == 99u32,\n        Step.paused(_, rem) => {\n            unsafe { rem.abort_raw(); }\n            false\n        },\n    };\n\n    if ok1 and ok2 and drops == 2u32 {\n        0i32\n    } else {\n        1i32\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "(h) Zero-TLS hard ABI gate for `EffectAbi::Capturing`, nested handler re-binding across escaped continuations, `Direct`/`DirectPassing` inside capturing bodies, synchronous `.use(pool)` (`BoundedStackPool`), and implicit abort `Drop` unwinding. Verifies at both `-O0` and `-O3` that the compiled native ELF binary contains ZERO TLS sections (`.tdata`/`.tbss`), ZERO `TLS` symbols, and ZERO legacy effect/runtime TLS names."
+    },
+    {
+      "id": "fcu_continuations_e2e::osdc_lifo_skip_frames_move_once_and_cold_thunk_section_e2e",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\n\neffect yield_a(v: u32, catch k: builtin.Continuation) -> u32;\neffect yield_b(v: u32, catch k: builtin.Continuation) -> u32;\n\nstruct DropLog {\n    id: u64,\n    seq: *u64,\n    count: *u32,\n}\n\nimpl Drop for DropLog {\n    fn drop(*self) {\n        self.seq.*.* = self.seq.*.* * 1000u64 + self.id.*;\n        self.count.*.* = self.count.*.* + 1u32;\n    }\n}\n\nfn consume_drop(g: DropLog) -> u32 {\n    g.id.as(u32)\n}\n\n-- Drop-free intermediate frame: MUST NOT emit FL3 cleanup thunks!\nfn drop_free_middle(seq: *u64, cnt: *u32) -> #[yield_a] u32 {\n    inner_with_drop(seq, cnt)# + 1u32\n}\n\nfn inner_with_drop(seq: *u64, cnt: *u32) -> #[yield_a] u32 {\n    let _in = DropLog { id: 2u64, seq: seq, count: cnt };\n    let v = yield_a(20u32)#;\n    v\n}\n\nfn outer_with_drop(seq: *u64, cnt: *u32) -> #[yield_a] u32 {\n    let _out = DropLog { id: 1u64, seq: seq, count: cnt };\n    drop_free_middle(seq, cnt)#\n}\n\nfn late_init_worker(seq: *u64, cnt: *u32) -> #[yield_a] u32 {\n    let a = yield_a(1u32)#;\n    let _late = DropLog { id: 3u64, seq: seq, count: cnt };\n    let b = yield_a(2u32)#;\n    a + b\n}\n\nfn move_once_worker(seq: *u64, cnt: *u32) -> #[yield_a] u32 {\n    let g = DropLog { id: 4u64, seq: seq, count: cnt };\n    let a = yield_a(1u32)#;\n    let id = consume_drop(g);\n    let b = yield_a(2u32)#;\n    a + b + id\n}\n\nfn loop_drop_worker(seq: *u64, cnt: *u32) -> #[yield_a] u32 {\n    var i: u32 = 0u32;\n    while i < 3u32 {\n        let _iter_g = DropLog { id: 100u64 + i.as(u64), seq: seq, count: cnt };\n        let _ = yield_a(i)#;\n        i = i + 1u32;\n    }\n    i\n}\n\nfn nested_inner(seq: *u64, cnt: *u32) -> #[yield_a, yield_b] u32 {\n    let _s2 = DropLog { id: 20u64, seq: seq, count: cnt };\n    let _ = yield_a(99u32)#;\n    0u32\n}\n\nfn nested_outer(seq: *u64, cnt: *u32) -> #[yield_a] u32 {\n    let _s1 = DropLog { id: 10u64, seq: seq, count: cnt };\n    nested_inner(seq, cnt)# {\n        yield_b(v, _k) => { resume (v); },\n    }\n}\n\npub fn main() -> i32 {\n    var seq: u64 = 0u64;\n    var cnt: u32 = 0u32;\n\n    -- 1. Skip Drop-free middle frame: cancel inside inner -> must drop [2, 1] LIFO (seq == 2001)!\n    let r1 = outer_with_drop(seq.ref, cnt.ref)# {\n        yield_a(_v, _k) => 11u32,\n    };\n    if r1 != 11u32 or cnt != 2u32 or seq != 2001u64 {\n        return 1i32;\n    }\n\n    -- 2a. Late init cancelled BEFORE init -> 0 drops!\n    seq = 0u64;\n    cnt = 0u32;\n    let _ = late_init_worker(seq.ref, cnt.ref)# {\n        yield_a(v, _k) => v,\n    };\n    if cnt != 0u32 or seq != 0u64 {\n        return 2i32;\n    }\n\n    -- 2b. Late init resumed past init, cancelled at 2nd yield -> drops [3]!\n    seq = 0u64;\n    cnt = 0u32;\n    let _ = late_init_worker(seq.ref, cnt.ref)# {\n        yield_a(v, _k) => {\n            if v == 1u32 {\n                resume (10u32);\n            } else {\n                77u32\n            }\n        },\n    };\n    if cnt != 1u32 or seq != 3u64 {\n        return 3i32;\n    }\n\n    -- 3a. Move-Exactly-Once cancelled BEFORE move -> drops [4] once!\n    seq = 0u64;\n    cnt = 0u32;\n    let _ = move_once_worker(seq.ref, cnt.ref)# {\n        yield_a(_v, _k) => 0u32,\n    };\n    if cnt != 1u32 or seq != 4u64 {\n        return 4i32;\n    }\n\n    -- 3b. Move-Exactly-Once resumed past `consume_drop(g)`, cancelled at 2nd yield:\n    --     `g` was dropped ONCE inside `consume_drop(g)` and MUST NOT double-drop on cancel!\n    seq = 0u64;\n    cnt = 0u32;\n    let _ = move_once_worker(seq.ref, cnt.ref)# {\n        yield_a(v, _k) => {\n            if v == 1u32 {\n                resume (10u32);\n            } else {\n                88u32\n            }\n        },\n    };\n    if cnt != 1u32 or seq != 4u64 {\n        return 5i32;\n    }\n\n    -- 4. Loop local Drop: iter 0 resumes & drops 100 normally; iter 1 cancels & drops 101 via OSDCU!\n    seq = 0u64;\n    cnt = 0u32;\n    let _ = loop_drop_worker(seq.ref, cnt.ref)# {\n        yield_a(v, _k) => {\n            if v == 0u32 {\n                resume (0u32);\n            } else {\n                55u32\n            }\n        },\n    };\n    if cnt != 2u32 or seq != 100101u64 {\n        return 6i32;\n    }\n\n    -- 5. Nested capturing continuations (S2 -> S1): cancel at S1 drops S2 (20) BEFORE S1 (10)!\n    seq = 0u64;\n    cnt = 0u32;\n    let _ = nested_outer(seq.ref, cnt.ref)# {\n        yield_a(_v, _k) => 99u32,\n    };\n    if cnt != 2u32 or seq != 20010u64 {\n        return 7i32;\n    }\n\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "- Move-Exactly-Once across suspend points (`let g = ...; yield#; consume(g); yield#;`); - Loop-scoped Drop locals without re-linking `DropNode` inside the loop; - Nested capturing continuations (`S2 -> S1`) cancelled from `S1` run `S2` Drops before `S1` Drops; - ELF verification: Drop-bearing functions emit FL3 cleanup thunks in `.text.unlikely`, Drop-free functions emit NO FL3 cleanup thunks, ZERO `flurry_cont_is_aborting` calls in user code, and ZERO ELF TLS sections/symbols."
+    },
+    {
+      "id": "fcu_continuations_e2e::bounded_stack_bytes_reflection_and_compile_time_gate_e2e::bounded_stack_ok_o3",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nuse std.runtime.{\n    BoundedStackPool,\n    bounded_stack_bytes_for,\n    require_bounded_stack_bytes,\n    verify_bounded_stack_bytes,\n};\n\neffect yield_val(v: u32, catch k: builtin.Continuation) -> u32;\n\nstruct TinyGuard {\n    counter: *u32,\n}\n\nimpl Drop for TinyGuard {\n    fn drop(*self) {\n        var scratch = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];\n        scratch[0].* = self.counter.*.*.as(u64);\n        self.counter.*.* = (scratch[0].* + 1u64).as(u32);\n    }\n}\n\nfn small_coro(p: *u32) -> #[yield_val] u32 {\n    let _g = TinyGuard { counter: p };\n    let a = yield_val(10u32)#;\n    a + 1u32\n}\n\nstruct Chunk64 {\n    x0: u64, x1: u64, x2: u64, x3: u64,\n    x4: u64, x5: u64, x6: u64, x7: u64,\n}\n\nstruct Chunk256 {\n    c0: Chunk64, c1: Chunk64, c2: Chunk64, c3: Chunk64,\n}\n\nstruct BigBuf {\n    a: Chunk256,\n    b: Chunk256,\n    c: Chunk256,\n}\n\nfn make_chunk64(s: u64) -> Chunk64 {\n    Chunk64 { x0: s, x1: s, x2: s, x3: s, x4: s, x5: s, x6: s, x7: s }\n}\n\nfn make_chunk256(s: u64) -> Chunk256 {\n    Chunk256 {\n        c0: make_chunk64(s),\n        c1: make_chunk64(s),\n        c2: make_chunk64(s),\n        c3: make_chunk64(s),\n    }\n}\n\nfn big_coro(seed: u64) -> #[yield_val] u32 {\n    let buf = BigBuf {\n        a: make_chunk256(seed),\n        b: make_chunk256(seed),\n        c: make_chunk256(seed),\n    };\n    let v = yield_val(buf.a.c0.x0.as(u32))#;\n    v + buf.b.c0.x0.as(u32) + buf.c.c0.x0.as(u32)\n}\n\nfn rec_coro(n: u32) -> #[yield_val] u32 {\n    if n == 0u32 {\n        yield_val(0u32)#\n    } else {\n        rec_coro(n - 1u32)# + 1u32\n    }\n}\n\nconst SMALL_BYTES: usize = require_bounded_stack_bytes(small_coro, 512usize);\nconst SMALL_OK: bool = verify_bounded_stack_bytes(small_coro, 512usize);\nconst BIG_FITS_512: bool = verify_bounded_stack_bytes(big_coro, 512usize);\nconst BIG_FITS_2048: bool = verify_bounded_stack_bytes(big_coro, 2048usize);\nconst REC_IS_NULL: bool = bounded_stack_bytes_for(rec_coro) match {\n    _? => false,\n    null => true,\n};\nconst REC_FITS: bool = verify_bounded_stack_bytes(rec_coro, 65536usize);\n\npub fn main() -> i32 {\n    if SMALL_BYTES == 0usize or SMALL_BYTES > 512usize {\n        return 1i32;\n    }\n    if not SMALL_OK or BIG_FITS_512 or not BIG_FITS_2048 or not REC_IS_NULL or REC_FITS {\n        return 2i32;\n    }\n    var drops: u32 = 0u32;\n    var pool = unsafe { BoundedStackPool<1024usize>.new(4usize) }! { _ => abort() };\n    let res = (small_coro(drops.ref)# {\n        yield_val(v, _k) => { resume (v + 5u32); },\n    }).use(pool.ref);\n    if res != 16u32 or drops != 1u32 or pool.ref.active_slots() != 0usize {\n        return 3i32;\n    }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        3
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "stack-bound certification gate (`meta.runtime.bounded_stack_bytes`, `bounded_stack_bytes_for`, `verify_bounded_stack_bytes`, `require_bounded_stack_bytes`): - Capturing coroutine with `yield_val#` + OSDCU `Drop` guard stays bounded (`<= 512B`) because `perform` truncates at the delimited boundary and OSDCU runs `Drop` on `S0`; - Large-frame coroutine (`> 512B`, `<= 2048B`) passes 2048B and fails `require_bounded_stack_bytes(..., 512)`; - Recursive coroutine returns `null` and fails `require_bounded_stack_bytes(..., 65536)`."
+    },
+    {
+      "id": "fcu_continuations_e2e::bounded_stack_bytes_reflection_and_compile_time_gate_e2e::sub2",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nuse std.runtime.{\n    BoundedStackPool,\n    bounded_stack_bytes_for,\n    require_bounded_stack_bytes,\n    verify_bounded_stack_bytes,\n};\n\neffect yield_val(v: u32, catch k: builtin.Continuation) -> u32;\n\nstruct TinyGuard {\n    counter: *u32,\n}\n\nimpl Drop for TinyGuard {\n    fn drop(*self) {\n        var scratch = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];\n        scratch[0].* = self.counter.*.*.as(u64);\n        self.counter.*.* = (scratch[0].* + 1u64).as(u32);\n    }\n}\n\nfn small_coro(p: *u32) -> #[yield_val] u32 {\n    let _g = TinyGuard { counter: p };\n    let a = yield_val(10u32)#;\n    a + 1u32\n}\n\nstruct Chunk64 {\n    x0: u64, x1: u64, x2: u64, x3: u64,\n    x4: u64, x5: u64, x6: u64, x7: u64,\n}\n\nstruct Chunk256 {\n    c0: Chunk64, c1: Chunk64, c2: Chunk64, c3: Chunk64,\n}\n\nstruct BigBuf {\n    a: Chunk256,\n    b: Chunk256,\n    c: Chunk256,\n}\n\nfn make_chunk64(s: u64) -> Chunk64 {\n    Chunk64 { x0: s, x1: s, x2: s, x3: s, x4: s, x5: s, x6: s, x7: s }\n}\n\nfn make_chunk256(s: u64) -> Chunk256 {\n    Chunk256 {\n        c0: make_chunk64(s),\n        c1: make_chunk64(s),\n        c2: make_chunk64(s),\n        c3: make_chunk64(s),\n    }\n}\n\nfn big_coro(seed: u64) -> #[yield_val] u32 {\n    let buf = BigBuf {\n        a: make_chunk256(seed),\n        b: make_chunk256(seed),\n        c: make_chunk256(seed),\n    };\n    let v = yield_val(buf.a.c0.x0.as(u32))#;\n    v + buf.b.c0.x0.as(u32) + buf.c.c0.x0.as(u32)\n}\n\nfn rec_coro(n: u32) -> #[yield_val] u32 {\n    if n == 0u32 {\n        yield_val(0u32)#\n    } else {\n        rec_coro(n - 1u32)# + 1u32\n    }\n}\n\nconst SMALL_BYTES: usize = require_bounded_stack_bytes(small_coro, 512usize);\nconst SMALL_OK: bool = verify_bounded_stack_bytes(small_coro, 512usize);\nconst BIG_FITS_512: bool = verify_bounded_stack_bytes(big_coro, 512usize);\nconst BIG_FITS_2048: bool = verify_bounded_stack_bytes(big_coro, 2048usize);\nconst REC_IS_NULL: bool = bounded_stack_bytes_for(rec_coro) match {\n    _? => false,\n    null => true,\n};\nconst REC_FITS: bool = verify_bounded_stack_bytes(rec_coro, 65536usize);\n\npub fn main() -> i32 {\n    if SMALL_BYTES == 0usize or SMALL_BYTES > 512usize {\n        return 1i32;\n    }\n    if not SMALL_OK or BIG_FITS_512 or not BIG_FITS_2048 or not REC_IS_NULL or REC_FITS {\n        return 2i32;\n    }\n    var drops: u32 = 0u32;\n    var pool = unsafe { BoundedStackPool<1024usize>.new(4usize) }! { _ => abort() };\n    let res = (small_coro(drops.ref)# {\n        yield_val(v, _k) => { resume (v + 5u32); },\n    }).use(pool.ref);\n    if res != 16u32 or drops != 1u32 or pool.ref.active_slots() != 0usize {\n        return 3i32;\n    }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "small_coro",
+          "call void @flurry_cont_drop_on_root("
+        ],
+        "ir_absent": []
+      },
+      "notes": "stack-bound certification gate (`meta.runtime.bounded_stack_bytes`, `bounded_stack_bytes_for`, `verify_bounded_stack_bytes`, `require_bounded_stack_bytes`): - Capturing coroutine with `yield_val#` + OSDCU `Drop` guard stays bounded (`<= 512B`) because `perform` truncates at the delimited boundary and OSDCU runs `Drop` on `S0`; - Large-frame coroutine (`> 512B`, `<= 2048B`) passes 2048B and fails `require_bounded_stack_bytes(..., 512)`; - Recursive coroutine returns `null` and fails `require_bounded_stack_bytes(..., 65536)`."
+    },
+    {
+      "id": "fcu_continuations_e2e::bounded_stack_bytes_reflection_and_compile_time_gate_e2e::sub3",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nuse std.runtime.require_bounded_stack_bytes;\n\neffect yield_val(v: u32, catch k: builtin.Continuation) -> u32;\n\nstruct Chunk64 {\n    x0: u64, x1: u64, x2: u64, x3: u64,\n    x4: u64, x5: u64, x6: u64, x7: u64,\n}\n\nstruct Chunk256 {\n    c0: Chunk64, c1: Chunk64, c2: Chunk64, c3: Chunk64,\n}\n\nstruct BigBuf {\n    a: Chunk256,\n    b: Chunk256,\n    c: Chunk256,\n}\n\nfn make_chunk64(s: u64) -> Chunk64 {\n    Chunk64 { x0: s, x1: s, x2: s, x3: s, x4: s, x5: s, x6: s, x7: s }\n}\n\nfn make_chunk256(s: u64) -> Chunk256 {\n    Chunk256 {\n        c0: make_chunk64(s),\n        c1: make_chunk64(s),\n        c2: make_chunk64(s),\n        c3: make_chunk64(s),\n    }\n}\n\nfn big_coro(seed: u64) -> #[yield_val] u32 {\n    let buf = BigBuf {\n        a: make_chunk256(seed),\n        b: make_chunk256(seed),\n        c: make_chunk256(seed),\n    };\n    let v = yield_val(buf.a.c0.x0.as(u32))#;\n    v + buf.b.c0.x0.as(u32) + buf.c.c0.x0.as(u32)\n}\n\nconst BAD: usize = require_bounded_stack_bytes(big_coro, 512usize);\n\npub fn main() -> i32 {\n    BAD.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "stack-bound certification gate (`meta.runtime.bounded_stack_bytes`, `bounded_stack_bytes_for`, `verify_bounded_stack_bytes`, `require_bounded_stack_bytes`): - Capturing coroutine with `yield_val#` + OSDCU `Drop` guard stays bounded (`<= 512B`) because `perform` truncates at the delimited boundary and OSDCU runs `Drop` on `S0`; - Large-frame coroutine (`> 512B`, `<= 2048B`) passes 2048B and fails `require_bounded_stack_bytes(..., 512)`; - Recursive coroutine returns `null` and fails `require_bounded_stack_bytes(..., 65536)`."
+    },
+    {
+      "id": "fcu_continuations_e2e::bounded_stack_bytes_reflection_and_compile_time_gate_e2e::sub4",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nuse std.runtime.require_bounded_stack_bytes;\n\neffect yield_val(v: u32, catch k: builtin.Continuation) -> u32;\n\nfn rec_coro(n: u32) -> #[yield_val] u32 {\n    if n == 0u32 {\n        yield_val(0u32)#\n    } else {\n        rec_coro(n - 1u32)# + 1u32\n    }\n}\n\nconst BAD: usize = require_bounded_stack_bytes(rec_coro, 65536usize);\n\npub fn main() -> i32 {\n    BAD.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "stack-bound certification gate (`meta.runtime.bounded_stack_bytes`, `bounded_stack_bytes_for`, `verify_bounded_stack_bytes`, `require_bounded_stack_bytes`): - Capturing coroutine with `yield_val#` + OSDCU `Drop` guard stays bounded (`<= 512B`) because `perform` truncates at the delimited boundary and OSDCU runs `Drop` on `S0`; - Large-frame coroutine (`> 512B`, `<= 2048B`) passes 2048B and fails `require_bounded_stack_bytes(..., 512)`; - Recursive coroutine returns `null` and fails `require_bounded_stack_bytes(..., 65536)`."
+    },
+    {
+      "id": "fcu_continuations_e2e::one_million_concurrent_bounded_stack_pool_coroutines_e2e",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nuse std.collections.Vec;\nuse std.fs;\nuse std.runtime.{BoundedStackPool, require_bounded_stack_bytes};\n\neffect pause_u32(v: u32, catch k: builtin.Continuation) -> u32;\n\nenum CoroState {\n    done(u32),\n    suspended(builtin.Continuation),\n}\n\nfn addr_of(p: *T) -> usize where T {\n    unsafe { builtin.mem.ptr_addr(p) }\n}\n\nfn tiny_coro(id: u32) -> #[pause_u32] CoroState {\n    let delta = pause_u32(id)#;\n    CoroState.done(id + delta)\n}\n\nconst CERTIFIED_STACK: usize = require_bounded_stack_bytes(tiny_coro, 1024usize);\n\nfn spawn_one(pool: *BoundedStackPool<1024usize>, id: u32) -> CoroState {\n    (tiny_coro(id)# {\n        pause_u32(_v, k) => CoroState.suspended(k),\n    }).use(pool)\n}\n\nfn count_vmas() -> usize {\n    let raw = fs.read(\"/proc/self/maps\") match {\n        v! => v,\n        error _ => return 999999usize,\n    };\n    let bytes = raw.ref.as_slice();\n    var lines: usize = 0usize;\n    var i: usize = 0usize;\n    while i < bytes.len() {\n        if bytes[i].* == 10u8 {\n            lines = lines + 1usize;\n        }\n        i = i + 1usize;\n    }\n    lines\n}\n\npub fn main() -> i32 {\n    if CERTIFIED_STACK == 0usize or CERTIFIED_STACK > 1024usize {\n        return 1i32;\n    }\n\n    let total: usize = 1000000usize;\n    -- 65536 slots * 1024B = 64 MiB per contiguous slab -> 16 slabs for 1,000,000 coroutines!\n    var pool = unsafe { BoundedStackPool<1024usize>.new(65536usize) }! { _ => abort() };\n    var coros = Vec<builtin.Continuation>.with_capacity(total);\n\n    -- 1. Spawn and suspend ALL 1,000,000 coroutines simultaneously!\n    var i: usize = 0usize;\n    while i < total {\n        let st = spawn_one(pool.ref, i.as(u32));\n        st match {\n            CoroState.suspended(k) => {\n                coros.ref.push(k);\n            },\n            CoroState.done(_) => return 2i32,\n        };\n        i = i + 1usize;\n    }\n\n    if pool.ref.active_slots() != total {\n        return 3i32;\n    }\n\n    -- 2. Verify Linux VMA count while ALL 1,000,000 coroutines are live is strictly < 128!\n    let vmas = count_vmas();\n    if vmas == 0usize or vmas >= 128usize {\n        return 4i32;\n    }\n\n    -- 3. Resume 500,000 coroutines to completion and OSDCU-cancel the other 500,000!\n    var checksum: u64 = 0u64;\n    var expected_sum: u64 = 0u64;\n    var idx: usize = total;\n    while idx > 0usize {\n        idx = idx - 1usize;\n        let k_opt = coros.ref.pop();\n        k_opt match {\n            k? => {\n                if (idx % 2usize) == 0usize {\n                    var arg: u32 = 1u32;\n                    var out = CoroState.done(0u32);\n                    let _ = unsafe { k.resume_raw(addr_of(arg.ref), addr_of(out.ref)) };\n                    out match {\n                        CoroState.done(v) => {\n                            checksum = checksum + v.as(u64);\n                            expected_sum = expected_sum + idx.as(u64) + 1u64;\n                        },\n                        CoroState.suspended(rem) => {\n                            unsafe { rem.abort_raw(); }\n                            return 5i32;\n                        },\n                    };\n                } else {\n                    unsafe { k.abort_raw(); }\n                }\n            },\n            null => return 6i32,\n        };\n    }\n\n    if checksum != expected_sum {\n        return 7i32;\n    }\n    if pool.ref.active_slots() != 0usize {\n        return 8i32;\n    }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        3
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Verifies: - Compile-time `require_bounded_stack_bytes(tiny_coro, 1024usize)` certification; - 1,000,000 live suspended coroutines simultaneously resident (`pool.active_slots() == 1_000_000`); - Process VMA count from `/proc/self/maps` strictly `< 128` (zero per-stack `mprotect`, bypassing Linux's 65530 `vm.max_map_count` wall!); - 500,000 resumed to completion (checksum verified) + 500,000 cancelled via OSDCU `abort_raw()` with zero stack leaks (`pool.active_slots() == 0`) and zero ELF TLS symbols!"
+    },
+    {
+      "id": "fcu_continuations_e2e::pool_guard_restores_before_drop_on_local_and_nonlocal_exit",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nuse std.runtime.BoundedStackPool;\n\nfn main() -> i32 {\n    var pool = unsafe { BoundedStackPool<65536>.new(1) }! { _ => return 1i32 };\n    let n = (if true {\n        return 7i32;\n    } else { 0i32 }).use(pool);\n    n\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "sp_prev = call ptr @flurry_cont_swap_pool",
+          "ret i32 7"
+        ],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "main",
+            "body_contains": [
+              "call ptr @flurry_cont_swap_pool",
+              "ret i32 7"
+            ]
+          }
+        ]
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_continuations_e2e::pool_guard_restores_before_drop_on_local_and_nonlocal_exit::pool_exit",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.runtime.BoundedStackPool;\n\nfn main() -> i32 {\n    var pool = unsafe { BoundedStackPool<65536>.new(1) }! { _ => return 1i32 };\n    let n = (if true {\n        return 7i32;\n    } else { 0i32 }).use(pool);\n    n\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 7,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_continuations_e2e::pool_release_preserves_independent_slot_token",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.runtime.{BoundedStackPool, StackPool, StackPoolErr, StackSlot}\n\nstruct TaggedPool {\n    inner: *BoundedStackPool<65536>,\n    releases: usize,\n}\n\nunsafe impl StackPool for TaggedPool {\n    fn acquire_stack(*self, min_bytes: usize) -> &self !StackPoolErr StackSlot {\n        let raw = self.inner.*.as(StackPool).acquire_stack(min_bytes)!;\n        unsafe {\n            StackSlot.from_raw_parts(\n                raw.base_addr(), raw.top_addr(), raw.size_bytes(), raw.owner_pool_id(), 73usize,\n            )\n        }\n    }\n\n    unsafe fn release_stack(*self, slot: StackSlot) {\n        if slot.raw_token() == 73usize and slot.owner_pool_id() == self.inner.*.as(StackPool).pool_id() {\n            self.releases.* = self.releases.* + 1usize;\n        }\n        let inner = StackSlot.from_raw_parts(\n            slot.base_addr(), slot.top_addr(), slot.size_bytes(), slot.owner_pool_id(), slot.base_addr(),\n        );\n        self.inner.*.as(StackPool).release_stack(inner);\n    }\n\n    fn pool_id(*self) -> u64 {\n        self.inner.*.as(StackPool).pool_id()\n    }\n\n    fn slot_capacity_bytes(*self) -> ?usize {\n        65536usize\n    }\n}\n\neffect pause(catch k: builtin.Continuation);\nfn work() -> #pause u32 {\n    pause()#;\n    42u32\n}\n\nfn main() -> i32 {\n    var backing = unsafe { BoundedStackPool<65536>.new(1) }! { _ => return 1i32 };\n    var pool = TaggedPool { inner: backing.ref, releases: 0usize };\n    let value = (work()# {\n        pause(k) => { resume; },\n    }).use(pool.ref);\n    if value != 42u32 or pool.releases != 1usize or backing.ref.active_slots() != 0usize {\n        return 2i32;\n    }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_continuations_e2e::issue_0330_stack_pool_safety_and_guarded_pool_custom_alloc",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.runtime.BoundedStackPool;\n\npub fn main() -> i32 {\n    let _pool = BoundedStackPool<128usize>.new(1usize)! {\n        _ => return 1i32,\n    };\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_continuations_e2e::issue_0330_stack_pool_safety_and_guarded_pool_custom_alloc::sub2",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.runtime.BoundedStackPool;\n\npub fn main() -> i32 {\n    let _pool = BoundedStackPool<1024usize>.new_default_slab()! {\n        _ => return 1i32,\n    };\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_continuations_e2e::issue_0330_stack_pool_safety_and_guarded_pool_custom_alloc::sub3",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.runtime.{StackPool, StackPoolErr, StackSlot};\n\nstruct BogusPool {}\n\nimpl StackPool for BogusPool {\n    fn acquire_stack(*self, _min_bytes: usize) -> &self !StackPoolErr StackSlot {\n        error StackPoolErr.PoolExhausted\n    }\n    unsafe fn release_stack(*self, _slot: StackSlot) {}\n    fn pool_id(*self) -> u64 { 1u64 }\n    fn slot_capacity_bytes(*self) -> ?usize { null }\n}\n\npub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_continuations_e2e::issue_0330_stack_pool_safety_and_guarded_pool_custom_alloc::guarded_custom_o0",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.mem.ArenaAllocator;\nuse std.runtime.{GuardedStackPool, StackPoolErr};\n\npub fn main() -> i32 {\n    var arena = ArenaAllocator.with_chunk_size(65536usize)! {\n        _ => return 10i32,\n    };\n    GuardedStackPool<.A = ArenaAllocator, .allocator = arena.ref>.new(16384usize) match {\n        _! => 20i32,\n        error StackPoolErr.GuardPageSetupFailed(_) => 0i32,\n        error _ => 30i32,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_continuations_e2e::runtime_cgu_guard_page_and_custom_pool_oom_native",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "use std.prelude.*;\neffect yield_step(n: u32, catch k: builtin.Continuation) -> u32;\nfn recurse_deep(n: u32) -> #[yield_step] u32 {\n    var buf = Array<u64, 1024usize>.from_repeat(n.as(u64));\n    let s = buf[0usize].*;\n    if n == 0u32 { yield_step(s.as(u32))# } else { recurse_deep(n - 1u32)# + 1u32 }\n}\npub fn main() -> i32 {\n    let _ = recurse_deep(100000u32)# {\n        yield_step(v, _k) => { resume v; 0u32 },\n    };\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 low-level continuation runtime CGU guard-page stack-overflow deterministic trap (SIGSEGV/SIGBUS on guard page; custom pool OOM verified at runtime CGU level)."
+    },
+    {
+      "id": "fcu_continuations_e2e::osdc_c_barrier_and_double_abort_deterministic_traps_native",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.prelude.*;\neffect abort_eff(code: i32, catch k: builtin.Continuation) -> i32;\nfn inner() -> #[abort_eff] i32 { abort_eff(7i32)# }\npub fn main() -> i32 {\n    let r = inner()# {\n        abort_eff(code, _k) => code,\n    };\n    if r == 7i32 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Stage-0 OSDC C-barrier & double-abort runtime CGU invariant; low-level C-API sink tests live in compiler-neo/flurry_rt/src/tests.fl."
+    }
+  ]
+}

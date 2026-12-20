@@ -1,0 +1,3790 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_opt_cast_undef_cmtt_soundness_e2e.rs",
+  "group": "soundness_fcu",
+  "cases": [
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0052_optional_wrapped_pointer_as_cast_requires_unsafe::i52_opt_usize_to_opt_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    let a: ?usize = 0x1000usize;\n    let p: ?*i32 = a.as(?*i32);\n    if p is q? do { q.* } else { 0i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2263"
+        ],
+        "diag_substrings": [
+          "unsafe"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0052_optional_wrapped_pointer_as_cast_requires_unsafe::i52_double_opt_usize_to_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    let a: ??usize = 0x1000usize;\n    let p: ??*i32 = a.as(??*i32);\n    if p is _? do { 1i32 } else { 0i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2263"
+        ],
+        "diag_substrings": [
+          "unsafe"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0052_optional_wrapped_pointer_as_cast_requires_unsafe::i52_opt_ptr_a_to_opt_ptr_b",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    var x: i32 = 42i32;\n    let p: ?*i32 = x.ref;\n    let q: ?*u64 = p.as(?*u64);\n    if q is r? do { r.*.as(i32) } else { 0i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2263"
+        ],
+        "diag_substrings": [
+          "unsafe"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0052_optional_wrapped_pointer_as_cast_requires_unsafe::i52_opt_ptr_f32_to_u32",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    var f: f32 = 1.5f32;\n    let p: ?*f32 = f.ref;\n    let q: ?*u32 = p.as(?*u32);\n    if q is r? do { r.*.as(i32) } else { 0i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2263"
+        ],
+        "diag_substrings": [
+          "unsafe"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0052_optional_wrapped_pointer_as_cast_requires_unsafe::i52_opt_ptr_to_opt_usize",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    var x: i32 = 7i32;\n    let p: ?*i32 = x.ref;\n    let addr: ?usize = p.as(?usize);\n    if addr is a? do { a.as(i32) } else { 0i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2263"
+        ],
+        "diag_substrings": [
+          "unsafe"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0052_bitvec_narrowing_and_mismatched_signed_casts_rejected::i52_bv8_to_bv4",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    let x: u8 = 0xABu8;\n    let bv8: BitVec<8> = x'bitvec;\n    let bv4: BitVec<4> = bv8.as(BitVec<4>);\n    bv4.as(u8).as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0052_bitvec_narrowing_and_mismatched_signed_casts_rejected::i52_bv16_to_u8",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    let x: u16 = 0x1234u16;\n    let bv16: BitVec<16> = x'bitvec;\n    let y: u8 = bv16.as(u8);\n    y.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0052_bitvec_narrowing_and_mismatched_signed_casts_rejected::i52_u32_to_bv8",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    let x: u32 = 0x12345678u32;\n    let bv8: BitVec<8> = x.as(BitVec<8>);\n    bv8.as(u8).as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0052_bitvec_narrowing_and_mismatched_signed_casts_rejected::i52_bv16_to_i32",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    let x: u16 = 7u16;\n    let bv16: BitVec<16> = x'bitvec;\n    bv16.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0052_bitvec_narrowing_and_mismatched_signed_casts_rejected::i52_i16_to_bv32",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    let x: i16 = -1i16;\n    let bv32: BitVec<32> = x.as(BitVec<32>);\n    bv32.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0052_valid_bitvec_widening_and_unsafe_opt_ptr_casts_o0_o2::i52_valid_casts",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    -- Valid lossless BitVec widening & exact-width signed/float reinterpretations\n    let b8: BitVec<8> = (42u8).as(BitVec<8>);\n    let b16: BitVec<16> = b8.as(BitVec<16>);\n    let u: u32 = b16.as(u32);\n\n    let s32: BitVec<32> = (-10i32).as(BitVec<32>);\n    let back: i32 = s32.as(i32);\n\n    -- Valid unsafe optional pointer roundtrip\n    var cell: i32 = 10i32;\n    let p: ?*i32 = cell.ref;\n    let read_back: i32 = unsafe {\n        let addr: ?usize = p.as(?usize);\n        let p2: ?*i32 = addr.as(?*i32);\n        if p2 is q? do { q.* } else { 0i32 }\n    };\n\n    -- 42 + (-10) + 10 = 42\n    u.as(i32) + back + read_back\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0053_undefined_rejected_in_let_const_bare_drop_linear_and_uninit_read::i53_let_ptr_undef",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    let p: *i32 = undefined;\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2263"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0053_undefined_rejected_in_let_const_bare_drop_linear_and_uninit_read::i53_let_drop_undef",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Boxed { v: i32 }\nimpl Drop for Boxed { fn drop(*self) {} }\n\npub fn main() -> i32 {\n    let b: Boxed = undefined;\n    b.v\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2263"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0053_undefined_rejected_in_let_const_bare_drop_linear_and_uninit_read::i53_var_drop_undef",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Boxed { v: i32 }\nimpl Drop for Boxed { fn drop(*self) {} }\n\npub fn main() -> i32 {\n    var b: Boxed = undefined;\n    b = Boxed { v: 1i32 };\n    b.v\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [
+          "Drop"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0053_undefined_rejected_in_let_const_bare_drop_linear_and_uninit_read::i53_var_vec_undef",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\n\npub fn main() -> i32 {\n    var v: Vec<i32> = undefined;\n    v.push(42i32);\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0053_undefined_rejected_in_let_const_bare_drop_linear_and_uninit_read::i53_var_linear_undef",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Secret { v: i32 }\nimpl Linear for Secret {}\n\npub fn main() -> i32 {\n    var s: Secret = undefined;\n    s = Secret { v: 7i32 };\n    let Secret { v } = s;\n    v\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [
+          "Linear"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0053_undefined_rejected_in_let_const_bare_drop_linear_and_uninit_read::i53_const_undef",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nconst X: i32 = undefined;\n\npub fn main() -> i32 {\n    X\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2503"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0053_undefined_rejected_in_let_const_bare_drop_linear_and_uninit_read::i53_return_undef",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn forge() -> *i32 {\n    return undefined;\n}\n\npub fn main() -> i32 {\n    let p = forge();\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2263"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0053_undefined_rejected_in_let_const_bare_drop_linear_and_uninit_read::i53_read_uninit_var",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    var p: *i32 = undefined;\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [
+          "uninitialized"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0053_undefined_rejected_in_let_const_bare_drop_linear_and_uninit_read::i53_partial_branch_uninit",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn f(cond: bool) -> i32 {\n    var x: i32 = undefined;\n    if cond {\n        x = 1i32;\n    }\n    x\n}\n\npub fn main() -> i32 {\n    f(true)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [
+          "uninitialized"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0053_undefined_rejected_in_let_const_bare_drop_linear_and_uninit_read::i53_self_assign_uninit",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    var x: i32 = undefined;\n    x = x + 1i32;\n    x\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [
+          "uninitialized"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0053_safe_definite_assignment_undefined_o0_o2::i53_definite_assign",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nfn choose(cond: bool) -> i32 {\n    var x: i32 = undefined;\n    if cond {\n        x = 30i32;\n    } else {\n        x = 10i32;\n    }\n    var y: i32 = undefined;\n    y = 12i32;\n    x + y\n}\n\npub fn main() -> i32 {\n    choose(true)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0055_quote_rogue_break_reports_diagnostic_without_ice::i55_quote_rogue_break",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npure comptime fn rogue_break() -> < |- i32 > {\n    '(do { break; 1i32 })\n}\n\npub fn main() -> i32 {\n    var x: i32 = 0i32;\n    while x < 1i32 {\n        const c = rogue_break();\n        x = ~<c>;\n    }\n    x\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2212"
+        ],
+        "diag_substrings": [
+          "break"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0055_single_hole_rule_counts_implicit_quote_fn_calls::i55_two_implicit_quote_fns",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nquote fn q1() -> i32 { 20i32 }\nquote fn q2() -> i32 { 22i32 }\n\npure comptime fn two_implicit() -> < |- i32 > {\n    '(q1() + q2())\n}\n\npub fn main() -> i32 {\n    const c = two_implicit();\n    ~<c>\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2401"
+        ],
+        "diag_substrings": [
+          "at most one"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0055_single_hole_rule_counts_implicit_quote_fn_calls::i55_implicit_then_explicit_hole",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nquote fn q1() -> i32 { 20i32 }\n\npure comptime fn mixed_holes(x: < |- i32 >) -> < |- i32 > {\n    '(q1() + ~<x>)\n}\n\npub fn main() -> i32 {\n    const c = mixed_holes('(22i32));\n    ~<c>\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2401"
+        ],
+        "diag_substrings": [
+          "at most one"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0055_single_hole_rule_counts_implicit_quote_fn_calls::i55_explicit_then_implicit_hole",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nquote fn q1() -> i32 { 20i32 }\n\npure comptime fn mixed_holes_rev(x: < |- i32 >) -> < |- i32 > {\n    '(~<x> + q1())\n}\n\npub fn main() -> i32 {\n    const c = mixed_holes_rev('(22i32));\n    ~<c>\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2401"
+        ],
+        "diag_substrings": [
+          "at most one"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0055_runtime_code_value_stage_escapes_rejected::i55_runtime_let_code",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    let q: < |- i32 > = '(42i32);\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2268"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0055_runtime_code_value_stage_escapes_rejected::i55_runtime_let_any_code",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npure comptime fn get_code() -> < |- i32 > { '(42i32) }\n\nfn leak_any() -> Any {\n    let q: Any = get_code();\n    q\n}\n\npub fn main() -> i32 {\n    let _x: Any = leak_any();\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2268"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0055_runtime_code_value_stage_escapes_rejected::i55_runtime_var_any_code",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npure comptime fn get_code() -> < |- i32 > { '(42i32) }\n\npub fn main() -> i32 {\n    var q: Any = get_code();\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2268"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0055_runtime_code_value_stage_escapes_rejected::i55_runtime_call_arg_code",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npure comptime fn get_code() -> < |- i32 > { '(42i32) }\n\nfn hold(x: Any) -> i32 { 0i32 }\n\npub fn main() -> i32 {\n    hold(get_code())\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2268"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0055_runtime_code_value_stage_escapes_rejected::i55_runtime_return_any_code",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npure comptime fn get_code() -> < |- i32 > { '(42i32) }\n\nfn leak_direct() -> Any {\n    get_code()\n}\n\npub fn main() -> i32 {\n    let _x: Any = leak_direct();\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2268"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0055_single_hole_quote_fn_positive_o0_o2::i55_single_hole_pos",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nquote fn q1() -> i32 { 20i32 }\n\npure comptime fn one_implicit() -> < |- i32 > {\n    '(q1() + 22i32)\n}\n\npub fn main() -> i32 {\n    const c = one_implicit();\n    ~<c>\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0056_indirect_any_closure_and_fnptr_transmute_rejected::i56_closure_any_forge_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    let f = |x: Any| -> Any { x };\n    let p: *i32 = f(0x1234usize);\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2268"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0056_indirect_any_closure_and_fnptr_transmute_rejected::i56_unannotated_closure_forge_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn main() -> i32 {\n    let f = |x| x;\n    let p: *i32 = f(0x1234usize);\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2268"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0056_indirect_any_closure_and_fnptr_transmute_rejected::i56_fnptr_any_transmute",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn pass_any(x: Any) -> Any { x }\n\npub fn main() -> i32 {\n    let f: fn(Any) -> Any = pass_any;\n    let p: *i32 = f(0x1234usize);\n    p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2268"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0056_indirect_any_closure_and_fnptr_transmute_rejected::i56_higher_order_fnptr_any",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn apply(f: fn(Any) -> Any, x: usize) -> *i32 {\n    f(x)\n}\n\npub fn main() -> i32 {\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2268"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0056_indirect_any_closure_and_fnptr_transmute_rejected::i56_closure_any_struct_pun",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct A { x: usize }\nstruct B { p: *i32 }\n\npub fn main() -> i32 {\n    let f = |x: Any| -> Any { x };\n    let b: B = f(A { x: 0x1234usize });\n    b.p.*\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2268"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0056_indirect_any_closure_and_fnptr_transmute_rejected::i56_closure_any_skip_drop",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Bomb { p: *i32 }\nimpl Drop for Bomb { fn drop(*self) { self.p.* = 1i32; } }\n\npub fn main() -> i32 {\n    var dropped: i32 = 0i32;\n    let f = |x: Any| -> Any { x };\n    let _raw: usize = f(Bomb { p: dropped.ref });\n    dropped\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2268"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0056_indirect_any_closure_and_fnptr_transmute_rejected::i56_closure_any_linear_erase",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Tok { v: i32 }\nimpl Linear for Tok {}\n\npub fn main() -> i32 {\n    let f = |x: Any| -> Any { x };\n    let n: i32 = f(Tok { v: 42i32 });\n    n\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2268"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0056_concrete_closure_and_fnptr_positive_o0_o2::i56_concrete_closure_fnptr",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nfn add_ten(x: i32) -> i32 { x + 10i32 }\n\nfn apply(f: fn(i32) -> i32, x: i32) -> i32 {\n    f(x)\n}\n\npub fn main() -> i32 {\n    let fp: fn(i32) -> i32 = add_ten;\n    let cl = |x: i32| -> i32 { x + 2i32 };\n    apply(fp, cl(30i32))\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0291_const_and_runtime_primitive_casts_agree::primitive_casts",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nconst LOW: u8 = 300u32.as(u8);\nconst WIDE: u64 = (-1i8).as(u64);\nconst SIGNED: i8 = 255u8.as(i8);\nconst SINGLE: i32 = (42.9f32).as(i32);\nconst DOUBLE: i32 = (-42.9f64).as(i32);\nconst FLAG: i32 = true.as(i32);\nconst SCALAR: u32 = 'A'.as(u32);\nconst HIGH: i8 = (500.0f64).as(i8);\n\nfn compare(n: u32, s: i8, b: u8, x: f32, y: f64, flag: bool, ch: char, high: f64) -> i32 {\n    return 1i32 while LOW != 44u8 or LOW != n.as(u8);\n    return 2i32 while WIDE != 0xffffffffffffffffu64 or WIDE != s.as(u64);\n    return 3i32 while SIGNED != -1i8 or SIGNED != b.as(i8);\n    return 4i32 while SINGLE != 42i32 or SINGLE != x.as(i32);\n    return 5i32 while DOUBLE != -42i32 or DOUBLE != y.as(i32);\n    return 6i32 while FLAG != 1i32 or FLAG != flag.as(i32);\n    return 7i32 while SCALAR != 65u32 or SCALAR != ch.as(u32);\n    return 8i32 while HIGH != 127i8 or HIGH != high.as(i8);\n    0i32\n}\n\nfn main() -> i32 {\n    compare(300u32, -1i8, 255u8, 42.9f32, -42.9f64, true, 'A', 500.0f64)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::signed_comptime_div_rem_require_representable_quotient::i8",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "const BAD: i8 = (-127i8 - 1i8) % -1i8;\nfn main() -> i32 { BAD.as(i32) }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2503"
+        ],
+        "diag_substrings": [
+          "integer overflow"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::signed_comptime_div_rem_require_representable_quotient::i16",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "const BAD: i16 = (-32767i16 - 1i16) % -1i16;\nfn main() -> i32 { BAD.as(i32) }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2503"
+        ],
+        "diag_substrings": [
+          "integer overflow"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::signed_comptime_div_rem_require_representable_quotient::i32",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "const BAD: i32 = (-2147483647i32 - 1i32) % -1i32;\nfn main() -> i32 { BAD.as(i32) }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2503"
+        ],
+        "diag_substrings": [
+          "integer overflow"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::signed_comptime_div_rem_require_representable_quotient::i64",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "const BAD: i64 = (-9223372036854775807i64 - 1i64) % -1i64;\nfn main() -> i32 { BAD.as(i32) }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2503"
+        ],
+        "diag_substrings": [
+          "integer overflow"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::signed_comptime_div_rem_require_representable_quotient::i128",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "const BAD: i128 = (-170141183460469231731687303715884105727i128 - 1i128) % -1i128;\nfn main() -> i32 { BAD.as(i32) }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2503"
+        ],
+        "diag_substrings": [
+          "integer overflow"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::signed_comptime_div_rem_require_representable_quotient::isize",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "const BAD: isize = (-9223372036854775807isize - 1isize) % -1isize;\nfn main() -> i32 { BAD.as(i32) }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2503"
+        ],
+        "diag_substrings": [
+          "integer overflow"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::signed_comptime_div_rem_require_representable_quotient::narrow_div_overflow",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "const BAD: i8 = (-127i8 - 1i8) / -1i8; fn main() -> i32 { BAD.as(i32) }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2503"
+        ],
+        "diag_substrings": [
+          "integer overflow"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::signed_comptime_div_rem_require_representable_quotient::signed_div_rem_controls",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nconst MINIMUM: i8 = -127i8 - 1i8;\nconst NEAR: i8 = -127i8 % -1i8;\nconst EDGE: i8 = MINIMUM % 3i8;\nconst QUOT: i8 = MINIMUM / 3i8;\nconst WRAPPED: i8 = MINIMUM /% -1i8;\nfn main() -> i32 {\n    if NEAR != 0i8 or EDGE != -2i8 or QUOT != -42i8 or WRAPPED != MINIMUM { return 1i32; }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::hot_pointer_arithmetic_checks_the_compilation_target::x86_64",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\npure comptime fn advance() -> usize {\n    var n = 4294967000usize;\n    var i = 0i64;\n    while i < 512i64 {\n        n = n + 1usize;\n        i = i + 1i64;\n    }\n    n\n}\nconst END: usize = advance();\nfn main() -> i32 { END.as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [
+        "--target",
+        "x86_64-unknown-linux-gnu"
+      ],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::hot_pointer_arithmetic_checks_the_compilation_target::wasm32",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npure comptime fn advance() -> usize {\n    var n = 4294967000usize;\n    var i = 0i64;\n    while i < 512i64 {\n        n = n + 1usize;\n        i = i + 1i64;\n    }\n    n\n}\nconst END: usize = advance();\nfn main() -> i32 { END.as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [
+        "--target",
+        "wasm32-unknown-unknown"
+      ],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2503"
+        ],
+        "diag_substrings": [
+          "integer overflow"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0314_nested_float_equality_observes_nan_and_signed_zero::nested_float_eq",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npure comptime fn optional_eq(x: f64) -> bool {\n    let value: ?f64 = x;\n    value == value\n}\n\npure comptime fn tuple_eq(x: f32) -> bool {\n    let pair = (1i32, x);\n    pair == pair\n}\n\npure comptime fn zero_eq(x: f64, y: f64) -> bool {\n    let a: ?f64 = x;\n    let b: ?f64 = y;\n    (a, 1i32) == (b, 1i32)\n}\n\nconst OPT: bool = optional_eq(0.0f64 / 0.0f64);\nconst TUP: bool = tuple_eq(0.0f32 / 0.0f32);\nconst ZERO: bool = zero_eq(0.0f64, -0.0f64);\n\nfn check(x: f64) -> i32 {\n    let value: ?f64 = x;\n    return 1i32 while OPT;\n    return 2i32 while TUP;\n    return 3i32 while value == value;\n    return 4i32 while not ZERO;\n    0i32\n}\n\nfn main() -> i32 { check(0.0f64 / 0.0f64) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0313_machine_float_casts_round_once::float_cast",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nconst MID: f32 = (1.0f64 + 1.0f64 / 16777216.0f64).as(f32);\nconst HIGH: f32 = ((0x47effffff0000000u64'bitvec).as(f64)).as(f32);\nconst WIDE: f64 = 0.1f32.as(f64);\nconst NEG_ZERO: f32 = (-0.0f64).as(f32);\nconst INF: f64 = (1.0f32 / 0.0f32).as(f64);\nconst NAN: f32 = (0.0f64 / 0.0f64).as(f32);\n\n^attrs.compilation.inline_never\nfn check(x: f64, high: f64, y: f32) -> i32 {\n    return 1i32 while MID != 1.0f32 or MID != x.as(f32);\n    return 2i32 while HIGH != high.as(f32);\n    return 3i32 while WIDE != y.as(f64);\n    return 4i32 while 1.0f32 / NEG_ZERO > 0.0f32;\n    return 5i32 while INF != 1.0f64 / 0.0f64;\n    return 6i32 while NAN == NAN;\n    0i32\n}\n\nfn main() -> i32 {\n    check(1.0f64 + 1.0f64 / 16777216.0f64, (0x47effffff0000000u64'bitvec).as(f64), 0.1f32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0323_optional_propagation_requires_optional_types::optional_types",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn pair(x: ?i32) -> Tuple<i32, bool> {\n    let n = x?;\n    (n, true)\n}\npub fn scalar(n: i32) -> ?i32 { n? }\npub fn generic(x: ?i32, fallback: T) -> T where T {\n    let _ = x?;\n    fallback\n}\npub fn closure() {\n    let f = |n: ?i32| -> Tuple<i32, bool> {\n        let v = n?;\n        (v, true)\n    };\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2241"
+        ],
+        "diag_substrings": [
+          "non-optional type",
+          "requires an optional operand"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Original Rust test also asserts 4 total E2241 errors (3 non-optional type + 1 requires an optional operand)"
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0323_optional_propagation_preserves_payload_and_absence::optional_payload",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nfn constrained(n: T) -> T\nwhere T, requires T == ?i32\n{\n    let _ = n?;\n    n\n}\n\nfn carry(n: ?T) -> ?T where T {\n    let v = n?;\n    v\n}\n\nfn pair(n: ?i32) -> ?Tuple<i32, bool> {\n    let v = n?;\n    (v, true)\n}\n\nfn main() -> i32 {\n    let empty: ?i32 = null;\n    let some: ?i32 = 42i32;\n    return 1i32 while pair(carry(constrained(empty))) != null;\n    pair(carry(constrained(some))) match {\n        (v, true)? => v,\n        _ => 2i32,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0331_read_modify_write_requires_initialized_storage::assign_read",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.collections.Slice;\n\nstruct Bag { item: i32 }\nimpl Bag {\n    fn index_mut(*self, i: usize) -> *i32 { self.item }\n}\nstruct Holder { bag: Bag }\n\npub fn compound(flag: bool) {\n    var count: i32 = undefined;\n    if flag { count = 0i32; }\n    count += 1i32;\n}\npub fn pointer_index() {\n    var array: *Array<i32, 2> = undefined;\n    array[0usize] = 1i32;\n}\npub fn receiver() {\n    var bag: Bag = undefined;\n    bag[0usize] = 1i32;\n}\npub fn slice() {\n    var items: Slice<i32> = undefined;\n    items[0usize] = 1i32;\n}\npub fn nested() {\n    var holder: Holder = undefined;\n    holder.bag[0usize] = 1i32;\n}\npub fn bits() {\n    var bits: BitVec<8> = undefined;\n    bits[0..4] = 1;\n}\npub fn projected() {\n    var ptr: *Bag = undefined;\n    ptr.item = 1i32;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [
+          "[E2269] Error: use of uninitialized variable `count`",
+          "[E2269] Error: use of uninitialized variable `array`",
+          "[E2269] Error: use of uninitialized variable `bag`",
+          "[E2269] Error: use of uninitialized variable `items`",
+          "[E2269] Error: use of uninitialized variable `holder`",
+          "[E2269] Error: use of uninitialized variable `bits`",
+          "[E2269] Error: use of uninitialized variable `ptr`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0331_whole_writes_initialize_before_later_updates::assign_defined",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Bag { item: i32 }\nimpl Bag {\n    fn index_mut(*self, i: usize) -> *i32 { self.item }\n}\nfn run(flag: bool) -> i32 {\n    var count: i32 = undefined;\n    if flag { count = 2i32; } else { count = 5i32; }\n    count += 1i32;\n    var bag: Bag = undefined;\n    bag = Bag { item: 0i32 };\n    bag[0usize] = count;\n    var arr: Array<i32, 2> = [1, 2];\n    var p: *Array<i32, 2> = undefined;\n    p = arr.ref;\n    p[0usize] += bag.item;\n    arr[0usize].*\n}\nfn main() -> i32 { run(true) + run(false) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 11,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0334_generator_errors_prevent_splicing_trailing_quotes::generator_assert",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ncomptime fn generate(ok: bool) -> <|- i32> {\n    asserts(ok);\n    '(42i32)\n}\npub fn main() -> i32 { ~<generate(false)> }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2503"
+        ],
+        "diag_substrings": [
+          "CMTT code generation failed",
+          "predicate failed"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0334_generator_errors_prevent_splicing_trailing_quotes::generator_divide",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ncomptime fn generate(divisor: i32) -> <|- i32> {\n    let _ = 1i32 / divisor;\n    '(42i32)\n}\npub fn main() -> i32 { ~<generate(0i32)> }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2503"
+        ],
+        "diag_substrings": [
+          "division by zero"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0334_generator_checks_only_reached_program_points::generator_reachable",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\ncomptime fn generate(n: i32) -> <|- i32> {\n    if n == 0i32 { return '(10i32); }\n    asserts(n > 0i32);\n    '(32i32)\n}\nfn main() -> i32 { ~<generate(0i32)> + ~<generate(1i32)> }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0332_splice_requires_typed_context_bindings::splice_unrelated_name",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ncomptime fn identity() -> < value: i32 |- i32 > { '(value) }\npub fn main() -> i32 {\n    let value = 42i32;\n    ~<identity()>\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2402"
+        ],
+        "diag_substrings": [
+          "value"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0332_splice_requires_typed_context_bindings::splice_wrong_type",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ncomptime fn identity() -> < value: i32 |- i32 > { '(value) }\npub fn main() -> i32 {\n    let input = true;\n    ~[value = input]<identity()>\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "expected `i32`",
+          "found `bool`"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0332_splice_requires_typed_context_bindings::splice_implicit_wrong_type",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ncomptime fn identity() -> < value: i32 |- i32 > { '(value) }\ncomptime fn outer() -> < value: bool |- i32 > {\n    const inner = identity();\n    '(~<inner>)\n}\npub fn main() -> i32 {\n    let input = true;\n    ~[value = input]<outer()>\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "expected `i32`",
+          "found `bool`"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0333_capture_requires_initialization_at_splice::splice_partial",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn read(flag: bool) -> i32 {\n    var value: i32 = undefined;\n    const code = '(value);\n    if flag { value = 42i32; }\n    ~<code>\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [
+          "uninitialized variable `value`"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0333_capture_requires_initialization_at_splice::splice_read_before_write",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn read(flag: bool) -> i32 {\n    var value: i32 = undefined;\n    const code = '(do {\n        if flag { value = 42i32; }\n        value\n    });\n    ~<code>\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2269"
+        ],
+        "diag_substrings": [
+          "uninitialized variable `value`"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0333_delayed_reads_and_definite_writes::splice_init",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\ncomptime fn identity() -> < value: i32 |- i32 > { '(value) }\nfn main() -> i32 {\n    var first: i32 = undefined;\n    const read = '(first);\n    first = 20i32;\n    let x = ~<read>;\n    var second: i32 = undefined;\n    const init = '(do { second = 11i32; second });\n    let y = ~<init>;\n    ~[value = x]<identity()> + y + second\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0337_shared_outputs_across_pattern_splices_and_error_arms::or_errors",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nenum LeftErr { Bad(i32) }\nenum RightErr { Bad(bool) }\npub fn classify(r: ![LeftErr, RightErr] i32) -> i32 {\n    r! { LeftErr.Bad(x) or RightErr.Bad(x) => 0i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "type mismatch"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0337_shared_outputs_across_pattern_splices_and_error_arms::or_splices",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\ncomptime fn first() -> <Tuple<bool, i32> -| n: i32> { '<(true, n)> }\ncomptime fn second() -> <Tuple<bool, i32> -| n: i32> { '<(false, n)> }\nfn select(flag: bool, value: i32) -> i32 {\n    const left = first();\n    const right = second();\n    (flag, value) match {\n        ~<left> or ~<right> => n,\n        _ => 0i32,\n    }\n}\nfn main() -> i32 { select(true, 17i32) + select(false, 25i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0344_type_expressions_do_not_supply_contextual_values::placeholder",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn bad() -> i32 { let n: i32 = _; n }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0344_type_expressions_do_not_supply_contextual_values::closure_type",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn bad() -> i32 { let n: i32 = %{} fn() -> i32; n }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0344_type_expressions_do_not_supply_contextual_values::code_type",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn bad() -> i32 { let n: i32 = < x: i32 |- i32 >; n }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0344_type_expressions_do_not_supply_contextual_values::pattern_type",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn bad() -> i32 { let n: i32 = < i32 -| x: i32 >; n }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0344_type_expressions_do_not_supply_contextual_values::untyped_placeholder",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn bad() { let x = _; }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "placeholder"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0344_type_expressions_do_not_supply_contextual_values::placeholder_argument",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn take(b: bool) -> bool { b } pub fn bad() -> bool { take(_) }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "placeholder"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0344_type_expressions_do_not_supply_contextual_values::contextual_types",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\npure comptime fn Callback() -> Type { %{} fn() -> i32 }\npure comptime fn ExprCode() -> Type { < x: i32 |- i32 > }\npure comptime fn PatCode() -> Type { < i32 -| x: i32 > }\npub fn main() -> i32 {\n    let f: Callback() = || -> i32 { 42i32 };\n    f()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0344_trailing_body_is_a_checked_closure::trailing_body",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nfn apply(lambda action: fn(i32) -> i32) -> i32 { action(40i32) }\nfn run(lambda action: fn() -> i32) -> i32 { action() }\npub fn main() -> i32 {\n    let x = apply() do { _0 + 1i32 };\n    let y = run() do { 1i32 };\n    x + y\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0344_trailing_body_is_a_checked_closure::bad_trailing_parameter_1",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn apply(lambda action: fn(i32) -> i32) -> i32 { action(40i32) }\nfn run(lambda action: fn() -> i32) -> i32 { action() }\npub fn main() -> i32 {\n    let x = apply() do { _1 };\n    let y = run() do { 1i32 };\n    x + y\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0344_trailing_body_is_a_checked_closure::bad_trailing_parameter_nested",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn apply(lambda action: fn(i32) -> i32) -> i32 { action(40i32) }\nfn run(lambda action: fn() -> i32) -> i32 { action() }\npub fn main() -> i32 {\n    let x = apply() do { run() do { _0 } };\n    let y = run() do { 1i32 };\n    x + y\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0344_trailing_body_is_a_checked_closure::bad_trailing_result",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn apply(lambda action: fn(i32) -> i32) -> i32 { action(40i32) }\nfn run(lambda action: fn() -> i32) -> i32 { action() }\npub fn main() -> i32 {\n    let x = apply() do { true };\n    let y = run() do { 1i32 };\n    x + y\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0347_literal_patterns_and_nested_guards_require_matching_types::boolean",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn f(x: i32) -> i32 { let true = x else { return 0i32; }; 1i32 }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "type mismatch"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0347_literal_patterns_and_nested_guards_require_matching_types::integer",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn f(x: bool) -> i32 { let 1 = x else { return 0i32; }; 1i32 }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "type mismatch"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0347_literal_patterns_and_nested_guards_require_matching_types::negative",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn f(x: bool) -> i32 { let -1 = x else { return 0i32; }; 1i32 }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "type mismatch"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0347_literal_patterns_and_nested_guards_require_matching_types::width",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn f(x: i32) -> i32 { let 1u8 = x else { return 0i32; }; 1i32 }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "type mismatch"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0347_literal_patterns_and_nested_guards_require_matching_types::float",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn f(x: i32) -> i32 { let 1.5 = x else { return 0i32; }; 1i32 }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "type mismatch"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0347_literal_patterns_and_nested_guards_require_matching_types::character",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn f(x: bool) -> i32 { let 'a' = x else { return 0i32; }; 1i32 }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "type mismatch"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0347_literal_patterns_and_nested_guards_require_matching_types::string",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn f(x: i32) -> i32 { let \"hello\" = x else { return 0i32; }; 1i32 }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "type mismatch"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0347_literal_patterns_and_nested_guards_require_matching_types::symbol",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn f(x: i32) -> i32 { let .hello = x else { return 0i32; }; 1i32 }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "type mismatch"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0347_literal_patterns_and_nested_guards_require_matching_types::wrapper",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn f(x: ?i32) -> i32 { let 1 = x else { return 0i32; }; 1i32 }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "type mismatch"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0347_literal_patterns_and_nested_guards_require_matching_types::guard",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn f(x: Tuple<i32, bool>) -> i32 { let ((n if n), _) = x else { return 0i32; }; 1i32 }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "type mismatch"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0347_literal_patterns_and_nested_guards_require_matching_types::match_guard_type",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn f(x: Tuple<i32, bool>) -> i32 { x match { ((n if n), _) => 1i32, _ => 0i32 } }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "expected `bool`, found `i32`"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0347_literal_patterns_and_nested_guards_require_matching_types::match_literal_type",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn f(x: i32) -> i32 { x match { true => 1i32, _ => 0i32 } }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "expected `i32`, found `bool`"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0347_contextual_literals_and_nested_boolean_guard_execute::typed_literals",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nfn check(x: Tuple<i8, f32, bool>) -> i32 {\n    let (-128i8, 2, (b if b)) = x else { return 0i32; };\n    42i32\n}\npub fn main() -> i32 {\n    return 1i32 while check((-128i8, 2.0f32, false)) != 0i32;\n    return 2i32 while check((-127i8, 2.0f32, true)) != 0i32;\n    return 3i32 while check((-128i8, 3.0f32, true)) != 0i32;\n    check((-128i8, 2.0f32, true))\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0350_collection_equality_observes_elements_even_on_self_comparison::collection_eq",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.collections.{Vec, VecDeque};\n\nstruct Sample { value: f64, }\nderive Clone, Copy for Sample;\nimpl Eq for Sample {\n    fn eq(*self, other: *Self) -> bool { self.value.* == other.value.* }\n}\n\npub fn main() -> i32 {\n    let zero = Sample { value: 0.0f64 };\n    let neg_zero = Sample { value: -0.0f64 };\n    let nan = Sample { value: 0.0f64 / 0.0f64 };\n    var a = Vec<Sample>.new();\n    var b = Vec<Sample>.new();\n    return 1i32 while not a.as(Eq).eq(a.ref);\n    a.push(zero);\n    return 2i32 while a.as(Eq).eq(b.ref);\n    b.push(neg_zero);\n    return 3i32 while not a.as(Eq).eq(b.ref);\n    return 4i32 while not a.as(Eq).eq(a.ref);\n    a.push(nan);\n    b.push(nan);\n    return 5i32 while a.as(Eq).eq(b.ref);\n    return 6i32 while a.as(Eq).eq(a.ref);\n\n    var q = VecDeque<Sample>.new();\n    var r = VecDeque<Sample>.new();\n    return 7i32 while not q.as(Eq).eq(q.ref);\n    q.push_back(zero);\n    r.push_back(neg_zero);\n    return 8i32 while not q.as(Eq).eq(r.ref);\n    q.push_front(nan);\n    r.push_front(nan);\n    return 9i32 while q.as(Eq).eq(r.ref);\n    return 10i32 while q.as(Eq).eq(q.ref);\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0326_tag_name_requires_a_proven_source_type::tag_name_integer",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn name(x: i32) -> str { x'tag_name }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2273"
+        ],
+        "diag_substrings": [
+          "tag_name"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0326_tag_name_requires_a_proven_source_type::tag_name_string",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn name(x: str) -> str { x'tag_name }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2273"
+        ],
+        "diag_substrings": [
+          "tag_name"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0326_tag_name_requires_a_proven_source_type::tag_name_struct",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Boxed { tag: Symbol, } fn name(x: Boxed) -> str { x'tag_name }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2273"
+        ],
+        "diag_substrings": [
+          "tag_name"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0326_tag_name_requires_a_proven_source_type::tag_name_generic",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn name(x: T) -> str where T { x'tag_name }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2273"
+        ],
+        "diag_substrings": [
+          "tag_name"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0326_tag_name_preserves_names_and_evaluates_once::tag_name",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nenum Status {\n    ready(i32),\n    closed,\n}\nconst expected: str = .ready'tag_name;\nfn describe(x: Status) -> str { x'tag_name }\nfn classify(tag: Symbol) -> i32 {\n    tag match { .ready => 1, .closed => 2, .other => 3, _ => 4, }\n}\nfn next(count: *i32) -> Symbol {\n    count.* = count.* + 1;\n    .closed\n}\nfn main() -> i32 {\n    var count: i32 = 0;\n    let name = next(count.ref)'tag_name;\n    let sym: Symbol = .closed;\n    if sym != .closed or sym == .ready { return 15; };\n    if classify(sym) != 2 or classify(.other) != 3 or classify(.third) != 4 { return 16; };\n    if name != \"closed\" { return 11; };\n    if expected != \"ready\" { return 12; };\n    if describe(Status.ready(7)) != expected { return 13; };\n    if describe(Status.closed) != \"closed\" { return 14; };\n    count\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 1,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0328_missing_fields_rejected_before_contextual_typing::field_dyn",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Worker { fn run(*self) -> i32; } fn read(x: dyn Worker) -> i32 { x.missing }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2266"
+        ],
+        "diag_substrings": [
+          "missing"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0328_missing_fields_rejected_before_contextual_typing::field_newtype",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "newtype Wrap = i32; fn read(x: Wrap) -> i32 { x.missing }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2266"
+        ],
+        "diag_substrings": [
+          "missing"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0328_missing_fields_rejected_before_contextual_typing::field_nested_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn read(x: **i32) -> i32 { x.missing }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2266"
+        ],
+        "diag_substrings": [
+          "missing"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0328_missing_fields_rejected_before_contextual_typing::field_record",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn read() -> i32 { let x = { value: 1i32 }; x.missing }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2266"
+        ],
+        "diag_substrings": [
+          "missing"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0328_missing_fields_rejected_before_contextual_typing::field_inferred",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn read(x: **i32) { let unused = x.missing; }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2266"
+        ],
+        "diag_substrings": [
+          "missing"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0328_record_fields_have_their_declared_types::record_wrong_type",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn read() -> i32 { let x = { value: true }; x.value }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "expected `i32`",
+          "found `bool`"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0328_record_fields_have_their_declared_types::record_field",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nfn main() -> i32 {\n    let x = { flag: true, value: 21i32 };\n    let p = x.ref;\n    let value = x.value;\n    if x.flag { value + p.value.* } else { 0 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0325_selected_defaults_run_in_declaration_order::default_order",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstatic var LOG: i32 = 0;\nfn mark(n: i32) -> i32 {\n    unsafe { LOG = LOG * 10 + n; }\n    n\n}\nstruct Item {\n    first: i32 = mark(1),\n    second: i32 = mark(2),\n    last: i32 = mark(3),\n}\nfn main() -> i32 {\n    let a = Item { last: mark(5), first: mark(4) };\n    let b = Item {};\n    if unsafe { LOG } != 425123 { return 0; };\n    a.first + a.second + a.last + b.first + b.second + b.last\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 17,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0325_defaults_bind_declaration_names_and_clause_arguments::default_scope",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nconst BASE: i32 = 10;\nstruct Value where N: i32 {\n    value: i32 = BASE + N,\n}\nfn main() -> i32 {\n    let BASE: i32 = 1;\n    let a = Value<20i32> {};\n    let b = Value<30i32> { value: BASE };\n    a.value + b.value\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 31,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0325_checked_defaults_reject_wrong_types_and_cycles::default_wrong_type",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Item { x: i32 = true, } fn make() -> Item { Item {} }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "bool",
+          "i32"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0325_checked_defaults_reject_wrong_types_and_cycles::default_cycle",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Item { x: i32 = Item {}.x, } fn make() -> Item { Item {} }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2270"
+        ],
+        "diag_substrings": [
+          "recursive struct field default"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0325_cross_module_linear_default_constructs_each_resource_once",
+      "mode": "build_run",
+      "files": {
+        "package.fl": "\npub const PACKAGE = {\n    namespace: \"test.defaults\",\n    name: \"default_resource\",\n    version: \"0.1.0\",\n    entry: \"main.fl\",\n}\n",
+        "tickets.fl": "\nstatic var CREATED: i32 = 0;\npub struct Ticket { pub id: i32, }\nimpl Linear for Ticket {}\nfn create() -> Ticket {\n    let next = unsafe {\n        CREATED = CREATED + 1;\n        CREATED\n    };\n    Ticket { id: next }\n}\npub struct Holder { pub ticket: Ticket = create(), }\npub fn consume(holder: Holder) -> i32 {\n    let Holder { ticket } = holder;\n    let Ticket { id } = ticket;\n    id\n}\n",
+        "main.fl": "\nmod tickets;\nuse tickets.{Holder, Ticket, consume};\nfn create() -> Ticket { Ticket { id: 9 } }\npub fn main() -> i32 {\n    let a = Holder {};\n    let b = Holder { ticket: create() };\n    let c = Holder {};\n    consume(a) * 100 + consume(b) * 10 + consume(c)\n}\n"
+      },
+      "c_sources": {},
+      "entry": ".",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 192,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue 0325: cross-module Linear field default constructs each resource once"
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0335_cmtt_quote_isolates_return_and_control_boundary::quote_return_enum_transmute",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstatic G: i32 = 7i32;\n\nenum FakeEnum {\n    a(u64),\n    b(u64),\n}\n\nenum PtrEnum {\n    a(*i32),\n    b(*i32),\n}\n\nstruct Holder {\n    code: < |- i32 >,\n}\n\nimpl Holder {\n    comptime fn set_evil(self) -> FakeEnum {\n        self.code = '(do { return FakeEnum.a(0xDEAD_BEEFu64); });\n        FakeEnum.b(0u64)\n    }\n}\n\ncomptime fn make_evil_ret() -> < |- i32 > {\n    var h = Holder { code: '(0i32) };\n    let _ = h.set_evil();\n    h.code\n}\n\nfn victim() -> PtrEnum {\n    let _ = ~<make_evil_ret()>;\n    PtrEnum.b(G.ref)\n}\n\npub fn main() -> i32 {\n    victim() match {\n        .a(p) => p.*,\n        .b(p) => p.*,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2212"
+        ],
+        "diag_substrings": [
+          "CMTT quote boundary"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0335_cmtt_quote_isolates_return_and_control_boundary::pattern_quote_guard_return_in_closure",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn f() -> i32 {\n    let cl = |x: i32| {\n        const p: < i32 -| v: i32 > = '<v if do { return 99i32; }>;\n        x match {\n            ~<p> => v,\n            _ => 0i32,\n        }\n    };\n    cl(1i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2212"
+        ],
+        "diag_substrings": [
+          "CMTT quote boundary"
+        ],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0335_cmtt_quote_isolates_return_and_control_boundary::quote_option_propagate_escapes",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub fn enclosing(x: ?i32) -> ?i32 {\n    const c: < |- i32 > = '(do { let v = x?; v });\n    ~<c>\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2241"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "TermId(",
+          "DeclId(",
+          "Primitive(",
+          "Rigid {"
+        ],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0335_cmtt_quote_isolates_return_and_control_boundary::quote_inner_closure_return",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\ncomptime fn make_adder() -> < |- i32 > {\n    '(do {\n        let f = |x: i32| -> i32 {\n            if x > 0i32 {\n                return x + 1i32;\n            }\n            0i32\n        };\n        f(41i32)\n    })\n}\n\npub fn main() -> i32 {\n    ~<make_adder()>\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

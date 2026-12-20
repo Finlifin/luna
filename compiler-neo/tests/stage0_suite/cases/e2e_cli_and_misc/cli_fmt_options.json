@@ -1,0 +1,619 @@
+{
+  "source_rs": "compiler/luna/tests/cli_fmt_options.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "cli_fmt_options::explicit_stdin_and_emit_stdout_format_without_touching_files",
+      "mode": "cli",
+      "files": {
+        "main.fl": "pub inline pure fn add(a:i32,b:i32)->i32{a + b}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "--emit",
+        "stdout",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": "pub pure inline fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Verifies --emit stdout formats without modifying file; original Rust test also piped via `-`."
+    },
+    {
+      "id": "cli_fmt_options::check_diff_color_and_files_with_diff_modes::color_never",
+      "mode": "cli",
+      "files": {
+        "a.fl": "use zeta.item;\nuse alpha.item;\n\nfn calc(x:i32)->i32{x + 1}\n",
+        "b.fl": "fn clean(x: i32) -> i32 {\n    x\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "--check",
+        "--color",
+        "never",
+        "{dir}/a.fl",
+        "{dir}/b.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "\u001b[",
+          "b.fl"
+        ],
+        "exit_code": 1,
+        "stdout_contains": [
+          "Diff in ",
+          "-use zeta.item;\n use alpha.item;\n+use zeta.item;",
+          "-fn calc(x:i32)->i32{x + 1}\n+fn calc(x: i32) -> i32 {"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt_options::check_diff_color_and_files_with_diff_modes::color_always",
+      "mode": "cli",
+      "files": {
+        "a.fl": "use zeta.item;\nuse alpha.item;\n\nfn calc(x:i32)->i32{x + 1}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "--check",
+        "--color=always",
+        "{dir}/a.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 1,
+        "stdout_contains": [
+          "\u001b[1mDiff in ",
+          "\u001b[31m-",
+          "\u001b[32m+"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt_options::check_diff_color_and_files_with_diff_modes::files_with_diff",
+      "mode": "cli",
+      "files": {
+        "a.fl": "use zeta.item;\nuse alpha.item;\n\nfn calc(x:i32)->i32{x + 1}\n",
+        "b.fl": "fn clean(x: i32) -> i32 {\n    x\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "--check",
+        "-l",
+        "{dir}/a.fl",
+        "{dir}/b.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "b.fl"
+        ],
+        "exit_code": 1,
+        "stdout_contains": [
+          "a.fl"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt_options::inplace_backup_and_clean_check_roundtrip",
+      "mode": "cli",
+      "files": {
+        "a.fl": "fn messy(x:i32)->i32{x + 1}\n",
+        "b.fl": "fn already_clean() {}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "--backup",
+        "-l",
+        "{dir}/a.fl",
+        "{dir}/b.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "b.fl"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [
+          "a.fl"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt_options::directory_walk_respects_hidden_target_config_and_ignore",
+      "mode": "cli",
+      "files": {
+        "flurryfmt.fl": ".tab_spaces 2,\n.ignore [\"generated/**\", \"*.gen.fl\"],\n",
+        "src/lib.fl": "fn greet(){hello()}\n",
+        "generated/out.fl": "fn untouched(){1}\n",
+        "src/schema.gen.fl": "fn untouched2(){1}\n",
+        ".git/hooks.fl": "fn untouched3(){1}\n",
+        "target/build.fl": "fn untouched4(){1}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "{dir}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt_options::stdin_filepath_discovers_config_and_honors_ignore",
+      "mode": "cli",
+      "files": {
+        "flurryfmt.fl": ".tab_spaces 2,\n.ignore [\"vendor/**\"],\n",
+        "src/virtual.fl": "fn demo(){call()}\n",
+        "vendor/third_party.fl": "fn demo(){call()}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "--emit",
+        "stdout",
+        "{dir}/src/virtual.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": "fn demo() {\n  call()\n}\n",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Original Rust test also exercised `- --stdin-filepath` on active and vendor-ignored paths."
+    },
+    {
+      "id": "cli_fmt_options::print_config_emit_stdout_quiet_and_exit_codes::print_minimal",
+      "mode": "cli",
+      "files": {
+        "flurryfmt.fl": ".max_width 88,\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "--print-config",
+        "minimal"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": ".max_width 88,\n",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt_options::print_config_emit_stdout_quiet_and_exit_codes::print_default",
+      "mode": "cli",
+      "files": {
+        "flurryfmt.fl": ".max_width 88,\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "--print-config=default"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          ".max_width 100,",
+          ".tab_spaces 4,"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt_options::print_config_emit_stdout_quiet_and_exit_codes::syntax_error_with_sibling",
+      "mode": "cli",
+      "files": {
+        "broken.fl": "fn oops( {\n",
+        "valid.fl": "fn ok(x:i32)->i32{x}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "{dir}/broken.fl",
+        "{dir}/valid.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 1,
+        "stdout_contains": [],
+        "stderr_contains": [
+          "syntax error"
+        ],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt_options::print_config_emit_stdout_quiet_and_exit_codes::unknown_directive_warn",
+      "mode": "cli",
+      "files": {
+        "warn.fl": "fn w() {\n    --% .not_a_real_directive\n    let x = 1;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "--emit",
+        "stdout",
+        "{dir}/warn.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [
+          "unknown `--%` formatter directive `.not_a_real_directive`"
+        ],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt_options::print_config_emit_stdout_quiet_and_exit_codes::unknown_directive_quiet",
+      "mode": "cli",
+      "files": {
+        "warn.fl": "fn w() {\n    --% .not_a_real_directive\n    let x = 1;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "--emit",
+        "stdout",
+        "-q",
+        "{dir}/warn.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [
+          "not_a_real_directive"
+        ],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt_options::print_config_emit_stdout_quiet_and_exit_codes::bad_unknown_flag",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "--definitely-unknown"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt_options::print_config_emit_stdout_quiet_and_exit_codes::bad_config_num",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "--config",
+        "max_width=not_a_num"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt_options::print_config_emit_stdout_quiet_and_exit_codes::bad_dash_and_file",
+      "mode": "cli",
+      "files": {
+        "valid.fl": "fn ok(x:i32)->i32{x}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "-",
+        "{dir}/valid.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt_options::print_config_emit_stdout_quiet_and_exit_codes::bad_check_and_emit_files",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "--check",
+        "--emit",
+        "files"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt_options::print_config_emit_stdout_quiet_and_exit_codes::help",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "Usage: luna fmt"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt_options::print_config_emit_stdout_quiet_and_exit_codes::version",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "--version"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "luna fmt "
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt_options::library_driver_formats_explicit_streams_and_directories",
+      "mode": "cli",
+      "files": {
+        "sub/mod.fl": "fn f(a:i32)->i32{a}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "--emit",
+        "stdout",
+        "{dir}/sub/mod.fl"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": "fn f(a: i32) -> i32 {\n    a\n}\n",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

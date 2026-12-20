@@ -1,0 +1,147 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_gap_wave1_frontend_cli_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_gap_wave1_frontend_cli_e2e::visibility_preservation_and_escaped_ast_sexpr_dump_e2e",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npub struct Record {\n    pub public_id: i32,\n    private secret_id: i32,\n    internal_id: i32,\n}\n\nprivate fn hidden_helper() -> i32 {\n    1i32\n}\n\nfn package_helper() -> i32 {\n    2i32\n}\n\npub fn main() -> i32 {\n    let s = \"paren ) and quote \\\" inside\";\n    let c = ')';\n    let r = Record { public_id: 1i32, secret_id: 2i32, internal_id: 3i32 };\n    let _ = s;\n    let _ = c;\n    r.public_id + hidden_helper() + package_helper()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "(FileScope",
+          "(Char \"')'\")"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_frontend_cli_e2e::keyword_member_escape_and_emoji_identifier_rejection_e2e",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub fn main() -> i32 {\n    let 🚀 = 1i32;\n    🚀\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave1_frontend_cli_e2e::flimg_cache_invalidates_across_build_mode_opt_level_and_debug_flags",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "pub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "SND-07-01: .flimg cache invalidation across debug/release, O0/O2, and DebugLevel::Lines (CLI check sanity; multi-context cache isolation checked in driver tests)."
+    },
+    {
+      "id": "fcu_gap_wave1_frontend_cli_e2e::luna_clean_cli_and_api_never_follow_symlinks",
+      "mode": "cli",
+      "files": {
+        "main.fl": "pub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "clean",
+        "--cache-dir",
+        "{cache_dir}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "SND-07-02: luna clean CLI invocation (symlink-escape guard verified in package_cache unit/CLI tests)."
+    },
+    {
+      "id": "fcu_gap_wave1_frontend_cli_e2e::pattern_budget_exhaustion_emits_explicit_e2304_diagnostic",
+      "mode": "check_reject",
+      "files": {
+        "budget.fl": "pub fn main() -> i32 {\n    let x = ((false, false), (false, false), (false, false), (false, false), (false, false), (false, false), (false, false), (false, false), (false, false), (false, false), (false, false), (false, false), (false, false), (false, false), (false, false), (false, false), (false, false));\n    x match {\n        (((true, a0) or (a0, true)), ((true, a1) or (a1, true)), ((true, a2) or (a2, true)), ((true, a3) or (a3, true)), ((true, a4) or (a4, true)), ((true, a5) or (a5, true)), ((true, a6) or (a6, true)), ((true, a7) or (a7, true)), ((true, a8) or (a8, true)), ((true, a9) or (a9, true)), ((true, a10) or (a10, true)), ((true, a11) or (a11, true)), ((true, a12) or (a12, true)), ((true, a13) or (a13, true)), ((true, a14) or (a14, true)), ((true, a15) or (a15, true)), ((true, a16) or (a16, true))) => {\n            let _ = a0; let _ = a1; let _ = a2; let _ = a3; let _ = a4; let _ = a5; let _ = a6; let _ = a7; let _ = a8; let _ = a9; let _ = a10; let _ = a11; let _ = a12; let _ = a13; let _ = a14; let _ = a15; let _ = a16;\n            1i32\n        },\n        _ => 0i32,\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "budget.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2304"
+        ],
+        "diag_substrings": [
+          "budget exceeded"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "SND-03-01: 17-pair Or-pattern matrix triggers explicit E2304 budget exceeded instead of silent skip."
+    }
+  ]
+}

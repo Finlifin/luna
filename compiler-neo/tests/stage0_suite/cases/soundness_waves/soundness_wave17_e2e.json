@@ -1,0 +1,330 @@
+{
+  "source_rs": "compiler/luna/tests/soundness_wave17_e2e.rs",
+  "group": "soundness_waves",
+  "cases": [
+    {
+      "id": "soundness_wave17_e2e::wave17_0179_f16_bf16_and_f32_int_literals_consts_statics_and_matches::repro1_rt",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "comptime const C_F16: f16 = 1.5;\ncomptime const C_BF16: bf16 = 1.5;\ncomptime const C_F32: f32 = 1.5;\ncomptime const C_F16_NEG: f16 = -1.5;\ncomptime const C_BF16_NEG: bf16 = -1.5;\n\nstatic S_F16: f16 = 1.5;\nstatic S_BF16: bf16 = 1.5;\nstatic S_F32: f32 = 1.5;\nstatic S_F16_NEG: f16 = -1.5;\nstatic S_BF16_NEG: bf16 = -1.5;\n\n^attrs.compilation.inline_never\nfn id_f16(x: f16) -> f16 { return x; }\n^attrs.compilation.inline_never\nfn id_bf16(x: bf16) -> bf16 { return x; }\n^attrs.compilation.inline_never\nfn id_f32(x: f32) -> f32 { return x; }\n\npub fn main() -> i32 {\n    let a: f16 = 1.5;\n    let b: bf16 = 1.5;\n    let c: f32 = 1.5;\n    let d: f16 = C_F16;\n    let e: bf16 = C_BF16;\n    let f: f32 = C_F32;\n    let g: f16 = S_F16;\n    let h: bf16 = S_BF16;\n    let i: f32 = S_F32;\n    let na: f16 = -1.5;\n    let nb: bf16 = -1.5;\n\n    var fails: i32 = 0;\n    let zero16: f16 = 0.0;\n    let zerobf: bf16 = 0.0;\n    let zero32: f32 = 0.0;\n    if id_f16(a) == zero16 { fails = fails + 1; }\n    if id_bf16(b) == zerobf { fails = fails + 2; }\n    if id_f32(c) == zero32 { fails = fails + 4; }\n    if id_f16(d) != id_f16(a) { fails = fails + 8; }\n    if id_bf16(e) != id_bf16(b) { fails = fails + 16; }\n    if id_f32(f) != id_f32(c) { fails = fails + 32; }\n    if id_f16(g) != id_f16(a) { fails = fails + 64; }\n    if id_bf16(h) != id_bf16(b) { fails = fails + 128; }\n    if id_f32(i) != id_f32(c) { fails = fails + 256; }\n    if id_f16(na) != id_f16(C_F16_NEG) or id_f16(na) != id_f16(S_F16_NEG) { fails = fails + 512; }\n    if id_bf16(nb) != id_bf16(C_BF16_NEG) or id_bf16(nb) != id_bf16(S_BF16_NEG) { fails = fails + 1024; }\n    if id_f16(a) + id_f16(na) != zero16 { fails = fails + 2048; }\n    if id_bf16(b) + id_bf16(nb) != zerobf { fails = fails + 4096; }\n    if fails == 0 { return 42; }\n    return fails;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0179: f16/bf16/f32 literals, comptime consts, statics runtime parity."
+    },
+    {
+      "id": "soundness_wave17_e2e::wave17_0179_f16_bf16_and_f32_int_literals_consts_statics_and_matches::repro1_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "comptime const C_F16: f16 = 1.5;\ncomptime const C_BF16: bf16 = 1.5;\ncomptime const C_F32: f32 = 1.5;\ncomptime const C_F16_NEG: f16 = -1.5;\ncomptime const C_BF16_NEG: bf16 = -1.5;\n\nstatic S_F16: f16 = 1.5;\nstatic S_BF16: bf16 = 1.5;\nstatic S_F32: f32 = 1.5;\nstatic S_F16_NEG: f16 = -1.5;\nstatic S_BF16_NEG: bf16 = -1.5;\n\n^attrs.compilation.inline_never\nfn id_f16(x: f16) -> f16 { return x; }\n^attrs.compilation.inline_never\nfn id_bf16(x: bf16) -> bf16 { return x; }\n^attrs.compilation.inline_never\nfn id_f32(x: f32) -> f32 { return x; }\n\npub fn main() -> i32 {\n    let a: f16 = 1.5;\n    let b: bf16 = 1.5;\n    let c: f32 = 1.5;\n    let d: f16 = C_F16;\n    let e: bf16 = C_BF16;\n    let f: f32 = C_F32;\n    let g: f16 = S_F16;\n    let h: bf16 = S_BF16;\n    let i: f32 = S_F32;\n    let na: f16 = -1.5;\n    let nb: bf16 = -1.5;\n\n    var fails: i32 = 0;\n    let zero16: f16 = 0.0;\n    let zerobf: bf16 = 0.0;\n    let zero32: f32 = 0.0;\n    if id_f16(a) == zero16 { fails = fails + 1; }\n    if id_bf16(b) == zerobf { fails = fails + 2; }\n    if id_f32(c) == zero32 { fails = fails + 4; }\n    if id_f16(d) != id_f16(a) { fails = fails + 8; }\n    if id_bf16(e) != id_bf16(b) { fails = fails + 16; }\n    if id_f32(f) != id_f32(c) { fails = fails + 32; }\n    if id_f16(g) != id_f16(a) { fails = fails + 64; }\n    if id_bf16(h) != id_bf16(b) { fails = fails + 128; }\n    if id_f32(i) != id_f32(c) { fails = fails + 256; }\n    if id_f16(na) != id_f16(C_F16_NEG) or id_f16(na) != id_f16(S_F16_NEG) { fails = fails + 512; }\n    if id_bf16(nb) != id_bf16(C_BF16_NEG) or id_bf16(nb) != id_bf16(S_BF16_NEG) { fails = fails + 1024; }\n    if id_f16(a) + id_f16(na) != zero16 { fails = fails + 2048; }\n    if id_bf16(b) + id_bf16(nb) != zerobf { fails = fails + 4096; }\n    if fails == 0 { return 42; }\n    return fails;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "half 0xH3E00",
+          "bfloat 0xR3FC0",
+          "float 1.500000e+00",
+          "half 0xHBE00",
+          "bfloat 0xRBFC0"
+        ],
+        "ir_absent": []
+      },
+      "notes": "issues/0179: exact IEEE-754 half/bfloat/float LLVM IR constants."
+    },
+    {
+      "id": "soundness_wave17_e2e::wave17_0179_f16_bf16_and_f32_int_literals_consts_statics_and_matches::repro2_rt",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "static S_F32_FROM_INT: f32 = 3;\nstatic S_F16_FROM_INT: f16 = 3;\nstatic S_BF16_FROM_INT: bf16 = 3;\n\n^attrs.compilation.inline_never\nfn match_f16(x: f16) -> i32 {\n    return x match {\n        1.5 => 10,\n        0.0 => 20,\n        -1.5 => 25,\n        _ => 30,\n    };\n}\n\n^attrs.compilation.inline_never\nfn match_bf16(x: bf16) -> i32 {\n    return x match {\n        1.5 => 10,\n        0.0 => 20,\n        -1.5 => 25,\n        _ => 30,\n    };\n}\n\npub fn main() -> i32 {\n    var fails: i32 = 0;\n    let a: f16 = 1.5;\n    let z16: f16 = 0.0;\n    let n16: f16 = -1.5;\n    let o16: f16 = 2.5;\n    let b: bf16 = 1.5;\n    let zbf: bf16 = 0.0;\n    let nbf: bf16 = -1.5;\n    let obf: bf16 = 2.5;\n\n    if match_f16(a) != 10 { fails = fails + 1; }\n    if match_f16(z16) != 20 { fails = fails + 2; }\n    if match_f16(n16) != 25 { fails = fails + 4; }\n    if match_f16(o16) != 30 { fails = fails + 8; }\n\n    if match_bf16(b) != 10 { fails = fails + 16; }\n    if match_bf16(zbf) != 20 { fails = fails + 32; }\n    if match_bf16(nbf) != 25 { fails = fails + 64; }\n    if match_bf16(obf) != 30 { fails = fails + 128; }\n\n    let three32: f32 = 3.0;\n    let three16: f16 = 3.0;\n    let threebf: bf16 = 3.0;\n    if S_F32_FROM_INT != three32 { fails = fails + 256; }\n    if S_F16_FROM_INT != three16 { fails = fails + 512; }\n    if S_BF16_FROM_INT != threebf { fails = fails + 1024; }\n    if fails == 0 { return 42; }\n    return fails;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0179: static int->float + match f16/bf16 runtime parity."
+    },
+    {
+      "id": "soundness_wave17_e2e::wave17_0179_f16_bf16_and_f32_int_literals_consts_statics_and_matches::repro2_ir",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "static S_F32_FROM_INT: f32 = 3;\nstatic S_F16_FROM_INT: f16 = 3;\nstatic S_BF16_FROM_INT: bf16 = 3;\n\n^attrs.compilation.inline_never\nfn match_f16(x: f16) -> i32 {\n    return x match {\n        1.5 => 10,\n        0.0 => 20,\n        -1.5 => 25,\n        _ => 30,\n    };\n}\n\n^attrs.compilation.inline_never\nfn match_bf16(x: bf16) -> i32 {\n    return x match {\n        1.5 => 10,\n        0.0 => 20,\n        -1.5 => 25,\n        _ => 30,\n    };\n}\n\npub fn main() -> i32 {\n    var fails: i32 = 0;\n    let a: f16 = 1.5;\n    let z16: f16 = 0.0;\n    let n16: f16 = -1.5;\n    let o16: f16 = 2.5;\n    let b: bf16 = 1.5;\n    let zbf: bf16 = 0.0;\n    let nbf: bf16 = -1.5;\n    let obf: bf16 = 2.5;\n\n    if match_f16(a) != 10 { fails = fails + 1; }\n    if match_f16(z16) != 20 { fails = fails + 2; }\n    if match_f16(n16) != 25 { fails = fails + 4; }\n    if match_f16(o16) != 30 { fails = fails + 8; }\n\n    if match_bf16(b) != 10 { fails = fails + 16; }\n    if match_bf16(zbf) != 20 { fails = fails + 32; }\n    if match_bf16(nbf) != 25 { fails = fails + 64; }\n    if match_bf16(obf) != 30 { fails = fails + 128; }\n\n    let three32: f32 = 3.0;\n    let three16: f16 = 3.0;\n    let threebf: bf16 = 3.0;\n    if S_F32_FROM_INT != three32 { fails = fails + 256; }\n    if S_F16_FROM_INT != three16 { fails = fails + 512; }\n    if S_BF16_FROM_INT != threebf { fails = fails + 1024; }\n    if fails == 0 { return 42; }\n    return fails;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "float 3.000000e+00",
+          "half 0xH4200",
+          "bfloat 0xR4040",
+          "0xH3E00",
+          "0xR3FC0"
+        ],
+        "ir_absent": []
+      },
+      "notes": "issues/0179: static int->float and match f16/bf16 LLVM IR constants."
+    },
+    {
+      "id": "soundness_wave17_e2e::wave17_0179_f16_bf16_and_f32_int_literals_consts_statics_and_matches::repro3_rt",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "^attrs.compilation.inline_never\nfn div_bf16(a: bf16, b: bf16) -> bf16 { return a / b; }\n^attrs.compilation.inline_never\nfn add_bf16(a: bf16, b: bf16) -> bf16 { return a + b; }\n^attrs.compilation.inline_never\nfn mul_bf16(a: bf16, b: bf16) -> bf16 { return a * b; }\n^attrs.compilation.inline_never\nfn div_f16(a: f16, b: f16) -> f16 { return a / b; }\n^attrs.compilation.inline_never\nfn add_f16(a: f16, b: f16) -> f16 { return a + b; }\n^attrs.compilation.inline_never\nfn mul_f16(a: f16, b: f16) -> f16 { return a * b; }\n\ncomptime const BF16_A: bf16 = 1.5;\ncomptime const BF16_B: bf16 = 2.25;\ncomptime const CT_BF16_DIV: bf16 = BF16_A / BF16_B;\ncomptime const CT_BF16_ADD: bf16 = BF16_A + BF16_B;\ncomptime const CT_BF16_MUL: bf16 = BF16_A * BF16_B;\n\ncomptime const F16_A: f16 = 1.5;\ncomptime const F16_B: f16 = 2.25;\ncomptime const CT_F16_DIV: f16 = F16_A / F16_B;\ncomptime const CT_F16_ADD: f16 = F16_A + F16_B;\ncomptime const CT_F16_MUL: f16 = F16_A * F16_B;\n\npub fn main() -> i32 {\n    var fails: i32 = 0;\n    if div_bf16(BF16_A, BF16_B) != CT_BF16_DIV { fails = fails + 1; }\n    if add_bf16(BF16_A, BF16_B) != CT_BF16_ADD { fails = fails + 2; }\n    if mul_bf16(BF16_A, BF16_B) != CT_BF16_MUL { fails = fails + 4; }\n    if div_f16(F16_A, F16_B) != CT_F16_DIV { fails = fails + 8; }\n    if add_f16(F16_A, F16_B) != CT_F16_ADD { fails = fails + 16; }\n    if mul_f16(F16_A, F16_B) != CT_F16_MUL { fails = fails + 32; }\n    if fails == 0 { return 42; }\n    return fails;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0179: comptime vs runtime bf16 & f16 arithmetic parity."
+    },
+    {
+      "id": "soundness_wave17_e2e::wave17_0180_dyncall_enforces_verify_separated_and_controls::0180_dyn_arg_alias",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait SepOp {\n    ^attrs.compilation.inline_never\n    fn run(*self, p0: *i32, p1: *i32) -> i32\n        where\n            requires separated(self, p0),\n            requires separated(self, p1),\n            requires separated(p0, p1)\n    {\n        let before = p0.*;\n        p1.* = 42;\n        let after = p0.*;\n        return after - before;\n    }\n\n    ^attrs.compilation.inline_never\n    fn touch_self(*self, p0: *i32) -> i32\n        where requires separated(self, p0)\n    {\n        let before = p0.*;\n        self.write_val(42);\n        let after = p0.*;\n        return after - before;\n    }\n\n    fn bodyless_touch(*self, p0: *i32) -> i32\n        where requires separated(self, p0);\n\n    fn write_val(*self, v: i32);\n}\n\nstruct Adder {\n    v: i32,\n}\n\nimpl SepOp for Adder {\n    ^attrs.compilation.inline_never\n    fn bodyless_touch(*self, p0: *i32) -> i32 {\n        let before = p0.*;\n        self.v.* = 42;\n        let after = p0.*;\n        return after - before;\n    }\n\n    ^attrs.compilation.inline_never\n    fn write_val(*self, v: i32) {\n        self.v.* = v;\n    }\n}\n\npub fn main() -> i32 {\n    var x: i32 = 10;\n    var a = Adder { v: 1 };\n    let d: *dyn SepOp = a.ref.dyn(SepOp);\n    return d.run(x.ref, x.ref);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7307"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0180: DynCall enforces verify_separated (0180_dyn_arg_alias)."
+    },
+    {
+      "id": "soundness_wave17_e2e::wave17_0180_dyncall_enforces_verify_separated_and_controls::0180_dyn_self_alias",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait SepOp {\n    ^attrs.compilation.inline_never\n    fn run(*self, p0: *i32, p1: *i32) -> i32\n        where\n            requires separated(self, p0),\n            requires separated(self, p1),\n            requires separated(p0, p1)\n    {\n        let before = p0.*;\n        p1.* = 42;\n        let after = p0.*;\n        return after - before;\n    }\n\n    ^attrs.compilation.inline_never\n    fn touch_self(*self, p0: *i32) -> i32\n        where requires separated(self, p0)\n    {\n        let before = p0.*;\n        self.write_val(42);\n        let after = p0.*;\n        return after - before;\n    }\n\n    fn bodyless_touch(*self, p0: *i32) -> i32\n        where requires separated(self, p0);\n\n    fn write_val(*self, v: i32);\n}\n\nstruct Adder {\n    v: i32,\n}\n\nimpl SepOp for Adder {\n    ^attrs.compilation.inline_never\n    fn bodyless_touch(*self, p0: *i32) -> i32 {\n        let before = p0.*;\n        self.v.* = 42;\n        let after = p0.*;\n        return after - before;\n    }\n\n    ^attrs.compilation.inline_never\n    fn write_val(*self, v: i32) {\n        self.v.* = v;\n    }\n}\n\npub fn main() -> i32 {\n    var a = Adder { v: 10 };\n    let d: *dyn SepOp = a.ref.dyn(SepOp);\n    return d.touch_self(a.v.ref);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7307"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0180: DynCall enforces verify_separated (0180_dyn_self_alias)."
+    },
+    {
+      "id": "soundness_wave17_e2e::wave17_0180_dyncall_enforces_verify_separated_and_controls::0180_dyn_bodyless_self_alias",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait SepOp {\n    ^attrs.compilation.inline_never\n    fn run(*self, p0: *i32, p1: *i32) -> i32\n        where\n            requires separated(self, p0),\n            requires separated(self, p1),\n            requires separated(p0, p1)\n    {\n        let before = p0.*;\n        p1.* = 42;\n        let after = p0.*;\n        return after - before;\n    }\n\n    ^attrs.compilation.inline_never\n    fn touch_self(*self, p0: *i32) -> i32\n        where requires separated(self, p0)\n    {\n        let before = p0.*;\n        self.write_val(42);\n        let after = p0.*;\n        return after - before;\n    }\n\n    fn bodyless_touch(*self, p0: *i32) -> i32\n        where requires separated(self, p0);\n\n    fn write_val(*self, v: i32);\n}\n\nstruct Adder {\n    v: i32,\n}\n\nimpl SepOp for Adder {\n    ^attrs.compilation.inline_never\n    fn bodyless_touch(*self, p0: *i32) -> i32 {\n        let before = p0.*;\n        self.v.* = 42;\n        let after = p0.*;\n        return after - before;\n    }\n\n    ^attrs.compilation.inline_never\n    fn write_val(*self, v: i32) {\n        self.v.* = v;\n    }\n}\n\npub fn main() -> i32 {\n    var a = Adder { v: 10 };\n    let d: *dyn SepOp = a.ref.dyn(SepOp);\n    return d.bodyless_touch(a.v.ref);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7307"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0180: DynCall enforces verify_separated (0180_dyn_bodyless_self_alias)."
+    },
+    {
+      "id": "soundness_wave17_e2e::wave17_0180_dyncall_enforces_verify_separated_and_controls::0180_ctx_dyn_arg_alias",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait SepOp {\n    ^attrs.compilation.inline_never\n    fn run(*self, p0: *i32, p1: *i32) -> i32\n        where\n            requires separated(self, p0),\n            requires separated(self, p1),\n            requires separated(p0, p1)\n    {\n        let before = p0.*;\n        p1.* = 42;\n        let after = p0.*;\n        return after - before;\n    }\n\n    ^attrs.compilation.inline_never\n    fn touch_self(*self, p0: *i32) -> i32\n        where requires separated(self, p0)\n    {\n        let before = p0.*;\n        self.write_val(42);\n        let after = p0.*;\n        return after - before;\n    }\n\n    fn bodyless_touch(*self, p0: *i32) -> i32\n        where requires separated(self, p0);\n\n    fn write_val(*self, v: i32);\n}\n\nstruct Adder {\n    v: i32,\n}\n\nimpl SepOp for Adder {\n    ^attrs.compilation.inline_never\n    fn bodyless_touch(*self, p0: *i32) -> i32 {\n        let before = p0.*;\n        self.v.* = 42;\n        let after = p0.*;\n        return after - before;\n    }\n\n    ^attrs.compilation.inline_never\n    fn write_val(*self, v: i32) {\n        self.v.* = v;\n    }\n}\n\nfn call_ctx(d: %c *dyn SepOp, x: *i32) -> i32 where c: Type.vars.Closure {\n    return d.run(x, x);\n}\npub fn main() -> i32 {\n    var x: i32 = 10;\n    var a = Adder { v: 1 };\n    return call_ctx(a.ref.dyn(SepOp), x.ref);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7307"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0180: DynCall enforces verify_separated (0180_ctx_dyn_arg_alias)."
+    },
+    {
+      "id": "soundness_wave17_e2e::wave17_0180_dyncall_enforces_verify_separated_and_controls::0180_ctx_dyn_self_alias",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait SepOp {\n    ^attrs.compilation.inline_never\n    fn run(*self, p0: *i32, p1: *i32) -> i32\n        where\n            requires separated(self, p0),\n            requires separated(self, p1),\n            requires separated(p0, p1)\n    {\n        let before = p0.*;\n        p1.* = 42;\n        let after = p0.*;\n        return after - before;\n    }\n\n    ^attrs.compilation.inline_never\n    fn touch_self(*self, p0: *i32) -> i32\n        where requires separated(self, p0)\n    {\n        let before = p0.*;\n        self.write_val(42);\n        let after = p0.*;\n        return after - before;\n    }\n\n    fn bodyless_touch(*self, p0: *i32) -> i32\n        where requires separated(self, p0);\n\n    fn write_val(*self, v: i32);\n}\n\nstruct Adder {\n    v: i32,\n}\n\nimpl SepOp for Adder {\n    ^attrs.compilation.inline_never\n    fn bodyless_touch(*self, p0: *i32) -> i32 {\n        let before = p0.*;\n        self.v.* = 42;\n        let after = p0.*;\n        return after - before;\n    }\n\n    ^attrs.compilation.inline_never\n    fn write_val(*self, v: i32) {\n        self.v.* = v;\n    }\n}\n\nfn call_ctx_self(d: %c *dyn SepOp, p0: *i32) -> i32 where c: Type.vars.Closure {\n    return d.touch_self(p0);\n}\npub fn main() -> i32 {\n    var a = Adder { v: 10 };\n    return call_ctx_self(a.ref.dyn(SepOp), a.v.ref);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7307"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0180: DynCall enforces verify_separated (0180_ctx_dyn_self_alias)."
+    },
+    {
+      "id": "soundness_wave17_e2e::wave17_0180_dyncall_enforces_verify_separated_and_controls::positive_disjoint",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "trait SepOp {\n    ^attrs.compilation.inline_never\n    fn run(*self, p0: *i32, p1: *i32) -> i32\n        where\n            requires separated(self, p0),\n            requires separated(self, p1),\n            requires separated(p0, p1)\n    {\n        let before = p0.*;\n        p1.* = 42;\n        let after = p0.*;\n        return after - before;\n    }\n\n    ^attrs.compilation.inline_never\n    fn touch_self(*self, p0: *i32) -> i32\n        where requires separated(self, p0)\n    {\n        let before = p0.*;\n        self.write_val(42);\n        let after = p0.*;\n        return after - before;\n    }\n\n    fn bodyless_touch(*self, p0: *i32) -> i32\n        where requires separated(self, p0);\n\n    fn write_val(*self, v: i32);\n}\n\nstruct Adder {\n    v: i32,\n}\n\nimpl SepOp for Adder {\n    ^attrs.compilation.inline_never\n    fn bodyless_touch(*self, p0: *i32) -> i32 {\n        let before = p0.*;\n        self.v.* = 42;\n        let after = p0.*;\n        return after - before;\n    }\n\n    ^attrs.compilation.inline_never\n    fn write_val(*self, v: i32) {\n        self.v.* = v;\n    }\n}\n\nfn call_ctx_ok(d: %c *dyn SepOp) -> i32\nwhere\n    c: Type.vars.Closure\n{\n    var x2: i32 = 10;\n    var y2: i32 = 20;\n    let r = d.run(x2.ref, y2.ref);\n    if r == 0 and y2 == 42 { return 0; }\n    return 1;\n}\npub fn main() -> i32 {\n    var x: i32 = 10;\n    var y: i32 = 20;\n    var other: i32 = 5;\n    var a = Adder { v: 1 };\n    let d: *dyn SepOp = a.ref.dyn(SepOp);\n    let r1 = d.run(x.ref, y.ref);\n    let r2 = d.touch_self(other.ref);\n    let r3 = d.bodyless_touch(other.ref);\n    let r4 = call_ctx_ok(a.ref.dyn(SepOp));\n    if r1 == 0 and r2 == 0 and r3 == 0 and r4 == 0 and y == 42 and a.v == 42 {\n        return 42;\n    }\n    return 1;\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0180: disjoint DynCall controls pass at -O0 and -O2."
+    }
+  ]
+}

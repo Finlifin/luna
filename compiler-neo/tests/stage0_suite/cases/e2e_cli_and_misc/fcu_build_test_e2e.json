@@ -1,0 +1,1053 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_build_test_e2e.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "fcu_build_test_e2e::hello_std_native",
+      "mode": "build_run",
+      "files": {
+        "hello_std.fl": "\nuse std.prelude.*;\n\npub fn main() -> i32 {\n    var nums = Vec<i64>.new();\n    nums.ref.push(10i64)! { _ => builtin.control.runtime_abort() };\n    nums.ref.push(20i64)! { _ => builtin.control.runtime_abort() };\n    nums.ref.push(12i64)! { _ => builtin.control.runtime_abort() };\n\n    var sum: i64 = 0i64;\n    var i: usize = 0usize;\n    while i < nums.ref.len() {\n        let v = nums.ref.get(i) match { x? => x, null => 0i64 };\n        sum = sum + v;\n        i = i + 1usize;\n    }\n\n    var msg = String.from_str(\"hello flurry fcu\")! { _ => builtin.control.runtime_abort() };\n    println(\"msg={}, sum={}, len={}\", msg.ref.as_str(), sum, nums.ref.len())! { _ => builtin.control.runtime_abort() };\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "hello_std.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": "msg=hello flurry fcu, sum=42, len=3\n",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::soa_kit_tests_native",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "{sysroot}/../packages/soa_kit",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "10 passed; 0 failed"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Real packages/soa_kit (10/10 tests) via luna test."
+    },
+    {
+      "id": "fcu_build_test_e2e::json_kit_tests_native",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "test",
+        "{sysroot}/../packages/json_kit",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "30 passed; 0 failed"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Real packages/json_kit (30/30 tests); Stage-0 also verified warm CGU + .so cache reuse after test edit."
+    },
+    {
+      "id": "fcu_build_test_e2e::complex_flurry_native",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "run",
+        "{sysroot}/../tmp/json_bench/complex/flurry",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "COMPLEX|flurry_json_kit|"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Real tmp/json_bench/complex/flurry benchmark native execution."
+    },
+    {
+      "id": "fcu_build_test_e2e::wrapping_arithmetic_operators_comptime_and_runtime::positive",
+      "mode": "test_ok",
+      "files": {
+        "wrapping.fl": "use std.prelude.*;\n\nstruct Counter {\n    val: u8,\n}\n\nfn id_u8(x: u8) -> u8 { x }\nfn id_i8(x: i8) -> i8 { x }\nfn id_i64(x: i64) -> i64 { x }\nfn id_u128(x: u128) -> u128 { x }\nfn id_i128(x: i128) -> i128 { x }\n\nconst CT_U8_ADD: u8 = 250u8 +% 10u8;\nconst CT_U8_SUB: u8 = 0u8 -% 1u8;\nconst CT_U8_MUL: u8 = 200u8 *% 2u8;\nconst CT_U8_DIV: u8 = 250u8 /% 10u8;\nconst CT_I8_DIV_WRAP: i8 = -128i8 /% -1i8;\nconst CT_U128_MAX: u128 = 0u128 -% 1u128;\nconst CT_U128_ADD_WRAP: u128 = CT_U128_MAX +% 1u128;\nconst CT_I128_MIN: i128 = -170141183460469231731687303715884105727i128 -% 1i128;\nconst CT_I128_DIV_WRAP: i128 = CT_I128_MIN /% -1i128;\n\ncomptime fn ct_loop_wrapping() -> u8 {\n    var acc: u8 = 200u8;\n    var i: u32 = 0;\n    while i < 10 {\n        acc = acc +% 30u8;\n        i += 1;\n    }\n    acc = acc -% 250u8;\n    acc = acc *% 3u8;\n    acc = acc /% 2u8;\n    acc\n}\n\ncomptime fn ct_signed_compound() -> i8 {\n    var x: i8 = -128i8;\n    x = x /% -1i8;\n    x = x -% 1i8;\n    x = x +% 2i8;\n    x = x *% 2i8;\n    x\n}\n\nconst CT_LOOP_RES: u8 = ct_loop_wrapping();\nconst CT_SIGNED_COMP: i8 = ct_signed_compound();\n\ntest wrapping_comptime_and_runtime {\n    assert(CT_U8_ADD == 4u8);\n    assert(CT_U8_SUB == 255u8);\n    assert(CT_U8_MUL == 144u8);\n    assert(CT_U8_DIV == 25u8);\n    assert(CT_I8_DIV_WRAP == -128i8);\n    assert(CT_U128_ADD_WRAP == 0u128);\n    assert(CT_I128_DIV_WRAP == CT_I128_MIN);\n    assert(CT_LOOP_RES == 119u8);\n    assert(CT_SIGNED_COMP == 2i8);\n\n    assert(id_u8(250u8) +% id_u8(10u8) == 4u8);\n    assert(id_u8(0u8) -% id_u8(1u8) == 255u8);\n    assert(id_u8(200u8) *% id_u8(2u8) == 144u8);\n    assert(id_u8(250u8) /% id_u8(10u8) == 25u8);\n    assert(id_u8(250u8) +% id_u8(10u8) *% id_u8(2u8) == 14u8);\n\n    assert(id_i8(127i8) +% id_i8(1i8) == -128i8);\n    assert(id_i8(-128i8) -% id_i8(1i8) == 127i8);\n    assert(id_i8(100i8) *% id_i8(2i8) == -56i8);\n    assert(id_i8(-128i8) /% id_i8(-1i8) == -128i8);\n\n    let i64_min = id_i64(-9223372036854775807i64) -% 1i64;\n    assert(i64_min /% id_i64(-1i64) == i64_min);\n    let u128_max = id_u128(0u128) -% 1u128;\n    assert(u128_max +% 1u128 == 0u128);\n    let i128_min = id_i128(-170141183460469231731687303715884105727i128) -% 1i128;\n    assert(i128_min /% id_i128(-1i128) == i128_min);\n\n    var a: u8 = 250u8;\n    a = a +% 10u8;\n    assert(a == 4u8);\n    a = a -% 10u8;\n    assert(a == 250u8);\n    a = a *% 2u8;\n    assert(a == 244u8);\n    a = a /% 4u8;\n    assert(a == 61u8);\n\n    var c = Counter { val: 250u8 };\n    c.val = c.val +% 10u8;\n    assert(c.val == 4u8);\n    let p = c.val.ref;\n    p.* = p.* -% 5u8;\n    assert(c.val == 255u8);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "wrapping.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::wrapping_arithmetic_operators_comptime_and_runtime::bad_float",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\nfn f(a: f64, b: f64) -> f64 { a +% b }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::wrapping_arithmetic_operators_comptime_and_runtime::bad_ctint",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "use std.prelude.*;\nconst X = 250 +% 10;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::pub_mod_exports_file_and_dir_modules_native::consumer_ok",
+      "mode": "build_run",
+      "files": {
+        "mylib/package.fl": "pub const PACKAGE = {\n    namespace: \"test.local\",\n    name: \"mylib\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    implicit_prelude: false,\n    dependencies: {},\n}\n",
+        "mylib/src/lib.fl": "pub mod alpha;\npub mod nested;\n",
+        "mylib/src/alpha.fl": "pub fn from_alpha() -> i32 { 30i32 }\n",
+        "mylib/src/nested/mod.fl": "pub mod leaf;\n",
+        "mylib/src/nested/leaf.fl": "pub fn from_leaf() -> i32 { 12i32 }\n",
+        "mylib/src/secret.fl": "pub fn hidden() -> i32 { 99i32 }\n",
+        "app_ok/package.fl": "pub const PACKAGE = {\n    namespace: \"test.local\",\n    name: \"app_ok\",\n    version: \"0.1.0\",\n    entry: \"src/main.fl\",\n    implicit_prelude: false,\n    dependencies: {\n        std: {\n            namespace: \"lang.flurry\",\n        },\n        mylib: {\n            namespace: \"test.local\",\n            version: \"^0.1.0\",\n            path: \"../mylib\",\n        },\n    },\n}\n",
+        "app_ok/src/main.fl": "use std.prelude.*;\nuse mylib.alpha.from_alpha;\nuse mylib.nested.leaf.from_leaf;\n\npub fn main() -> i32 {\n    println(\"sum={}\", from_alpha() + from_leaf())! { _ => {} };\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "app_ok",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": "sum=42\n",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::pub_mod_exports_file_and_dir_modules_native::undeclared_secret_rejected",
+      "mode": "check_reject",
+      "files": {
+        "mylib/package.fl": "pub const PACKAGE = {\n    namespace: \"test.local\",\n    name: \"mylib\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    implicit_prelude: false,\n    dependencies: {},\n}\n",
+        "mylib/src/lib.fl": "pub mod alpha;\npub mod nested;\n",
+        "mylib/src/alpha.fl": "pub fn from_alpha() -> i32 { 30i32 }\n",
+        "mylib/src/nested/mod.fl": "pub mod leaf;\n",
+        "mylib/src/nested/leaf.fl": "pub fn from_leaf() -> i32 { 12i32 }\n",
+        "mylib/src/secret.fl": "pub fn hidden() -> i32 { 99i32 }\n",
+        "app_bad/package.fl": "pub const PACKAGE = {\n    namespace: \"test.local\",\n    name: \"app_bad\",\n    version: \"0.1.0\",\n    entry: \"src/main.fl\",\n    implicit_prelude: false,\n    dependencies: {\n        mylib: {\n            namespace: \"test.local\",\n            version: \"^0.1.0\",\n            path: \"../mylib\",\n        },\n    },\n}\n",
+        "app_bad/src/main.fl": "use mylib.secret.hidden;\npub fn main() -> i32 { hidden() }\n"
+      },
+      "c_sources": {},
+      "entry": "app_bad",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::fixed_width_integers_preserve_bits_and_check_bounds::positive",
+      "mode": "test_ok",
+      "files": {
+        "width.fl": "use std.prelude.*;\n\n^attrs.packed.bit\nstruct RangeBits {\n    start: u34,\n    len: u30,\n}\n\nfn start(r: RangeBits) -> u64 = r.start.as(u64);\nfn length(r: RangeBits) -> u64 = r.len.as(u64);\nfn widen(x: i7) -> i64 = x.as(i64);\nfn wide(x: u83) -> u128 = x.as(u128);\nfn twice(x: u34) -> u34 = x + x;\npure comptime fn wrapped(x: u7) -> u7 = x +% 1u7;\nconst ZERO: u7 = wrapped(127u7);\n\ntest widths {\n    assert(Type.size_of(RangeBits) == 8usize);\n    let s = 17_179_869_183u64;\n    let l = 1_073_741_823u64;\n    assert(start(RangeBits { start: s.as(u34), len: 7u30 }) == s);\n    assert(length(RangeBits { start: 19u34, len: l.as(u30) }) == l);\n    let packed = RangeBits { start: 9u34, len: 1u30 }\n    assert(packed'bitvec.as(u64) == 17_179_869_193u64);\n    assert(widen(-64i7) == -64i64);\n    assert(wide(18446744073709551617u83) == 18446744073709551617u128);\n    assert(twice(4u34) == 8u34);\n    assert(ZERO == 0u7);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "width.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::fixed_width_integers_preserve_bits_and_check_bounds::bad_bounds",
+      "mode": "check_reject",
+      "files": {
+        "bad_width.fl": "use std.prelude.*;\nfn too_large() -> u30 = 1073741824u30;\nfn too_small() -> i7 = -65i7;\nfn distinct() -> u30 = 2u34;\n"
+      },
+      "c_sources": {},
+      "entry": "bad_width.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "1073741824",
+          "-65",
+          "expected `u30`, found `u34`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::generic_option_case_field_and_parameterized_trait_impl_mangling",
+      "mode": "test_ok",
+      "files": {
+        "main.fl": "use builtin.mem.NonNull;\nuse std.prelude.*;\n\nstruct Holder where T {\n    ptr: ?NonNull<T>,\n}\n\nimpl Holder<T> where T {\n    fn empty() -> Self = Holder<T> { ptr: null };\n\n    fn from_ptr(p: *T) -> Self = Holder<T> {\n        ptr: unsafe { NonNull<T>.new_unchecked(p) },\n    };\n\n    fn is_some(*self) -> bool = self.ptr match {\n        _? => true,\n        null => false,\n    };\n\n    fn read_or(*self, fallback: T) -> T where requires T :- Copy = self.ptr match {\n        nn? => unsafe { nn.as_ptr().* },\n        null => fallback,\n    };\n}\n\ntrait Tagged where MODE: Symbol {\n    fn tag_value(self) -> u64;\n}\n\nstruct Target {\n    base: u64,\n}\n\nimpl Tagged<.alpha> for Target {\n    fn tag_value(self) -> u64 = self.base + 10u64;\n}\n\nimpl Tagged<.beta> for Target {\n    fn tag_value(self) -> u64 = self.base + 20u64;\n}\n\ntest generic_nonnull_niche_and_param_trait_impls {\n    assert(Type.size_of(Holder<u64>) == 8usize);\n    assert(Type.size_of(Holder<u8>) == 8usize);\n\n    var x: u64 = 42u64;\n    var empty_h = Holder<u64>.empty();\n    assert(not empty_h.ref.is_some());\n    assert(empty_h.ref.read_or(7u64) == 7u64);\n\n    var full_h = Holder<u64>.from_ptr(x.ref);\n    assert(full_h.ref.is_some());\n    assert(full_h.ref.read_or(7u64) == 42u64);\n\n    let a = (Target { base: 5u64 }).as(Tagged<.alpha>).tag_value();\n    let b = (Target { base: 5u64 }).as(Tagged<.beta>).tag_value();\n    assert(a == 15u64);\n    assert(b == 25u64);\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::cached_field_reader_tracks_pointee_layout_across_modules::prefix_i32",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse reader;\nuse model.Record;\npub fn main() -> i32 {\n    let r = Record { prefix: 0, answer: 42, tail: 19 }\n    reader.get(r.ref)\n}\n",
+        "reader.fl": "\nuse model.Record;\npub fn get(r: *Record) -> i32 { r.answer.* }\n",
+        "model.fl": "pub struct Record { prefix: i32, answer: i32, tail: i32, }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Pointee layout tracking across modules with prefix=i32."
+    },
+    {
+      "id": "fcu_build_test_e2e::cached_field_reader_tracks_pointee_layout_across_modules::prefix_i64",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse reader;\nuse model.Record;\npub fn main() -> i32 {\n    let r = Record { prefix: 0, answer: 42, tail: 19 }\n    reader.get(r.ref)\n}\n",
+        "reader.fl": "\nuse model.Record;\npub fn get(r: *Record) -> i32 { r.answer.* }\n",
+        "model.fl": "pub struct Record { prefix: i64, answer: i32, tail: i32, }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Pointee layout tracking across modules with prefix=i64."
+    },
+    {
+      "id": "fcu_build_test_e2e::native_char_conversion_checks_scalar_boundaries",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nfn valid(code: u32) -> bool {\n    let ch? = char.from_u32(code) else { return false; }\n    ch.as_u32() == code\n}\npub fn main() -> i32 {\n    if not valid(0) or not valid(55295) or valid(55296) or valid(57343) { return 1; }\n    if not valid(57344) or not valid(1114111) or valid(1114112) { return 2; }\n    if valid(4294967295u32) { return 3; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::native_equality_injects_the_complete_optional_operand",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nfn same(x: ?i32, y: i32) -> bool = x == y;\nfn different(x: ?usize, y: usize) -> bool = x != y;\nfn nested(x: ??i32, y: ?i32) -> bool = x == y;\npub fn main() -> i32 {\n    if not same(42, 42) or same(null, 0) or same(1, 2) { return 1; }\n    if different(2, 2) or not different(null, 0) { return 2; }\n    let missing: ?i32 = null;\n    if nested(null, missing) or not nested(missing, missing) { return 3; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::cached_global_address_preserves_its_referent::const_42",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nconst N: i32 = 42;\nconst P: *i32 = N.ref;\nfn read() -> *i32 = P;\npub fn main() -> i32 = read().*;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::cached_global_address_preserves_its_referent::const_17",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nconst N: i32 = 17;\nconst P: *i32 = N.ref;\nfn read() -> *i32 = P;\npub fn main() -> i32 = read().*;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 17,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::cached_global_address_preserves_its_referent::static_42",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstatic N: i32 = 42;\nconst P: *i32 = N.ref;\nfn read() -> *i32 = P;\npub fn main() -> i32 = read().*;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::cached_global_address_preserves_its_referent::static_17",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstatic N: i32 = 17;\nconst P: *i32 = N.ref;\nfn read() -> *i32 = P;\npub fn main() -> i32 = read().*;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 17,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::global_address_checks_type_and_resolves_associated_storage::type_mismatch",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nconst N: i32 = 42;\nconst P: *u32 = N.ref;\npub fn main() -> i32 = P.*.as(i32);\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::global_address_checks_type_and_resolves_associated_storage::associated_storage",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Values {\n    const N: i32 = 42;\n    pub const ptr: *i32 = N.ref;\n}\npub fn main() -> i32 = Values.ptr.*;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::global_address_quote_uses_the_declared_storage",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nconst N: i32 = 21;\nconst P: *i32 = N.ref;\nfn get() -> i32 where quote p: lift *i32 = p.*;\nfn relay() -> i32 where quote q: lift *i32 = get<q>();\npub fn main() -> i32 = get<P>() + relay<P>();\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::global_address_default_resolves_through_a_type_alias",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Owner {\n    const STORAGE: Owner = Owner { amount: 40 }\n    pub const default: *Owner = STORAGE.ref;\n    amount: i32,\n}\ntypealias Provider = Owner;\nstruct Ticket where quote .p: lift *Owner = Provider.default { n: i32 }\nimpl Ticket<p> where quote p: lift *Owner {\n    fn get(self) -> i32 = p.amount.* + self.n;\n}\nfn main() -> i32 {\n    let x = Ticket { n: 2 }\n    x.get()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::global_address_checks_constant_writes_through_aliases::direct",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "const N: i32 = 42; const P: *i32 = N.ref;  pub fn main() -> i32 { P.* = 17; P.* }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "cannot mutate read-only constant storage"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::global_address_checks_constant_writes_through_aliases::unsafe_direct",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "const N: i32 = 42; const P: *i32 = N.ref;  pub fn main() -> i32 { unsafe { P.* = 17; } P.* }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "cannot mutate read-only constant storage"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::global_address_checks_constant_writes_through_aliases::fn_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "const N: i32 = 42; const P: *i32 = N.ref; fn set(p: *i32) { p.* = 17; } pub fn main() -> i32 { let f = set; f(P); P.* }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "cannot mutate read-only constant storage"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::global_address_checks_constant_writes_through_aliases::local_alias",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "const N: i32 = 42; const P: *i32 = N.ref;  pub fn main() -> i32 { let p = P; p.* = 17; P.* }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "cannot mutate read-only constant storage"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::global_address_checks_constant_writes_through_aliases::direct_call",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "const N: i32 = 42; const P: *i32 = N.ref; fn set(p: *i32) { p.* = 17; } pub fn main() -> i32 { set(P); P.* }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "cannot mutate read-only constant storage"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::global_address_checks_constant_writes_through_aliases::ret_ptr",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "const N: i32 = 42; const P: *i32 = N.ref; fn ptr() -> *i32 = P; pub fn main() -> i32 { ptr().* = 17; P.* }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "cannot mutate read-only constant storage"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::global_address_checks_constant_writes_through_aliases::quote_param",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "const N: i32 = 42; const P: *i32 = N.ref; fn set() where quote p: lift *i32 { p.* = 17; } pub fn main() -> i32 { set<P>(); P.* }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "cannot mutate read-only constant storage"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::global_address_checks_constant_writes_through_aliases::quote_relay",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "const N: i32 = 42; const P: *i32 = N.ref; fn set() where quote p: lift *i32 { p.* = 17; }\nfn relay() where quote a: lift *i32, quote b: lift *i32 { set<b>(); } pub fn main() -> i32 { let x = 0; relay<x.ref, P>(); P.* }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "cannot mutate read-only constant storage"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::global_address_checks_constant_writes_through_aliases::static_var_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "static var N: i32 = 42; const P: *i32 = N.ref; pub fn main() -> i32 { P.* = 17; P.* }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 17,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::static_initializer_checks_type_and_propagates_vm_errors::type_err",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "static X: i32 = true; fn main() -> i32 { X }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::static_initializer_checks_type_and_propagates_vm_errors::vm_err",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "static A: i32 = 1; static X: i32 = A; fn main() -> i32 { X }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2503"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_build_test_e2e::static_initializer_checks_type_and_propagates_vm_errors::valid",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "static X: i32 = 42; fn main() -> i32 { X }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}

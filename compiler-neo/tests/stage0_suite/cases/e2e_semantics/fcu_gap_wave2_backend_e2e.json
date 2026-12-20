@@ -1,0 +1,167 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_gap_wave2_backend_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_gap_wave2_backend_e2e::user_defined_struct_tuple_array_simd_list_slice_execute_natively",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Tuple {\n    a: i64,\n    b: i64,\n}\n\nstruct Array {\n    x: i32,\n    y: i32,\n    z: i32,\n}\n\nstruct Simd {\n    lo: u32,\n    hi: u32,\n}\n\nstruct List {\n    head: i32,\n    len: i32,\n}\n\nstruct Slice {\n    tag: i32,\n    count: i32,\n}\n\nfn sum_tuple(t: Tuple) -> i64 = t.a + t.b;\n\nfn sum_array(a: Array) -> i32 = a.x + a.y + a.z;\n\nfn sum_simd(s: Simd) -> u32 = s.lo + s.hi;\n\nfn sum_list(l: List) -> i32 = l.head * l.len;\n\nfn sum_slice(s: Slice) -> i32 = s.tag + s.count;\n\npub fn main() -> i32 {\n    let t = Tuple { a: 10i64, b: 15i64 };\n    let a = Array { x: 1i32, y: 2i32, z: 3i32 };\n    let s = Simd { lo: 4u32, hi: 5u32 };\n    let l = List { head: 3i32, len: 4i32 };\n    let sl = Slice { tag: 7i32, count: 8i32 };\n\n    let total = sum_tuple(t).as(i32)\n        + sum_array(a)\n        + sum_simd(s).as(i32)\n        + sum_list(l)\n        + sum_slice(sl);\n    -- 25 + 6 + 9 + 12 + 15 = 67\n    if total == 67i32 { 0i32 } else { total }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_backend_e2e::bare_and_contextual_dyn_trait_execute_natively",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Storage {\n    value: i32,\n}\n\nstruct Scale {\n    factor: i32,\n}\n\ntrait Reading {\n    fn read(*self) -> i32;\n    fn read_plus(*self, delta: i32) -> i32;\n}\n\nstruct Gauge {\n    value: i32,\n}\n\nimpl Reading for Gauge {\n    fn read(*self) -> i32 = self.value.*;\n    fn read_plus(*self, delta: i32) -> i32 = self.value.* + delta;\n}\n\nstruct Handle\nwhere quote store: lift *Storage\n{\n    bias: i32,\n}\n\nimpl Reading for Handle<store>\nwhere quote store: lift *Storage\n{\n    fn read(*self) -> i32 = store.value.* + self.bias.*;\n    fn read_plus(*self, delta: i32) -> i32 = store.value.* + self.bias.* + delta;\n}\n\nstruct ScaledHandle\nwhere quote store: lift *Storage, quote sc: lift *Scale\n{\n    bias: i32,\n}\n\nimpl Reading for ScaledHandle<store, sc>\nwhere quote store: lift *Storage, quote sc: lift *Scale\n{\n    fn read(*self) -> i32 = store.value.* * sc.factor.* + self.bias.*;\n    fn read_plus(*self, delta: i32) -> i32 = store.value.* * sc.factor.* + self.bias.* + delta;\n}\n\nfn read_bare(r: *dyn Reading) -> i32 = r.read();\n\nfn read_bare_plus(r: *dyn Reading, d: i32) -> i32 = r.read_plus(d);\n\nfn relay_reading(r: %c *dyn Reading) -> %c *dyn Reading\nwhere c: Type.vars.Closure\n{\n    r\n}\n\nfn read_contextual(r: %c *dyn Reading) -> i32\nwhere c: Type.vars.Closure\n{\n    r.read()\n}\n\nfn read_contextual_plus(r: %c *dyn Reading, d: i32) -> i32\nwhere c: Type.vars.Closure\n{\n    r.read_plus(d)\n}\n\npub fn main() -> i32 {\n    -- 1. Bare dyn Trait + empty contextual %c dyn Trait\n    let g = Gauge { value: 10i32 };\n    let a = read_bare(g.ref.dyn(Reading));\n    let b = read_bare_plus(g.ref.dyn(Reading), 5i32);\n    let c = read_contextual(relay_reading(g.ref.dyn(Reading)));\n\n    -- 2. Single runtime-dependent capture in %c dyn Trait\n    let st = Storage { value: 30i32 };\n    let h = Handle<st.ref> { bias: 12i32 };\n    let d = read_contextual(relay_reading(h.ref.dyn(Reading)));\n    let e = read_contextual_plus(relay_reading(h.ref.dyn(Reading)), 8i32);\n\n    -- 3. Multi-capture runtime-dependent %c dyn Trait\n    let sc = Scale { factor: 3i32 };\n    let sh = ScaledHandle<st.ref, sc.ref> { bias: 7i32 };\n    let f = read_contextual(relay_reading(sh.ref.dyn(Reading)));\n    let k = read_contextual_plus(relay_reading(sh.ref.dyn(Reading)), 3i32);\n\n    -- a=10, b=15, c=10, d=42, e=50, f=97, k=100\n    if a == 10i32\n        and b == 15i32\n        and c == 10i32\n        and d == 42i32\n        and e == 50i32\n        and f == 97i32\n        and k == 100i32\n    {\n        0i32\n    } else {\n        1i32\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_backend_e2e::deterministic_llvm_ir_codegen_across_runs",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "\nenum Mode {\n    alpha { x: i32 },\n    beta { y: i32 },\n    gamma,\n}\n\nderive Clone, Copy for Mode;\n\ntrait Eval {\n    fn eval(*self, k: i32) -> i32;\n}\n\nstruct Bias {\n    n: i32,\n}\n\nstruct Runner\nwhere quote b: lift *Bias\n{\n    m: Mode,\n}\n\nimpl Eval for Runner<b>\nwhere quote b: lift *Bias\n{\n    fn eval(*self, k: i32) -> i32 {\n        let base = self.m.* match {\n            .alpha { x } => x + k,\n            .beta { y } => y * 2i32 + k,\n            .gamma => k,\n        };\n        base + b.n.*\n    }\n}\n\nfn call_eval(e: %c *dyn Eval, k: i32) -> i32\nwhere c: Type.vars.Closure\n{\n    e.eval(k)\n}\n\npub fn main() -> i32 {\n    let b = Bias { n: 5i32 };\n    let r = Runner<b.ref> { m: Mode.beta { y: 10i32 } };\n    let v = call_eval(r.ref.dyn(Eval), 7i32);\n    if v == 32i32 { 0i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [
+          "define "
+        ],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "main",
+            "body_contains": [
+              "ret i32"
+            ]
+          }
+        ]
+      },
+      "notes": "Emits valid LLVM IR for generic/trait/enum workload (cross-run byte equality is a multi-run driver property)."
+    },
+    {
+      "id": "fcu_gap_wave2_backend_e2e::indexed_constant_arrays_preserve_elements_and_enum_tags",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.prelude.*;\nenum Mode { first, second, third }\nderive Clone, Copy, Eq for Mode;\nconst MODES: Array<Mode, 3> = [Mode.third, Mode.second, Mode.first];\nconst VALUES: Array<u32, 3> = [1u32, 4u32, 7u32];\npub fn main() -> i32 {\n    for i in 0usize..3usize {\n        return 1i32 while VALUES[i].* != 1u32 + i.as(u32) * 3u32;\n        let mode = MODES[i].*;\n        let code = mode match { .first => 2usize, .second => 1usize, .third => 0usize, }\n        return 2i32 while i != code;\n    }\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_gap_wave2_backend_e2e::win64_continuation_runtime_ir_verifies_in_llvm",
+      "mode": "emit_ir",
+      "files": {
+        "main.fl": "effect yield_w(v: i32, catch k: builtin.Continuation) -> i32;\nfn step(x: i32) -> #[yield_w] i32 { yield_w(x)# }\npub fn main() -> i32 {\n    step(42i32)# {\n        yield_w(v, _k) => { resume v; 0i32 },\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [
+        "--build-target",
+        "x86_64",
+        "windows",
+        "64"
+      ],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": [
+          "declare ptr @mmap",
+          "declare i32 @mprotect"
+        ]
+      },
+      "notes": "Win64 continuation runtime IR must use VirtualAlloc/VirtualProtect/VirtualFree and XMM6..15 saves without POSIX mmap/mprotect."
+    }
+  ]
+}

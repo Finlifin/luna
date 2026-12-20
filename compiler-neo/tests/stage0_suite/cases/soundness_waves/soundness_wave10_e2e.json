@@ -1,0 +1,486 @@
+{
+  "source_rs": "compiler/luna/tests/soundness_wave10_e2e.rs",
+  "group": "soundness_waves",
+  "cases": [
+    {
+      "id": "soundness_wave10_e2e::wave10_runtime_soundness_o0_and_o2::0156_dyn_trap",
+      "mode": "build_trap",
+      "files": {
+        "main.fl": "trait PosOp {\n    verified fn op(*self, x: i32) -> i32 where requires x > 0;\n}\n\nstruct Impl {}\nimpl PosOp for Impl {\n    verified fn op(*self, x: i32) -> i32 where requires x > 0 { x }\n}\n\n^attrs.compilation.inline_never\nfn call_dyn(d: *dyn PosOp, x: i32) -> i32 {\n    d.op(x)\n}\n\npub fn main() -> i32 {\n    var imp = Impl {};\n    let d: *dyn PosOp = imp.ref.dyn(PosOp);\n    let r = call_dyn(d, -5);\n    if r == -5 { 99 } else { 1 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": true,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "issues/0156: safe caller violating dyn Trait requires must trap via SIGILL."
+    },
+    {
+      "id": "soundness_wave10_e2e::wave10_runtime_soundness_o0_and_o2::0156_0158_pos",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};\n\nstatic SIDE_EFFECTS: AtomicU64 = static_atomic_u64(0u64);\n\ntrait DivOp {\n    verified fn div_pos(*self, d: i32) -> i32 where requires d > 0;\n}\n\nstruct ExactImpl {}\nimpl DivOp for ExactImpl {\n    verified fn div_pos(*self, d: i32) -> i32 where requires d > 0 {\n        100 / d\n    }\n}\n\nstruct WeakImpl {}\nimpl DivOp for WeakImpl {\n    verified fn div_pos(*self, d: i32) -> i32 {\n        if d > 0 { 100 / d } else { 0 }\n    }\n}\n\n^attrs.compilation.inline_never\nfn make_arg(v: i32) -> i32 {\n    let _ = SIDE_EFFECTS.fetch_add(1u64, AtomicOrdering.seq_cst);\n    v\n}\n\n^attrs.compilation.inline_never\nverified fn call_verified_dyn(d: *dyn DivOp) -> i32 {\n    d.div_pos(4)\n}\n\n^attrs.compilation.inline_never\nfn call_safe_dyn(d: *dyn DivOp, x: i32) -> i32 {\n    d.div_pos(make_arg(x))\n}\n\n^attrs.compilation.inline_never\nverified fn call_gen(op: *T, d: i32) -> i32 where T :- DivOp, requires d > 0 {\n    op.as(DivOp).div_pos(d)\n}\n\npub fn main() -> i32 {\n    var e = ExactImpl {};\n    var w = WeakImpl {};\n    let d1: *dyn DivOp = e.ref.dyn(DivOp);\n    let d2: *dyn DivOp = w.ref.dyn(DivOp);\n    if call_verified_dyn(d1) != 25 { return 1; }\n    if call_verified_dyn(d2) != 25 { return 2; }\n    if call_safe_dyn(e.ref.dyn(DivOp), 5) != 20 { return 3; }\n    if SIDE_EFFECTS.load(AtomicOrdering.seq_cst) != 1u64 { return 4; }\n    if call_gen<ExactImpl>(e.ref, 10) != 10 { return 5; }\n    if call_gen<WeakImpl>(w.ref, 10) != 10 { return 6; }\n    42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 10 runtime soundness (0156_0158_pos)."
+    },
+    {
+      "id": "soundness_wave10_e2e::wave10_runtime_soundness_o0_and_o2::0157",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.prelude.*;\nuse std.collections.{BinaryHeap, Vec};\nuse std.mem.{Allocator, AllocErr, Box, DefaultAllocator, Layout, RawBlock};\nuse std.sync.{Mutex, MutexGuard};\nuse std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};\n\nstatic DROPS: AtomicU64 = static_atomic_u64(0u64);\n\nstruct Item {\n    val: i32,\n}\nimpl Drop for Item {\n    fn drop(*self) {\n        let _ = DROPS.fetch_add(1u64, AtomicOrdering.seq_cst);\n    }\n}\nimpl Eq for Item {\n    fn eq(*self, other: *Self) -> bool { self.val.* == other.val.* }\n}\nimpl Ord for Item {\n    fn cmp(*self, other: *Self) -> Order {\n        if self.val.* < other.val.* {\n            Order.less\n        } else if self.val.* > other.val.* {\n            Order.greater\n        } else {\n            Order.equal\n        }\n    }\n}\n\nstruct TagAlloc {\n    deallocs: i32,\n}\nunsafe impl Allocator for TagAlloc {\n    fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.allocate(layout)\n    }\n    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.allocate_zeroed(layout)\n    }\n    unsafe fn deallocate(*self, block: RawBlock) {\n        self.deallocs.* = self.deallocs.* + 1;\n        DefaultAllocator.default.deallocate(block);\n    }\n    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {\n        DefaultAllocator.default.reallocate(block, new_layout)\n    }\n}\n\nstruct HoldOpt where T { inner: ?T }\nstruct TupWrap where T { inner: Tuple<T, i32> }\nenum EnumWrap where T {\n    empty,\n    some(?T),\n}\nstruct ArrWrap where T { inner: Array<T, 2usize> }\nstruct Mid where U { inner: U }\nstruct Outer where T { m: Mid<?T> }\n\nstruct GenHolder\nwhere\n    T,\n    .A: Type = DefaultAllocator,\n    requires A :- Allocator,\n    quote .allocator: lift *A = DefaultAllocator.default,\n{\n    data: Vec<T, .A = A, .allocator = allocator>,\n}\n\nstruct BoxWrap\nwhere\n    T,\n    .A: Type = DefaultAllocator,\n    requires A :- Allocator,\n    quote .allocator: lift *A = DefaultAllocator.default,\n{\n    b: Box<T, .A = A, .allocator = allocator>,\n}\n\nfn lock_and_drop_guard(m: *Mutex<i32>) {\n    let h = HoldOpt<MutexGuard<i32>> { inner: m.lock() };\n    let _ = h;\n}\n\nfn run_binary_heap() {\n    var h = BinaryHeap<Item>.new();\n    h.push(Item { val: 3 });\n    h.push(Item { val: 1 });\n    h.push(Item { val: 4 });\n    h.push(Item { val: 2 });\n    let _ = h.pop();\n    let _ = h.pop();\n}\n\nfn run_wrappers() {\n    let a = HoldOpt<Item> { inner: Item { val: 10 } };\n    let b = TupWrap<Item> { inner: (Item { val: 20 }, 1) };\n    let c = EnumWrap<Item>.some(Item { val: 30 });\n    let d = ArrWrap<Item> { inner: [Item { val: 40 }, Item { val: 41 }] };\n    let e = Outer<Item> { m: Mid<?Item> { inner: Item { val: 50 } } };\n    let r = { item: Item { val: 60 }, tag: 2 };\n    let _ = a;\n    let _ = b;\n    let _ = c;\n    let _ = d;\n    let _ = e;\n    let _ = r;\n}\n\nfn run_alloc_wrappers(alloc: *TagAlloc) -> bool {\n    var v = Vec<Item, .A = TagAlloc, .allocator = alloc>.new();\n    v.push(Item { val: 1 }) match { _! => {}, error _ => return false };\n    v.push(Item { val: 2 }) match { _! => {}, error _ => return false };\n    let gh = GenHolder<Item, .A = TagAlloc, .allocator = alloc> { data: v };\n    let bx! = Box<Item, .A = TagAlloc, .allocator = alloc>.new(Item { val: 3 }) else {\n        return false;\n    };\n    let bw = BoxWrap<Item, .A = TagAlloc, .allocator = alloc> { b: bx };\n    let _ = gh;\n    let _ = bw;\n    true\n}\n\npub fn main() -> i32 {\n    var m = Mutex<i32>.new(77);\n    lock_and_drop_guard(m.ref);\n    let got = m.try_lock() match {\n        g! => g.as_ptr().*,\n        error _ => return 1,\n    };\n    if got != 77 { return 2; }\n\n    run_binary_heap();\n    if DROPS.load(AtomicOrdering.seq_cst) != 4u64 { return 3; }\n\n    run_wrappers();\n    if DROPS.load(AtomicOrdering.seq_cst) != 11u64 { return 4; }\n\n    var ta = TagAlloc { deallocs: 0 };\n    if not run_alloc_wrappers(ta.ref) { return 5; }\n    if DROPS.load(AtomicOrdering.seq_cst) != 14u64 { return 6; }\n    if ta.deallocs < 2 { return 7; }\n\n    42\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 10 runtime soundness (0157)."
+    },
+    {
+      "id": "soundness_wave10_e2e::wave10_runtime_soundness_o0_and_o2::0155_pos",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "use std.sync.atomics.{AtomicU64, AtomicOrdering, static_atomic_u64};\n\nstatic OBSERVED: AtomicU64 = static_atomic_u64(0u64);\neffect ping(catch k: builtin.Continuation) -> i32;\n\n^attrs.compilation.inline_never\nfn make_self_contained_k() -> ?builtin.Continuation {\n    do {\n        let r = ping()#;\n        OBSERVED.store((r +% 10).as(u64), AtomicOrdering.seq_cst);\n        null\n    }# {\n        ping(k) => k,\n    }\n}\n\npub fn main() -> i32 {\n    let k? = make_self_contained_k() else { return 1; };\n    var arg: i32 = 32;\n    var out: i32 = 0;\n    let _ = unsafe {\n        k.resume_raw(builtin.mem.ptr_addr(arg.ref), builtin.mem.ptr_addr(out.ref))\n    };\n    if OBSERVED.load(AtomicOrdering.seq_cst) == 42u64 { 42 } else { 2 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 10 runtime soundness (0155_pos)."
+    },
+    {
+      "id": "soundness_wave10_e2e::wave10_compile_time_rejections::0155_a_cont_mutates_outer_var_escapes_e7306",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "effect ping(catch k: builtin.Continuation) -> i32;\n\nfn escape_k_with_var() -> ?builtin.Continuation {\n    var local_x: i32 = 10;\n    do {\n        let r = ping()#;\n        local_x = local_x +% r;\n        null\n    }# {\n        ping(k) => k,\n    }\n}\n\npub fn main() -> i32 {\n    let _ = escape_k_with_var();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 10 compile-time soundness rejection (0155_a_cont_mutates_outer_var_escapes_e7306)."
+    },
+    {
+      "id": "soundness_wave10_e2e::wave10_compile_time_rejections::0155_b_cont_reads_outer_var_escapes_e7306",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "effect ping(catch k: builtin.Continuation) -> i32;\n\nfn escape_k_read_var() -> ?builtin.Continuation {\n    var local_x: i32 = 10;\n    do {\n        let r = ping()#;\n        let _ = local_x +% r;\n        null\n    }# {\n        ping(k) => k,\n    }\n}\n\npub fn main() -> i32 {\n    let _ = escape_k_read_var();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 10 compile-time soundness rejection (0155_b_cont_reads_outer_var_escapes_e7306)."
+    },
+    {
+      "id": "soundness_wave10_e2e::wave10_compile_time_rejections::0155_c_cont_in_tuple_escapes_e7306",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "effect ping(catch k: builtin.Continuation) -> i32;\n\nfn escape_k_tuple() -> Tuple<?builtin.Continuation, i32> {\n    var local_x: i32 = 10;\n    let saved = do {\n        let r = ping()#;\n        local_x = local_x +% r;\n        null\n    }# {\n        ping(k) => k,\n    };\n    (saved, 1)\n}\n\npub fn main() -> i32 {\n    let _ = escape_k_tuple();\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7306"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 10 compile-time soundness rejection (0155_c_cont_in_tuple_escapes_e7306)."
+    },
+    {
+      "id": "soundness_wave10_e2e::wave10_compile_time_rejections::0156_a_verified_dyn_div_zero_e7504",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait DivOp {\n    verified fn div_pos(*self, d: i32) -> i32 where requires d > 0;\n}\nstruct Impl {}\nimpl DivOp for Impl {\n    verified fn div_pos(*self, d: i32) -> i32 where requires d > 0 { 100 / d }\n}\npub verified fn main() -> i32 {\n    var imp = Impl {};\n    let d: *dyn DivOp = imp.ref.dyn(DivOp);\n    d.div_pos(0)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 10 compile-time soundness rejection (0156_a_verified_dyn_div_zero_e7504)."
+    },
+    {
+      "id": "soundness_wave10_e2e::wave10_compile_time_rejections::0156_b_verified_dyn_pos_violation_e7504",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait PosOp {\n    verified fn op(*self, x: i32) -> i32 where requires x > 0;\n}\nstruct Impl {}\nimpl PosOp for Impl {\n    verified fn op(*self, x: i32) -> i32 where requires x > 0 { x }\n}\npub verified fn main() -> i32 {\n    var imp = Impl {};\n    let d: *dyn PosOp = imp.ref.dyn(PosOp);\n    d.op(-5)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 10 compile-time soundness rejection (0156_b_verified_dyn_pos_violation_e7504)."
+    },
+    {
+      "id": "soundness_wave10_e2e::wave10_compile_time_rejections::0156_c_verified_dyn_unproven_arg_e7504",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait PosOp {\n    verified fn op(*self, x: i32) -> i32 where requires x > 0;\n}\nstruct Impl {}\nimpl PosOp for Impl {\n    verified fn op(*self, x: i32) -> i32 where requires x > 0 { x }\n}\nverified fn bad_caller(d: *dyn PosOp, x: i32) -> i32 {\n    d.op(x)\n}\npub fn main() -> i32 {\n    var imp = Impl {};\n    bad_caller(imp.ref.dyn(PosOp), 1)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7504"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 10 compile-time soundness rejection (0156_c_verified_dyn_unproven_arg_e7504)."
+    },
+    {
+      "id": "soundness_wave10_e2e::wave10_compile_time_rejections::0157_a_opt_wrap_linear_e7409",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Lin { x: i32 }\nimpl Linear for Lin {}\nstruct OptWrap where T { x: ?T }\n\npub fn main() -> i32 {\n    let a = OptWrap<Lin> { x: Lin { x: 1 } };\n    let _ = a;\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7409"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 10 compile-time soundness rejection (0157_a_opt_wrap_linear_e7409)."
+    },
+    {
+      "id": "soundness_wave10_e2e::wave10_compile_time_rejections::0157_b_tup_wrap_linear_e7409",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Lin { x: i32 }\nimpl Linear for Lin {}\nstruct TupWrap where T { x: Tuple<T, i32> }\n\npub fn main() -> i32 {\n    let b = TupWrap<Lin> { x: (Lin { x: 2 }, 0) };\n    let _ = b;\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7409"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 10 compile-time soundness rejection (0157_b_tup_wrap_linear_e7409)."
+    },
+    {
+      "id": "soundness_wave10_e2e::wave10_compile_time_rejections::0157_c_enum_wrap_linear_e7409",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Lin { x: i32 }\nimpl Linear for Lin {}\nenum EnumWrap where T {\n    none,\n    some(?T),\n}\n\npub fn main() -> i32 {\n    let e = EnumWrap<Lin>.some(Lin { x: 3 });\n    let _ = e;\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7409"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 10 compile-time soundness rejection (0157_c_enum_wrap_linear_e7409)."
+    },
+    {
+      "id": "soundness_wave10_e2e::wave10_compile_time_rejections::0157_d_nested_outer_mid_opt_linear_e7409",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Lin { x: i32 }\nimpl Linear for Lin {}\nstruct Mid where U { inner: U }\nstruct Outer where T { m: Mid<?T> }\n\npub fn main() -> i32 {\n    let o = Outer<Lin> { m: Mid<?Lin> { inner: Lin { x: 4 } } };\n    let _ = o;\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7409"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 10 compile-time soundness rejection (0157_d_nested_outer_mid_opt_linear_e7409)."
+    },
+    {
+      "id": "soundness_wave10_e2e::wave10_compile_time_rejections::0157_e_arr_wrap_linear_e7409",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Lin { x: i32 }\nimpl Linear for Lin {}\nstruct ArrWrap where T { arr: Array<T, 2usize> }\n\npub fn main() -> i32 {\n    let a = ArrWrap<Lin> { arr: [Lin { x: 4 }, Lin { x: 5 }] };\n    let _ = a;\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E7409"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 10 compile-time soundness rejection (0157_e_arr_wrap_linear_e7409)."
+    },
+    {
+      "id": "soundness_wave10_e2e::wave10_compile_time_rejections::0158_a_impl_adds_requires_e2202",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait DivOp {\n    verified fn div_it(*self, d: i32) -> i32;\n}\nstruct Impl {}\nimpl DivOp for Impl {\n    verified fn div_it(*self, d: i32) -> i32 where requires d > 0 {\n        100 / d\n    }\n}\npub fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 10 compile-time soundness rejection (0158_a_impl_adds_requires_e2202)."
+    },
+    {
+      "id": "soundness_wave10_e2e::wave10_compile_time_rejections::0158_b_impl_tightens_requires_e2202",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait PosOp {\n    verified fn work(*self, d: i32) -> i32 where requires d > 0;\n}\nstruct Impl {}\nimpl PosOp for Impl {\n    verified fn work(*self, d: i32) -> i32 where requires d > 10 {\n        d\n    }\n}\npub fn main() -> i32 { 0 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Wave 10 compile-time soundness rejection (0158_b_impl_tightens_requires_e2202)."
+    }
+  ]
+}

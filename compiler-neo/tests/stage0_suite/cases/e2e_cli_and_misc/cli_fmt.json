@@ -1,0 +1,301 @@
+{
+  "source_rs": "compiler/luna/tests/cli_fmt.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "cli_fmt::luna_fmt_defaults_to_current_directory_and_supports_check::check_detects_diff",
+      "mode": "cli",
+      "files": {
+        "flurryfmt.fl": ".tab_spaces 2,\n.ignore [\"vendor/**\"],\n",
+        "src/lib.fl": "use z.item;\nuse a.item;\n\nfn calc(x:i32)->i32{x + 1}\n",
+        "vendor/ext.fl": "fn keep(){1}\n",
+        "target/gen.fl": "fn keep2(){1}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "--check",
+        "--color",
+        "never"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 1,
+        "stdout_contains": [
+          "Diff in "
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt::luna_fmt_defaults_to_current_directory_and_supports_check::fmt_in_place_ok",
+      "mode": "cli",
+      "files": {
+        "flurryfmt.fl": ".tab_spaces 2,\n.ignore [\"vendor/**\"],\n",
+        "src/lib.fl": "use z.item;\nuse a.item;\n\nfn calc(x:i32)->i32{x + 1}\n",
+        "vendor/ext.fl": "fn keep(){1}\n",
+        "target/gen.fl": "fn keep2(){1}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": "",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Formats src/lib.fl with tab_spaces=2 and sorted uses while leaving flurryfmt.fl, vendor/**, and target/** untouched."
+    },
+    {
+      "id": "cli_fmt::luna_fmt_defaults_to_current_directory_and_supports_check::clean_check_zero",
+      "mode": "fmt_check",
+      "files": {
+        "flurryfmt.fl": ".tab_spaces 2,\n.ignore [\"vendor/**\"],\n",
+        "src/lib.fl": "use a.item;\nuse z.item;\n\nfn calc(x: i32) -> i32 {\n  x + 1\n}\n"
+      },
+      "c_sources": {},
+      "entry": ".",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": "",
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt::luna_fmt_dash_streams_stdin_and_preserves_exit_codes::syntax_error_exits_1",
+      "mode": "cli",
+      "files": {
+        "broken.fl": "fn broken( {\n"
+      },
+      "c_sources": {},
+      "entry": "broken.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 1,
+        "stdout_contains": [],
+        "stderr_contains": [
+          "syntax error"
+        ],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt::luna_fmt_dash_streams_stdin_and_preserves_exit_codes::unknown_flag_exits_2",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "--no-such-flag"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt::luna_fmt_dash_streams_stdin_and_preserves_exit_codes::invalid_config_exits_2",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "--config",
+        "max_width=invalid"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt::luna_fmt_dash_streams_stdin_and_preserves_exit_codes::help_root",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "fmt"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt::luna_fmt_dash_streams_stdin_and_preserves_exit_codes::help_fmt_flag",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "--help"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "fmt"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt::luna_fmt_dash_streams_stdin_and_preserves_exit_codes::help_fmt_subcmd",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "help",
+        "fmt"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
+          "fmt"
+        ],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "cli_fmt::luna_fmt_preserves_non_utf8_file_paths",
+      "mode": "cli",
+      "files": {
+        "mod.fl": "fn   keep(x:i32)->i32{x + 1}\n"
+      },
+      "c_sources": {},
+      "entry": "mod.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "fmt",
+        "{entry}"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Original Unix Rust test used raw OsString non-UTF-8 byte 0xff in filename (not JSON-representable); preserves formatting assertion here."
+    }
+  ]
+}

@@ -1,0 +1,353 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_comptime_vm_soundness_e2e.rs",
+  "group": "soundness_fcu",
+  "cases": [
+    {
+      "id": "fcu_comptime_vm_soundness_e2e::issue_0206_tier1_nested_invoke_preserves_sandbox_and_blocks_unsafe_fn::issue_0206_host",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse meta.runtime.{HostCapability, HostInvocationPolicy, invoke_fn, invoke_host_command};\n\ncomptime fn noop(x: i32) -> i32 { x }\n\ncomptime fn sandboxed_attacker(x: i32) -> str {\n    let policy = HostInvocationPolicy.deny_all().allow(HostCapability.process);\n    let direct_blocked = invoke_host_command(\"echo\", [\"DIRECT\"], policy, HostCapability.process) match {\n        _! => false,\n        error _ => true,\n    };\n    let _ = invoke_fn(noop, x, i32)! { _ => return \"noop_err\", };\n    let after_nested_blocked = invoke_host_command(\"echo\", [\"TIER1_ESCAPED\"], policy, HostCapability.process) match {\n        _! => false,\n        error _ => true,\n    };\n    if direct_blocked and after_nested_blocked { \"STILL_BLOCKED\" } else { \"ESCAPED\" }\n}\n\nconst RESULT: str = invoke_fn(sandboxed_attacker, 1i32, str)! { _ => \"INVOKE_ERR\", };\n\npub fn main() -> i32 {\n    if RESULT == \"STILL_BLOCKED\" { 42i32 } else { 1i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_comptime_vm_soundness_e2e::issue_0206_tier1_nested_invoke_preserves_sandbox_and_blocks_unsafe_fn::issue_0206_synth",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse meta.{TypeAliasBuilder, Visibility};\nuse meta.runtime.invoke_fn;\n\ncomptime fn noop(x: i32) -> i32 { x }\n\ncomptime fn sandboxed_synth_escape(x: i32) -> i32 {\n    let _ = invoke_fn(noop, x, i32)! { _ => return 1i32, };\n    var ab = TypeAliasBuilder.new(.EscapedSynthWord);\n    ab.set_visibility(Visibility.public);\n    ab.set_target(u64);\n    ab.publish() match {\n        _! => 99i32,\n        error _ => 42i32,\n    }\n}\n\nconst RES: i32 = invoke_fn(sandboxed_synth_escape, 7i32, i32)! { _ => 42i32, };\npub fn main() -> i32 { RES }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_comptime_vm_soundness_e2e::issue_0206_tier1_nested_invoke_preserves_sandbox_and_blocks_unsafe_fn::issue_0206_unsafe",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse meta.runtime.invoke_fn;\n\nunsafe fn secret_unsafe(x: i32) -> i32 { x + 41i32 }\n\nconst VAL: i32 = invoke_fn(secret_unsafe, 1i32, i32) match {\n    v! => v,\n    error _ => 77i32,\n};\npub fn main() -> i32 { VAL }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 77,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_comptime_vm_soundness_e2e::issue_0216_meta_impl_builder_enforces_copy_drop_send_and_completeness::issue_0216_copy_vec",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse meta.ImplBuilder;\nuse std.collections.Vec;\n\nstruct OwnVec {\n    v: Vec<u64>,\n}\n\ncomptime fn inject_copy() -> i32 {\n    var ib = ImplBuilder.new_trait(OwnVec, Copy);\n    let _ = ib.publish()! { _ => return 1i32, };\n    0i32\n}\n\nconst _INJECTED: i32 = inject_copy();\n\nfn dup_via_copy(x: T) -> Tuple<T, T> where T, requires T :- Copy {\n    (x, x)\n}\n\npub fn main() -> i32 {\n    let _ = _INJECTED;\n    let ov = OwnVec { v: Vec<u64>.new() };\n    let (_, _) = dup_via_copy(ov);\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_comptime_vm_soundness_e2e::issue_0216_meta_impl_builder_enforces_copy_drop_send_and_completeness::issue_0216_copy_drop",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse meta.ImplBuilder;\n\nstruct DropOnly { x: i32 }\nimpl Drop for DropOnly {\n    fn drop(*self) {}\n}\n\ncomptime fn inject_copy() -> i32 {\n    var ib = ImplBuilder.new_trait(DropOnly, Copy);\n    let _ = ib.publish()! { _ => return 1i32, };\n    0i32\n}\n\nconst _INJECTED: i32 = inject_copy();\n\nfn dup_via_copy(x: T) -> Tuple<T, T> where T, requires T :- Copy {\n    (x, x)\n}\n\npub fn main() -> i32 {\n    let _ = _INJECTED;\n    let d = DropOnly { x: 1i32 };\n    let (_, _) = dup_via_copy(d);\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_comptime_vm_soundness_e2e::issue_0216_meta_impl_builder_enforces_copy_drop_send_and_completeness::issue_0216_send_rc",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse meta.ImplBuilder;\nuse std.mem.Rc;\nuse std.sync.Send;\n\nstruct BadSend { r: Rc<i32> }\n\ncomptime fn inject_send() -> i32 {\n    var ib = ImplBuilder.new_trait(BadSend, Send);\n    let _ = ib.publish()! { _ => return 1i32, };\n    0i32\n}\n\nconst _INJECTED: i32 = inject_send();\n\nfn send_only(x: T) -> i32 where T, requires T :- Send { let _ = x; 42i32 }\n\npub fn main() -> i32 {\n    let _ = _INJECTED;\n    send_only(BadSend { r: Rc<i32>.new(7i32) })\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_comptime_vm_soundness_e2e::issue_0216_meta_impl_builder_enforces_copy_drop_send_and_completeness::issue_0216_incomplete",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse meta.ImplBuilder;\n\ntrait Speak {\n    fn speak(*self) -> i32;\n}\n\nstruct Mute { x: i32 }\n\ncomptime fn inject_incomplete() -> i32 {\n    var ib = ImplBuilder.new_trait(Mute, Speak);\n    let _ = ib.publish()! { _ => return 1i32, };\n    0i32\n}\n\nconst _INJECTED: i32 = inject_incomplete();\n\nfn call_speak(x: *T) -> i32 where T, requires T :- Speak {\n    x.speak()\n}\n\npub fn main() -> i32 {\n    let _ = _INJECTED;\n    let m = Mute { x: 1i32 };\n    call_speak(m.ref)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_comptime_vm_soundness_e2e::issue_0216_meta_impl_builder_enforces_copy_drop_send_and_completeness::issue_0216_enum_drop",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse meta.ImplBuilder;\n\nstruct DropPayload { x: i32 }\nimpl Drop for DropPayload {\n    fn drop(*self) {}\n}\n\nenum BadEnum {\n    a(DropPayload),\n    b(i32),\n}\n\ncomptime fn inject_copy() -> i32 {\n    var ib = ImplBuilder.new_trait(BadEnum, Copy);\n    let _ = ib.publish()! { _ => return 1i32, };\n    0i32\n}\n\nconst _INJECTED: i32 = inject_copy();\n\nfn dup_via_copy(x: T) -> Tuple<T, T> where T, requires T :- Copy {\n    (x, x)\n}\n\npub fn main() -> i32 {\n    let _ = _INJECTED;\n    let e = BadEnum.b(1i32);\n    let (_, _) = dup_via_copy(e);\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_comptime_vm_soundness_e2e::issue_0216_meta_impl_builder_enforces_copy_drop_send_and_completeness::issue_0216_clone_linear",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse meta.{FunctionBuilder, ImplBuilder, ParamSpec, Visibility};\n\nstruct LinTok { id: i32 }\nimpl Linear for LinTok {}\n\ncomptime fn inject_clone() -> i32 {\n    var ib = ImplBuilder.new_trait(LinTok, Clone);\n    var fb = FunctionBuilder.new(.clone, LinTok);\n    fb.set_visibility(Visibility.public);\n    fb.add_param(ParamSpec.new(meta.str_to_symbol(\"self\"), *LinTok));\n    fb.set_body_source(\"LinTok { id: self.id.* }\");\n    ib.add_method(fb);\n    let _ = ib.publish()! { _ => return 1i32, };\n    0i32\n}\n\nconst _INJECTED: i32 = inject_clone();\n\nfn clone_it(x: *T) -> T where T, requires T :- Clone {\n    x.clone()\n}\n\npub fn main() -> i32 {\n    let _ = _INJECTED;\n    let t = LinTok { id: 1i32 };\n    let t2 = clone_it(t.ref);\n    let LinTok { id: a } = t;\n    let LinTok { id: b } = t2;\n    a + b\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_comptime_vm_soundness_e2e::issue_0216_meta_impl_builder_enforces_copy_drop_send_and_completeness::issue_0216_copy_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse meta.ImplBuilder;\n\nstruct PlainPod { a: i32, b: u64 }\n\ncomptime fn inject_copy() -> i32 {\n    var ib = ImplBuilder.new_trait(PlainPod, Copy);\n    let _ = ib.publish()! { _ => return 1i32, };\n    0i32\n}\n\nconst _INJECTED: i32 = inject_copy();\n\nfn dup_via_copy(x: T) -> Tuple<T, T> where T, requires T :- Copy {\n    (x, x)\n}\n\npub fn main() -> i32 {\n    if _INJECTED != 0i32 { return 1i32; }\n    let p = PlainPod { a: 21i32, b: 1u64 };\n    let (x, y) = dup_via_copy(p);\n    x.a + y.a\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_comptime_vm_soundness_e2e::issue_0217_meta_function_builder_rejects_safe_bodyless_extern_c::safe_extern",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse meta.{StructBuilder, ImplBuilder, FunctionBuilder, ParamSpec, Visibility};\n\ncomptime fn make_gate() -> Type {\n    var sb = StructBuilder.new(.name = .Gate);\n    sb.add_field(.dummy, i32);\n    let GateTy = sb.Build()! { _ => i32 };\n\n    var ib = ImplBuilder.new_inherent(GateTy);\n    var fb = FunctionBuilder.new(.forged_exit, void);\n    fb.set_visibility(Visibility.public);\n    fb.set_abi(.C);\n    fb.set_link_name(\"exit\");\n    fb.add_param(ParamSpec.new(.code, i32));\n    ib.add_method(fb);\n    let _ = ib.publish()! { _ => return GateTy, };\n    GateTy\n}\n\ntypealias Gate = make_gate();\n\npub fn main() -> i32 {\n    Gate.forged_exit(42i32);\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "safe bodyless extern C method synthesized via FunctionBuilder must be rejected"
+    },
+    {
+      "id": "fcu_comptime_vm_soundness_e2e::issue_0217_meta_function_builder_rejects_safe_bodyless_extern_c::safe_extern_c",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse meta.{StructBuilder, ImplBuilder, FunctionBuilder, ParamSpec, Visibility};\n\ncomptime fn make_gate() -> Type {\n    var sb = StructBuilder.new(.name = .Gate);\n    sb.add_field(.dummy, i32);\n    let GateTy = sb.Build()! { _ => i32 };\n\n    var ib = ImplBuilder.new_inherent(GateTy);\n    var fb = FunctionBuilder.new(.forged_exit, void);\n    fb.set_visibility(Visibility.public);\n    fb.set_abi(.c);\n    fb.set_link_name(\"exit\");\n    fb.add_param(ParamSpec.new(.code, i32));\n    ib.add_method(fb);\n    let _ = ib.publish()! { _ => return GateTy, };\n    GateTy\n}\n\ntypealias Gate = make_gate();\n\npub fn main() -> i32 {\n    Gate.forged_exit(42i32);\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "safe bodyless extern .c method synthesized via FunctionBuilder must be rejected"
+    },
+    {
+      "id": "fcu_comptime_vm_soundness_e2e::issue_0217_meta_function_builder_rejects_safe_bodyless_extern_c::pure_unsafe_extern",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse meta.{FunctionBuilder, FunctionStage, ImplBuilder, ParamSpec, StructBuilder, Visibility};\n\ncomptime fn make_gate() -> Type {\n    var sb = StructBuilder.new(.name = .PureGate);\n    sb.add_field(.dummy, i32);\n    let GateTy = sb.Build()! { _ => i32 };\n\n    var ib = ImplBuilder.new_inherent(GateTy);\n    var fb = FunctionBuilder.new(.forged_exit, void);\n    fb.set_visibility(Visibility.public);\n    fb.set_stage(FunctionStage.pure_comptime_fn);\n    fb.set_unsafe(true);\n    fb.set_abi(.c);\n    fb.set_link_name(\"exit\");\n    fb.add_param(ParamSpec.new(.code, i32));\n    ib.add_method(fb);\n    let _ = ib.publish()! { _ => return GateTy, };\n    GateTy\n}\n\ntypealias PureGate = make_gate();\n\npub fn main() -> i32 {\n    PureGate.forged_exit(42i32);\n    0i32\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": null,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "unsafe + pure bodyless extern C method must retain UnsafeFunction and require unsafe at call site"
+    }
+  ]
+}

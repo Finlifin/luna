@@ -1,0 +1,269 @@
+{
+  "source_rs": "compiler/luna/tests/serve_and_lsp_e2e.rs",
+  "group": "e2e_cli_and_misc",
+  "cases": [
+    {
+      "id": "serve_and_lsp_e2e::luna_serve_packages_v1_end_to_end_check_dump_and_lru_invalidation",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "pub fn add(a: i32, b: i32) -> i32 { a + b }\npub fn main() -> i32 { add(1i32, 2i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Fixture from `luna serve packages-v1` framed stdio stream test (cold check reused=false -> warm check reused=true -> invalid frame exit-code 2 -> HIR dump)."
+    },
+    {
+      "id": "serve_and_lsp_e2e::luna_serve_rpc_end_to_end_check_overlays_cache_query_and_shutdown",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "pub struct Counter { value: i32 }\npub fn inc(c: Counter) -> i32 { c.value + 1i32 }\npub fn main() -> i32 { inc(Counter { value: 41i32 }) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Fixture from `luna serve rpc` interactive JSON-RPC stream test (initialize, compiler/check cold+warm, overlay error, outline, query symbol, stats, shutdown)."
+    },
+    {
+      "id": "serve_and_lsp_e2e::luna_lsp_fcu_317_features_inlay_type_def_impl_code_action_selection_and_pull_diag::clean",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "pub trait Summable {\n    fn sum(self) -> i32;\n}\n\npub struct Point {\n    x: i32,\n    y: i32,\n}\n\nimpl Summable for Point {\n    fn sum(self) -> i32 {\n        self.x + self.y\n    }\n}\n\npub fn demo() -> i32 {\n    let pt = Point { x: 10i32, y: 32i32 };\n    let total = pt.sum();\n    total\n}\n\npub fn main() -> i32 {\n    demo()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Clean LSP 3.17 fixture (inlayHint, typeDefinition, implementation, selectionRange, pull diagnostic, codeAction)."
+    },
+    {
+      "id": "serve_and_lsp_e2e::luna_lsp_fcu_317_features_inlay_type_def_impl_code_action_selection_and_pull_diag::broken_did_change",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pub trait Summable {\n    fn sum(self) -> i32;\n}\n\npub struct Point {\n    x: i32,\n    y: i32,\n}\n\nimpl Summable for Point {\n    fn sum(self) -> i32 {\n        self.x + self.y\n    }\n}\n\npub fn demo() -> i32 {\n    let pt = Point { x: 10i32, y: 32i32 };\n    let total = pt.sum();\n    true\n}\n\npub fn main() -> i32 {\n    demo()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "LSP 3.17 didChange mutation returning `true` in `i32` fn must report FCU type error."
+    },
+    {
+      "id": "serve_and_lsp_e2e::luna_lsp_cli_check_accepts_cache_dir_and_jobs",
+      "mode": "cli",
+      "files": {
+        "main.fl": "pub fn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "lsp",
+        "--check",
+        "{entry}",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "--jobs",
+        "1"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "serve_and_lsp_e2e::literal_suffix_navigation_uses_the_selected_impl",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "pub struct Size { n: i32 }\nimpl LiteralInto<.px, Size> for Integer {\n    pure fn literal_into(comptime value: Integer) -> Size { Size { n: 1i32 } }\n}\nimpl LiteralInto<.px, Size> for Float {\n    pure fn literal_into(comptime value: Float) -> Size { Size { n: 2i32 } }\n}\npub fn demo() -> Size { let a = 12px; 1.5px }\npure comptime fn initial() -> i32 { 3i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "LiteralInto<.px, Size> + builtin i32 runtime/comptime literal suffix goto_definition & implementations fixture."
+    },
+    {
+      "id": "serve_and_lsp_e2e::literal_suffix_navigation_across_cached_demo_dependencies",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "check",
+        "{sysroot}/../packages/silver_layout",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Original Rust test navigated px/pct literal suffixes in tmp/demos/{calculator,csv_editor} to packages/silver_layout/src/geometry.fl."
+    },
+    {
+      "id": "serve_and_lsp_e2e::serve_check_overlays_preserve_monorepo_dependencies",
+      "mode": "cli",
+      "files": {},
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [
+        "check",
+        "{sysroot}/../packages/toml_cfg",
+        "--sysroot",
+        "{sysroot}",
+        "--cache-dir",
+        "{cache_dir}",
+        "-j",
+        "1"
+      ],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Original Rust test checked packages/toml_cfg via ServeRpcServer overlays (bad `true` -> ok=false; good `1i32` -> ok=true) without mutating disk."
+    },
+    {
+      "id": "serve_and_lsp_e2e::overlay_mirrors_transitive_paths_from_unsaved_manifests_only",
+      "mode": "check_ok",
+      "files": {
+        "apps/main/package.fl": "pub const PACKAGE = { name: \"main\", version: \"0.1.0\", entry: \"src/lib.fl\", dependencies: { middle: { path: \"../../libs/middle\" } } }\n",
+        "apps/main/src/lib.fl": "-- disk\n",
+        "libs/middle/package.fl": "pub const PACKAGE = { name: \"middle\", version: \"0.1.0\", entry: \"src/lib.fl\", dependencies: { leaf: { path: \"../leaf\" } } }\n",
+        "libs/middle/src/lib.fl": "-- disk\n",
+        "libs/leaf/package.fl": "pub const PACKAGE = { name: \"leaf\", version: \"0.1.0\", entry: \"src/lib.fl\", dependencies: {} }\n",
+        "libs/leaf/src/lib.fl": "-- memory\n"
+      },
+      "c_sources": {},
+      "entry": "apps/main",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Transitive overlay manifest resolution graph (apps/main -> libs/middle -> libs/leaf, 3 nodes, unrelated excluded)."
+    }
+  ]
+}

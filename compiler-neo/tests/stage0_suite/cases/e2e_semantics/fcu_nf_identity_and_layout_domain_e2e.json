@@ -1,0 +1,3742 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_nf_identity_and_layout_domain_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf1_typealias_transparency_for_pack_tuple_and_tagged_pack",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn TaggedPack<T, value: T, ...Es: meta.List<Type>> -> Type { T }\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\n\nconst items: meta.List<Type> = [u8, u64];\nconst reversed: meta.List<Type> = [u64, u8];\nconst empty_list: meta.List<Type> = [];\n\ntypealias P_Lit = Pack<.Es = [u8, u64]>;\ntypealias P_Rev = Pack<.Es = [u64, u8]>;\ntypealias P_Short = Pack<.Es = [u8]>;\ntypealias P_Pos = Pack<u8, u64>;\ntypealias P_Items = Pack<.Es = items>;\ntypealias P_EmptyPos = Pack<>;\ntypealias P_EmptyLit = Pack<.Es = []>;\ntypealias P_EmptyConst = Pack<.Es = empty_list>;\n\ntypealias T_Lit = Tuple<.Es = [u8, u64]>;\ntypealias T_Rev = Tuple<.Es = [u64, u8]>;\ntypealias T_Pos = Tuple<u8, u64>;\ntypealias T_Items = Tuple<.Es = items>;\ntypealias T_EmptyPos = Tuple<>;\ntypealias T_EmptyLit = Tuple<.Es = []>;\n\ntypealias TP_Pos = TaggedPack<u8, 9u8, u8, u64>;\ntypealias TP_Lit = TaggedPack<u8, 9u8, .Es = [u8, u64]>;\ntypealias TP_Items = TaggedPack<u8, 9u8, .Es = items>;\ntypealias TP_NamedFirst = TaggedPack<.Es = [u8, u64], u8, 9u8>;\ntypealias TP_Rev = TaggedPack<u8, 9u8, .Es = reversed>;\ntypealias TP_DiffVal = TaggedPack<u8, 10u8, .Es = [u8, u64]>;\n\nconst ok_pack_neq_direct = not same(Pack<.Es = [u8, u64]>, Pack<.Es = [u64, u8]>);\nconst ok_pack_neq_alias = not same(P_Lit, P_Rev);\nconst ok_pack_len_alias = not same(P_Lit, P_Short);\nconst ok_pack_eq_lit_items_direct = same(Pack<.Es = [u8, u64]>, Pack<.Es = items>);\nconst ok_pack_eq_lit_items_alias = same(P_Lit, P_Items);\nconst ok_pack_eq_pos_lit_direct = same(Pack<u8, u64>, Pack<.Es = [u8, u64]>);\nconst ok_pack_eq_pos_lit_alias = same(P_Pos, P_Lit);\nconst ok_pack_eq_pos_items = same(P_Pos, P_Items);\nconst ok_pack_eq_direct_vs_alias = same(Pack<u8, u64>, P_Lit) and same(Pack<.Es = items>, P_Pos);\nconst ok_pack_empty = same(P_EmptyPos, P_EmptyLit) and same(P_EmptyLit, P_EmptyConst) and same(Pack<>, P_EmptyPos);\nconst ok_pack_no_unfold = not same(P_Lit, i32);\n\nconst ok_tuple_neq = not same(T_Lit, T_Rev) and not same(Tuple<.Es = [u8, u64]>, Tuple<.Es = [u64, u8]>);\nconst ok_tuple_eq = same(T_Pos, T_Lit) and same(T_Lit, T_Items) and same(Tuple<u8, u64>, T_Items) and same(T_EmptyPos, T_EmptyLit);\n\nconst ok_tagged_eq = same(TP_Pos, TP_Lit) and same(TP_Lit, TP_Items) and same(TP_Items, TP_NamedFirst) and same(TaggedPack<u8, 9u8, u8, u64>, TP_Lit);\nconst ok_tagged_neq = not same(TP_Lit, TP_Rev) and not same(TP_Lit, TP_DiffVal);\n\nfn main() -> i32 {\n    if ok_pack_neq_direct\n        and ok_pack_neq_alias\n        and ok_pack_len_alias\n        and ok_pack_eq_lit_items_direct\n        and ok_pack_eq_lit_items_alias\n        and ok_pack_eq_pos_lit_direct\n        and ok_pack_eq_pos_lit_alias\n        and ok_pack_eq_pos_items\n        and ok_pack_eq_direct_vs_alias\n        and ok_pack_empty\n        and ok_pack_no_unfold\n        and ok_tuple_neq\n        and ok_tuple_eq\n        and ok_tagged_eq\n        and ok_tagged_neq\n    {\n        1i32\n    } else {\n        0i32\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 1,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0017 · NF1: typealias transparency & list value canonicalization ───"
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_accepts_direct_positional_variadic_collection_for_user_heads",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn TaggedPack<T, value: T, ...Es: meta.List<Type>> -> Type { T }\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\n\nconst eq_pack = same(Pack<u8, u64>, Pack<u8, u64>);\nconst eq_pack_named = same(Pack<u8, u64>, Pack<.Es = [u8, u64]>);\nconst eq_tagged = same(TaggedPack<u8, 9u8, bool, u32>, TaggedPack<u8, 9u8, .Es = [bool, u32]>);\n\nfn main() -> i32 {\n    if eq_pack and eq_pack_named and eq_tagged { 1i32 } else { 0i32 }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 1,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::q1_and_q2_reject_non_type_values_and_type_value_tuples_at_check_stage",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct P { a: u8 }\nfn main() -> i32 { Type.field_offset_of(P, 1i32).as(i32) }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0018 · Q1 & Q2: Type.* layout query argument domain checks ───────── [any-of: E2202, expected `Symbol`]"
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::q1_and_q2_preserve_valid_type_queries_grouping_type_of_and_type_params",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npure comptime fn measure(t: Type) -> usize = Type.size_of(t);\n\nconst c_group = Type.size_of((u8));\nconst c_via_fn = measure((u8));\nconst c_i32 = Type.size_of(i32);\n\nfn main() -> i32 {\n    let v = 9i32;\n    let s_v_type = Type.size_of(v'type);\n    let a_v_type = Type.align_of(v'type);\n    let st_v_type = Type.stride_of(v'type);\n    let bw_v_type = Type.bit_width_of(v'type);\n    let s_group = Type.size_of((u8));\n    let s_type_of = Type.size_of(Type.of(v));\n    if c_group == 1usize\n        and c_via_fn == 1usize\n        and c_i32 == 4usize\n        and s_v_type == 4usize\n        and a_v_type == 4usize\n        and st_v_type == 4usize\n        and bw_v_type == 32usize\n        and s_group == 1usize\n        and s_type_of == 4usize\n    {\n        1i32\n    } else {\n        0i32\n    }\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 1,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_orders_explicit_inputs_before_dependent_defaults",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Pair where A: Type, B: Type { a: A, b: B }\nstruct Repeated where A: Type, .B: Type = A { a: A, b: B }\nstruct FixedBuf where T: Type, .N: usize = 4usize { data: Array<T, N> }\n\npure comptime fn NamedPair(a: Type, b: Type) -> Type {\n    Pair<.B = b, .A = a>\n}\npure comptime fn Repeat(a: Type) -> Type {\n    Repeated<a>\n}\npure comptime fn InOrder() -> Type {\n    var i = 0usize;\n    Pair<.B = do { i = i + 1usize; if i == 1usize { u64 } else { u16 } },\n         .A = do { i = i + 1usize; if i == 2usize { u8 } else { u32 } }>\n}\nconst RIGHT = NamedPair(u8, u64) == Pair<u8, u64>;\nconst WRONG = NamedPair(u8, u64) == Pair<u64, u8>;\nconst ORDERED = InOrder() == Pair<u8, u64>;\nconst REPEATED = Repeat(u16) == Repeated<u16, .B = u16>;\npure comptime fn Buffer(t: Type) -> Type { FixedBuf<t> }\nconst SIZE: usize = Type.size_of(FixedBuf<u32>);\nconst COMPUTED: usize = Type.size_of(Buffer(u32));\npure comptime fn measure(t: Type) -> usize { Type.size_of(FixedBuf<t, .N = 2usize>) }\nconst SMALL: usize = measure(u16);\nstruct NeedCopy where T: Type, requires T :- Copy { val: T }\npure comptime fn Checked(t: Type) -> Type { NeedCopy<t> }\nconst ACCEPTED = Checked(u16) == NeedCopy<u16>;\nnewtype Tagged<T, value: T> = T;\npure comptime fn Selected(t: Type, flag: bool) -> Type { Tagged<.value = flag, .T = t> }\nconst TAG = Selected(bool, true) == Tagged<bool, true>;\nnewtype Flags<a: bool, b: bool> = bool;\npure comptime fn Pack(a: bool) -> Type {\n    var seen = false;\n    let result = Flags<...do { seen = not seen; (a, seen) }>;\n    if seen { result } else { bool }\n}\nconst SPREAD = Pack(false) == Flags<false, true>;\npure comptime fn Pick(t: Type, early: bool) -> Type {\n    Pair<.B = do { if early { return t; } u16 }, .A = t>\n}\nconst EXIT = Pick(u32, true) == u32 and Pick(u32, false) == Pair<u32, u16>;\n\npub fn main() -> i32 {\n    if not RIGHT or WRONG { return 1; }\n    if not ORDERED { return 2; }\n    if not REPEATED { return 3; }\n    if SIZE != 16usize or COMPUTED != 16usize or SMALL != 4usize { return 4; }\n    if not ACCEPTED or not TAG { return 5; }\n    if not SPREAD or not EXIT { return 6; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Issue 0225. Nominal identity is determined by the declaration and its bound inputs."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_keeps_quoted_defaults_across_comptime_and_runtime",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse std.collections.Vec;\nuse std.mem.{Box, DefaultAllocator};\n\npure comptime fn PickVec(b: bool) -> Type {\n    if b { Vec<u64> } else { i32 }\n}\n\nconst V = Vec<u64> == Vec<u64, .A = DefaultAllocator, .allocator = DefaultAllocator.default>;\nconst B = Box<u32> == Box<u32, .allocator = DefaultAllocator.default, .A = DefaultAllocator>;\nconst PICKED = PickVec(true) == Vec<u64, .A = DefaultAllocator, .allocator = DefaultAllocator.default>;\n\nfn length(v: PickVec(true)) -> usize { v.len() }\nfn deferred(comptime b: bool, v: defer PickVec(b)) -> usize {\n    inline if b { v.len() } else { v.as(usize) }\n}\npub fn main() -> i32 {\n    if not V or not B or not PICKED { return 1; }\n    var v = Vec<u64>.new();\n    v.push(10u64);\n    if length(v) != 1usize { return 2; }\n    var w = Vec<u64>.new();\n    w.push(1u64);\n    if deferred(true, w) != 1usize { return 3; }\n    0\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_rejects_invalid_arguments_and_transposed_values::few",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Pair where A: Type, B: Type { a: A, b: B }\npure comptime fn Make() -> Type { Pair<u8> }\nconst SIZE: usize = Type.size_of(Make());\npub fn main() -> i32 { SIZE.as(i32) }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2267"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_rejects_invalid_arguments_and_transposed_values::many",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Pair where A: Type, B: Type { a: A, b: B }\npure comptime fn Make() -> Type { Pair<u8, u16, u32> }\nconst SIZE: usize = Type.size_of(Make());\npub fn main() -> i32 { SIZE.as(i32) }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2267"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_rejects_invalid_arguments_and_transposed_values::duplicate",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Pair where A: Type, B: Type { a: A, b: B }\npure comptime fn Make() -> Type { Pair<u8, .A = u16, .B = u32> }\nconst SIZE: usize = Type.size_of(Make());\npub fn main() -> i32 { SIZE.as(i32) }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2266"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_rejects_invalid_arguments_and_transposed_values::unknown",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Pair where A: Type, B: Type { a: A, b: B }\npure comptime fn Make() -> Type { Pair<u8, .C = u16> }\nconst SIZE: usize = Type.size_of(Make());\npub fn main() -> i32 { SIZE.as(i32) }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2266"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_rejects_invalid_arguments_and_transposed_values::wrong_domain",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Pair where A: Type, B: Type { a: A, b: B }\npure comptime fn Make() -> Type { Pair<u8, 9u64> }\nconst SIZE: usize = Type.size_of(Make());\npub fn main() -> i32 { SIZE.as(i32) }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_rejects_invalid_arguments_and_transposed_values::explicit_arguments",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Wrapper where T: Type { value: T }\npub fn main() -> i32 {\n    let x: Wrapper<u8> = Wrapper<u64> { value: 7u64 };\n    x.value.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "[any-of: E2202, Wrapper]"
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_rejects_invalid_arguments_and_transposed_values::transposed",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Pair where A: Type, B: Type { a: A, b: B }\npure comptime fn NamedPair() -> Type { Pair<.B = u64, .A = u8> }\npub fn main() -> i32 {\n    let p: NamedPair() = Pair<u64, u8> { a: 9u64, b: 5u8 };\n    p.b.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_checks_formation_after_evaluating_inputs::missing_copy",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.collections.Vec;\nstruct NeedCopy where T: Type, requires T :- Copy { val: T }\npure comptime fn Make(t: Type) -> Type { NeedCopy<t> }\nconst BAD = Make(Vec<u64>);\npub fn main() -> i32 { Type.size_of(BAD).as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "Copy"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_checks_formation_after_evaluating_inputs::static_missing_copy",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse std.collections.Vec;\nstruct NeedCopy where T: Type, requires T :- Copy { val: T }\nconst SIZE = Type.size_of(NeedCopy<Vec<u64>>);\npub fn main() -> i32 { SIZE.as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "Copy"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_checks_formation_after_evaluating_inputs::dependent_domain",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nnewtype Tagged<T, value: T> = T;\npure comptime fn Build(t: Type, n: u16) -> Type { Tagged<.value = n, .T = t> }\nconst BAD = Build(u8, 1u16);\npub fn main() -> i32 { Type.size_of(BAD).as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "u16|u8"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "[any-of: u16, u8]"
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_checks_formation_after_evaluating_inputs::quoted_domain",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstatic GLOBAL: u16 = 0u16;\nstruct Handle where quote p: lift *u8 { data: u8 }\nconst BAD = Handle<GLOBAL.ref>;\npub fn main() -> i32 { Type.size_of(BAD).as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "u16|u8"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "[any-of: u16, u8]"
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_checks_formation_after_evaluating_inputs::value_in_field_type",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct BadBuf where T: Type, .N: usize = 4usize { data: [T, N] }\npub fn main() -> i32 { Type.size_of(BadBuf<u32>).as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "[any-of: E2202, expected a type]"
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_checks_formation_after_evaluating_inputs::failed_predicate",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npure comptime fn enabled(b: bool) -> bool { b }\nstruct Enabled where flag: bool, requires enabled(flag) { data: u8 }\npure comptime fn Make(b: bool) -> Type { Enabled<b> }\nconst BAD = Make(false);\npub fn main() -> i32 { Type.size_of(BAD).as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "formation predicate"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_checks_formation_after_evaluating_inputs::mismatched_inputs",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Same where A: Type, B: Type, requires A == B { a: A, b: B }\npure comptime fn Make(t: Type) -> Type { Same<t, u64> }\nconst BAD = Make(u8);\npub fn main() -> i32 { Type.size_of(BAD).as(i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "formation constraint"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_checks_direct_signature_and_constructor_slots::missing_trailing",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Pair where A, B { a: A, b: B } fn ignore(x: Pair<i32>) {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2267"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_checks_direct_signature_and_constructor_slots::empty",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Wrap where T: Type { item: T }\nfn get(x: Wrap<>) -> i32 = 0;\npub fn main() -> i32 = 0;"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2267"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_checks_direct_signature_and_constructor_slots::empty_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Wrap where T: Type { item: T }\npub fn main() -> i32 = Wrap<> { item: 42 }.item;"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2267"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_checks_direct_signature_and_constructor_slots::many",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Wrap where T: Type { item: T }\nfn get(x: Wrap<i32, bool>) -> i32 = 0;\npub fn main() -> i32 = 0;"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2267"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_checks_direct_signature_and_constructor_slots::many_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Wrap where T: Type { item: T }\npub fn main() -> i32 = Wrap<i32, bool> { item: 42 }.item;"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2267"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_checks_direct_signature_and_constructor_slots::duplicate",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Wrap where T: Type { item: T }\nfn get(x: Wrap<i32, .T = bool>) -> i32 = 0;\npub fn main() -> i32 = 0;"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2266"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_checks_direct_signature_and_constructor_slots::duplicate_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Wrap where T: Type { item: T }\npub fn main() -> i32 = Wrap<i32, .T = bool> { item: 42 }.item;"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2266"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_checks_direct_signature_and_constructor_slots::unknown",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Wrap where T: Type { item: T }\nfn get(x: Wrap<.Other = i32>) -> i32 = 0;\npub fn main() -> i32 = 0;"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2266"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_application_checks_direct_signature_and_constructor_slots::unknown_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Wrap where T: Type { item: T }\npub fn main() -> i32 = Wrap<.Other = i32> { item: 42 }.item;"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2266"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::comptime_result_predicates_classify_concrete_heads::is_bool",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "pure comptime fn Select() -> R: Type where ensures Type.predicates.is_bool(R), { bool }\nfn consume(v: Select()) {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::comptime_result_predicates_classify_concrete_heads::is_signed_integer",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "pure comptime fn Select() -> R: Type where ensures Type.predicates.is_signed_integer(R), { i32 }\nfn consume(v: Select()) {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::comptime_result_predicates_classify_concrete_heads::is_unsigned_integer",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "pure comptime fn Select() -> R: Type where ensures Type.predicates.is_unsigned_integer(R), { usize }\nfn consume(v: Select()) {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::comptime_result_predicates_classify_concrete_heads::is_integer",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "pure comptime fn Select() -> R: Type where ensures Type.predicates.is_integer(R), { u8 }\nfn consume(v: Select()) {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::comptime_result_predicates_classify_concrete_heads::is_fn",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "pure comptime fn Select() -> R: Type where ensures Type.predicates.is_fn(R), { fn(i32) -> i32 }\nfn consume(v: Select()) {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::comptime_result_predicates_classify_concrete_heads::is_tuple",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "pure comptime fn Select() -> R: Type where ensures Type.predicates.is_tuple(R), { Tuple<i32, bool> }\nfn consume(v: Select()) {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::comptime_result_predicates_classify_concrete_heads::false_ensures",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Select() -> R: Type where ensures Type.predicates.is_bool(R), { i32 } fn consume(v: Select()) {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "postcondition violated"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::comptime_calls_check_global_quote_carriers::quote_domain",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "const N: i32 = 42; const P: *i32 = N.ref;\npure comptime fn Pick(quote x: lift *bool) -> Type { i32 }\nfn get(v: Pick(P)) -> i32 { v }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202|*bool|*i32"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "[any-of: E2202, *bool, *i32]"
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::comptime_calls_check_global_quote_carriers::quote_domain_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "const N: i32 = 42; const P: *i32 = N.ref;\npure comptime fn Pick(quote x: lift *T) -> Type where T { i32 }\nfn get(v: Pick<bool>(P)) -> i32 { v }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202|*bool|*i32"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "[any-of: E2202, *bool, *i32]"
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::deferred_calls_reject_incompatible_symbolic_domains_before_use::symbolic_domain",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Select(flag: bool) -> Type { i32 }\nfn keep(v: defer Select(x)) where x: i32 {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::deferred_calls_reject_incompatible_symbolic_domains_before_use::symbolic_domain_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Select(flag: u32) -> Type { i32 }\nfn keep(v: defer Select(x)) where x: bool {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::deferred_calls_reject_incompatible_symbolic_domains_before_use::symbolic_domain_3",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Select(flag: str) -> Type { i32 }\nfn keep(v: defer Select(x)) where x: char {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::named_variadic_packs_use_instantiated_parameter_types::wrong_pack",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Pack { n: i32 }\nfn read(...args: Pack, .extra: i32 = 0) -> i32 { args.n + extra }\nfn main() -> i32 { read(.args = true) }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::named_variadic_packs_use_instantiated_parameter_types::wrong_following",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Pack { n: i32 }\nfn read(...args: Pack, .extra: i32 = 0) -> i32 { args.n + extra }\nfn main() -> i32 { read(.args = Pack { n: 42 }, .extra = true) }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::enum_payloads_require_instantiated_field_types_and_exact_arity::context",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "enum Item where T { empty, some(T) } fn make() -> Item<i32> = .some(false);"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::enum_payloads_require_instantiated_field_types_and_exact_arity::qualified",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "enum Item where T { empty, some(T) } fn make() -> Item<i32> = Item<i32>.some(false);"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::enum_payloads_require_instantiated_field_types_and_exact_arity::missing",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "enum Item where T { empty, some(T) } fn make() -> Item<i32> = .some;"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::enum_payloads_require_instantiated_field_types_and_exact_arity::qualified_missing",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "enum Item where T { empty, some(T) } fn make() -> Item<i32> = Item<i32>.some;"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::enum_payloads_require_instantiated_field_types_and_exact_arity::empty",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "enum Item where T { empty, some(T) } fn make() -> Item<i32> = .some();"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::enum_payloads_require_instantiated_field_types_and_exact_arity::extra",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "enum Item where T { empty, some(T) } fn make() -> Item<i32> = .some(1, 2);"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::enum_payloads_require_instantiated_field_types_and_exact_arity::unit",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "enum Item where T { empty, some(T) } fn make() -> Item<i32> = Item<i32>.empty(1);"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::enum_payloads_require_instantiated_field_types_and_exact_arity::lift",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "enum Item where T { empty, some(T) } fn make() -> Item<?i32> = .some(42);"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::alias_application_binds_before_substitution::invalid_alias",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "typealias First<A: Type, B: Type> = A; fn read(x: First<bool, i32, u8>) -> bool = x;"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2267"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::alias_application_binds_before_substitution::invalid_alias_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "typealias First<A: Type, B: Type> = A; fn read(x: First<bool>) -> bool = x;"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2267"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::alias_application_binds_before_substitution::invalid_alias_3",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "typealias First<A: Type, B: Type> = A; fn read(x: First<bool, .A = i32>) -> bool = x;"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2266"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::alias_application_binds_before_substitution::invalid_alias_4",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "typealias First<A: Type, B: Type> = A; fn read(x: First<.C = i32, bool>) -> bool = x;"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2266"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::alias_application_binds_before_substitution::invalid_alias_5",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "typealias First<A: Type, B: Type> = A; fn read(x: First<bool, 1>) -> bool = x;"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::alias_application_binds_before_substitution::named_alias",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "typealias First<A: Type, B: Type> = A; fn read(x: First<.B = i32, .A = bool>) -> bool = x;"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::closed_nominal_formation_in_declarations::signature",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Tag {} struct Cell where T, requires T :- Tag { value: T } fn read(c: Cell<i32>) -> i32 = c.value; fn main() -> i32 = 42;"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "Tag|i32"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "[any-of: Tag, i32]"
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::closed_nominal_formation_in_declarations::field",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Tag {} struct Cell where T, requires T :- Tag { value: T } struct Bad { c: Cell<i32> } fn main() -> i32 = 42;"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "Tag|i32"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "[any-of: Tag, i32]"
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::closed_nominal_formation_in_declarations::alias",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Tag {} struct Cell where T, requires T :- Tag { value: T } typealias Bad = Cell<i32>; fn main() -> i32 = 42;"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "Tag|i32"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "[any-of: Tag, i32]"
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::closed_nominal_formation_in_declarations::closed_forward_evidence",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "trait Tag {} struct Cell where T, requires T :- Tag { value: T } struct Leaf { n: i32 } struct Good { c: Cell<Leaf> }\n            fn read(c: Cell<Leaf>) -> i32 = c.value.n;\n            impl Tag for Leaf {}\n            fn main() -> i32 = 42;"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::local_quote_checks_the_substituted_nominal_carrier::address",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Ticket where T, quote owner: lift *T { bias: i32 }\nfn main() -> i32 {\n    let a = 1i32;\n    let ptr = a.ref;\n    let token = Ticket<u32, a.ref> { bias: 42 }\n    token.bias\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "quoted argument|u32|i32"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "[any-of: quoted argument, u32, i32]"
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::local_quote_checks_the_substituted_nominal_carrier::address_2",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Ticket where T, quote owner: lift *T { bias: i32 }\nfn main() -> i32 {\n    let a = 1i32;\n    let ptr = a.ref;\n    let token = Ticket<i32, a.ref> { bias: 42 }\n    token.bias\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::local_quote_checks_the_substituted_nominal_carrier::snapshot",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Ticket where T, quote owner: lift *T { bias: i32 }\nfn main() -> i32 {\n    let a = 1i32;\n    let ptr = a.ref;\n    let token = Ticket<u32, ptr> { bias: 42 }\n    token.bias\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "quoted argument|u32|i32"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "[any-of: quoted argument, u32, i32]"
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::local_quote_checks_the_substituted_nominal_carrier::snapshot_2",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Ticket where T, quote owner: lift *T { bias: i32 }\nfn main() -> i32 {\n    let a = 1i32;\n    let ptr = a.ref;\n    let token = Ticket<i32, ptr> { bias: 42 }\n    token.bias\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::fixed_array_literals_check_length_and_declaration_identity::array_short",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn main() -> i32 { let a: Array<i32, 2> = [42]; 42 }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "array length mismatch"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::fixed_array_literals_check_length_and_declaration_identity::array_long",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "typealias Empty = Array<i32, 0>; fn main() -> i32 { let a: Empty = [42]; 42 }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "array length mismatch"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::fixed_array_literals_check_length_and_declaration_identity::array_nested",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn main() -> i32 { let a: Array<Array<i32, 2>, 1> = [[42]]; 42 }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "array length mismatch"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::fixed_array_literals_check_length_and_declaration_identity::array_mixed",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn main() -> i32 { let a = [42, false]; 42 }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "type mismatch"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::fixed_array_literals_check_length_and_declaration_identity::array_shadow",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Array<T, N: usize> -> Type { T } fn main() -> i32 { let a: Array<i32, 2> = [40, 2]; 42 }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "type mismatch"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::fixed_array_literals_check_length_and_declaration_identity::array_exact",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "fn main() -> i32 { let a: Array<i32, 2> = [40, 2]; a[0].* + a[1].* }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::closed_type_disjunctions_preserve_nominal_identity::left",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nnewtype Token = i32;\ntypealias Scalar = i32;\nfn accept(x: T) -> i32 where T, requires T == Scalar or T == bool and T != i32 { 42 }\nfn main() -> i32 { accept(0) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::closed_type_disjunctions_preserve_nominal_identity::right",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nnewtype Token = i32;\ntypealias Scalar = i32;\nfn accept(x: T) -> i32 where T, requires T == Scalar or T == bool and T != i32 { 42 }\nfn main() -> i32 { accept(true) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::closed_type_disjunctions_preserve_nominal_identity::unsigned",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nnewtype Token = i32;\ntypealias Scalar = i32;\nfn accept(x: T) -> i32 where T, requires T == Scalar or T == bool and T != i32 { 42 }\nfn main() -> i32 { accept(0u64) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "[E2237]"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::closed_type_disjunctions_preserve_nominal_identity::wrapped",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nnewtype Token = i32;\ntypealias Scalar = i32;\nfn accept(x: T) -> i32 where T, requires T == Scalar or T == bool and T != i32 { 42 }\nfn main() -> i32 { accept(0.as(Token)) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "[E2237]"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf2_generic_error_dispatch_identity_pack_tuple_and_tagged_pack::pack_rev_lit",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn TaggedPack<T, value: T, ...Es: meta.List<Type>> -> Type { T }\nconst items: meta.List<Type> = [u8, u64];\nconst reversed: meta.List<Type> = [u64, u8];\ntypealias Left = Pack<.Es = [u8, u64]>;\ntypealias Right = Pack<.Es = [u64, u8]>;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 12,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-2 generic error dispatch identity for Pack<.Es = [u8, u64]> vs Pack<.Es = [u64, u8]>."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf2_generic_error_dispatch_identity_pack_tuple_and_tagged_pack::pack_len_lit",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn TaggedPack<T, value: T, ...Es: meta.List<Type>> -> Type { T }\nconst items: meta.List<Type> = [u8, u64];\nconst reversed: meta.List<Type> = [u64, u8];\ntypealias Left = Pack<.Es = [u8, u64]>;\ntypealias Right = Pack<.Es = [u8]>;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 12,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-2 generic error dispatch identity for Pack<.Es = [u8, u64]> vs Pack<.Es = [u8]>."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf2_generic_error_dispatch_identity_pack_tuple_and_tagged_pack::pack_pos_vs_lit",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn TaggedPack<T, value: T, ...Es: meta.List<Type>> -> Type { T }\nconst items: meta.List<Type> = [u8, u64];\nconst reversed: meta.List<Type> = [u64, u8];\ntypealias Left = Pack<u8, u64>;\ntypealias Right = Pack<.Es = [u8, u64]>;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 22,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-2 generic error dispatch identity for Pack<u8, u64> vs Pack<.Es = [u8, u64]>."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf2_generic_error_dispatch_identity_pack_tuple_and_tagged_pack::pack_pos_vs_items",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn TaggedPack<T, value: T, ...Es: meta.List<Type>> -> Type { T }\nconst items: meta.List<Type> = [u8, u64];\nconst reversed: meta.List<Type> = [u64, u8];\ntypealias Left = Pack<u8, u64>;\ntypealias Right = Pack<.Es = items>;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 22,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-2 generic error dispatch identity for Pack<u8, u64> vs Pack<.Es = items>."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf2_generic_error_dispatch_identity_pack_tuple_and_tagged_pack::pack_lit_vs_items",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn TaggedPack<T, value: T, ...Es: meta.List<Type>> -> Type { T }\nconst items: meta.List<Type> = [u8, u64];\nconst reversed: meta.List<Type> = [u64, u8];\ntypealias Left = Pack<.Es = [u8, u64]>;\ntypealias Right = Pack<.Es = items>;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 22,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-2 generic error dispatch identity for Pack<.Es = [u8, u64]> vs Pack<.Es = items>."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf2_generic_error_dispatch_identity_pack_tuple_and_tagged_pack::pack_pos_rev",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn TaggedPack<T, value: T, ...Es: meta.List<Type>> -> Type { T }\nconst items: meta.List<Type> = [u8, u64];\nconst reversed: meta.List<Type> = [u64, u8];\ntypealias Left = Pack<u8, u64>;\ntypealias Right = Pack<u64, u8>;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 12,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-2 generic error dispatch identity for Pack<u8, u64> vs Pack<u64, u8>."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf2_generic_error_dispatch_identity_pack_tuple_and_tagged_pack::pack_items_vs_rev",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn TaggedPack<T, value: T, ...Es: meta.List<Type>> -> Type { T }\nconst items: meta.List<Type> = [u8, u64];\nconst reversed: meta.List<Type> = [u64, u8];\ntypealias Left = Pack<.Es = items>;\ntypealias Right = Pack<.Es = reversed>;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 12,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-2 generic error dispatch identity for Pack<.Es = items> vs Pack<.Es = reversed>."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf2_generic_error_dispatch_identity_pack_tuple_and_tagged_pack::tuple_rev_lit",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn TaggedPack<T, value: T, ...Es: meta.List<Type>> -> Type { T }\nconst items: meta.List<Type> = [u8, u64];\nconst reversed: meta.List<Type> = [u64, u8];\ntypealias Left = Tuple<.Es = [u8, u64]>;\ntypealias Right = Tuple<.Es = [u64, u8]>;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 12,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-2 generic error dispatch identity for Tuple<.Es = [u8, u64]> vs Tuple<.Es = [u64, u8]>."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf2_generic_error_dispatch_identity_pack_tuple_and_tagged_pack::tuple_pos_vs_lit",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn TaggedPack<T, value: T, ...Es: meta.List<Type>> -> Type { T }\nconst items: meta.List<Type> = [u8, u64];\nconst reversed: meta.List<Type> = [u64, u8];\ntypealias Left = Tuple<u8, u64>;\ntypealias Right = Tuple<.Es = [u8, u64]>;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 22,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-2 generic error dispatch identity for Tuple<u8, u64> vs Tuple<.Es = [u8, u64]>."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf2_generic_error_dispatch_identity_pack_tuple_and_tagged_pack::tuple_lit_vs_items",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn TaggedPack<T, value: T, ...Es: meta.List<Type>> -> Type { T }\nconst items: meta.List<Type> = [u8, u64];\nconst reversed: meta.List<Type> = [u64, u8];\ntypealias Left = Tuple<.Es = [u8, u64]>;\ntypealias Right = Tuple<.Es = items>;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 22,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-2 generic error dispatch identity for Tuple<.Es = [u8, u64]> vs Tuple<.Es = items>."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf2_generic_error_dispatch_identity_pack_tuple_and_tagged_pack::tagged_pos_vs_lit",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn TaggedPack<T, value: T, ...Es: meta.List<Type>> -> Type { T }\nconst items: meta.List<Type> = [u8, u64];\nconst reversed: meta.List<Type> = [u64, u8];\ntypealias Left = TaggedPack<u8, 9u8, u8, u64>;\ntypealias Right = TaggedPack<u8, 9u8, .Es = [u8, u64]>;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 22,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-2 generic error dispatch identity for TaggedPack<u8, 9u8, u8, u64> vs TaggedPack<u8, 9u8, .Es = [u8, u64]>."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf2_generic_error_dispatch_identity_pack_tuple_and_tagged_pack::tagged_lit_vs_rev",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn TaggedPack<T, value: T, ...Es: meta.List<Type>> -> Type { T }\nconst items: meta.List<Type> = [u8, u64];\nconst reversed: meta.List<Type> = [u64, u8];\ntypealias Left = TaggedPack<u8, 9u8, .Es = [u8, u64]>;\ntypealias Right = TaggedPack<u8, 9u8, .Es = [u64, u8]>;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 12,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-2 generic error dispatch identity for TaggedPack<u8, 9u8, .Es = [u8, u64]> vs TaggedPack<u8, 9u8, .Es = [u64, u8]>."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::alias_Pack_unknown_name",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\ntypealias A = Pack<.Other = [u8, u64]>;\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(A, A);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in typealias (Pack, unknown_name)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::direct_Pack_unknown_name",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(Pack<.Other = [u8, u64]>, Pack<.Es = [u8, u64]>);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in direct expr (Pack, unknown_name)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::alias_Pack_duplicate_named",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\ntypealias A = Pack<.Es = [u8], .Es = [u64]>;\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(A, A);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in typealias (Pack, duplicate_named)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::direct_Pack_duplicate_named",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(Pack<.Es = [u8], .Es = [u64]>, Pack<.Es = [u8, u64]>);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in direct expr (Pack, duplicate_named)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::alias_Pack_mix_pos_then_named",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\ntypealias A = Pack<u8, .Es = [u64]>;\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(A, A);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in typealias (Pack, mix_pos_then_named)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::direct_Pack_mix_pos_then_named",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(Pack<u8, .Es = [u64]>, Pack<.Es = [u8, u64]>);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in direct expr (Pack, mix_pos_then_named)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::alias_Pack_mix_named_then_pos",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\ntypealias A = Pack<.Es = [u64], u8>;\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(A, A);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in typealias (Pack, mix_named_then_pos)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::direct_Pack_mix_named_then_pos",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(Pack<.Es = [u64], u8>, Pack<.Es = [u8, u64]>);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in direct expr (Pack, mix_named_then_pos)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::alias_Pack_non_type_list_elem",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\ntypealias A = Pack<.Es = [3i32]>;\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(A, A);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in typealias (Pack, non_type_list_elem)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::direct_Pack_non_type_list_elem",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(Pack<.Es = [3i32]>, Pack<.Es = [u8, u64]>);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in direct expr (Pack, non_type_list_elem)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::alias_Pack_non_list_full_pack",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\ntypealias A = Pack<.Es = u8>;\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(A, A);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in typealias (Pack, non_list_full_pack)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::direct_Pack_non_list_full_pack",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(Pack<.Es = u8>, Pack<.Es = [u8, u64]>);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in direct expr (Pack, non_list_full_pack)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::alias_Pack_non_type_positional",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\ntypealias A = Pack<3i32>;\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(A, A);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in typealias (Pack, non_type_positional)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::direct_Pack_non_type_positional",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(Pack<3i32>, Pack<.Es = [u8, u64]>);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in direct expr (Pack, non_type_positional)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::alias_Tuple_unknown_name",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\ntypealias A = Tuple<.Other = [u8, u64]>;\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(A, A);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in typealias (Tuple, unknown_name)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::direct_Tuple_unknown_name",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(Tuple<.Other = [u8, u64]>, Tuple<.Es = [u8, u64]>);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in direct expr (Tuple, unknown_name)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::alias_Tuple_duplicate_named",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\ntypealias A = Tuple<.Es = [u8], .Es = [u64]>;\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(A, A);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in typealias (Tuple, duplicate_named)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::direct_Tuple_duplicate_named",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(Tuple<.Es = [u8], .Es = [u64]>, Tuple<.Es = [u8, u64]>);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in direct expr (Tuple, duplicate_named)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::alias_Tuple_mix_pos_then_named",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\ntypealias A = Tuple<u8, .Es = [u64]>;\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(A, A);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in typealias (Tuple, mix_pos_then_named)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::direct_Tuple_mix_pos_then_named",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(Tuple<u8, .Es = [u64]>, Tuple<.Es = [u8, u64]>);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in direct expr (Tuple, mix_pos_then_named)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::alias_Tuple_mix_named_then_pos",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\ntypealias A = Tuple<.Es = [u64], u8>;\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(A, A);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in typealias (Tuple, mix_named_then_pos)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::direct_Tuple_mix_named_then_pos",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(Tuple<.Es = [u64], u8>, Tuple<.Es = [u8, u64]>);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in direct expr (Tuple, mix_named_then_pos)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::alias_Tuple_non_type_list_elem",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\ntypealias A = Tuple<.Es = [3i32]>;\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(A, A);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in typealias (Tuple, non_type_list_elem)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::direct_Tuple_non_type_list_elem",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(Tuple<.Es = [3i32]>, Tuple<.Es = [u8, u64]>);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in direct expr (Tuple, non_type_list_elem)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::alias_Tuple_non_list_full_pack",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\ntypealias A = Tuple<.Es = u8>;\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(A, A);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in typealias (Tuple, non_list_full_pack)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::direct_Tuple_non_list_full_pack",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(Tuple<.Es = u8>, Tuple<.Es = [u8, u64]>);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in direct expr (Tuple, non_list_full_pack)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::alias_Tuple_non_type_positional",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\ntypealias A = Tuple<3i32>;\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(A, A);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in typealias (Tuple, non_type_positional)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nf3_rejects_invalid_named_and_variadic_args_in_alias_and_direct_expr::direct_Tuple_non_type_positional",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "pure comptime fn Pack<...Es: meta.List<Type>> -> Type { i32 }\npure comptime fn same(x: Type, y: Type) -> bool = x == y;\nconst eq = same(Tuple<3i32>, Tuple<.Es = [u8, u64]>);\nfn main() -> i32 { if eq { 1i32 } else { 0i32 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "NF-3 rejects invalid variadic/named args in direct expr (Tuple, non_type_positional)."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_value_arguments_respect_integer_domains::valid_u8_0",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "struct Key where N: u8 { n: i32 } fn read(x: Key<255>) -> i32 = x.n; fn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Nominal value arg 255 within u8 domain succeeds."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_value_arguments_respect_integer_domains::invalid_u8_0",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Key where N: u8 { n: i32 } fn read(x: Key<256>) -> i32 = x.n; fn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "u8"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Nominal value arg 256 outside u8 domain fails with E2202."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_value_arguments_respect_integer_domains::valid_u8_1",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "struct Key where N: u8 { n: i32 } fn read(x: Key<0>) -> i32 = x.n; fn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Nominal value arg 0 within u8 domain succeeds."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_value_arguments_respect_integer_domains::invalid_u8_1",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Key where N: u8 { n: i32 } fn read(x: Key<-1>) -> i32 = x.n; fn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "u8"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Nominal value arg -1 outside u8 domain fails with E2202."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_value_arguments_respect_integer_domains::valid_i8_2",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "struct Key where N: i8 { n: i32 } fn read(x: Key<-128>) -> i32 = x.n; fn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Nominal value arg -128 within i8 domain succeeds."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_value_arguments_respect_integer_domains::invalid_i8_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Key where N: i8 { n: i32 } fn read(x: Key<-129>) -> i32 = x.n; fn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "i8"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Nominal value arg -129 outside i8 domain fails with E2202."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_value_arguments_respect_integer_domains::valid_i8_3",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "struct Key where N: i8 { n: i32 } fn read(x: Key<127>) -> i32 = x.n; fn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Nominal value arg 127 within i8 domain succeeds."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_value_arguments_respect_integer_domains::invalid_i8_3",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Key where N: i8 { n: i32 } fn read(x: Key<128>) -> i32 = x.n; fn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "i8"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Nominal value arg 128 outside i8 domain fails with E2202."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_value_arguments_respect_integer_domains::valid_i64_4",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "struct Key where N: i64 { n: i32 } fn read(x: Key<-9223372036854775808>) -> i32 = x.n; fn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Nominal value arg -9223372036854775808 within i64 domain succeeds."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_value_arguments_respect_integer_domains::invalid_i64_4",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Key where N: i64 { n: i32 } fn read(x: Key<-9223372036854775809>) -> i32 = x.n; fn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "i64"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Nominal value arg -9223372036854775809 outside i64 domain fails with E2202."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_value_arguments_respect_integer_domains::valid_u128_5",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "struct Key where N: u128 { n: i32 } fn read(x: Key<340282366920938463463374607431768211455>) -> i32 = x.n; fn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Nominal value arg 340282366920938463463374607431768211455 within u128 domain succeeds."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::nominal_value_arguments_respect_integer_domains::invalid_u128_5",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Key where N: u128 { n: i32 } fn read(x: Key<340282366920938463463374607431768211456>) -> i32 = x.n; fn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "u128"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Nominal value arg 340282366920938463463374607431768211456 outside u128 domain fails with E2202."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::function_value_clauses_respect_their_integer_domain::valid_u8",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "fn value() -> u8 where N: u8 = N; fn main() -> i32 = value<255>().as(i32);\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Function value clause 255 within u8 succeeds."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::function_value_clauses_respect_their_integer_domain::invalid_u8_pos",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn value() -> u8 where N: u8 = N; fn main() -> i32 = value<256>().as(i32);\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "u8"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Function value clause 256 outside u8 fails with E2202."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::function_value_clauses_respect_their_integer_domain::invalid_u8_named",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn value() -> u8 where N: u8 = N; fn main() -> i32 = value<.N = 256>().as(i32);\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "u8"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Function value clause .N = 256 outside u8 fails with E2202."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::function_value_clauses_respect_their_integer_domain::valid_i8",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "fn value() -> i8 where N: i8 = N; fn main() -> i32 = value<-128>().as(i32);\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Function value clause -128 within i8 succeeds."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::function_value_clauses_respect_their_integer_domain::invalid_i8_pos",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn value() -> i8 where N: i8 = N; fn main() -> i32 = value<-129>().as(i32);\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "i8"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Function value clause -129 outside i8 fails with E2202."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::function_value_clauses_respect_their_integer_domain::invalid_i8_named",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn value() -> i8 where N: i8 = N; fn main() -> i32 = value<.N = -129>().as(i32);\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "i8"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Function value clause .N = -129 outside i8 fails with E2202."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::function_value_clauses_respect_their_integer_domain::valid_usize",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "fn value() -> usize where N: usize = N; fn main() -> i32 = value<0>().as(i32);\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Function value clause 0 within usize succeeds."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::function_value_clauses_respect_their_integer_domain::invalid_usize_pos",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn value() -> usize where N: usize = N; fn main() -> i32 = value<-1>().as(i32);\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "usize"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Function value clause -1 outside usize fails with E2202."
+    },
+    {
+      "id": "fcu_nf_identity_and_layout_domain_e2e::function_value_clauses_respect_their_integer_domain::invalid_usize_named",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "fn value() -> usize where N: usize = N; fn main() -> i32 = value<.N = -1>().as(i32);\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "usize"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "Function value clause .N = -1 outside usize fails with E2202."
+    }
+  ]
+}

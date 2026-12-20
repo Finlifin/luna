@@ -1,0 +1,2009 @@
+{
+  "source_rs": "compiler/luna/tests/fcu_trait_coherence_and_copy_e2e.rs",
+  "group": "e2e_semantics",
+  "cases": [
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0025_c25a_cross_phase_overlap_rejected_and_complementary_accepted::0025_c25a_overlap",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse attrs.comptime_phase;\n\ntrait Dual {\n    fn rt(*self) -> i32;\n    ^comptime_phase\n    comptime fn ct(self) -> i32;\n}\n\nstruct Pair where A, B { a: A, b: B }\nstruct TagA {}\nstruct TagB {}\n\nimpl Dual for Pair<TagA, T> where T {\n    fn rt(*self) -> i32 { 1i32 }\n}\n\ncomptime impl Dual for Pair<U, TagB> where U {\n    ^comptime_phase\n    comptime fn ct(self) -> i32 { 2i32 }\n}\n\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [
+          "2601|COHERENCE_OVERLAP"
+        ],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0025 ──────────────────────────────────────────────────────────────── [any-of(2601, COHERENCE_OVERLAP)]"
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0025_c25a_cross_phase_overlap_rejected_and_complementary_accepted::0025_c25a_complementary_ok",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nuse attrs.comptime_phase;\n\ntrait Dual {\n    fn rt(*self) -> i32;\n    ^comptime_phase\n    comptime fn ct(self) -> i32;\n}\n\nstruct DeviceTag { code: i32 }\n\nimpl Dual for T where T {\n    fn rt(*self) -> i32 { 1i32 }\n}\n\ncomptime impl Dual for T where T {\n    ^comptime_phase\n    comptime fn ct(self) -> i32 { 10i32 }\n}\n\nimpl Dual for DeviceTag {\n    fn rt(*self) -> i32 { self.code.* }\n}\n\ncomptime impl Dual for DeviceTag {\n    ^comptime_phase\n    comptime fn ct(self) -> i32 { self.code }\n}\n\nconst C: i32 = comptime { (DeviceTag { code: 42i32 }).ct() };\nfn main() -> i32 {\n    let d = DeviceTag { code: 7i32 };\n    d.rt() + C\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0025 ────────────────────────────────────────────────────────────────"
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0025_c25a_cross_phase_overlap_rejected_and_complementary_accepted::0025_c25a_complementary_run",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse attrs.comptime_phase;\n\ntrait Dual {\n    fn rt(*self) -> i32;\n    ^comptime_phase\n    comptime fn ct(self) -> i32;\n}\n\nstruct DeviceTag { code: i32 }\n\nimpl Dual for T where T {\n    fn rt(*self) -> i32 { 1i32 }\n}\n\ncomptime impl Dual for T where T {\n    ^comptime_phase\n    comptime fn ct(self) -> i32 { 10i32 }\n}\n\nimpl Dual for DeviceTag {\n    fn rt(*self) -> i32 { self.code.* }\n}\n\ncomptime impl Dual for DeviceTag {\n    ^comptime_phase\n    comptime fn ct(self) -> i32 { self.code }\n}\n\nconst C: i32 = comptime { (DeviceTag { code: 42i32 }).ct() };\nfn main() -> i32 {\n    let d = DeviceTag { code: 7i32 };\n    d.rt() + C\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 49,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0025 ────────────────────────────────────────────────────────────────"
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0025_c25b_specialized_missing_phase_does_not_fallback_to_blanket::0025_c25b_missing_phase",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse attrs.comptime_phase;\n\ntrait Dual {\n    fn rt(*self) -> i32;\n    ^comptime_phase\n    comptime fn ct(self) -> i32;\n}\n\nimpl Dual for T where T {\n    fn rt(*self) -> i32 { 1i32 }\n}\n\ncomptime impl Dual for T where T {\n    ^comptime_phase\n    comptime fn ct(self) -> i32 { 10i32 }\n}\n\nimpl Dual for i32 {\n    fn rt(*self) -> i32 { 2i32 }\n}\n\nconst C: i32 = comptime { (5i32).ct() };\nfn main() -> i32 { C }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0025_c25b_specialized_missing_phase_does_not_fallback_to_blanket::0025_c25b_explicit_missing",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nuse attrs.comptime_phase;\n\ntrait Dual {\n    fn rt(*self) -> i32;\n    ^comptime_phase\n    comptime fn ct(self) -> i32;\n}\n\nimpl Dual for T where T {\n    fn rt(*self) -> i32 { 1i32 }\n}\n\ncomptime impl Dual for T where T {\n    ^comptime_phase\n    comptime fn ct(self) -> i32 { 10i32 }\n}\n\nimpl Dual for i32 {\n    fn rt(*self) -> i32 { 2i32 }\n}\n\nconst C: i32 = comptime { (5i32).as(Dual).ct() };\nfn main() -> i32 { C }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0025_c25b_specialized_missing_phase_does_not_fallback_to_blanket::0025_c25b_complete_run",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nuse attrs.comptime_phase;\n\ntrait Dual {\n    fn rt(*self) -> i32;\n    ^comptime_phase\n    comptime fn ct(self) -> i32;\n}\n\nimpl Dual for T where T {\n    fn rt(*self) -> i32 { 1i32 }\n}\n\ncomptime impl Dual for T where T {\n    ^comptime_phase\n    comptime fn ct(self) -> i32 { 10i32 }\n}\n\nimpl Dual for i32 {\n    fn rt(*self) -> i32 { 2i32 }\n}\n\ncomptime impl Dual for i32 {\n    ^comptime_phase\n    comptime fn ct(self) -> i32 { 25i32 }\n}\n\nconst C: i32 = comptime { (5i32).ct() };\nfn main() -> i32 { C }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 25,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0025_c25c_pure_comptime_trait_requires_comptime_impl_and_derive::0025_c25c_bad_impl",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npure comptime trait OnlyCt {\n    comptime fn val(self) -> i32;\n}\n\nstruct S { x: i32 }\n\nimpl OnlyCt for S {\n    comptime fn val(self) -> i32 { self.x }\n}\n\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0025_c25c_pure_comptime_trait_requires_comptime_impl_and_derive::0025_c25c_bad_derive",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npure comptime trait OnlyCt {\n    comptime fn val(self) -> i32 { 1i32 }\n}\n\nstruct S { x: i32 }\n\nderive OnlyCt for S;\n\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0025_c25c_pure_comptime_trait_requires_comptime_impl_and_derive::0025_c25c_good_impl",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npure comptime trait OnlyCt {\n    comptime fn val(self) -> i32;\n}\n\nstruct S { x: i32 }\n\ncomptime impl OnlyCt for S {\n    comptime fn val(self) -> i32 { self.x }\n}\n\nconst V: i32 = comptime { (S { x: 19i32 }).val() };\nfn main() -> i32 { V }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 19,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0025_c25d_closure_subject_forbidden_for_user_impl::0025_c25d_closure_impl",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Marker { fn mark(*self) -> i32; }\n\nimpl Marker for %c fn() -> i32 where c: Type.vars.Closure {\n    fn mark(*self) -> i32 { 1i32 }\n}\n\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0025_c25d_closure_subject_forbidden_for_user_impl::0025_c25d_blanket_closure_call",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Marker { fn mark(*self) -> i32; }\n\nimpl Marker for T where T {\n    fn mark(*self) -> i32 { 1i32 }\n}\n\nfn main() -> i32 {\n    let base: i32 = 41i32;\n    let f = |x: i32| -> i32 { x + base };\n    f.as(Marker).mark()\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0025_c25d_closure_subject_forbidden_for_user_impl::0025_c25d_blanket_bound_closure",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Marker { fn mark(*self) -> i32; }\n\nimpl Marker for T where T {\n    fn mark(*self) -> i32 { 1i32 }\n}\n\nfn use_marker(x: X) -> i32 where X :- Marker {\n    x.as(Marker).mark()\n}\n\nfn main() -> i32 {\n    let base: i32 = 41i32;\n    let f = |x: i32| -> i32 { x + base };\n    use_marker(f)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0029_copy_impl_and_derive_reject_drop_and_non_copy_fields::0029_c29_a1_impl_copy_drop_field",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Inner { id: i32, log: *i32 }\nimpl Drop for Inner {\n    fn drop(*self) { self.log.*.* = self.log.*.* + 1i32; }\n}\nimpl Clone for Inner {\n    fn clone(*self) -> Self { Inner { id: self.id.*, log: self.log.* } }\n}\nstruct Wrap { inner: Inner }\nderive Clone for Wrap;\nimpl Copy for Wrap {}\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0029 ────────────────────────────────────────────────────────────────"
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0029_copy_impl_and_derive_reject_drop_and_non_copy_fields::0029_c29_a2_derive_copy_drop_field",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Inner { id: i32, log: *i32 }\nimpl Drop for Inner {\n    fn drop(*self) { self.log.*.* = self.log.*.* + 1i32; }\n}\nimpl Clone for Inner {\n    fn clone(*self) -> Self { Inner { id: self.id.*, log: self.log.* } }\n}\nstruct Wrap { inner: Inner }\nderive Clone for Wrap;\nderive Copy for Wrap;\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0029 ────────────────────────────────────────────────────────────────"
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0029_copy_impl_and_derive_reject_drop_and_non_copy_fields::0029_c29_b_derive_copy_non_copy_field",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Ticket { id: i32 }\nimpl Clone for Ticket {\n    fn clone(*self) -> Self { Ticket { id: self.id.* } }\n}\nstruct Wrap { t: Ticket }\nderive Clone for Wrap;\nderive Copy for Wrap;\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0029 ────────────────────────────────────────────────────────────────"
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0029_copy_impl_and_derive_reject_drop_and_non_copy_fields::0029_c29_c_non_clone_field",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct NonClone { id: i32 }\nstruct Wrap { inner: NonClone }\nderive Clone for Wrap;\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0029 ────────────────────────────────────────────────────────────────"
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0029_copy_impl_and_derive_reject_drop_and_non_copy_fields::0029_c29_direct_drop_after_copy",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Handle { id: i32 }\nimpl Clone for Handle {\n    fn clone(*self) -> Self { Handle { id: self.id.* } }\n}\nimpl Copy for Handle {}\nimpl Drop for Handle {\n    fn drop(*self) {}\n}\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0029 ────────────────────────────────────────────────────────────────"
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0029_copy_impl_and_derive_reject_drop_and_non_copy_fields::0029_c29_transitive_drop",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Inner { id: i32 }\nimpl Drop for Inner { fn drop(*self) {} }\nimpl Clone for Inner { fn clone(*self) -> Self { Inner { id: self.id.* } } }\nstruct Mid { inner: Inner }\nderive Clone for Mid;\nstruct Outer { mid: Mid }\nderive Clone for Outer;\nimpl Copy for Outer {}\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0029 ────────────────────────────────────────────────────────────────"
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0029_copy_impl_and_derive_reject_drop_and_non_copy_fields::0029_c29_d_enum_non_copy_payload",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Ticket { id: i32 }\nimpl Clone for Ticket {\n    fn clone(*self) -> Self { Ticket { id: self.id.* } }\n}\nenum Choice {\n    num(i32),\n    hold(Ticket),\n}\nderive Clone for Choice;\nimpl Copy for Choice {}\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0029 ────────────────────────────────────────────────────────────────"
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0029_copy_impl_and_derive_reject_drop_and_non_copy_fields::0029_c29_e_generic_missing_bound",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Wrap where T { inner: T }\nimpl Clone for Wrap<T> where T :- Clone {\n    fn clone(*self) -> Self { Wrap<T> { inner: self.inner.clone() } }\n}\nimpl Copy for Wrap<T> where T {}\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0029 ────────────────────────────────────────────────────────────────"
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0029_copy_impl_and_derive_reject_drop_and_non_copy_fields::0029_c29_f_optional_drop_field",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Inner { id: i32 }\nimpl Drop for Inner {\n    fn drop(*self) {}\n}\nimpl Clone for Inner {\n    fn clone(*self) -> Self { Inner { id: self.id.* } }\n}\nstruct Wrap { maybe: ?Inner }\nderive Clone for Wrap;\nimpl Copy for Wrap {}\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0029 ────────────────────────────────────────────────────────────────"
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0029_copy_impl_and_derive_reject_drop_and_non_copy_fields::0029_c29_f_tuple_drop_field",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nstruct Inner { id: i32 }\nimpl Drop for Inner { fn drop(*self) {} }\nimpl Clone for Inner { fn clone(*self) -> Self { Inner { id: self.id.* } } }\nstruct Wrap { pair: (i32, Inner) }\nderive Clone for Wrap;\nimpl Copy for Wrap {}\nfn main() -> i32 { 0i32 }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0029 ────────────────────────────────────────────────────────────────"
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0029_copy_impl_and_derive_reject_drop_and_non_copy_fields::0029_legal_copy_ok",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nstruct Inner { id: i32 }\nimpl Drop for Inner {\n    fn drop(*self) {}\n}\n\nstruct Point { x: i32, y: i32 }\nderive Clone, Copy for Point;\n\nstruct PtrHolder { p: *Inner }\nderive Clone, Copy for PtrHolder;\n\nstruct Boxed where T { value: T }\nderive Clone for Boxed<T> where T :- Clone;\nderive Copy for Boxed<T> where T :- Copy;\n\nenum Small {\n    none,\n    pt(Point),\n}\nderive Clone, Copy for Small;\n\nfn main() -> i32 {\n    let p = Point { x: 10i32, y: 20i32 };\n    let q = p;\n    let b = Boxed<Point> { value: q };\n    let b2 = b;\n    p.x + b2.value.y\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0029 ────────────────────────────────────────────────────────────────"
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::issue_0029_copy_impl_and_derive_reject_drop_and_non_copy_fields::0029_legal_copy_run",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nstruct Inner { id: i32 }\nimpl Drop for Inner {\n    fn drop(*self) {}\n}\n\nstruct Point { x: i32, y: i32 }\nderive Clone, Copy for Point;\n\nstruct PtrHolder { p: *Inner }\nderive Clone, Copy for PtrHolder;\n\nstruct Boxed where T { value: T }\nderive Clone for Boxed<T> where T :- Clone;\nderive Copy for Boxed<T> where T :- Copy;\n\nenum Small {\n    none,\n    pt(Point),\n}\nderive Clone, Copy for Small;\n\nfn main() -> i32 {\n    let p = Point { x: 10i32, y: 20i32 };\n    let q = p;\n    let b = Boxed<Point> { value: q };\n    let b2 = b;\n    p.x + b2.value.y\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 30,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": "── Issue 0029 ────────────────────────────────────────────────────────────────"
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::unqualified_member_requires_a_unique_trait_source::ambiguous",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Count { n: i32 } trait Left { fn get(*self) -> i32; } impl Left for Count { fn get(*self) -> i32 = self.n.*; } trait Right { fn get(*self) -> i32; } impl Right for Count { fn get(*self) -> i32 = 1; } fn main() -> i32 { let x = Count { n: 42 } x.get() }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "ambiguous trait member `get` from Left, Right"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::unqualified_member_requires_a_unique_trait_source::qualified",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "struct Count { n: i32 } trait Left { fn get(*self) -> i32; } impl Left for Count { fn get(*self) -> i32 = self.n.*; } trait Right { fn get(*self) -> i32; } impl Right for Count { fn get(*self) -> i32 = 1; } fn main() -> i32 { let x = Count { n: 42 } x.as(Left).get() }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::unqualified_member_requires_a_unique_trait_source::ambiguous_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "struct Count { n: i32 } trait Right { fn get(*self) -> i32; } impl Right for Count { fn get(*self) -> i32 = 1; } trait Left { fn get(*self) -> i32; } impl Left for Count { fn get(*self) -> i32 = self.n.*; } fn main() -> i32 { let x = Count { n: 42 } x.get() }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "ambiguous trait member `get` from Left, Right"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::unqualified_member_requires_a_unique_trait_source::qualified_2",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "struct Count { n: i32 } trait Right { fn get(*self) -> i32; } impl Right for Count { fn get(*self) -> i32 = 1; } trait Left { fn get(*self) -> i32; } impl Left for Count { fn get(*self) -> i32 = self.n.*; } fn main() -> i32 { let x = Count { n: 42 } x.as(Left).get() }"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::derivation_requires_a_registered_strategy_and_complete_output::explicit",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\ntrait Read { fn get(*self) -> i32; }\nstruct Count { n: i32 }\nderive fn by_field for Read { fn get(*self) -> i32 = self.n.*; }\nderive Read.use(by_field) for Count;\npub fn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::derivation_requires_a_registered_strategy_and_complete_output::unmarked",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Read { fn get(*self) -> i32; }\nstruct Count { n: i32 }\nderive fn by_field for Read { fn get(*self) -> i32 = self.n.*; }\nderive Read for Count;\npub fn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "no default derivation"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::derivation_requires_a_registered_strategy_and_complete_output::empty",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Read { fn get(*self) -> i32; }\nstruct Count { n: i32 }\nderive fn by_field for Read {  }\nderive Read.use(by_field) for Count;\npub fn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "missing required member"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::derivation_requires_a_registered_strategy_and_complete_output::marker",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "trait Marker {} struct Count {} derive Marker for Count;"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "no default derivation"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::generated_signatures_are_checked_even_without_a_call::valid_generated",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\ntrait Read { fn get(*self, n: i32) -> i32; }\nstruct Count { n: i32 }\nderive fn by_field for Read { fn get(*self, n: i32) -> i32 = self.n.* + n; }\nderive Read.use(by_field) for Count;\npub fn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::generated_signatures_are_checked_even_without_a_call::return",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Read { fn get(*self, n: i32) -> i32; }\nstruct Count { n: i32 }\nderive fn by_field for Read { fn get(*self, n: i32) -> bool = false; }\nderive Read.use(by_field) for Count;\npub fn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "return type"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::generated_signatures_are_checked_even_without_a_call::argument",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Read { fn get(*self, n: i32) -> i32; }\nstruct Count { n: i32 }\nderive fn by_field for Read { fn get(*self, n: bool) -> i32 = 0; }\nderive Read.use(by_field) for Count;\npub fn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "parameter 2"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::generated_signatures_are_checked_even_without_a_call::arity",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Read { fn get(*self, n: i32) -> i32; }\nstruct Count { n: i32 }\nderive fn by_field for Read { fn get(*self) -> i32 = 0; }\nderive Read.use(by_field) for Count;\npub fn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "parameter(s)"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::specialization_keeps_the_bound_member_source",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\ntrait Read { fn get(*self) -> i32; }\nstruct Count { n: i32 }\nimpl Read for Count { fn get(*self) -> i32 = self.n.*; }\nimpl Count { fn get(*self) -> i32 = 1; }\nfn read(x: T, y: Count) -> i32 where T :- Read = x.get() + y.get();\nfn main() -> i32 = read(Count { n: 41 }, Count { n: 0 });\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::specialization_keeps_the_default_method_source",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\ntrait Read { fn get(*self) -> i32; fn twice(*self) -> i32 { self.get() + self.get() } }\nstruct Count { n: i32 }\nimpl Read for Count { fn get(*self) -> i32 = self.n.*; }\nimpl Count { fn get(*self) -> i32 = 1; }\nfn main() -> i32 { let a = Count { n: 21 }; a.twice() }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        2
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::lexical_bounds_require_a_unique_member_source::bound_collision",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Read { fn get(*self) -> i32; }\ntrait Other { fn get(*self) -> i32; }\nstruct Count { n: i32 }\nimpl Read for Count { fn get(*self) -> i32 = self.n.*; }\nimpl Other for Count { fn get(*self) -> i32 = 0; }\nfn read(x: T) -> i32 where T :- Read + Other = x.get();\nfn main() -> i32 = read(Count { n: 42 });\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "ambiguous trait member `get` from Other, Read"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::lexical_bounds_require_a_unique_member_source::bound_collision_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Read { fn get(*self) -> i32; }\ntrait Other { fn get(*self) -> i32; }\nstruct Count { n: i32 }\nimpl Read for Count { fn get(*self) -> i32 = self.n.*; }\nimpl Other for Count { fn get(*self) -> i32 = 0; }\nfn read(x: T) -> i32 where T :- Other + Read = x.get();\nfn main() -> i32 = read(Count { n: 42 });\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "ambiguous trait member `get` from Other, Read"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::lexical_bounds_require_a_unique_member_source::inherited_collision",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Read { fn get(*self) -> i32; }\ntrait Other { fn get(*self) -> i32; }\nstruct Count { n: i32 }\nimpl Read for Count { fn get(*self) -> i32 = self.n.*; }\nimpl Other for Count { fn get(*self) -> i32 = 0; }\nfn read(x: T) -> i32 where T :- Both = x.get();\nfn main() -> i32 = read(Count { n: 42 });\n trait Both :- Read + Other {} impl Both for Count {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "ambiguous trait member `get` from Other, Read"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::lexical_bounds_require_a_unique_member_source::inherited_collision_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Read { fn get(*self) -> i32; }\ntrait Other { fn get(*self) -> i32; }\nstruct Count { n: i32 }\nimpl Read for Count { fn get(*self) -> i32 = self.n.*; }\nimpl Other for Count { fn get(*self) -> i32 = 0; }\nfn read(x: T) -> i32 where T :- Both = x.get();\nfn main() -> i32 = read(Count { n: 42 });\n trait Both :- Other + Read {} impl Both for Count {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "ambiguous trait member `get` from Other, Read"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::lexical_bounds_require_a_unique_member_source::diamond",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\ntrait Read { fn get(*self) -> i32; }\ntrait Other { fn get(*self) -> i32; }\nstruct Count { n: i32 }\nimpl Read for Count { fn get(*self) -> i32 = self.n.*; }\nimpl Other for Count { fn get(*self) -> i32 = 0; }\nfn read(x: T) -> i32 where T :- Both = x.get();\nfn main() -> i32 = read(Count { n: 42 });\n trait Left :- Read {} trait Right :- Read {} trait Both :- Left + Right {} impl Left for Count {} impl Right for Count {} impl Both for Count {}"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::lexical_bounds_require_a_unique_member_source::bound_explicit",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\ntrait Read { fn get(*self) -> i32; }\ntrait Other { fn get(*self) -> i32; }\nstruct Count { n: i32 }\nimpl Read for Count { fn get(*self) -> i32 = self.n.*; }\nimpl Other for Count { fn get(*self) -> i32 = 0; }\nfn read(x: T) -> i32 where T :- Read + Other = x.as(Read).get();\nfn main() -> i32 = read(Count { n: 42 });\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::associated_family_binds_declared_inputs_before_reduction::family_named",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\ntrait Family {\n    assoc Out: for<S: Type, T: Type> Type = |x: Type, y: Type| -> Type { x }\n}\nstruct Data {}\nimpl Family for Data {}\nfn take(n: Data.Out<.T = bool, .S = i32>) -> i32 { n }\nfn main() -> i32 { take(42) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::associated_family_binds_declared_inputs_before_reduction::extra",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Family {\n    assoc Out: for<S: Type, T: Type> Type = |x: Type, y: Type| -> Type { x }\n}\nstruct Data {}\nimpl Family for Data {}\nfn take(n: Data.Out<i32, bool, i32>) -> i32 { n }\nfn main() -> i32 { take(42) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::associated_family_binds_declared_inputs_before_reduction::missing",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Family {\n    assoc Out: for<S: Type, T: Type> Type = |x: Type, y: Type| -> Type { x }\n}\nstruct Data {}\nimpl Family for Data {}\nfn take(n: Data.Out<i32>) -> i32 { n }\nfn main() -> i32 { take(42) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::associated_family_binds_declared_inputs_before_reduction::unknown",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Family {\n    assoc Out: for<S: Type, T: Type> Type = |x: Type, y: Type| -> Type { x }\n}\nstruct Data {}\nimpl Family for Data {}\nfn take(n: Data.Out<i32, .x = bool>) -> i32 { n }\nfn main() -> i32 { take(42) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::associated_family_binds_declared_inputs_before_reduction::duplicate",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Family {\n    assoc Out: for<S: Type, T: Type> Type = |x: Type, y: Type| -> Type { x }\n}\nstruct Data {}\nimpl Family for Data {}\nfn take(n: Data.Out<i32, .S = i32>) -> i32 { n }\nfn main() -> i32 { take(42) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::associated_family_binds_declared_inputs_before_reduction::domain",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Family {\n    assoc Out: for<S: Type, T: Type> Type = |x: Type, y: Type| -> Type { x }\n}\nstruct Data {}\nimpl Family for Data {}\nfn take(n: Data.Out<i32, 42>) -> i32 { n }\nfn main() -> i32 { take(42) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::associated_equations_reject_cycles_before_use::used_cycle",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Source {\n    assoc Item: Type;\n    fn get(*self) -> Self.Item;\n}\nstruct Data { n: i32 }\nimpl Source for Data {\n    assoc Item: Type = Self.Item;\n    fn get(*self) -> i32 { self.n.* }\n}\nfn fetch(p: *A) -> A.Item\nwhere A :- Source\n{ p.get() }\nfn main() -> i32 { let d = Data { n: 42 } fetch(d.ref) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "cyclic associated type"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::associated_equations_reject_cycles_before_use::assoc_cycle",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Source { assoc Item: Type; assoc Other: Type; }\nstruct Data {}\nimpl Source for Data {\n    assoc Item: Type = Self.Item;\n    assoc Other: Type = ?Self.Item;\n}\nfn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "cyclic associated type"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::associated_equations_reject_cycles_before_use::assoc_cycle_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Source { assoc Item: Type; assoc Other: Type; }\nstruct Data {}\nimpl Source for Data {\n    assoc Item: Type = Self.Other;\n    assoc Other: Type = ?Self.Item;\n}\nfn main() -> i32 = 0;\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "cyclic associated type"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::associated_defaults_follow_the_selected_implementation::default_type",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\ntrait Source {\n    assoc Item: Type = i32;\n    fn get(*self) -> Self.Item;\n}\nstruct Data { n: i32 }\nimpl Source for Data {\n    fn get(*self) -> i32 { self.n.* }\n}\nfn fetch(p: *A) -> A.Item\nwhere A :- Source\n{ p.get() }\nfn main() -> i32 { let d = Data { n: 42 } fetch(d.ref) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::associated_defaults_follow_the_selected_implementation::override_type",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\ntrait Source {\n    assoc Item: Type = bool;\n    fn get(*self) -> Self.Item;\n}\nstruct Data { n: i32 }\nimpl Source for Data { assoc Item: Type = i32;\n    fn get(*self) -> i32 { self.n.* }\n}\nfn fetch(p: *A) -> A.Item\nwhere A :- Source\n{ p.get() }\nfn main() -> i32 { let d = Data { n: 42 } fetch(d.ref) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::signature_projection_requires_a_unique_member::valid",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\ntrait Source { assoc Item: Type; }\ntrait Other { assoc Item: Type; }\nfn pass(x: *T.Item) -> &x *T.Item where T :- Source { x }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::signature_projection_requires_a_unique_member::missing",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Source { assoc Item: Type; }\ntrait Other { assoc Item: Type; }\nfn pass(x: *T.Missing) -> &x *T.Missing where T :- Source { x }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "no trait bound supplies associated member"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::signature_projection_requires_a_unique_member::ambiguous",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Source { assoc Item: Type; }\ntrait Other { assoc Item: Type; }\nfn pass(x: *T.Item) -> &x *T.Item where T :- Source + Other { x }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "ambiguous associated member"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::projected_receiver_requires_a_stable_source::missing_projected_bound",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Source {\n    assoc Item: Type;\n    fn get(self) -> Self.Item;\n}\ntrait Read { fn read(self) -> i32; }\nstruct Entry { n: i32 }\nimpl Read for Entry { fn read(self) -> i32 { self.n } }\nimpl Entry { fn read(self) -> i32 { 1 } }\nstruct Data { value: Entry }\nimpl Source for Data {\n    assoc Item: Type = Entry;\n    fn get(self) -> Entry { self.value }\n}\nfn fetch(p: A) -> i32\nwhere A :- Source\n{ p.get().read() }\nfn main() -> i32 { fetch(Data { value: Entry { n: 42 } }) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "no field `read`"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::projected_receiver_requires_a_stable_source::projected_bound",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\ntrait Source {\n    assoc Item: Type;\n    fn get(self) -> Self.Item;\n}\ntrait Read { fn read(self) -> i32; }\nstruct Entry { n: i32 }\nimpl Read for Entry { fn read(self) -> i32 { self.n } }\nimpl Entry { fn read(self) -> i32 { 1 } }\nstruct Data { value: Entry }\nimpl Source for Data {\n    assoc Item: Type = Entry;\n    fn get(self) -> Entry { self.value }\n}\nfn fetch(p: A) -> i32\nwhere A :- Source, requires A.Item :- Read\n{ p.get().read() }\nfn main() -> i32 { fetch(Data { value: Entry { n: 42 } }) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::closure_qualifier_checks_parameter_domain::closure_domain",
+      "mode": "check_ok",
+      "files": {
+        "main.fl": "\nfn add(x: i32) -> i32 { x + 1 }\nfn apply(f: %c fn(i32) -> i32, x: i32) -> i32\nwhere c: Type.vars.Closure\n{ f(x) }\nfn main() -> i32 { apply(add, 41) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::closure_qualifier_checks_parameter_domain::bad_closure_domain",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn add(x: i32) -> i32 { x + 1 }\nfn apply(f: %c fn(i32) -> i32, x: i32) -> i32\nwhere c: Type\n{ f(x) }\nfn main() -> i32 { apply(add, 41) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "expected a closure environment parameter"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::closure_qualifier_checks_parameter_domain::bad_closure_domain_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn add(x: i32) -> i32 { x + 1 }\nfn apply(f: %c fn(i32) -> i32, x: i32) -> i32\nwhere c: bool\n{ f(x) }\nfn main() -> i32 { apply(add, 41) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "expected a closure environment parameter"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::closure_qualifier_checks_parameter_domain::bad_closure_domain_3",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\nfn add(x: i32) -> i32 { x + 1 }\nfn apply(f: %c fn(i32) -> i32, x: i32) -> i32\nwhere c: usize\n{ f(x) }\nfn main() -> i32 { apply(add, 41) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [
+          "expected a closure environment parameter"
+        ],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::staged_clause_groups_bind_before_signature_evaluation::staged_groups",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\npure comptime fn Choose(t: Type) -> Type where V: Type { V }\npure comptime fn Default() -> Type where .V: Type = i32 { V }\nfn read(x: Choose<i32>(bool)) -> Default() { x }\nfn main() -> i32 { read(42) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::staged_clause_groups_bind_before_signature_evaluation::bad_group",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npure comptime fn Choose(t: Type) -> Type where V: Type { V }\npure comptime fn Default() -> Type where .V: Type = i32 { V }\nfn read(x: Choose<i32>()) -> Default() { x }\nfn main() -> i32 { read(42) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::staged_clause_groups_bind_before_signature_evaluation::bad_group_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npure comptime fn Choose(t: Type) -> Type where V: Type { V }\npure comptime fn Default() -> Type where .V: Type = i32 { V }\nfn read(x: Choose<i32>(1)) -> Default() { x }\nfn main() -> i32 { read(42) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::staged_clause_groups_bind_before_signature_evaluation::bad_group_3",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\npure comptime fn Choose(t: Type) -> Type where V: Type { V }\npure comptime fn Default() -> Type where .V: Type = i32 { V }\nfn read(x: Choose<.Missing = i32>(bool)) -> Default() { x }\nfn main() -> i32 { read(42) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::staged_clause_groups_bind_before_signature_evaluation::bad_bound",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Flag {}\nstruct A {}\npure comptime fn Choose() -> Type where V :- Flag { i32 }\nfn read(x: Choose<A>()) -> i32 { x }\nfn main() -> i32 { read(42) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::associated_comptime_calls_bind_the_selected_recipe::assoc_function",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\ntrait Mapper {\n    assoc Output: pure comptime fn(Symbol) -> Type;\n}\nstruct Number {}\nstruct Flag {}\npure comptime fn Choose(key: Symbol) -> Type where V: Type { V }\nimpl Mapper for Number {\n    assoc Output: pure comptime fn(Symbol) -> Type = Choose<i32>;\n}\nimpl Mapper for Flag {\n    assoc Output: pure comptime fn(Symbol) -> Type = Choose<bool>;\n}\nfn read(x: Number.Output(.value)) -> i32 { x }\nfn flag(x: Flag.Output(.value)) -> bool { x }\nfn main() -> i32 { if flag(true) { read(42) } else { 0 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 42,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::associated_comptime_calls_bind_the_selected_recipe::wrong_assoc",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Mapper {\n    assoc Output: pure comptime fn(Symbol) -> Type;\n}\nstruct Number {}\nstruct Flag {}\npure comptime fn Choose(key: Symbol) -> Type where V: Type { V }\nimpl Mapper for Number {\n    assoc Output: pure comptime fn(Symbol) -> Type = Choose<i32>;\n}\nimpl Mapper for Flag {\n    assoc Output: pure comptime fn(Symbol) -> Type = Choose<bool>;\n}\nfn read(x: Number.Output()) -> i32 { x }\nfn flag(x: Flag.Output(.value)) -> bool { x }\nfn main() -> i32 { if flag(true) { read(42) } else { 0 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::associated_comptime_calls_bind_the_selected_recipe::wrong_assoc_2",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Mapper {\n    assoc Output: pure comptime fn(Symbol) -> Type;\n}\nstruct Number {}\nstruct Flag {}\npure comptime fn Choose(key: Symbol) -> Type where V: Type { V }\nimpl Mapper for Number {\n    assoc Output: pure comptime fn(Symbol) -> Type = Choose<i32>;\n}\nimpl Mapper for Flag {\n    assoc Output: pure comptime fn(Symbol) -> Type = Choose<bool>;\n}\nfn read(x: Number.Output(.x, .y)) -> i32 { x }\nfn flag(x: Flag.Output(.value)) -> bool { x }\nfn main() -> i32 { if flag(true) { read(42) } else { 0 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::associated_comptime_calls_bind_the_selected_recipe::wrong_assoc_3",
+      "mode": "check_reject",
+      "files": {
+        "main.fl": "\ntrait Mapper {\n    assoc Output: pure comptime fn(Symbol) -> Type;\n}\nstruct Number {}\nstruct Flag {}\npure comptime fn Choose(key: Symbol) -> Type where V: Type { V }\nimpl Mapper for Number {\n    assoc Output: pure comptime fn(Symbol) -> Type = Choose<i32>;\n}\nimpl Mapper for Flag {\n    assoc Output: pure comptime fn(Symbol) -> Type = Choose<bool>;\n}\nfn read(x: Flag.Output(.x)) -> i32 { x }\nfn flag(x: Flag.Output(.value)) -> bool { x }\nfn main() -> i32 { if flag(true) { read(42) } else { 0 } }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
+      "id": "fcu_trait_coherence_and_copy_e2e::required_comptime_inputs_forward_through_unix_write",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nfn main() -> i32 {\n    let written = std.os.unix.write<\"abc\">(1, 1u64)! { _ => return 1, }\n    written.as(i32)\n}\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 2,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    }
+  ]
+}
