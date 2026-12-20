@@ -796,6 +796,47 @@ pub fn compute_vreg_forbidden_masks(
         }
     }
 
+    -- Propagate forbidden masks backward across `tied_use_vreg` chains to fixpoint so a tied
+    -- source (`v11`) feeding a tied def (`v10`) live across a `call` avoids caller-saved regs too!
+    var prop_changed = true;
+    var prop_guard = vc + 4usize;
+    while prop_changed and prop_guard > 0usize {
+        prop_changed = false;
+        prop_guard -= 1usize;
+        for bi in 0usize..nb {
+            let insts = func.block_inst_slice(MachBlockId.from_index(bi).unwrap());
+            for ii in 0usize..insts.len() {
+                let ops = func.inst_operands(insts[ii].*);
+                for oi in 0usize..ops.len() {
+                    let op = ops[oi].*;
+                    if op.role == .tied_use_vreg {
+                        let def_idx = op.aux_u8.as(usize);
+                        if def_idx < ops.len() {
+                            if op.as_vreg() is tv? do {
+                                if ops[def_idx].*.as_vreg() is dv? do {
+                                    let dfm = forbidden.get(dv.index()).unwrap();
+                                    var tfm = forbidden.get(tv.index()).unwrap();
+                                    var updated = false;
+                                    for bk in 0usize..4usize {
+                                        let next_m = builtin.math.bit_or(tfm[bk].*, dfm[bk].*);
+                                        if next_m != tfm[bk].* {
+                                            tfm[bk].* = next_m;
+                                            updated = true;
+                                        }
+                                    }
+                                    if updated {
+                                        forbidden.set(tv.index(), tfm);
+                                        prop_changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     forbidden
 }
 
@@ -1017,13 +1058,19 @@ where
     let vreg_affinity = compute_vreg_affinities(func);
 
     -- Phase 1: Precompute per-VReg fixed/tied constraints and global next-use distance (Bélády MIN).
+    -- Separate `vreg_has_fixed_constraint` (hard `fixed_use`/`fixed_def`) from `vreg_has_constraint`
+    -- (fixed or tied, used to avoid remat & speculative eviction) so a non-fixed tied def can still
+    -- be cleanly spilled if a downstream `fixed_def` demands its physical register.
     var spilled = Vec<bool>.new();
     var vreg_next_dist = Vec<u32>.new();
+    var vreg_has_fixed_constraint = Vec<bool>.new();
     var vreg_has_constraint = Vec<bool>.new();
     for vi in 0usize..vc {
         spilled.push(false);
         let v = VReg.from_index(vi).unwrap();
-        vreg_has_constraint.push(find_fixed_constraint(func, v).is_some());
+        let is_fixed = find_fixed_constraint(func, v).is_some();
+        vreg_has_fixed_constraint.push(is_fixed);
+        vreg_has_constraint.push(is_fixed);
         var min_d = INF_DIST;
         for bi in 0usize..nb {
             let d = live.dist_in(bi, vi);
@@ -1073,6 +1120,7 @@ where
         active_vregs.clear();
         for vi in 0usize..vc {
             continue while not live.is_live_in(bi, vi);
+            continue while last_use.get(vi).unwrap() < 0i32;
             let v = VReg.from_index(vi).unwrap();
             if func.assigned_loc(v) is loc? do {
                 if loc.as_reg() is p? do {
@@ -1171,9 +1219,11 @@ where
                 func.try_assign_vreg(pv, PhysLoc.from_reg(pr))! {
                     _ => return error RegAllocErr.InvalidSsaForm,
                 }
-                let bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
-                bank_used[bk].* = builtin.math.bit_or(bank_used[bk].*, bit);
-                active_vregs.push(pv);
+                if last_use.get(pv.index()).unwrap() >= 0i32 {
+                    let bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
+                    bank_used[bk].* = builtin.math.bit_or(bank_used[bk].*, bit);
+                    active_vregs.push(pv);
+                }
             } else {
                 let slot = func
                     .try_add_spill_slot(
@@ -1237,20 +1287,71 @@ where
                 ak -= 1usize;
                 let av = active_vregs.get(ak).unwrap();
                 if last_use.get(av.index()).unwrap() <= ii.as(i32) {
+                    if func.assigned_loc(av) is aloc? do {
+                        if aloc.as_reg() is ap? do {
+                            let abk = ap.bank_bits().as(usize);
+                            let abit = 1u32.wrapping_shl(ap.hw_index().as(u32));
+                            bank_used[abk].* =
+                                builtin.math.bit_and(bank_used[abk].*, builtin.math.bit_xor(abit, u32.MAX));
+                        }
+                    }
                     let _ = active_vregs.swap_remove(ak);
+                }
+            }
+
+            -- Compute any `fixed_def` physical registers defined by `iid` so we NEVER emit a
+            -- post-inst call-restore into a `fixed_def` reg (evict/spill `av` permanently instead!).
+            var fixed_def_mask = Array<u32, 4usize>.from_repeat(0u32);
+            for oi in 0usize..ops_len {
+                let op = func.inst_operands(iid)[oi].*;
+                if op.role == .fixed_def {
+                    if op.as_fixed_preg() is fp? do {
+                        let fbk = fp.bank_bits().as(usize);
+                        let fbit = 1u32.wrapping_shl(fp.hw_index().as(u32));
+                        fixed_def_mask[fbk].* = builtin.math.bit_or(fixed_def_mask[fbk].*, fbit);
+                    }
                 }
             }
 
             -- Enforce call + explicit clobbers: bracket any surviving live-after VReg whose
             -- register is clobbered by this instruction with spill/reload EditMoves.
             let clobber_mask = compute_inst_clobber_mask(func, iid, target);
-            for ai in 0usize..active_vregs.len() {
+            var ai = active_vregs.len();
+            while ai > 0usize {
+                ai -= 1usize;
                 let av = active_vregs.get(ai).unwrap();
                 continue while last_use.get(av.index()).unwrap() <= ii.as(i32);
                 if func.assigned_loc(av) is aloc? do {
                     if aloc.as_reg() is ap? do {
                         let bk = ap.bank_bits().as(usize);
                         let bit = 1u32.wrapping_shl(ap.hw_index().as(u32));
+                        if
+                            builtin.math.bit_and(fixed_def_mask[bk].*, bit) != 0u32
+                                and not vreg_has_fixed_constraint.get(av.index()).unwrap()
+                        {
+                            -- Evict non-fixed `av` permanently to a stack slot rather than emitting
+                            -- a post-inst restore that would clobber `iid`'s `fixed_def` return reg!
+                            let acls = func.vreg_class(av).unwrap_or(.gpr64);
+                            let slot = func
+                                .try_add_spill_slot(
+                                    SpillSlotDesc {
+                                        size_bytes: acls.byte_size(),
+                                        align_bytes: acls.align_bytes(),
+                                        kind: .spill,
+                                        live_start: live.first_pos_global.get(av.index()).unwrap(),
+                                        live_end: live.last_pos_global.get(av.index()).unwrap(),
+                                    },
+                                )! {
+                                _ => return error RegAllocErr.NoAllocatableRegister,
+                            }
+                            func.vreg_assigned.set(av.index(), PhysLoc.from_stack(slot.raw_u32()).unwrap());
+                            spilled.set(av.index(), true);
+                            spilled_count += 1u32;
+                            bank_used[bk].* =
+                                builtin.math.bit_and(bank_used[bk].*, builtin.math.bit_xor(bit, u32.MAX));
+                            let _ = active_vregs.swap_remove(ai);
+                            continue;
+                        }
                         if builtin.math.bit_and(clobber_mask[bk].*, bit) != 0u32 {
                             let acls = func.vreg_class(av).unwrap_or(.gpr64);
                             let slot = func
@@ -1362,7 +1463,7 @@ where
                             let av = active_vregs.get(ai).unwrap();
                             if func.assigned_loc(av) is aloc? do {
                                 if aloc.as_reg() is ap? do {
-                                    if ap == fr and not vreg_has_constraint.get(av.index()).unwrap() {
+                                    if ap == fr and not vreg_has_fixed_constraint.get(av.index()).unwrap() {
                                         let acls = func.vreg_class(av).unwrap_or(.gpr64);
                                         let slot = func
                                             .try_add_spill_slot(
@@ -1408,7 +1509,12 @@ where
                             .math
                             .bit_and(live_forbid, tbit)
                             != 0u32;
-                        chosen = tr;
+
+                        -- If `dv` is live across a downstream call/clobber that forbids `tr`, leave
+                        -- `chosen = null` so `dv` spills cleanly (materialized via partial-spill Subcase A).
+                        if builtin.math.bit_and(dv_clobber_forbid, tbit) == 0u32 {
+                            chosen = tr;
+                        }
                     }
                 } else {
                     -- Prefer bidirectional loop/phi/copy affinity partner's already-colored PReg!

@@ -2228,3 +2228,184 @@ test wave3_call_spilled_fixed_def_stores_before_live_across_caller_saved_restore
     std.panic.assert_eq(mat, 2u32);
     verify_allocation(f.ref, target).unwrap();
 }
+
+test chordal_dead_block_param_does_not_leak_bank_used_before_fixed_rax {
+    -- Regression for #278 Bug A: dead block param assigned `rax` must NOT leak `rax` in
+    -- `bank_used` and block a subsequent `fixed_use`/`fixed_def` of `rax`!
+    var strings = StringPool<>.new();
+    let sym = strings.intern("demo.bug_a_dead_param").unwrap();
+    var f = MachFunc<>.new(sym);
+    let b0 = f.add_block().unwrap();
+    let v_dead = f.new_vreg(.gpr64).unwrap();
+    let v_in = f.new_vreg(.gpr64).unwrap();
+    let v_ret = f.new_vreg(.gpr64).unwrap();
+    let rax = PReg.gp(0u8).unwrap();
+
+    var copy_f = MachInstFlags.empty();
+    copy_f.is_copy = true;
+    var ret_f = MachInstFlags.empty();
+    ret_f.is_terminator = true;
+
+    let i0 =
+        f
+            .push_inst(
+                3u16,
+                [MachOperand.def_reg(v_ret, .gpr64), MachOperand.use_reg(v_in, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    let i1 =
+        f
+            .push_inst(8u16, [MachOperand.fixed_use_reg(v_ret, .gpr64, rax)].as_slice(), .flags = ret_f)
+            .unwrap();
+    f
+        .set_block_contents(
+            b0,
+            [i0, i1].as_slice(),
+            [v_dead, v_in].as_slice(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let _ = allocate_chordal(f.ref, target).unwrap();
+    std.panic.assert_eq(f.assigned_loc(v_ret).unwrap(), PhysLoc.from_reg(rax));
+    verify_allocation(f.ref, target).unwrap();
+}
+
+test chordal_tied_def_live_across_call_avoids_caller_saved_and_fixed_def_rax {
+    -- Regression for #278 Bug B: `v11 -> add v10 (tied_use v11), v9 -> call (fixed_def v13 rax) -> use v10, v13`
+    -- (both unconstrained tied chain AND fixed-rax tied source crossing a call with `fixed_def rax`).
+    var strings = StringPool<>.new();
+    let sym = strings.intern("demo.bug_b_tied_call").unwrap();
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let rax = PReg.gp(0u8).unwrap();
+
+    -- Case 1: Unconstrained tied chain (`v11 -> v10`) live across `call (fixed_def v13 rax)`:
+    -- backward forbidden propagation places `v11` & `v10` in a callee-saved reg with 0 spills!
+    var f1 = MachFunc<>.new(sym);
+    let b0 = f1.add_block().unwrap();
+    let v7 = f1.new_vreg(.gpr64).unwrap();
+    let v9 = f1.new_vreg(.gpr64).unwrap();
+    let v11 = f1.new_vreg(.gpr64).unwrap();
+    let v10 = f1.new_vreg(.gpr64).unwrap();
+    let v13 = f1.new_vreg(.gpr64).unwrap();
+    let v16 = f1.new_vreg(.gpr64).unwrap();
+
+    var copy_f = MachInstFlags.empty();
+    copy_f.is_copy = true;
+    var call_f = MachInstFlags.empty();
+    call_f.is_call = true;
+
+    let i0 =
+        f1
+            .push_inst(
+                3u16,
+                [MachOperand.def_reg(v11, .gpr64), MachOperand.use_reg(v7, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    let i1 =
+        f1
+            .push_inst(
+                1u16,
+                [
+                    MachOperand.def_reg(v10, .gpr64),
+                    MachOperand.tied_use(v11, .gpr64, 0u8),
+                    MachOperand.use_reg(v9, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let i2 =
+        f1
+            .push_inst(9u16, [MachOperand.fixed_def_reg(v13, .gpr64, rax)].as_slice(), .flags = call_f)
+            .unwrap();
+    let i3 =
+        f1
+            .push_inst(
+                1u16,
+                [
+                    MachOperand.def_reg(v16, .gpr64),
+                    MachOperand.use_reg(v10, .gpr64),
+                    MachOperand.use_reg(v13, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    f1
+        .set_block_contents(
+            b0,
+            [i0, i1, i2, i3].as_slice(),
+            [v7, v9].as_slice(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+
+    let res1 = allocate_chordal(f1.ref, target).unwrap();
+    std.panic.assert_eq(res1.spilled_vregs, 0u32);
+    let v10_pr = f1.assigned_loc(v10).unwrap().as_reg().unwrap();
+    let v10_bit = 1u32.wrapping_shl(v10_pr.hw_index().as(u32));
+    std.panic.assert_eq(builtin.math.bit_and(target.gpr_caller_saved_mask, v10_bit), 0u32);
+    verify_allocation(f1.ref, target).unwrap();
+
+    -- Case 2: Tied source forced to caller-saved `rax` (`fixed_def(u_src, rax)`) feeding `u_tied`
+    -- live across `call (fixed_def u_ret rax)` -> `u_tied` spills cleanly (partial-spill Subcase A)
+    -- without colliding with `u_ret` in `rax`!
+    var f2 = MachFunc<>.new(sym);
+    let c0 = f2.add_block().unwrap();
+    let u_rhs = f2.new_vreg(.gpr64).unwrap();
+    let u_src = f2.new_vreg(.gpr64).unwrap();
+    let u_tied = f2.new_vreg(.gpr64).unwrap();
+    let u_ret = f2.new_vreg(.gpr64).unwrap();
+    let u_sum = f2.new_vreg(.gpr64).unwrap();
+
+    let j0 = f2.push_inst(1u16, [MachOperand.fixed_def_reg(u_src, .gpr64, rax)].as_slice()).unwrap();
+    let j1 =
+        f2
+            .push_inst(
+                1u16,
+                [
+                    MachOperand.def_reg(u_tied, .gpr64),
+                    MachOperand.tied_use(u_src, .gpr64, 0u8),
+                    MachOperand.use_reg(u_rhs, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let j2 =
+        f2
+            .push_inst(9u16, [MachOperand.fixed_def_reg(u_ret, .gpr64, rax)].as_slice(), .flags = call_f)
+            .unwrap();
+    let j3 =
+        f2
+            .push_inst(
+                1u16,
+                [
+                    MachOperand.def_reg(u_sum, .gpr64),
+                    MachOperand.use_reg(u_tied, .gpr64),
+                    MachOperand.use_reg(u_ret, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    f2
+        .set_block_contents(
+            c0,
+            [j0, j1, j2, j3].as_slice(),
+            [u_rhs].as_slice(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+
+    let _ = allocate_chordal(f2.ref, target).unwrap();
+    std.panic.assert(f2.assigned_loc(u_tied).unwrap().is_stack());
+    std.panic.assert_eq(f2.assigned_loc(u_ret).unwrap(), PhysLoc.from_reg(rax));
+    verify_allocation(f2.ref, target).unwrap();
+}

@@ -338,7 +338,7 @@ where
 
         bank_used = Array<u32, 4usize>.from_repeat(0u32);
         for vi in 0usize..vc {
-            if live.is_live_in(bi, vi) {
+            if live.is_live_in(bi, vi) and last_use.get(vi).unwrap() >= 0i32 {
                 if func.assigned_loc(VReg.from_index(vi).unwrap()) is loc? do {
                     if loc.as_reg() is p? do {
                         let bk = p.bank_bits().as(usize);
@@ -403,8 +403,10 @@ where
                     return error RegAllocErr.InvalidSsaForm;
                 },
             }
-            let bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
-            bank_used[bk].* = builtin.math.bit_or(bank_used[bk].*, bit);
+            if last_use.get(pv.index()).unwrap() >= 0i32 {
+                let bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
+                bank_used[bk].* = builtin.math.bit_or(bank_used[bk].*, bit);
+            }
         }
 
         let n_insts = func.block_inst_slice(bid).len();
