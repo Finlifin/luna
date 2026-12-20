@@ -27,8 +27,14 @@ fn capture(source: str, prefix: str, width: u32, height: u32, theme: MarkdownThe
     while true {
         let y = frame.as(f32) * height.as(f32);
         view.set_scroll_y(y);
-        let _ = view.render_frame()! {
-            _ => return 5i32,
+        view.render_frame() match {
+            error err => {
+                eprintln("folio frame {} failed with {format: .debug}", frame, err)! {
+                    _ => return 5i32,
+                }
+                return 5i32;
+            },
+            _! => {},
         }
         let pixels = view.encode_ppm_rgb();
         let path = std.fmt.format("{}-{}.ppm", prefix, frame);
