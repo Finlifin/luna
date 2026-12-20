@@ -2152,3 +2152,92 @@ test expanded_spec_clears_spec_call_for_default_comptime_arguments {
     }
     std.panic.assert_eq(checked, 2usize);
 }
+
+test expanded_block_eq_effect_lowers_nested_protocol_calls_without_call_simple {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let src =
+        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
+        "pub spec fn read(...views: MemoryView) -> MemoryEffect; "
+        "pub spec fn empty_effect() -> MemoryEffect; "
+        "pub trait Eq where .Rhs: Type = Self { "
+        "    spec fn eq_effect(*self, other: *Rhs) -> MemoryEffect; "
+        "    fn eq(*self, other: *Rhs) -> bool where outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other); "
+        "} "
+        "impl Eq for u32 { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { read(self) and read(other) } "
+        "    fn eq(*self, other: *Self) -> bool { self.* == other.* } "
+        "} "
+        "enum Choice { none, one(u32) } "
+        "impl Eq for Choice { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { "
+        "        var acc: MemoryEffect = read(self) and read(other); "
+        "        let lopt: ?*u32 = null; "
+        "        let ropt: ?*u32 = null; "
+        "        acc = acc and (lopt match { "
+        "            lp? => ropt match { "
+        "                rp? => u32.as(Eq).eq_effect(lp, rp), "
+        "                null => empty_effect(), "
+        "            }, "
+        "            null => empty_effect(), "
+        "        }); "
+        "        acc "
+        "    } "
+        "    fn eq(*self, other: *Self) -> bool { true } "
+        "}";
+    let file = expr_tests.frontend(src, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, declarations.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected impl diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let iface = infra_tests.find(fc.ref, input, "Eq");
+    let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
+    var checked = 0usize;
+    for idx in 0usize..fc.ref.impl_index.len() {
+        let entry = fc.ref.impl_index.entry(idx).unwrap();
+        continue while entry.inherent or entry.trait_decl != iface or entry.subject == TermId.ty_u32;
+        var unit = unit_elab.UnitElab.new(eq_method);
+        unit.spec_instance = (iface, entry.impl_decl);
+        let res = exprs.elaborate_contract(pt.ref, input, unit.ref)# {
+            emit_diag(
+                d,
+            ) =>
+                std.panic.panic("expanded block eq_effect failed {} {}", d.code.number, d.message.as_str()),
+        }
+        res.unwrap();
+        std.panic.assert(unit.used_spec_override);
+        std.panic.assert(expr_tests.contains(unit.ref.body.body, RawOp.mem_effect_atomic));
+        std.panic.assert(expr_tests.contains(unit.ref.body.body, RawOp.mem_effect_join));
+        std.panic.assert(not expr_tests.contains(unit.ref.body.body, RawOp.call_simple));
+        var atomic_count = 0usize;
+        let ops = unit.ref.body.body.ops_slice();
+        for k in 0usize..ops.len() {
+            if ops[k].* == RawOp.mem_effect_atomic {
+                atomic_count += 1usize;
+            }
+        }
+        std.panic.assert_eq(atomic_count, 6usize);
+        checked += 1usize;
+    }
+    std.panic.assert_eq(checked, 1usize);
+
+    -- Negative control: `or` on `MemoryEffect` inside a block body is rejected with E2269.
+    var bad_code = 0u16;
+    let bad =
+        "pub trait AsCell { spec fn as_cell(self) -> MemoryView; } "
+        "impl AsCell for *T where T { spec fn as_cell(self) -> MemoryView { self'refcell } } "
+        "pub spec fn read(...views: MemoryView) -> MemoryEffect; "
+        "spec fn invalid(a: *u32, b: *u32) -> MemoryEffect { var acc = read(a) or read(b); acc }";
+    std.panic.assert(expr_tests.program(bad, bad_code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(bad_code, 2269u16);
+}

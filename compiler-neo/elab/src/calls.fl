@@ -1144,6 +1144,14 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let candidate = self.child(n, 0usize)!;
         let head = self.node(candidate);
 
+        if self.in_spec_context() and trailing.is_none() {
+            if infra_contracts.contract_protocol(self, candidate) is protocol? do {
+                if infra_contracts.atomic_effect_call(self, n, protocol)! is lowered? do {
+                    return lowered;
+                }
+            }
+        }
+
         if self.kind(candidate) == .symbol {
             return self
                 .constructor(n, want.ok_or(ElabErr.InvalidType)!, head.name.ok_or(ElabErr.InvalidCall)!, n);
@@ -1550,6 +1558,9 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         );
                 }
             }
+        }
+        if (self.checking_contract.* or self.spec_depth.* != 0u32) and out.core == TermId.ty_memory_effect {
+            return spec_views.effect_result(self, call);
         }
         call
     }

@@ -1017,6 +1017,16 @@ fn atomic_effect(
     x: u32,
     y: u32,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    atomic_effect_node(state, state.node(id), kind, x, y)
+}
+
+fn atomic_effect_node(
+    state: *Expressions<fc, OwnerPhase>,
+    n: luna_hir.HirNode,
+    kind: u32,
+    x: u32,
+    y: u32,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let operands = [BodyOperand.word(x), .word(y)];
     state
         .unit
@@ -1027,10 +1037,54 @@ fn atomic_effect(
             .word(kind),
             operands.as_slice(),
             ty(TermId.ty_memory_effect),
-            .span = state.node(id).span,
+            .span = n.span,
         )! {
         _ => return error ElabErr.InvalidExpression,
     }
+}
+
+fn atomic_effect_call(
+    state: *Expressions<fc, OwnerPhase>,
+    n: luna_hir.HirNode,
+    name: str,
+) -> !ElabErr ?ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let kind = name match {
+        "read" or "modify" => 0u32,
+        "write" => 1u32,
+        "kill" => 2u32,
+        "move" => 3u32,
+        "connect" => 4u32,
+        "system" => 5u32,
+        "empty" or "empty_effect" => 6u32,
+        _ => return null,
+    }
+    let result = ty(TermId.ty_memory_effect);
+    let count = n.children.len_usize() - 1usize;
+    if kind >= 5u32 {
+        return error ElabErr.InvalidCall while count != 0usize;
+
+        return atomic_effect_node(state, n, kind, u32.MAX, u32.MAX)!;
+    }
+    return error ElabErr.InvalidCall while count == 0usize;
+
+    if kind == 4u32 {
+        return error ElabErr.InvalidCall while count != 2usize;
+        let x = view(state, state.child(n, 1usize)!)!;
+        let y = view(state, state.child(n, 2usize)!)!;
+
+        return atomic_effect_node(state, n, kind, x.raw_u32(), y.raw_u32())!;
+    }
+    var views = Vec<BodyOperand>.new();
+
+    for i in 0usize..count {
+        views.push(.expr(view(state, state.child(n, i + 1usize)!)!));
+    }
+
+    let merged = join_views(state, n, views.as_slice())!;
+    let start = atomic_effect_node(state, n, kind, merged.raw_u32(), u32.MAX)!;
+    return start while name != "modify";
+    let write = atomic_effect_node(state, n, 1u32, merged.raw_u32(), u32.MAX)!;
+    state.emit(n, RawOp.mem_effect_join, pack2(start.raw_u32(), write.raw_u32()), result)
 }
 
 fn effect_word(
@@ -1062,46 +1116,12 @@ fn effect_word(
     return state.check(id, result) while state.kind(id) != .call;
 
     let head = state.child(n, 0usize)!;
-    let name? = contract_protocol(state, head) else {
-        return spec_views.effect_result(state, state.check(id, result)!);
+    if contract_protocol(state, head) is name? do {
+        if atomic_effect_call(state, n, name)! is lowered? do {
+            return lowered;
+        }
     }
-    let kind = name match {
-        "read" or "modify" => 0u32,
-        "write" => 1u32,
-        "kill" => 2u32,
-        "move" => 3u32,
-        "connect" => 4u32,
-        "system" => 5u32,
-        "empty" or "empty_effect" => 6u32,
-        _ => return spec_views.effect_result(state, state.check(id, result)!),
-    }
-
-    let count = n.children.len_usize() - 1usize;
-    if kind >= 5u32 {
-        return error ElabErr.InvalidCall while count != 0usize;
-
-        return atomic_effect(state, id, kind, u32.MAX, u32.MAX);
-    }
-    return error ElabErr.InvalidCall while count == 0usize;
-
-    if kind == 4u32 {
-        return error ElabErr.InvalidCall while count != 2usize;
-        let x = view(state, state.child(n, 1usize)!)!;
-        let y = view(state, state.child(n, 2usize)!)!;
-
-        return atomic_effect(state, id, kind, x.raw_u32(), y.raw_u32());
-    }
-    var views = Vec<BodyOperand>.new();
-
-    for i in 0usize..count {
-        views.push(.expr(view(state, state.child(n, i + 1usize)!)!));
-    }
-
-    let merged = join_views(state, n, views.as_slice())!;
-    let start = atomic_effect(state, id, kind, merged.raw_u32(), u32.MAX)!;
-    return start while name != "modify";
-    let write = atomic_effect(state, id, 1u32, merged.raw_u32(), u32.MAX)!;
-    state.emit(n, RawOp.mem_effect_join, pack2(start.raw_u32(), write.raw_u32()), result)
+    state.check(id, result)
 }
 
 fn lower(
