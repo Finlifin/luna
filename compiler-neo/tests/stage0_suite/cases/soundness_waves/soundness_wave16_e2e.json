@@ -398,7 +398,7 @@
       "id": "soundness_wave16_e2e::wave16_0178_verify_separated_default_deny_and_controls::positive_ok",
       "mode": "build_run",
       "files": {
-        "main.fl": "^attrs.compilation.inline_never\nfn need_sep(p0: *i32, p1: *i32) -> i32\nwhere\n    requires separated(p0, p1),\n{\n    let a = p0.*;\n    p1.* = 32;\n    a + p1.*\n}\n\nstruct Point {\n    x: i32,\n    y: i32,\n}\n\nstatic G1: i32 = 10;\nstatic G2: i32 = 0;\n\nfn forward_sep(a: *i32, b: *i32) -> i32\nwhere\n    requires separated(a, b),\n{\n    need_sep(a, b)\n}\n\npub fn main() -> i32 {\n    var x: i32 = 10;\n    var y: i32 = 0;\n    if need_sep(x.ref, y.ref) != 42 { return 1; }\n\n    var pt = Point { x: 10, y: 0 };\n    if need_sep(pt.x.ref, pt.y.ref) != 42 { return 2; }\n\n    if need_sep(G1.ref, G2.ref) != 42 { return 3; }\n\n    var a: i32 = 10;\n    var b: i32 = 0;\n    if forward_sep(a.ref, b.ref) != 42 { return 4; }\n\n    42\n}\n"
+        "main.fl": "^attrs.compilation.inline_never\nfn need_sep(p0: *i32, p1: *i32) -> i32\nwhere\n    requires separated(p0, p1),\n{\n    let a = p0.*;\n    p1.* = 32;\n    a + p1.*\n}\n\nstruct Point {\n    x: i32,\n    y: i32,\n}\n\nstatic var G1: i32 = 10;\nstatic var G2: i32 = 0;\n\nfn forward_sep(a: *i32, b: *i32) -> i32\nwhere\n    requires separated(a, b),\n{\n    need_sep(a, b)\n}\n\npub fn main() -> i32 {\n    var x: i32 = 10;\n    var y: i32 = 0;\n    if need_sep(x.ref, y.ref) != 42 { return 1; }\n\n    var pt = Point { x: 10, y: 0 };\n    if need_sep(pt.x.ref, pt.y.ref) != 42 { return 2; }\n\n    if unsafe { need_sep(G1.ref, G2.ref) } != 42 { return 3; }\n\n    var a: i32 = 10;\n    var b: i32 = 0;\n    if forward_sep(a.ref, b.ref) != 42 { return 4; }\n\n    42\n}\n"
       },
       "c_sources": {},
       "entry": "main.fl",

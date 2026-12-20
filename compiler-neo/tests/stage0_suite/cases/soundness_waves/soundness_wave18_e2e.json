@@ -64,7 +64,7 @@
       "id": "soundness_wave18_e2e::wave18_0182_writable_static_rejected_in_pure_fn::static_reject",
       "mode": "check_reject",
       "files": {
-        "main.fl": "static G: i32 = 10;\n\n^attrs.compilation.inline_never\npure fn read_g_pure() -> i32 {\n    return G;\n}\n\n^attrs.compilation.inline_never\nfn mutate_g_safe() {\n    G = 20;\n    G.ref.* = 42;\n}\n\npub fn main() -> i32 {\n    let a = read_g_pure();\n    mutate_g_safe();\n    let b = read_g_pure();\n    return b - a;\n}\n"
+        "main.fl": "static var G: i32 = 10;\n\n^attrs.compilation.inline_never\npure fn read_g_pure() -> i32 {\n    return unsafe { G };\n}\n\n^attrs.compilation.inline_never\nfn mutate_g_safe() {\n    unsafe {\n        G = 20;\n        G.ref.* = 42;\n    }\n}\n\npub fn main() -> i32 {\n    let a = read_g_pure();\n    mutate_g_safe();\n    let b = read_g_pure();\n    return b - a;\n}\n"
       },
       "c_sources": {},
       "entry": "main.fl",

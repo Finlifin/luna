@@ -787,6 +787,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--suite", action="append", default=None, help="Filter by suite JSON stem (repeatable)")
     p.add_argument("--filter", type=str, default=None, help="Regex filter over case id")
     p.add_argument("--compare-stage0", action="store_true", help="Differential mode: also run --stage0 and compare")
+    p.add_argument("--as-stage0", action="store_true", help="Treat --luna as Stage-0 CLI (no --backend, dump --emit llvm, emit object + cc)")
     p.add_argument("--json-out", type=Path, default=None, help="Write full machine-readable results JSON")
     p.add_argument("--timeout", type=float, default=120.0, help="Per-invocation timeout in seconds")
     p.add_argument("--max-rss-mb", type=int, default=6144, help="Per-invocation process-tree RSS cap in MiB")
@@ -837,6 +838,29 @@ def print_summary(outcomes: list[CaseOutcome], compare_stage0: bool) -> None:
     print(f"\nTOTAL: {passed}/{total} passed, {failed} failed")
 
 
+def detect_stage0_cli(luna_bin: Path, stage0_bin: Path, force_stage0: bool) -> bool:
+    if force_stage0:
+        return True
+    try:
+        if stage0_bin.exists() and luna_bin.resolve() == stage0_bin.resolve():
+            return True
+    except OSError:
+        pass
+    try:
+        proc = subprocess.run(
+            [str(luna_bin), "build", "--help"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        return "--backend" not in (proc.stdout + "\n" + proc.stderr)
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def main(argv: list[str]) -> int:
     args = parse_args(argv)
     suites = discover_suites(CASES_DIR, args.group, args.suite)
@@ -874,6 +898,8 @@ def main(argv: list[str]) -> int:
         cache_dir = args.cache_dir
         cache_dir.mkdir(parents=True, exist_ok=True)
 
+    luna_is_stage0 = detect_stage0_cli(args.luna, args.stage0, args.as_stage0)
+
     outcomes: list[CaseOutcome] = []
     try:
         for grp, stem, _path, data in suites:
@@ -891,10 +917,10 @@ def main(argv: list[str]) -> int:
                         args.luna,
                         case,
                         sysroot=args.sysroot,
-                        cache_dir=cache_dir / "stage1",
+                        cache_dir=cache_dir / ("stage0_primary" if luna_is_stage0 else "stage1"),
                         backend=args.backend,
                         opt_level=opt,
-                        is_stage0=False,
+                        is_stage0=luna_is_stage0,
                         timeout_s=args.timeout,
                         max_rss_mb=args.max_rss_mb,
                         min_avail_mb=args.min_avail_mb,
@@ -922,7 +948,7 @@ def main(argv: list[str]) -> int:
                         case_id=cid,
                         mode=mode,
                         opt_level=opt,
-                        backend=resolve_backend_for_opt(args.backend, opt, False) or args.backend,
+                        backend="stage0" if luna_is_stage0 else (resolve_backend_for_opt(args.backend, opt, False) or args.backend),
                         luna=luna_res,
                         stage0=s0_res,
                         parity=parity,
