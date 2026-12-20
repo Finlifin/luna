@@ -124,11 +124,50 @@ pub fn verify_allocation(
     }
     let enforce_callee_saved = check_callee_saved or has_explicit_callee_save;
 
-    -- Every referenced VReg must have an assigned PhysLoc.
-    for v_i in 0usize..func.vreg_count() {
-        let v = VReg.from_index(v_i).unwrap();
-        if func.assigned_loc(v).is_none() {
-            return error VerifyAllocErr.UnassignedVReg { vreg: v.raw_u32() }
+    -- Every referenced VReg (block params, edge args, and live block instructions) must have an assigned PhysLoc.
+    let vcount = func.vreg_count();
+    var vreg_referenced = Vec<bool>.new();
+    for _ in 0usize..vcount {
+        vreg_referenced.push(false);
+    }
+    for bi in 0usize..n_blocks {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        let b_params = func.block_param_slice(bid);
+        for pi in 0usize..b_params.len() {
+            let vi = b_params[pi].*.index();
+            if vi < vcount {
+                vreg_referenced.set(vi, true);
+            }
+        }
+        let b_insts = func.block_inst_slice(bid);
+        for ii in 0usize..b_insts.len() {
+            let b_ops = func.inst_operands(b_insts[ii].*);
+            for oi in 0usize..b_ops.len() {
+                if b_ops[oi].*.as_vreg() is rv? do {
+                    let vi = rv.index();
+                    if vi < vcount {
+                        vreg_referenced.set(vi, true);
+                    }
+                }
+            }
+        }
+        let b_succs = func.block_succ_slice(bid);
+        for si in 0usize..b_succs.len() {
+            let b_args = func.block_edge_args_for_succ(bid, si);
+            for ai in 0usize..b_args.len() {
+                let vi = b_args[ai].*.index();
+                if vi < vcount {
+                    vreg_referenced.set(vi, true);
+                }
+            }
+        }
+    }
+    for v_i in 0usize..vcount {
+        if vreg_referenced.get(v_i).unwrap() {
+            let v = VReg.from_index(v_i).unwrap();
+            if func.assigned_loc(v).is_none() {
+                return error VerifyAllocErr.UnassignedVReg { vreg: v.raw_u32() }
+            }
         }
     }
 

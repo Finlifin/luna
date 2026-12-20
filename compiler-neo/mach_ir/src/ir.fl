@@ -578,9 +578,15 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
     }
 
     pub fn canonical_vreg(*self, v: VReg) -> VReg {
-        let i = v.index();
-        return v while i >= self.vreg_orig_alias.len();
-        self.vreg_orig_alias.get(i).unwrap_or(null).unwrap_or(v)
+        var cur = v;
+        for _ in 0usize..16usize {
+            let i = cur.index();
+            break while i >= self.vreg_orig_alias.len();
+            let next? = self.vreg_orig_alias.get(i).unwrap_or(null) else { break; }
+            break while next == cur;
+            cur = next;
+        }
+        cur
     }
 
     pub fn set_vreg_orig_alias(*self, temp_v: VReg, orig_v: VReg)

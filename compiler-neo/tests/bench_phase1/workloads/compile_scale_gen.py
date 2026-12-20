@@ -127,6 +127,37 @@ def _emit_function(
     return "\n".join(lines)
 
 
+def _emit_nosysroot_function(
+    fn_idx: int,
+    prev_in_mod: int | None,
+    ops_per_fn: int,
+    rng: random.Random,
+    tweak_delta: int = 0,
+) -> str:
+    c0 = (rng.randrange(1, 97) + tweak_delta) % 97 + 1
+    c1 = rng.randrange(1, 89) + 1
+    c2 = rng.randrange(1, 31) + 1
+    lines: list[str] = [
+        f"pub fn {_fn_name(fn_idx)}(x: i32, y: i32) -> i32 {{",
+        f"    var acc: i32 = (x * {c0}i32 + y + {c1}i32) % 1000003i32;",
+    ]
+    if prev_in_mod is not None and (fn_idx % 3 != 0):
+        lines.append(
+            f"    acc = (acc + {_fn_name(prev_in_mod)}(x + 1i32, y + {(fn_idx % 17) + 1}i32)) % 1000003i32;"
+        )
+    for step in range(max(1, ops_per_fn)):
+        k = (c2 + step * 7) % 41 + 1
+        if step % 2 == 0:
+            lines.append(f"    acc = (acc * {k}i32 + {step + 3}i32) % 1000003i32;")
+        else:
+            lines.append(
+                f"    acc = if (acc % 2i32) == 0i32 {{ acc + {k}i32 }} else {{ acc + {c1}i32 }};"
+            )
+    lines.append("    acc % 1000003i32")
+    lines.append("}")
+    return "\n".join(lines)
+
+
 def _write_module(
     mod_path: Path,
     mod_idx: int,
@@ -136,38 +167,59 @@ def _write_module(
     rodata_bytes: int,
     tweak_fn_idx: int | None = None,
     tweak_delta: int = 0,
+    no_sysroot: bool = False,
 ) -> None:
     lines: list[str] = [
         f"{{- Synthetic atomic-CGU scale module {_module_name(mod_idx)} ({len(fn_indices)} functions). -}}",
-        "use std.prelude.*;",
-        "",
     ]
+    if not no_sysroot:
+        lines.append("use std.prelude.*;")
+    lines.append("")
 
     prev_idx: int | None = None
     for idx in fn_indices:
         rng = random.Random(seed ^ (idx * 0x9E3779B97F4A7C15))
         delta = tweak_delta if (tweak_fn_idx is not None and idx == tweak_fn_idx) else 0
-        lines.append(
-            _emit_function(
-                fn_idx=idx,
-                prev_in_mod=prev_idx,
-                ops_per_fn=ops_per_fn,
-                rng=rng,
-                rodata_bytes=rodata_bytes,
-                tweak_delta=delta,
+        if no_sysroot:
+            lines.append(
+                _emit_nosysroot_function(
+                    fn_idx=idx,
+                    prev_in_mod=prev_idx,
+                    ops_per_fn=ops_per_fn,
+                    rng=rng,
+                    tweak_delta=delta,
+                )
             )
-        )
+        else:
+            lines.append(
+                _emit_function(
+                    fn_idx=idx,
+                    prev_in_mod=prev_idx,
+                    ops_per_fn=ops_per_fn,
+                    rng=rng,
+                    rodata_bytes=rodata_bytes,
+                    tweak_delta=delta,
+                )
+            )
         lines.append("")
         prev_idx = idx
 
     # Module-level root combiner calling EVERY function in this module so linker GC
     # cannot drop any atomic CGU.
-    lines.append(f"pub fn run_{_module_name(mod_idx)}(seed: u64) -> u64 {{")
-    lines.append("    var h: u64 = seed;")
-    for pos, idx in enumerate(fn_indices):
-        lines.append(f"    h = builtin.math.bit_xor(h, {_fn_name(idx)}(h, {pos + 1}u64)) *% {FNV_PRIME};")
-    lines.append("    h")
-    lines.append("}")
+    if no_sysroot:
+        lines.append(f"pub fn run_{_module_name(mod_idx)}(seed: i32) -> i32 {{")
+        lines.append("    var h: i32 = seed;")
+        for pos, idx in enumerate(fn_indices):
+            lines.append(f"    h = (h + {_fn_name(idx)}(h % 1000i32, {pos + 1}i32)) % 1000003i32;")
+        lines.append("    h")
+        lines.append("}")
+    else:
+        lines.append(f"pub fn run_{_module_name(mod_idx)}(seed: u64) -> u64 {{")
+        lines.append("    var h: u64 = seed;")
+        for pos, idx in enumerate(fn_indices):
+            lines.append(f"    h = builtin.math.bit_xor(h, {_fn_name(idx)}(h, {pos + 1}u64)) *% {FNV_PRIME};")
+        lines.append("    h")
+        lines.append("}")
     lines.append("")
 
     mod_path.write_text("\n".join(lines), encoding="utf-8")
@@ -181,6 +233,8 @@ def generate_project(
     seed: int = 20260419,
     rodata_bytes: int = 0,
     clean: bool = False,
+    multi_file: bool = False,
+    no_sysroot: bool = False,
 ) -> dict[str, object]:
     if functions < 1:
         raise ValueError("functions must be >= 1")
@@ -188,7 +242,10 @@ def generate_project(
         raise ValueError("ops_per_fn must be >= 1")
 
     if modules is None or modules <= 0:
-        modules = max(1, min(64, (functions + 49) // 50))
+        if multi_file:
+            modules = functions
+        else:
+            modules = max(1, min(64, (functions + 49) // 50))
     modules = min(modules, functions)
 
     if clean and out_dir.exists():
@@ -198,6 +255,10 @@ def generate_project(
     src_dir.mkdir(parents=True, exist_ok=True)
 
     pkg_name = f"compile_scale_{functions}"
+    deps_block = "" if no_sysroot else """    dependencies: {
+        std: { namespace: "lang.flurry" },
+    },
+"""
     package_fl = f"""{{-
     Auto-generated Phase 1 compile & hydrate scale benchmark ({functions} atomic CGUs).
 -}}
@@ -207,10 +268,7 @@ pub const PACKAGE = {{
     version: "0.1.0",
     entry: "src/main.fl",
     description: "Synthetic {functions}-function atomic CGU compile and hydration scale benchmark",
-    dependencies: {{
-        std: {{ namespace: "lang.flurry" }},
-    }},
-}}
+{deps_block}}}
 """
     (out_dir / "package.fl").write_text(package_fl, encoding="utf-8")
 
@@ -227,27 +285,37 @@ pub const PACKAGE = {{
             ops_per_fn=ops_per_fn,
             seed=seed,
             rodata_bytes=rodata_bytes,
+            no_sysroot=no_sysroot,
         )
 
     main_lines: list[str] = [
         f"{{- Entry point aggregating all {modules} modules / {functions} atomic CGUs. -}}",
-        "use std.prelude.*;",
-        "",
     ]
+    if not no_sysroot:
+        main_lines.append("use std.prelude.*;")
+    main_lines.append("")
     for mod_idx in range(modules):
         main_lines.append(f"mod {_module_name(mod_idx)};")
     main_lines.append("")
     main_lines.append("pub fn main() -> i32 {")
-    main_lines.append(f"    var checksum: u64 = {FNV_OFFSET};")
-    for mod_idx in range(modules):
-        m = _module_name(mod_idx)
-        main_lines.append(f"    checksum = {m}.run_{m}(checksum);")
-    main_lines.append(
-        f'    println("bench=compile_scale funcs={functions} checksum={{}}", checksum)! {{'
-    )
-    main_lines.append("        _ => return 1i32,")
-    main_lines.append("    }")
-    main_lines.append("    0i32")
+    if no_sysroot:
+        main_lines.append("    var checksum: i32 = 17i32;")
+        for mod_idx in range(modules):
+            m = _module_name(mod_idx)
+            main_lines.append(f"    checksum = {m}.run_{m}(checksum);")
+        main_lines.append("    let r = checksum % 100i32;")
+        main_lines.append("    if r < 0i32 { r + 100i32 } else { r }")
+    else:
+        main_lines.append(f"    var checksum: u64 = {FNV_OFFSET};")
+        for mod_idx in range(modules):
+            m = _module_name(mod_idx)
+            main_lines.append(f"    checksum = {m}.run_{m}(checksum);")
+        main_lines.append(
+            f'    println("bench=compile_scale funcs={functions} checksum={{}}", checksum)! {{'
+        )
+        main_lines.append("        _ => return 1i32,")
+        main_lines.append("    }")
+        main_lines.append("    0i32")
     main_lines.append("}")
     main_lines.append("")
     (src_dir / "main.fl").write_text("\n".join(main_lines), encoding="utf-8")
@@ -259,6 +327,8 @@ pub const PACKAGE = {{
         "ops_per_fn": ops_per_fn,
         "seed": seed,
         "rodata_bytes": rodata_bytes,
+        "multi_file": multi_file,
+        "no_sysroot": no_sysroot,
         "touch_count": 0,
     }
     (out_dir / ".scale_manifest.json").write_text(
@@ -279,6 +349,7 @@ def touch_single_function(out_dir: Path, fn_idx: int) -> Path:
     ops_per_fn = int(manifest["ops_per_fn"])
     seed = int(manifest["seed"])
     rodata_bytes = int(manifest["rodata_bytes"])
+    no_sysroot = bool(manifest.get("no_sysroot", False))
     touch_count = int(manifest.get("touch_count", 0)) + 1
 
     if fn_idx < 0 or fn_idx >= functions:
@@ -297,6 +368,7 @@ def touch_single_function(out_dir: Path, fn_idx: int) -> Path:
         rodata_bytes=rodata_bytes,
         tweak_fn_idx=fn_idx,
         tweak_delta=touch_count,
+        no_sysroot=no_sysroot,
     )
     manifest["touch_count"] = touch_count
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -339,6 +411,16 @@ def main(argv: list[str] | None = None) -> int:
         help="Remove existing output directory before generating",
     )
     parser.add_argument(
+        "--multi-file",
+        action="store_true",
+        help="Emit one atomic module file per function for single-CGU warm hot-patch tests",
+    )
+    parser.add_argument(
+        "--no-sysroot",
+        action="store_true",
+        help="Emit a pure zero-sysroot i32 package (no std dependency)",
+    )
+    parser.add_argument(
         "--touch-single-fn",
         type=int,
         default=None,
@@ -367,6 +449,8 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         rodata_bytes=args.rodata_bytes_per_fn,
         clean=args.clean,
+        multi_file=args.multi_file,
+        no_sysroot=args.no_sysroot,
     )
     print(json.dumps(manifest))
     return 0

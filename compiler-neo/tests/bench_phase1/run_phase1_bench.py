@@ -1254,6 +1254,25 @@ def mode_self_test() -> dict[str, Any]:
         assert touched == mod0
         assert mod0.read_text(encoding="utf-8") != before_mod0
         assert mod1.stat().st_mtime_ns == before_mod1_stat
+
+        # Also verify --multi-file (1 atomic module per fn) + --no-sysroot mode
+        mf_proj = Path(td) / "scale12_mf"
+        mf_manifest = compile_scale_gen.generate_project(
+            out_dir=mf_proj,
+            functions=12,
+            clean=True,
+            multi_file=True,
+            no_sysroot=True,
+        )
+        assert mf_manifest["modules"] == 12 and mf_manifest["no_sysroot"] is True
+        assert "std" not in (mf_proj / "package.fl").read_text(encoding="utf-8")
+        mf_mod0 = mf_proj / "src" / "mod_0000.fl"
+        mf_mod1 = mf_proj / "src" / "mod_0001.fl"
+        mf_b0 = mf_mod0.read_text(encoding="utf-8")
+        mf_m1_stat = mf_mod1.stat().st_mtime_ns
+        assert compile_scale_gen.touch_single_function(mf_proj, 0) == mf_mod0
+        assert mf_mod0.read_text(encoding="utf-8") != mf_b0
+        assert mf_mod1.stat().st_mtime_ns == mf_m1_stat
     checks["compile_scale_gen"] = True
 
     # 6. Verify all 6 workload files exist on disk

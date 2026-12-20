@@ -1,6 +1,7 @@
 {-
     `luna_mach_ir` — Explicit public API re-exports (no wildcard `pub use`).
 -}
+pub use dce.{elide_redundant_post_ra_moves, eliminate_dead_mach_insts}
 pub use ddg.{DdgEdge, DepKind, MachDdg, apply_cc22_reductions, build_block_ddg, build_block_ddg_latencies}
 pub use display.{DdgDisplay, MachFuncDisplay}
 pub use errors.{MachErr, RegAllocErr, SchedErr, VerifyAllocErr}

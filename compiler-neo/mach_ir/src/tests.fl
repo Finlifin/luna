@@ -6,12 +6,14 @@
     Rideau-Serpette-Leroy parallel copy lowering, regalloc2 post-RA verifier
     (positive & injected-bug negative cases), and CertifiedBound frame enforcement.
 -}
+use dce.{elide_redundant_post_ra_moves, eliminate_dead_mach_insts}
 use ddg.{DepKind, build_block_ddg}
 use display.{DdgDisplay, MachFuncDisplay}
 use errors.{MachErr, RegAllocErr, VerifyAllocErr}
 use frame.{compute_frame_layout, compute_ipra_summary}
 use ids.{MachBlockId, MachInstId, PReg, PhysLoc, SpillSlotId, SplNodeId, VReg}
 use ir.{
+    EdgeCopy,
     EditMove,
     FrameBudget,
     MachFunc,
@@ -2528,5 +2530,306 @@ test post_ra_scheduler_never_hoists_caller_saved_def_above_call {
     std.panic.assert(p0 < p1);
     std.panic.assert(p1 < p2);
     std.panic.assert(p1 < p3);
+    verify_allocation(f.ref, target).unwrap();
+}
+
+test wave4_pre_ra_dce_collapses_dead_cmp_setcc_movzx_and_xor_while_preserving_live_flags_and_calls {
+    var strings = StringPool<>.new();
+    let sym = strings.intern("demo.wave4_pre_ra_dce").unwrap();
+    var f = MachFunc<>.new(sym);
+    let b0 = f.add_block().unwrap();
+    let b1 = f.add_block().unwrap();
+
+    let v_a = f.new_vreg(.gpr64).unwrap();
+    let v_b = f.new_vreg(.gpr64).unwrap();
+    let v_zero = f.new_vreg(.gpr64).unwrap();
+    let v_set = f.new_vreg(.gpr64).unwrap();
+    let v_zext = f.new_vreg(.gpr64).unwrap();
+    let v_call_unused = f.new_vreg(.gpr64).unwrap();
+    let v_edge = f.new_vreg(.gpr64).unwrap();
+    let v_p1 = f.new_vreg(.gpr64).unwrap();
+    let rax = PReg.gp(0u8).unwrap();
+
+    var xor_f = MachInstFlags.empty();
+    xor_f.defs_flags = true;
+    var cmp_f = MachInstFlags.empty();
+    cmp_f.defs_flags = true;
+    cmp_f.is_macro_fusible = true;
+    var setcc_f = MachInstFlags.empty();
+    setcc_f.uses_flags = true;
+    var call_f = MachInstFlags.empty();
+    call_f.is_call = true;
+    var jcc_f = MachInstFlags.empty();
+    jcc_f.uses_flags = true;
+    jcc_f.is_terminator = true;
+    var ret_f = MachInstFlags.empty();
+    ret_f.is_terminator = true;
+
+    -- Dead chain: xor v_zero -> cmp -> setcc v_set -> movzx v_zext (all 4 must collapse!)
+    let i0 = f.push_inst(10u16, [MachOperand.def_reg(v_zero, .gpr64)].as_slice(), .flags = xor_f).unwrap();
+    let i1 =
+        f
+            .push_inst(
+                6u16,
+                [MachOperand.use_reg(v_a, .gpr64), MachOperand.use_reg(v_b, .gpr64)].as_slice(),
+                .flags = cmp_f,
+            )
+            .unwrap();
+    let i2 = f.push_inst(11u16, [MachOperand.def_reg(v_set, .gpr64)].as_slice(), .flags = setcc_f).unwrap();
+    let i3 =
+        f
+            .push_inst(
+                12u16,
+                [MachOperand.def_reg(v_zext, .gpr64), MachOperand.use_reg(v_set, .gpr64)].as_slice(),
+            )
+            .unwrap();
+
+    -- Must be KEPT: side-effecting call (even with unused def), edge_arg def, live cmp, live jge
+    let i4 =
+        f
+            .push_inst(9u16, [MachOperand.def_reg(v_call_unused, .gpr64)].as_slice(), .flags = call_f)
+            .unwrap();
+    let i5 =
+        f
+            .push_inst(
+                1u16,
+                [
+                    MachOperand.def_reg(v_edge, .gpr64),
+                    MachOperand.use_reg(v_a, .gpr64),
+                    MachOperand.use_reg(v_b, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let i6 =
+        f
+            .push_inst(
+                6u16,
+                [MachOperand.use_reg(v_a, .gpr64), MachOperand.use_reg(v_b, .gpr64)].as_slice(),
+                .flags = cmp_f,
+            )
+            .unwrap();
+    let i7 = f.push_inst(7u16, Slice<MachOperand>.empty(), .flags = jcc_f).unwrap();
+
+    let j0 =
+        f
+            .push_inst(8u16, [MachOperand.fixed_use_reg(v_p1, .gpr64, rax)].as_slice(), .flags = ret_f)
+            .unwrap();
+
+    f
+        .set_block_contents(
+            b0,
+            [i0, i1, i2, i3, i4, i5, i6, i7].as_slice(),
+            [v_a, v_b].as_slice(),
+            [b1].as_slice(),
+            Slice<MachBlockId>.empty(),
+            [v_edge].as_slice(),
+        )
+        .unwrap();
+    f
+        .set_block_contents(
+            b1,
+            [j0].as_slice(),
+            [v_p1].as_slice(),
+            Slice<MachBlockId>.empty(),
+            [b0].as_slice(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+
+    let removed = eliminate_dead_mach_insts(f.ref);
+    std.panic.assert_eq(removed, 4u32);
+    let kept = f.block_inst_slice(b0);
+    std.panic.assert_eq(kept.len(), 4usize);
+    std.panic.assert_eq(kept[0usize].*, i4);
+    std.panic.assert_eq(kept[1usize].*, i5);
+    std.panic.assert_eq(kept[2usize].*, i6);
+    std.panic.assert_eq(kept[3usize].*, i7);
+
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let _ = allocate_hybrid_3tier(f.ref, target, .zen4_5, test_sched_desc).unwrap();
+    verify_allocation(f.ref, target).unwrap();
+}
+
+test wave4_post_ra_elides_self_moves_dead_overwrites_and_remaps_edits {
+    var strings = StringPool<>.new();
+    let sym = strings.intern("demo.wave4_post_ra_cleanup").unwrap();
+    var f = MachFunc<>.new(sym);
+    let b0 = f.add_block().unwrap();
+    let b1 = f.add_block().unwrap();
+
+    let v0 = f.new_vreg(.gpr64).unwrap();
+    let v1 = f.new_vreg(.gpr64).unwrap();
+    let v2 = f.new_vreg(.gpr64).unwrap();
+    let v_dead_xor = f.new_vreg(.gpr64).unwrap();
+    let v_imm = f.new_vreg(.gpr64).unwrap();
+    let v_sum = f.new_vreg(.gpr64).unwrap();
+    let v_p1 = f.new_vreg(.gpr64).unwrap();
+
+    let rax = PReg.gp(0u8).unwrap();
+    let rcx = PReg.gp(1u8).unwrap();
+    let rbx = PReg.gp(3u8).unwrap();
+    let rax_loc = PhysLoc.from_reg(rax);
+    let rcx_loc = PhysLoc.from_reg(rcx);
+    let rbx_loc = PhysLoc.from_reg(rbx);
+    let target = RegTargetConfig.x86_64_flurry_fast();
+
+    let slot_id =
+        f
+            .add_spill_slot(
+                SpillSlotDesc {
+                    size_bytes: 8u32,
+                    align_bytes: 8u32,
+                    kind: .spill,
+                    live_start: 0u32,
+                    live_end: 10u32,
+                },
+            )
+            .unwrap();
+    let slot_loc = PhysLoc.from_stack(slot_id.raw_u32()).unwrap();
+
+    var copy_f = MachInstFlags.empty();
+    copy_f.is_copy = true;
+    var xor_f = MachInstFlags.empty();
+    xor_f.defs_flags = true;
+    var cmp_f = MachInstFlags.empty();
+    cmp_f.defs_flags = true;
+    cmp_f.is_macro_fusible = true;
+    var jcc_f = MachInstFlags.empty();
+    jcc_f.uses_flags = true;
+    jcc_f.is_terminator = true;
+    var ret_f = MachInstFlags.empty();
+    ret_f.is_terminator = true;
+
+    -- i0, i1: 2-hop redundant live self-copy chain (v0 -> v1 -> v2, all in rax)
+    let i0 =
+        f
+            .push_inst(
+                3u16,
+                [MachOperand.def_reg(v1, .gpr64), MachOperand.use_reg(v0, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    let i1 =
+        f
+            .push_inst(
+                3u16,
+                [MachOperand.def_reg(v2, .gpr64), MachOperand.use_reg(v1, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+
+    -- i2: dead pure `xor %ecx,%ecx` overwritten immediately by i3 `mov $17,%ecx`
+    let i2 =
+        f.push_inst(10u16, [MachOperand.def_reg(v_dead_xor, .gpr64)].as_slice(), .flags = xor_f).unwrap();
+
+    -- i3: overwrites rcx (kept)
+    let i3 = f.push_inst(2u16, [MachOperand.def_reg(v_imm, .gpr64)].as_slice()).unwrap();
+
+    -- i4: uses v2 (rax) and v_imm (rcx), has a real post-edit spilling rcx -> slot_loc at pos 4!
+    let i4 =
+        f
+            .push_inst(
+                1u16,
+                [
+                    MachOperand.def_reg(v_sum, .gpr64),
+                    MachOperand.use_reg(v2, .gpr64),
+                    MachOperand.use_reg(v_imm, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+
+    -- i5, i6: live cmp + jcc (must both survive)
+    let i5 =
+        f
+            .push_inst(
+                6u16,
+                [MachOperand.use_reg(v_sum, .gpr64), MachOperand.use_reg(v_imm, .gpr64)].as_slice(),
+                .flags = cmp_f,
+            )
+            .unwrap();
+    let i6 = f.push_inst(7u16, Slice<MachOperand>.empty(), .flags = jcc_f).unwrap();
+
+    let j0 =
+        f
+            .push_inst(8u16, [MachOperand.fixed_use_reg(v_p1, .gpr64, rax)].as_slice(), .flags = ret_f)
+            .unwrap();
+
+    f
+        .set_block_contents(
+            b0,
+            [i0, i1, i2, i3, i4, i5, i6].as_slice(),
+            [v0].as_slice(),
+            [b1].as_slice(),
+            Slice<MachBlockId>.empty(),
+            [v_sum].as_slice(),
+        )
+        .unwrap();
+    f
+        .set_block_contents(
+            b1,
+            [j0].as_slice(),
+            [v_p1].as_slice(),
+            Slice<MachBlockId>.empty(),
+            [b0].as_slice(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+
+    f.assign_vreg(v0, rax_loc).unwrap();
+    f.assign_vreg(v1, rax_loc).unwrap();
+    f.assign_vreg(v2, rax_loc).unwrap();
+    f.assign_vreg(v_dead_xor, rcx_loc).unwrap();
+    f.assign_vreg(v_imm, rcx_loc).unwrap();
+    f.assign_vreg(v_sum, rax_loc).unwrap();
+    f.assign_vreg(v_p1, rax_loc).unwrap();
+
+    -- Attach 1 no-op edit (rax -> rax), 1 real edit on i4 (pos 4), and 1 no-op edge copy (rbx -> rbx).
+    f
+        .try_record_edit(
+            EditMove {
+                block: b0,
+                pos_in_block: 3u32,
+                before_inst: true,
+                src: rax_loc,
+                dst: rax_loc,
+                reg_class: .gpr64,
+            },
+        )
+        .unwrap();
+    f
+        .try_record_edit(
+            EditMove {
+                block: b0,
+                pos_in_block: 4u32,
+                before_inst: false,
+                src: rcx_loc,
+                dst: slot_loc,
+                reg_class: .gpr64,
+            },
+        )
+        .unwrap();
+    f
+        .try_record_edge_copy(
+            EdgeCopy { from_block: b0, to_block: b1, src: rbx_loc, dst: rbx_loc, reg_class: .gpr64 },
+        )
+        .unwrap();
+
+    verify_allocation(f.ref, target).unwrap();
+
+    -- Expect 5 removals: 1 noop edit + 1 noop edge_copy + i0 + i1 + i2.
+    let removed = elide_redundant_post_ra_moves(f.ref, .target = target);
+    std.panic.assert_eq(removed, 5u32);
+    std.panic.assert_eq(f.block_inst_slice(b0).len(), 4usize);
+    std.panic.assert_eq(f.block_inst_slice(b0)[0usize].*, i3);
+    std.panic.assert_eq(f.block_inst_slice(b0)[1usize].*, i4);
+    std.panic.assert_eq(f.block_inst_slice(b0)[2usize].*, i5);
+    std.panic.assert_eq(f.block_inst_slice(b0)[3usize].*, i6);
+    std.panic.assert_eq(f.canonical_vreg(v2), v0);
+    std.panic.assert_eq(f.edits.len(), 1usize);
+    std.panic.assert_eq(f.edits.get(0usize).unwrap().pos_in_block, 1u32);
+    std.panic.assert_eq(f.edge_copies.len(), 0usize);
+
     verify_allocation(f.ref, target).unwrap();
 }
