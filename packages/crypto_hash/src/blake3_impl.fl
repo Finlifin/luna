@@ -1,6 +1,8 @@
+use blake3_simd.compress_chunks_8x;
 use builtin.mem.MaybeUninit;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
+use std.simd.has_avx2;
 use util.{and64, load_u32_le, load_u32_le_raw, or32, store_u32_le_raw, str_as_bytes, xor32}
 
 pub const BLAKE3_BLOCK_LEN: usize = 64;
@@ -644,6 +646,19 @@ impl Blake3 {
                 self.add_chunk_cv(chunk_cv, total_chunks);
                 self.chunk_state.reset(self.key_words.*, total_chunks, self.flags.*);
             }
+            inline if has_avx2() {
+                if self.chunk_state.len() == 0usize and len - pos > 8192usize {
+                    let src_ptr = unsafe { input.ref.as_ptr().padding_add(pos) }
+                    let base_counter = self.chunk_state.chunk_counter.*;
+                    let cvs = unsafe { compress_chunks_8x(src_ptr, base_counter, self.key_words.*, self.flags.*) }
+                    for k in 0usize..8usize {
+                        self.add_chunk_cv(cvs[k].*, base_counter.wrapping_add((k + 1usize).as(u64)));
+                    }
+                    self.chunk_state.reset(self.key_words.*, base_counter.wrapping_add(8u64), self.flags.*);
+                    pos = pos + 8192usize;
+                    continue;
+                }
+            }
             let want = BLAKE3_CHUNK_LEN - self.chunk_state.len();
             let rem = len - pos;
             let take = if want < rem { want } else { rem }
@@ -725,6 +740,43 @@ pub fn blake3(data: Slice<u8>) -> Array<u8, 32> {
         let fl = or32(or32(FLAG_CHUNK_START, FLAG_CHUNK_END), FLAG_ROOT);
         let compressed = blake3_compress(blake3_iv(), words, 0u64, bl_u32, fl);
         return words_to_bytes_32(compressed);
+    }
+    inline if has_avx2() {
+        if len >= 8192usize {
+            var h = Blake3.new();
+            var pos: usize = 0usize;
+            var counter: u64 = 0u64;
+            let src_base = unsafe { data.ref.as_ptr() }
+            while len - pos > 8192usize {
+                let cvs = unsafe { compress_chunks_8x(src_base.padding_add(pos), counter, h.key_words, h.flags) }
+                for k in 0usize..8usize {
+                    h.ref.add_chunk_cv(cvs[k].*, counter.wrapping_add((k + 1usize).as(u64)));
+                }
+                counter = counter.wrapping_add(8u64);
+                pos = pos + 8192usize;
+            }
+            if len - pos == 8192usize {
+                let cvs = unsafe { compress_chunks_8x(src_base.padding_add(pos), counter, h.key_words, h.flags) }
+                for k in 0usize..7usize {
+                    h.ref.add_chunk_cv(cvs[k].*, counter.wrapping_add((k + 1usize).as(u64)));
+                }
+                var right = cvs[7].*;
+                var stack_idx = h.cv_stack_len;
+                while stack_idx > 1usize {
+                    stack_idx = stack_idx - 1usize;
+                    let left = h.cv_stack[stack_idx].*;
+                    var p = parent_output(left, right, h.key_words, h.flags);
+                    right = p.ref.chaining_value();
+                }
+                let root_left = h.cv_stack[0].*;
+                let root_out = parent_output(root_left, right, h.key_words, h.flags);
+                let compressed = blake3_compress(root_out.input_cv, root_out.block_words, 0u64, root_out.block_len, or32(root_out.flags, FLAG_ROOT));
+                return words_to_bytes_32(compressed);
+            }
+            h.ref.chunk_state.reset(h.key_words, counter, h.flags);
+            h.ref.update(data.ref.slice(pos, len).unwrap());
+            return h.ref.finalize();
+        }
     }
     var h = Blake3.new();
     h.ref.update(data);

@@ -450,3 +450,77 @@ test blake3_reset_non_destructive_finalize_and_fast_path_parity {
     let done = h.ref.finalize();
     std.panic.assert(ct_eq_array(done.ref, blake3(full_bytes).ref));
 }
+
+test blake3_avx2_8chunk_official_vectors_and_streaming_parity {
+    -- Verify official BLAKE3 test vectors across 8 KiB, 16 KiB, 24 KiB, and 64 KiB (+1B tails)
+    -- exercising both one-shot 8-way AVX2 batching and streaming `update_slow` 8-way batching.
+    let in8k = make_blake3_input(8192usize);
+    let d8k = blake3(in8k.ref.as_slice());
+    let h8k = to_hex(d8k.as_slice());
+    std.panic.assert(h8k.ref.equals_str("aae792484c8efe4f19e2ca7d371d8c467ffb10748d8a5a1ae579948f718a2a63"));
+
+    let in8k1 = make_blake3_input(8193usize);
+    let d8k1 = blake3(in8k1.ref.as_slice());
+    let h8k1 = to_hex(d8k1.as_slice());
+    std.panic.assert(h8k1.ref.equals_str("bab6c09cb8ce8cf459261398d2e7aef35700bf488116ceb94a36d0f5f1b7bc3b"));
+
+    let in16k = make_blake3_input(16384usize);
+    let d16k = blake3(in16k.ref.as_slice());
+    let h16k = to_hex(d16k.as_slice());
+    std.panic.assert(h16k.ref.equals_str("f875d6646de28985646f34ee13be9a576fd515f76b5b0a26bb324735041ddde4"));
+
+    let in16k1 = make_blake3_input(16385usize);
+    let d16k1 = blake3(in16k1.ref.as_slice());
+    let h16k1 = to_hex(d16k1.as_slice());
+    std.panic.assert(h16k1.ref.equals_str("1dabe216be2578830263b049de1639f39f05a4da616b9b78c7a5e4e41662fd1f"));
+
+    let in24k = make_blake3_input(24576usize);
+    let d24k = blake3(in24k.ref.as_slice());
+    let h24k = to_hex(d24k.as_slice());
+    std.panic.assert(h24k.ref.equals_str("72e104689c59f7abcd1478461e3891a49b6372733cb70010e170e5d49a111e76"));
+
+    let in64k = make_blake3_input(65536usize);
+    let d64k = blake3(in64k.ref.as_slice());
+    let h64k = to_hex(d64k.as_slice());
+    std.panic.assert(h64k.ref.equals_str("68d647e619a930e7b1082f74f334b0c65a315725569bdc123f0ee11881717bfe"));
+
+    let in64k1 = make_blake3_input(65537usize);
+    let d64k1 = blake3(in64k1.ref.as_slice());
+    let h64k1 = to_hex(d64k1.as_slice());
+    std.panic.assert(h64k1.ref.equals_str("7c99f9840a73dfcb6e5bfe4ff6d1558acab7e015640790c26411818bdbe17eca"));
+
+    -- Streaming parity across unaligned prefix + large multi-8KiB middle + odd tail on 65,537B.
+    var st = Blake3.new();
+    let s64k1 = in64k1.ref.as_slice();
+    st.ref.update(s64k1.ref.slice(0usize, 777usize).unwrap());
+    st.ref.update(s64k1.ref.slice(777usize, 30000usize).unwrap());
+    st.ref.update(s64k1.ref.slice(30000usize, 65537usize).unwrap());
+    let st_fin = st.ref.finalize();
+    std.panic.assert(ct_eq_array(st_fin.ref, d64k1.ref));
+
+    -- Streaming exact 16 KiB single-update & two-chunk parity.
+    var st16 = Blake3.new();
+    st16.ref.update(in16k.ref.as_slice());
+    let st16_fin = st16.ref.finalize();
+    let b16_ref = blake3(in16k.ref.as_slice());
+    std.panic.assert(ct_eq_array(st16_fin.ref, b16_ref.ref));
+
+    -- Keyed BLAKE3 8-way AVX2 streaming parity on 16,385B (large single update vs 1 KiB scalar chunks).
+    var key = Array<u8, 32>.from_repeat(0u8);
+    for ki in 0usize..32usize {
+        key[ki].* = (ki * 7usize + 3usize)'bitvec[0..8].as(u8);
+    }
+    var kh_simd = Blake3.new_keyed(key);
+    kh_simd.ref.update(in16k1.ref.as_slice());
+    var kh_scalar = Blake3.new_keyed(key);
+    let s16k1 = in16k1.ref.as_slice();
+    var pos = 0usize;
+    while pos < s16k1.len() {
+        let end = if s16k1.len() - pos > 1024usize { pos + 1024usize } else { s16k1.len() }
+        kh_scalar.ref.update(s16k1.ref.slice(pos, end).unwrap());
+        pos = end;
+    }
+    let ks_simd = kh_simd.ref.finalize();
+    let ks_scalar = kh_scalar.ref.finalize();
+    std.panic.assert(ct_eq_array(ks_simd.ref, ks_scalar.ref));
+}

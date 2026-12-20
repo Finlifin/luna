@@ -14,6 +14,8 @@ use builtin.math.{bit_and, bit_or, bit_xor}
 use builtin.mem.MaybeUninit;
 use std.hash.{Hash, Hasher}
 use std.prelude.*;
+use std.simd.has_avx2;
+use xxh3_simd.{accumulate_512_avx2, scramble_acc_avx2, xxh3_128_long_avx2_accs}
 use xxhash.{XXH_PRIME64_1, XXH_PRIME64_2, XXH_PRIME64_3, XXH_PRIME64_4, XXH_PRIME64_5}
 
 const XXH_PRIME32_1: u64 = 0x9E3779B1u64;
@@ -601,11 +603,34 @@ where
     finalize_long_accs(acc.ref, len.as(u64), sec)
 }
 
-{-
-    One-shot spec-exact `XXH3-128` over a byte slice (`0` allocations).
--}
 ^attrs.compilation.inline_always
-pub fn xxh3_128(data: Slice<u8>) -> Xxh128
+unsafe fn accumulate_512_dispatch(acc: *Array<u64, 8>, stripe: *u8, sec: *u8)
+where
+    outcomes modify(acc) and read(stripe, sec, .heap, .external) and write(.heap) and system(),
+{
+    inline if has_avx2() {
+        accumulate_512_avx2(acc, stripe, sec);
+    } else {
+        accumulate_512_scalar(acc, stripe, sec);
+    }
+}
+
+^attrs.compilation.inline_always
+unsafe fn scramble_acc_dispatch(acc: *Array<u64, 8>, sec: *u8)
+where
+    outcomes modify(acc) and read(sec, .heap, .external) and write(.heap) and system(),
+{
+    inline if has_avx2() {
+        scramble_acc_avx2(acc, sec);
+    } else {
+        scramble_acc_scalar(acc, sec);
+    }
+}
+
+{-
+    Explicit scalar reference entry point (used for AVX2-vs-scalar bit-exactness tests).
+-}
+fn xxh3_128_scalar(data: Slice<u8>) -> Xxh128
 where
     outcomes read(data, .heap, .external) and system(),
 {
@@ -620,12 +645,36 @@ where
 }
 
 {-
+    One-shot spec-exact `XXH3-128` over a byte slice (`0` allocations).
+    Dispatches `> 240B` inputs to 4-way `u64x4` AVX2 accumulation when available.
+-}
+^attrs.compilation.inline_always
+pub fn xxh3_128(data: Slice<u8>) -> Xxh128
+where
+    outcomes read(data, .heap, .external) and write(.heap) and system(),
+{
+    let len = data.len();
+    return Xxh128 { lo: XXH3_EMPTY_LO, hi: XXH3_EMPTY_HI } while len == 0usize;
+    let ptr = unsafe { data.ref.as_ptr() }
+    let sec = unsafe { XXH3_DEFAULT_SECRET.as_ptr() }
+    if len <= XXH3_MIDSIZE_MAX {
+        return unsafe { xxh3_128_short_ptr(ptr, len, sec) }
+    }
+    inline if has_avx2() {
+        var acc = unsafe { xxh3_128_long_avx2_accs(ptr, len, sec) }
+        unsafe { finalize_long_accs(acc.ref, len.as(u64), sec) }
+    } else {
+        unsafe { xxh3_128_long_ptr(ptr, len, sec) }
+    }
+}
+
+{-
     One-shot spec-exact `XXH3-128` over a UTF-8 string (`0` allocations).
 -}
 ^attrs.compilation.inline_always
 pub fn xxh3_128_str(text: str) -> Xxh128
 where
-    outcomes read(text, .heap, .external) and system(),
+    outcomes read(text, .heap, .external) and write(.heap) and system(),
 {
     xxh3_128(str_as_bytes(text))
 }
@@ -731,13 +780,13 @@ impl Xxh3_128 {
     ^attrs.compilation.inline_always
     unsafe fn consume_stripe(*self, stripe: *u8, sec: *u8)
     where
-        outcomes modify(self) and read(stripe) and read(sec),
+        outcomes modify(self) and read(stripe, sec, .heap, .external) and write(.heap) and system(),
     {
         let s = self.nb_stripes.*;
-        accumulate_512_scalar(self.acc, stripe, sec.padding_add(s * 8usize));
+        accumulate_512_dispatch(self.acc, stripe, sec.padding_add(s * 8usize));
         let next_s = s + 1usize;
         if next_s == XXH3_STRIPES_PER_BLOCK {
-            scramble_acc_scalar(self.acc, sec.padding_add(XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN));
+            scramble_acc_dispatch(self.acc, sec.padding_add(XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN));
             self.nb_stripes.* = 0usize;
         } else {
             self.nb_stripes.* = next_s;
@@ -884,7 +933,7 @@ impl Xxh3_128 {
     {- Non-destructive finalization: safe to call mid-stream and keep updating afterwards. -}
     pub fn finalize(*self) -> Xxh128
     where
-        outcomes read(self, .heap, .external) and system(),
+        outcomes read(self, .heap, .external) and write(.heap) and system(),
     {
         let total = self.total_len.*;
         let sec = unsafe { XXH3_DEFAULT_SECRET.as_ptr() }
@@ -903,18 +952,18 @@ impl Xxh3_128 {
             let full = (bsz - 1usize) / XXH3_STRIPE_LEN;
             for s in 0usize..full {
                 unsafe {
-                    accumulate_512_scalar(acc.ref, buf_ptr.padding_add(s * XXH3_STRIPE_LEN), sec.padding_add(stripes * 8usize));
+                    accumulate_512_dispatch(acc.ref, buf_ptr.padding_add(s * XXH3_STRIPE_LEN), sec.padding_add(stripes * 8usize));
                 }
                 stripes += 1usize;
                 if stripes == XXH3_STRIPES_PER_BLOCK {
                     unsafe {
-                        scramble_acc_scalar(acc.ref, sec.padding_add(XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN));
+                        scramble_acc_dispatch(acc.ref, sec.padding_add(XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN));
                     }
                     stripes = 0usize;
                 }
             }
             unsafe {
-                accumulate_512_scalar(
+                accumulate_512_dispatch(
                     acc.ref,
                     buf_ptr.padding_add(bsz - XXH3_STRIPE_LEN),
                     sec.padding_add(XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN - XXH3_SECRET_LASTACC_START),
@@ -922,7 +971,7 @@ impl Xxh3_128 {
             }
         } else if bsz == XXH3_STRIPE_LEN {
             unsafe {
-                accumulate_512_scalar(acc.ref, buf_ptr, sec.padding_add(XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN - XXH3_SECRET_LASTACC_START));
+                accumulate_512_dispatch(acc.ref, buf_ptr, sec.padding_add(XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN - XXH3_SECRET_LASTACC_START));
             }
         } else {
             var last64 = unsafe { MaybeUninit<Array<u8, 64>>.uninit().assume_init() }
@@ -935,7 +984,7 @@ impl Xxh3_128 {
                 last64[prev_len + i].* = self.buf[i].*;
             }
             unsafe {
-                accumulate_512_scalar(
+                accumulate_512_dispatch(
                     acc.ref,
                     last64.ref.as_ptr(),
                     sec.padding_add(XXH3_SECRET_DEFAULT_SIZE - XXH3_STRIPE_LEN - XXH3_SECRET_LASTACC_START),
@@ -948,7 +997,7 @@ impl Xxh3_128 {
     ^attrs.compilation.inline_always
     pub fn finalize_tuple(*self) -> Tuple<u64, u64>
     where
-        outcomes read(self, .heap, .external) and system(),
+        outcomes read(self, .heap, .external) and write(.heap) and system(),
     {
         self.finalize().to_tuple()
     }
@@ -956,7 +1005,7 @@ impl Xxh3_128 {
     ^attrs.compilation.inline_always
     pub fn finalize_bytes(*self) -> Array<u8, 16>
     where
-        outcomes read(self, .heap, .external) and system(),
+        outcomes read(self, .heap, .external) and write(.heap) and system(),
     {
         self.finalize().to_be_bytes()
     }
@@ -964,7 +1013,7 @@ impl Xxh3_128 {
     ^attrs.compilation.inline_always
     pub fn finalize_le_bytes(*self) -> Array<u8, 16>
     where
-        outcomes read(self, .heap, .external) and system(),
+        outcomes read(self, .heap, .external) and write(.heap) and system(),
     {
         self.finalize().to_le_bytes()
     }

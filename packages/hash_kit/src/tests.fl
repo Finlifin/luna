@@ -3,7 +3,7 @@ use crc32.{Crc32, crc32_ieee, crc32_ieee_str, crc32c, crc32c_str}
 use fnv.{Fnv1a64, fnv1a_64, fnv1a_64_str}
 use murmur3.{Murmur3_32, murmur3_32, murmur3_32_str}
 use std.prelude.*;
-use xxh3.{Xxh128, Xxh3_128, xxh3_128, xxh3_128_str}
+use xxh3.{Xxh128, Xxh3_128, xxh3_128, xxh3_128_scalar, xxh3_128_str}
 use xxhash.{XXH_PRIME64_1, XxHash64, xxh64, xxh64_str}
 
 const XXH_SANITY_SEED: u64 = 2654435761;
@@ -338,6 +338,17 @@ test xxh3_128_official_reference_vectors {
     assert_xxh3_sanity(2048usize, 0x4D222AFEA62CA944u64, 0x8C9A8E3F25D392D6u64);
     assert_xxh3_sanity(2243usize, 0x52A472D5A813AC26u64, 0x01D4C244CBE2B06Au64);
     assert_xxh3_sanity(4096usize, 0x70FA908F6FEBA1B1u64, 0x862B1EAAB93D2798u64);
+    assert_xxh3_sanity(8192usize, 0x1EA03B26786A6E1Bu64, 0x2EF9B33A2937E9D5u64);
+    assert_xxh3_sanity(16384usize, 0xEC878F0C2DAE0B6Du64, 0x1F1C7CD5538B9464u64);
+    assert_xxh3_sanity(65536usize, 0x8795AF79D946D60Eu64, 0xA6AB77C013901B8Au64);
+
+    -- Verify explicit AVX2-dispatched path matches scalar path bit-for-bit across >240B regimes.
+    let simd_lens: Array<usize, 7> = [241, 512, 1024, 2048, 4096, 8192, 16384];
+    for i in 0usize..simd_lens.len() {
+        let buf = make_sanity_buffer(simd_lens[i].*);
+        let data = buf.as_slice();
+        std.panic.assert_eq(xxh3_128(data), xxh3_128_scalar(data));
+    }
 
     let s0 = xxh3_128_str("");
     std.panic.assert_eq(s0, Xxh128.new(0x6001C324468D497Fu64, 0x99AA06D3014798D8u64));
