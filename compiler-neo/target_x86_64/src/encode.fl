@@ -602,6 +602,35 @@ where
         deliver_domain_alloc<alloc>(X86EncodeErr, self.try_mov_mr8(dst, src))
     }
 
+    -- Intel SDM: `66 [REX] 89 /r` (`MOV r/m16, r16`). `66` prefix MUST precede `REX`.
+    pub fn try_mov_mr16(*self, dst: MemAddr, src: Gpr64) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let mem = encode_mem_operand(src.low3(), dst)!;
+        self.try_emit_u8(0x66u8)!;
+        self.try_emit_rex_opt(0, src.hi1(), mem.rex_x, mem.rex_b, false)!;
+        self.try_emit_u8(0x89u8)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
+
+    pub fn mov_mr16(*self, dst: MemAddr, src: Gpr64) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_mov_mr16(dst, src))
+    }
+
     pub fn try_lea(*self, dst: Gpr64, addr: MemAddr) -> ![AllocErr, X86EncodeErr] void
     where
         outcomes
@@ -742,6 +771,35 @@ where
                 and system(),
     {
         deliver_domain_alloc<alloc>(X86EncodeErr, self.try_movzx_r64_m8(dst, src))
+    }
+
+    -- Intel SDM: `[REX] 0F B7 /r` (`MOVZX r32, r/m16`, implicitly zero-extending bits 32..63).
+    pub fn try_movzx_r64_m16(*self, dst: Gpr64, src: MemAddr) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let mem = encode_mem_operand(dst.low3(), src)!;
+        self.try_emit_rex_opt(0, dst.hi1(), mem.rex_x, mem.rex_b, false)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0xB7u8)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
+
+    pub fn movzx_r64_m16(*self, dst: Gpr64, src: MemAddr) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_movzx_r64_m16(dst, src))
     }
 
     pub fn xchg_rr64(*self, a: Gpr64, b: Gpr64) -> !DecideAllocErr(alloc) void
@@ -2797,7 +2855,63 @@ where
         deliver_alloc<alloc>(self.try_pshufb_xx(dst, mask))
     }
 
-    fn try_pclmulqdq_xxi(*self, dst: XmmReg, src: XmmReg, imm8: u8) -> !AllocErr void {
+    pub fn try_movq_xr(*self, dst: XmmReg, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_u8(0x66u8)!;
+        self.try_emit_rex_opt(1, dst.bit3(), 0, src.hi1(), true)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0x6Eu8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+    }
+
+    pub fn try_movq_rx(*self, dst: Gpr64, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_u8(0x66u8)!;
+        self.try_emit_rex_opt(1, src.bit3(), 0, dst.hi1(), true)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0x7Eu8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(src.low3(), dst.low3()).to_u8())!;
+    }
+
+    pub fn try_pcmpeqd_xx(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_u8(0x66u8)!;
+        self.try_emit_rex_opt(0, dst.bit3(), 0, src.bit3(), false)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0x76u8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+    }
+
+    pub fn try_pclmulqdq_xxi(*self, dst: XmmReg, src: XmmReg, imm8: u8) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
         self.try_emit_u8(0x66u8)!;
         self.try_emit_rex_opt(0, dst.bit3(), 0, src.bit3(), false)!;
         self.try_emit_3(0x0Fu8, 0x3Au8, 0x44u8)!;
@@ -2932,6 +3046,284 @@ where
         self.try_emit_vex(VexMap.map_0f, VexPp.p66, VecLen.l128, 1, dst.bit3(), 0, src.hi1(), 0)!;
         self.try_emit_u8(0x6Eu8)!;
         self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+    }
+
+    pub fn try_vmovq_rx(*self, dst: Gpr64, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_vex(VexMap.map_0f, VexPp.p66, VecLen.l128, 1, src.bit3(), 0, dst.hi1(), 0)!;
+        self.try_emit_u8(0x7Eu8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(src.low3(), dst.low3()).to_u8())!;
+    }
+
+    pub fn try_vpclmulqdq_xxxi(*self, dst: XmmReg, src1: XmmReg, src2: XmmReg, imm8: u8) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self
+            .try_emit_vex(
+                VexMap.map_0f3a,
+                VexPp.p66,
+                VecLen.l128,
+                0,
+                dst.bit3(),
+                0,
+                src2.bit3(),
+                src1.low4(),
+            )!;
+        self.try_emit_u8(0x44u8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src2.low3()).to_u8())!;
+        self.try_emit_u8(imm8)!;
+    }
+
+    pub fn try_vmovdqa_ym(*self, dst: YmmReg, src: MemAddr) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_ym(VexPp.p66, 0x6Fu8, dst, src)
+    }
+
+    pub fn try_vmovdqa_my(*self, dst: MemAddr, src: YmmReg) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_ym(VexPp.p66, 0x7Fu8, src, dst)
+    }
+
+    fn try_avx128_xm(
+        *self,
+        pp: VexPp,
+        opcode: u8,
+        reg: XmmReg,
+        addr: MemAddr,
+    ) -> ![AllocErr, X86EncodeErr] void {
+        let mem = encode_mem_operand(reg.low3(), addr)!;
+        self.try_emit_vex(VexMap.map_0f, pp, VecLen.l128, 0, reg.bit3(), mem.rex_x, mem.rex_b, 0)!;
+        self.try_emit_u8(opcode)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
+
+    pub fn try_vmovdqu_xm(*self, dst: XmmReg, src: MemAddr) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx128_xm(VexPp.pf3, 0x6Fu8, dst, src)
+    }
+
+    pub fn try_vmovdqu_mx(*self, dst: MemAddr, src: XmmReg) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx128_xm(VexPp.pf3, 0x7Fu8, src, dst)
+    }
+
+    pub fn try_vmovdqa_xm(*self, dst: XmmReg, src: MemAddr) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx128_xm(VexPp.p66, 0x6Fu8, dst, src)
+    }
+
+    pub fn try_vmovdqa_mx(*self, dst: MemAddr, src: XmmReg) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx128_xm(VexPp.p66, 0x7Fu8, src, dst)
+    }
+
+    pub fn try_vpcmpgtb_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0x64u8, dst, src1, src2)
+    }
+
+    pub fn try_vpandn_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0xDFu8, dst, src1, src2)
+    }
+
+    pub fn try_vpaddb_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0xFCu8, dst, src1, src2)
+    }
+
+    pub fn try_vpsubb_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0xF8u8, dst, src1, src2)
+    }
+
+    -- Intel SDM: `VEX.256.66.0F.WIG 72 /2 ib` (`VPSRLD ymm1, ymm2, imm8`; `vvvv=dst`, `rm=src`).
+    pub fn try_vpsrld_yyi(*self, dst: YmmReg, src: YmmReg, imm8: u8) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_vex(VexMap.map_0f, VexPp.p66, VecLen.l256, 0, 0, 0, src.bit3(), dst.low4())!;
+        self.try_emit_u8(0x72u8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(2, src.low3()).to_u8())!;
+        self.try_emit_u8(imm8)!;
+    }
+
+    -- Intel SDM: `VEX.256.66.0F3A.W0 4C /r /is4` (`VPBLENDVB dst, false_src, true_src, mask`).
+    pub fn try_vpblendvb_yyyy(
+        *self,
+        dst: YmmReg,
+        false_src: YmmReg,
+        true_src: YmmReg,
+        mask: YmmReg,
+    ) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self
+            .try_emit_vex(
+                VexMap.map_0f3a,
+                VexPp.p66,
+                VecLen.l256,
+                0,
+                dst.bit3(),
+                0,
+                true_src.bit3(),
+                false_src.low4(),
+            )!;
+        self.try_emit_u8(0x4Cu8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), true_src.low3()).to_u8())!;
+        self.try_emit_u8(mask.raw_u8().wrapping_shl(4u32))!;
+    }
+
+    -- Intel SDM: `VEX.256.66.0F3A.W0 39 /r ib` (`VEXTRACTI128 xmm/m128, ymm, imm8`).
+    pub fn try_vextracti128_xyi(*self, dst: XmmReg, src: YmmReg, imm8: u8) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_vex(VexMap.map_0f3a, VexPp.p66, VecLen.l256, 0, src.bit3(), 0, dst.bit3(), 0)!;
+        self.try_emit_u8(0x39u8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(src.low3(), dst.low3()).to_u8())!;
+        self.try_emit_u8(imm8)!;
+    }
+
+    -- Intel SDM: `VEX.128.66.0F3A.W0 14 /r ib` (`VPEXTRB r32/m8, xmm, imm8`).
+    pub fn try_vpextrb_rxi(*self, dst: Gpr64, src: XmmReg, imm8: u8) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_vex(VexMap.map_0f3a, VexPp.p66, VecLen.l128, 0, src.bit3(), 0, dst.hi1(), 0)!;
+        self.try_emit_u8(0x14u8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(src.low3(), dst.low3()).to_u8())!;
+        self.try_emit_u8(imm8)!;
+    }
+
+    -- Intel SDM: `VEX.128.66.0F3A.W0 20 /r ib` (`VPINSRB xmm1, xmm2, r32/m8, imm8`).
+    pub fn try_vpinsrb_xxri(*self, dst: XmmReg, src1: XmmReg, gpr: Gpr64, imm8: u8) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self
+            .try_emit_vex(
+                VexMap.map_0f3a,
+                VexPp.p66,
+                VecLen.l128,
+                0,
+                dst.bit3(),
+                0,
+                gpr.hi1(),
+                src1.low4(),
+            )!;
+        self.try_emit_u8(0x20u8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), gpr.low3()).to_u8())!;
+        self.try_emit_u8(imm8)!;
     }
 
     pub fn try_vpbroadcastb_yx(*self, dst: YmmReg, src: XmmReg) -> !AllocErr void

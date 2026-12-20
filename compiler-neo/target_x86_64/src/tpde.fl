@@ -53,7 +53,7 @@ use luna_pipeline.{
     SectionToc,
     SymbolVisibility,
 }
-use regs.{CondCode, Gpr64, MemAddr, Scale, YmmReg}
+use regs.{CondCode, Gpr64, MemAddr, Scale, XmmReg, YmmReg}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 
@@ -297,6 +297,8 @@ where
     spill_count: u32,
     fixed_loop_regs: u32,
     loop_depth: u32,
+    vec_used: u16,
+    used_avx2: bool,
     last_written_slot: ?usize,
     epilogue_label: LabelId,
 }
@@ -327,6 +329,25 @@ where
         let aligned = align_up_u32(self.frame_cursor.*, align) + size;
         self.frame_cursor.* = aligned;
         0i32 - aligned.as(i32)
+    }
+
+    fn const_i32_of(*self, fv: FlowValId) -> ?i32 {
+        let s = self.val_slot_of(fv);
+        return null while s >= self.slots.len();
+        let slot = self.slots.get(s).unwrap();
+        return null while not slot.is_const_int();
+        let v = self.const_vals.get(slot.aux.as(usize)).unwrap_or(0u64);
+        if v <= 0x7FFF_FFFFu64 or v >= 0xFFFF_FFFF_8000_0000u64 { v'bitvec[0..32].as(i32) } else { null }
+    }
+
+    fn ensure_vec_home_off(*self, slot_idx: usize) -> !AllocErr i32 {
+        self.try_ensure_slot(slot_idx)!;
+        var sl = self.slots.get(slot_idx).unwrap();
+        if sl.frame_off == 0i32 {
+            sl.frame_off = self.alloc_frame_slot(32u32, 16u32);
+            self.slots.set(slot_idx, sl);
+        }
+        sl.frame_off
     }
 
     fn try_spill_reg(*self, reg: Gpr64) -> ![AllocErr, X86CodegenErr] void {
@@ -586,6 +607,88 @@ where
     }
 }
 
+fn try_emit_tpde_multiword_copy(
+    ctx: *TpdeCtx<A, alloc>,
+    dst_base: Gpr64,
+    dst_disp: i32,
+    src_base: Gpr64,
+    src_disp: i32,
+    byte_len: u32,
+) -> ![AllocErr, X86CodegenErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var off: u32 = 0u32;
+    while off < byte_len {
+        let rem = byte_len - off;
+        let sa = MemAddr.disp(src_base, src_disp + off.as(i32));
+        let da = MemAddr.disp(dst_base, dst_disp + off.as(i32));
+        when {
+            rem >= 8u32 => {
+                map_tpde_enc(ctx.code.try_mov_rm64(Gpr64.r11, sa))!;
+                map_tpde_enc(ctx.code.try_mov_mr64(da, Gpr64.r11))!;
+                off += 8u32;
+            },
+            rem >= 4u32 => {
+                map_tpde_enc(ctx.code.try_mov_rm32(Gpr64.r11, sa))!;
+                map_tpde_enc(ctx.code.try_mov_mr32(da, Gpr64.r11))!;
+                off += 4u32;
+            },
+            rem >= 2u32 => {
+                map_tpde_enc(ctx.code.try_movzx_r64_m16(Gpr64.r11, sa))!;
+                map_tpde_enc(ctx.code.try_mov_mr16(da, Gpr64.r11))!;
+                off += 2u32;
+            },
+            else => {
+                map_tpde_enc(ctx.code.try_movzx_r64_m8(Gpr64.r11, sa))!;
+                map_tpde_enc(ctx.code.try_mov_mr8(da, Gpr64.r11))!;
+                off += 1u32;
+            },
+        }
+    }
+}
+
+fn try_emit_tpde_switch_bst(
+    ctx: *TpdeCtx<A, alloc>,
+    tags: Slice<u32>,
+    arm_lbls: Slice<LabelId>,
+    lo: usize,
+    hi: usize,
+    def_lbl: LabelId,
+) -> ![AllocErr, X86CodegenErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if lo >= hi {
+        map_tpde_enc(ctx.code.try_jmp_label(def_lbl))!;
+        return;
+    }
+    let mid = lo + (hi - lo) / 2usize;
+    let tag_val = tags[mid].*;
+    if tag_val <= 0x7FFF_FFFFu32 {
+        ctx.code.try_cmp_ri32(Gpr64.r11, tag_val.as(i32))!;
+    } else {
+        ctx.code.try_mov_ri64(Gpr64.rax, tag_val.as(u64))!;
+        ctx.code.try_cmp_rr64(Gpr64.r11, Gpr64.rax)!;
+    }
+    map_tpde_enc(ctx.code.try_jcc_label(CondCode.e, arm_lbls[mid].*))!;
+    if hi - lo == 1usize {
+        map_tpde_enc(ctx.code.try_jmp_label(def_lbl))!;
+        return;
+    }
+    let right_lbl = map_tpde_enc(ctx.code.try_alloc_label())!;
+    map_tpde_enc(ctx.code.try_jcc_label(CondCode.a, right_lbl))!;
+    try_emit_tpde_switch_bst(ctx, tags, arm_lbls, lo, mid, def_lbl)!;
+    ctx.code.bind_label(right_lbl)! {
+        e => return error X86CodegenErr.EncodeFailure(e),
+    }
+    try_emit_tpde_switch_bst(ctx, tags, arm_lbls, mid + 1usize, hi, def_lbl)!;
+}
+
 fn try_emit_region_fused(
     graph: *FlowGraph<.A = FA, .allocator = fa>,
     region_id: FlowRegionId,
@@ -626,7 +729,54 @@ where
                 ctx.last_written_slot.* = out_slot;
             },
 
-            .const_str or .fn_addr or .static_addr or .const_addr => {
+            .const_str => {
+                -- `#212` §3: packet `aux = [ro_sym_imp_idx, byte_len_u32]` -> 16B `{ptr, len}` stack slot;
+                -- legacy inline `hot.data = ro_sym` preserves direct `lea_rip_sym` pointer compatibility.
+                let dst_reg = ctx.try_acquire_reg()!;
+                let d_guard = ctx.regs.lock_reg(dst_reg, out_slot.as(u32));
+                if hot.flags.is_packet {
+                    let pkt? = graph.decode_packet(nid) else {
+                        ctx.regs.unlock_reg(d_guard);
+                        return error X86CodegenErr.MalformedFlowGraph;
+                    }
+                    let sym_raw = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                    let byte_len = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                    let off = ctx.alloc_frame_slot(16u32, 8u32);
+                    let r0 = map_tpde_enc(ctx.code.try_lea_rip_sym(Gpr64.r11, sym_raw, 0i32));
+                    if r0 is error e do {
+                        ctx.regs.unlock_reg(d_guard);
+                        return error e;
+                    }
+                    let r1 = map_tpde_enc(ctx.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, off), Gpr64.r11));
+                    if r1 is error e do {
+                        ctx.regs.unlock_reg(d_guard);
+                        return error e;
+                    }
+                    let r2 = ctx.code.try_mov_ri32(Gpr64.r11, byte_len);
+                    if r2 is error e do {
+                        ctx.regs.unlock_reg(d_guard);
+                        return error e;
+                    }
+                    let r3 =
+                        map_tpde_enc(ctx.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, off + 8i32), Gpr64.r11));
+                    if r3 is error e do {
+                        ctx.regs.unlock_reg(d_guard);
+                        return error e;
+                    }
+                    let r4 = map_tpde_enc(ctx.code.try_lea(dst_reg, MemAddr.disp(Gpr64.rbp, off)));
+                    ctx.regs.unlock_reg(d_guard);
+                    r4!;
+                } else {
+                    let sym_raw = hot.data'bitvec[0..32].as(u32);
+                    let r_res = map_tpde_enc(ctx.code.try_lea_rip_sym(dst_reg, sym_raw, 0i32));
+                    ctx.regs.unlock_reg(d_guard);
+                    r_res!;
+                }
+                ctx.bind_slot_reg(out_slot, dst_reg, true, false);
+                ctx.last_written_slot.* = out_slot;
+            },
+
+            .fn_addr or .static_addr or .const_addr => {
                 let sym_raw = if hot.flags.is_packet {
                     graph.decode_packet(nid).and_then(|p| graph.packet_aux(p, 0usize)).unwrap_or(0u32)
                 } else {
@@ -791,7 +941,7 @@ where
                     continue;
                 }
                 if sub_op == 24u32 {
-                    -- `simd_prefix_xor` (64-bit prefix XOR cascade: x ^= x << 1..32).
+                    -- `simd_prefix_xor`: 1-inst `pclmulqdq` when `feats.pclmul`, else 6-step shift-xor cascade!
                     let l_guard = ctx.try_load_val(ctx.val_slot_of(lhs_v))!;
                     let dst_reg = ctx.try_acquire_reg() match {
                         r! => r,
@@ -801,6 +951,36 @@ where
                         },
                     }
                     let d_guard = ctx.regs.lock_reg(dst_reg, out_slot.as(u32));
+                    if feats.pclmul {
+                        ctx.vec_used.* = (ctx.vec_used.*'bitvec or 0xC000u16'bitvec).as(u16);
+                        let x14 = XmmReg.from_u8(14u8).unwrap();
+                        let x15 = XmmReg.from_u8(15u8).unwrap();
+                        let p0 = ctx.code.try_movq_xr(x15, l_guard.reg);
+                        if p0 is error e do {
+                            ctx.regs.unlock_reg(d_guard);
+                            ctx.release_use(l_guard);
+                            return error e;
+                        }
+                        let p1 = ctx.code.try_pcmpeqd_xx(x14, x14);
+                        if p1 is error e do {
+                            ctx.regs.unlock_reg(d_guard);
+                            ctx.release_use(l_guard);
+                            return error e;
+                        }
+                        let p2 = ctx.code.try_pclmulqdq_xxi(x15, x14, 0u8);
+                        if p2 is error e do {
+                            ctx.regs.unlock_reg(d_guard);
+                            ctx.release_use(l_guard);
+                            return error e;
+                        }
+                        let p3 = ctx.code.try_movq_rx(dst_reg, x15);
+                        ctx.regs.unlock_reg(d_guard);
+                        ctx.release_use(l_guard);
+                        p3!;
+                        ctx.bind_slot_reg(out_slot, dst_reg, true, false);
+                        ctx.last_written_slot.* = out_slot;
+                        continue;
+                    }
                     let r0 = ctx.code.try_mov_rr64(dst_reg, l_guard.reg);
                     if r0 is error e do {
                         ctx.regs.unlock_reg(d_guard);
@@ -904,6 +1084,83 @@ where
                 }
                 let rhs_v? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
+                }
+
+                -- Fast-path 32-bit `const_int` immediate RHS folding in TPDE (fewer instructions & lower reg pressure!).
+                if ctx.const_i32_of(rhs_v) is imm? do {
+                    if sub_op <= 5u32 {
+                        let l_guard = ctx.try_load_val(ctx.val_slot_of(lhs_v))!;
+                        let dst_reg = ctx.try_acquire_reg() match {
+                            r! => r,
+                            error e => {
+                                ctx.release_use(l_guard);
+                                return error e;
+                            },
+                        }
+                        let d_guard = ctx.regs.lock_reg(dst_reg, out_slot.as(u32));
+                        let r_imm = if sub_op == 2u32 {
+                            ctx.code.try_imul_rri32(dst_reg, l_guard.reg, imm)
+                        } else {
+                            let r0 = ctx.code.try_mov_rr64(dst_reg, l_guard.reg);
+                            if r0 is error e do {
+                                ctx.regs.unlock_reg(d_guard);
+                                ctx.release_use(l_guard);
+                                return error e;
+                            }
+                            sub_op match {
+                                0u32 => ctx.code.try_add_ri32(dst_reg, imm),
+                                1u32 => ctx.code.try_sub_ri32(dst_reg, imm),
+                                3u32 => ctx.code.try_and_ri32(dst_reg, imm),
+                                4u32 => ctx.code.try_or_ri32(dst_reg, imm),
+                                _ => ctx.code.try_xor_ri32(dst_reg, imm),
+                            }
+                        }
+                        ctx.regs.unlock_reg(d_guard);
+                        ctx.release_use(l_guard);
+                        r_imm!;
+                        ctx.bind_slot_reg(out_slot, dst_reg, true, false);
+                        ctx.last_written_slot.* = out_slot;
+                        continue;
+                    }
+                    if
+                        (sub_op == 6u32
+                            or sub_op == 7u32
+                            or sub_op == 8u32
+                            or sub_op == 13u32
+                            or sub_op == 14u32)
+                            and imm >= 0i32
+                            and imm < 64i32
+                    {
+                        let l_guard = ctx.try_load_val(ctx.val_slot_of(lhs_v))!;
+                        let dst_reg = ctx.try_acquire_reg() match {
+                            r! => r,
+                            error e => {
+                                ctx.release_use(l_guard);
+                                return error e;
+                            },
+                        }
+                        let d_guard = ctx.regs.lock_reg(dst_reg, out_slot.as(u32));
+                        let r0 = ctx.code.try_mov_rr64(dst_reg, l_guard.reg);
+                        if r0 is error e do {
+                            ctx.regs.unlock_reg(d_guard);
+                            ctx.release_use(l_guard);
+                            return error e;
+                        }
+                        let sh = imm.as(u8);
+                        let r_sh = sub_op match {
+                            6u32 => ctx.code.try_shl_ri8(dst_reg, sh),
+                            7u32 => ctx.code.try_shr_ri8(dst_reg, sh),
+                            8u32 => ctx.code.try_sar_ri8(dst_reg, sh),
+                            13u32 => ctx.code.try_rol_ri8(dst_reg, sh),
+                            _ => ctx.code.try_ror_ri8(dst_reg, sh),
+                        }
+                        ctx.regs.unlock_reg(d_guard);
+                        ctx.release_use(l_guard);
+                        r_sh!;
+                        ctx.bind_slot_reg(out_slot, dst_reg, true, false);
+                        ctx.last_written_slot.* = out_slot;
+                        continue;
+                    }
                 }
                 if sub_op == 9u32 or sub_op == 10u32 or sub_op == 11u32 or sub_op == 12u32 {
                     -- Division/remainder uses fixed `rax`/`rdx`: spill caller-saved, materialize into `rax`/`r11`.
@@ -1046,7 +1303,7 @@ where
                             ctx.release_use(l_guard);
                             an_res!;
                         },
-                        sub_op == 22u32 => {
+                        sub_op == 22u32 or sub_op == 26u32 => {
                             if not feats.bmi2 {
                                 ctx.regs.unlock_reg(d_guard);
                                 ctx.release_use(r_guard);
@@ -1054,8 +1311,12 @@ where
                                 return error X86CodegenErr.UnsupportedFlowOp;
                             }
 
-                            -- `bit_pext`: BMI2 `pext dst, lhs, rhs`.
-                            let p_res = ctx.code.try_pext_rrr64(dst_reg, l_reg, r_reg);
+                            -- `22=bit_pext` / `26=bit_pdep`: BMI2 `pext`/`pdep dst, lhs, rhs`.
+                            let p_res = if sub_op == 22u32 {
+                                ctx.code.try_pext_rrr64(dst_reg, l_reg, r_reg)
+                            } else {
+                                ctx.code.try_pdep_rrr64(dst_reg, l_reg, r_reg)
+                            }
                             ctx.regs.unlock_reg(d_guard);
                             ctx.release_use(r_guard);
                             ctx.release_use(l_guard);
@@ -1267,7 +1528,7 @@ where
                 ctx.last_written_slot.* = out_slot;
             },
 
-            .scalar_conv or .opt_some or .dyn_cast or .field_get or .enum_tag_get => {
+            .scalar_conv or .opt_some or .dyn_cast => {
                 let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
                 let src_v? = graph.packet_val_in(pkt, 0usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
@@ -1294,10 +1555,260 @@ where
                 ctx.last_written_slot.* = out_slot;
             },
 
-            .bit_index or .bit_slice or .bit_window => {
+            .field_get or .enum_tag_get => {
+                -- `#212` §3:
+                -- `field_get`:    aux = [field_idx, byte_off_u32, field_width_bytes, is_addr_flag]
+                -- `enum_tag_get`: aux = [tag_byte_off_u32, tag_width_bytes, is_addr_flag]
                 let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
                 let src_v? = graph.packet_val_in(pkt, 0usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let (byte_off, width_bytes, is_addr) = if hot.op == .field_get {
+                    (
+                        graph.packet_aux(pkt, 1usize).unwrap_or(0u32),
+                        graph.packet_aux(pkt, 2usize).unwrap_or(8u32),
+                        graph.packet_aux(pkt, 3usize).unwrap_or(0u32) != 0u32,
+                    )
+                } else {
+                    (
+                        graph.packet_aux(pkt, 0usize).unwrap_or(0u32),
+                        graph.packet_aux(pkt, 1usize).unwrap_or(8u32),
+                        graph.packet_aux(pkt, 2usize).unwrap_or(0u32) != 0u32,
+                    )
+                }
+                let s_guard = ctx.try_load_val(ctx.val_slot_of(src_v))!;
+                let dst_reg = ctx.try_acquire_reg() match {
+                    r! => r,
+                    error e => {
+                        ctx.release_use(s_guard);
+                        return error e;
+                    },
+                }
+                let d_guard = ctx.regs.lock_reg(dst_reg, out_slot.as(u32));
+                if width_bytes == 0u32 {
+                    let rz = ctx.code.try_xor_rr32(dst_reg, dst_reg);
+                    ctx.regs.unlock_reg(d_guard);
+                    ctx.release_use(s_guard);
+                    rz!;
+                } else if is_addr {
+                    let disp = byte_off'bitvec.as(i32);
+                    let addr = MemAddr.disp(s_guard.reg, disp);
+                    let f_res = when {
+                        width_bytes > 8u32 => map_tpde_enc(ctx.code.try_lea(dst_reg, addr)),
+                        width_bytes == 1u32 => map_tpde_enc(ctx.code.try_movzx_r64_m8(dst_reg, addr)),
+                        width_bytes == 2u32 => map_tpde_enc(ctx.code.try_movzx_r64_m16(dst_reg, addr)),
+                        width_bytes == 4u32 => map_tpde_enc(ctx.code.try_mov_rm32(dst_reg, addr)),
+                        else => map_tpde_enc(ctx.code.try_mov_rm64(dst_reg, addr)),
+                    }
+                    ctx.regs.unlock_reg(d_guard);
+                    ctx.release_use(s_guard);
+                    f_res!;
+                } else {
+                    let r0 = ctx.code.try_mov_rr64(dst_reg, s_guard.reg);
+                    if r0 is error e do {
+                        ctx.regs.unlock_reg(d_guard);
+                        ctx.release_use(s_guard);
+                        return error e;
+                    }
+                    let sh_bits = (byte_off * 8u32).min(63u32);
+                    if sh_bits > 0u32 {
+                        let r1 = ctx.code.try_shr_ri8(dst_reg, sh_bits.as(u8));
+                        if r1 is error e do {
+                            ctx.regs.unlock_reg(d_guard);
+                            ctx.release_use(s_guard);
+                            return error e;
+                        }
+                    }
+                    if width_bytes == 1u32 or width_bytes == 2u32 or width_bytes == 4u32 {
+                        let mask64: u64 = width_bytes match {
+                            1u32 => 0xFFu64,
+                            2u32 => 0xFFFFu64,
+                            _ => 0xFFFF_FFFFu64,
+                        }
+                        let r2 = ctx.code.try_mov_ri64(Gpr64.r11, mask64);
+                        if r2 is error e do {
+                            ctx.regs.unlock_reg(d_guard);
+                            ctx.release_use(s_guard);
+                            return error e;
+                        }
+                        let r3 = ctx.code.try_and_rr64(dst_reg, Gpr64.r11);
+                        ctx.regs.unlock_reg(d_guard);
+                        ctx.release_use(s_guard);
+                        r3!;
+                    } else {
+                        ctx.regs.unlock_reg(d_guard);
+                        ctx.release_use(s_guard);
+                    }
+                }
+                ctx.bind_slot_reg(out_slot, dst_reg, true, false);
+                ctx.last_written_slot.* = out_slot;
+            },
+
+            .tuple_make or .array_make or .record_make or .variant_make or .union_make => {
+                let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+                if graph.packet_val_in(pkt, 0usize) is v0? do {
+                    let s_guard = ctx.try_load_val(ctx.val_slot_of(v0))!;
+                    let dst_reg = ctx.try_acquire_reg() match {
+                        r! => r,
+                        error e => {
+                            ctx.release_use(s_guard);
+                            return error e;
+                        },
+                    }
+                    let d_guard = ctx.regs.lock_reg(dst_reg, out_slot.as(u32));
+                    let mr = ctx.code.try_mov_rr64(dst_reg, s_guard.reg);
+                    ctx.regs.unlock_reg(d_guard);
+                    ctx.release_use(s_guard);
+                    mr!;
+                    ctx.bind_slot_reg(out_slot, dst_reg, true, false);
+                } else {
+                    let dst_reg = ctx.try_acquire_reg()!;
+                    let d_guard = ctx.regs.lock_reg(dst_reg, out_slot.as(u32));
+                    let zr = ctx.code.try_xor_rr32(dst_reg, dst_reg);
+                    ctx.regs.unlock_reg(d_guard);
+                    zr!;
+                    ctx.bind_slot_reg(out_slot, dst_reg, true, false);
+                }
+                ctx.last_written_slot.* = out_slot;
+            },
+
+            .bit_index or .bit_slice or .bit_window => {
+                -- `#212` §3: supports runtime `bit_index(word, idx)` and `bit_window(word, lo, hi)` / `(word, lo)`.
+                let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+                let src_v? = graph.packet_val_in(pkt, 0usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let feats = ctx.features.*;
+                if hot.op == .bit_index and pkt.val_in.len_usize() >= 2usize {
+                    let idx_v = graph.packet_val_in(pkt, 1usize).unwrap();
+                    let s_guard = ctx.try_load_val(ctx.val_slot_of(src_v))!;
+                    let i_guard = ctx.try_load_val(ctx.val_slot_of(idx_v)) match {
+                        g! => g,
+                        error e => {
+                            ctx.release_use(s_guard);
+                            return error e;
+                        },
+                    }
+                    let dst_reg = ctx.try_acquire_reg() match {
+                        r! => r,
+                        error e => {
+                            ctx.release_use(i_guard);
+                            ctx.release_use(s_guard);
+                            return error e;
+                        },
+                    }
+                    let d_guard = ctx.regs.lock_reg(dst_reg, out_slot.as(u32));
+                    let sh_res = if feats.bmi2 {
+                        ctx.code.try_shrx_rrr64(dst_reg, s_guard.reg, i_guard.reg)
+                    } else {
+                        let r0 = ctx.code.try_mov_rr64(Gpr64.r11, s_guard.reg);
+                        if r0 is error e do {
+                            ctx.regs.unlock_reg(d_guard);
+                            ctx.release_use(i_guard);
+                            ctx.release_use(s_guard);
+                            return error e;
+                        }
+                        let save_rcx = i_guard.reg != Gpr64.rcx and dst_reg != Gpr64.rcx;
+                        if save_rcx {
+                            let p1 = ctx.code.try_push_r(Gpr64.rcx);
+                            if p1 is error e do {
+                                ctx.regs.unlock_reg(d_guard);
+                                ctx.release_use(i_guard);
+                                ctx.release_use(s_guard);
+                                return error e;
+                            }
+                        }
+                        if i_guard.reg != Gpr64.rcx {
+                            let m1 = ctx.code.try_mov_rr64(Gpr64.rcx, i_guard.reg);
+                            if m1 is error e do {
+                                ctx.regs.unlock_reg(d_guard);
+                                ctx.release_use(i_guard);
+                                ctx.release_use(s_guard);
+                                return error e;
+                            }
+                        }
+                        let s1 = ctx.code.try_shr_cl(Gpr64.r11);
+                        if s1 is error e do {
+                            ctx.regs.unlock_reg(d_guard);
+                            ctx.release_use(i_guard);
+                            ctx.release_use(s_guard);
+                            return error e;
+                        }
+                        if save_rcx {
+                            let p2 = ctx.code.try_pop_r(Gpr64.rcx);
+                            if p2 is error e do {
+                                ctx.regs.unlock_reg(d_guard);
+                                ctx.release_use(i_guard);
+                                ctx.release_use(s_guard);
+                                return error e;
+                            }
+                        }
+                        ctx.code.try_mov_rr64(dst_reg, Gpr64.r11)
+                    }
+                    if sh_res is error e do {
+                        ctx.regs.unlock_reg(d_guard);
+                        ctx.release_use(i_guard);
+                        ctx.release_use(s_guard);
+                        return error e;
+                    }
+                    let a_res = ctx.code.try_and_ri32(dst_reg, 1i32);
+                    ctx.regs.unlock_reg(d_guard);
+                    ctx.release_use(i_guard);
+                    ctx.release_use(s_guard);
+                    a_res!;
+                    ctx.bind_slot_reg(out_slot, dst_reg, true, false);
+                    ctx.last_written_slot.* = out_slot;
+                    continue;
+                }
+                if hot.op == .bit_window and pkt.val_in.len_usize() >= 2usize {
+                    -- Runtime `bit_window`: flush caller-saved so `rax`/`rcx`/`rdx` are free for exact shift+mask!
+                    ctx.try_spill_caller_saved()!;
+                    ctx.try_materialize_slot_into(ctx.val_slot_of(src_v), Gpr64.rax)!;
+                    ctx
+                        .try_materialize_slot_into(
+                            ctx.val_slot_of(graph.packet_val_in(pkt, 1usize).unwrap()),
+                            Gpr64.rcx,
+                        )!;
+                    ctx.code.try_shr_cl(Gpr64.rax)!;
+                    if pkt.val_in.len_usize() >= 3usize {
+                        -- `rdx = hi - lo`, `rcx = 64 - w`, `r11 = (~0u64) >> rcx` with `w==0 => 0`, `w>=64 => ~0`.
+                        ctx
+                            .try_materialize_slot_into(
+                                ctx.val_slot_of(graph.packet_val_in(pkt, 2usize).unwrap()),
+                                Gpr64.rdx,
+                            )!;
+                        let zero_lbl = map_tpde_enc(ctx.code.try_alloc_label())!;
+                        let done_lbl = map_tpde_enc(ctx.code.try_alloc_label())!;
+                        ctx.code.try_cmp_rr64(Gpr64.rdx, Gpr64.rcx)!;
+                        map_tpde_enc(ctx.code.try_jcc_label(CondCode.be, zero_lbl))!;
+                        ctx.code.try_sub_rr64(Gpr64.rdx, Gpr64.rcx)!;
+                        ctx.code.try_cmp_ri32(Gpr64.rdx, 64i32)!;
+                        map_tpde_enc(ctx.code.try_jcc_label(CondCode.ae, done_lbl))!;
+                        ctx.code.try_mov_ri32(Gpr64.rcx, 64u32)!;
+                        ctx.code.try_sub_rr64(Gpr64.rcx, Gpr64.rdx)!;
+                        ctx.code.try_mov_ri64(Gpr64.r11, 0xFFFF_FFFF_FFFF_FFFFu64)!;
+                        ctx.code.try_shr_cl(Gpr64.r11)!;
+                        ctx.code.try_and_rr64(Gpr64.rax, Gpr64.r11)!;
+                        map_tpde_enc(ctx.code.try_jmp_label(done_lbl))!;
+                        ctx.code.bind_label(zero_lbl)! {
+                            e => return error X86CodegenErr.EncodeFailure(e),
+                        }
+                        ctx.code.try_xor_rr32(Gpr64.rax, Gpr64.rax)!;
+                        ctx.code.bind_label(done_lbl)! {
+                            e => return error X86CodegenErr.EncodeFailure(e),
+                        }
+                    } else {
+                        let w_const = graph.packet_aux(pkt, 0usize).unwrap_or(8u32);
+                        if w_const == 0u32 {
+                            ctx.code.try_xor_rr32(Gpr64.rax, Gpr64.rax)!;
+                        } else if w_const < 64u32 {
+                            ctx.code.try_mov_ri64(Gpr64.r11, 1u64.wrapping_shl(w_const) - 1u64)!;
+                            ctx.code.try_and_rr64(Gpr64.rax, Gpr64.r11)!;
+                        }
+                    }
+                    ctx.bind_slot_reg(out_slot, Gpr64.rax, true, false);
+                    ctx.last_written_slot.* = out_slot;
+                    continue;
                 }
                 let shift_bits = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).min(63u32);
                 let width_bits = if hot.op == .bit_index {
@@ -1513,6 +2024,35 @@ where
                 let cc_raw = graph.packet_aux(pkt, 0usize).unwrap_or(4u32).as(u8);
                 let cc = CondCode.from_u8(cc_raw).unwrap_or(CondCode.e);
                 let l_guard = ctx.try_load_val(ctx.val_slot_of(lhs_v))!;
+                if ctx.const_i32_of(rhs_v) is imm? do {
+                    let dst_reg = ctx.try_acquire_reg() match {
+                        r! => r,
+                        error e => {
+                            ctx.release_use(l_guard);
+                            return error e;
+                        },
+                    }
+                    let d_guard = ctx.regs.lock_reg(dst_reg, out_slot.as(u32));
+                    let r1 = ctx.code.try_cmp_ri32(l_guard.reg, imm);
+                    if r1 is error e do {
+                        ctx.regs.unlock_reg(d_guard);
+                        ctx.release_use(l_guard);
+                        return error e;
+                    }
+                    let r2 = ctx.code.try_setcc_r8(cc, dst_reg);
+                    if r2 is error e do {
+                        ctx.regs.unlock_reg(d_guard);
+                        ctx.release_use(l_guard);
+                        return error e;
+                    }
+                    let r3 = ctx.code.try_movzx_r32_r8(dst_reg, dst_reg);
+                    ctx.regs.unlock_reg(d_guard);
+                    ctx.release_use(l_guard);
+                    r3!;
+                    ctx.bind_slot_reg(out_slot, dst_reg, true, false);
+                    ctx.last_written_slot.* = out_slot;
+                    continue;
+                }
                 let r_guard = ctx.try_load_val(ctx.val_slot_of(rhs_v)) match {
                     g! => g,
                     error e => {
@@ -1559,6 +2099,16 @@ where
                 }
                 let disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
                 let width_hint = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+                if width_hint == 0u32 {
+                    let dst_reg = ctx.try_acquire_reg()!;
+                    let d_guard = ctx.regs.lock_reg(dst_reg, out_slot.as(u32));
+                    let zr = ctx.code.try_xor_rr32(dst_reg, dst_reg);
+                    ctx.regs.unlock_reg(d_guard);
+                    zr!;
+                    ctx.bind_slot_reg(out_slot, dst_reg, true, false);
+                    ctx.last_written_slot.* = out_slot;
+                    continue;
+                }
                 let p_guard = ctx.try_load_val(ctx.val_slot_of(ptr_v))!;
                 let dst_reg = ctx.try_acquire_reg() match {
                     r! => r,
@@ -1568,15 +2118,32 @@ where
                     },
                 }
                 let d_guard = ctx.regs.lock_reg(dst_reg, out_slot.as(u32));
-                let ld_res = width_hint match {
-                    1u32 =>
-                        map_tpde_enc(ctx.code.try_movzx_r64_m8(dst_reg, MemAddr.disp(p_guard.reg, disp))),
-                    4u32 => map_tpde_enc(ctx.code.try_mov_rm32(dst_reg, MemAddr.disp(p_guard.reg, disp))),
-                    _ => map_tpde_enc(ctx.code.try_mov_rm64(dst_reg, MemAddr.disp(p_guard.reg, disp))),
+                if width_hint > 8u32 {
+                    let aligned_sz = align_up_u32(width_hint, 8u32);
+                    let home_off = ctx.alloc_frame_slot(aligned_sz, 8u32);
+                    let r_lea = map_tpde_enc(ctx.code.try_lea(dst_reg, MemAddr.disp(Gpr64.rbp, home_off)));
+                    if r_lea is error e do {
+                        ctx.regs.unlock_reg(d_guard);
+                        ctx.release_use(p_guard);
+                        return error e;
+                    }
+                    let cp_res =
+                        try_emit_tpde_multiword_copy(ctx, dst_reg, 0i32, p_guard.reg, disp, width_hint);
+                    ctx.regs.unlock_reg(d_guard);
+                    ctx.release_use(p_guard);
+                    cp_res!;
+                } else {
+                    let addr = MemAddr.disp(p_guard.reg, disp);
+                    let ld_res = width_hint match {
+                        1u32 => map_tpde_enc(ctx.code.try_movzx_r64_m8(dst_reg, addr)),
+                        2u32 => map_tpde_enc(ctx.code.try_movzx_r64_m16(dst_reg, addr)),
+                        4u32 => map_tpde_enc(ctx.code.try_mov_rm32(dst_reg, addr)),
+                        _ => map_tpde_enc(ctx.code.try_mov_rm64(dst_reg, addr)),
+                    }
+                    ctx.regs.unlock_reg(d_guard);
+                    ctx.release_use(p_guard);
+                    ld_res!;
                 }
-                ctx.regs.unlock_reg(d_guard);
-                ctx.release_use(p_guard);
-                ld_res!;
                 ctx.bind_slot_reg(out_slot, dst_reg, true, false);
                 ctx.last_written_slot.* = out_slot;
             },
@@ -1591,6 +2158,9 @@ where
                 }
                 let disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
                 let width_hint = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+                if width_hint == 0u32 {
+                    continue;
+                }
                 let p_guard = ctx.try_load_val(ctx.val_slot_of(ptr_v))!;
                 let v_guard = ctx.try_load_val(ctx.val_slot_of(val_v)) match {
                     g! => g,
@@ -1599,16 +2169,243 @@ where
                         return error e;
                     },
                 }
-                let st_res = width_hint match {
-                    1u32 =>
-                        map_tpde_enc(ctx.code.try_mov_mr8(MemAddr.disp(p_guard.reg, disp), v_guard.reg)),
-                    4u32 =>
-                        map_tpde_enc(ctx.code.try_mov_mr32(MemAddr.disp(p_guard.reg, disp), v_guard.reg)),
-                    _ => map_tpde_enc(ctx.code.try_mov_mr64(MemAddr.disp(p_guard.reg, disp), v_guard.reg)),
+                if width_hint > 8u32 {
+                    let cp_res =
+                        try_emit_tpde_multiword_copy(ctx, p_guard.reg, disp, v_guard.reg, 0i32, width_hint);
+                    ctx.release_use(v_guard);
+                    ctx.release_use(p_guard);
+                    cp_res!;
+                } else {
+                    let addr = MemAddr.disp(p_guard.reg, disp);
+                    let st_res = width_hint match {
+                        1u32 => map_tpde_enc(ctx.code.try_mov_mr8(addr, v_guard.reg)),
+                        2u32 => map_tpde_enc(ctx.code.try_mov_mr16(addr, v_guard.reg)),
+                        4u32 => map_tpde_enc(ctx.code.try_mov_mr32(addr, v_guard.reg)),
+                        _ => map_tpde_enc(ctx.code.try_mov_mr64(addr, v_guard.reg)),
+                    }
+                    ctx.release_use(v_guard);
+                    ctx.release_use(p_guard);
+                    st_res!;
                 }
-                ctx.release_use(v_guard);
-                ctx.release_use(p_guard);
-                st_res!;
+            },
+
+            .simd_op => {
+                -- `#212` §2: Track-1 AVX2 SIMD op backed by 32B stack home slots + `ymm0..ymm3` scratch.
+                let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+                if not ctx.features.avx2.* {
+                    return error X86CodegenErr.UnsupportedFlowOp;
+                }
+                ctx.vec_used.* = (ctx.vec_used.*'bitvec or 0x000Fu16'bitvec).as(u16);
+                ctx.used_avx2.* = true;
+                let sub = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                let imm_u32 = graph.packet_aux(pkt, 3usize).unwrap_or(0u32);
+                let v0? = graph.packet_val_in(pkt, 0usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let y0 = YmmReg.from_u8(0u8).unwrap();
+                let y1 = YmmReg.from_u8(1u8).unwrap();
+                let y2 = YmmReg.from_u8(2u8).unwrap();
+                let y3 = YmmReg.from_u8(3u8).unwrap();
+                when {
+                    sub == 0u32 => {
+                        let s_guard = ctx.try_load_val(ctx.val_slot_of(v0))!;
+                        let dst_off = ctx.ensure_vec_home_off(out_slot) match {
+                            o! => o,
+                            error e => {
+                                ctx.release_use(s_guard);
+                                return error e;
+                            },
+                        }
+                        let r0 = ctx.code.try_vmovq_xr(y0.as_xmm(), s_guard.reg);
+                        if r0 is error e do {
+                            ctx.release_use(s_guard);
+                            return error e;
+                        }
+                        let r1 = ctx.code.try_vpbroadcastb_yx(y0, y0.as_xmm());
+                        if r1 is error e do {
+                            ctx.release_use(s_guard);
+                            return error e;
+                        }
+                        let r2 =
+                            map_tpde_enc(ctx.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y0));
+                        ctx.release_use(s_guard);
+                        r2!;
+                    },
+                    sub == 13u32 or sub == 16u32 => {
+                        let src_off = ctx.ensure_vec_home_off(ctx.val_slot_of(v0))!;
+                        let dst_reg = ctx.try_acquire_reg()!;
+                        let d_guard = ctx.regs.lock_reg(dst_reg, out_slot.as(u32));
+                        let r0 =
+                            map_tpde_enc(ctx.code.try_vmovdqu_ym(y0, MemAddr.disp(Gpr64.rbp, src_off)));
+                        if r0 is error e do {
+                            ctx.regs.unlock_reg(d_guard);
+                            return error e;
+                        }
+                        let r1 = if sub == 13u32 {
+                            ctx.code.try_vpmovmskb_ry(dst_reg, y0)
+                        } else {
+                            let lane = builtin.math.bit_and(imm_u32, 31u32).as(u8);
+                            if lane >= 16u8 {
+                                let rx = ctx.code.try_vextracti128_xyi(y1.as_xmm(), y0, 1u8);
+                                if rx is error e do {
+                                    ctx.regs.unlock_reg(d_guard);
+                                    return error e;
+                                }
+                                ctx.code.try_vpextrb_rxi(dst_reg, y1.as_xmm(), lane - 16u8)
+                            } else {
+                                ctx.code.try_vpextrb_rxi(dst_reg, y0.as_xmm(), lane)
+                            }
+                        }
+                        ctx.regs.unlock_reg(d_guard);
+                        r1!;
+                        ctx.bind_slot_reg(out_slot, dst_reg, true, false);
+                    },
+                    sub == 14u32 => {
+                        let src_off = ctx.ensure_vec_home_off(ctx.val_slot_of(v0))!;
+                        let dst_off = ctx.ensure_vec_home_off(out_slot)!;
+                        map_tpde_enc(ctx.code.try_vmovdqu_ym(y0, MemAddr.disp(Gpr64.rbp, src_off)))!;
+                        ctx.code.try_vpsrld_yyi(y0, y0, 4u8)!;
+                        ctx.code.try_mov_ri32(Gpr64.r11, 0x0Fu32)!;
+                        ctx.code.try_vmovq_xr(y1.as_xmm(), Gpr64.r11)!;
+                        ctx.code.try_vpbroadcastb_yx(y1, y1.as_xmm())!;
+                        ctx.code.try_vpand_yyy(y0, y0, y1)!;
+                        map_tpde_enc(ctx.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y0))!;
+                    },
+                    sub == 15u32 => {
+                        let tv? = graph.packet_val_in(pkt, 1usize) else {
+                            return error X86CodegenErr.MalformedFlowGraph;
+                        }
+                        let fv? = graph.packet_val_in(pkt, 2usize) else {
+                            return error X86CodegenErr.MalformedFlowGraph;
+                        }
+                        let m_off = ctx.ensure_vec_home_off(ctx.val_slot_of(v0))!;
+                        let t_off = ctx.ensure_vec_home_off(ctx.val_slot_of(tv))!;
+                        let f_off = ctx.ensure_vec_home_off(ctx.val_slot_of(fv))!;
+                        let dst_off = ctx.ensure_vec_home_off(out_slot)!;
+                        map_tpde_enc(ctx.code.try_vmovdqu_ym(y3, MemAddr.disp(Gpr64.rbp, m_off)))!;
+                        map_tpde_enc(ctx.code.try_vmovdqu_ym(y2, MemAddr.disp(Gpr64.rbp, t_off)))!;
+                        map_tpde_enc(ctx.code.try_vmovdqu_ym(y1, MemAddr.disp(Gpr64.rbp, f_off)))!;
+                        ctx.code.try_vpblendvb_yyyy(y0, y1, y2, y3)!;
+                        map_tpde_enc(ctx.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y0))!;
+                    },
+                    sub >= 1u32 and sub <= 12u32 => {
+                        let v1? = graph.packet_val_in(pkt, 1usize) else {
+                            return error X86CodegenErr.MalformedFlowGraph;
+                        }
+                        let a_off = ctx.ensure_vec_home_off(ctx.val_slot_of(v0))!;
+                        let b_off = ctx.ensure_vec_home_off(ctx.val_slot_of(v1))!;
+                        let dst_off = ctx.ensure_vec_home_off(out_slot)!;
+                        map_tpde_enc(ctx.code.try_vmovdqu_ym(y0, MemAddr.disp(Gpr64.rbp, a_off)))!;
+                        map_tpde_enc(ctx.code.try_vmovdqu_ym(y1, MemAddr.disp(Gpr64.rbp, b_off)))!;
+                        sub match {
+                            1u32 => ctx.code.try_vpcmpeqb_yyy(y2, y0, y1)!,
+                            2u32 => ctx.code.try_vpcmpgtb_yyy(y2, y0, y1)!,
+                            3u32 => {
+                                ctx.code.try_vpminub_yyy(y2, y0, y1)!;
+                                ctx.code.try_vpcmpeqb_yyy(y2, y2, y1)!;
+                                ctx.code.try_vpcmpeqb_yyy(y3, y0, y0)!;
+                                ctx.code.try_vpandn_yyy(y2, y2, y3)!;
+                            },
+                            4u32 => ctx.code.try_vpand_yyy(y2, y0, y1)!,
+                            5u32 => ctx.code.try_vpor_yyy(y2, y0, y1)!,
+                            6u32 => ctx.code.try_vpxor_yyy(y2, y0, y1)!,
+                            7u32 => ctx.code.try_vpandn_yyy(y2, y0, y1)!,
+                            8u32 => ctx.code.try_vpaddb_yyy(y2, y0, y1)!,
+                            9u32 => ctx.code.try_vpsubb_yyy(y2, y0, y1)!,
+                            10u32 => ctx.code.try_vpminub_yyy(y2, y0, y1)!,
+                            11u32 => ctx.code.try_vpmaxub_yyy(y2, y0, y1)!,
+                            _ => ctx.code.try_vpshufb_yyy(y2, y0, y1)!,
+                        }
+                        map_tpde_enc(ctx.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y2))!;
+                    },
+                    else => return error X86CodegenErr.UnsupportedFlowOp,
+                }
+                ctx.last_written_slot.* = out_slot;
+            },
+
+            .simd_mem => {
+                -- `#212` §2: `aux = [mode(0=loadu,1=loada,2=storeu,3=storea), width_bytes(16|32), disp_i32_bits]`.
+                let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+                if not ctx.features.avx2.* {
+                    return error X86CodegenErr.UnsupportedFlowOp;
+                }
+                ctx.vec_used.* = (ctx.vec_used.*'bitvec or 0x0001u16'bitvec).as(u16);
+                ctx.used_avx2.* = true;
+                let ptr_v? = graph.packet_val_in(pkt, 0usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let mode = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                let width_b = graph.packet_aux(pkt, 1usize).unwrap_or(32u32);
+                let disp = graph.packet_aux(pkt, 2usize).unwrap_or(0u32)'bitvec.as(i32);
+                let y0 = YmmReg.from_u8(0u8).unwrap();
+                let p_guard = ctx.try_load_val(ctx.val_slot_of(ptr_v))!;
+                let addr = MemAddr.disp(p_guard.reg, disp);
+                if mode == 0u32 or mode == 1u32 {
+                    let dst_off = ctx.ensure_vec_home_off(out_slot) match {
+                        o! => o,
+                        error e => {
+                            ctx.release_use(p_guard);
+                            return error e;
+                        },
+                    }
+                    let ld_res = if width_b <= 16u32 {
+                        if mode == 1u32 {
+                            map_tpde_enc(ctx.code.try_vmovdqa_xm(y0.as_xmm(), addr))
+                        } else {
+                            map_tpde_enc(ctx.code.try_vmovdqu_xm(y0.as_xmm(), addr))
+                        }
+                    } else {
+                        if mode == 1u32 {
+                            map_tpde_enc(ctx.code.try_vmovdqa_ym(y0, addr))
+                        } else {
+                            map_tpde_enc(ctx.code.try_vmovdqu_ym(y0, addr))
+                        }
+                    }
+                    if ld_res is error e do {
+                        ctx.release_use(p_guard);
+                        return error e;
+                    }
+                    let st_home =
+                        map_tpde_enc(ctx.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y0));
+                    ctx.release_use(p_guard);
+                    st_home!;
+                    ctx.last_written_slot.* = out_slot;
+                } else if mode == 2u32 or mode == 3u32 {
+                    let vec_v? = graph.packet_val_in(pkt, 1usize) else {
+                        ctx.release_use(p_guard);
+                        return error X86CodegenErr.MalformedFlowGraph;
+                    }
+                    let src_off = ctx.ensure_vec_home_off(ctx.val_slot_of(vec_v)) match {
+                        o! => o,
+                        error e => {
+                            ctx.release_use(p_guard);
+                            return error e;
+                        },
+                    }
+                    let lh = map_tpde_enc(ctx.code.try_vmovdqu_ym(y0, MemAddr.disp(Gpr64.rbp, src_off)));
+                    if lh is error e do {
+                        ctx.release_use(p_guard);
+                        return error e;
+                    }
+                    let st_res = if width_b <= 16u32 {
+                        if mode == 3u32 {
+                            map_tpde_enc(ctx.code.try_vmovdqa_mx(addr, y0.as_xmm()))
+                        } else {
+                            map_tpde_enc(ctx.code.try_vmovdqu_mx(addr, y0.as_xmm()))
+                        }
+                    } else {
+                        if mode == 3u32 {
+                            map_tpde_enc(ctx.code.try_vmovdqa_my(addr, y0))
+                        } else {
+                            map_tpde_enc(ctx.code.try_vmovdqu_my(addr, y0))
+                        }
+                    }
+                    ctx.release_use(p_guard);
+                    st_res!;
+                } else {
+                    ctx.release_use(p_guard);
+                    return error X86CodegenErr.UnsupportedFlowOp;
+                }
             },
 
             .apply_direct
@@ -1619,8 +2416,18 @@ where
             or .intrinsic_call => {
                 let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
                 let callee_sym = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                if hot.op == .eff_stack_pool and callee_sym == u32.MAX {
+                    let dst_reg = ctx.try_acquire_reg()!;
+                    let d_guard = ctx.regs.lock_reg(dst_reg, out_slot.as(u32));
+                    let zr = ctx.code.try_xor_rr32(dst_reg, dst_reg);
+                    ctx.regs.unlock_reg(d_guard);
+                    zr!;
+                    ctx.bind_slot_reg(out_slot, dst_reg, true, false);
+                    ctx.last_written_slot.* = out_slot;
+                    continue;
+                }
 
-                -- Spill all caller-saved registers first so ABI argument regs are completely free,
+                -- Spill all caller-saved registers first so ABI argument regs (all 7 `FlurryFast` `rdi..r10`!) are free,
                 -- then materialize each argument directly into its ABI reg and lock it across the loop!
                 ctx.try_spill_caller_saved()!;
                 let n_args = pkt.val_in.len_usize().min(ctx.abi.gp_arg_count.*.as(usize));
@@ -1669,10 +2476,41 @@ where
             },
 
             .err_wrap => {
+                -- `#212` §3: 16B stack slot `{ [+0]: u64 tag, [+8]: payload }`, yields `slot_ptr`.
                 let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
                 let tag_u32 = graph.packet_aux(pkt, 0usize).unwrap_or(1u32);
-                ctx.code.try_mov_ri32(Gpr64.rax, tag_u32)!;
-                ctx.bind_slot_reg(out_slot, Gpr64.rax, true, false);
+                let payload_w = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+                let slot_sz = if payload_w > 8u32 { 8u32 + align_up_u32(payload_w, 8u32) } else { 16u32 }
+                let off = ctx.alloc_frame_slot(slot_sz, 8u32);
+                ctx.code.try_mov_ri32(Gpr64.r11, tag_u32)!;
+                map_tpde_enc(ctx.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, off), Gpr64.r11))!;
+                if graph.packet_val_in(pkt, 0usize) is pv? do {
+                    if payload_w > 8u32 {
+                        let p_guard = ctx.try_load_val(ctx.val_slot_of(pv))!;
+                        let cp =
+                            try_emit_tpde_multiword_copy(
+                                ctx,
+                                Gpr64.rbp,
+                                off + 8i32,
+                                p_guard.reg,
+                                0i32,
+                                payload_w,
+                            );
+                        ctx.release_use(p_guard);
+                        cp!;
+                    } else if payload_w > 0u32 {
+                        ctx.try_materialize_slot_into(ctx.val_slot_of(pv), Gpr64.r11)!;
+                        map_tpde_enc(
+                            ctx.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, off + 8i32), Gpr64.r11),
+                        )!;
+                    }
+                }
+                let dst_reg = ctx.try_acquire_reg()!;
+                let d_guard = ctx.regs.lock_reg(dst_reg, out_slot.as(u32));
+                let lr = map_tpde_enc(ctx.code.try_lea(dst_reg, MemAddr.disp(Gpr64.rbp, off)));
+                ctx.regs.unlock_reg(d_guard);
+                lr!;
+                ctx.bind_slot_reg(out_slot, dst_reg, true, false);
                 ctx.last_written_slot.* = out_slot;
             },
 
@@ -1713,6 +2551,10 @@ where
                 }
                 let d_guard = ctx.regs.lock_reg(dst_reg, out_slot.as(u32));
                 let feats = ctx.features.*;
+                ctx.vec_used.* = (ctx.vec_used.*'bitvec or 0x0007u16'bitvec).as(u16);
+                if feats.avx2 {
+                    ctx.used_avx2.* = true;
+                }
                 if feats.avx2 and scan_mode == 2u32 {
                     let y0 = YmmReg.from_u8(0u8).unwrap();
                     let r0 = map_tpde_enc(ctx.code.try_vmovdqu_ym(y0, MemAddr.base(p_guard.reg)));
@@ -1819,16 +2661,100 @@ where
             },
 
             .err_elim => {
-                -- Flurry `!E T` ABI: tag in `rax` (0 = ok), payload in `rdx`; propagate non-zero tag cold.
-                let ok_lbl = map_tpde_enc(ctx.code.try_alloc_label())!;
-                ctx.code.try_test_rr64(Gpr64.rax, Gpr64.rax)!;
-                map_tpde_enc(ctx.code.try_jcc_label(CondCode.e, ok_lbl))!;
-                map_tpde_enc(ctx.code.try_jmp_label(ctx.epilogue_label.*))!;
-                ctx.code.bind_label(ok_lbl)! {
-                    e => return error X86CodegenErr.EncodeFailure(e),
+                -- `#212` §3: `val_in = [err_slot_ptr]`, `aux = [propagates_flag, catch_rid_or_0, payload_width_bytes]`.
+                let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+                if graph.packet_val_in(pkt, 0usize) is ev? do {
+                    let propagates = graph.packet_aux(pkt, 0usize).unwrap_or(0u32) != 0u32;
+                    let catch_rid_opt = graph.packet_aux(pkt, 1usize).and_then(|r| FlowRegionId.new(r));
+                    let payload_w = graph.packet_aux(pkt, 2usize).unwrap_or(8u32);
+
+                    ctx.try_ensure_slot(out_slot)!;
+                    var merge_slot = ctx.slots.get(out_slot).unwrap();
+                    if merge_slot.frame_off == 0i32 {
+                        merge_slot.frame_off = ctx.alloc_frame_slot(8u32, 8u32);
+                        ctx.slots.set(out_slot, merge_slot);
+                    }
+                    let merge_off = merge_slot.frame_off;
+                    let err_lbl = map_tpde_enc(ctx.code.try_alloc_label())!;
+                    let join_lbl = map_tpde_enc(ctx.code.try_alloc_label())!;
+
+                    ctx.try_spill_all_non_fixed()!;
+                    ctx.try_materialize_slot_into(ctx.val_slot_of(ev), Gpr64.r11)!;
+                    map_tpde_enc(ctx.code.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.r11, 0i32)))!;
+                    ctx.code.try_test_rr64(Gpr64.rax, Gpr64.rax)!;
+                    map_tpde_enc(ctx.code.try_jcc_label(CondCode.ne, err_lbl))!;
+
+                    -- Happy path (`tag == 0`): load `[err_slot_ptr + 8]` into `merge_off`!
+                    when {
+                        payload_w == 0u32 => ctx.code.try_xor_rr32(Gpr64.rax, Gpr64.rax)!,
+                        payload_w
+                            > 8u32 =>
+                            map_tpde_enc(ctx.code.try_lea(Gpr64.rax, MemAddr.disp(Gpr64.r11, 8i32)))!,
+                        payload_w
+                            == 1u32 =>
+                            map_tpde_enc(
+                                ctx.code.try_movzx_r64_m8(Gpr64.rax, MemAddr.disp(Gpr64.r11, 8i32)),
+                            )!,
+                        payload_w
+                            == 2u32 =>
+                            map_tpde_enc(
+                                ctx.code.try_movzx_r64_m16(Gpr64.rax, MemAddr.disp(Gpr64.r11, 8i32)),
+                            )!,
+                        payload_w
+                            == 4u32 =>
+                            map_tpde_enc(ctx.code.try_mov_rm32(Gpr64.rax, MemAddr.disp(Gpr64.r11, 8i32)))!,
+                        else =>
+                            map_tpde_enc(ctx.code.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.r11, 8i32)))!,
+                    }
+                    map_tpde_enc(ctx.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, merge_off), Gpr64.rax))!;
+                    map_tpde_enc(ctx.code.try_jmp_label(join_lbl))!;
+
+                    ctx.code.bind_label(err_lbl)! {
+                        e => return error X86CodegenErr.EncodeFailure(e),
+                    }
+                    if propagates {
+                        -- `rax` already holds non-zero `tag`; load `rdx = [r11 + 8]` and jump to epilogue!
+                        map_tpde_enc(ctx.code.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.r11, 8i32)))!;
+                        map_tpde_enc(ctx.code.try_jmp_label(ctx.epilogue_label.*))!;
+                    } else if catch_rid_opt is crid? do {
+                        try_emit_region_fused(graph, crid, ctx)!;
+                        if graph.region_row(crid) is crow? do {
+                            if crow.results.len_usize() >= 1usize {
+                                if graph.extra_word(crow.results.start_usize()) is cw? do {
+                                    if FlowValId.new(cw) is cfv? do {
+                                        ctx.try_materialize_slot_into(ctx.val_slot_of(cfv), Gpr64.r11)!;
+                                        map_tpde_enc(
+                                            ctx
+                                                .code
+                                                .try_mov_mr64(
+                                                    MemAddr.disp(Gpr64.rbp, merge_off),
+                                                    Gpr64.r11,
+                                                ),
+                                        )!;
+                                    }
+                                }
+                            }
+                        }
+                        ctx.try_spill_all_non_fixed()!;
+                    } else {
+                        ctx.code.try_ud2()!;
+                    }
+                    ctx.code.bind_label(join_lbl)! {
+                        e => return error X86CodegenErr.EncodeFailure(e),
+                    }
+                    ctx.last_written_slot.* = out_slot;
+                } else {
+                    -- Legacy register-pair fallback (`rax = tag, rdx = payload`).
+                    let ok_lbl = map_tpde_enc(ctx.code.try_alloc_label())!;
+                    ctx.code.try_test_rr64(Gpr64.rax, Gpr64.rax)!;
+                    map_tpde_enc(ctx.code.try_jcc_label(CondCode.e, ok_lbl))!;
+                    map_tpde_enc(ctx.code.try_jmp_label(ctx.epilogue_label.*))!;
+                    ctx.code.bind_label(ok_lbl)! {
+                        e => return error X86CodegenErr.EncodeFailure(e),
+                    }
+                    ctx.bind_slot_reg(out_slot, Gpr64.rdx, true, false);
+                    ctx.last_written_slot.* = out_slot;
                 }
-                ctx.bind_slot_reg(out_slot, Gpr64.rdx, true, false);
-                ctx.last_written_slot.* = out_slot;
             },
 
             .gamma_branch => {
@@ -1855,10 +2781,14 @@ where
                 }
                 let merge_off = merge_slot.frame_off;
 
+                var then_touched = false;
                 if graph.packet_aux(pkt, 0usize) is r0_raw? do {
                     if FlowRegionId.new(r0_raw) is then_rid? do {
-                        try_emit_region_fused(graph, then_rid, ctx)!;
                         if graph.region_row(then_rid) is trow? do {
+                            if trow.nodes.len_usize() > 0usize {
+                                try_emit_region_fused(graph, then_rid, ctx)!;
+                                then_touched = true;
+                            }
                             if trow.results.len_usize() >= 1usize {
                                 if graph.extra_word(trow.results.start_usize()) is tw? do {
                                     if FlowValId.new(tw) is tfv? do {
@@ -1877,16 +2807,22 @@ where
                         }
                     }
                 }
-                ctx.try_spill_all_non_fixed()!;
+                if then_touched {
+                    ctx.try_spill_all_non_fixed()!;
+                }
                 map_tpde_enc(ctx.code.try_jmp_label(join_lbl))!;
 
                 ctx.code.bind_label(else_lbl)! {
                     e => return error X86CodegenErr.EncodeFailure(e),
                 }
+                var else_touched = false;
                 if graph.packet_aux(pkt, 1usize) is r1_raw? do {
                     if FlowRegionId.new(r1_raw) is else_rid? do {
-                        try_emit_region_fused(graph, else_rid, ctx)!;
                         if graph.region_row(else_rid) is erow? do {
+                            if erow.nodes.len_usize() > 0usize {
+                                try_emit_region_fused(graph, else_rid, ctx)!;
+                                else_touched = true;
+                            }
                             if erow.results.len_usize() >= 1usize {
                                 if graph.extra_word(erow.results.start_usize()) is ew? do {
                                     if FlowValId.new(ew) is efv? do {
@@ -1905,7 +2841,145 @@ where
                         }
                     }
                 }
+                if else_touched {
+                    ctx.try_spill_all_non_fixed()!;
+                }
+                ctx.code.bind_label(join_lbl)! {
+                    e => return error X86CodegenErr.EncodeFailure(e),
+                }
+                ctx.last_written_slot.* = out_slot;
+            },
+
+            .gamma_switch => {
+                -- `#212` §1: `aux = [num_cases, default_rid_or_0, tag_0, arm_rid_0, ...]`.
+                -- Linear `cmp + je` chain for `<= 4`, sorted binary search for `>= 5`.
+                let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+                let scrut_v? = graph.packet_val_in(pkt, 0usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let num_cases = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+                let def_raw = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                if pkt.aux.len_usize() < 2usize + 2usize * num_cases {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+
+                ctx.try_ensure_slot(out_slot)!;
+                var merge_slot = ctx.slots.get(out_slot).unwrap();
+                if merge_slot.frame_off == 0i32 {
+                    merge_slot.frame_off = ctx.alloc_frame_slot(8u32, 8u32);
+                    ctx.slots.set(out_slot, merge_slot);
+                }
+                let merge_off = merge_slot.frame_off;
+
+                -- Materialize scrutinee into `r11` and spill all non-fixed regs so every arm starts clean!
+                ctx.try_materialize_slot_into(ctx.val_slot_of(scrut_v), Gpr64.r11)!;
                 ctx.try_spill_all_non_fixed()!;
+
+                var tags = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(num_cases)!;
+                var arm_rids = Vec<FlowRegionId, .A = A, .allocator = alloc>.try_with_capacity(num_cases)!;
+                var arm_lbls = Vec<LabelId, .A = A, .allocator = alloc>.try_with_capacity(num_cases)!;
+                for ci in 0usize..num_cases {
+                    let tag_i = graph.packet_aux(pkt, 2usize + 2usize * ci).unwrap_or(0u32);
+                    let arm_raw = graph.packet_aux(pkt, 3usize + 2usize * ci).unwrap_or(0u32);
+                    let arm_rid? = FlowRegionId.new(arm_raw) else {
+                        return error X86CodegenErr.MalformedFlowGraph;
+                    }
+                    tags.try_push(tag_i)!;
+                    arm_rids.try_push(arm_rid)!;
+                    arm_lbls.try_push(map_tpde_enc(ctx.code.try_alloc_label())!)!;
+                }
+                let def_lbl = map_tpde_enc(ctx.code.try_alloc_label())!;
+                let join_lbl = map_tpde_enc(ctx.code.try_alloc_label())!;
+
+                if num_cases <= 4usize {
+                    for ci in 0usize..num_cases {
+                        let tag_i = tags.get(ci).unwrap();
+                        if tag_i <= 0x7FFF_FFFFu32 {
+                            ctx.code.try_cmp_ri32(Gpr64.r11, tag_i.as(i32))!;
+                        } else {
+                            ctx.code.try_mov_ri64(Gpr64.rax, tag_i.as(u64))!;
+                            ctx.code.try_cmp_rr64(Gpr64.r11, Gpr64.rax)!;
+                        }
+                        map_tpde_enc(ctx.code.try_jcc_label(CondCode.e, arm_lbls.get(ci).unwrap()))!;
+                    }
+                    map_tpde_enc(ctx.code.try_jmp_label(def_lbl))!;
+                } else {
+                    -- Insertion-sort `(tags, arm_rids, arm_lbls)` ascending by unsigned `tag`, then emit BST.
+                    for si in 1usize..num_cases {
+                        var j = si;
+                        while j > 0usize and tags.get(j - 1usize).unwrap() > tags.get(j).unwrap() {
+                            let tt = tags.get(j - 1usize).unwrap();
+                            tags.set(j - 1usize, tags.get(j).unwrap());
+                            tags.set(j, tt);
+                            let tr = arm_rids.get(j - 1usize).unwrap();
+                            arm_rids.set(j - 1usize, arm_rids.get(j).unwrap());
+                            arm_rids.set(j, tr);
+                            let tl = arm_lbls.get(j - 1usize).unwrap();
+                            arm_lbls.set(j - 1usize, arm_lbls.get(j).unwrap());
+                            arm_lbls.set(j, tl);
+                            j -= 1usize;
+                        }
+                    }
+                    try_emit_tpde_switch_bst(
+                        ctx,
+                        tags.as_slice(),
+                        arm_lbls.as_slice(),
+                        0usize,
+                        num_cases,
+                        def_lbl,
+                    )!;
+                }
+
+                for ci in 0usize..num_cases {
+                    ctx.code.bind_label(arm_lbls.get(ci).unwrap())! {
+                        e => return error X86CodegenErr.EncodeFailure(e),
+                    }
+                    let arm_rid = arm_rids.get(ci).unwrap();
+                    try_emit_region_fused(graph, arm_rid, ctx)!;
+                    if graph.region_row(arm_rid) is arow? do {
+                        if arow.results.len_usize() >= 1usize {
+                            if graph.extra_word(arow.results.start_usize()) is aw? do {
+                                if FlowValId.new(aw) is afv? do {
+                                    ctx.try_materialize_slot_into(ctx.val_slot_of(afv), Gpr64.r11)!;
+                                    map_tpde_enc(
+                                        ctx
+                                            .code
+                                            .try_mov_mr64(MemAddr.disp(Gpr64.rbp, merge_off), Gpr64.r11),
+                                    )!;
+                                }
+                            }
+                        }
+                    }
+                    ctx.try_spill_all_non_fixed()!;
+                    map_tpde_enc(ctx.code.try_jmp_label(join_lbl))!;
+                }
+
+                ctx.code.bind_label(def_lbl)! {
+                    e => return error X86CodegenErr.EncodeFailure(e),
+                }
+                if def_raw != 0u32 {
+                    let drid? = FlowRegionId.new(def_raw) else {
+                        return error X86CodegenErr.MalformedFlowGraph;
+                    }
+                    try_emit_region_fused(graph, drid, ctx)!;
+                    if graph.region_row(drid) is drow? do {
+                        if drow.results.len_usize() >= 1usize {
+                            if graph.extra_word(drow.results.start_usize()) is dw? do {
+                                if FlowValId.new(dw) is dfv? do {
+                                    ctx.try_materialize_slot_into(ctx.val_slot_of(dfv), Gpr64.r11)!;
+                                    map_tpde_enc(
+                                        ctx
+                                            .code
+                                            .try_mov_mr64(MemAddr.disp(Gpr64.rbp, merge_off), Gpr64.r11),
+                                    )!;
+                                }
+                            }
+                        }
+                    }
+                    ctx.try_spill_all_non_fixed()!;
+                } else {
+                    ctx.code.try_ud2()!;
+                }
                 ctx.code.bind_label(join_lbl)! {
                     e => return error X86CodegenErr.EncodeFailure(e),
                 }
@@ -2190,7 +3264,8 @@ where
     let _nesting = try_build_nesting_tree(graph)!;
 
     let abi = AbiRegSpec.for_cc(config.call_conv);
-    var code = CodeBuffer<.A = A, .allocator = alloc>.try_with_capacity(128usize)!;
+    let init_cap = (graph.node_count() * 8usize).max(128usize);
+    var code = CodeBuffer<.A = A, .allocator = alloc>.try_with_capacity(init_cap)!;
     let epilogue_label = map_tpde_enc(code.try_alloc_label())!;
 
     -- Collect allocatable callee-saved GP registers so prologue/epilogue preserve ABI invariants!
@@ -2220,6 +3295,8 @@ where
         spill_count: 0u32,
         fixed_loop_regs: 0u32,
         loop_depth: 0u32,
+        vec_used: 0u16,
+        used_avx2: false,
         last_written_slot: null,
         epilogue_label: epilogue_label,
     }
@@ -2261,6 +3338,9 @@ where
     -- Epilogue: restore `rsp` to `[rbp - callee_save_bytes]`, pop saved_regs in reverse, restore `rbp`, `ret`.
     ctx.code.bind_label(ctx.epilogue_label)! {
         e => return error X86CodegenErr.EncodeFailure(e),
+    }
+    if ctx.used_avx2 and config.call_conv == .sysv64 {
+        ctx.code.try_vzeroupper()!;
     }
     if callee_save_bytes > 0u32 {
         map_tpde_enc(
@@ -2369,7 +3449,7 @@ where
     }
     header.ipra = IpraFnSummary {
         gpr_clobber_mask: ctx.regs.used.as(u16),
-        vec_clobber_mask: 0u16,
+        vec_clobber_mask: ctx.vec_used,
         kmask_clobber: 0u8,
         abi_flags: ipra_flags,
         callee_count: prod_relocs.len().as(u16),

@@ -607,6 +607,32 @@ where
         deliver_alloc<alloc>(self.try_simd_op(simd))
     }
 
+    {- Emit a SIMD128 lane instruction (`0xFD` + ULEB128 sub-opcode + `lane: u8`). -}
+    pub fn try_simd_lane(*self, simd: WasmSimdOp, lane: u8) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        self.try_simd_op(simd)!;
+        self.code.try_push(lane)
+    }
+
+    pub fn simd_lane(*self, simd: WasmSimdOp, lane: u8) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.code_view(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_simd_lane(simd, lane))
+    }
+
     pub fn try_simd_mem(*self, simd: WasmSimdOp, align_log2: u32, offset: u32) -> !AllocErr void
     where
         outcomes

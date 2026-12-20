@@ -30,6 +30,7 @@ use luna_mach_ir.{
     MachOperand,
     PReg,
     PhysLoc,
+    RegClass,
     RegTargetConfig,
     compute_frame_layout,
     compute_ipra_summary,
@@ -63,7 +64,7 @@ use luna_pipeline.{
     SectionToc,
     SymbolVisibility,
 }
-use regs.{CondCode, Gpr64, MemAddr, Scale, YmmReg}
+use regs.{CondCode, Gpr64, MemAddr, Scale, XmmReg, YmmReg}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 use tpde.compute_canonical_section_digest;
@@ -170,6 +171,7 @@ fn try_emit_phys_move(
     code: *CodeBuffer<.A = A, .allocator = alloc>,
     src: PhysLoc,
     dst: PhysLoc,
+    reg_class: RegClass,
 ) -> ![AllocErr, X86CodegenErr] void
 where
     FA: Type,
@@ -205,7 +207,11 @@ where
                 return;
             }
             if preg_to_ymm(sp) is sy? do {
-                map_enc(code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, off), sy))!;
+                if reg_class == .vec128 {
+                    map_enc(code.try_vmovdqu_mx(MemAddr.disp(Gpr64.rbp, off), sy.as_xmm()))!;
+                } else {
+                    map_enc(code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, off), sy))!;
+                }
                 return;
             }
             return error X86CodegenErr.InvalidMachOperand;
@@ -219,7 +225,11 @@ where
                 return;
             }
             if preg_to_ymm(dp) is dy? do {
-                map_enc(code.try_vmovdqu_ym(dy, MemAddr.disp(Gpr64.rbp, src_off)))!;
+                if reg_class == .vec128 {
+                    map_enc(code.try_vmovdqu_xm(dy.as_xmm(), MemAddr.disp(Gpr64.rbp, src_off)))!;
+                } else {
+                    map_enc(code.try_vmovdqu_ym(dy, MemAddr.disp(Gpr64.rbp, src_off)))!;
+                }
                 return;
             }
             return error X86CodegenErr.InvalidMachOperand;
@@ -227,7 +237,21 @@ where
         if dst.as_stack_slot() is dst_slot_i? do {
             let dst_off = func.spill_slots.get(dst_slot_i.as(usize)).map(|s| s.rbp_offset).unwrap_or(-8i32);
 
-            -- Use scratch r11 for stack-to-stack parallel copy lowering.
+            -- `#212` §4: preserve exact 128-bit (`xmm15`) / 256-bit (`ymm15`) vector stack-to-stack moves!
+            if reg_class == .vec128 {
+                let x15 = XmmReg.from_u8(15u8).unwrap();
+                map_enc(code.try_vmovdqu_xm(x15, MemAddr.disp(Gpr64.rbp, src_off)))!;
+                map_enc(code.try_vmovdqu_mx(MemAddr.disp(Gpr64.rbp, dst_off), x15))!;
+                return;
+            }
+            if reg_class == .vec256 {
+                let y15 = YmmReg.from_u8(15u8).unwrap();
+                map_enc(code.try_vmovdqu_ym(y15, MemAddr.disp(Gpr64.rbp, src_off)))!;
+                map_enc(code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y15))!;
+                return;
+            }
+
+            -- Use scratch r11 for 64-bit GPR stack-to-stack parallel copy lowering.
             map_enc(code.try_mov_rm64(Gpr64.r11, MemAddr.disp(Gpr64.rbp, src_off)))!;
             map_enc(code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, dst_off), Gpr64.r11))!;
             return;
@@ -349,6 +373,29 @@ where
             map_enc(code.try_movzx_r64_m8(dst, MemAddr.disp(base, disp)))!;
         },
 
+        .movzx_r64_m16 => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let base = resolve_operand_gpr(func, ops[1usize].*)!;
+            let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            map_enc(code.try_movzx_r64_m16(dst, MemAddr.disp(base, disp)))!;
+        },
+
+        .mov_rm64_sib or .mov_rm32_sib or .movzx_r64_m8_sib or .movzx_r64_m16_sib => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let base = resolve_operand_gpr(func, ops[1usize].*)!;
+            let index = resolve_operand_gpr(func, ops[2usize].*)!;
+            let scale_f = if ops.len() > 3usize { ops[3usize].*.payload.as(u8) } else { 1u8 }
+            let scale = Scale.from_factor(scale_f).unwrap_or(Scale.x1);
+            let disp = if ops.len() > 4usize { ops[4usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            let addr = MemAddr.indexed(base, index, scale, disp);
+            op match {
+                .movzx_r64_m8_sib => map_enc(code.try_movzx_r64_m8(dst, addr))!,
+                .movzx_r64_m16_sib => map_enc(code.try_movzx_r64_m16(dst, addr))!,
+                .mov_rm32_sib => map_enc(code.try_mov_rm32(dst, addr))!,
+                _ => map_enc(code.try_mov_rm64(dst, addr))!,
+            }
+        },
+
         .mov_mr64 => {
             let base = resolve_operand_gpr(func, ops[0usize].*)!;
             let src = resolve_operand_gpr(func, ops[1usize].*)!;
@@ -363,11 +410,34 @@ where
             map_enc(code.try_mov_mr32(MemAddr.disp(base, disp), src))!;
         },
 
+        .mov_mr16 => {
+            let base = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
+            let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            map_enc(code.try_mov_mr16(MemAddr.disp(base, disp), src))!;
+        },
+
         .mov_mr8 => {
             let base = resolve_operand_gpr(func, ops[0usize].*)!;
             let src = resolve_operand_gpr(func, ops[1usize].*)!;
             let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
             map_enc(code.try_mov_mr8(MemAddr.disp(base, disp), src))!;
+        },
+
+        .mov_mr64_sib or .mov_mr32_sib or .mov_mr16_sib or .mov_mr8_sib => {
+            let base = resolve_operand_gpr(func, ops[0usize].*)!;
+            let index = resolve_operand_gpr(func, ops[1usize].*)!;
+            let src = resolve_operand_gpr(func, ops[2usize].*)!;
+            let scale_f = if ops.len() > 3usize { ops[3usize].*.payload.as(u8) } else { 1u8 }
+            let scale = Scale.from_factor(scale_f).unwrap_or(Scale.x1);
+            let disp = if ops.len() > 4usize { ops[4usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            let addr = MemAddr.indexed(base, index, scale, disp);
+            op match {
+                .mov_mr8_sib => map_enc(code.try_mov_mr8(addr, src))!,
+                .mov_mr16_sib => map_enc(code.try_mov_mr16(addr, src))!,
+                .mov_mr32_sib => map_enc(code.try_mov_mr32(addr, src))!,
+                _ => map_enc(code.try_mov_mr64(addr, src))!,
+            }
         },
 
         .movsxd_rr => {
@@ -614,18 +684,30 @@ where
             code.try_cmovcc_rr64(cc, dst, then_r)!;
         },
 
-        .vmovdqu_ym => {
+        .vmovdqu_ym or .vmovdqa_ym or .vmovdqu_xm or .vmovdqa_xm => {
             let dst = resolve_operand_ymm(func, ops[0usize].*)!;
             let base = resolve_operand_gpr(func, ops[1usize].*)!;
             let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
-            map_enc(code.try_vmovdqu_ym(dst, MemAddr.disp(base, disp)))!;
+            let addr = MemAddr.disp(base, disp);
+            op match {
+                .vmovdqa_ym => map_enc(code.try_vmovdqa_ym(dst, addr))!,
+                .vmovdqu_xm => map_enc(code.try_vmovdqu_xm(dst.as_xmm(), addr))!,
+                .vmovdqa_xm => map_enc(code.try_vmovdqa_xm(dst.as_xmm(), addr))!,
+                _ => map_enc(code.try_vmovdqu_ym(dst, addr))!,
+            }
         },
 
-        .vmovdqu_my => {
+        .vmovdqu_my or .vmovdqa_my or .vmovdqu_mx or .vmovdqa_mx => {
             let base = resolve_operand_gpr(func, ops[0usize].*)!;
             let src = resolve_operand_ymm(func, ops[1usize].*)!;
             let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
-            map_enc(code.try_vmovdqu_my(MemAddr.disp(base, disp), src))!;
+            let addr = MemAddr.disp(base, disp);
+            op match {
+                .vmovdqa_my => map_enc(code.try_vmovdqa_my(addr, src))!,
+                .vmovdqu_mx => map_enc(code.try_vmovdqu_mx(addr, src.as_xmm()))!,
+                .vmovdqa_mx => map_enc(code.try_vmovdqa_mx(addr, src.as_xmm()))!,
+                _ => map_enc(code.try_vmovdqu_my(addr, src))!,
+            }
         },
 
         .vpbroadcastb_yr => {
@@ -635,24 +717,83 @@ where
             code.try_vpbroadcastb_yx(dst, dst.as_xmm())!;
         },
 
-        .vpcmpeqb_yyy or .vpmaxub_yyy or .vpshufb_yyy or .vpand_yyy or .vpor_yyy or .vpxor_yyy => {
+        .vpcmpeqb_yyy
+        or .vpcmpgtb_yyy
+        or .vpmaxub_yyy
+        or .vpminub_yyy
+        or .vpshufb_yyy
+        or .vpand_yyy
+        or .vpandn_yyy
+        or .vpor_yyy
+        or .vpxor_yyy
+        or .vpaddb_yyy
+        or .vpsubb_yyy => {
             let dst = resolve_operand_ymm(func, ops[0usize].*)!;
             let s1 = resolve_operand_ymm(func, ops[1usize].*)!;
             let s2 = resolve_operand_ymm(func, ops[2usize].*)!;
             op match {
                 .vpcmpeqb_yyy => code.try_vpcmpeqb_yyy(dst, s1, s2)!,
+                .vpcmpgtb_yyy => code.try_vpcmpgtb_yyy(dst, s1, s2)!,
                 .vpmaxub_yyy => code.try_vpmaxub_yyy(dst, s1, s2)!,
+                .vpminub_yyy => code.try_vpminub_yyy(dst, s1, s2)!,
                 .vpshufb_yyy => code.try_vpshufb_yyy(dst, s1, s2)!,
                 .vpand_yyy => code.try_vpand_yyy(dst, s1, s2)!,
+                .vpandn_yyy => code.try_vpandn_yyy(dst, s1, s2)!,
                 .vpor_yyy => code.try_vpor_yyy(dst, s1, s2)!,
-                _ => code.try_vpxor_yyy(dst, s1, s2)!,
+                .vpxor_yyy => code.try_vpxor_yyy(dst, s1, s2)!,
+                .vpaddb_yyy => code.try_vpaddb_yyy(dst, s1, s2)!,
+                _ => code.try_vpsubb_yyy(dst, s1, s2)!,
             }
+        },
+
+        .vpsrld_yyi => {
+            let dst = resolve_operand_ymm(func, ops[0usize].*)!;
+            let src = resolve_operand_ymm(func, ops[1usize].*)!;
+            let imm8 = if ops.len() > 2usize { ops[2usize].*.payload.as(u8) } else { 0u8 }
+            code.try_vpsrld_yyi(dst, src, imm8)!;
+        },
+
+        .vpblendvb_yyyy => {
+            let dst = resolve_operand_ymm(func, ops[0usize].*)!;
+            let f_src = resolve_operand_ymm(func, ops[1usize].*)!;
+            let t_src = resolve_operand_ymm(func, ops[2usize].*)!;
+            let m_src = resolve_operand_ymm(func, ops[3usize].*)!;
+            code.try_vpblendvb_yyyy(dst, f_src, t_src, m_src)!;
         },
 
         .vpmovmskb_ry => {
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let src = resolve_operand_ymm(func, ops[1usize].*)!;
             code.try_vpmovmskb_ry(dst, src)!;
+        },
+
+        .vextract_byte_ryi => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_ymm(func, ops[1usize].*)!;
+            let lane = if ops.len() > 2usize {
+                builtin.math.bit_and(ops[2usize].*.payload, 31u32).as(u8)
+            } else {
+                0u8
+            }
+            if lane >= 16u8 {
+                let x15 = XmmReg.from_u8(15u8).unwrap();
+                code.try_vextracti128_xyi(x15, src, 1u8)!;
+                code.try_vpextrb_rxi(dst, x15, lane - 16u8)!;
+            } else {
+                code.try_vpextrb_rxi(dst, src.as_xmm(), lane)!;
+            }
+        },
+
+        .pclmul_prefix_xor => {
+            -- 1-instruction carry-less `prefix_xor` using reserved scratch `xmm14`/`xmm15`!
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
+            let x14 = XmmReg.from_u8(14u8).unwrap();
+            let x15 = XmmReg.from_u8(15u8).unwrap();
+            code.try_movq_xr(x15, src)!;
+            code.try_pcmpeqd_xx(x14, x14)!;
+            code.try_pclmulqdq_xxi(x15, x14, 0u8)!;
+            code.try_movq_rx(dst, x15)!;
         },
 
         .vzeroupper => {
@@ -681,6 +822,15 @@ where
                 return error X86CodegenErr.InvalidMachOperand;
             }
             let cc = if op == .jcc_nz { CondCode.ne } else { CondCode.e }
+            map_enc(code.try_jcc_label(cc, bb_labels[target_bb.index()].*))!;
+        },
+
+        .jcc_cc => {
+            let target_bb? = ops[0usize].*.as_block() else {
+                return error X86CodegenErr.InvalidMachOperand;
+            }
+            let cc_raw = if ops.len() > 1usize { ops[1usize].*.payload.as(u8) } else { 4u8 }
+            let cc = CondCode.from_u8(cc_raw).unwrap_or(CondCode.e);
             map_enc(code.try_jcc_label(cc, bb_labels[target_bb.index()].*))!;
         },
 
@@ -735,7 +885,7 @@ where
         } => return error X86CodegenErr.FrameBoundExceeded { actual: actual, limit: limit },
         _ => return error X86CodegenErr.MachIrFailure,
     }
-    let ipra_mach = compute_ipra_summary(func, layout);
+    let ipra_mach = compute_ipra_summary(func, layout, .target = config.target);
 
     var code = CodeBuffer<.A = A, .allocator = alloc>.try_with_capacity(128usize)!;
     var patch_points = Vec<PatchPointEntry, .A = A, .allocator = alloc>.new();
@@ -775,11 +925,18 @@ where
         r_bit += 1u8;
     }
 
-    if layout.total_frame_bytes > layout.callee_save_bytes + 8u32 {
-        let sub_bytes = layout.total_frame_bytes - layout.callee_save_bytes - 8u32;
-        if sub_bytes > 0u32 {
-            code.try_sub_ri32(Gpr64.rsp, sub_bytes.as(i32))!;
-        }
+    -- `#212` §4: exact 16B stack alignment before every `call`:
+    -- Entry `rsp % 16 == 8`; `push rbp` -> `rsp % 16 == 0`; `total_frame_bytes = 16 + aligned_below_rbp`;
+    -- `sub_imm = aligned_below_rbp - 8*k` guarantees `(8*k + sub_imm) % 16 == 0` -> `rsp % 16 == 0`!
+    let saved_bytes = (saved_regs.len() * 8usize).as(u32);
+    let aligned_below_rbp = if layout.total_frame_bytes >= 16u32 {
+        layout.total_frame_bytes - 16u32
+    } else {
+        0u32
+    }
+    if aligned_below_rbp > saved_bytes {
+        let sub_bytes = aligned_below_rbp - saved_bytes;
+        code.try_sub_ri32(Gpr64.rsp, sub_bytes.as(i32))!;
     }
 
     -- 3. Pre-allocate block labels for forward/backward branch resolution.
@@ -834,7 +991,7 @@ where
             for ei in 0usize..func.edits.len() {
                 let ed = func.edits.get(ei).unwrap();
                 if ed.block == b_id and ed.pos_in_block == pos.as(u32) and ed.before_inst {
-                    try_emit_phys_move(func, code.ref, ed.src, ed.dst)!;
+                    try_emit_phys_move(func, code.ref, ed.src, ed.dst, ed.reg_class)!;
                 }
             }
             let inst_id = inst_slice[pos].*;
@@ -850,11 +1007,13 @@ where
                         for ci in 0usize..func.edge_copies.len() {
                             let ec = func.edge_copies.get(ci).unwrap();
                             if ec.from_block == b_id and ec.to_block == target_bb {
-                                try_emit_phys_move(func, code.ref, ec.src, ec.dst)!;
+                                try_emit_phys_move(func, code.ref, ec.src, ec.dst, ec.reg_class)!;
                             }
                         }
                     }
-                } else if (term_op == .jcc_nz or term_op == .jcc_z) and ops.len() > 0usize {
+                } else if
+                    (term_op == .jcc_nz or term_op == .jcc_z or term_op == .jcc_cc) and ops.len() > 0usize
+                {
                     if ops[0usize].*.as_block() is taken_bb? do {
                         -- Check whether the taken edge has parallel copies requiring a split trampoline.
                         var has_taken_copies = false;
@@ -868,12 +1027,23 @@ where
                         if has_taken_copies {
                             -- Emit inverted jcc around taken-edge parallel copies + jmp taken_bb.
                             let skip_lbl = map_enc(code.try_alloc_label())!;
-                            let inv_cc = if term_op == .jcc_nz { CondCode.e } else { CondCode.ne }
+                            let inv_cc = when {
+                                term_op == .jcc_nz => CondCode.e,
+                                term_op == .jcc_z => CondCode.ne,
+                                else => {
+                                    let cc_raw = if ops.len() > 1usize {
+                                        ops[1usize].*.payload.as(u8)
+                                    } else {
+                                        4u8
+                                    }
+                                    CondCode.from_u8(cc_raw).unwrap_or(CondCode.e).invert()
+                                },
+                            }
                             map_enc(code.try_jcc_label(inv_cc, skip_lbl))!;
                             for ci in 0usize..func.edge_copies.len() {
                                 let ec = func.edge_copies.get(ci).unwrap();
                                 if ec.from_block == b_id and ec.to_block == taken_bb {
-                                    try_emit_phys_move(func, code.ref, ec.src, ec.dst)!;
+                                    try_emit_phys_move(func, code.ref, ec.src, ec.dst, ec.reg_class)!;
                                 }
                             }
                             map_enc(code.try_jmp_label(bb_labels.get(taken_bb.index()).unwrap()))!;
@@ -901,7 +1071,7 @@ where
             for ei in 0usize..func.edits.len() {
                 let ed = func.edits.get(ei).unwrap();
                 if ed.block == b_id and ed.pos_in_block == pos.as(u32) and not ed.before_inst {
-                    try_emit_phys_move(func, code.ref, ed.src, ed.dst)!;
+                    try_emit_phys_move(func, code.ref, ed.src, ed.dst, ed.reg_class)!;
                 }
             }
         }
