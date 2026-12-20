@@ -2212,36 +2212,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     vals.push(v);
                 }
                 let decl = nominal_decl_of(self.pool(), ty);
-                if let Some(d) = decl.get()
-                    && let Some(pe) = self
-                        .host
-                        .fcu()
-                        .and_then(|f| f.pattern_enums.read().get(&d).cloned())
-                    && let Some(vspec) = pe.variants.get(index as usize)
-                    && !vspec.ranges.is_empty()
-                {
-                    let mut acc = vspec.fixed_value;
-                    for (fi, &fv) in vals.iter().enumerate() {
-                        if let Some(fspec) = vspec.fields.get(fi)
-                            && let Some((fw, fbits)) = self.pack_val_bits_lsb(fv, fspec.ty)?
-                        {
-                            let w = fspec.bit_width.min(fw);
-                            let mask = if w >= 128 {
-                                u128::MAX
-                            } else {
-                                (1u128 << w) - 1
-                            };
-                            if fspec.bit_start < 128 {
-                                acc |= (fbits & mask) << fspec.bit_start;
-                            }
-                        }
-                    }
-                    if !vspec.matches_bits(acc) {
-                        return Err(VmError::InvalidOperation(format!(
-                            "pattern enum variant payload `{acc}` is outside the variant's allowed encoding range"
-                        )));
-                    }
-                }
+                self.validate_pattern_enum_variant_fields(decl, index, &vals)?;
                 Ok(EvalFlow::Value(
                     self.arena.alloc_enum(ty, decl, index, vals)?,
                 ))
@@ -8060,10 +8031,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                     .unwrap_or_default();
                                 let mut push_field_ty = |raw_ft: TermId| {
                                     let ft = match self.pool().view(raw_ft) {
-                                        TermData::Bound { index, .. } => arg_vec
-                                            .get(index as usize)
-                                            .copied()
-                                            .unwrap_or(raw_ft),
+                                        TermData::Bound { index, .. } => {
+                                            arg_vec.get(index as usize).copied().unwrap_or(raw_ft)
+                                        }
                                         _ => raw_ft,
                                     };
                                     worklist.push(ft);
@@ -8891,6 +8861,55 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         Err(VmError::NonExhaustiveMatch)
     }
 
+    pub(crate) fn validate_pattern_enum_variant_fields(
+        &mut self,
+        decl: semantic_pool::OptDeclId,
+        index: u32,
+        vals: &[ComptimeVal],
+    ) -> VmResult<()> {
+        let Some(d) = decl.get() else {
+            return Ok(());
+        };
+        let Some(pe) = self
+            .host
+            .fcu()
+            .and_then(|f| f.pattern_enums.read().get(&d).cloned())
+        else {
+            return Ok(());
+        };
+        let Some(vspec) = pe.variants.get(index as usize) else {
+            return Ok(());
+        };
+        let is_whole_value = vspec.fields.len() == 1
+            && vspec.fields[0].bit_start == 0
+            && vspec.fields[0].bit_width == pe.bit_width;
+        if vspec.ranges.is_empty() && !(is_whole_value && vspec.fixed_mask != 0) {
+            return Ok(());
+        }
+        let mut acc = if is_whole_value { 0 } else { vspec.fixed_value };
+        for (fi, &fv) in vals.iter().enumerate() {
+            if let Some(fspec) = vspec.fields.get(fi)
+                && let Some((fw, fbits)) = self.pack_val_bits_lsb(fv, fspec.ty)?
+            {
+                let w = fspec.bit_width.min(fw);
+                let mask = if w >= 128 {
+                    u128::MAX
+                } else {
+                    (1u128 << w) - 1
+                };
+                if fspec.bit_start < 128 {
+                    acc |= (fbits & mask) << fspec.bit_start;
+                }
+            }
+        }
+        if !vspec.matches_bits(acc) {
+            return Err(VmError::InvalidOperation(format!(
+                "pattern enum variant payload `{acc}` is outside the variant's allowed encoding"
+            )));
+        }
+        Ok(())
+    }
+
     fn pack_val_bits_lsb(&mut self, val: ComptimeVal, ty: TermId) -> VmResult<Option<(u32, u128)>> {
         let term = self.freeze_to_term(val, FreezeMode::MaterializeClosed)?;
         let pool = self.host.pool();
@@ -8954,7 +8973,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 let Some(vspec) = pe.variants.get(vidx as usize) else {
                     return Ok(None);
                 };
-                let mut acc = vspec.fixed_value;
+                let is_whole_value = vspec.fields.len() == 1
+                    && vspec.fields[0].bit_start == 0
+                    && vspec.fields[0].bit_width == pe.bit_width;
+                let mut acc = if is_whole_value { 0 } else { vspec.fixed_value };
                 for (fi, &fv) in field_vals.iter().enumerate() {
                     if let Some(fspec) = vspec.fields.get(fi) {
                         let Some((fw, fbits)) =

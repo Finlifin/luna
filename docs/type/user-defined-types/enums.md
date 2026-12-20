@@ -32,6 +32,12 @@ enum 的变体集合封闭。普通变体可以用 tag 区分；指定 pattern �
 
 pattern 变体的模式作用于 base type。对于 enum 表示中的位模式，u8、u16、u32、u64、usize、u128 与无符号 ArbitrarySizedInteger 可作为相应主语；普通整数的位模式匹配仍按[BitVec](../../control-flow/pattern-matching/bitvec.md)要求显式取位视图。
 
+每个 pattern 变体 `id: pattern` 的构造与匹配形态由模式所描述的值集合与绑定集合静态决定（三路规则）：
+
+1. **单值集合（无绑定）→ 单元变体（unit variant）**：若模式在静态上精确对应唯一一个编码值且不产生绑定（如 `invalid: 0xFFFF`、`empty: 0`、`ready: .wire_ready`、`zero: 0b0000_0000`），该变体不带载荷，以 `E.invalid` / `.invalid` 构造和匹配。
+2. **多值集合且不产生绑定 → 单位置载荷元组变体（tuple variant）**：若模式覆盖多个合法编码值且不产生任何命名绑定（如 `at: 0..0xFFFF`、`even: 0bxxxxxxx0`、`at: 0b0 (_: BitVec<7>)`、`any: _`），该变体具有一个类型为 `base_type`（未指定 `base_type` 时为对应位宽的 `BitVec<W>`）的位置载荷，以 `E.at(v)` / `.at(v)` 构造和匹配。构造时校验实参落在该变体的合法编码域内（comptime 拒绝非法值，runtime 越界触发 trap）；需要受检转换时使用 `E.try_from(raw) -> ?E`。
+3. **产生绑定 → 结构体变体（struct variant）**：若模式显式产生命名绑定——无论是整数/位模式上的外层 `as` 绑定（如 `at: (0..0xFFFF) as index`、`low: 0b0001xxxx as raw`）还是位模式中的命名位段（如 `data: 0xA (payload: BitVec<4>)`）——该变体成为命名字段结构体变体，字段名与类型与所产生的绑定一一对应，以 `E.data { payload: 5 }` / `.data { payload }` 构造和匹配。
+
 discrete_tag 使判别布局由所写模式承担，变体区分依赖模式约束的互斥性。不能再附加一个并未声明的 tag 来掩盖编码冲突。
 
 width 约束整个 enum 表示，包括载荷。设置 base type 时，以 base type 的表示约束为准。不能把 width 当作只限制判别字段。
@@ -139,6 +145,30 @@ fn example() -> bool {
 ~~~
 
 表达式编码按 base type 检查，`empty = 256` 不属于 `u8` 的域；`empty = 0xa5` 则与 data 的模式重叠，两者均拒绝。没有载荷的表达式变体仍通过成员名构造、通过成员模式匹配，并不授予任意整数到 Packet 的转换。同一编码出现在不同 enum 中，也不改变各自的名义类型身份。
+
+利用三路模式变体规则，可以直接写出零额外 tag 的紧凑哨兵索引类型（单值哨兵自动成为单元变体，无绑定范围自动成为 `base_type` 元组变体）：
+
+~~~flurry
+^attrs.layout.base_type(u16)
+^attrs.layout.width(16)
+enum SlotId {
+    invalid: 0xFFFF,
+    at: 0..0xFFFF,
+}
+
+fn slot_or_default(id: SlotId) -> u16 {
+    id match {
+        .invalid => 0u16,
+        .at(index) => index,
+    }
+}
+
+test {
+    assumes Type.size_of(SlotId) == 2usize;
+    assumes slot_or_default(SlotId.invalid) == 0u16;
+    assumes slot_or_default(SlotId.at(42u16)) == 42u16;
+}
+~~~
 
 Symbol 可以作为独立的编码域：
 

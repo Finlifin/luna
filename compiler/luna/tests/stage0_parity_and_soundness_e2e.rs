@@ -1226,3 +1226,264 @@ pub fn main() -> i32 {
         0
     );
 }
+
+#[test]
+fn bug10_pattern_variant_three_way_unit_tuple_struct() {
+    let dir = fresh_temp_dir("s0-bug10-pattern-variants");
+
+    // 1. Canonical 3-way pattern variant semantics across integer ranges and BitVec masks,
+    //    covering unit (singleton), tuple (multi-element, no emitted bindings), and struct
+    //    (emitted segment bindings or outer `as` binding), at both comptime and runtime (-O0/-O2).
+    let ok_src = r#"
+use std.prelude.*;
+
+^attrs.layout.base_type(u16)
+^attrs.layout.width(16)
+enum SlotId {
+    invalid: 0xFFFF,
+    at: 0..0xFFFF,
+}
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+enum ByteClass {
+    zero: 0b0000_0000,
+    high_odd: 0b1 (_: BitVec<6>) 1,
+    mid_band: 0b01xxxxxx,
+    tagged: 0b0010 (tag: BitVec<4>),
+    low_raw: 0b0001xxxx as raw,
+}
+
+const CT_SLOT_INV: SlotId = SlotId.invalid;
+const CT_SLOT_AT: SlotId = SlotId.at(123u16);
+const CT_SLOT_INV_OK: bool = CT_SLOT_INV match {
+    .invalid => true,
+    .at(_) => false,
+};
+const CT_SLOT_AT_VAL: u16 = CT_SLOT_AT match {
+    .invalid => 0u16,
+    .at(v) => v,
+};
+const CT_SLOT_TRY_INV: bool = SlotId.try_from(0xFFFFu16) match {
+    .invalid? => true,
+    _ => false,
+};
+const CT_SLOT_TRY_AT: u16 = SlotId.try_from(77u16) match {
+    .at(v)? => v,
+    _ => 0u16,
+};
+
+const CT_BYTE_ZERO: ByteClass = ByteClass.zero;
+const CT_BYTE_HIGH: ByteClass = ByteClass.high_odd(0x83u8);
+const CT_BYTE_MID: ByteClass = ByteClass.mid_band(0x5Au8);
+const CT_BYTE_TAG: ByteClass = ByteClass.tagged { tag: 0b1011 };
+const CT_BYTE_RAW: ByteClass = ByteClass.low_raw { raw: 0x15u8 };
+
+const CT_BYTE_HIGH_VAL: u8 = CT_BYTE_HIGH match {
+    .high_odd(v) => v,
+    _ => 0u8,
+};
+const CT_BYTE_HIGH_BARE: bool = CT_BYTE_HIGH match {
+    .high_odd => true,
+    _ => false,
+};
+const CT_BYTE_MID_VAL: u8 = CT_BYTE_MID match {
+    .mid_band(v) => v,
+    _ => 0u8,
+};
+const CT_BYTE_TAG_VAL: u8 = CT_BYTE_TAG match {
+    .tagged { tag } => tag.as(u8),
+    _ => 0u8,
+};
+const CT_BYTE_RAW_VAL: u8 = CT_BYTE_RAW match {
+    .low_raw { raw } => raw,
+    _ => 0u8,
+};
+const CT_BYTE_ZERO_OK: bool = CT_BYTE_ZERO match {
+    .zero => true,
+    _ => false,
+};
+
+fn decode_slot(id: SlotId) -> i32 {
+    id match {
+        .invalid => -1i32,
+        .at(v) => v.as(i32),
+    }
+}
+
+fn decode_byte(b: ByteClass) -> i32 {
+    b match {
+        .zero => 1000i32,
+        .high_odd(v) => 2000i32 + v.as(i32),
+        .mid_band(v) => 3000i32 + v.as(i32),
+        .tagged { tag } => 4000i32 + tag.as(u8).as(i32),
+        .low_raw { raw } => 5000i32 + raw.as(i32),
+    }
+}
+
+fn is_high_odd_bare(b: ByteClass) -> bool {
+    b match {
+        .high_odd => true,
+        _ => false,
+    }
+}
+
+pub fn main() -> i32 {
+    if Type.size_of(SlotId) != 2usize or Type.size_of(ByteClass) != 1usize {
+        return 1;
+    }
+    if not CT_SLOT_INV_OK or CT_SLOT_AT_VAL != 123u16 or not CT_SLOT_TRY_INV or CT_SLOT_TRY_AT != 77u16 {
+        return 2;
+    }
+    if not CT_BYTE_ZERO_OK or CT_BYTE_HIGH_VAL != 0x83u8 or not CT_BYTE_HIGH_BARE
+        or CT_BYTE_MID_VAL != 0x5Au8 or CT_BYTE_TAG_VAL != 11u8 or CT_BYTE_RAW_VAL != 0x15u8
+    {
+        return 3;
+    }
+
+    let s_inv: SlotId = .invalid;
+    let s_zero: SlotId = .at(0u16);
+    let s_mid: SlotId = SlotId.at(42u16);
+    let s_max: SlotId = SlotId.at(0xFFFEu16);
+    if decode_slot(s_inv) != -1i32 or decode_slot(s_zero) != 0i32
+        or decode_slot(s_mid) != 42i32 or decode_slot(s_max) != 0xFFFEi32
+    {
+        return 4;
+    }
+
+    let tf_inv = SlotId.try_from(0xFFFFu16) match {
+        .invalid? => true,
+        _ => false,
+    };
+    let tf_at = SlotId.try_from(7u16) match {
+        .at(v)? => v == 7u16,
+        _ => false,
+    };
+    if not tf_inv or not tf_at {
+        return 5;
+    }
+
+    let b0: ByteClass = .zero;
+    let b1: ByteClass = ByteClass.high_odd(0x81u8);
+    let b2: ByteClass = .mid_band(0x7Fu8);
+    let b3: ByteClass = ByteClass.tagged { tag: 0b1010 };
+    let b4: ByteClass = ByteClass.low_raw { raw: 0x1Cu8 };
+    if decode_byte(b0) != 1000i32 or decode_byte(b1) != 2000i32 + 0x81i32
+        or decode_byte(b2) != 3000i32 + 0x7Fi32 or decode_byte(b3) != 4010i32
+        or decode_byte(b4) != 5000i32 + 0x1Ci32
+    {
+        return 6;
+    }
+    if not is_high_odd_bare(ByteClass.high_odd(0x83u8)) or is_high_odd_bare(.mid_band(0x40u8)) {
+        return 7;
+    }
+
+    let try_ok = ByteClass.try_from(0x00u8) match { .zero? => true, _ => false }
+        and (ByteClass.try_from(0xFFu8) match { .high_odd(v)? => v == 0xFFu8, _ => false })
+        and (ByteClass.try_from(0x40u8) match { .mid_band(v)? => v == 0x40u8, _ => false })
+        and (ByteClass.try_from(0x2Fu8) match { .tagged { tag }? => tag.as(u8) == 0x0Fu8, _ => false })
+        and (ByteClass.try_from(0x13u8) match { .low_raw { raw }? => raw == 0x13u8, _ => false })
+        and ByteClass.try_from(0x80u8).is_none();
+    if not try_ok {
+        return 8;
+    }
+
+    0
+}
+"#;
+    assert_eq!(
+        build_and_run_case(&dir, "pattern_3way_ok", ok_src, OptimizationLevel::O0),
+        0
+    );
+    assert_eq!(
+        build_and_run_case(&dir, "pattern_3way_ok", ok_src, OptimizationLevel::O2),
+        0
+    );
+
+    // 2. Comptime domain-check rejections: invalid payloads must never silently forge or OR bits.
+    let bad_slot_ct = r#"
+^attrs.layout.base_type(u16)
+^attrs.layout.width(16)
+enum SlotId {
+    invalid: 0xFFFF,
+    at: 0..0xFFFF,
+}
+
+const BAD: SlotId = SlotId.at(0xFFFFu16);
+"#;
+    let (errs, diags) = check_case(&dir, "pattern_3way_bad_slot_ct", bad_slot_ct);
+    assert!(
+        errs > 0,
+        "expected comptime rejection for SlotId.at(0xFFFFu16), got 0 errors:\n{diags}"
+    );
+
+    let bad_bv_tuple_ct = r#"
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+enum ByteClass {
+    high_odd: 0b1 (_: BitVec<6>) 1,
+}
+
+const BAD: ByteClass = ByteClass.high_odd(0x80u8);
+"#;
+    let (errs, diags) = check_case(&dir, "pattern_3way_bad_bv_tuple_ct", bad_bv_tuple_ct);
+    assert!(
+        errs > 0,
+        "expected comptime rejection for ByteClass.high_odd(0x80u8), got 0 errors:\n{diags}"
+    );
+
+    let bad_bv_as_ct = r#"
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+enum ByteClass {
+    low_raw: 0b0001xxxx as raw,
+}
+
+const BAD: ByteClass = ByteClass.low_raw { raw: 0x20u8 };
+"#;
+    let (errs, diags) = check_case(&dir, "pattern_3way_bad_bv_as_ct", bad_bv_as_ct);
+    assert!(
+        errs > 0,
+        "expected comptime rejection for ByteClass.low_raw {{ raw: 0x20u8 }}, got 0 errors:\n{diags}"
+    );
+
+    // 3. Runtime domain-check trap for whole-value BitVec tuple variant constructor.
+    let bad_bv_rt = r#"
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+enum ByteClass {
+    high_odd: 0b1 (_: BitVec<6>) 1,
+}
+
+fn make_high_odd(v: u8) -> ByteClass {
+    ByteClass.high_odd(v)
+}
+
+pub fn main() -> i32 {
+    let b = make_high_odd(0x80u8);
+    b match {
+        .high_odd(v) => if v == 0x80u8 { 0 } else { 2 },
+    }
+}
+"#;
+    assert_ne!(
+        build_and_run_case(
+            &dir,
+            "pattern_3way_bad_bv_rt",
+            bad_bv_rt,
+            OptimizationLevel::O0
+        ),
+        0,
+        "expected runtime trap when constructing ByteClass.high_odd(0x80u8) at -O0"
+    );
+    assert_ne!(
+        build_and_run_case(
+            &dir,
+            "pattern_3way_bad_bv_rt",
+            bad_bv_rt,
+            OptimizationLevel::O2
+        ),
+        0,
+        "expected runtime trap when constructing ByteClass.high_odd(0x80u8) at -O2"
+    );
+}

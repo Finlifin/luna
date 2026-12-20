@@ -1474,6 +1474,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     fields.push(self.materialize_val(local_slots[base + i])?);
                 }
                 let decl = nominal_decl_of(self.pool(), ty);
+                if !fields.is_empty() {
+                    self.validate_pattern_enum_variant_fields(decl, vidx, &fields)?;
+                }
                 regs[dst] = self.arena.alloc_enum(ty, decl, vidx, fields)?;
             }
             bc_op::NEW_CLOSURE => {

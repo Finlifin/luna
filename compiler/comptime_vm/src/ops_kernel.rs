@@ -1836,13 +1836,13 @@ where
             TermData::ValNominal {
                 ty,
                 variant: Some(v_idx),
-                fields,
+                ..
             } => {
                 let decl_ok = match pool.view(ty) {
                     TermData::Nominal { decl, .. } => decl == declaration,
                     _ => true,
                 };
-                decl_ok && v_idx == index && fields.is_empty()
+                decl_ok && v_idx == index
             }
             _ => false,
         },

@@ -4,13 +4,28 @@
 
 ---
 
-## 1. `discrete_tag` 零开销 Niche 句柄（免手写 `OptionCase`）
+## 1. `discrete_tag` 零开销 Niche 句柄与三路模式变体（免手写 `OptionCase`）
 
-在 Flurry 中，与其用 `struct Id { raw: u32 }` 再手写 `unsafe impl OptionCase`，优先用 `^attrs.layout.discrete_tag` **直接将合法值域编码进类型布局**：未编码位型自动成为 `?Id` 的 niche（恒定 4B），同时免费获得受检构造 `Self.try_from(raw) -> ?Self`。
+在 Flurry 中，与其用 `struct Id { raw: u32 }` 再手写 `unsafe impl OptionCase`，优先用模式变体 + `^attrs.layout.discrete_tag` **直接将合法值域编码进类型布局**：未编码位型自动成为 `?Id` 的 niche（恒定 2B/4B），同时免费获得受检构造 `Self.try_from(raw) -> ?Self`。
 
-### 1.1 三种最常用密集 ID 模板
+**模式变体三路规则**（与 `docs/type/user-defined-types/enums.md` 一致）：
+1. **单值集合（无绑定）→ 单元变体**：如 `invalid: 0xFFFF`、`empty = 0`、`zero: 0b0000_0000`，以 `.invalid` / `SlotId.invalid` 构造与匹配。
+2. **多值集合且无绑定 → `base_type` 单载荷元组变体**：如 `at: 0..0xFFFF`、`high_odd: 0b1 (_: BitVec<6>) 1`、`even: 0bxxxxxxx0`，以 `.at(v)` / `SlotId.at(v)` 构造与匹配（构造自动校验范围/掩码合法性）。
+3. **含绑定 → 结构体变体**：如 `at: (0..0xFFFF) as index`、`at: 0b0 (index: BitVec<31>)`，以 `.at { index }` 构造与匹配。
+
+### 1.1 四种最常用密集 ID 模板
 
 ```flurry
+-- (0) 内建全容量哨兵（推荐！无需外层 `?SlotId`，本体恒定 2B，支持 0..0xFFFE 共 65,535 个槽位）：
+--     单值 `0xFFFF` 自动为单元变体 `.invalid`，无绑定范围 `0..0xFFFF` 自动为元组变体 `.at(u16)`！
+^attrs.layout.base_type(u16)
+^attrs.layout.width(16)
+pub enum SlotId {
+    invalid: 0xFFFF,
+    at: 0..0xFFFF,
+}
+-- 同理 4B 版本 `0..0xFFFF_FFFF` + `invalid: 0xFFFF_FFFF` 直接替代 SoA 里的 `?u32` 列！
+
 -- (A) 保留最高位：支持 0..2^31，高位置 1 自动成为 ?DeclId 的 niche（4B）
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
@@ -19,12 +34,12 @@ pub enum DeclId {
     at: 0b0 (index: BitVec<31>),
 }
 
--- (B) 仅留 u32.MAX：支持 0..0xFFFF_FFFE（适合 Token/AST/HIR 大索引）
+-- (B) 仅留 u32.MAX：支持 0..0xFFFF_FFFE（适合 Token/AST/HIR 大索引，配合外层 ?AstId 恒定 4B）
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum AstId {
-    at: (0..0xFFFF_FFFF) as index,
+    at: 0..0xFFFF_FFFF, -- 无绑定多值范围 -> 元组变体 .at(idx)；需要命名字段时写 `(0..0xFFFF_FFFF) as index`
 }
 
 -- (C) 内建具名零值哨兵：0 是合法语义变体（如空符号/空环境/非宏展开），高半区仍留作 niche

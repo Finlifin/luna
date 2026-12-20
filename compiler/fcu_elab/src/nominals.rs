@@ -613,8 +613,22 @@ pub fn elaborate_nominal_header(
                                 seen_symbols.push((sym_str, v.name.clone()));
                             }
                         }
+                        let (outer_bitvec_bind, bitvec_pat_id) = match &file.pat(*pat_id).kind {
+                            crate::hir_repr::OwnedPatternKind::Binding {
+                                name,
+                                sub: Some(inner),
+                                ..
+                            } if matches!(
+                                file.pat(*inner).kind,
+                                crate::hir_repr::OwnedPatternKind::BitVec { .. }
+                            ) =>
+                            {
+                                (Some(name.clone()), *inner)
+                            }
+                            _ => (None, *pat_id),
+                        };
                         if let crate::hir_repr::OwnedPatternKind::BitVec { radix, segments } =
-                            &file.pat(*pat_id).kind
+                            &file.pat(bitvec_pat_id).kind
                         {
                             let bits_per_digit: u32 = match *radix {
                                 2 => 1,
@@ -696,16 +710,28 @@ pub fn elaborate_nominal_header(
                                                 ),
                                             ));
                                         };
-                                        let fname = match &file.pat(*sub_p).kind {
+                                        total_bits =
+                                            total_bits.checked_add(fw).ok_or_else(overflow)?;
+                                        match &file.pat(*sub_p).kind {
+                                            crate::hir_repr::OwnedPatternKind::Wild => {
+                                                // Wildcard typed bit segment contributes unconstrained bits with no emitted binding.
+                                                seg_infos.push(SegInfo::Lit(fw, 0, 0));
+                                            }
                                             crate::hir_repr::OwnedPatternKind::Binding {
                                                 name,
                                                 ..
-                                            } => name.clone(),
-                                            _ => format!("_{}", seg_infos.len()),
-                                        };
-                                        total_bits =
-                                            total_bits.checked_add(fw).ok_or_else(overflow)?;
-                                        seg_infos.push(SegInfo::Field(fname, fty, fw));
+                                            } => {
+                                                seg_infos.push(SegInfo::Field(
+                                                    name.clone(),
+                                                    fty,
+                                                    fw,
+                                                ));
+                                            }
+                                            _ => {
+                                                let fname = format!("_{}", seg_infos.len());
+                                                seg_infos.push(SegInfo::Field(fname, fty, fw));
+                                            }
+                                        }
                                     }
                                     crate::hir_repr::OwnedBitSegment::Computed(expr) => {
                                         let value = eval_type_expr(exec, pt, &file, *expr, &scope)?;
@@ -788,18 +814,99 @@ pub fn elaborate_nominal_header(
                                     }
                                 }
                             }
-                            pattern_variant_meta.push((v.name.clone(), v.span));
-                            pattern_variant_specs.push(fcu::PatternEnumVariantSpec {
-                                bit_width: total_bits,
-                                fixed_mask,
-                                fixed_value,
-                                ranges: Vec::new(),
-                                fields: pe_fields,
+                            let full_mask = if total_bits >= 128 {
+                                u128::MAX
+                            } else if total_bits == 0 {
+                                0
+                            } else {
+                                (1u128 << total_bits) - 1
+                            };
+                            let is_singleton =
+                                !has_dst && total_bits <= 128 && fixed_mask == full_mask;
+                            let payload_ty = base_ty_opt.unwrap_or_else(|| {
+                                pt.fcu.pool.intern_term(
+                                    pt.tid,
+                                    &TermKey::Primitive(Primitive::BitVec(total_bits)),
+                                )
                             });
-                            if fs.is_empty() {
+                            pattern_variant_meta.push((v.name.clone(), v.span));
+                            if let Some(bname) = outer_bitvec_bind {
+                                if has_dst {
+                                    return Err(pattern_error(
+                                        v.span,
+                                        format!(
+                                            "variable-width (`^attrs.layout.dst`) enum variant `{}` cannot bind the whole bitvec with `as`",
+                                            v.name
+                                        ),
+                                    ));
+                                }
+                                if !fs.is_empty() {
+                                    return Err(pattern_error(
+                                        v.span,
+                                        format!(
+                                            "enum variant `{}` cannot combine an outer `as {bname}` binding with inner bit-segment bindings",
+                                            v.name
+                                        ),
+                                    ));
+                                }
+                                let fsym = pt.fcu.pool.intern_sym(pt.tid, &bname);
+                                fs.push(SynthFieldSpec {
+                                    name: fsym,
+                                    ty: payload_ty,
+                                });
+                                pe_fields.push(fcu::PatternEnumFieldSpec {
+                                    name: fsym,
+                                    bit_start: 0,
+                                    bit_width: total_bits,
+                                    ty: payload_ty,
+                                });
+                                pattern_variant_specs.push(fcu::PatternEnumVariantSpec {
+                                    bit_width: total_bits,
+                                    fixed_mask,
+                                    fixed_value,
+                                    ranges: Vec::new(),
+                                    fields: pe_fields,
+                                });
+                                (VariantShape::Struct, fs)
+                            } else if !fs.is_empty() {
+                                pattern_variant_specs.push(fcu::PatternEnumVariantSpec {
+                                    bit_width: total_bits,
+                                    fixed_mask,
+                                    fixed_value,
+                                    ranges: Vec::new(),
+                                    fields: pe_fields,
+                                });
+                                (VariantShape::Struct, fs)
+                            } else if is_singleton || has_dst {
+                                pattern_variant_specs.push(fcu::PatternEnumVariantSpec {
+                                    bit_width: total_bits,
+                                    fixed_mask,
+                                    fixed_value,
+                                    ranges: Vec::new(),
+                                    fields: Vec::new(),
+                                });
                                 (VariantShape::Unit, Vec::new())
                             } else {
-                                (VariantShape::Struct, fs)
+                                // Multi-element bitvec pattern with no emitted bindings -> 1-element tuple of base_type.
+                                let fsym = pt.fcu.pool.intern_sym(pt.tid, "0");
+                                fs.push(SynthFieldSpec {
+                                    name: fsym,
+                                    ty: payload_ty,
+                                });
+                                pe_fields.push(fcu::PatternEnumFieldSpec {
+                                    name: fsym,
+                                    bit_start: 0,
+                                    bit_width: total_bits,
+                                    ty: payload_ty,
+                                });
+                                pattern_variant_specs.push(fcu::PatternEnumVariantSpec {
+                                    bit_width: total_bits,
+                                    fixed_mask,
+                                    fixed_value,
+                                    ranges: Vec::new(),
+                                    fields: pe_fields,
+                                });
+                                (VariantShape::Tuple, fs)
                             }
                         } else if !base_is_symbol {
                             let Some(dom) = base_int_domain else {
@@ -1265,10 +1372,7 @@ pub fn elaborate_nominal_header(
     }
     if !field_aligns.is_empty() {
         let fa_slice = pt.fcu.pool.alloc_extra(pt.tid, &field_aligns);
-        pt.fcu
-            .decls
-            .nominal_field_aligns
-            .publish(decl.0, fa_slice);
+        pt.fcu.decls.nominal_field_aligns.publish(decl.0, fa_slice);
     }
 
     // Record `NominalHeader` fingerprint in `DepGraph` for Early Cutoff.
@@ -2754,7 +2858,8 @@ fn validate_member_volatile_attrs(
                         attr.span,
                         Severity::Error,
                         Some(2107),
-                        "bare `__flurry_align` key is forbidden; use `^attrs.layout.align(...)`".to_string(),
+                        "bare `__flurry_align` key is forbidden; use `^attrs.layout.align(...)`"
+                            .to_string(),
                     );
                     return Err(ElabError::Failed(diag));
                 }
