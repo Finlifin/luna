@@ -224,11 +224,47 @@ fn unsigned_narrow_mask(term: TermId) -> ?u64 {
 }
 
 fn width_hint_for_term(world: *PoolLayoutWorld<>, term: TermId) -> u32 {
+    return 0u32 while is_void_or_unit_term(term);
     let sz = layout_type_size_bytes(world, term);
     when {
+        sz == 0u32 => 0u32,
         sz == 1u32 => 1u32,
+        sz == 2u32 => 2u32,
         sz == 4u32 => 4u32,
+        sz == 8u32 => 8u32,
+        sz > 8u32 => sz,
         else => 8u32,
+    }
+}
+
+fn simd_geometry_for_term(world: *PoolLayoutWorld<>, term: TermId) -> Tuple<u32, u32> {
+    let sz = layout_type_size_bytes(world, term);
+    if sz >= 32u32 { (8u32, 32u32) } else { (8u32, 16u32) }
+}
+
+pure fn syscall_stub_name_for_arity(arity: u32) -> ?str {
+    arity match {
+        0u32 => "flurry_syscall0",
+        1u32 => "flurry_syscall1",
+        2u32 => "flurry_syscall2",
+        3u32 => "flurry_syscall3",
+        4u32 => "flurry_syscall4",
+        5u32 => "flurry_syscall5",
+        6u32 => "flurry_syscall6",
+        _ => null,
+    }
+}
+
+pure fn syscall_stub_name_for_decl_name(name: str) -> ?str {
+    when {
+        name == "syscall0" or name == "flurry_syscall0" => "flurry_syscall0",
+        name == "syscall1" or name == "flurry_syscall1" => "flurry_syscall1",
+        name == "syscall2" or name == "flurry_syscall2" => "flurry_syscall2",
+        name == "syscall3" or name == "flurry_syscall3" => "flurry_syscall3",
+        name == "syscall4" or name == "flurry_syscall4" => "flurry_syscall4",
+        name == "syscall5" or name == "flurry_syscall5" => "flurry_syscall5",
+        name == "syscall6" or name == "flurry_syscall6" => "flurry_syscall6",
+        else => null,
     }
 }
 
@@ -591,10 +627,11 @@ impl FlowLowerer {
         span: ItemRelSpan,
         origin: ?IirInstId,
     ) {
+        let width_hint = width_hint_for_term(self.layouts.*, val_ty.term());
+        return while width_hint == 0u32 and not is_volatile;
         let chain = self.state_plan.fallback_mem_chain();
         let st = [chain];
         let vin = [ptr_val, val];
-        let width_hint = width_hint_for_term(self.layouts.*, val_ty.term());
         let aux = [disp'bitvec.as(u32), width_hint];
         var flags = FlowNodeFlags.STATEFUL_PACKET;
         if is_volatile {
@@ -615,6 +652,154 @@ impl FlowLowerer {
                     span,
                     origin,
                 );
+    }
+
+    fn try_const_u32_of(*self, inst: IirInstId) -> ?u32 {
+        let u = self.unit.*;
+        let view = IirInstView<.unit = u> { id: inst }
+        view match {
+            .lit_u64(v) if v <= u32.MAX.as(u64) => v.as(u32),
+            .lit_i64(v) if v >= 0i64 and v.as(u64) <= u32.MAX.as(u64) => v.as(u32),
+            _ => null,
+        }
+    }
+
+    fn emit_int_unary_bitop(
+        *self,
+        rid: FlowRegionId,
+        sub_op: u32,
+        ty: TypeId,
+        x: FlowValId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let vin = [x];
+        let vout = [ty];
+        let aux = [sub_op, 0u32];
+        let (_, fv) =
+            self
+                .emit_packet(
+                    rid,
+                    .int_binary,
+                    FlowNodeFlags.PURE_PACKET,
+                    ty,
+                    vin.as_slice(),
+                    Slice<StateChainId>.empty(),
+                    vout.as_slice(),
+                    Slice<StateChainId>.empty(),
+                    aux.as_slice(),
+                    span,
+                    origin,
+                );
+        fv
+    }
+
+    fn emit_simd_op(
+        *self,
+        rid: FlowRegionId,
+        sub_op: u32,
+        lane_bits: u32,
+        lanes: u32,
+        imm: u32,
+        ty: TypeId,
+        vin: Slice<FlowValId>,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let vout = [ty];
+        let aux = [sub_op, lane_bits, lanes, imm];
+        let (_, fv) =
+            self
+                .emit_packet(
+                    rid,
+                    .simd_op,
+                    FlowNodeFlags.PURE_PACKET,
+                    ty,
+                    vin,
+                    Slice<StateChainId>.empty(),
+                    vout.as_slice(),
+                    Slice<StateChainId>.empty(),
+                    aux.as_slice(),
+                    span,
+                    origin,
+                );
+        fv
+    }
+
+    fn emit_simd_mem(
+        *self,
+        rid: FlowRegionId,
+        mode: u32,
+        width_bytes: u32,
+        disp: i32,
+        ty: TypeId,
+        vin: Slice<FlowValId>,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let chain = self.state_plan.fallback_mem_chain();
+        let st = [chain];
+        let single_ty = [ty];
+        let is_store = mode == 2u32 or mode == 3u32;
+        let vout = if is_store or is_void_or_unit_term(ty.term()) {
+            Slice<TypeId>.empty()
+        } else {
+            single_ty.as_slice()
+        }
+        let aux = [mode, width_bytes, disp'bitvec.as(u32)];
+        let (_, fv) =
+            self
+                .emit_packet(
+                    rid,
+                    .simd_mem,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    if is_store { self.ty_unit.* } else { ty },
+                    vin,
+                    st.as_slice(),
+                    vout,
+                    st.as_slice(),
+                    aux.as_slice(),
+                    span,
+                    origin,
+                );
+        if is_store { self.emit_const_unit(rid, span) } else { fv }
+    }
+
+    fn emit_multiword_aggregate(
+        *self,
+        rid: FlowRegionId,
+        agg_size: u32,
+        agg_term: TermId,
+        field_vals: Slice<FlowValId>,
+        field_tys: Slice<TypeId>,
+        tag_opt: ?u32,
+        is_array: bool,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let slot = self.alloc_root_stack_slot(agg_size, span);
+        if tag_opt is tag_val? do {
+            let tag_v = self.emit_const_int(rid, self.ty_u64.*, tag_val.as(u64), span);
+            self.emit_mem_store(rid, slot, tag_v, self.ty_u64.*, 0i32, false, span, origin);
+        }
+        let elem_stride = if is_array {
+            layout_elem_stride_bytes(self.layouts.*, self.fc.*, self.info.*, agg_term).as(i32)
+        } else {
+            0i32
+        }
+        let base_payload_off: i32 = if tag_opt.is_some() { 8i32 } else { 0i32 }
+        for k in 0usize..field_vals.len() {
+            let fty = if k < field_tys.len() { field_tys[k].* } else { self.ty_u64.* }
+            let foff = if is_array {
+                k.as(i32) * elem_stride
+            } else if tag_opt.is_some() {
+                base_payload_off + (k * 8usize).as(i32)
+            } else {
+                layout_field_byte_offset(self.layouts.*, self.fc.*, agg_term, k.as(u32))
+            }
+            self.emit_mem_store(rid, slot, field_vals[k].*, fty, foff, false, span, origin);
+        }
+        slot
     }
 
     fn emit_int_binop(
@@ -980,6 +1165,24 @@ impl FlowLowerer {
             null
         }
 
+        -- 1. `X86.syscall0..6`: route directly to demand-pulled `flurry_syscall0..6` atomic CGUs (`#212` §2).
+        let target_decl_name = if self.fc.*.decls.metadata(call.target) is dmeta? do {
+            self.fc.*.strings.get(dmeta.name).unwrap_or("")
+        } else {
+            ""
+        }
+        if target_decl_name == "X86" and call.bindings.len >= 2u32 {
+            let var_idx = extra[bstart + 1usize].*;
+            if syscall_stub_name_for_arity(var_idx) is stub_name? do {
+                let sym = intern_driver_sym(self.fc.*, stub_name)!;
+                return self.emit_apply_direct(rid, sym, ty, args.as_slice(), span, inst);
+            }
+        }
+        if syscall_stub_name_for_decl_name(target_decl_name) is stub_name? do {
+            let sym = intern_driver_sym(self.fc.*, stub_name)!;
+            return self.emit_apply_direct(rid, sym, ty, args.as_slice(), span, inst);
+        }
+
         if op_opt is op? do {
             op match {
                 .wrapping_add if args.len() >= 2usize => {
@@ -1099,16 +1302,54 @@ impl FlowLowerer {
                             inst,
                         );
                 },
-                .count_ones or .leading_zeros or .trailing_zeros or .swap_bytes if args.len() >= 1usize => {
-                    let sub_u = op match {
-                        .count_ones => 2u32,
-                        .leading_zeros => 3u32,
-                        .trailing_zeros => 4u32,
-                        _ => 5u32,
-                    }
+                .count_ones if args.len() >= 1usize => {
+                    return self.emit_int_unary_bitop(rid, 19u32, ty, args.get(0usize).unwrap(), span, inst);
+                },
+                .trailing_zeros or .x86_bmi1_tzcnt64 if args.len() >= 1usize => {
+                    return self.emit_int_unary_bitop(rid, 20u32, ty, args.get(0usize).unwrap(), span, inst);
+                },
+                .leading_zeros if args.len() >= 1usize => {
+                    return self.emit_int_unary_bitop(rid, 21u32, ty, args.get(0usize).unwrap(), span, inst);
+                },
+                .x86_bmi1_blsr64 if args.len() >= 1usize => {
+                    return self.emit_int_unary_bitop(rid, 17u32, ty, args.get(0usize).unwrap(), span, inst);
+                },
+                .x86_bmi1_blsi64 if args.len() >= 1usize => {
+                    return self.emit_int_unary_bitop(rid, 18u32, ty, args.get(0usize).unwrap(), span, inst);
+                },
+                .x86_bmi2_pext64 if args.len() >= 2usize => {
+                    return self
+                        .emit_int_binop(
+                            rid,
+                            22u32,
+                            .wrapping,
+                            ty,
+                            args.get(0usize).unwrap(),
+                            args.get(1usize).unwrap(),
+                            span,
+                            inst,
+                        );
+                },
+                .x86_bmi2_pdep64 if args.len() >= 2usize => {
+                    return self
+                        .emit_int_binop(
+                            rid,
+                            26u32,
+                            .wrapping,
+                            ty,
+                            args.get(0usize).unwrap(),
+                            args.get(1usize).unwrap(),
+                            span,
+                            inst,
+                        );
+                },
+                .x86_pclmul_clmul_prefix_xor if args.len() >= 1usize => {
+                    return self.emit_int_unary_bitop(rid, 24u32, ty, args.get(0usize).unwrap(), span, inst);
+                },
+                .swap_bytes if args.len() >= 1usize => {
                     let vin = [args.get(0usize).unwrap()];
                     let vout = [ty];
-                    let aux = [sub_u];
+                    let aux = [5u32];
                     let (_, fv) =
                         self
                             .emit_packet(
@@ -1125,6 +1366,305 @@ impl FlowLowerer {
                                 inst,
                             );
                     return fv;
+                },
+                -- Portable + SSE2/SSSE3/AVX2 SIMD memory ops (`FlowOpKind.simd_mem = 42`, `#212` §2).
+                .x86_sse2_loadu_128 if args.len() >= 1usize => {
+                    let vin = [args.get(0usize).unwrap()];
+                    return self.emit_simd_mem(rid, 0u32, 16u32, 0i32, ty, vin.as_slice(), span, inst);
+                },
+                .x86_sse2_loada_128 if args.len() >= 1usize => {
+                    let vin = [args.get(0usize).unwrap()];
+                    return self.emit_simd_mem(rid, 1u32, 16u32, 0i32, ty, vin.as_slice(), span, inst);
+                },
+                .x86_sse2_storeu_128 if args.len() >= 2usize => {
+                    let vin = [args.get(0usize).unwrap(), args.get(1usize).unwrap()];
+                    return self.emit_simd_mem(rid, 2u32, 16u32, 0i32, ty, vin.as_slice(), span, inst);
+                },
+                .x86_sse2_storea_128 if args.len() >= 2usize => {
+                    let vin = [args.get(0usize).unwrap(), args.get(1usize).unwrap()];
+                    return self.emit_simd_mem(rid, 3u32, 16u32, 0i32, ty, vin.as_slice(), span, inst);
+                },
+                .x86_avx2_loadu_256 or .simd_load_unaligned if args.len() >= 1usize => {
+                    let w = if op == .x86_avx2_loadu_256 {
+                        32u32
+                    } else {
+                        let (_, lanes) = simd_geometry_for_term(self.layouts.*, ty.term());
+                        lanes
+                    }
+                    let vin = [args.get(0usize).unwrap()];
+                    return self.emit_simd_mem(rid, 0u32, w, 0i32, ty, vin.as_slice(), span, inst);
+                },
+                .x86_avx2_loada_256 or .simd_load_aligned if args.len() >= 1usize => {
+                    let w = if op == .x86_avx2_loada_256 {
+                        32u32
+                    } else {
+                        let (_, lanes) = simd_geometry_for_term(self.layouts.*, ty.term());
+                        lanes
+                    }
+                    let vin = [args.get(0usize).unwrap()];
+                    return self.emit_simd_mem(rid, 1u32, w, 0i32, ty, vin.as_slice(), span, inst);
+                },
+                .x86_avx2_storeu_256 or .simd_store_unaligned if args.len() >= 2usize => {
+                    let vty_term =
+                        self
+                            .unit
+                            .*
+                            .input(call.arguments, 1usize)
+                            .and_then(|cid| self.unit.*.ty_of(cid))
+                            .map(|t| t.term())
+                            .unwrap_or(TermId.ty_u64);
+                    let w = if op == .x86_avx2_storeu_256 {
+                        32u32
+                    } else {
+                        let (_, lanes) = simd_geometry_for_term(self.layouts.*, vty_term);
+                        lanes
+                    }
+                    let vin = [args.get(0usize).unwrap(), args.get(1usize).unwrap()];
+                    return self.emit_simd_mem(rid, 2u32, w, 0i32, ty, vin.as_slice(), span, inst);
+                },
+                .x86_avx2_storea_256 or .simd_store_aligned if args.len() >= 2usize => {
+                    let vty_term =
+                        self
+                            .unit
+                            .*
+                            .input(call.arguments, 1usize)
+                            .and_then(|cid| self.unit.*.ty_of(cid))
+                            .map(|t| t.term())
+                            .unwrap_or(TermId.ty_u64);
+                    let w = if op == .x86_avx2_storea_256 {
+                        32u32
+                    } else {
+                        let (_, lanes) = simd_geometry_for_term(self.layouts.*, vty_term);
+                        lanes
+                    }
+                    let vin = [args.get(0usize).unwrap(), args.get(1usize).unwrap()];
+                    return self.emit_simd_mem(rid, 3u32, w, 0i32, ty, vin.as_slice(), span, inst);
+                },
+                -- Portable + SSE2/SSSE3/AVX2 PURE SIMD ALU ops (`FlowOpKind.simd_op = 41`, `#212` §2).
+                .x86_sse2_splat_epi8
+                or .x86_sse2_splat_epi32
+                or .x86_sse2_splat_epi64
+                or .x86_avx2_splat_epi8
+                or .x86_avx2_splat_epi32
+                or .x86_avx2_splat_epi64
+                or .simd_splat
+                    if args.len() >= 1usize => {
+                    let (lb, ln) = op match {
+                        .x86_sse2_splat_epi8 => (8u32, 16u32),
+                        .x86_sse2_splat_epi32 => (32u32, 4u32),
+                        .x86_sse2_splat_epi64 => (64u32, 2u32),
+                        .x86_avx2_splat_epi8 => (8u32, 32u32),
+                        .x86_avx2_splat_epi32 => (32u32, 8u32),
+                        .x86_avx2_splat_epi64 => (64u32, 4u32),
+                        _ => simd_geometry_for_term(self.layouts.*, ty.term()),
+                    }
+                    let vin = [args.get(0usize).unwrap()];
+                    return self.emit_simd_op(rid, 0u32, lb, ln, 0u32, ty, vin.as_slice(), span, inst);
+                },
+                .x86_sse2_pcmpeqb or .x86_avx2_vpcmpeqb or .simd_eq if args.len() >= 2usize => {
+                    let (lb, ln) = if op == .x86_sse2_pcmpeqb {
+                        (8u32, 16u32)
+                    } else if op == .x86_avx2_vpcmpeqb {
+                        (8u32, 32u32)
+                    } else {
+                        simd_geometry_for_term(self.layouts.*, ty.term())
+                    }
+                    let vin = [args.get(0usize).unwrap(), args.get(1usize).unwrap()];
+                    return self.emit_simd_op(rid, 1u32, lb, ln, 0u32, ty, vin.as_slice(), span, inst);
+                },
+                .x86_sse2_pcmpgtb or .x86_avx2_vpcmpgtb or .simd_gt if args.len() >= 2usize => {
+                    let (lb, ln) = if op == .x86_sse2_pcmpgtb {
+                        (8u32, 16u32)
+                    } else if op == .x86_avx2_vpcmpgtb {
+                        (8u32, 32u32)
+                    } else {
+                        simd_geometry_for_term(self.layouts.*, ty.term())
+                    }
+                    let vin = [args.get(0usize).unwrap(), args.get(1usize).unwrap()];
+                    return self.emit_simd_op(rid, 2u32, lb, ln, 0u32, ty, vin.as_slice(), span, inst);
+                },
+                .x86_sse2_pcmpltu8 or .x86_avx2_vpcmpltu8 or .simd_lt if args.len() >= 2usize => {
+                    let (lb, ln) = if op == .x86_sse2_pcmpltu8 {
+                        (8u32, 16u32)
+                    } else if op == .x86_avx2_vpcmpltu8 {
+                        (8u32, 32u32)
+                    } else {
+                        simd_geometry_for_term(self.layouts.*, ty.term())
+                    }
+                    let vin = [args.get(0usize).unwrap(), args.get(1usize).unwrap()];
+                    return self.emit_simd_op(rid, 3u32, lb, ln, 0u32, ty, vin.as_slice(), span, inst);
+                },
+                .x86_sse2_pand or .x86_avx2_vpand or .simd_and if args.len() >= 2usize => {
+                    let (lb, ln) = if op == .x86_sse2_pand { (8u32, 16u32) } else { (8u32, 32u32) }
+                    let vin = [args.get(0usize).unwrap(), args.get(1usize).unwrap()];
+                    return self.emit_simd_op(rid, 4u32, lb, ln, 0u32, ty, vin.as_slice(), span, inst);
+                },
+                .x86_sse2_por or .x86_avx2_vpor or .simd_or if args.len() >= 2usize => {
+                    let (lb, ln) = if op == .x86_sse2_por { (8u32, 16u32) } else { (8u32, 32u32) }
+                    let vin = [args.get(0usize).unwrap(), args.get(1usize).unwrap()];
+                    return self.emit_simd_op(rid, 5u32, lb, ln, 0u32, ty, vin.as_slice(), span, inst);
+                },
+                .x86_sse2_pxor or .x86_avx2_vpxor or .simd_xor if args.len() >= 2usize => {
+                    let (lb, ln) = if op == .x86_sse2_pxor { (8u32, 16u32) } else { (8u32, 32u32) }
+                    let vin = [args.get(0usize).unwrap(), args.get(1usize).unwrap()];
+                    return self.emit_simd_op(rid, 6u32, lb, ln, 0u32, ty, vin.as_slice(), span, inst);
+                },
+                .x86_sse2_pandn or .x86_avx2_vpandn or .simd_andnot if args.len() >= 2usize => {
+                    let (lb, ln) = if op == .x86_sse2_pandn { (8u32, 16u32) } else { (8u32, 32u32) }
+                    let vin = [args.get(0usize).unwrap(), args.get(1usize).unwrap()];
+                    return self.emit_simd_op(rid, 7u32, lb, ln, 0u32, ty, vin.as_slice(), span, inst);
+                },
+                .x86_sse2_paddb or .x86_sse2_paddd or .x86_avx2_vpaddb or .x86_avx2_vpaddd or .simd_add
+                    if args.len() >= 2usize => {
+                    let (lb, ln) = op match {
+                        .x86_sse2_paddb => (8u32, 16u32),
+                        .x86_sse2_paddd => (32u32, 4u32),
+                        .x86_avx2_vpaddb => (8u32, 32u32),
+                        .x86_avx2_vpaddd => (32u32, 8u32),
+                        _ => simd_geometry_for_term(self.layouts.*, ty.term()),
+                    }
+                    let vin = [args.get(0usize).unwrap(), args.get(1usize).unwrap()];
+                    return self.emit_simd_op(rid, 8u32, lb, ln, 0u32, ty, vin.as_slice(), span, inst);
+                },
+                .x86_sse2_psubb or .x86_sse2_psubd or .x86_avx2_vpsubb or .x86_avx2_vpsubd or .simd_sub
+                    if args.len() >= 2usize => {
+                    let (lb, ln) = op match {
+                        .x86_sse2_psubb => (8u32, 16u32),
+                        .x86_sse2_psubd => (32u32, 4u32),
+                        .x86_avx2_vpsubb => (8u32, 32u32),
+                        .x86_avx2_vpsubd => (32u32, 8u32),
+                        _ => simd_geometry_for_term(self.layouts.*, ty.term()),
+                    }
+                    let vin = [args.get(0usize).unwrap(), args.get(1usize).unwrap()];
+                    return self.emit_simd_op(rid, 9u32, lb, ln, 0u32, ty, vin.as_slice(), span, inst);
+                },
+                .x86_sse2_pminub or .x86_avx2_vpminub or .simd_min if args.len() >= 2usize => {
+                    let (lb, ln) = if op == .x86_sse2_pminub { (8u32, 16u32) } else { (8u32, 32u32) }
+                    let vin = [args.get(0usize).unwrap(), args.get(1usize).unwrap()];
+                    return self.emit_simd_op(rid, 10u32, lb, ln, 0u32, ty, vin.as_slice(), span, inst);
+                },
+                .x86_sse2_pmaxub or .x86_avx2_vpmaxub or .simd_max if args.len() >= 2usize => {
+                    let (lb, ln) = if op == .x86_sse2_pmaxub { (8u32, 16u32) } else { (8u32, 32u32) }
+                    let vin = [args.get(0usize).unwrap(), args.get(1usize).unwrap()];
+                    return self.emit_simd_op(rid, 11u32, lb, ln, 0u32, ty, vin.as_slice(), span, inst);
+                },
+                .x86_ssse3_pshufb or .x86_avx2_vpshufb or .simd_swizzle_dyn if args.len() >= 2usize => {
+                    let (lb, ln) = if op == .x86_ssse3_pshufb { (8u32, 16u32) } else { (8u32, 32u32) }
+                    let vin = [args.get(0usize).unwrap(), args.get(1usize).unwrap()];
+                    return self.emit_simd_op(rid, 12u32, lb, ln, 0u32, ty, vin.as_slice(), span, inst);
+                },
+                .x86_sse2_pmovmskb or .x86_avx2_vpmovmskb or .simd_msb_mask if args.len() >= 1usize => {
+                    let (lb, ln) = if op == .x86_sse2_pmovmskb { (8u32, 16u32) } else { (8u32, 32u32) }
+                    let vin = [args.get(0usize).unwrap()];
+                    return self.emit_simd_op(rid, 13u32, lb, ln, 0u32, ty, vin.as_slice(), span, inst);
+                },
+                .x86_sse2_psrl_nibble or .x86_avx2_vpsrl_nibble if args.len() >= 1usize => {
+                    let (lb, ln) = if op == .x86_sse2_psrl_nibble { (8u32, 16u32) } else { (8u32, 32u32) }
+                    let vin = [args.get(0usize).unwrap()];
+                    return self.emit_simd_op(rid, 14u32, lb, ln, 4u32, ty, vin.as_slice(), span, inst);
+                },
+                .simd_select if args.len() >= 3usize => {
+                    let (lb, ln) = simd_geometry_for_term(self.layouts.*, ty.term());
+                    let vin =
+                        [args.get(0usize).unwrap(), args.get(1usize).unwrap(), args.get(2usize).unwrap()];
+                    return self.emit_simd_op(rid, 15u32, lb, ln, 0u32, ty, vin.as_slice(), span, inst);
+                },
+                .simd_extract if args.len() >= 2usize => {
+                    let lane_imm =
+                        self
+                            .unit
+                            .*
+                            .input(call.arguments, 1usize)
+                            .and_then(|cid| self.try_const_u32_of(cid))
+                            .unwrap_or(0u32);
+                    let vin = [args.get(0usize).unwrap(), args.get(1usize).unwrap()];
+                    return self
+                        .emit_simd_op(rid, 16u32, 8u32, 32u32, lane_imm, ty, vin.as_slice(), span, inst);
+                },
+                -- Direct 16B `{ptr, len}` string intrinsics (`#212` §3).
+                .str_byte_length if args.len() >= 1usize => {
+                    return self.emit_mem_load(rid, args.get(0usize).unwrap(), 8i32, ty, false, span, inst);
+                },
+                .str_byte if args.len() >= 2usize => {
+                    let data_ptr =
+                        self
+                            .emit_mem_load(
+                                rid,
+                                args.get(0usize).unwrap(),
+                                0i32,
+                                self.ty_u64.*,
+                                false,
+                                span,
+                                inst,
+                            );
+                    let vin = [data_ptr, args.get(1usize).unwrap()];
+                    let vout = [self.ty_u64.*];
+                    let aux = [1u32, 0u32];
+                    let (_, elem_ptr) =
+                        self
+                            .emit_packet(
+                                rid,
+                                .ptr_elem,
+                                FlowNodeFlags.PURE_PACKET,
+                                self.ty_u64.*,
+                                vin.as_slice(),
+                                Slice<StateChainId>.empty(),
+                                vout.as_slice(),
+                                Slice<StateChainId>.empty(),
+                                aux.as_slice(),
+                                span,
+                                inst,
+                            );
+                    return self.emit_mem_load(rid, elem_ptr, 0i32, ty, false, span, inst);
+                },
+                .str_slice if args.len() >= 3usize => {
+                    let data_ptr =
+                        self
+                            .emit_mem_load(
+                                rid,
+                                args.get(0usize).unwrap(),
+                                0i32,
+                                self.ty_u64.*,
+                                false,
+                                span,
+                                inst,
+                            );
+                    let start_v = args.get(1usize).unwrap();
+                    let end_v = args.get(2usize).unwrap();
+                    let p_vin = [data_ptr, start_v];
+                    let p_vout = [self.ty_u64.*];
+                    let p_aux = [1u32, 0u32];
+                    let (_, sliced_ptr) =
+                        self
+                            .emit_packet(
+                                rid,
+                                .ptr_elem,
+                                FlowNodeFlags.PURE_PACKET,
+                                self.ty_u64.*,
+                                p_vin.as_slice(),
+                                Slice<StateChainId>.empty(),
+                                p_vout.as_slice(),
+                                Slice<StateChainId>.empty(),
+                                p_aux.as_slice(),
+                                span,
+                                inst,
+                            );
+                    let sliced_len =
+                        self
+                            .emit_int_binop(
+                                rid,
+                                1u32,
+                                .wrapping,
+                                self.ty_u64.*,
+                                end_v,
+                                start_v,
+                                span,
+                                inst,
+                            );
+                    let slot = self.alloc_root_stack_slot(16u32, span);
+                    self.emit_mem_store(rid, slot, sliced_ptr, self.ty_u64.*, 0i32, false, span, inst);
+                    self.emit_mem_store(rid, slot, sliced_len, self.ty_u64.*, 8i32, false, span, inst);
+                    return slot;
                 },
                 .copy_memory => {
                     let sym = intern_driver_sym(self.fc.*, "flurry_memcpy")!;
@@ -1205,13 +1745,12 @@ impl FlowLowerer {
             }
         }
 
-        -- Preserve hardware/SIMD/bitcount intrinsics as canonical `intrinsic_call`.
-        var aux = Vec<u32>.new();
-        aux.push(if op_opt is op? do { op.code() } else { 0u32 });
-        aux.push(call.target.raw_u32());
-        if call.bindings.len >= 2u32 {
-            aux.push(extra[bstart + 1usize].*);
-        }
+        -- Fallback `intrinsic_call`: ALWAYS `aux[0] = import_sym_idx: u32` (`MachSymId`),
+        -- `aux[1] = optional IntrinsicOperation.code()` (`#212` §2).
+        let imp_sym = lookup_unit_symbol(self.fc.*, self.all_units.*, call.target);
+        let imp_idx = find_or_push_import(self.import_syms, imp_sym);
+        let op_code = if op_opt is op? do { op.code() } else { 0u32 }
+        let aux = [imp_idx, op_code];
         let st = [self.state_plan.io_chain.*];
         let single_ty = [ty];
         let vout = if is_void_or_unit_term(ty.term()) {
@@ -1368,9 +1907,12 @@ impl FlowLowerer {
                         )!;
             },
             .switch_tag { implementation: _, domain: _, targets, fallback } => {
+                -- Canonical `#212` §1 `gamma_switch` header:
+                -- `[num_cases, default_rid_or_0, tag_0, arm_rid_0, tag_1, arm_rid_1, ...]`.
                 let n_cases = targets.len_usize() / 2usize;
                 var arm_rids = Vec<FlowRegionId>.new();
-                var aux = Vec<u32>.new();
+                var case_tags = Vec<u32>.new();
+                var case_rids = Vec<u32>.new();
                 for k in 0usize..n_cases {
                     let edge? = self.unit.*.tag_target(targets, k) else {
                         return error DriverErr.CompilationFailed;
@@ -1378,13 +1920,22 @@ impl FlowLowerer {
                     let arm_rid = self.alloc_child_region(rid, .gamma);
                     self.lower_decision(arm_rid, sw, edge.target, subject_val, merge_slot, span, origin)!;
                     arm_rids.push(arm_rid);
-                    aux.push(arm_rid.raw_u32());
+                    case_tags.push(edge.tag);
+                    case_rids.push(arm_rid.raw_u32());
                 }
+                var default_rid_raw = 0u32;
                 if fallback is fb? do {
                     let fb_rid = self.alloc_child_region(rid, .gamma);
                     self.lower_decision(fb_rid, sw, fb, subject_val, merge_slot, span, origin)!;
                     arm_rids.push(fb_rid);
-                    aux.push(fb_rid.raw_u32());
+                    default_rid_raw = fb_rid.raw_u32();
+                }
+                var aux = Vec<u32>.with_capacity(2usize + n_cases * 2usize);
+                aux.push(n_cases.as(u32));
+                aux.push(default_rid_raw);
+                for k in 0usize..n_cases {
+                    aux.push(case_tags.get(k).unwrap());
+                    aux.push(case_rids.get(k).unwrap());
                 }
                 let vin = [subject_val];
                 let _ =
@@ -1717,9 +2268,28 @@ impl FlowLowerer {
             or .lit_f32(b)
             or .lit_f64(b) => self.emit_inline(rid, .const_float, ty, b, span, inst),
             .lit_str(sym) => {
+                -- `#212` §3 `const_str`: packet `aux = [ro_sym_imp_idx, byte_len_u32]`.
                 let ro_sym = self.rodata.*.lookup_str_sym(sym).unwrap_or(sym);
                 let imp_idx = find_or_push_import(self.import_syms, ro_sym);
-                self.emit_inline(rid, .const_str, ty, imp_idx.as(u64), span, inst)
+                let byte_len = self.fc.*.strings.get(sym).unwrap_or("").byte_length().as(u32);
+                let vout = [ty];
+                let aux = [imp_idx, byte_len];
+                let (_, fv) =
+                    self
+                        .emit_packet(
+                            rid,
+                            .const_str,
+                            FlowNodeFlags.PURE_PACKET,
+                            ty,
+                            Slice<FlowValId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            vout.as_slice(),
+                            Slice<StateChainId>.empty(),
+                            aux.as_slice(),
+                            span,
+                            inst,
+                        );
+                fv
             },
             .lit_sym(sym) => self.emit_inline(rid, .const_sym, ty, sym.raw_u32().as(u64), span, inst),
             .lit_term(term) => self.emit_inline(rid, .const_term, ty, term.raw_u32().as(u64), span, inst),
@@ -2609,10 +3179,31 @@ impl FlowLowerer {
             },
 
             .bit_index(b) => {
+                -- `#212` §3: runtime `val_in = [word, idx]` or constant `val_in = [word], aux = [const_idx]`.
                 let lhs = self.lower_inst(rid, b.left)!;
+                let vout = [ty];
+                if self.try_const_u32_of(b.right) is cidx? do {
+                    let vin = [lhs];
+                    let aux = [cidx];
+                    let (_, fv) =
+                        self
+                            .emit_packet(
+                                rid,
+                                .bit_index,
+                                FlowNodeFlags.PURE_PACKET,
+                                ty,
+                                vin.as_slice(),
+                                Slice<StateChainId>.empty(),
+                                vout.as_slice(),
+                                Slice<StateChainId>.empty(),
+                                aux.as_slice(),
+                                span,
+                                inst,
+                            );
+                    return fv;
+                }
                 let rhs = self.lower_inst(rid, b.right)!;
                 let vin = [lhs, rhs];
-                let vout = [ty];
                 let (_, fv) =
                     self
                         .emit_packet(
@@ -2632,11 +3223,34 @@ impl FlowLowerer {
             },
 
             .bit_window(bw) => {
+                -- `#212` §3: const `[src] + aux=[lo, hi]` or runtime `[src, lo, hi]`.
                 let src = self.lower_inst(rid, bw.source)!;
+                let vout = [ty];
+                if self.try_const_u32_of(bw.start) is clo? do {
+                    if self.try_const_u32_of(bw.end) is chi? do {
+                        let vin = [src];
+                        let aux = [clo, chi];
+                        let (_, fv) =
+                            self
+                                .emit_packet(
+                                    rid,
+                                    .bit_window,
+                                    FlowNodeFlags.PURE_PACKET,
+                                    ty,
+                                    vin.as_slice(),
+                                    Slice<StateChainId>.empty(),
+                                    vout.as_slice(),
+                                    Slice<StateChainId>.empty(),
+                                    aux.as_slice(),
+                                    span,
+                                    inst,
+                                );
+                        return fv;
+                    }
+                }
                 let lo = self.lower_inst(rid, bw.start)!;
                 let hi = self.lower_inst(rid, bw.end)!;
                 let vin = [src, lo, hi];
-                let vout = [ty];
                 let (_, fv) =
                     self
                         .emit_packet(
@@ -2845,23 +3459,35 @@ impl FlowLowerer {
             },
 
             .field(proj) or .anon_field(proj) => {
+                -- `#212` §3 `field_get`: `aux = [field_idx, byte_off_u32, field_width_bytes, is_addr_flag]`.
                 let base_v = self.lower_inst(rid, proj.base)!;
                 let base_term = u.ty_of(proj.base).map(|t| t.term()).unwrap_or(TermId.ty_u64);
                 let byte_off = layout_field_byte_offset(self.layouts.*, self.fc.*, base_term, proj.index);
+                let field_w = width_hint_for_term(self.layouts.*, ty.term());
+                let is_addr = layout_type_size_bytes(self.layouts.*, base_term) > 8u32;
+                let is_addr_flag = is_addr.select(1u32, 0u32);
                 let vin = [base_v];
                 let vout = [ty];
-                let aux = [proj.index, byte_off'bitvec.as(u32)];
+                let aux = [proj.index, byte_off'bitvec.as(u32), field_w, is_addr_flag];
+                let reads_mem = is_addr and field_w > 0u32 and field_w <= 8u32;
+                let st = [self.state_plan.fallback_mem_chain()];
+                let st_slice = if reads_mem { st.as_slice() } else { Slice<StateChainId>.empty() }
+                let flags = if reads_mem {
+                    FlowNodeFlags.STATEFUL_PACKET
+                } else {
+                    FlowNodeFlags.PURE_PACKET
+                }
                 let (_, fv) =
                     self
                         .emit_packet(
                             rid,
                             .field_get,
-                            FlowNodeFlags.PURE_PACKET,
+                            flags,
                             ty,
                             vin.as_slice(),
-                            Slice<StateChainId>.empty(),
+                            st_slice,
                             vout.as_slice(),
-                            Slice<StateChainId>.empty(),
+                            st_slice,
                             aux.as_slice(),
                             span,
                             inst,
@@ -2871,9 +3497,26 @@ impl FlowLowerer {
 
             .tuple_value(items) => {
                 var vin = Vec<FlowValId>.new();
+                var vtys = Vec<TypeId>.new();
                 for k in 0usize..items.len() {
                     let child = u.input(items, k).ok_or(DriverErr.CompilationFailed)!;
                     vin.push(self.lower_inst(rid, child)!);
+                    vtys.push(u.ty_of(child).unwrap_or(self.ty_u64.*));
+                }
+                let agg_sz = layout_type_size_bytes(self.layouts.*, ty.term());
+                if agg_sz > 8u32 {
+                    return self
+                        .emit_multiword_aggregate(
+                            rid,
+                            agg_sz,
+                            ty.term(),
+                            vin.as_slice(),
+                            vtys.as_slice(),
+                            null,
+                            false,
+                            span,
+                            inst,
+                        );
                 }
                 let vout = [ty];
                 let (_, fv) =
@@ -2896,9 +3539,26 @@ impl FlowLowerer {
 
             .array_value(items) => {
                 var vin = Vec<FlowValId>.new();
+                var vtys = Vec<TypeId>.new();
                 for k in 0usize..items.len() {
                     let child = u.input(items, k).ok_or(DriverErr.CompilationFailed)!;
                     vin.push(self.lower_inst(rid, child)!);
+                    vtys.push(u.ty_of(child).unwrap_or(self.ty_u64.*));
+                }
+                let agg_sz = layout_type_size_bytes(self.layouts.*, ty.term());
+                if agg_sz > 8u32 {
+                    return self
+                        .emit_multiword_aggregate(
+                            rid,
+                            agg_sz,
+                            ty.term(),
+                            vin.as_slice(),
+                            vtys.as_slice(),
+                            null,
+                            true,
+                            span,
+                            inst,
+                        );
                 }
                 let vout = [ty];
                 let (_, fv) =
@@ -2921,9 +3581,26 @@ impl FlowLowerer {
 
             .record_value(c) => {
                 var vin = Vec<FlowValId>.new();
+                var vtys = Vec<TypeId>.new();
                 for k in 0usize..c.fields.len() {
                     let child = u.input(c.fields, k).ok_or(DriverErr.CompilationFailed)!;
                     vin.push(self.lower_inst(rid, child)!);
+                    vtys.push(u.ty_of(child).unwrap_or(self.ty_u64.*));
+                }
+                let agg_sz = layout_type_size_bytes(self.layouts.*, ty.term());
+                if agg_sz > 8u32 {
+                    return self
+                        .emit_multiword_aggregate(
+                            rid,
+                            agg_sz,
+                            ty.term(),
+                            vin.as_slice(),
+                            vtys.as_slice(),
+                            null,
+                            false,
+                            span,
+                            inst,
+                        );
                 }
                 let vout = [ty];
                 let aux = [c.decl.raw_u32()];
@@ -2947,9 +3624,26 @@ impl FlowLowerer {
 
             .anon_record(ops) => {
                 var vin = Vec<FlowValId>.new();
+                var vtys = Vec<TypeId>.new();
                 for k in 0usize..ops.inputs.len() {
                     let child = u.input(ops.inputs, k).ok_or(DriverErr.CompilationFailed)!;
                     vin.push(self.lower_inst(rid, child)!);
+                    vtys.push(u.ty_of(child).unwrap_or(self.ty_u64.*));
+                }
+                let agg_sz = layout_type_size_bytes(self.layouts.*, ty.term());
+                if agg_sz > 8u32 {
+                    return self
+                        .emit_multiword_aggregate(
+                            rid,
+                            agg_sz,
+                            ty.term(),
+                            vin.as_slice(),
+                            vtys.as_slice(),
+                            null,
+                            false,
+                            span,
+                            inst,
+                        );
                 }
                 let vout = [ty];
                 let (_, fv) =
@@ -2972,14 +3666,31 @@ impl FlowLowerer {
 
             .variant_unit(c) or .variant_value(c) => {
                 var vin = Vec<FlowValId>.new();
+                var vtys = Vec<TypeId>.new();
                 for k in 0usize..c.fields.len() {
                     let child = u.input(c.fields, k).ok_or(DriverErr.CompilationFailed)!;
                     vin.push(self.lower_inst(rid, child)!);
+                    vtys.push(u.ty_of(child).unwrap_or(self.ty_u64.*));
                 }
                 let variant_idx = if c.shape.len >= 2u32 {
-                    u.extra_slice()[c.shape.start_usize() + 1usize].*
+                    self.unit.*.extra_slice()[c.shape.start_usize() + 1usize].*
                 } else {
                     0u32
+                }
+                let agg_sz = layout_type_size_bytes(self.layouts.*, ty.term());
+                if agg_sz > 8u32 {
+                    return self
+                        .emit_multiword_aggregate(
+                            rid,
+                            agg_sz,
+                            ty.term(),
+                            vin.as_slice(),
+                            vtys.as_slice(),
+                            variant_idx,
+                            false,
+                            span,
+                            inst,
+                        );
                 }
                 if vin.is_empty() {
                     return self.emit_const_int(rid, ty, variant_idx.as(u64), span);
@@ -3006,9 +3717,26 @@ impl FlowLowerer {
 
             .union_init(c) => {
                 var vin = Vec<FlowValId>.new();
+                var vtys = Vec<TypeId>.new();
                 for k in 0usize..c.fields.len() {
                     let child = u.input(c.fields, k).ok_or(DriverErr.CompilationFailed)!;
                     vin.push(self.lower_inst(rid, child)!);
+                    vtys.push(u.ty_of(child).unwrap_or(self.ty_u64.*));
+                }
+                let agg_sz = layout_type_size_bytes(self.layouts.*, ty.term());
+                if agg_sz > 8u32 {
+                    return self
+                        .emit_multiword_aggregate(
+                            rid,
+                            agg_sz,
+                            ty.term(),
+                            vin.as_slice(),
+                            vtys.as_slice(),
+                            null,
+                            false,
+                            span,
+                            inst,
+                        );
                 }
                 let vout = [ty];
                 let aux = [c.decl.raw_u32()];
@@ -3031,21 +3759,30 @@ impl FlowLowerer {
             },
 
             .enum_variant_index(src) => {
+                -- `#212` §3 `enum_tag_get`: `aux = [tag_byte_off_u32, tag_width_bytes, is_addr_flag]`.
                 let s = self.lower_inst(rid, src)!;
+                let src_term = u.ty_of(src).map(|t| t.term()).unwrap_or(TermId.ty_u64);
+                let is_addr = layout_type_size_bytes(self.layouts.*, src_term) > 8u32;
+                let tag_w = width_hint_for_term(self.layouts.*, ty.term());
+                let eff_tag_w = if tag_w == 0u32 or tag_w > 8u32 { 8u32 } else { tag_w }
                 let vin = [s];
                 let vout = [ty];
+                let aux = [0u32, eff_tag_w, is_addr.select(1u32, 0u32)];
+                let st = [self.state_plan.fallback_mem_chain()];
+                let st_slice = if is_addr { st.as_slice() } else { Slice<StateChainId>.empty() }
+                let flags = if is_addr { FlowNodeFlags.STATEFUL_PACKET } else { FlowNodeFlags.PURE_PACKET }
                 let (_, fv) =
                     self
                         .emit_packet(
                             rid,
                             .enum_tag_get,
-                            FlowNodeFlags.PURE_PACKET,
+                            flags,
                             ty,
                             vin.as_slice(),
-                            Slice<StateChainId>.empty(),
+                            st_slice,
                             vout.as_slice(),
-                            Slice<StateChainId>.empty(),
-                            Slice<u32>.empty(),
+                            st_slice,
+                            aux.as_slice(),
                             span,
                             inst,
                         );
@@ -3084,21 +3821,58 @@ impl FlowLowerer {
             },
 
             .error_wrap(ew) => {
+                -- `#212` §3 `err_wrap`: 16B `{[+0]=tag (0=Ok, >=1=Err), [+8]=payload}`, `aux = [tag_u32, payload_w]`.
                 let src = self.lower_inst(rid, ew.source)!;
+                let src_term = u.ty_of(ew.source).map(|t| t.term()).unwrap_or(TermId.ty_u64);
+                ew.kind match {
+                    .error_check => {
+                        let tag_v = self.emit_mem_load(rid, src, 0i32, self.ty_u64.*, false, span, inst);
+                        let zero_v = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+                        let vin = [tag_v, zero_v];
+                        let vout = [ty];
+                        let aux = [5u32]; -- ne
+                        let (_, fv) =
+                            self
+                                .emit_packet(
+                                    rid,
+                                    .scalar_cmp,
+                                    FlowNodeFlags.PURE_PACKET,
+                                    ty,
+                                    vin.as_slice(),
+                                    Slice<StateChainId>.empty(),
+                                    vout.as_slice(),
+                                    Slice<StateChainId>.empty(),
+                                    aux.as_slice(),
+                                    span,
+                                    inst,
+                                );
+                        return fv;
+                    },
+                    .error_payload => {
+                        return self.emit_mem_load(rid, src, 8i32, ty, false, span, inst);
+                    },
+                    .error_coerce if ew.conversion != 0u32 => {
+                        return src;
+                    },
+                    _ => {},
+                }
+                let tag_u32 = if ew.kind == .error_new { 1u32 + ew.conversion } else { 0u32 }
+                let payload_w = width_hint_for_term(self.layouts.*, src_term);
                 let vin = [src];
                 let vout = [ty];
-                let aux = [ew.conversion];
+                let aux = [tag_u32, payload_w];
+                let st = [self.state_plan.fallback_mem_chain()];
                 let (_, fv) =
                     self
                         .emit_packet(
                             rid,
                             .err_wrap,
-                            FlowNodeFlags.PURE_PACKET,
+                            FlowNodeFlags.STATEFUL_PACKET,
                             ty,
                             vin.as_slice(),
-                            Slice<StateChainId>.empty(),
+                            st.as_slice(),
                             vout.as_slice(),
-                            Slice<StateChainId>.empty(),
+                            st.as_slice(),
                             aux.as_slice(),
                             span,
                             inst,
@@ -3107,8 +3881,25 @@ impl FlowLowerer {
             },
 
             .error_elim(ec) => {
+                -- `#212` §3 `err_elim`: `aux = [propagates_flag, catch_rid_or_0, payload_width_bytes]`.
                 let src = self.lower_inst(rid, ec.source)!;
-                let _ = self.lower_inst(rid, ec.checked)!;
+                let payload_w = width_hint_for_term(self.layouts.*, ty.term());
+                var catch_rid_opt: ?FlowRegionId = null;
+                if not ec.propagates {
+                    let crid = self.alloc_child_region(rid, .gamma);
+                    let catch_target = if not ec.handlers.is_empty() {
+                        u.input(ec.handlers, 0usize).unwrap_or(ec.checked)
+                    } else {
+                        ec.checked
+                    }
+                    let cv = self.lower_inst(crid, catch_target)!;
+                    if not is_void_or_unit_term(ty.term()) {
+                        let cv_arr = [cv];
+                        self.set_region_results(crid, cv_arr.as_slice())!;
+                    }
+                    catch_rid_opt = crid;
+                }
+                let catch_rid_raw = if catch_rid_opt is cr? do { cr.raw_u32() } else { 0u32 }
                 let vin = [src];
                 let single_ty = [ty];
                 let vout = if is_void_or_unit_term(ty.term()) {
@@ -3116,22 +3907,26 @@ impl FlowLowerer {
                 } else {
                     single_ty.as_slice()
                 }
-                let aux = [ec.propagates.select(1u32, 0u32)];
-                let (_, fv) =
+                let st = [self.state_plan.io_chain.*];
+                let aux = [ec.propagates.select(1u32, 0u32), catch_rid_raw, payload_w];
+                let (enid, fv) =
                     self
                         .emit_packet(
                             rid,
                             .err_elim,
-                            FlowNodeFlags.PURE_PACKET,
+                            FlowNodeFlags.STATEFUL_PACKET,
                             ty,
                             vin.as_slice(),
-                            Slice<StateChainId>.empty(),
+                            st.as_slice(),
                             vout,
-                            Slice<StateChainId>.empty(),
+                            st.as_slice(),
                             aux.as_slice(),
                             span,
                             inst,
                         );
+                if catch_rid_opt is cr? do {
+                    self.set_region_owner(cr, enid)!;
+                }
                 fv
             },
 
@@ -3142,6 +3937,9 @@ impl FlowLowerer {
                     let rel_v = self.lower_inst(rid, pool_scope.release)!;
                     let st = [self.state_plan.effect_chain.*.unwrap_or(self.state_plan.io_chain.*)];
                     let vin = [p_v, acq_v, rel_v];
+
+                    -- `#212` §2 `eff_stack_pool`: `aux = [u32.MAX]` for inline no-call scope.
+                    let aux = [u32.MAX];
                     let _ =
                         self
                             .emit_packet(
@@ -3153,7 +3951,7 @@ impl FlowLowerer {
                                 st.as_slice(),
                                 Slice<TypeId>.empty(),
                                 st.as_slice(),
-                                Slice<u32>.empty(),
+                                aux.as_slice(),
                                 span,
                                 inst,
                             );
@@ -3172,7 +3970,14 @@ impl FlowLowerer {
                 } else {
                     single_ty.as_slice()
                 }
-                let aux = [h_rid.raw_u32()];
+                let is_capturing: u32 = if self.unit.*.behavior.has_capturing_effect.* {
+                    1u32
+                } else {
+                    0u32
+                }
+
+                -- `#212` §2 `handle_scope`: `aux = [body_rid_raw, is_capturing_flag]`.
+                let aux = [h_rid.raw_u32(), is_capturing];
                 let (hnid, fv) =
                     self
                         .emit_packet(
@@ -3198,11 +4003,21 @@ impl FlowLowerer {
                     let child = u.input(er.arguments, k).ok_or(DriverErr.CompilationFailed)!;
                     vin.push(self.lower_inst(rid, child)!);
                 }
-                if er.abi matches .capturing or .async_request {
-                    self.call_facts.osdc_suspend_count.* += 1u32;
-                    let sw_sym = intern_driver_sym(self.fc.*, "flurry_ctx_switch")!;
-                    let _ = find_or_push_import(self.import_syms, sw_sym);
+                let abi_code: u32 = er.abi match {
+                    .direct => 0u32,
+                    .direct_passing => 1u32,
+                    .capturing => 2u32,
+                    .async_request => 3u32,
                 }
+
+                -- `#212` §2 `eff_request`: `aux = [handler_or_ctx_switch_imp_idx, abi_code, allowed_index, op_decl_raw]`.
+                let target_sym = if er.abi matches .capturing or .async_request {
+                    self.call_facts.osdc_suspend_count.* += 1u32;
+                    intern_driver_sym(self.fc.*, "flurry_ctx_switch")!
+                } else {
+                    lookup_unit_symbol(self.fc.*, self.all_units.*, er.operation)
+                }
+                let target_imp_idx = find_or_push_import(self.import_syms, target_sym);
                 let st = [self.state_plan.effect_chain.*.unwrap_or(self.state_plan.io_chain.*)];
                 let single_ty = [ty];
                 let vout = if is_void_or_unit_term(ty.term()) {
@@ -3210,13 +4025,7 @@ impl FlowLowerer {
                 } else {
                     single_ty.as_slice()
                 }
-                let abi_code: u32 = er.abi match {
-                    .direct => 0u32,
-                    .direct_passing => 1u32,
-                    .capturing => 2u32,
-                    .async_request => 3u32,
-                }
-                let aux = [er.operation.raw_u32(), abi_code, er.allowed_index];
+                let aux = [target_imp_idx, abi_code, er.allowed_index, er.operation.raw_u32()];
                 let (_, fv) =
                     self
                         .emit_packet(
@@ -3236,7 +4045,10 @@ impl FlowLowerer {
             },
 
             .effect_resume(arg) => {
+                -- `#212` §2 `eff_resume`: `aux = [imp_idx("flurry_ctx_switch")]`.
                 let v = self.lower_inst(rid, arg)!;
+                let sw_sym = intern_driver_sym(self.fc.*, "flurry_ctx_switch")!;
+                let sw_imp_idx = find_or_push_import(self.import_syms, sw_sym);
                 let st = [self.state_plan.effect_chain.*.unwrap_or(self.state_plan.io_chain.*)];
                 let vin = [v];
                 let single_ty = [ty];
@@ -3245,6 +4057,7 @@ impl FlowLowerer {
                 } else {
                     single_ty.as_slice()
                 }
+                let aux = [sw_imp_idx];
                 let (_, fv) =
                     self
                         .emit_packet(
@@ -3256,7 +4069,7 @@ impl FlowLowerer {
                             st.as_slice(),
                             vout,
                             st.as_slice(),
-                            Slice<u32>.empty(),
+                            aux.as_slice(),
                             span,
                             inst,
                         );
@@ -3277,9 +4090,22 @@ impl FlowLowerer {
                 val
             },
 
-            .drop_call(_) or .drop_trait_object(_) or .drop_call_ptr(_) => {
+            .drop_call(ds) or .drop_trait_object(ds) => {
+                -- `#212` §2 `osdc_drop_call`: `aux = [imp_idx(drop_fn_or_noop)]`, `val_in = [target_ptr]`.
                 self.call_facts.osdc_drop_count.* += 1u32;
+                let lidx = ds.local.index();
+                let local_core = u.locals.get(lidx).map(|tr| tr.core).unwrap_or(TermId.ty_u64);
+                let local_ty = TypeId.from_term(self.fc.*.pool, local_core).unwrap_or(self.ty_u64.*);
+                let target_ptr = self.ensure_local_slot(lidx, local_ty, span);
+                let drop_sym = if ds.witness is w? do {
+                    lookup_unit_symbol(self.fc.*, self.all_units.*, w)
+                } else {
+                    intern_driver_sym(self.fc.*, "flurry_osdc_drop_noop")!
+                }
+                let drop_imp_idx = find_or_push_import(self.import_syms, drop_sym);
                 let st = [self.state_plan.unwind_chain.*.unwrap_or(self.state_plan.io_chain.*)];
+                let vin = [target_ptr];
+                let aux = [drop_imp_idx];
                 let _ =
                     self
                         .emit_packet(
@@ -3287,11 +4113,42 @@ impl FlowLowerer {
                             .osdc_drop_call,
                             FlowNodeFlags.STATEFUL_PACKET,
                             self.ty_unit.*,
-                            Slice<FlowValId>.empty(),
+                            vin.as_slice(),
                             st.as_slice(),
                             Slice<TypeId>.empty(),
                             st.as_slice(),
-                            Slice<u32>.empty(),
+                            aux.as_slice(),
+                            span,
+                            inst,
+                        );
+                self.emit_const_unit(rid, span)
+            },
+
+            .drop_call_ptr(td) => {
+                -- `#212` §2 `osdc_drop_call`: `aux = [imp_idx(drop_fn_or_noop)]`, `val_in = [target_ptr]`.
+                self.call_facts.osdc_drop_count.* += 1u32;
+                let target_ptr = self.lower_inst(rid, td.value)!;
+                let drop_sym = if td.witness is w? do {
+                    lookup_unit_symbol(self.fc.*, self.all_units.*, w)
+                } else {
+                    intern_driver_sym(self.fc.*, "flurry_osdc_drop_noop")!
+                }
+                let drop_imp_idx = find_or_push_import(self.import_syms, drop_sym);
+                let st = [self.state_plan.unwind_chain.*.unwrap_or(self.state_plan.io_chain.*)];
+                let vin = [target_ptr];
+                let aux = [drop_imp_idx];
+                let _ =
+                    self
+                        .emit_packet(
+                            rid,
+                            .osdc_drop_call,
+                            FlowNodeFlags.STATEFUL_PACKET,
+                            self.ty_unit.*,
+                            vin.as_slice(),
+                            st.as_slice(),
+                            Slice<TypeId>.empty(),
+                            st.as_slice(),
+                            aux.as_slice(),
                             span,
                             inst,
                         );

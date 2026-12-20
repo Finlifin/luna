@@ -81,7 +81,7 @@ pub use views.{IirInstView, IirInstViewPayload, IirInstViewTag}
 use opt_tests;
 pub use discovery.Discovered;
 pub use lower.lower_body;
-pub use mono.{Instance, MonoErr, MonoQueue}
+pub use mono.{Instance, MAX_MONO_TYPE_DEPTH, MonoErr, MonoQueue, term_nesting_depth}
 use lower_tests;
 pub use cgu.{CguPlan, compare_units, compute_cgu_digest}
 pub use dispatch.{BranchDecision, IirDecision, TagTarget}

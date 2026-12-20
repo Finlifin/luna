@@ -8,9 +8,11 @@ use keys.{EnvAbiKind, MethodReceiver, MonoKey, PhysicalCodegenKey, RuntimeEnvSha
 use luna_base.{Blake3Hasher, DeclId, Digest128, ExtraSlice}
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, InstanceArgs, RawOp}
 use luna_fcu.Fcu;
-use luna_pool.{RawTermTag, RuntimeAtom, RuntimeEnvId, SemanticPool, TermId, TypeRef}
+use luna_pool.{RawTermTag, RuntimeAtom, RuntimeEnvId, SemanticPool, TermId, TypeRef, data_is_term}
 use std.collections.HashMap;
 use std.prelude.*;
+
+pub const MAX_MONO_TYPE_DEPTH: usize = 48usize;
 
 pub enum MonoErr {
     InvalidArgument,
@@ -18,6 +20,7 @@ pub enum MonoErr {
     InvalidWitness,
     DanglingEnvironment,
     InstanceBudgetExceeded,
+    RecursionLimitExceeded,
 }
 
 derive Clone, Copy, Eq, Debug for MonoErr;
@@ -30,8 +33,46 @@ impl MonoErr {
             .InvalidWitness => "the selected implementation could not be resolved",
             .DanglingEnvironment => "a runtime dependency has no value in this instance",
             .InstanceBudgetExceeded => "the function instance limit was exceeded",
+            .RecursionLimitExceeded => "monomorphization type-argument nesting depth exceeded limit",
         }
     }
+}
+
+{-
+    Iterative nesting-depth bound over all semantic pool term constructors
+    (Stage-0 parity `#215`: catches infinite polymorphic recursion across unary
+    pointers/optionals and all compound nominals/records/functions/closures/tuples
+    without risking host stack overflow).
+-}
+pub fn term_nesting_depth(pool: *SemanticPool<>, root: TermId, max_depth: usize) -> usize {
+    var stack = Vec<Tuple<TermId, usize>>.new();
+    stack.push((root, 0usize));
+    var max_seen = 0usize;
+
+    while stack.pop() is frame? do {
+        let (cur, d) = frame;
+        if d > max_seen {
+            max_seen = d;
+            return max_depth while max_seen >= max_depth;
+        }
+        continue while not pool.contains(cur);
+        let tag = pool.tag_of(cur);
+        if data_is_term(tag) {
+            if TermId.from_raw(pool.data_of(cur)) is child? do {
+                stack.push((child, d + 1usize));
+            }
+        }
+        let span = pool.extra_slice(cur);
+        for i in 0usize..span.len_usize() {
+            continue while not pool.extra_is_term(cur, i);
+            if pool.extra_word(cur, i) is raw? do {
+                if TermId.from_raw(raw) is child? do {
+                    stack.push((child, d + 1usize));
+                }
+            }
+        }
+    }
+    max_seen
 }
 
 pub struct Instance {
@@ -210,7 +251,7 @@ pub struct MonoQueue where quote fc: *Fcu {
 }
 
 impl MonoQueue<fc> where quote fc: *Fcu {
-    pub fn new(.limit: usize = 65536usize) -> Self = Self { limit: limit }
+    pub fn new(.limit: usize = 262144usize) -> Self = Self { limit: limit }
 
     pub spec fn storage(*self) -> MemoryView =
         union_view(
@@ -359,6 +400,12 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         for i in 0usize..inputs.len() {
             let t = inputs[i].*;
             return error MonoErr.InvalidArgument while not fc.pool.contains(t.core);
+            return error MonoErr.RecursionLimitExceeded while term_nesting_depth(
+                fc.pool,
+                t.core,
+                MAX_MONO_TYPE_DEPTH + 1usize,
+            )
+                > MAX_MONO_TYPE_DEPTH;
 
             let e = shape.normalize<fc>(t.env, carriers.as_slice())!;
             args.push(TypeRef.with_env(t.core, e));
@@ -368,6 +415,12 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         var binding: ?Tuple<DeclId, TypeRef> = null;
         if receiver is r? do {
             return error MonoErr.InvalidArgument while not fc.pool.contains(r.subject.core);
+            return error MonoErr.RecursionLimitExceeded while term_nesting_depth(
+                fc.pool,
+                r.subject.core,
+                MAX_MONO_TYPE_DEPTH + 1usize,
+            )
+                > MAX_MONO_TYPE_DEPTH;
             let e = shape.normalize<fc>(r.subject.env, carriers.as_slice())!;
             let subject = TypeRef.with_env(r.subject.core, e);
             normalized = MethodReceiver { iface: r.iface, subject: subject }

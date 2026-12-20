@@ -2,6 +2,7 @@ use cgu.CguPlan;
 use display.dump_cgu_plan;
 use luna_base.{DeclId, Digest128, ModuleId, TargetSpec}
 use luna_pool.TypeId;
+use mono;
 use pipeline.CodegenConfig;
 use std.prelude.*;
 use unit.IirUnit;
@@ -150,4 +151,32 @@ test cgu_method_keys_use_structural_terms_across_workers {
         group.push(PlanJob { reverse: i % 2usize == 0usize, expected: expected });
     }
     std.panic.assert_eq(threads.run(group).unwrap().completed(), 16usize);
+}
+
+test mono_term_nesting_depth_catches_deep_polymorphic_recursion {
+    var pool = SemanticPool<>.new();
+    std.panic.assert_eq(mono.term_nesting_depth(pool.ref, TermId.ty_u32, 64usize), 0usize);
+
+    -- Build a depth-50 chain of pointers/optionals and confirm it exceeds MAX_MONO_TYPE_DEPTH (48).
+    var cur = TermId.ty_u32;
+    for i in 0usize..50usize {
+        let tag = if i % 2usize == 0usize { RawTermTag.pointer } else { RawTermTag.optional }
+        cur = pool.alloc_term(tag, cur.raw_u32());
+    }
+    std
+        .panic
+        .assert_eq(
+            mono.term_nesting_depth(pool.ref, cur, mono.MAX_MONO_TYPE_DEPTH + 1usize),
+            mono.MAX_MONO_TYPE_DEPTH + 1usize,
+        );
+
+    -- Also verify compound function signatures traverse their child term words.
+    let words = [TermId.ty_u64.raw_u32(), 1u32, cur.raw_u32(), 0u32];
+    let fn_ty = pool.intern(RawTermTag.function, 0u32, words.as_slice());
+    std
+        .panic
+        .assert(
+            mono.term_nesting_depth(pool.ref, fn_ty, mono.MAX_MONO_TYPE_DEPTH + 1usize)
+                > mono.MAX_MONO_TYPE_DEPTH,
+        );
 }

@@ -36,17 +36,23 @@ use luna_base.{DeclId, Digest128, Digest256, PackageId, SymId, str_as_bytes}
 use luna_fcu.{Fcu, FnVerificationSummary}
 use luna_flow_ir.{FlowDisplay, FlowGraph, InlineHint, InlineSummary, IsaFeatureMask as FlowIsaMask}
 use luna_hydrate.{
-    DEFAULT_BASE_VADDR,
+    DirtyCguPatch,
+    HOTPATCH_MAX_DIRTY_PCT,
+    HotpatchCguEntry,
     HotpatchState,
-    InitialHotpatchInput,
     LinkConfig,
+    SlackBlock,
     StreamingLinkConfig,
     atomic_publish_file,
-    build_initial_hotpatch_image,
+    compute_global_link_plan,
+    deserialize_hotpatch_state,
     encode_flprod,
-    link_path_parallel,
-    link_path_streaming,
+    link_path_parallel_products,
+    link_path_streaming_to_file,
     merge_wasm32_modules,
+    patch_elf_file_in_place,
+    serialize_hotpatch_state,
+    sort_indices_by_cgu_key,
 }
 use luna_iir.{CodegenMethod, CodegenOptionCase, IirUnit}
 use luna_mach_ir.{
@@ -62,6 +68,7 @@ use luna_mach_ir.{
     allocate_chordal,
     allocate_hybrid_3tier,
     apply_post_ra_schedule,
+    materialize_spills_and_remats,
     schedule_post_ra,
     schedule_pre_ra,
     verify_allocation,
@@ -76,6 +83,8 @@ use luna_pipeline.{
     CguFactsTable,
     CguProduct,
     CguProductDisplay,
+    CguProductHeader,
+    CompactReloc,
     DomainId,
     EmitSubOutput,
     EntryRole,
@@ -91,6 +100,7 @@ use luna_pipeline.{
     PassDag,
     PassDagDisplay,
     PassId,
+    SectionKind,
     StageKind,
     TargetLayoutSpec,
     run_compliance_gate,
@@ -323,21 +333,126 @@ fn build_track_pass_dag(fc: *Fcu<>, backend: BackendKind) -> !DriverErr PassDag<
     dag
 }
 
+-- Skylake / Zen 4-5 instruction latency table for Pre-RA CC '22 DDG scheduling.
 fn x86_pre_ra_latency(raw_op: u16) -> u16 {
     let op? = X86MachOp.from_code(raw_op) else { return 1u16; }
     op match {
-        .imul_rr64 => 3u16,
-        .mov_rm64 or .vmovdqu_ym => 4u16,
-        .call_sym or .call_r => 5u16,
+        .sdiv_rr64 or .udiv_rr64 or .srem_rr64 or .urem_rr64 => 24u16,
+        .vmovdqu_ym or .vmovdqa_ym or .vmovdqu_xm or .vmovdqa_xm => 7u16,
+        .pclmul_prefix_xor => 6u16,
+        .call_sym
+        or .call_r
+        or .mov_rm64_sib
+        or .mov_rm32_sib
+        or .movzx_r64_m8_sib
+        or .movzx_r64_m16_sib => 5u16,
+        .mov_rm64 or .mov_rm32 or .movzx_r64_m8 or .movzx_r64_m16 => 4u16,
+        .imul_rr64
+        or .imul_rri32
+        or .popcnt_rr64
+        or .lzcnt_rr64
+        or .tzcnt_rr64
+        or .pext_rrr64
+        or .pdep_rrr64
+        or .lea_sib
+        or .vpbroadcastb_yr
+        or .vpmovmskb_ry
+        or .vextract_byte_ryi
+        or .shl_cl64
+        or .shr_cl64
+        or .sar_cl64
+        or .rol_cl64
+        or .ror_cl64 => 3u16,
+        .bswap_r64 or .vpblendvb_yyyy => 2u16,
         _ => 1u16,
     }
 }
 
+-- Complete Skylake / Zen 4-5 execution-port & latency model for Post-RA reservation scheduling.
+-- Port bits: p0=0x0001, p1=0x0002, p2/p3(load)=0x000C, p4(store)=0x0010, p5=0x0020, p6=0x0040.
 fn x86_post_ra_desc(raw_op: u16) -> SchedInstDesc {
     let op? = X86MachOp.from_code(raw_op) else { return SchedInstDesc.default_alu(); }
     op match {
-        .imul_rr64 => SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0002u16'bitvec },
-        .mov_rm64 or .mov_mr64 => SchedInstDesc { latency: 4u8, uops: 1u8, port_mask: 0x000Cu16'bitvec },
+        .sdiv_rr64
+        or .udiv_rr64
+        or .srem_rr64
+        or .urem_rr64 => SchedInstDesc { latency: 24u8, uops: 10u8, port_mask: 0x0001u16'bitvec },
+        .vmovdqu_ym
+        or .vmovdqa_ym
+        or .vmovdqu_xm
+        or .vmovdqa_xm => SchedInstDesc { latency: 7u8, uops: 1u8, port_mask: 0x000Cu16'bitvec },
+        .pclmul_prefix_xor => SchedInstDesc { latency: 6u8, uops: 1u8, port_mask: 0x0020u16'bitvec },
+        .mov_rm64_sib
+        or .mov_rm32_sib
+        or .movzx_r64_m8_sib
+        or .movzx_r64_m16_sib => SchedInstDesc { latency: 5u8, uops: 1u8, port_mask: 0x000Cu16'bitvec },
+        .mov_rm64
+        or .mov_rm32
+        or .movzx_r64_m8
+        or .movzx_r64_m16 => SchedInstDesc { latency: 4u8, uops: 1u8, port_mask: 0x000Cu16'bitvec },
+        .mov_mr64
+        or .mov_mr32
+        or .mov_mr16
+        or .mov_mr8
+        or .mov_mr64_sib
+        or .mov_mr32_sib
+        or .mov_mr16_sib
+        or .mov_mr8_sib
+        or .vmovdqu_my
+        or .vmovdqa_my
+        or .vmovdqu_mx
+        or .vmovdqa_mx => SchedInstDesc { latency: 1u8, uops: 2u8, port_mask: 0x001Cu16'bitvec },
+        .imul_rr64
+        or .imul_rri32
+        or .popcnt_rr64
+        or .lzcnt_rr64
+        or .tzcnt_rr64
+        or .pext_rrr64
+        or .pdep_rrr64
+        or .lea_sib => SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0002u16'bitvec },
+        .vpbroadcastb_yr => SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0020u16'bitvec },
+        .vpshufb_yyy => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0020u16'bitvec },
+        .vpblendvb_yyyy => SchedInstDesc { latency: 2u8, uops: 2u8, port_mask: 0x0020u16'bitvec },
+        .vpmovmskb_ry
+        or .vextract_byte_ryi => SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0001u16'bitvec },
+        .vpcmpeqb_yyy
+        or .vpcmpgtb_yyy
+        or .vpmaxub_yyy
+        or .vpminub_yyy
+        or .vpaddb_yyy
+        or .vpsubb_yyy
+        or .vpand_yyy
+        or .vpor_yyy
+        or .vpxor_yyy
+        or .vpandn_yyy
+        or .vpsrld_yyi => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0023u16'bitvec },
+        .lea_disp or .lea_rip_sym => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0022u16'bitvec },
+        .bswap_r64 => SchedInstDesc { latency: 2u8, uops: 2u8, port_mask: 0x0022u16'bitvec },
+        .cmovcc_rr64
+        or .shlx_rrr64
+        or .shrx_rrr64
+        or .sarx_rrr64
+        or .shl_ri8
+        or .shr_ri8
+        or .sar_ri8
+        or .rol_ri8
+        or .ror_ri8
+        or .blsr_rr64
+        or .andn_rrr64 => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0041u16'bitvec },
+        .shl_cl64
+        or .shr_cl64
+        or .sar_cl64
+        or .rol_cl64
+        or .ror_cl64 => SchedInstDesc { latency: 3u8, uops: 3u8, port_mask: 0x0041u16'bitvec },
+        .jmp
+        or .jcc_nz
+        or .jcc_z
+        or .jcc_cc
+        or .jmp_sym
+        or .jmp_r => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0040u16'bitvec },
+        .call_sym
+        or .call_r
+        or .ret => SchedInstDesc { latency: 5u8, uops: 3u8, port_mask: 0x0041u16'bitvec },
         _ => SchedInstDesc.default_alu(),
     }
 }
@@ -416,9 +531,6 @@ fn compile_flow_to_allocated_mach(
         let _ch = allocate_chordal(mfunc.ref, reg_target)! {
             _ => return error DriverErr.CompilationFailed,
         }
-        verify_allocation(mfunc.ref, reg_target)! {
-            _ => return error DriverErr.CompilationFailed,
-        }
     } else {
         let _hyb = allocate_hybrid_3tier(
             mfunc.ref,
@@ -431,11 +543,20 @@ fn compile_flow_to_allocated_mach(
         }
     }
 
+    -- Guarantee every `.stack`/`.remat` operand is materialized into physical scratch registers
+    -- before Post-RA scheduling and machine emission (`#212` §4, idempotent).
+    let _mat = materialize_spills_and_remats(mfunc.ref, reg_target)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    verify_allocation(mfunc.ref, reg_target)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+
     -- Post-RA 64-cycle reservation-table microarchitectural scheduling + 32B hot loop alignment metadata!
     for bi in 0usize..mfunc.block_count() {
         let bid = MachBlockId.from_index(bi).unwrap();
         if mfunc.block_inst_slice(bid).len() > 1usize {
-            let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc)! {
+            let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc, .target = reg_target)! {
                 _ => return error DriverErr.CompilationFailed,
             }
             apply_post_ra_schedule(mfunc.ref, bid, post.ref);
@@ -480,81 +601,229 @@ fn build_hydration_graph(
     graph
 }
 
-fn push_u32_le(out: *Vec<u8>, v: u32) {
-    let bv = v'bitvec;
-    out.push(bv[0..8].as(u8));
-    out.push(bv[8..16].as(u8));
-    out.push(bv[16..24].as(u8));
-    out.push(bv[24..32].as(u8));
-}
+pure fn is_text_section_kind(kind: SectionKind) -> bool =
+    kind matches .text_hot or .text_normal or .text_cold;
 
-fn push_u64_le(out: *Vec<u8>, v: u64) {
-    let bv = v'bitvec;
-    out.push(bv[0..8].as(u8));
-    out.push(bv[8..16].as(u8));
-    out.push(bv[16..24].as(u8));
-    out.push(bv[24..32].as(u8));
-    out.push(bv[32..40].as(u8));
-    out.push(bv[40..48].as(u8));
-    out.push(bv[48..56].as(u8));
-    out.push(bv[56..64].as(u8));
-}
-
--- Serialize Path-1 `HotpatchState` into a deterministic `.flpatch` index blob (fixes P1-2).
-fn serialize_hotpatch_index(state: *HotpatchState) -> Vec<u8> {
-    var out = Vec<u8>.new();
-    out.extend_from_slice(str_as_bytes("FLPATCH1"));
-    push_u32_le(out.ref, state.patch_generation.*);
-    push_u32_le(out.ref, state.entries.len().as(u32));
-    push_u64_le(out.ref, state.plt_base_vaddr.*);
-    push_u64_le(out.ref, state.plt_base_file_off.*);
-    push_u64_le(out.ref, state.global_slack_cursor_vaddr.*);
-    push_u64_le(out.ref, state.global_slack_remaining.*);
-    for i in 0usize..state.entries.len() {
-        let e = state.entries.get(i).unwrap();
-        push_u32_le(out.ref, e.export_sym.raw_u32());
-        push_u32_le(out.ref, e.plt_slot_idx);
-        push_u64_le(out.ref, e.vaddr);
-        push_u64_le(out.ref, e.file_off);
-        push_u64_le(out.ref, e.alloc_cap);
-        push_u64_le(out.ref, e.text_len);
-        let dbytes = e.digest.bytes;
-        out.extend_from_slice(dbytes.as_slice());
+{-
+    Build a canonical Path-1 `HotpatchState` whose per-CGU `(vaddr, file_off, alloc_cap)`
+    entries are rebased onto the exact ELF64 `GlobalLinkPlan` offsets emitted by
+    `link_path_parallel_products`. Guarantees `patch_elf_file_in_place` never writes outside
+    a live `.text*` section's exact ELF64 byte range.
+-}
+fn build_rebased_hotpatch_state(
+    fc: *Fcu<>,
+    products: *Vec<CguProduct<>>,
+    order: Slice<usize>,
+    link_cfg: LinkConfig,
+) -> !DriverErr HotpatchState
+where
+    requires separated(fc, products),
+{
+    let n = order.len();
+    var sorted_hdrs = Vec<*CguProductHeader<>>.with_capacity(n);
+    for si in 0usize..n {
+        let orig_i = order[si].*;
+        sorted_hdrs.push(products.get_ref(orig_i).unwrap().header);
     }
-    out
-}
 
-struct HydratedElfResult {
-    elf_bytes: Vec<u8>,
-    hotpatch_index: ?Vec<u8>,
+    let plan = compute_global_link_plan(sorted_hdrs.as_slice(), fc.strings, link_cfg)! {
+        _ => return error DriverErr.LinkFailed,
+    }
+
+    var entries = Vec<HotpatchCguEntry>.with_capacity(n);
+    var total_alloc: u64 = 0u64;
+    for si in 0usize..n {
+        let orig_i = order[si].*;
+        let p = products.get_ref(orig_i).unwrap();
+        let exp_sym = if not p.header.exports.is_empty() {
+            p.header.exports.get(0usize).unwrap().name
+        } else {
+            SymId.empty
+        }
+        let pwire = p.header.wire.*;
+        let ipra = p.header.ipra.*;
+        let bound_val: ?u32 = if ipra.certified_bound_bytes > 0u32 {
+            ipra.certified_bound_bytes
+        } else {
+            null
+        }
+        var vaddr: u64 = 0u64;
+        var file_off: u64 = 0u64;
+        var alloc_cap: u64 = 0u64;
+        var text_len: u64 = 0u64;
+        let base_sec = plan.cgu_sec_base.get(si).unwrap();
+        if not p.header.section_tocs.is_empty() and base_sec < plan.placed_sections.len() {
+            let placed = plan.placed_sections.get(base_sec).unwrap();
+            if placed.alive and is_text_section_kind(placed.kind) and placed.file_off > 0u64 {
+                vaddr = placed.vaddr;
+                file_off = placed.file_off;
+                alloc_cap = placed.byte_len.as(u64);
+                text_len = placed.byte_len.as(u64);
+                total_alloc += alloc_cap;
+            }
+        }
+        entries
+            .push(
+                HotpatchCguEntry {
+                    key: p.header.key.*,
+                    export_sym: exp_sym,
+                    interface_hash: pwire.interface_hash,
+                    digest: pwire.cgu_digest,
+                    vaddr: vaddr,
+                    file_off: file_off,
+                    alloc_cap: alloc_cap,
+                    text_len: text_len,
+                    plt_slot_idx: si.as(u32),
+                    certified_max_frame: bound_val,
+                },
+            );
+    }
+
+    HotpatchState {
+        plt_base_vaddr: plan.elf_layout.text_vaddr,
+        plt_base_file_off: plan.elf_layout.text_file_off,
+        entries: entries,
+        global_slack_cursor_vaddr: plan.elf_layout.text_vaddr + plan.elf_layout.text_size,
+        global_slack_cursor_off: plan.elf_layout.text_file_off + plan.elf_layout.text_size,
+        global_slack_remaining: 0u64,
+        free_list: Vec<SlackBlock>.new(),
+        total_allocated_bytes: total_alloc,
+        wasted_slack_bytes: 0u64,
+        patch_generation: 0u32,
+    }
 }
 
 {-
-    Hydrate encoded `.flprod` CGU buffers into a zero-libc, zero-CRT, zero-TLS Linux
-    x86-64 ELF64 binary using the selected `luna_hydrate` path (Path 1 / Path 2 / Path 3).
+    Attempt a sub-millisecond Path-1 warm in-place `pwrite` hot-patch onto an existing
+    ELF64 executable + `.flpatch` index. Returns `true` iff every dirty CGU was safely
+    patched in place (or zero CGUs were dirty) and `.flpatch` was updated; returns `false`
+    to trigger a clean cold `link_path_parallel_products` full relink on any invariant change.
 -}
-fn hydrate_elf64_products(
+fn try_warm_hotpatch_elf(output_path: str, products: *Vec<CguProduct<>>, order: Slice<usize>) -> bool {
+    let hp_path = std.fmt.format("{}.flpatch", output_path);
+    return false while not std.fs.path_exists(output_path) or not std.fs.path_exists(hp_path.as_str());
+
+    let hp_bytes = std.fs.read_str(hp_path.as_str())! {
+        _ => return false,
+    }
+    var state = deserialize_hotpatch_state(hp_bytes.as_slice())! {
+        _ => return false,
+    }
+    let n = order.len();
+    return false while state.entries.len() != n;
+
+    -- Pass 1: Pre-validate EVERY CGU before touching `output_path` so a multi-CGU mismatch
+    -- never leaves a half-patched binary on disk.
+    var dirty_indices = Vec<usize>.new();
+    for si in 0usize..n {
+        let orig_i = order[si].*;
+        let p = products.get_ref(orig_i).unwrap();
+        let e = state.entries.get(si).unwrap();
+        let pwire = p.header.wire.*;
+        return false while e.key != p.header.key.* or e.interface_hash != pwire.interface_hash;
+        continue while e.digest == pwire.cgu_digest;
+
+        -- Dirty CGU must be a live, self-contained `.text*` `fn_unit` that fits in its
+        -- existing ELF64 slot with zero outbound relocations and within CertifiedBound.
+        return false while p.header.key.*.kind != .fn_unit or e.file_off == 0u64 or e.alloc_cap == 0u64;
+        if e.certified_max_frame is bound? do {
+            return false while p.header.ipra.*.actual_frame_bytes > bound;
+        }
+        var patchable = false;
+        p.payload match {
+            .native_sections { sections, relocs, debug_bytes: _ } => {
+                if sections.len() == 1usize and relocs.is_empty() {
+                    let s0 = sections.get_ref(0usize).unwrap();
+                    if is_text_section_kind(s0.toc.*.kind) and s0.bytes.len().as(u64) <= e.alloc_cap {
+                        patchable = true;
+                    }
+                }
+            },
+            _ => {},
+        }
+        return false while not patchable;
+        dirty_indices.push(si);
+    }
+
+    -- Zero dirty CGUs: existing ELF64 binary is already byte-for-byte current.
+    return true while dirty_indices.is_empty();
+
+    let dirty_count = dirty_indices.len();
+    if n >= 10usize and dirty_count * 100usize > n * HOTPATCH_MAX_DIRTY_PCT {
+        return false;
+    }
+
+    -- Pass 2: Apply true in-place `pwrite` for each dirty CGU via `patch_elf_file_in_place`.
+    var empty_relocs = Vec<CompactReloc>.new();
+    var empty_slots = Vec<u32>.new();
+    for di in 0usize..dirty_count {
+        let si = dirty_indices.get(di).unwrap();
+        let orig_i = order[si].*;
+        let p = products.get_ref(orig_i).unwrap();
+        var patched_ok = false;
+        p.payload match {
+            .native_sections { sections, relocs: _, debug_bytes: _ } => {
+                if not sections.is_empty() {
+                    let code_slice = sections.get_ref(0usize).unwrap().bytes.as_slice();
+                    let out = patch_elf_file_in_place(
+                        output_path,
+                        state.ref,
+                        DirtyCguPatch {
+                            cgu_idx: si,
+                            new_interface_hash: p.header.wire.*.interface_hash,
+                            new_digest: p.header.wire.*.cgu_digest,
+                            new_code: code_slice,
+                            new_frame_bytes: p.header.ipra.*.actual_frame_bytes,
+                            outbound_relocs: empty_relocs.as_slice(),
+                            outbound_target_plt_slots: empty_slots.as_slice(),
+                        },
+                        dirty_count,
+                    )! {
+                        _ => return false,
+                    }
+                    out match {
+                        .patched_in_place { cgu_idx: _, bytes_written: _ } => {
+                            patched_ok = true;
+                        },
+                        _ => {},
+                    }
+                }
+            },
+            _ => {},
+        }
+        return false while not patched_ok;
+    }
+
+    let next_hp = serialize_hotpatch_state(state.ref)! {
+        _ => return false,
+    }
+    publish_file_atomic(hp_path.as_str(), next_hp.as_slice(), false)! {
+        _ => return false,
+    }
+    true
+}
+
+{-
+    Hydrate CGU products directly to an executable zero-libc Linux x86-64 ELF64 binary at
+    `output_path` via the selected `luna_hydrate` path:
+      - Path 1 (`hotpatch`): attempts sub-ms in-place `patch_elf_file_in_place` when an
+        existing binary + canonical `.flpatch` index match; otherwise falls back to
+        zero-roundtrip `link_path_parallel_products` + ELF64-rebased `.flpatch`.
+      - Path 2 (`parallel` / default `auto_mode`): zero-roundtrip `link_path_parallel_products`
+        (eliminates `.flprod` 4 KiB page-padding encode/decode overhead on cold builds).
+      - Path 3 (`streaming` / `--hydrate-mem-budget`): true file-backed
+        `link_path_streaming_to_file` (ZERO full-image RAM buffer; atomic `rename` publish).
+-}
+fn hydrate_and_publish_elf64(
     fc: *Fcu<>,
     products: *Vec<CguProduct<>>,
     backend: BackendKind,
     opts: SessionOptions,
-) -> !DriverErr HydratedElfResult
+    output_path: str,
+) -> !DriverErr void
 where
     requires separated(fc, products),
 {
-    var encoded = Vec<Vec<u8>>.new();
-    for i in 0usize..products.len() {
-        let raw = encode_flprod(products[i], fc.strings)! {
-            _ => return error DriverErr.LinkFailed,
-        }
-        encoded.push(raw);
-    }
-
-    var slices = Vec<Slice<u8>>.new();
-    for i in 0usize..encoded.len() {
-        slices.push(encoded[i].as_slice());
-    }
-
     let eff_mode = opts.hydrate_mode match {
         .auto_mode =>
             if opts.hydrate_mem_budget > 0u64 { HydrateMode.streaming } else { HydrateMode.parallel },
@@ -562,55 +831,25 @@ where
     }
 
     var link_cfg = LinkConfig.default_exec();
-    if backend == .tpde {
+    if backend == .tpde or eff_mode == .hotpatch {
         link_cfg.enable_icf = false;
         link_cfg.enable_ipra = false;
         link_cfg.enable_ext_tsp = false;
     }
 
-    -- Path 1 (Wild hot-patch): build initial slack/PLT layout and persist `.flpatch` index (fixes P1-2).
-    var flpatch_blob: ?Vec<u8> = null;
-    if eff_mode == .hotpatch {
-        var hp_inputs = Vec<InitialHotpatchInput>.new();
+    -- Path 3: True file-backed bounded-memory streaming ELF64 linker (`--hydrate-mem-budget`).
+    if eff_mode == .streaming {
+        var encoded = Vec<Vec<u8>>.with_capacity(products.len());
         for i in 0usize..products.len() {
-            let p = products.get_ref(i).unwrap();
-            continue while p.header.exports.is_empty();
-            let exp_sym = p.header.exports.get(0usize).unwrap().name;
-            let pwire = p.header.wire.*;
-            let ipra = p.header.ipra.*;
-            let bound_val: ?u32 = if ipra.certified_bound_bytes > 0u32 {
-                ipra.certified_bound_bytes
-            } else {
-                null
-            }
-            p.payload match {
-                .native_sections { sections, relocs: _, debug_bytes: _ } => {
-                    if not sections.is_empty() {
-                        hp_inputs
-                            .push(
-                                InitialHotpatchInput {
-                                    key: p.header.key.*,
-                                    export_sym: exp_sym,
-                                    interface_hash: pwire.interface_hash,
-                                    digest: pwire.cgu_digest,
-                                    code: sections.get_ref(0usize).unwrap().bytes.as_slice(),
-                                    certified_max_frame: bound_val,
-                                },
-                            );
-                    }
-                },
-                _ => {},
-            }
-        }
-        if not hp_inputs.is_empty() {
-            let hp = build_initial_hotpatch_image(hp_inputs.as_slice(), DEFAULT_BASE_VADDR)! {
+            let raw = encode_flprod(products.get_ref(i).unwrap(), fc.strings)! {
                 _ => return error DriverErr.LinkFailed,
             }
-            flpatch_blob = serialize_hotpatch_index(hp.state.ref);
+            encoded.push(raw);
         }
-    }
-
-    if eff_mode == .streaming {
+        var slices = Vec<Slice<u8>>.with_capacity(encoded.len());
+        for i in 0usize..encoded.len() {
+            slices.push(encoded.get_ref(i).unwrap().as_slice());
+        }
         let budget_bytes = if opts.hydrate_mem_budget > 0u64 {
             opts.hydrate_mem_budget.as(usize)
         } else {
@@ -622,16 +861,44 @@ where
             max_chunk_bytes: budget_bytes.min(16_777_216usize),
             separate_debug: opts.separate_debug,
         }
-        let out = link_path_streaming(slices.as_slice(), fc.strings, scfg)! {
+        let _stream_out = link_path_streaming_to_file(slices.as_slice(), fc.strings, output_path, scfg)! {
             _ => return error DriverErr.LinkFailed,
         }
-        return HydratedElfResult { elf_bytes: out.elf.bytes, hotpatch_index: flpatch_blob }
+        return;
     }
 
-    let out = link_path_parallel(slices.as_slice(), fc.strings, link_cfg)! {
+    -- Path 1: Try warm in-place `pwrite` hot-patch BEFORE doing any full ELF64 link!
+    var keys = Vec<CguAtomKey>.with_capacity(products.len());
+    for i in 0usize..products.len() {
+        keys.push(products.get_ref(i).unwrap().header.key.*);
+    }
+    let order = sort_indices_by_cgu_key(keys.as_slice())! {
         _ => return error DriverErr.LinkFailed,
     }
-    HydratedElfResult { elf_bytes: out.bytes, hotpatch_index: flpatch_blob }
+    if eff_mode == .hotpatch {
+        if try_warm_hotpatch_elf(output_path, products, order.as_slice()) {
+            return;
+        }
+    }
+
+    -- Path 2 (and Path 1 cold build / safe fallback): Zero-roundtrip `link_path_parallel_products`!
+    var prod_ptrs = Vec<*CguProduct<>>.with_capacity(products.len());
+    for i in 0usize..products.len() {
+        prod_ptrs.push(products.get_ref(i).unwrap());
+    }
+    let out = link_path_parallel_products(prod_ptrs.as_slice(), fc.strings, link_cfg)! {
+        _ => return error DriverErr.LinkFailed,
+    }
+    publish_file_atomic(output_path, out.bytes.as_slice(), true)!;
+
+    if eff_mode == .hotpatch {
+        let hp_state = build_rebased_hotpatch_state(fc, products, order.as_slice(), link_cfg)!;
+        let hp_blob = serialize_hotpatch_state(hp_state.ref)! {
+            _ => return error DriverErr.LinkFailed,
+        }
+        let hp_path = std.fmt.format("{}.flpatch", output_path);
+        publish_file_atomic(hp_path.as_str(), hp_blob.as_slice(), false)!;
+    }
 }
 
 fn publish_file_atomic(output_path: str, bytes: Slice<u8>, executable: bool) -> !DriverErr void {
@@ -956,9 +1223,15 @@ where
         products.push(rp);
     }
 
-    -- 3. Demand-pull strictly required `flurry_rt` atomic CGUs (`_start`, `flurry_ctx_switch`, `flurry_memcpy`, ...).
+    -- 3. Demand-pull strictly required `flurry_rt` atomic CGUs (`_start`, `flurry_ctx_switch`, `flurry_syscall0..6`, AVX2 `mem_ops`, ...).
     let pulled_rt =
-        pull_required_rt_cgus(fc, products.ref, entry_sym, atom_set.uses_capturing_continuations())!;
+        pull_required_rt_cgus(
+            fc,
+            products.ref,
+            entry_sym,
+            atom_set.uses_capturing_continuations(),
+            x86_feats.avx2,
+        )!;
 
     -- 4. Certify static call-closure `bounded_stack_bytes` across user + pulled `flurry_rt` CGUs!
     certify_user_closure_bounds(fc, user_metas.ref, pulled_rt.as_slice(), facts)!;
@@ -1206,17 +1479,11 @@ where
         return 0i32;
     }
 
-    let hydrated = hydrate_elf64_products(fc, products.ref, backend, opts)!;
-
     if cmd == .run_cmd {
         let base = std.env.temp_dir();
         let scratch = Scratch.create(base.as_str())!;
         let bin_path = join_paths(scratch.path.as_str(), "program");
-        publish_file_atomic(bin_path.as_str(), hydrated.elf_bytes.as_slice(), true)!;
-        if hydrated.hotpatch_index is idx_bytes? do {
-            let hp_path = std.fmt.format("{}.flpatch", bin_path.as_str());
-            publish_file_atomic(hp_path.as_str(), idx_bytes.as_slice(), false)!;
-        }
+        hydrate_and_publish_elf64(fc, products.ref, backend, opts, bin_path.as_str())!;
         var command = Command<>.new(bin_path.as_str());
         if req.run_args is args? do {
             let _ = command.args(args);
@@ -1228,11 +1495,7 @@ where
     }
 
     let output = native_build.destination(req, "")!;
-    publish_file_atomic(output.as_str(), hydrated.elf_bytes.as_slice(), true)!;
-    if hydrated.hotpatch_index is idx_bytes? do {
-        let hp_path = std.fmt.format("{}.flpatch", output.as_str());
-        publish_file_atomic(hp_path.as_str(), idx_bytes.as_slice(), false)!;
-    }
+    hydrate_and_publish_elf64(fc, products.ref, backend, opts, output.as_str())!;
     0i32
 }
 
@@ -1275,11 +1538,9 @@ where
         var facts = CguFactsTable<>.new();
         var products =
             compile_x86_products(fc, session.ref, atom_set.ref, facts.ref, backend, opts, entry_sym)!;
-        let hydrated = hydrate_elf64_products(fc, products.ref, backend, opts)!;
-
         let work = Scratch.create(base.as_str())!;
         let bin_path = join_paths(work.path.as_str(), "test_bin");
-        publish_file_atomic(bin_path.as_str(), hydrated.elf_bytes.as_slice(), true)!;
+        hydrate_and_publish_elf64(fc, products.ref, backend, opts, bin_path.as_str())!;
         var command = Command<>.new(bin_path.as_str());
         let then = Instant.now();
         let report = command.output()! {

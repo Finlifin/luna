@@ -20,7 +20,6 @@ use luna_egraph.{
     build_phase1_certified_rule_pool,
 }
 use luna_flow_ir.{
-    AtomGenDef,
     DEFAULT_INLINE_COST_BUDGET,
     FlowGraph,
     FlowNodeColdRow,
@@ -35,14 +34,14 @@ use luna_flow_ir.{
     InlineSummary,
     IsaFeatureMask as FlowIsaMask,
     LospreConfig,
-    RegClass as FlowRegClass,
     StateChainId,
+    analyze_flow_liveness,
     build_inline_summary,
     build_nesting_tree,
-    check_inline_gates,
     hoist_loop_invariants_with_lospre,
-    try_project_flow_to_spl,
-    try_run_spl_liveness,
+    if_convert_pure_gammas,
+    is_hot_inline_profitable,
+    promote_stack_slots_to_ssa,
     verify_flow_graph,
 }
 use luna_iir.IirUnit;
@@ -52,6 +51,8 @@ use requests.DriverErr;
 use std.prelude.*;
 
 pub const MAX_INLINE_SLICE_NODES: u32 = 48u32;
+pub const MAX_INLINE_ALWAYS_SLICE_NODES: u32 = 96u32;
+pub const MAX_INLINE_ROUNDS: u32 = 2u32;
 
 fn is_direct_self_recursive(unit: *IirUnit<>) -> bool {
     let me = unit.physical_key.*;
@@ -69,7 +70,21 @@ fn build_unit_summary(
     est_frame_delta: u32,
 ) -> InlineSummary<> {
     let is_rec = is_direct_self_recursive(unit);
-    build_inline_summary(graph, hint, req_features, est_frame_delta, is_rec, MAX_INLINE_SLICE_NODES)
+    let max_nodes = if hint == .always { MAX_INLINE_ALWAYS_SLICE_NODES } else { MAX_INLINE_SLICE_NODES }
+    build_inline_summary(graph, hint, req_features, est_frame_delta, is_rec, max_nodes)
+}
+
+fn region_is_inside_loop(graph: *FlowGraph<>, start_rid: FlowRegionId) -> bool {
+    var cur: ?FlowRegionId = start_rid;
+    var depth = 0u32;
+    while cur is rid? do {
+        break while depth >= 64u32;
+        let row? = graph.region_row(rid) else { break; }
+        return true while row.kind == .theta;
+        cur = row.parent;
+        depth += 1u32;
+    }
+    false
 }
 
 fn graph_has_drop_node(graph: *FlowGraph<>) -> bool {
@@ -221,10 +236,9 @@ fn try_splice_single_call(
     apply_nid: FlowNodeId,
     callee: *InlineSummary<>,
     gate_cfg: InlineGateConfig,
+    call_in_loop: bool,
 ) -> !DriverErr bool {
-    check_inline_gates(callee, gate_cfg)! {
-        _ => return false,
-    }
+    return false while not is_hot_inline_profitable(callee, gate_cfg, call_in_loop);
     return false while not is_spliceable_leaf_summary(callee);
 
     let apply_hot? = caller.hot_row(apply_nid) else { return false; }
@@ -470,39 +484,46 @@ fn run_cross_cgu_inlining_for_caller(
 
     var inlined_count: u32 = 0u32;
     var cur_frame_est = caller_frame_est;
-    let initial_nodes = caller.node_count();
 
-    for i in 0usize..initial_nodes {
-        let nid = FlowNodeId.from_index(i).unwrap();
-        let hot? = caller.hot_row(nid) else { continue; }
-        continue while hot.flags.is_dead or hot.op != .apply_direct;
-        let pkt? = caller.decode_packet(nid) else { continue; }
-        let imp_idx = caller.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
-        continue while imp_idx >= caller_imports.len();
-        let callee_sym = caller_imports[imp_idx].*;
+    -- 2-round bottom-up cross-CGU inlining with `is_hot_inline_profitable` (4x loop boost).
+    for round in 0u32..MAX_INLINE_ROUNDS {
+        var round_inlined: u32 = 0u32;
+        let scan_nodes = caller.node_count();
+        for i in 0usize..scan_nodes {
+            let nid = FlowNodeId.from_index(i).unwrap();
+            let hot? = caller.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead or hot.op != .apply_direct;
+            let pkt? = caller.decode_packet(nid) else { continue; }
+            let imp_idx = caller.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+            continue while imp_idx >= caller_imports.len();
+            let callee_sym = caller_imports[imp_idx].*;
+            let in_loop = region_is_inside_loop(caller, hot.region);
 
-        for si in 0usize..all_syms.len() {
-            continue while all_syms[si].* != callee_sym;
-            let callee_sum = summaries[si];
-            continue while callee_sum.callee_key.* == caller.physical_key.*;
-            let cfg = InlineGateConfig {
-                caller_features: caller_features,
-                caller_budget: FrameBudget {
-                    current_est_bytes: cur_frame_est,
-                    certified_max_bytes: caller_plan.max_frame_bytes.*,
-                },
-                caller_is_cold: caller_is_cold,
-                current_depth: 0u32,
-                cost_budget: DEFAULT_INLINE_COST_BUDGET,
+            for si in 0usize..all_syms.len() {
+                continue while all_syms[si].* != callee_sym;
+                let callee_sum = summaries[si];
+                continue while callee_sum.callee_key.* == caller.physical_key.*;
+                let cfg = InlineGateConfig {
+                    caller_features: caller_features,
+                    caller_budget: FrameBudget {
+                        current_est_bytes: cur_frame_est,
+                        certified_max_bytes: caller_plan.max_frame_bytes.*,
+                    },
+                    caller_is_cold: caller_is_cold,
+                    current_depth: round,
+                    cost_budget: DEFAULT_INLINE_COST_BUDGET,
+                }
+                let did_splice = try_splice_single_call(pool, caller, nid, callee_sum, cfg, in_loop)!;
+                if did_splice {
+                    inlined_count += 1u32;
+                    round_inlined += 1u32;
+                    cur_frame_est = cur_frame_est.saturating_add(callee_sum.est_frame_delta_bytes.*);
+                    dep_hashes.push(callee_sum.summary_hash.*);
+                }
+                break;
             }
-            let did_splice = try_splice_single_call(pool, caller, nid, callee_sum, cfg)!;
-            if did_splice {
-                inlined_count += 1u32;
-                cur_frame_est = cur_frame_est.saturating_add(callee_sum.est_frame_delta_bytes.*);
-                dep_hashes.push(callee_sum.summary_hash.*);
-            }
-            break;
         }
+        break while round_inlined == 0u32;
     }
     inlined_count
 }
@@ -519,10 +540,14 @@ fn prepare_phase1_rule_pool(active_features: PipelineIsaMask) -> !DriverErr usiz
 }
 
 {-
-    Run mid-end FlowIR analyses (`NestingTree`, SPL-PCSP liveness), canonical `luna_egraph`
-    in-place `FlowTx` writeback (`apply_aegraph_to_flow` at `-O1`, `apply_statewalk_extraction_to_flow`
-    at `max-opt`/`release_safe`/`release_small`), and HO-DOSL `separated`-guarded + LOSPRE
-    register-pressure-capped loop-invariant hoisting (`hoist_loop_invariants_with_lospre`).
+    Run Wave-3 mid-end FlowIR pipeline:
+      1. `NestingTree` structural analysis;
+      2. RVSDG Mem2Reg (`promote_stack_slots_to_ssa`) promoting non-address-taken slots to SSA;
+      3. Pure `Gamma -> cmov_select` branchless if-conversion (`if_convert_pure_gammas`);
+      4. Real `FlowGraph -> AtomGenDef` SPL-PCSP $O(n)$ liveness (`analyze_flow_liveness`);
+      5. Canonical `luna_egraph` `FlowTx` writeback (`apply_aegraph_to_flow` at `-O1`,
+         `apply_statewalk_extraction_to_flow` at `max-opt`/`release_safe`/`release_small`);
+      6. HO-DOSL `separated`-guarded + LOSPRE register-pressure-capped loop-invariant hoisting.
 -}
 fn optimize_flow_midend(
     graph: *FlowGraph<>,
@@ -533,16 +558,15 @@ fn optimize_flow_midend(
     let _nest = build_nesting_tree(graph);
     return while profile == .debug;
 
-    let skel = try_project_flow_to_spl(graph)! {
+    let _m2r = promote_stack_slots_to_ssa(graph)! {
         _ => return error DriverErr.CompilationFailed,
     }
-    var gen_defs = Vec<AtomGenDef>.new();
-    for _ in 0usize..skel.node_count() {
-        gen_defs.push(AtomGenDef.EMPTY);
+
+    let _ifc = if_convert_pure_gammas(graph)! {
+        _ => return error DriverErr.CompilationFailed,
     }
-    var var_classes = Vec<FlowRegClass>.new();
-    var_classes.push(FlowRegClass.gpr);
-    let _live = try_run_spl_liveness(skel.ref, gen_defs.as_slice(), var_classes.as_slice())! {
+
+    let live = analyze_flow_liveness(graph)! {
         _ => return error DriverErr.CompilationFailed,
     }
 
@@ -566,8 +590,12 @@ fn optimize_flow_midend(
 
     -- HO-DOSL `separated`-guarded + LOSPRE pressure-capped loop-invariant hoisting on high-opt tracks.
     if profile == .max_opt or profile == .release_safe {
-        let _hoist = hoist_loop_invariants_with_lospre(graph, LospreConfig.X86_64_DEFAULT, 2u16)! {
+        let _hoist = hoist_loop_invariants_with_lospre(graph, LospreConfig.X86_64_DEFAULT, live.peak_gpr)! {
             _ => return error DriverErr.CompilationFailed,
         }
+    }
+
+    verify_flow_graph(graph)! {
+        _ => return error DriverErr.CompilationFailed,
     }
 }

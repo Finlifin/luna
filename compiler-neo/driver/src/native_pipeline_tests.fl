@@ -7,11 +7,24 @@
 -}
 use engine.DriverEngine;
 use linker.Scratch;
-use luna_hydrate.is_valid_wasm_header;
+use luna_hydrate.{
+    FLPATCH_MAGIC,
+    FLPATCH_VERSION,
+    HotpatchState,
+    deserialize_hotpatch_state,
+    is_valid_wasm_header,
+}
 use requests.{BackendKind, HydrateMode, SemanticRequest, SessionOptions, TargetCpuProfile}
 use std.path.join_paths;
 use std.prelude.*;
 use std.process.Command;
+
+fn read_hotpatch_state(path: str) -> HotpatchState {
+    let bytes = std.fs.read_str(path).unwrap();
+    deserialize_hotpatch_state(bytes.as_slice())! {
+        _ => std.panic.panic("failed to deserialize .flpatch state"),
+    }
+}
 
 fn run_built_elf(path: str) -> i32 {
     var cmd = Command<>.new(path);
@@ -86,13 +99,19 @@ test p13_tpde_and_max_opt_compile_hydrate_and_execute_identical_elf64 {
             .unwrap();
     std.panic.assert_eq(r1.exit_code, 0i32);
 
-    -- Verify Path 1 persisted the `.flpatch` index starting with "FLPATCH1"
+    -- Verify Path 1 persisted the canonical `.flpatch` index (`FLPATCH_MAGIC` "LFLP") and round-trips cleanly!
     let hp_idx_path = std.fmt.format("{}.flpatch", bin_p1.as_str());
     let hp_bytes = std.fs.read_str(hp_idx_path.as_str()).unwrap();
-    std.panic.assert(hp_bytes.len() >= 48usize);
-    std.panic.assert_eq(hp_bytes.get(0usize), 0x46u8); -- 'F'
-    std.panic.assert_eq(hp_bytes.get(1usize), 0x4Cu8); -- 'L'
-    std.panic.assert_eq(hp_bytes.get(2usize), 0x50u8); -- 'P'
+    std.panic.assert(hp_bytes.len() >= 76usize);
+    std.panic.assert_eq(hp_bytes.get(0usize), 0x4Cu8); -- 'L' (0x504C_464C LE)
+    std.panic.assert_eq(hp_bytes.get(1usize), 0x46u8); -- 'F'
+    std.panic.assert_eq(hp_bytes.get(2usize), 0x4Cu8); -- 'L'
+    std.panic.assert_eq(hp_bytes.get(3usize), 0x50u8); -- 'P'
+    let _ = FLPATCH_MAGIC;
+    let _ = FLPATCH_VERSION;
+    let hp_state = read_hotpatch_state(hp_idx_path.as_str());
+    std.panic.assert_eq(hp_state.patch_generation, 0u32);
+    std.panic.assert(hp_state.entries.len() >= 2usize);
 
     let b2 = std.fs.read_str(bin_p2.as_str()).unwrap();
     let b3 = std.fs.read_str(bin_p3.as_str()).unwrap();
@@ -191,11 +210,11 @@ test p13_max_frame_attribute_enforces_certified_bound_on_native_tracks {
         opts.opt_level = if bi == 0usize { 0u8 } else { 2u8 }
         var engine = DriverEngine<>.new(opts);
 
-        -- Tight bound (8B < base/local frame) must fail compilation cleanly on both TPDE and max-opt!
+        -- Tight bound (8B < escaped 16B local array frame) must fail compilation cleanly on both TPDE and max-opt!
         engine
             .set_overlay(
                 src_path.as_str(),
-                "^{ __flurry_codegen_max_frame: 8u32 } pub fn main() -> i32 { var a = 10i32; var b = 32i32; a = a + b; a }",
+                "^{ __flurry_codegen_max_frame: 8u32 } pub fn main() -> i32 { var buf = [10i64, 32i64]; let p = buf.ref; p[0usize].*.as(i32) + p[1usize].*.as(i32) }",
             )
             .unwrap();
         let tight = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
@@ -348,4 +367,104 @@ test p13_comptime_const_attr_eval_and_official_package_authority {
     let ok = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
     std.panic.assert(ok.diagnostics.is_empty());
     std.panic.assert_eq(ok.exit_code, 42i32);
+}
+
+test p13_wave3_warm_hotpatch_in_place_and_no_op_rebuild {
+    let src_path = std.fmt.format("/tmp/luna-p13-hotpatch-{}.fl", std.process.id());
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let bin_path = join_paths(scratch.path.as_str(), "hotpatch_prog");
+    let hp_path = std.fmt.format("{}.flpatch", bin_path.as_str());
+
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.tpde;
+    opts.opt_level = 0u8;
+    opts.hydrate_mode = HydrateMode.hotpatch;
+    var engine = DriverEngine<>.new(opts);
+
+    -- 1. Cold Path-1 build: emits ELF64 + canonical ELF64-rebased `.flpatch` (generation 0).
+    engine
+        .set_overlay(src_path.as_str(), "pub fn main() -> i32 { let a = 20i32; let b = 21i32; a + b }")
+        .unwrap();
+    let r0 =
+        engine
+            .execute_semantic(
+                .build_cmd(.native_object),
+                SemanticRequest { path: src_path.as_str(), output: bin_path.as_str() },
+            )
+            .unwrap();
+    std.panic.assert(r0.diagnostics.is_empty());
+    std.panic.assert_eq(r0.exit_code, 0i32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 41i32);
+    let hp0 = read_hotpatch_state(hp_path.as_str());
+    std.panic.assert_eq(hp0.patch_generation, 0u32);
+
+    -- 2. Warm body-only edit: `patch_elf_file_in_place` patches `main` directly in place (generation 1)!
+    engine
+        .set_overlay(src_path.as_str(), "pub fn main() -> i32 { let a = 20i32; let b = 22i32; a + b }")
+        .unwrap();
+    let r1 =
+        engine
+            .execute_semantic(
+                .build_cmd(.native_object),
+                SemanticRequest { path: src_path.as_str(), output: bin_path.as_str() },
+            )
+            .unwrap();
+    std.panic.assert(r1.diagnostics.is_empty());
+    std.panic.assert_eq(r1.exit_code, 0i32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 42i32);
+    let hp1 = read_hotpatch_state(hp_path.as_str());
+    std.panic.assert_eq(hp1.patch_generation, 1u32);
+
+    -- 3. Identical rebuild: zero dirty CGUs -> clean no-op fast path (generation remains 1).
+    let r2 =
+        engine
+            .execute_semantic(
+                .build_cmd(.native_object),
+                SemanticRequest { path: src_path.as_str(), output: bin_path.as_str() },
+            )
+            .unwrap();
+    std.panic.assert(r2.diagnostics.is_empty());
+    std.panic.assert_eq(r2.exit_code, 0i32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 42i32);
+    let hp2 = read_hotpatch_state(hp_path.as_str());
+    std.panic.assert_eq(hp2.patch_generation, 1u32);
+}
+
+test p13_wave3_gamma_switch_multiword_struct_and_err_catch {
+    let src_path = std.fmt.format("/tmp/luna-p13-w3abi-{}.fl", std.process.id());
+    let source =
+        "enum Op { k0, k1, k2, k3, k4, k5, }\nenum MyErr { Bad, }\nstruct Triple { a: i32, b: i32, c: i32, }\nfn score(op: Op) -> i32 {\n    op match {\n        .k0 => 10i32,\n        .k1 => 11i32,\n        .k2 => 12i32,\n        .k3 => 13i32,\n        .k4 => 20i32,\n        .k5 => 15i32,\n    }\n}\npub fn main() -> i32 {\n    let t = Triple { a: 7i32, b: 8i32, c: 7i32 }\n    let base = t.a + t.b + t.c;\n    let bonus = score(Op.k4);\n    let ok_v: !MyErr i32 = base + bonus;\n    let err_v: !MyErr i32 = error MyErr.Bad;\n    let a = ok_v! { _ => 1i32 }\n    let b = err_v! { _ => 0i32 }\n    a + b\n}\n";
+
+    let backends = [BackendKind.tpde, BackendKind.max_opt];
+    for bi in 0usize..2usize {
+        var opts = SessionOptions.default_options();
+        opts.no_cache = true;
+        opts.backend = backends[bi].*;
+        opts.opt_level = if bi == 0usize { 0u8 } else { 2u8 }
+        var engine = DriverEngine<>.new(opts);
+        engine.set_overlay(src_path.as_str(), source).unwrap();
+        let run = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+        std.panic.assert(run.diagnostics.is_empty());
+        std.panic.assert_eq(run.exit_code, 42i32);
+    }
+}
+
+test p13_wave3_max_opt_mem2reg_if_convert_and_hot_loop_inline {
+    let src_path = std.fmt.format("/tmp/luna-p13-w3opt-{}.fl", std.process.id());
+    let source =
+        "fn add_step(acc: i32, delta: i32) -> i32 { acc + delta }\npub fn main() -> i32 {\n    var sum = 0i32;\n    var i = 0i32;\n    while i < 20i32 {\n        i = i + 1i32;\n        if i == 3i32 { continue; }\n        if i == 10i32 { break; }\n        sum = add_step(sum, i);\n    }\n    if sum == 42i32 { sum } else { 1i32 }\n}\n";
+
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.max_opt;
+    opts.opt_level = 2u8;
+    opts.target_cpu = TargetCpuProfile.x86_64_v3;
+    var engine = DriverEngine<>.new(opts);
+    engine.set_overlay(src_path.as_str(), source).unwrap();
+
+    let run = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(run.diagnostics.is_empty());
+    std.panic.assert_eq(run.exit_code, 42i32);
 }
