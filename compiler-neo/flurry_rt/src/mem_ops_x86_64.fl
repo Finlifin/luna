@@ -526,11 +526,11 @@ pub fn flurry_memcmp_avx2_x86_64_bytes() -> Vec<u8> {
     a.emit([0x48u8, 0xFFu8, 0xCAu8].as_slice()); -- dec rdx
     a.emit_jmp32_to(loop1);
 
-    -- Equal return path (`eax = 0`)
+    -- Equal return path (`eax = 0`) & scalar diff return (`cdqe` sign-extends `eax` into `rax`)
     a.patch_here(j_eq2);
     a.emit([0x31u8, 0xC0u8].as_slice()); -- xor eax, eax
     a.patch_here(j_ret_diff);
-    a.emit([0xC5u8, 0xF8u8, 0x77u8, 0xC3u8].as_slice()); -- vzeroupper; ret
+    a.emit([0x48u8, 0x98u8, 0xC5u8, 0xF8u8, 0x77u8, 0xC3u8].as_slice()); -- cdqe; vzeroupper; ret
     a.patch_here(j_eq0);
     a.patch_here(j_eq1);
     a.emit([0xC3u8].as_slice()); -- ret (no YMM touched)
@@ -557,13 +557,13 @@ pub fn flurry_memcmp_avx2_x86_64_bytes() -> Vec<u8> {
     a.patch_here(j_bsf_eax);
     a.emit([0x0Fu8, 0xBCu8, 0xC8u8].as_slice()); -- bsf ecx, eax
 
-    -- Return `(u8)[rdi + rcx] - (u8)[rsi + rcx]`
+    -- Return `(u8)[rdi + rcx] - (u8)[rsi + rcx]` sign-extended into `rax` (`cdqe`)
     a.patch_here(j_diff_at_rcx_0);
     a.patch_here(j_diff_at_rcx_1);
     a.emit([0x0Fu8, 0xB6u8, 0x04u8, 0x0Fu8].as_slice()); -- movzx eax, byte ptr [rdi + rcx]
     a.emit([0x0Fu8, 0xB6u8, 0x14u8, 0x0Eu8].as_slice()); -- movzx edx, byte ptr [rsi + rcx]
     a.emit([0x29u8, 0xD0u8].as_slice()); -- sub eax, edx
-    a.emit([0xC5u8, 0xF8u8, 0x77u8, 0xC3u8].as_slice()); -- vzeroupper; ret
+    a.emit([0x48u8, 0x98u8, 0xC5u8, 0xF8u8, 0x77u8, 0xC3u8].as_slice()); -- cdqe; vzeroupper; ret
     a.finish()
 }
 
@@ -633,7 +633,7 @@ pub pure fn flurry_memset_baseline_x86_64_bytes() -> Array<u8, 16usize> {
     ]
 }
 
-pub pure fn flurry_memcmp_baseline_x86_64_bytes() -> Array<u8, 26usize> {
+pub pure fn flurry_memcmp_baseline_x86_64_bytes() -> Array<u8, 28usize> {
     [
         0x31u8,
         0xC0u8,
@@ -641,7 +641,7 @@ pub pure fn flurry_memcmp_baseline_x86_64_bytes() -> Array<u8, 26usize> {
         0x85u8,
         0xD2u8,
         0x74u8,
-        0x12u8,
+        0x14u8,
         0x48u8,
         0x89u8,
         0xD1u8,
@@ -649,7 +649,7 @@ pub pure fn flurry_memcmp_baseline_x86_64_bytes() -> Array<u8, 26usize> {
         0xF3u8,
         0xA6u8,
         0x74u8,
-        0x0Au8,
+        0x0Cu8,
         0x0Fu8,
         0xB6u8,
         0x47u8,
@@ -660,6 +660,8 @@ pub pure fn flurry_memcmp_baseline_x86_64_bytes() -> Array<u8, 26usize> {
         0xFFu8,
         0x29u8,
         0xC8u8,
+        0x48u8,
+        0x98u8,
         0xC3u8,
     ]
 }

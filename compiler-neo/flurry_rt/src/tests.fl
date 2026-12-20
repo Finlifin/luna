@@ -775,5 +775,13 @@ test wave3_syscall0_to_6_osdc_seed_and_avx2_memops_stubs {
     std.panic.assert_eq(flurry_memcpy_baseline_x86_64_bytes().len(), 10usize);
     std.panic.assert_eq(flurry_memmove_baseline_x86_64_bytes().len(), 35usize);
     std.panic.assert_eq(flurry_memset_baseline_x86_64_bytes().len(), 16usize);
-    std.panic.assert_eq(flurry_memcmp_baseline_x86_64_bytes().len(), 26usize);
+    let cmp_base = flurry_memcmp_baseline_x86_64_bytes();
+    std.panic.assert_eq(cmp_base.len(), 28usize);
+
+    -- Verify `cdqe` (`48 98`) sign-extension before `ret` / `vzeroupper; ret`
+    std.panic.assert_eq(cmp_base[25usize].*, 0x48u8);
+    std.panic.assert_eq(cmp_base[26usize].*, 0x98u8);
+    std.panic.assert_eq(cmp_base[27usize].*, 0xC3u8);
+    std.panic.assert_eq(cmp_avx2.get(cmp_avx2.len() - 6usize).unwrap(), 0x48u8);
+    std.panic.assert_eq(cmp_avx2.get(cmp_avx2.len() - 5usize).unwrap(), 0x98u8);
 }

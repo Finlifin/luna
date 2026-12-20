@@ -45,6 +45,7 @@ use elf64_emit.{
     encode_relr,
     pread_exact_at,
     verify_zero_flurry_tls,
+    write_u32_le_at,
 }
 use errors.HydrateErr;
 use gc_icf.{GcSecNode, IcfSectionInput, run_gc_sections, run_safe_icf}
@@ -97,6 +98,8 @@ use luna_pipeline.{
 }
 use path_hotpatch.{
     DirtyCguPatch,
+    FLPATCH_MAGIC,
+    FLPATCH_VERSION,
     FallbackReason,
     HotpatchOutcome,
     InitialHotpatchInput,
@@ -2253,4 +2256,320 @@ test wave3_parallel_products_file_streaming_ipra_nop_and_flpatch {
     let _ = linux.unlink_str(hp_path.as_str());
     std.panic.assert_eq(tramp_check[0usize].*, X86_JMP_REL32_OPCODE);
     std.panic.assert_eq(restored.patch_generation, 2u32);
+}
+
+test wave4_fast_debug_link_bit_identity_and_warm_hotpatch_perf {
+    var strings = StringPool<>.new();
+
+    -- 1. Build 3-CGU program (`_start` + live `leaf` + dead `unused_fn` with duplicate body)
+    --    and prove `LinkConfig.default_debug()` (`fast_debug_link == true`) skips GC/ICF/IPRA/Ext-TSP
+    --    while preserving 100% bit-for-bit identity across ALL FOUR linkers (Path 2 == Path 3)!
+    let start_code =
+        [0x41u8, 0x56u8, 0x90u8, 0x90u8, 0x90u8, 0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
+    var s_hdr =
+        CguProductHeader<>
+            .new(make_atom_key(4001u32), HydrateGroupId.primary, ProductPayloadKind.native_sections);
+    var s_ipra = IpraFnSummary.empty();
+    s_ipra.abi_flags = builtin.math.bit_or(IPRA_FLAG_FLURRY_FAST, IPRA_FLAG_HAS_CERTIFIED_BOUND);
+    s_ipra.actual_frame_bytes = 32u32;
+    s_ipra.certified_bound_bytes = 64u32;
+    s_hdr.ipra = s_ipra;
+    s_hdr
+        .patch_points
+        .push(
+            PatchPointEntry {
+                section_idx: 0u16,
+                reg_id: 14u8,
+                patch_kind: 0u8,
+                offset: 0u32,
+                byte_len: 5u16,
+                frame_delta_bytes: 8u16,
+                _pad0: 0u32,
+            },
+        );
+    var s_bytes = Vec<u8>.with_capacity(start_code.len());
+    for i in 0usize..start_code.len() {
+        s_bytes.push(start_code[i].*);
+    }
+    var s_relocs = Vec<CompactReloc>.new();
+    s_relocs
+        .push(
+            CompactReloc {
+                section_idx: 0u16,
+                kind: R_X86_64_PLT32,
+                _pad0: 0u8,
+                offset: 6u32,
+                target: DiskHandle.imported_at(0u32).unwrap(),
+                addend: -4i32,
+            },
+        );
+    let s_toc = SectionToc {
+        kind: SectionKind.text_hot,
+        align_log2: 4u8,
+        icf_flags: SECTION_FLAG_EXECUTABLE,
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: 0u32,
+        byte_len: s_bytes.len().as(u32),
+        reloc_start: 0u32,
+        reloc_count: 1u32,
+        canonical_content_hash: compute_canonical_section_hash(
+            SectionKind.text_hot,
+            4u8,
+            SECTION_FLAG_EXECUTABLE,
+            s_bytes.as_slice(),
+            s_relocs.as_slice(),
+        ),
+    }
+    s_hdr.section_tocs.push(s_toc);
+    s_hdr.section_names.push(strings.intern(".text").unwrap());
+    s_hdr
+        .exports
+        .push(
+            ExportedSymbol {
+                name: strings.intern("_start").unwrap(),
+                section_idx: 0u16,
+                visibility: SymbolVisibility.global_export,
+                offset: 0u32,
+                size: s_bytes.len().as(u32),
+                align: 16u32,
+            },
+        );
+    s_hdr
+        .imports
+        .push(
+            ImportedRef {
+                symbol: strings.intern("leaf_fn").unwrap(),
+                expected_interface: null,
+                is_extern_c: false,
+                is_weak_extern: false,
+            },
+        );
+    var s_secs = Vec<SectionBlob<>>.new();
+    s_secs.push(SectionBlob<> { toc: s_toc, bytes: s_bytes });
+    var prod_start = CguProduct<> {
+        header: s_hdr,
+        payload: ProductPayload<>
+            .native_sections { sections: s_secs, relocs: s_relocs, debug_bytes: Vec<u8>.new() },
+    }
+
+    let leaf_code = [0xB8u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
+    var l_hdr =
+        CguProductHeader<>
+            .new(make_atom_key(4002u32), HydrateGroupId.primary, ProductPayloadKind.native_sections);
+    var l_bytes = Vec<u8>.with_capacity(leaf_code.len());
+    for i in 0usize..leaf_code.len() {
+        l_bytes.push(leaf_code[i].*);
+    }
+    let l_toc = SectionToc {
+        kind: SectionKind.text_hot,
+        align_log2: 4u8,
+        icf_flags: builtin.math.bit_or(SECTION_FLAG_EXECUTABLE, SECTION_FLAG_ICF_ELIGIBLE),
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: 0u32,
+        byte_len: l_bytes.len().as(u32),
+        reloc_start: 0u32,
+        reloc_count: 0u32,
+        canonical_content_hash: compute_canonical_section_hash(
+            SectionKind.text_hot,
+            4u8,
+            builtin.math.bit_or(SECTION_FLAG_EXECUTABLE, SECTION_FLAG_ICF_ELIGIBLE),
+            l_bytes.as_slice(),
+            Slice<CompactReloc>.empty(),
+        ),
+    }
+    l_hdr.section_tocs.push(l_toc);
+    l_hdr.section_names.push(strings.intern(".text").unwrap());
+    l_hdr
+        .exports
+        .push(
+            ExportedSymbol {
+                name: strings.intern("leaf_fn").unwrap(),
+                section_idx: 0u16,
+                visibility: SymbolVisibility.global_export,
+                offset: 0u32,
+                size: l_bytes.len().as(u32),
+                align: 16u32,
+            },
+        );
+    var l_secs = Vec<SectionBlob<>>.new();
+    l_secs.push(SectionBlob<> { toc: l_toc, bytes: l_bytes });
+    let prod_leaf = CguProduct<> {
+        header: l_hdr,
+        payload: ProductPayload<>
+            .native_sections {
+            sections: l_secs,
+            relocs: Vec<CompactReloc>.new(),
+            debug_bytes: Vec<u8>.new(),
+        },
+    }
+
+    var d_hdr =
+        CguProductHeader<>
+            .new(make_atom_key(4003u32), HydrateGroupId.primary, ProductPayloadKind.native_sections);
+    var d_bytes = Vec<u8>.with_capacity(leaf_code.len());
+    for i in 0usize..leaf_code.len() {
+        d_bytes.push(leaf_code[i].*);
+    }
+    d_hdr.section_tocs.push(l_toc);
+    d_hdr.section_names.push(strings.intern(".text").unwrap());
+    d_hdr
+        .exports
+        .push(
+            ExportedSymbol {
+                name: strings.intern("dead_dup_fn").unwrap(),
+                section_idx: 0u16,
+                visibility: SymbolVisibility.global_export,
+                offset: 0u32,
+                size: d_bytes.len().as(u32),
+                align: 16u32,
+            },
+        );
+    var d_secs = Vec<SectionBlob<>>.new();
+    d_secs.push(SectionBlob<> { toc: l_toc, bytes: d_bytes });
+    let prod_dead = CguProduct<> {
+        header: d_hdr,
+        payload: ProductPayload<>
+            .native_sections {
+            sections: d_secs,
+            relocs: Vec<CompactReloc>.new(),
+            debug_bytes: Vec<u8>.new(),
+        },
+    }
+
+    let raw_s = encode_flprod(prod_start.ref, strings.ref).unwrap();
+    let raw_l = encode_flprod(prod_leaf.ref, strings.ref).unwrap();
+    let raw_d = encode_flprod(prod_dead.ref, strings.ref).unwrap();
+    let dbg_cfg = LinkConfig.default_debug();
+    std.panic.assert(dbg_cfg.fast_debug_link);
+    std.panic.assert_eq(LinkConfig.default_exec().with_fast_debug_link(), dbg_cfg);
+
+    let out_direct = do {
+        let prod_ptrs = [prod_dead.ref, prod_leaf.ref, prod_start.ref];
+        unwrap_ok(link_path_parallel_products(prod_ptrs.as_slice(), strings.ref, dbg_cfg))
+    }
+    let fl_slices = [raw_d.as_slice(), raw_l.as_slice(), raw_s.as_slice()];
+    let out_p2 = unwrap_ok(link_path_parallel(fl_slices.as_slice(), strings.ref, dbg_cfg));
+    let scfg = StreamingLinkConfig {
+        link: dbg_cfg,
+        mem_budget_bytes: 16384usize,
+        max_chunk_bytes: 4096usize,
+        separate_debug: false,
+    }
+    let out_p3_mem = unwrap_ok(link_path_streaming(fl_slices.as_slice(), strings.ref, scfg));
+
+    let pid = std.process.id();
+    let stream_path = std.fmt.format("/tmp/luna_hydrate_w4_dbg_{}", pid);
+    let out_p3_file =
+        unwrap_ok(
+            link_path_streaming_to_file(fl_slices.as_slice(), strings.ref, stream_path.as_str(), scfg),
+        );
+    var disk_bytes = Vec<u8>.with_capacity(out_p3_file.bytes_written.as(usize));
+    for _ in 0usize..out_p3_file.bytes_written.as(usize) {
+        disk_bytes.push(0u8);
+    }
+    let rfd = linux.open_str(stream_path.as_str(), linux.read_only, 0u32);
+    std.panic.assert(not linux.is_syscall_err(rfd));
+    pread_exact_at(rfd.as(i32), 0u64, disk_bytes.as_slice()).unwrap();
+    let _ = unsafe { linux.close(rfd.as(i32)) }
+    let _ = linux.unlink_str(stream_path.as_str());
+
+    -- Assert 4-way bit-for-bit identity under `fast_debug_link` AND release passes skipped!
+    std.panic.assert_eq(out_direct.build_id, out_p2.build_id);
+    std.panic.assert_eq(out_p3_mem.elf.build_id, out_p2.build_id);
+    std.panic.assert_eq(out_p3_file.build_id, out_p2.build_id);
+    std.panic.assert_eq(out_p2.icf_folded_count, 0usize);
+    std.panic.assert_eq(out_p2.gc_dead_count, 0usize);
+    std.panic.assert_eq(out_p2.ipra_saved_bytes, 0u64);
+    std.panic.assert_eq(out_p2.live_cgu_count, 3usize);
+    let toff = out_p2.layout.text_file_off.as(usize);
+    std.panic.assert_eq(out_p2.bytes.get(toff).unwrap(), 0x41u8); -- IPRA NOP NOT applied in debug mode
+    for i in 0usize..out_p2.bytes.len() {
+        let want = out_p2.bytes.get(i).unwrap();
+        std.panic.assert_eq(out_direct.bytes.get(i).unwrap(), want);
+        std.panic.assert_eq(out_p3_mem.elf.bytes.get(i).unwrap(), want);
+        std.panic.assert_eq(disk_bytes.get(i).unwrap(), want);
+    }
+
+    -- CertifiedBound gate MUST STILL fail hard even under `fast_debug_link == true`!
+    var prod_start_bad = decode_flprod_full(raw_s.as_slice(), strings.ref)! {
+        _ => std.panic.panic("unexpected decode failure"),
+    }
+    prod_start_bad.header.ipra.actual_frame_bytes = 96u32;
+    let prod_ptrs_bad = [prod_dead.ref, prod_leaf.ref, prod_start_bad.ref];
+    let bad_bound = link_path_parallel_products(prod_ptrs_bad.as_slice(), strings.ref, dbg_cfg);
+    std.panic.assert(bad_bound matches error HydrateErr.CertifiedBoundExceeded);
+
+    -- 2. Hostile / corrupted `.flpatch` entry_count MUST fail cleanly with `CorruptProductFormat` (no OOM!)
+    var corrupt = Vec<u8>.with_capacity(76usize);
+    for _ in 0usize..76usize {
+        corrupt.push(0u8);
+    }
+    let _ = write_u32_le_at(corrupt.as_slice(), 0usize, FLPATCH_MAGIC);
+    let _ = write_u32_le_at(corrupt.as_slice(), 4usize, FLPATCH_VERSION);
+    let _ = write_u32_le_at(corrupt.as_slice(), 68usize, 0x7FFF_FFFFu32);
+    let corrupt_res = deserialize_hotpatch_state(corrupt.as_slice());
+    std.panic.assert(corrupt_res matches error HydrateErr.CorruptProductFormat);
+
+    -- 3. 100-CGU warm Path-1 `.flpatch` round-trip + in-place `pwrite` speed check
+    let stub_v1 = [0xB8u8, 0x01u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
+    var inputs = Vec<InitialHotpatchInput>.with_capacity(100usize);
+    for i in 0usize..100usize {
+        let nm = std.fmt.format("w4_fn_{}", i);
+        inputs
+            .push(
+                InitialHotpatchInput {
+                    key: make_atom_key(4100u32 + i.as(u32)),
+                    export_sym: strings.intern(nm.as_str()).unwrap(),
+                    interface_hash: Digest128.ZERO,
+                    digest: Digest256.sha256_str(nm.as_str()),
+                    code: stub_v1.as_slice(),
+                    certified_max_frame: 128u32,
+                },
+            );
+    }
+    let hp = unwrap_ok(build_initial_hotpatch_image(inputs.as_slice(), DEFAULT_BASE_VADDR));
+    let hp_path = std.fmt.format("/tmp/luna_hydrate_w4_hp_{}", pid);
+    let hp_tmp = std.fmt.format("/tmp/luna_hydrate_w4_hp_{}.tmp", pid);
+    atomic_publish_file(hp_path.as_str(), hp_tmp.as_str(), hp.image.as_slice(), false).unwrap();
+    let flpatch_blob = serialize_hotpatch_state(hp.state.ref).unwrap();
+
+    let t0 = std.time.Instant.now();
+    var restored = unwrap_ok(deserialize_hotpatch_state(flpatch_blob.as_slice()));
+    let stub_v2 = [0xB8u8, 0x7Bu8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
+    let warm_out =
+        unwrap_ok(
+            patch_elf_file_in_place(
+                hp_path.as_str(),
+                restored.ref,
+                DirtyCguPatch {
+                    cgu_idx: 42usize,
+                    new_interface_hash: Digest128.ZERO,
+                    new_digest: Digest256.sha256_str("w4_fn_42_v2"),
+                    new_code: stub_v2.as_slice(),
+                    new_frame_bytes: 32u32,
+                    outbound_relocs: Slice<CompactReloc>.empty(),
+                    outbound_target_plt_slots: Slice<u32>.empty(),
+                },
+                1usize,
+            ),
+        );
+    let next_blob = serialize_hotpatch_state(restored.ref).unwrap();
+    let elapsed_ms = t0.elapsed().as_millis();
+
+    std.panic.assert(warm_out matches .patched_in_place { cgu_idx: 42usize, bytes_written: 6usize });
+    std.panic.assert_eq(next_blob.len(), flpatch_blob.len());
+    std.panic.assert_eq(restored.patch_generation, 1u32);
+    std.panic.assert(elapsed_ms < 50u128);
+
+    -- Verify patched byte at CGU 42's file_off on disk == `0x7B` and unlink temp binary
+    var check6 = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8];
+    let cfd = linux.open_str(hp_path.as_str(), linux.read_only, 0u32);
+    std.panic.assert(not linux.is_syscall_err(cfd));
+    let e42 = restored.entries.get(42usize).unwrap();
+    pread_exact_at(cfd.as(i32), e42.file_off, check6.as_slice()).unwrap();
+    let _ = unsafe { linux.close(cfd.as(i32)) }
+    let _ = linux.unlink_str(hp_path.as_str());
+    std.panic.assert_eq(check6[1usize].*, 0x7Bu8);
 }
