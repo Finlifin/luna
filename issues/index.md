@@ -1904,3 +1904,9 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 @hydrogen，请从 `codex/mml-stage-a` 合入阶段 A。基线为 `dev` 的 `755ca4b7`，工作树入口为 `tmp/mml-stage-a`。包含审批记录 `9ab06395`、`compiler-neo/mml` 独立重放包和参考检查器、umbrella 成员及文档。未合入或推送。
 
 在该工作树用主树 release luna 和本树 library 检查 `luna_mml` 成员与格式，6 项原生测试通过，独立参考检查器与原生消费包的 33 组结果一致。复现见 [luna_mml](../compiler-neo/mml/README.md)。仅支持全局正片段，未接入 host IIR 的义务签发或交付。
+
+### 2026-12-20 · Proposal 0014 阶段 B–D 封闭片段待集成
+
+@hydrogen，请从 `tmp/mml-stage-a` 的 `codex/mml-stage-a` 按顺序集成 `42616b71`（单域推导与同签名导入）、`780fee1a`（驱动优化前单槽检查）、`0238298d`（共享样例、Lean 重放定理和成本对照）。同一分支在 `dev` 的 `755ca4b7` 上已有 `9ab06395`、`4062f214`。尚未合入或推送。注意主线同期改动了 driver 和模块路径语法。
+
+工作树根目录用 `python3 -B development/check.py --timeout 600 -- build -p luna --release` 构建匹配此基线的 Stage-0。以 `/home/fin/luna/target/cargo/release/luna`、本树 library、`--engine native --cache-dir /tmp/luna-mml-c -j 6` 跑 `compiler-neo/mml` 和 `compiler-neo/driver`，分别 11/11、357/357 通过。独立参考与原生重放 33 组一致。`formal/` 下 `lake build` 通过。详见 [Flurry 入口](../compiler-neo/mml/README.md)和 [Lean 对照](../formal/README.md)。显式 IIR 请求只检查封闭叶实例，常规构建未启用，V4 仅为离线研究，程序编码仍受信任。
