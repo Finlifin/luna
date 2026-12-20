@@ -1,1567 +1,179 @@
 {-
-    `luna_driver.native_pipeline` — End-to-end Proposal 0013 zero-LLVM native
-    compilation pipeline inside `luna_driver`.
+    `luna_driver.native_pipeline` — Thin top-level orchestrator for the Proposal 0013
+    zero-LLVM native compilation pipeline (`execute`, `run_tests`, `test_roots`).
 
-    Orchestrates all 8 Proposal 0013 packages cleanly without loading `libLLVM`:
-      1. `native_attrs` + `luna_pipeline`: Official `^attrs.*` package verification,
-         comptime const arg evaluation, deterministic `package -> module -> item`
-         `AugmentPlan` merge, `ComplianceGate`, `AtomicCguSet`, typed `PassDag`,
-         `HydrationGraph`, and `HydrationManifest`.
-      2. `native_rodata`: Deduplicated `.rodata` `AtomKind.data_unit` / `EntryRole.data_blob`
-         CGUs for string literals, static addresses, and frozen constants.
-      3. `native_lower` + `luna_flow_ir`: Structured RVSDG `IirUnit -> FlowGraph`
-         lowering (`gamma_branch`/`gamma_switch`/`theta_loop`/`handle_scope`),
-         SSA + frame-backed mutable locals, exact `PoolLayoutWorld` offsets/strides,
-         exhaustive `int_binary`/signed-vs-unsigned `scalar_cmp`/`BitVec`/intrinsics,
-         and guaranteed `0` return for void entry/test functions.
-      4. `native_inline` + `luna_egraph`: Cross-CGU frozen `InlineSummary` splicing
-         (all 5 Proposal 0013 gates) + `-O1` `AeGraph` and `max-opt` `SlottedEGraph`
-         + `EgglogRelDb` + `Statewalk DP` with real `Linear FlowTx` writeback!
-      5. `luna_target_x86_64` + `luna_mach_ir` + `luna_target_wasm`:
-         - Track 1 (`--backend=tpde`): single-pass fused `compile_flow_tpde` -> `.flprod`.
-         - Track 2 (`--backend=max-opt`): `lower_flow_to_mach_x86` -> `schedule_pre_ra` ->
-           3-tier hybrid RA (`allocate_spl_dp` / `allocate_chordal`) -> independent
-           `verify_allocation` -> `schedule_post_ra` -> `emit_mach_func_x86` -> `.flprod`.
-         - Track 3 (`--backend=wasm`): direct structured `lower_flow_to_wasm` -> `.wasm`.
-      6. `native_rt` + `flurry_rt` + `luna_hydrate`: Pre-seal header finalization
-         (`section`, `align_section`, `is_naked`, `verify_product_contracts`),
-         demand-pulled `flurry_rt` CGUs (`_start`, `flurry_ctx_switch`, `flurry_memcpy`, ...),
-         Proposal 0004 static call-closure `bounded_stack_bytes` certification via
-         `CguFactsTable` (`Linear FactFlightGuard`), and Path 1 (`.flpatch` + ELF64) /
-         Path 2 (parallel) / Path 3 (streaming) ELF64 hydration.
+    Stage submodules:
+    - `native_pipeline_lower`: typed `PassDag`, `IirUnit -> FlowGraph`, cross-CGU
+      inlining, mid-end optimization, and single-leaf hot-patch lowering;
+    - `native_pipeline_codegen`: x86-64 TPDE / max-opt MachIR / Wasm32 codegen;
+    - `native_pipeline_hydrate`: `HydrationGraph`, `.flprod`/manifest publishing,
+      and Path 1/2/3 ELF64 hydration.
 -}
 use codegen.Bindings;
 use linker.Scratch;
-use luna_base.{DeclId, Digest128, Digest256, PackageId, SymId, str_as_bytes}
-use luna_fcu.{Fcu, FnVerificationSummary}
-use luna_flow_ir.{FlowDisplay, FlowGraph, InlineHint, InlineSummary, IsaFeatureMask as FlowIsaMask}
-use luna_hydrate.{
-    DirtyCguPatch,
-    HOTPATCH_MAX_DIRTY_PCT,
-    HotpatchCguEntry,
-    HotpatchState,
-    LinkConfig,
-    SlackBlock,
-    StreamingLinkConfig,
-    atomic_publish_file,
-    compute_global_link_plan,
-    deserialize_hotpatch_state,
-    encode_flprod,
-    link_path_parallel_products,
-    link_path_streaming_to_file,
-    merge_wasm32_modules,
-    patch_elf_file_in_place,
-    serialize_hotpatch_state,
-    sort_indices_by_cgu_key,
-}
-use luna_iir.{CodegenMethod, CodegenOptionCase, IirUnit}
-use luna_mach_ir.{
-    MachBlockId,
-    MachFunc,
-    MachFuncDisplay,
-    MachInstId,
-    MicroArchProfile,
-    RegTargetConfig,
-    SchedInstDesc,
-    SplDpConfig,
-    VReg,
-    allocate_chordal,
-    allocate_hybrid_3tier,
-    apply_post_ra_schedule,
-    elide_redundant_post_ra_moves,
-    eliminate_dead_mach_insts,
-    materialize_spills_and_remats,
-    schedule_post_ra,
-    schedule_pre_ra,
-    verify_allocation,
-}
+use luna_base.{DeclId, PackageId, SymId, str_as_bytes}
+use luna_fcu.Fcu;
+use luna_flow_ir.FlowDisplay;
+use luna_mach_ir.MachFuncDisplay;
 use luna_pipeline.{
-    AtomKind,
     AtomicCguSet,
     AtomicCguSetDisplay,
-    AugmentPlan,
-    CguAtomId,
-    CguAtomKey,
     CguFactsTable,
     CguProduct,
     CguProductDisplay,
-    CguProductHeader,
-    CompactReloc,
     DomainId,
-    EmitSubOutput,
-    EntryRole,
-    HydrateFormat,
-    HydrateGroupId,
-    HydrateNodeId,
-    HydrateOp,
     HydrationGraph,
     HydrationGraphDisplay,
-    HydrationManifest,
-    HydrationManifestDisplay,
-    ManifestEntry,
     PassDag,
     PassDagDisplay,
-    PassId,
-    SectionKind,
-    StageKind,
-    TargetLayoutSpec,
-    run_compliance_gate,
 }
-use luna_pool.PoolLayoutWorld;
-use luna_target_wasm.{WasmLowerConfig, WasmModuleDisplay, lower_flow_to_wasm}
-use luna_target_x86_64.{
-    CallingConv,
-    EmitMachConfig,
-    IselConfig,
-    TpdeConfig,
-    X86MachOp,
-    compile_flow_tpde,
-    emit_mach_func_x86,
-    lower_flow_to_mach_x86,
-    x86_opcode_mnemonic,
+use luna_target_wasm.WasmModuleDisplay;
+use luna_target_x86_64.x86_opcode_mnemonic;
+use native_lower.lookup_unit_symbol;
+use native_pipeline_codegen.{
+    compile_flow_to_allocated_mach,
+    compile_wasm_products,
+    compile_x86_products,
+    merge_wasm_products,
 }
-use native_attrs.{
-    HydrateGroupTable,
-    domain_for_backend,
-    intern_str,
-    pipeline_features_for,
-    resolve_item_attrs,
-    x86_features_for,
+use native_pipeline_hydrate.{
+    build_hydration_graph,
+    emit_all_flprod_artifacts,
+    hydrate_and_publish_elf64,
+    publish_file_atomic,
 }
-use native_inline.{
-    MAX_INLINE_ROUNDS,
-    build_unit_summary,
-    optimize_flow_midend,
-    pre_inline_clean_flow,
-    prepare_phase1_rule_pool,
-    run_cross_cgu_inlining_round,
-}
-use native_lower.{LoweredCallFacts, lookup_unit_symbol, lower_unit_structured, populate_layout_world}
-use native_rodata.RodataTable;
-use native_rt.{
-    CompiledUserMeta,
-    certify_user_closure_bounds,
-    finalize_user_product_pre_seal,
-    pull_required_rt_cgus,
-}
+use native_pipeline_lower.{LoweredSession, build_track_pass_dag, lower_all_units}
 use project.Project;
-use requests.{
-    BackendKind,
-    DriverCommand,
-    DriverErr,
-    HydrateMode,
-    SemanticRequest,
-    SessionOptions,
-    TargetCpuProfile,
-}
+use requests.{BackendKind, DriverCommand, DriverErr, SemanticRequest, SessionOptions}
 use source_map.SourceMap;
-use std.path.{Path, join_paths}
+use std.path.join_paths;
 use std.prelude.*;
 use std.process.Command;
 use std.time.Instant;
-
-struct LoweredFlowMeta {
-    unit_idx: usize,
-    atom_id: CguAtomId,
-    atom_key: CguAtomKey,
-    sym: SymId,
-    plan: AugmentPlan<>,
-    inline_hint: InlineHint,
-    import_syms: Vec<SymId>,
-    call_facts: LoweredCallFacts,
-    dep_summary_hashes: Vec<Digest128>,
-    frame_est_bytes: u32,
-}
-
-struct LoweredFlowUnit {
-    unit_idx: usize,
-    atom_id: CguAtomId,
-    atom_key: CguAtomKey,
-    sym: SymId,
-    plan: AugmentPlan<>,
-    inline_hint: InlineHint,
-    flow: FlowGraph<>,
-    import_syms: Vec<SymId>,
-    call_facts: LoweredCallFacts,
-    dep_summary_hashes: Vec<Digest128>,
-}
-
-struct LoweredSession {
-    units: Vec<IirUnit<>>,
-    lowered: Vec<LoweredFlowUnit>,
-    rodata: RodataTable,
-}
 
 fn active_backend(cmd: DriverCommand, opts: SessionOptions) -> BackendKind {
     cmd match {
         .dump_cmd(.wasm) or .build_cmd(.wasm_module) => .wasm,
         .dump_cmd(.mach_ir) or .build_cmd(.mach_ir_text) => .max_opt,
-        _ => {
-            if opts.backend != .llvm {
-                opts.backend
-            } else if opts.target.arch == .wasm32 {
-                .wasm
-            } else if opts.opt_level == 0u8 {
-                .tpde
-            } else {
-                .max_opt
-            }
-        },
-    }
-}
-
-pure fn microarch_for(cpu: TargetCpuProfile) -> MicroArchProfile {
-    cpu match {
-        .baseline => .generic_x86_64,
-        .x86_64_v3 or .native_cpu => .zen4_5,
-    }
-}
-
-fn calling_conv_for(unit: *IirUnit<>) -> CallingConv {
-    unit.link_attrs.call_conv.* match {
-        .c_abi or .sysv64 => CallingConv.sysv64,
-        .cold_cc => CallingConv.cold_cc,
-        _ => CallingConv.flurry_fast,
-    }
-}
-
-fn build_track_pass_dag(fc: *Fcu<>, backend: BackendKind) -> !DriverErr PassDag<> {
-    var dag = PassDag<>.new();
-    let p_gate = dag
-        .add_pass(
-            intern_str(fc, "compliance_gate")!,
-            Digest128.hash_str("luna.pass.compliance_gate.v1"),
-            StageKind.iir,
-            StageKind.iir,
-            Slice<PassId>.empty(),
-        )! {
-        _ => return error DriverErr.CompilationFailed,
-    }
-    let d_gate = [p_gate];
-    let p_lower = dag
-        .add_pass(
-            intern_str(fc, "iir_to_flow_structured")!,
-            Digest128.hash_str("luna.pass.iir_to_flow.v2"),
-            StageKind.iir,
-            StageKind.flow,
-            d_gate.as_slice(),
-        )! {
-        _ => return error DriverErr.CompilationFailed,
-    }
-
-    let d_lower = [p_lower];
-    backend match {
-        .tpde => {
-            let _p_tpde = dag
-                .add_pass(
-                    intern_str(fc, "x86_64_tpde_fused")!,
-                    Digest128.hash_str("luna.pass.x86_64_tpde.v1"),
-                    StageKind.flow,
-                    StageKind.product,
-                    d_lower.as_slice(),
-                )! {
-                _ => return error DriverErr.CompilationFailed,
-            }
-        },
-        .max_opt => {
-            let p_inline = dag
-                .add_pass(
-                    intern_str(fc, "flow_cross_cgu_inline")!,
-                    Digest128.hash_str("luna.pass.flow_inline.v1"),
-                    StageKind.flow,
-                    StageKind.flow,
-                    d_lower.as_slice(),
-                )! {
-                _ => return error DriverErr.CompilationFailed,
-            }
-            let d_inline = [p_inline];
-            let p_spl = dag
-                .add_pass(
-                    intern_str(fc, "flow_spl_liveness")!,
-                    Digest128.hash_str("luna.pass.flow_spl_liveness.v1"),
-                    StageKind.flow,
-                    StageKind.flow,
-                    d_inline.as_slice(),
-                )! {
-                _ => return error DriverErr.CompilationFailed,
-            }
-            let d_spl = [p_spl];
-            let p_eg = dag
-                .add_pass(
-                    intern_str(fc, "flow_egraph_statewalk")!,
-                    Digest128.hash_str("luna.pass.flow_egraph.v2"),
-                    StageKind.flow,
-                    StageKind.flow,
-                    d_spl.as_slice(),
-                )! {
-                _ => return error DriverErr.CompilationFailed,
-            }
-            let d_eg = [p_eg];
-            let p_isel = dag
-                .add_pass(
-                    intern_str(fc, "x86_64_isel")!,
-                    Digest128.hash_str("luna.pass.x86_64_isel.v1"),
-                    StageKind.flow,
-                    StageKind.mach,
-                    d_eg.as_slice(),
-                )! {
-                _ => return error DriverErr.CompilationFailed,
-            }
-            let d_isel = [p_isel];
-            let p_ra = dag
-                .add_pass(
-                    intern_str(fc, "mach_ra_3tier_verify")!,
-                    Digest128.hash_str("luna.pass.mach_ra.v1"),
-                    StageKind.mach,
-                    StageKind.mach,
-                    d_isel.as_slice(),
-                )! {
-                _ => return error DriverErr.CompilationFailed,
-            }
-            let d_ra = [p_ra];
-            let _p_emit = dag
-                .add_pass(
-                    intern_str(fc, "x86_64_emit_mach")!,
-                    Digest128.hash_str("luna.pass.x86_64_emit_mach.v1"),
-                    StageKind.mach,
-                    StageKind.product,
-                    d_ra.as_slice(),
-                )! {
-                _ => return error DriverErr.CompilationFailed,
-            }
-        },
-        .wasm => {
-            let _p_wasm = dag
-                .add_pass(
-                    intern_str(fc, "wasm32_structured_emit")!,
-                    Digest128.hash_str("luna.pass.wasm32_emit.v1"),
-                    StageKind.flow,
-                    StageKind.product,
-                    d_lower.as_slice(),
-                )! {
-                _ => return error DriverErr.CompilationFailed,
-            }
-        },
-        .llvm => {},
-    }
-
-    dag.verify_dag()! {
-        _ => return error DriverErr.CompilationFailed,
-    }
-    dag
-}
-
--- Skylake / Zen 4-5 instruction latency table for Pre-RA CC '22 DDG scheduling.
-fn x86_pre_ra_latency(raw_op: u16) -> u16 {
-    let op? = X86MachOp.from_code(raw_op) else { return 1u16; }
-    op match {
-        .sdiv_rr64 or .udiv_rr64 or .srem_rr64 or .urem_rr64 => 24u16,
-        .vmovdqu_ym or .vmovdqa_ym or .vmovdqu_xm or .vmovdqa_xm => 7u16,
-        .pclmul_prefix_xor => 6u16,
-        .call_sym
-        or .call_r
-        or .mov_rm64_sib
-        or .mov_rm32_sib
-        or .movzx_r64_m8_sib
-        or .movzx_r64_m16_sib => 5u16,
-        .mov_rm64 or .mov_rm32 or .movzx_r64_m8 or .movzx_r64_m16 or .mulhi_u64 or .mulhi_s64 => 4u16,
-        .imul_rr64
-        or .imul_rri32
-        or .popcnt_rr64
-        or .lzcnt_rr64
-        or .tzcnt_rr64
-        or .pext_rrr64
-        or .pdep_rrr64
-        or .lea_sib
-        or .vpbroadcastb_yr
-        or .vpmovmskb_ry
-        or .vextract_byte_ryi
-        or .shl_cl64
-        or .shr_cl64
-        or .sar_cl64
-        or .rol_cl64
-        or .ror_cl64 => 3u16,
-        .bswap_r64 or .vpblendvb_yyyy => 2u16,
-        _ => 1u16,
-    }
-}
-
--- Complete Skylake / Zen 4-5 execution-port & latency model for Post-RA reservation scheduling.
--- Port bits: p0=0x0001, p1=0x0002, p2/p3(load)=0x000C, p4(store)=0x0010, p5=0x0020, p6=0x0040.
-fn x86_post_ra_desc(raw_op: u16) -> SchedInstDesc {
-    let op? = X86MachOp.from_code(raw_op) else { return SchedInstDesc.default_alu(); }
-    op match {
-        .sdiv_rr64
-        or .udiv_rr64
-        or .srem_rr64
-        or .urem_rr64 => SchedInstDesc { latency: 24u8, uops: 10u8, port_mask: 0x0001u16'bitvec },
-        .vmovdqu_ym
-        or .vmovdqa_ym
-        or .vmovdqu_xm
-        or .vmovdqa_xm => SchedInstDesc { latency: 7u8, uops: 1u8, port_mask: 0x000Cu16'bitvec },
-        .pclmul_prefix_xor => SchedInstDesc { latency: 6u8, uops: 1u8, port_mask: 0x0020u16'bitvec },
-        .mov_rm64_sib
-        or .mov_rm32_sib
-        or .movzx_r64_m8_sib
-        or .movzx_r64_m16_sib => SchedInstDesc { latency: 5u8, uops: 1u8, port_mask: 0x000Cu16'bitvec },
-        .mov_rm64
-        or .mov_rm32
-        or .movzx_r64_m8
-        or .movzx_r64_m16 => SchedInstDesc { latency: 4u8, uops: 1u8, port_mask: 0x000Cu16'bitvec },
-        .mov_mr64
-        or .mov_mr32
-        or .mov_mr16
-        or .mov_mr8
-        or .mov_mr64_sib
-        or .mov_mr32_sib
-        or .mov_mr16_sib
-        or .mov_mr8_sib
-        or .vmovdqu_my
-        or .vmovdqa_my
-        or .vmovdqu_mx
-        or .vmovdqa_mx => SchedInstDesc { latency: 1u8, uops: 2u8, port_mask: 0x001Cu16'bitvec },
-        .mulhi_u64 or .mulhi_s64 => SchedInstDesc { latency: 4u8, uops: 2u8, port_mask: 0x0002u16'bitvec },
-        .imul_rr64
-        or .imul_rri32
-        or .popcnt_rr64
-        or .lzcnt_rr64
-        or .tzcnt_rr64
-        or .pext_rrr64
-        or .pdep_rrr64
-        or .lea_sib => SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0002u16'bitvec },
-        .vpbroadcastb_yr => SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0020u16'bitvec },
-        .vpshufb_yyy => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0020u16'bitvec },
-        .vpblendvb_yyyy => SchedInstDesc { latency: 2u8, uops: 2u8, port_mask: 0x0020u16'bitvec },
-        .vpmovmskb_ry
-        or .vextract_byte_ryi => SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0001u16'bitvec },
-        .vpcmpeqb_yyy
-        or .vpcmpgtb_yyy
-        or .vpmaxub_yyy
-        or .vpminub_yyy
-        or .vpaddb_yyy
-        or .vpsubb_yyy
-        or .vpand_yyy
-        or .vpor_yyy
-        or .vpxor_yyy
-        or .vpandn_yyy
-        or .vpsrld_yyi => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0023u16'bitvec },
-        .lea_disp or .lea_rip_sym => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0022u16'bitvec },
-        .bswap_r64 => SchedInstDesc { latency: 2u8, uops: 2u8, port_mask: 0x0022u16'bitvec },
-        .cmovcc_rr64
-        or .shlx_rrr64
-        or .shrx_rrr64
-        or .sarx_rrr64
-        or .shl_ri8
-        or .shr_ri8
-        or .sar_ri8
-        or .rol_ri8
-        or .ror_ri8
-        or .blsr_rr64
-        or .andn_rrr64 => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0041u16'bitvec },
-        .shl_cl64
-        or .shr_cl64
-        or .sar_cl64
-        or .rol_cl64
-        or .ror_cl64 => SchedInstDesc { latency: 3u8, uops: 3u8, port_mask: 0x0041u16'bitvec },
-        .jmp
-        or .jcc_nz
-        or .jcc_z
-        or .jcc_cc
-        or .jmp_sym
-        or .jmp_r => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0040u16'bitvec },
-        .call_sym
-        or .call_r
-        or .ret => SchedInstDesc { latency: 5u8, uops: 3u8, port_mask: 0x0041u16'bitvec },
-        _ => SchedInstDesc.default_alu(),
-    }
-}
-
-fn apply_block_order(mfunc: *MachFunc<>, bid: MachBlockId, order: Slice<MachInstId>) -> !DriverErr void {
-    var params = Vec<VReg>.new();
-    let ps = mfunc.block_param_slice(bid);
-    for i in 0usize..ps.len() {
-        params.push(ps[i].*);
-    }
-    var succs = Vec<MachBlockId>.new();
-    let ss = mfunc.block_succ_slice(bid);
-    for i in 0usize..ss.len() {
-        succs.push(ss[i].*);
-    }
-    var preds = Vec<MachBlockId>.new();
-    let prs = mfunc.block_pred_slice(bid);
-    for i in 0usize..prs.len() {
-        preds.push(prs[i].*);
-    }
-    var edge_args = Vec<VReg>.new();
-    for si in 0usize..succs.len() {
-        let ea = mfunc.block_edge_args_for_succ(bid, si);
-        for k in 0usize..ea.len() {
-            edge_args.push(ea[k].*);
-        }
-    }
-    mfunc
-        .set_block_contents(
-            bid,
-            order,
-            params.as_slice(),
-            succs.as_slice(),
-            preds.as_slice(),
-            edge_args.as_slice(),
-        )! {
-        _ => error DriverErr.CompilationFailed,
-    }
-}
-
-fn compile_flow_to_allocated_mach(
-    unit: *IirUnit<>,
-    flow: *FlowGraph<>,
-    plan: *AugmentPlan<>,
-    opts: SessionOptions,
-) -> !DriverErr MachFunc<> {
-    let isel_cfg = IselConfig {
-        call_conv: calling_conv_for(unit),
-        features: x86_features_for(opts.target_cpu),
-        certified_max_frame: plan.max_frame_bytes.*,
-    }
-    var mfunc = lower_flow_to_mach_x86(flow, isel_cfg)! {
-        _ => return error DriverErr.CompilationFailed,
-    }
-
-    let reg_target = if calling_conv_for(unit) == .sysv64 {
-        RegTargetConfig.x86_64_sysv()
-    } else {
-        RegTargetConfig.x86_64_flurry_fast()
-    }
-
-    -- Wave-4 Pre-RA DCE: collapse dead pure defs (e.g. unused `xor` / `cmp; setcc; movzx`).
-    let _dce_pre = eliminate_dead_mach_insts(mfunc.ref);
-
-    -- Pre-RA CC '22 DDG + register-pressure-aware list scheduling.
-    for bi in 0usize..mfunc.block_count() {
-        let bid = MachBlockId.from_index(bi).unwrap();
-        if mfunc.block_inst_slice(bid).len() > 1usize {
-            let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, x86_pre_ra_latency)! {
-                _ => return error DriverErr.CompilationFailed,
-            }
-            apply_block_order(mfunc.ref, bid, pre.order.as_slice())!;
-        }
-    }
-
-    -- 3-tier hybrid SSA RA: Tier A SPL-DP + Tier B Unison joint RA+Sched + Tier C Chordal + mandatory verifier!
-    let uarch = microarch_for(opts.target_cpu);
-    if plan.joint_ra_sched.*.unwrap_or(.auto_select) == .ssa_chordal {
-        let _ch = allocate_chordal(mfunc.ref, reg_target)! {
-            _ => return error DriverErr.CompilationFailed,
-        }
-    } else {
-        let _hyb = allocate_hybrid_3tier(
-            mfunc.ref,
-            reg_target,
-            uarch,
-            x86_post_ra_desc,
-            .spl_cfg = SplDpConfig {},
-        )! {
-            _ => return error DriverErr.CompilationFailed,
-        }
-    }
-
-    -- Guarantee every `.stack`/`.remat` operand is materialized into physical scratch registers
-    -- before Post-RA scheduling and machine emission (`#212` §4, idempotent).
-    let _mat = materialize_spills_and_remats(mfunc.ref, reg_target)! {
-        _ => return error DriverErr.CompilationFailed,
-    }
-    verify_allocation(mfunc.ref, reg_target)! {
-        _ => return error DriverErr.CompilationFailed,
-    }
-
-    -- Post-RA 64-cycle reservation-table microarchitectural scheduling + 32B hot loop alignment metadata!
-    for bi in 0usize..mfunc.block_count() {
-        let bid = MachBlockId.from_index(bi).unwrap();
-        if mfunc.block_inst_slice(bid).len() > 1usize {
-            let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc, .target = reg_target)! {
-                _ => return error DriverErr.CompilationFailed,
-            }
-            apply_post_ra_schedule(mfunc.ref, bid, post.ref);
-        }
-    }
-
-    -- Wave-4 Post-RA redundant move & dead-overwrite elision prior to final symbolic verification!
-    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, .target = reg_target);
-
-    -- Re-verify after Post-RA scheduling and move elision to guarantee full soundness (fixes P1-2)!
-    verify_allocation(mfunc.ref, reg_target)! {
-        _ => return error DriverErr.CompilationFailed,
-    }
-    mfunc
-}
-
-fn build_hydration_graph(
-    fc: *Fcu<>,
-    domain: DomainId,
-    format: HydrateFormat,
-    out_label: str,
-    opts: SessionOptions,
-) -> !DriverErr HydrationGraph<> {
-    var graph = HydrationGraph<>.new();
-    let lbl = intern_str(fc, out_label)!;
-    let node = graph
-        .add_node(
-            HydrateOp.merge,
-            domain,
-            HydrateGroupId.primary,
-            format,
-            Slice<HydrateNodeId>.empty(),
-            lbl,
-            .separate_debug = opts.separate_debug,
-            .streaming_budget_bytes = opts.hydrate_mem_budget,
-        )! {
-        _ => return error DriverErr.LinkFailed,
-    }
-    graph.add_emit(node, EmitSubOutput.primary, lbl)! {
-        _ => return error DriverErr.LinkFailed,
-    }
-    graph.verify_dag()! {
-        _ => return error DriverErr.LinkFailed,
-    }
-    graph
-}
-
-pure fn is_text_section_kind(kind: SectionKind) -> bool =
-    kind matches .text_hot or .text_normal or .text_cold;
-
-{-
-    Build a canonical Path-1 `HotpatchState` whose per-CGU `(vaddr, file_off, alloc_cap)`
-    entries are rebased onto the exact ELF64 `GlobalLinkPlan` offsets emitted by
-    `link_path_parallel_products`. Guarantees `patch_elf_file_in_place` never writes outside
-    a live `.text*` section's exact ELF64 byte range.
--}
-fn build_rebased_hotpatch_state(
-    fc: *Fcu<>,
-    products: *Vec<CguProduct<>>,
-    order: Slice<usize>,
-    link_cfg: LinkConfig,
-) -> !DriverErr HotpatchState
-where
-    requires separated(fc, products),
-{
-    let n = order.len();
-    var sorted_hdrs = Vec<*CguProductHeader<>>.with_capacity(n);
-    for si in 0usize..n {
-        let orig_i = order[si].*;
-        sorted_hdrs.push(products.get_ref(orig_i).unwrap().header);
-    }
-
-    let plan = compute_global_link_plan(sorted_hdrs.as_slice(), fc.strings, link_cfg)! {
-        _ => return error DriverErr.LinkFailed,
-    }
-
-    var entries = Vec<HotpatchCguEntry>.with_capacity(n);
-    var total_alloc: u64 = 0u64;
-    for si in 0usize..n {
-        let orig_i = order[si].*;
-        let p = products.get_ref(orig_i).unwrap();
-        let exp_sym = if not p.header.exports.is_empty() {
-            p.header.exports.get(0usize).unwrap().name
-        } else {
-            SymId.empty
-        }
-        let pwire = p.header.wire.*;
-        let ipra = p.header.ipra.*;
-        let bound_val: ?u32 = if ipra.certified_bound_bytes > 0u32 {
-            ipra.certified_bound_bytes
-        } else {
-            null
-        }
-        var vaddr: u64 = 0u64;
-        var file_off: u64 = 0u64;
-        var alloc_cap: u64 = 0u64;
-        var text_len: u64 = 0u64;
-        let base_sec = plan.cgu_sec_base.get(si).unwrap();
-        if not p.header.section_tocs.is_empty() and base_sec < plan.placed_sections.len() {
-            let placed = plan.placed_sections.get(base_sec).unwrap();
-            if placed.alive and is_text_section_kind(placed.kind) and placed.file_off > 0u64 {
-                vaddr = placed.vaddr;
-                file_off = placed.file_off;
-                alloc_cap = placed.byte_len.as(u64);
-                text_len = placed.byte_len.as(u64);
-                total_alloc += alloc_cap;
-            }
-        }
-        entries
-            .push(
-                HotpatchCguEntry {
-                    key: p.header.key.*,
-                    export_sym: exp_sym,
-                    interface_hash: pwire.interface_hash,
-                    digest: pwire.cgu_digest,
-                    vaddr: vaddr,
-                    file_off: file_off,
-                    alloc_cap: alloc_cap,
-                    text_len: text_len,
-                    plt_slot_idx: si.as(u32),
-                    certified_max_frame: bound_val,
-                },
-            );
-    }
-
-    HotpatchState {
-        plt_base_vaddr: plan.elf_layout.text_vaddr,
-        plt_base_file_off: plan.elf_layout.text_file_off,
-        entries: entries,
-        global_slack_cursor_vaddr: plan.elf_layout.text_vaddr + plan.elf_layout.text_size,
-        global_slack_cursor_off: plan.elf_layout.text_file_off + plan.elf_layout.text_size,
-        global_slack_remaining: 0u64,
-        free_list: Vec<SlackBlock>.new(),
-        total_allocated_bytes: total_alloc,
-        wasted_slack_bytes: 0u64,
-        patch_generation: 0u32,
-    }
-}
-
-{-
-    Attempt a sub-millisecond Path-1 warm in-place `pwrite` hot-patch onto an existing
-    ELF64 executable + `.flpatch` index. Returns `true` iff every dirty CGU was safely
-    patched in place (or zero CGUs were dirty) and `.flpatch` was updated; returns `false`
-    to trigger a clean cold `link_path_parallel_products` full relink on any invariant change.
--}
-fn try_warm_hotpatch_elf(output_path: str, products: *Vec<CguProduct<>>, order: Slice<usize>) -> bool {
-    let hp_path = std.fmt.format("{}.flpatch", output_path);
-    return false while not std.fs.path_exists(output_path) or not std.fs.path_exists(hp_path.as_str());
-
-    let hp_bytes = std.fs.read_str(hp_path.as_str())! {
-        _ => return false,
-    }
-    var state = deserialize_hotpatch_state(hp_bytes.as_slice())! {
-        _ => return false,
-    }
-    let n = order.len();
-    return false while state.entries.len() != n;
-
-    -- Pass 1: Pre-validate EVERY CGU before touching `output_path` so a multi-CGU mismatch
-    -- never leaves a half-patched binary on disk.
-    var dirty_indices = Vec<usize>.new();
-    for si in 0usize..n {
-        let orig_i = order[si].*;
-        let p = products.get_ref(orig_i).unwrap();
-        let e = state.entries.get(si).unwrap();
-        let pwire = p.header.wire.*;
-        return false while e.key != p.header.key.* or e.interface_hash != pwire.interface_hash;
-        continue while e.digest == pwire.cgu_digest;
-
-        -- Dirty CGU must be a live, self-contained `.text*` `fn_unit` that fits in its
-        -- existing ELF64 slot with zero outbound relocations and within CertifiedBound.
-        return false while p.header.key.*.kind != .fn_unit or e.file_off == 0u64 or e.alloc_cap == 0u64;
-        if e.certified_max_frame is bound? do {
-            return false while p.header.ipra.*.actual_frame_bytes > bound;
-        }
-        var patchable = false;
-        p.payload match {
-            .native_sections { sections, relocs, debug_bytes: _ } => {
-                if sections.len() == 1usize and relocs.is_empty() {
-                    let s0 = sections.get_ref(0usize).unwrap();
-                    if is_text_section_kind(s0.toc.*.kind) and s0.bytes.len().as(u64) <= e.alloc_cap {
-                        patchable = true;
-                    }
-                }
-            },
-            _ => {},
-        }
-        return false while not patchable;
-        dirty_indices.push(si);
-    }
-
-    -- Zero dirty CGUs: existing ELF64 binary is already byte-for-byte current.
-    return true while dirty_indices.is_empty();
-
-    let dirty_count = dirty_indices.len();
-    if n >= 10usize and dirty_count * 100usize > n * HOTPATCH_MAX_DIRTY_PCT {
-        return false;
-    }
-
-    -- Pass 2: Apply true in-place `pwrite` for each dirty CGU via `patch_elf_file_in_place`.
-    var empty_relocs = Vec<CompactReloc>.new();
-    var empty_slots = Vec<u32>.new();
-    for di in 0usize..dirty_count {
-        let si = dirty_indices.get(di).unwrap();
-        let orig_i = order[si].*;
-        let p = products.get_ref(orig_i).unwrap();
-        var patched_ok = false;
-        p.payload match {
-            .native_sections { sections, relocs: _, debug_bytes: _ } => {
-                if not sections.is_empty() {
-                    let code_slice = sections.get_ref(0usize).unwrap().bytes.as_slice();
-                    let out = patch_elf_file_in_place(
-                        output_path,
-                        state.ref,
-                        DirtyCguPatch {
-                            cgu_idx: si,
-                            new_interface_hash: p.header.wire.*.interface_hash,
-                            new_digest: p.header.wire.*.cgu_digest,
-                            new_code: code_slice,
-                            new_frame_bytes: p.header.ipra.*.actual_frame_bytes,
-                            outbound_relocs: empty_relocs.as_slice(),
-                            outbound_target_plt_slots: empty_slots.as_slice(),
-                        },
-                        dirty_count,
-                    )! {
-                        _ => return false,
-                    }
-                    out match {
-                        .patched_in_place { cgu_idx: _, bytes_written: _ } => {
-                            patched_ok = true;
-                        },
-                        _ => {},
-                    }
-                }
-            },
-            _ => {},
-        }
-        return false while not patched_ok;
-    }
-
-    let next_hp = serialize_hotpatch_state(state.ref)! {
-        _ => return false,
-    }
-    publish_file_atomic(hp_path.as_str(), next_hp.as_slice(), false)! {
-        _ => return false,
-    }
-    true
-}
-
-{-
-    Hydrate CGU products directly to an executable zero-libc Linux x86-64 ELF64 binary at
-    `output_path` via the selected `luna_hydrate` path:
-      - Path 1 (`hotpatch`): attempts sub-ms in-place `patch_elf_file_in_place` when an
-        existing binary + canonical `.flpatch` index match; otherwise falls back to
-        zero-roundtrip `link_path_parallel_products` + ELF64-rebased `.flpatch`.
-      - Path 2 (`parallel` / default `auto_mode`): zero-roundtrip `link_path_parallel_products`
-        (eliminates `.flprod` 4 KiB page-padding encode/decode overhead on cold builds).
-      - Path 3 (`streaming` / `--hydrate-mem-budget`): true file-backed
-        `link_path_streaming_to_file` (ZERO full-image RAM buffer; atomic `rename` publish).
--}
-fn hydrate_and_publish_elf64(
-    fc: *Fcu<>,
-    products: *Vec<CguProduct<>>,
-    backend: BackendKind,
-    opts: SessionOptions,
-    output_path: str,
-) -> !DriverErr void
-where
-    requires separated(fc, products),
-{
-    let eff_mode = opts.hydrate_mode match {
-        .auto_mode =>
-            if opts.hydrate_mem_budget > 0u64 { HydrateMode.streaming } else { HydrateMode.parallel },
-        m => m,
-    }
-
-    let link_cfg = if backend == .tpde or eff_mode == .hotpatch {
-        LinkConfig.default_debug()
-    } else {
-        LinkConfig.default_exec()
-    }
-
-    -- Path 3: True file-backed bounded-memory streaming ELF64 linker (`--hydrate-mem-budget`).
-    if eff_mode == .streaming {
-        var encoded = Vec<Vec<u8>>.with_capacity(products.len());
-        for i in 0usize..products.len() {
-            let raw = encode_flprod(products.get_ref(i).unwrap(), fc.strings)! {
-                _ => return error DriverErr.LinkFailed,
-            }
-            encoded.push(raw);
-        }
-        var slices = Vec<Slice<u8>>.with_capacity(encoded.len());
-        for i in 0usize..encoded.len() {
-            slices.push(encoded.get_ref(i).unwrap().as_slice());
-        }
-        let budget_bytes = if opts.hydrate_mem_budget > 0u64 {
-            opts.hydrate_mem_budget.as(usize)
-        } else {
-            67_108_864usize
-        }
-        let scfg = StreamingLinkConfig {
-            link: link_cfg,
-            mem_budget_bytes: budget_bytes,
-            max_chunk_bytes: budget_bytes.min(16_777_216usize),
-            separate_debug: opts.separate_debug,
-        }
-        let _stream_out = link_path_streaming_to_file(slices.as_slice(), fc.strings, output_path, scfg)! {
-            _ => return error DriverErr.LinkFailed,
-        }
-        return;
-    }
-
-    -- Path 1: Try warm in-place `pwrite` hot-patch BEFORE doing any full ELF64 link!
-    var keys = Vec<CguAtomKey>.with_capacity(products.len());
-    for i in 0usize..products.len() {
-        keys.push(products.get_ref(i).unwrap().header.key.*);
-    }
-    let order = sort_indices_by_cgu_key(keys.as_slice())! {
-        _ => return error DriverErr.LinkFailed,
-    }
-    if eff_mode == .hotpatch {
-        if try_warm_hotpatch_elf(output_path, products, order.as_slice()) {
-            return;
-        }
-    }
-
-    -- Path 2 (and Path 1 cold build / safe fallback): Zero-roundtrip `link_path_parallel_products`!
-    var prod_ptrs = Vec<*CguProduct<>>.with_capacity(products.len());
-    for i in 0usize..products.len() {
-        prod_ptrs.push(products.get_ref(i).unwrap());
-    }
-    let out = link_path_parallel_products(prod_ptrs.as_slice(), fc.strings, link_cfg)! {
-        _ => return error DriverErr.LinkFailed,
-    }
-    publish_file_atomic(output_path, out.bytes.as_slice(), true)!;
-
-    if eff_mode == .hotpatch {
-        let hp_state = build_rebased_hotpatch_state(fc, products, order.as_slice(), link_cfg)!;
-        let hp_blob = serialize_hotpatch_state(hp_state.ref)! {
-            _ => return error DriverErr.LinkFailed,
-        }
-        let hp_path = std.fmt.format("{}.flpatch", output_path);
-        publish_file_atomic(hp_path.as_str(), hp_blob.as_slice(), false)!;
-    }
-}
-
-fn publish_file_atomic(output_path: str, bytes: Slice<u8>, executable: bool) -> !DriverErr void {
-    let parent = Path.new(output_path).parent().unwrap_or(Path.new("."));
-    let parent_str = if parent.is_empty() { "." } else { parent.as_str() }
-    let tmp = std.fmt.format("{}/.luna-p13-{}.tmp", parent_str, std.process.id());
-    atomic_publish_file(output_path, tmp.as_str(), bytes, executable)! {
-        _ => error DriverErr.IoFailed,
-    }
-}
-
-fn lower_all_units(
-    pkg: PackageId,
-    selected: ?DeclId,
-    entry_decl: ?DeclId,
-    backend: BackendKind,
-    opts: SessionOptions,
-    bindings: *Bindings,
-    atom_set: *AtomicCguSet<>,
-) -> !DriverErr LoweredSession
-where
-    quote fc: *Fcu,
-    requires separated(fc, bindings),
-{
-    var option_cases = Vec<CodegenOptionCase>.new();
-    var methods = Vec<CodegenMethod>.new();
-    let units =
-        codegen
-            .instances<
-                fc>(
-                pkg,
-                selected,
-                opts,
-                bindings,
-                null,
-                .cases = option_cases.ref,
-                .methods = methods.ref,
-            )!;
-    let info = codegen_inputs.snapshot(fc, units.as_slice(), option_cases, .methods = methods)!;
-
-    let ptr_bytes: u32 = if backend == .wasm { 4u32 } else { 8u32 }
-    var layout_world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = ptr_bytes);
-    populate_layout_world(layout_world.ref, info.ref);
-
-    let rodata = RodataTable.collect_from_units(fc, units.as_slice(), info.ref)!;
-
-    let domain = domain_for_backend(backend);
-    let domain_sym =
-        intern_str(
-            fc,
+        _ =>
             when {
-                domain == DomainId.WASM_PLUGIN => "wasm.plugin",
-                domain == DomainId.LLVM_ORACLE => "llvm.oracle",
-                else => "host.native",
+                opts.backend != .llvm => opts.backend,
+                opts.target.arch == .wasm32 => .wasm,
+                opts.opt_level == 0u8 => .tpde,
+                else => .max_opt,
             },
-        )!;
-    let layout_spec = when {
-        domain == DomainId.WASM_PLUGIN => TargetLayoutSpec.wasm32_plugin(domain_sym),
-        domain == DomainId.LLVM_ORACLE => TargetLayoutSpec.llvm_oracle_x86_64_linux(domain_sym),
-        else => TargetLayoutSpec.host_x86_64_linux(domain_sym),
     }
-    let req_features = pipeline_features_for(backend, opts.target_cpu);
-    let flow_features = FlowIsaMask { bits: req_features.bits() }
-    var groups = HydrateGroupTable.new();
-
-    -- Phase 1: Lower every IirUnit -> structured RVSDG FlowGraph, run pre-inline Mem2Reg/if-convert
-    -- cleanup on non-debug units, and build accurate post-SSA `InlineSummary` snapshots.
-    var metas = Vec<LoweredFlowMeta>.new();
-    var flows = Vec<?FlowGraph<>>.new();
-    var unit_syms = Vec<SymId>.new();
-    var summaries = Vec<InlineSummary<>>.new();
-
-    for i in 0usize..units.len() {
-        let u = units[i];
-        let decl = u.key.decl.*;
-
-        let resolved_attrs = resolve_item_attrs(fc, u, bindings, backend, opts, groups.ref)!;
-        let plan = resolved_attrs.plan;
-        let aug_hash = plan.compute_augment_hash(fc.strings);
-
-        let _rep = run_compliance_gate(u, fc.pool, layout_spec.ref, req_features)! {
-            e => return error codegen.failure(fc, decl, "compliance gate", e.description()),
-        }
-
-        let sym = if u.symbol.* != SymId.empty {
-            u.symbol.*
-        } else {
-            lookup_unit_symbol(fc, units.as_slice(), decl)
-        }
-        var is_entry = fc.strings.get(sym).unwrap_or("") == "main";
-        if entry_decl is ed? do {
-            if ed == decl {
-                is_entry = true;
-            }
-        }
-        let is_entry_or_test = is_entry or u.link_attrs.is_test.*;
-        let uses_cap = u.behavior.has_capturing_effect.*;
-
-        let atom_key = CguAtomKey {
-            domain: plan.effective_domain(),
-            role: if is_entry { EntryRole.domain_entry(sym) } else { EntryRole.normal_fn },
-            kind: AtomKind.fn_unit,
-            augment_hash: aug_hash,
-            physical: u.physical_key.*,
-        }
-        let atom_id =
-            atom_set
-                .intern_atom(
-                    atom_key,
-                    u.owner_pkg.*,
-                    u.owner_module.*,
-                    sym,
-                    plan.hydrate_group,
-                    u.abi_sig_hash.*,
-                    u.content_hash.*,
-                    u.verified_hash.*,
-                    .is_entry = is_entry,
-                    .is_test = u.link_attrs.is_test.*,
-                    .uses_capturing_effect = uses_cap,
-                );
-
-        var maybe_summary: ?FnVerificationSummary = null;
-        var extra_words = Vec<u32>.new();
-        if fc.certificate(decl) is cert_opt! do {
-            if cert_opt is cert? do {
-                maybe_summary = cert.summary;
-                extra_words.extend_from_slice(cert.words.as_slice());
-            }
-        }
-
-        var low =
-            lower_unit_structured(
-                fc,
-                u,
-                units.as_slice(),
-                info.ref,
-                sym,
-                maybe_summary,
-                extra_words.as_slice(),
-                layout_world.ref,
-                rodata.ref,
-                is_entry_or_test,
-            )!;
-
-        let profile = plan.profile.unwrap_or(.debug);
-        pre_inline_clean_flow(low.graph.ref, profile)!;
-
-        let inline_sum =
-            build_unit_summary(
-                u,
-                low.graph.ref,
-                resolved_attrs.inline_hint,
-                flow_features,
-                low.call_facts.local_frame_est_bytes,
-            );
-
-        unit_syms.push(sym);
-        summaries.push(inline_sum);
-        flows.push(low.graph);
-        metas
-            .push(
-                LoweredFlowMeta {
-                    unit_idx: i,
-                    atom_id: atom_id,
-                    atom_key: atom_key,
-                    sym: sym,
-                    plan: plan,
-                    inline_hint: resolved_attrs.inline_hint,
-                    import_syms: low.import_syms,
-                    call_facts: low.call_facts,
-                    dep_summary_hashes: Vec<Digest128>.new(),
-                    frame_est_bytes: low.call_facts.local_frame_est_bytes,
-                },
-            );
-    }
-
-    -- Phase 2A: Verify Phase-1 certified Tier-0 rule pool once, then run 2-round bottom-up
-    -- multi-region cross-CGU RVSDG inlining (refreshing `InlineSummary` between rounds).
-    if backend != .tpde or opts.opt_level > 0u8 {
-        let _admitted_rules = prepare_phase1_rule_pool(req_features)!;
-        for round in 0u32..MAX_INLINE_ROUNDS {
-            var any_inlined = false;
-            for i in 0usize..metas.len() {
-                flows.push(null);
-                let _ = flows.swap(i, flows.len() - 1usize);
-                let slot_opt? = flows.pop() else { return error DriverErr.CompilationFailed; }
-                let caller_val? = slot_opt else { return error DriverErr.CompilationFailed; }
-                var caller_flow = caller_val;
-                let m = metas[i];
-                let u = units[m.unit_idx.*];
-                let round_res =
-                    run_cross_cgu_inlining_round(
-                        fc.pool,
-                        caller_flow.ref,
-                        m.import_syms.as_slice(),
-                        m.plan,
-                        flow_features,
-                        u.link_attrs.is_cold.*,
-                        m.frame_est_bytes.*,
-                        unit_syms.as_slice(),
-                        flows.ref,
-                        summaries.ref,
-                        m.dep_summary_hashes,
-                        round,
-                    )!;
-                m.frame_est_bytes.* = round_res.frame_est;
-                if round_res.inlined > 0u32 {
-                    any_inlined = true;
-                    let prof = m.plan.profile.*.unwrap_or(.debug);
-                    pre_inline_clean_flow(caller_flow.ref, prof)!;
-                    let refreshed =
-                        build_unit_summary(
-                            u,
-                            caller_flow.ref,
-                            m.inline_hint.*,
-                            flow_features,
-                            m.frame_est_bytes.*,
-                        );
-                    summaries.push(refreshed);
-                    let _ = summaries.swap(i, summaries.len() - 1usize);
-                    let _ = summaries.pop();
-                }
-                flows.push(caller_flow);
-                let _ = flows.swap(i, flows.len() - 1usize);
-                let _ = flows.pop();
-            }
-            break while not any_inlined;
-        }
-    }
-
-    -- Phase 2B: Post-inline full mid-end optimization (Mem2Reg + if-convert + SPL liveness +
-    -- canonical `luna_egraph` `FlowTx` writeback + HO-DOSL/LOSPRE LICM) in deterministic order.
-    metas.reverse();
-    flows.reverse();
-    var lowered = Vec<LoweredFlowUnit>.new();
-    while metas.pop() is m? do {
-        let f_slot? = flows.pop() else { return error DriverErr.CompilationFailed; }
-        let f_val? = f_slot else { return error DriverErr.CompilationFailed; }
-        var flow = f_val;
-        var plan = m.plan;
-        let prof = plan.profile.unwrap_or(.debug);
-        optimize_flow_midend(flow.ref, plan.ref, prof, req_features)!;
-        lowered
-            .push(
-                LoweredFlowUnit {
-                    unit_idx: m.unit_idx,
-                    atom_id: m.atom_id,
-                    atom_key: m.atom_key,
-                    sym: m.sym,
-                    plan: plan,
-                    inline_hint: m.inline_hint,
-                    flow: flow,
-                    import_syms: m.import_syms,
-                    call_facts: m.call_facts,
-                    dep_summary_hashes: m.dep_summary_hashes,
-                },
-            );
-    }
-
-    atom_set.canonicalize();
-    LoweredSession { units: units, lowered: lowered, rodata: rodata }
 }
 
-fn compile_x86_products(
+fn dump_or_emit_flow_ir(
     fc: *Fcu<>,
-    session: *LoweredSession,
+    dag: *PassDag<>,
     atom_set: *AtomicCguSet<>,
-    facts: *CguFactsTable<>,
-    backend: BackendKind,
-    opts: SessionOptions,
-    entry_sym: ?SymId,
-) -> !DriverErr Vec<CguProduct<>>
-where
-    requires separated(fc, session),
-{
-    var products = Vec<CguProduct<>>.new();
-    var user_metas = Vec<CompiledUserMeta>.new();
-    let x86_feats = x86_features_for(opts.target_cpu);
-    let feat_superset = x86_feats.to_u64();
-
-    -- 1. Emit user function atomic CGUs & run pre-seal finalization + contract verification!
+    session: *LoweredSession,
+    cmd: DriverCommand,
+    req: SemanticRequest,
+    log: *String<>,
+) -> !DriverErr i32 {
+    var rendered = String<>.from_str("(flow-program\n  ");
+    let dag_disp = PassDagDisplay { dag: dag, strings: fc.strings }
+    std.fmt.format_into(rendered.ref, "{}\n  ", dag_disp);
+    let atom_disp = AtomicCguSetDisplay { set: atom_set, strings: fc.strings }
+    std.fmt.format_into(rendered.ref, "{}", atom_disp);
     for i in 0usize..session.lowered.len() {
-        let item = session.lowered[i];
-        let u = session.units[item.unit_idx.*];
-        let decl = u.key.decl.*;
-
-        if backend == .tpde {
-            let tcfg = TpdeConfig {
-                key: item.atom_key.*,
-                hydrate_group: item.plan.hydrate_group.*,
-                call_conv: calling_conv_for(u),
-                certified_max_frame: item.plan.max_frame_bytes.*,
-                interface_hash: u.abi_sig_hash.*,
-                is_address_taken: false,
-                features: x86_feats,
-            }
-            let out = compile_flow_tpde(item.flow, tcfg)! {
-                _ =>
-                    return error codegen
-                        .failure(fc, decl, "TPDE code generation", "x86-64 TPDE emission failed"),
-            }
-            var prod = out.product;
-            finalize_user_product_pre_seal(
-                fc,
-                prod.ref,
-                item.plan.section.*,
-                item.plan.align_section.*,
-                item.plan.is_naked.*,
-                item.import_syms.as_slice(),
-                feat_superset,
-            )!;
-            let pwire = prod.header.wire;
-            var imps_copy = Vec<SymId>.new();
-            imps_copy.extend_from_slice(item.import_syms.as_slice());
-            user_metas
-                .push(
-                    CompiledUserMeta {
-                        atom_id: item.atom_id.*,
-                        atom_key: item.atom_key.*,
-                        decl: decl,
-                        sym: item.sym.*,
-                        frame_bytes: out.frame_bytes,
-                        code_bytes: out.code_bytes.as(u32),
-                        cgu_digest: pwire.cgu_digest,
-                        max_frame_bound: item.plan.max_frame_bytes.*,
-                        call_facts: item.call_facts.*,
-                        import_syms: imps_copy,
-                    },
-                );
-            products.push(prod);
-        } else {
-            let mfunc = compile_flow_to_allocated_mach(u, item.flow, item.plan, opts)!;
-            let reg_target = if calling_conv_for(u) == .sysv64 {
-                RegTargetConfig.x86_64_sysv()
-            } else {
-                RegTargetConfig.x86_64_flurry_fast()
-            }
-            let ecfg = EmitMachConfig {
-                key: item.atom_key.*,
-                hydrate_group: item.plan.hydrate_group.*,
-                target: reg_target,
-                features: x86_feats,
-                interface_hash: u.abi_sig_hash.*,
-                is_address_taken: false,
-            }
-            let out = emit_mach_func_x86(mfunc.ref, ecfg)! {
-                _ =>
-                    return error codegen
-                        .failure(fc, decl, "max-opt code generation", "x86-64 MachIR emission failed"),
-            }
-            var prod = out.product;
-            finalize_user_product_pre_seal(
-                fc,
-                prod.ref,
-                item.plan.section.*,
-                item.plan.align_section.*,
-                item.plan.is_naked.*,
-                item.import_syms.as_slice(),
-                feat_superset,
-            )!;
-            let pwire = prod.header.wire;
-            var imps_copy = Vec<SymId>.new();
-            imps_copy.extend_from_slice(item.import_syms.as_slice());
-            user_metas
-                .push(
-                    CompiledUserMeta {
-                        atom_id: item.atom_id.*,
-                        atom_key: item.atom_key.*,
-                        decl: decl,
-                        sym: item.sym.*,
-                        frame_bytes: out.layout.total_frame_bytes,
-                        code_bytes: out.code_bytes.as(u32),
-                        cgu_digest: pwire.cgu_digest,
-                        max_frame_bound: item.plan.max_frame_bytes.*,
-                        call_facts: item.call_facts.*,
-                        import_syms: imps_copy,
-                    },
-                );
-            products.push(prod);
-        }
+        rendered.push_str("\n  ");
+        let disp = FlowDisplay { graph: session.lowered[i].flow, pool: fc.pool, strings: fc.strings }
+        std.fmt.format_into(rendered.ref, "{}", disp);
     }
+    rendered.push_str(")\n");
 
-    -- 2. Emit deduplicated `.rodata` `AtomKind.data_unit` CGUs for string literals & constants.
-    var ro_vec = session.rodata.emit_products(fc, DomainId.HOST_NATIVE)!;
-    ro_vec.reverse();
-    while ro_vec.pop() is rp? do {
-        products.push(rp);
+    if cmd == .dump_cmd(.flow_ir) {
+        log.push_str(rendered.as_str());
+    } else {
+        let out_path = native_build.destination(req, ".flow")!;
+        publish_file_atomic(out_path.as_str(), str_as_bytes(rendered.as_str()), false)!;
     }
-
-    -- 3. Demand-pull strictly required `flurry_rt` atomic CGUs (`_start`, `flurry_ctx_switch`, `flurry_syscall0..6`, AVX2 `mem_ops`, ...).
-    let pulled_rt =
-        pull_required_rt_cgus(
-            fc,
-            products.ref,
-            entry_sym,
-            atom_set.uses_capturing_continuations(),
-            x86_feats.avx2,
-        )!;
-
-    -- 4. Certify static call-closure `bounded_stack_bytes` across user + pulled `flurry_rt` CGUs!
-    certify_user_closure_bounds(fc, user_metas.ref, pulled_rt.as_slice(), facts)!;
-
-    products
+    0i32
 }
 
-fn compile_wasm_products(
+fn dump_or_emit_mach_ir(
     fc: *Fcu<>,
     session: *LoweredSession,
-) -> !DriverErr Tuple<Vec<luna_target_wasm.WasmModule<>>, Vec<CguProduct<>>> {
-    var modules = Vec<luna_target_wasm.WasmModule<>>.new();
-    var products = Vec<CguProduct<>>.new();
+    cmd: DriverCommand,
+    req: SemanticRequest,
+    opts: SessionOptions,
+    log: *String<>,
+) -> !DriverErr i32 {
+    var rendered = String<>.from_str("(mach-program");
     for i in 0usize..session.lowered.len() {
         let item = session.lowered[i];
-        let u = session.units[item.unit_idx.*];
-        let sym_str = fc.strings.get(item.flow.symbol.*).unwrap_or("main");
-        let wcfg = WasmLowerConfig {
-            key: item.atom_key.*,
-            hydrate_group: item.plan.hydrate_group.*,
-            export_name: sym_str,
-            enable_simd128: true,
-            tier1_plugin: false,
-            interface_hash: u.abi_sig_hash.*,
+        let mfunc =
+            compile_flow_to_allocated_mach(session.units[item.unit_idx.*], item.flow, item.plan, opts)!;
+        rendered.push_str("\n  ");
+        let disp = MachFuncDisplay<> {
+            func: mfunc.ref,
+            strings: fc.strings,
+            isa_mnemonic: x86_opcode_mnemonic,
         }
-        let out = lower_flow_to_wasm(item.flow, wcfg)! {
-            _ =>
-                return error codegen
-                    .failure(fc, u.key.decl.*, "Wasm32 lowering", "failed to emit Wasm32 module"),
-        }
-        modules.push(out.module);
-        products.push(out.product);
+        std.fmt.format_into(rendered.ref, "{}", disp);
     }
-    (modules, products)
-}
+    rendered.push_str(")\n");
 
-fn merge_wasm_products(products: *Vec<CguProduct<>>) -> !DriverErr Vec<u8> {
-    var slices = Vec<Slice<u8>>.new();
-    for i in 0usize..products.len() {
-        let p = products.get_ref(i).unwrap();
-        p.payload match {
-            .wasm_module { bytes } => slices.push(bytes.as_slice()),
-            _ => return error DriverErr.LinkFailed,
-        }
-    }
-    merge_wasm32_modules(slices.as_slice())! {
-        _ => error DriverErr.LinkFailed,
-    }
-}
-
--- Emit ALL `.flprod` CGU products + sealed `HydrationManifest` sidecar (fixes P1-4).
-fn emit_all_flprod_artifacts(
-    fc: *Fcu<>,
-    products: *Vec<CguProduct<>>,
-    primary_out_path: str,
-) -> !DriverErr void {
-    return error DriverErr.CompilationFailed while products.is_empty();
-
-    var manifest = HydrationManifest<>.new();
-    let src_node = HydrateNodeId.from_index(0usize).unwrap();
-
-    for i in 0usize..products.len() {
-        let p = products[i];
-        let encoded = encode_flprod(p, fc.strings)! {
-            _ => return error DriverErr.LinkFailed,
-        }
-        let target_path = if i == 0usize {
-            String<>.from_str(primary_out_path)
-        } else {
-            let sym_name = if not p.header.exports.is_empty() {
-                fc.strings.get(p.header.exports.get(0usize).unwrap().name).unwrap_or("cgu")
-            } else {
-                "cgu"
-            }
-            std.fmt.format("{}.{}.{}.flprod", primary_out_path, i, sym_name)
-        }
-        publish_file_atomic(target_path.as_str(), encoded.as_slice(), false)!;
-
-        let path_sym = intern_str(fc, target_path.as_str())!;
-        manifest
-            .push_entry(
-                ManifestEntry {
-                    rel_path: path_sym,
-                    format: HydrateFormat.llvm_linked_object,
-                    sha256: Digest256.blake3_bytes(encoded.as_slice()),
-                    byte_len: encoded.len().as(u64),
-                    source_node: src_node,
-                },
-            );
-    }
-
-    if products.len() > 1usize {
-        let _ = manifest.seal(fc.strings);
-        var rendered = String<>.new();
-        let disp = HydrationManifestDisplay { manifest: manifest.ref, strings: fc.strings }
-        std.fmt.format_into(rendered.ref, "{}\n", disp);
-        let manifest_path = std.fmt.format("{}.manifest", primary_out_path);
-        publish_file_atomic(manifest_path.as_str(), str_as_bytes(rendered.as_str()), false)!;
-    }
-}
-
-{-
-    Compile a single dirty self-contained leaf `DeclId` through the real IIR -> FlowIR
-    -> TPDE pipeline for `< 5ms` incremental Path-1 hot-patching (`native_hotpatch`).
-    Returns `null` (triggering clean full-project fallback) if the function pulls in
-    any callee, rodata, outbound symbol relocation, or multiple sections.
--}
-fn compile_single_leaf_for_hotpatch(
-    pkg: PackageId,
-    target_decl: DeclId,
-    opts: SessionOptions,
-    bindings: *Bindings,
-) -> !DriverErr ?native_hotpatch.CompiledLeafPatch
-where
-    quote fc: *Fcu,
-    requires separated(fc, bindings),
-{
-    var option_cases = Vec<CodegenOptionCase>.new();
-    var methods = Vec<CodegenMethod>.new();
-    let units =
-        codegen
-            .instances<
-                fc>(
-                pkg,
-                target_decl,
-                opts,
-                bindings,
-                null,
-                .cases = option_cases.ref,
-                .methods = methods.ref,
-            )!;
-    return null while units.len() != 1usize;
-    let u = units[0usize];
-    return null while u.key.decl.* != target_decl;
-
-    let info = codegen_inputs.snapshot(fc, units.as_slice(), option_cases, .methods = methods)!;
-    var layout_world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = 8u32);
-    populate_layout_world(layout_world.ref, info.ref);
-    var rodata = RodataTable.collect_from_units(fc, units.as_slice(), info.ref)!;
-
-    let domain = DomainId.HOST_NATIVE;
-    let domain_sym = intern_str(fc, "host.native")!;
-    let layout_spec = TargetLayoutSpec.host_x86_64_linux(domain_sym);
-    let req_features = pipeline_features_for(.tpde, opts.target_cpu);
-    var groups = HydrateGroupTable.new();
-
-    let resolved_attrs = resolve_item_attrs(fc, u, bindings, .tpde, opts, groups.ref)!;
-    let plan = resolved_attrs.plan;
-    let aug_hash = plan.compute_augment_hash(fc.strings);
-
-    let _rep = run_compliance_gate(u, fc.pool, layout_spec.ref, req_features)! {
-        _ => return null,
-    }
-
-    let sym = if u.symbol.* != SymId.empty {
-        u.symbol.*
+    if cmd == .dump_cmd(.mach_ir) {
+        log.push_str(rendered.as_str());
     } else {
-        lookup_unit_symbol(fc, units.as_slice(), target_decl)
+        let out_path = native_build.destination(req, ".mach")!;
+        publish_file_atomic(out_path.as_str(), str_as_bytes(rendered.as_str()), false)!;
     }
-    let atom_key = CguAtomKey {
-        domain: plan.effective_domain(),
-        role: EntryRole.normal_fn,
-        kind: AtomKind.fn_unit,
-        augment_hash: aug_hash,
-        physical: u.physical_key.*,
-    }
+    0i32
+}
 
-    var maybe_summary: ?FnVerificationSummary = null;
-    var extra_words = Vec<u32>.new();
-    if fc.certificate(target_decl) is cert_opt! do {
-        if cert_opt is cert? do {
-            maybe_summary = cert.summary;
-            extra_words.extend_from_slice(cert.words.as_slice());
+fn render_flprod_bundle(
+    fc: *Fcu<>,
+    hgraph: *HydrationGraph<>,
+    products: *Vec<CguProduct<>>,
+    log: *String<>,
+) {
+    var rendered = String<>.from_str("(flprod-bundle\n  ");
+    let hg_disp = HydrationGraphDisplay { graph: hgraph, strings: fc.strings }
+    std.fmt.format_into(rendered.ref, "{}", hg_disp);
+    for i in 0usize..products.len() {
+        rendered.push_str("\n  ");
+        let pd = CguProductDisplay { product: products[i], strings: fc.strings }
+        std.fmt.format_into(rendered.ref, "{}", pd);
+    }
+    rendered.push_str(")\n");
+    log.push_str(rendered.as_str());
+}
+
+fn execute_wasm_track(
+    fc: *Fcu<>,
+    session: *LoweredSession,
+    cmd: DriverCommand,
+    req: SemanticRequest,
+    opts: SessionOptions,
+    log: *String<>,
+) -> !DriverErr i32 {
+    let (modules, products) = compile_wasm_products(fc, session)!;
+    if cmd == .dump_cmd(.wasm) {
+        var rendered = String<>.from_str("(wasm-program");
+        for i in 0usize..modules.len() {
+            rendered.push_str("\n  ");
+            let disp = WasmModuleDisplay<> { module: modules[i] }
+            std.fmt.format_into(rendered.ref, "{}", disp);
         }
+        rendered.push_str(")\n");
+        log.push_str(rendered.as_str());
+        return 0i32;
     }
-
-    var low =
-        lower_unit_structured(
-            fc,
-            u,
-            units.as_slice(),
-            info.ref,
-            sym,
-            maybe_summary,
-            extra_words.as_slice(),
-            layout_world.ref,
-            rodata.ref,
-            false,
-        )!;
-    return null while not low.import_syms.is_empty();
-
-    let x86_feats = x86_features_for(opts.target_cpu);
-    let tcfg = TpdeConfig {
-        key: atom_key,
-        hydrate_group: plan.hydrate_group,
-        call_conv: calling_conv_for(u),
-        certified_max_frame: plan.max_frame_bytes,
-        interface_hash: u.abi_sig_hash.*,
-        is_address_taken: false,
-        features: x86_feats,
+    if cmd == .dump_cmd(.flprod) {
+        let hgraph = build_hydration_graph(fc, DomainId.WASM_PLUGIN, .wasm_binary, "out.wasm", opts)!;
+        render_flprod_bundle(fc, hgraph.ref, products.ref, log);
+        return 0i32;
     }
-    let out = compile_flow_tpde(low.graph.ref, tcfg)! {
-        _ => return null,
-    }
-    var prod = out.product;
-    finalize_user_product_pre_seal(
-        fc,
-        prod.ref,
-        plan.section,
-        plan.align_section,
-        plan.is_naked,
-        low.import_syms.as_slice(),
-        x86_feats.to_u64(),
-    )!;
-
-    let pos_abi = native_hotpatch.compute_pos_indep_abi_hash(fc.pool, u);
-    let pwire = prod.header.wire;
-    let frame_bytes = prod.header.ipra.actual_frame_bytes;
-    var code_bytes = Vec<u8>.new();
-    var patchable = false;
-    prod.payload match {
-        .native_sections { sections, relocs, debug_bytes: _ } => {
-            if sections.len() == 1usize and relocs.is_empty() {
-                let s0 = sections.get_ref(0usize).unwrap();
-                if is_text_section_kind(s0.toc.*.kind) {
-                    code_bytes.extend_from_slice(s0.bytes.as_slice());
-                    patchable = true;
-                }
-            }
-        },
-        _ => {},
-    }
-    return null while not patchable;
-
-    native_hotpatch.CompiledLeafPatch {
-        pos_indep_abi_hash: pos_abi,
-        augment_hash: aug_hash,
-        digest: pwire.cgu_digest,
-        code_bytes: code_bytes,
-        frame_bytes: frame_bytes,
-    }
+    let wasm_bytes = merge_wasm_products(products.ref)!;
+    let out_path = native_build.destination(req, ".wasm")!;
+    publish_file_atomic(out_path.as_str(), wasm_bytes.as_slice(), false)!;
+    0i32
 }
 
 {-
@@ -1593,90 +205,16 @@ where
     var atom_set = AtomicCguSet<>.new();
     var session = lower_all_units<fc>(pkg, selected, entry_decl, backend, opts, bindings, atom_set.ref)!;
 
-    -- 1. FlowIR S-expression dump (`luna dump flow-ir` or `luna build --emit=flow-ir`).
     if cmd matches .dump_cmd(.flow_ir) or .build_cmd(.flow_ir_text) {
-        var rendered = String<>.from_str("(flow-program\n  ");
-        let dag_disp = PassDagDisplay { dag: dag.ref, strings: fc.strings }
-        std.fmt.format_into(rendered.ref, "{}\n  ", dag_disp);
-        let atom_disp = AtomicCguSetDisplay { set: atom_set.ref, strings: fc.strings }
-        std.fmt.format_into(rendered.ref, "{}", atom_disp);
-        for i in 0usize..session.lowered.len() {
-            rendered.push_str("\n  ");
-            let disp = FlowDisplay { graph: session.lowered[i].flow, pool: fc.pool, strings: fc.strings }
-            std.fmt.format_into(rendered.ref, "{}", disp);
-        }
-        rendered.push_str(")\n");
-
-        if cmd == .dump_cmd(.flow_ir) {
-            log.push_str(rendered.as_str());
-        } else {
-            let out_path = native_build.destination(req, ".flow")!;
-            publish_file_atomic(out_path.as_str(), str_as_bytes(rendered.as_str()), false)!;
-        }
-        return 0i32;
+        return dump_or_emit_flow_ir(fc, dag.ref, atom_set.ref, session.ref, cmd, req, log);
     }
-
-    -- 2. MachIR S-expression dump (`luna dump mach-ir` or `luna build --emit=mach-ir`).
     if cmd matches .dump_cmd(.mach_ir) or .build_cmd(.mach_ir_text) {
-        var rendered = String<>.from_str("(mach-program");
-        for i in 0usize..session.lowered.len() {
-            let item = session.lowered[i];
-            let mfunc =
-                compile_flow_to_allocated_mach(session.units[item.unit_idx.*], item.flow, item.plan, opts)!;
-            rendered.push_str("\n  ");
-            let disp = MachFuncDisplay<> {
-                func: mfunc.ref,
-                strings: fc.strings,
-                isa_mnemonic: x86_opcode_mnemonic,
-            }
-            std.fmt.format_into(rendered.ref, "{}", disp);
-        }
-        rendered.push_str(")\n");
-
-        if cmd == .dump_cmd(.mach_ir) {
-            log.push_str(rendered.as_str());
-        } else {
-            let out_path = native_build.destination(req, ".mach")!;
-            publish_file_atomic(out_path.as_str(), str_as_bytes(rendered.as_str()), false)!;
-        }
-        return 0i32;
+        return dump_or_emit_mach_ir(fc, session.ref, cmd, req, opts, log);
     }
-
-    -- 3. Wasm32 track (`--backend=wasm` or `dump wasm` / `--emit=wasm`).
     if backend == .wasm {
-        let (modules, products) = compile_wasm_products(fc, session.ref)!;
-        if cmd == .dump_cmd(.wasm) {
-            var rendered = String<>.from_str("(wasm-program");
-            for i in 0usize..modules.len() {
-                rendered.push_str("\n  ");
-                let disp = WasmModuleDisplay<> { module: modules[i] }
-                std.fmt.format_into(rendered.ref, "{}", disp);
-            }
-            rendered.push_str(")\n");
-            log.push_str(rendered.as_str());
-            return 0i32;
-        }
-        if cmd == .dump_cmd(.flprod) {
-            let hgraph = build_hydration_graph(fc, DomainId.WASM_PLUGIN, .wasm_binary, "out.wasm", opts)!;
-            var rendered = String<>.from_str("(flprod-bundle\n  ");
-            let hg_disp = HydrationGraphDisplay { graph: hgraph.ref, strings: fc.strings }
-            std.fmt.format_into(rendered.ref, "{}", hg_disp);
-            for i in 0usize..products.len() {
-                rendered.push_str("\n  ");
-                let pd = CguProductDisplay { product: products[i], strings: fc.strings }
-                std.fmt.format_into(rendered.ref, "{}", pd);
-            }
-            rendered.push_str(")\n");
-            log.push_str(rendered.as_str());
-            return 0i32;
-        }
-        let wasm_bytes = merge_wasm_products(products.ref)!;
-        let out_path = native_build.destination(req, ".wasm")!;
-        publish_file_atomic(out_path.as_str(), wasm_bytes.as_slice(), false)!;
-        return 0i32;
+        return execute_wasm_track(fc, session.ref, cmd, req, opts, log);
     }
 
-    -- 4. Native x86-64 Track 1 (`tpde`) or Track 2 (`max-opt`).
     let need_exec = not req.emit_only and not (cmd matches .dump_cmd(_) or .build_cmd(.flprod_artifact));
     var entry_sym: ?SymId = null;
     if need_exec {
@@ -1693,25 +231,14 @@ where
     let hgraph = build_hydration_graph(fc, DomainId.HOST_NATIVE, .elf_executable, "a.out", opts)!;
 
     if cmd == .dump_cmd(.flprod) {
-        var rendered = String<>.from_str("(flprod-bundle\n  ");
-        let hg_disp = HydrationGraphDisplay { graph: hgraph.ref, strings: fc.strings }
-        std.fmt.format_into(rendered.ref, "{}", hg_disp);
-        for i in 0usize..products.len() {
-            rendered.push_str("\n  ");
-            let pd = CguProductDisplay { product: products[i], strings: fc.strings }
-            std.fmt.format_into(rendered.ref, "{}", pd);
-        }
-        rendered.push_str(")\n");
-        log.push_str(rendered.as_str());
+        render_flprod_bundle(fc, hgraph.ref, products.ref, log);
         return 0i32;
     }
-
     if cmd == .build_cmd(.flprod_artifact) or req.emit_only {
         let out_path = native_build.destination(req, ".flprod")!;
         emit_all_flprod_artifacts(fc, products.ref, out_path.as_str())!;
         return 0i32;
     }
-
     if cmd == .run_cmd {
         let base = std.env.temp_dir();
         let scratch = Scratch.create(base.as_str())!;

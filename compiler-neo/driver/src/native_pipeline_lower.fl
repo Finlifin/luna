@@ -1,0 +1,652 @@
+{-
+    `luna_driver.native_pipeline_lower` — Frontend-to-FlowIR lowering stage of the
+    Proposal 0013 native compilation pipeline: typed `PassDag` construction, `IirUnit`
+    lowering into structured `FlowGraph`s, multi-round cross-CGU RVSDG inlining,
+    mid-end optimization, and single-leaf TPDE compilation for `< 5ms` Path-1 hot-patching.
+-}
+use codegen.Bindings;
+use luna_base.{DeclId, Digest128, PackageId, SymId}
+use luna_fcu.{Fcu, FnVerificationSummary}
+use luna_flow_ir.{FlowGraph, InlineHint, InlineSummary, IsaFeatureMask as FlowIsaMask}
+use luna_iir.{CodegenMethod, CodegenOptionCase, IirUnit}
+use luna_pipeline.{
+    AtomKind,
+    AtomicCguSet,
+    AugmentPlan,
+    CguAtomId,
+    CguAtomKey,
+    DomainId,
+    EntryRole,
+    PassDag,
+    PassId,
+    StageKind,
+    TargetLayoutSpec,
+    run_compliance_gate,
+}
+use luna_pool.PoolLayoutWorld;
+use luna_target_x86_64.{CallingConv, TpdeConfig, compile_flow_tpde}
+use native_attrs.{
+    HydrateGroupTable,
+    domain_for_backend,
+    intern_str,
+    pipeline_features_for,
+    resolve_item_attrs,
+    x86_features_for,
+}
+use native_inline.{
+    MAX_INLINE_ROUNDS,
+    build_unit_summary,
+    optimize_flow_midend,
+    pre_inline_clean_flow,
+    prepare_phase1_rule_pool,
+    run_cross_cgu_inlining_round,
+}
+use native_lower.{LoweredCallFacts, lookup_unit_symbol, lower_unit_structured, populate_layout_world}
+use native_pipeline_hydrate.is_text_section_kind;
+use native_rodata.RodataTable;
+use native_rt.finalize_user_product_pre_seal;
+use requests.{BackendKind, DriverErr, SessionOptions}
+use std.prelude.*;
+
+struct LoweredFlowMeta {
+    unit_idx: usize,
+    atom_id: CguAtomId,
+    atom_key: CguAtomKey,
+    sym: SymId,
+    plan: AugmentPlan<>,
+    inline_hint: InlineHint,
+    import_syms: Vec<SymId>,
+    call_facts: LoweredCallFacts,
+    dep_summary_hashes: Vec<Digest128>,
+    frame_est_bytes: u32,
+}
+
+struct LoweredFlowUnit {
+    unit_idx: usize,
+    atom_id: CguAtomId,
+    atom_key: CguAtomKey,
+    sym: SymId,
+    plan: AugmentPlan<>,
+    inline_hint: InlineHint,
+    flow: FlowGraph<>,
+    import_syms: Vec<SymId>,
+    call_facts: LoweredCallFacts,
+    dep_summary_hashes: Vec<Digest128>,
+}
+
+struct LoweredSession {
+    units: Vec<IirUnit<>>,
+    lowered: Vec<LoweredFlowUnit>,
+    rodata: RodataTable,
+}
+
+fn calling_conv_for(unit: *IirUnit<>) -> CallingConv {
+    unit.link_attrs.call_conv.* match {
+        .c_abi or .sysv64 => CallingConv.sysv64,
+        .cold_cc => CallingConv.cold_cc,
+        _ => CallingConv.flurry_fast,
+    }
+}
+
+fn add_dag_stage(
+    dag: *PassDag<>,
+    fc: *Fcu<>,
+    name: str,
+    hash_tag: str,
+    in_stage: StageKind,
+    out_stage: StageKind,
+    deps: Slice<PassId>,
+) -> !DriverErr PassId {
+    dag.add_pass(intern_str(fc, name)!, Digest128.hash_str(hash_tag), in_stage, out_stage, deps)! {
+        _ => error DriverErr.CompilationFailed,
+    }
+}
+
+fn build_track_pass_dag(fc: *Fcu<>, backend: BackendKind) -> !DriverErr PassDag<> {
+    var dag = PassDag<>.new();
+    let p_gate =
+        add_dag_stage(
+            dag.ref,
+            fc,
+            "compliance_gate",
+            "luna.pass.compliance_gate.v1",
+            StageKind.iir,
+            StageKind.iir,
+            Slice<PassId>.empty(),
+        )!;
+    let d_gate = [p_gate];
+    let p_lower =
+        add_dag_stage(
+            dag.ref,
+            fc,
+            "iir_to_flow_structured",
+            "luna.pass.iir_to_flow.v2",
+            StageKind.iir,
+            StageKind.flow,
+            d_gate.as_slice(),
+        )!;
+    let d_lower = [p_lower];
+
+    backend match {
+        .tpde => {
+            let _ =
+                add_dag_stage(
+                    dag.ref,
+                    fc,
+                    "x86_64_tpde_fused",
+                    "luna.pass.x86_64_tpde.v1",
+                    StageKind.flow,
+                    StageKind.product,
+                    d_lower.as_slice(),
+                )!;
+        },
+        .max_opt => {
+            let p_inline =
+                add_dag_stage(
+                    dag.ref,
+                    fc,
+                    "flow_cross_cgu_inline",
+                    "luna.pass.flow_inline.v1",
+                    StageKind.flow,
+                    StageKind.flow,
+                    d_lower.as_slice(),
+                )!;
+            let d_inline = [p_inline];
+            let p_spl =
+                add_dag_stage(
+                    dag.ref,
+                    fc,
+                    "flow_spl_liveness",
+                    "luna.pass.flow_spl_liveness.v1",
+                    StageKind.flow,
+                    StageKind.flow,
+                    d_inline.as_slice(),
+                )!;
+            let d_spl = [p_spl];
+            let p_eg =
+                add_dag_stage(
+                    dag.ref,
+                    fc,
+                    "flow_egraph_statewalk",
+                    "luna.pass.flow_egraph.v2",
+                    StageKind.flow,
+                    StageKind.flow,
+                    d_spl.as_slice(),
+                )!;
+            let d_eg = [p_eg];
+            let p_isel =
+                add_dag_stage(
+                    dag.ref,
+                    fc,
+                    "x86_64_isel",
+                    "luna.pass.x86_64_isel.v1",
+                    StageKind.flow,
+                    StageKind.mach,
+                    d_eg.as_slice(),
+                )!;
+            let d_isel = [p_isel];
+            let p_ra =
+                add_dag_stage(
+                    dag.ref,
+                    fc,
+                    "mach_ra_3tier_verify",
+                    "luna.pass.mach_ra.v1",
+                    StageKind.mach,
+                    StageKind.mach,
+                    d_isel.as_slice(),
+                )!;
+            let d_ra = [p_ra];
+            let _ =
+                add_dag_stage(
+                    dag.ref,
+                    fc,
+                    "x86_64_emit_mach",
+                    "luna.pass.x86_64_emit_mach.v1",
+                    StageKind.mach,
+                    StageKind.product,
+                    d_ra.as_slice(),
+                )!;
+        },
+        .wasm => {
+            let _ =
+                add_dag_stage(
+                    dag.ref,
+                    fc,
+                    "wasm32_structured_emit",
+                    "luna.pass.wasm32_emit.v1",
+                    StageKind.flow,
+                    StageKind.product,
+                    d_lower.as_slice(),
+                )!;
+        },
+        .llvm => {},
+    }
+
+    dag.verify_dag()! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    dag
+}
+
+fn run_inlining_rounds(
+    fc: *Fcu<>,
+    units: Slice<IirUnit<>>,
+    metas: *Vec<LoweredFlowMeta>,
+    flows: *Vec<?FlowGraph<>>,
+    unit_syms: Slice<SymId>,
+    summaries: *Vec<InlineSummary<>>,
+    flow_features: FlowIsaMask,
+) -> !DriverErr void
+where
+    requires separated(fc, metas),
+    requires separated(fc, flows),
+    requires separated(fc, summaries),
+    requires separated(metas, flows),
+    requires separated(metas, summaries),
+    requires separated(flows, summaries),
+{
+    for round in 0u32..MAX_INLINE_ROUNDS {
+        var any_inlined = false;
+        for i in 0usize..metas.len() {
+            flows.push(null);
+            let _ = flows.swap(i, flows.len() - 1usize);
+            let slot_opt? = flows.pop() else { return error DriverErr.CompilationFailed; }
+            let caller_val? = slot_opt else { return error DriverErr.CompilationFailed; }
+            var caller_flow = caller_val;
+            let m = metas[i];
+            let u = units[m.unit_idx.*];
+            let round_res =
+                run_cross_cgu_inlining_round(
+                    fc.pool,
+                    caller_flow.ref,
+                    m.import_syms.as_slice(),
+                    m.plan,
+                    flow_features,
+                    u.link_attrs.is_cold.*,
+                    m.frame_est_bytes.*,
+                    unit_syms,
+                    flows,
+                    summaries,
+                    m.dep_summary_hashes,
+                    round,
+                )!;
+            m.frame_est_bytes.* = round_res.frame_est;
+            if round_res.inlined > 0u32 {
+                any_inlined = true;
+                let prof = m.plan.profile.*.unwrap_or(.debug);
+                pre_inline_clean_flow(caller_flow.ref, prof)!;
+                let refreshed =
+                    build_unit_summary(
+                        u,
+                        caller_flow.ref,
+                        m.inline_hint.*,
+                        flow_features,
+                        m.frame_est_bytes.*,
+                    );
+                summaries.push(refreshed);
+                let _ = summaries.swap(i, summaries.len() - 1usize);
+                let _ = summaries.pop();
+            }
+            flows.push(caller_flow);
+            let _ = flows.swap(i, flows.len() - 1usize);
+            let _ = flows.pop();
+        }
+        break while not any_inlined;
+    }
+}
+
+fn lower_all_units(
+    pkg: PackageId,
+    selected: ?DeclId,
+    entry_decl: ?DeclId,
+    backend: BackendKind,
+    opts: SessionOptions,
+    bindings: *Bindings,
+    atom_set: *AtomicCguSet<>,
+) -> !DriverErr LoweredSession
+where
+    quote fc: *Fcu,
+    requires separated(fc, bindings),
+{
+    var option_cases = Vec<CodegenOptionCase>.new();
+    var methods = Vec<CodegenMethod>.new();
+    let units =
+        codegen
+            .instances<
+                fc>(
+                pkg,
+                selected,
+                opts,
+                bindings,
+                null,
+                .cases = option_cases.ref,
+                .methods = methods.ref,
+            )!;
+    let info = codegen_inputs.snapshot(fc, units.as_slice(), option_cases, .methods = methods)!;
+
+    let ptr_bytes: u32 = if backend == .wasm { 4u32 } else { 8u32 }
+    var layout_world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = ptr_bytes);
+    populate_layout_world(layout_world.ref, info.ref);
+
+    let rodata = RodataTable.collect_from_units(fc, units.as_slice(), info.ref)!;
+
+    let domain = domain_for_backend(backend);
+    let domain_sym =
+        intern_str(
+            fc,
+            when {
+                domain == DomainId.WASM_PLUGIN => "wasm.plugin",
+                domain == DomainId.LLVM_ORACLE => "llvm.oracle",
+                else => "host.native",
+            },
+        )!;
+    let layout_spec = when {
+        domain == DomainId.WASM_PLUGIN => TargetLayoutSpec.wasm32_plugin(domain_sym),
+        domain == DomainId.LLVM_ORACLE => TargetLayoutSpec.llvm_oracle_x86_64_linux(domain_sym),
+        else => TargetLayoutSpec.host_x86_64_linux(domain_sym),
+    }
+    let req_features = pipeline_features_for(backend, opts.target_cpu);
+    let flow_features = FlowIsaMask { bits: req_features.bits() }
+    var groups = HydrateGroupTable.new();
+
+    -- Phase 1: Lower every IirUnit -> structured RVSDG FlowGraph and build post-SSA InlineSummary snapshots.
+    var metas = Vec<LoweredFlowMeta>.with_capacity(units.len());
+    var flows = Vec<?FlowGraph<>>.with_capacity(units.len());
+    var unit_syms = Vec<SymId>.with_capacity(units.len());
+    var summaries = Vec<InlineSummary<>>.with_capacity(units.len());
+    var extra_words = Vec<u32>.new();
+
+    for i in 0usize..units.len() {
+        let u = units[i];
+        let decl = u.key.decl.*;
+
+        let resolved_attrs = resolve_item_attrs(fc, u, bindings, backend, opts, groups.ref)!;
+        let plan = resolved_attrs.plan;
+        let aug_hash = plan.compute_augment_hash(fc.strings);
+
+        let _rep = run_compliance_gate(u, fc.pool, layout_spec.ref, req_features)! {
+            e => return error codegen.failure(fc, decl, "compliance gate", e.description()),
+        }
+
+        let sym = if u.symbol.* != SymId.empty {
+            u.symbol.*
+        } else {
+            lookup_unit_symbol(fc, units.as_slice(), decl)
+        }
+        var is_entry = fc.strings.get(sym).unwrap_or("") == "main";
+        if entry_decl is ed? do {
+            if ed == decl {
+                is_entry = true;
+            }
+        }
+        let is_entry_or_test = is_entry or u.link_attrs.is_test.*;
+        let uses_cap = u.behavior.has_capturing_effect.*;
+
+        let atom_key = CguAtomKey {
+            domain: plan.effective_domain(),
+            role: if is_entry { EntryRole.domain_entry(sym) } else { EntryRole.normal_fn },
+            kind: AtomKind.fn_unit,
+            augment_hash: aug_hash,
+            physical: u.physical_key.*,
+        }
+        let atom_id =
+            atom_set
+                .intern_atom(
+                    atom_key,
+                    u.owner_pkg.*,
+                    u.owner_module.*,
+                    sym,
+                    plan.hydrate_group,
+                    u.abi_sig_hash.*,
+                    u.content_hash.*,
+                    u.verified_hash.*,
+                    .is_entry = is_entry,
+                    .is_test = u.link_attrs.is_test.*,
+                    .uses_capturing_effect = uses_cap,
+                );
+
+        var maybe_summary: ?FnVerificationSummary = null;
+        extra_words.clear();
+        if fc.certificate(decl) is cert_opt! do {
+            if cert_opt is cert? do {
+                maybe_summary = cert.summary;
+                extra_words.extend_from_slice(cert.words.as_slice());
+            }
+        }
+
+        var low =
+            lower_unit_structured(
+                fc,
+                u,
+                units.as_slice(),
+                info.ref,
+                sym,
+                maybe_summary,
+                extra_words.as_slice(),
+                layout_world.ref,
+                rodata.ref,
+                is_entry_or_test,
+            )!;
+
+        let profile = plan.profile.unwrap_or(.debug);
+        pre_inline_clean_flow(low.graph.ref, profile)!;
+
+        let inline_sum =
+            build_unit_summary(
+                u,
+                low.graph.ref,
+                resolved_attrs.inline_hint,
+                flow_features,
+                low.call_facts.local_frame_est_bytes,
+            );
+
+        unit_syms.push(sym);
+        summaries.push(inline_sum);
+        flows.push(low.graph);
+        metas
+            .push(
+                LoweredFlowMeta {
+                    unit_idx: i,
+                    atom_id: atom_id,
+                    atom_key: atom_key,
+                    sym: sym,
+                    plan: plan,
+                    inline_hint: resolved_attrs.inline_hint,
+                    import_syms: low.import_syms,
+                    call_facts: low.call_facts,
+                    dep_summary_hashes: Vec<Digest128>.new(),
+                    frame_est_bytes: low.call_facts.local_frame_est_bytes,
+                },
+            );
+    }
+
+    -- Phase 2A: Verify certified Tier-0 rule pool once, then run multi-round cross-CGU inlining.
+    if backend != .tpde or opts.opt_level > 0u8 {
+        let _admitted_rules = prepare_phase1_rule_pool(req_features)!;
+        run_inlining_rounds(
+            fc,
+            units.as_slice(),
+            metas.ref,
+            flows.ref,
+            unit_syms.as_slice(),
+            summaries.ref,
+            flow_features,
+        )!;
+    }
+
+    -- Phase 2B: Post-inline mid-end optimization in deterministic order.
+    metas.reverse();
+    flows.reverse();
+    var lowered = Vec<LoweredFlowUnit>.with_capacity(metas.len());
+    while metas.pop() is m? do {
+        let f_slot? = flows.pop() else { return error DriverErr.CompilationFailed; }
+        let f_val? = f_slot else { return error DriverErr.CompilationFailed; }
+        var flow = f_val;
+        var plan = m.plan;
+        let prof = plan.profile.unwrap_or(.debug);
+        optimize_flow_midend(flow.ref, plan.ref, prof, req_features)!;
+        lowered
+            .push(
+                LoweredFlowUnit {
+                    unit_idx: m.unit_idx,
+                    atom_id: m.atom_id,
+                    atom_key: m.atom_key,
+                    sym: m.sym,
+                    plan: plan,
+                    inline_hint: m.inline_hint,
+                    flow: flow,
+                    import_syms: m.import_syms,
+                    call_facts: m.call_facts,
+                    dep_summary_hashes: m.dep_summary_hashes,
+                },
+            );
+    }
+
+    atom_set.canonicalize();
+    LoweredSession { units: units, lowered: lowered, rodata: rodata }
+}
+
+{-
+    Compile a single dirty self-contained leaf `DeclId` through the real IIR -> FlowIR
+    -> TPDE pipeline for `< 5ms` incremental Path-1 hot-patching (`native_hotpatch`).
+    Returns `null` (triggering clean full-project fallback) if the function pulls in
+    any callee, rodata, outbound symbol relocation, or multiple sections.
+-}
+fn compile_single_leaf_for_hotpatch(
+    pkg: PackageId,
+    target_decl: DeclId,
+    opts: SessionOptions,
+    bindings: *Bindings,
+) -> !DriverErr ?native_hotpatch.CompiledLeafPatch
+where
+    quote fc: *Fcu,
+    requires separated(fc, bindings),
+{
+    var option_cases = Vec<CodegenOptionCase>.new();
+    var methods = Vec<CodegenMethod>.new();
+    let units =
+        codegen
+            .instances<
+                fc>(
+                pkg,
+                target_decl,
+                opts,
+                bindings,
+                null,
+                .cases = option_cases.ref,
+                .methods = methods.ref,
+            )!;
+    return null while units.len() != 1usize;
+    let u = units[0usize];
+    return null while u.key.decl.* != target_decl;
+
+    let info = codegen_inputs.snapshot(fc, units.as_slice(), option_cases, .methods = methods)!;
+    var layout_world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = 8u32);
+    populate_layout_world(layout_world.ref, info.ref);
+    var rodata = RodataTable.collect_from_units(fc, units.as_slice(), info.ref)!;
+
+    let domain_sym = intern_str(fc, "host.native")!;
+    let layout_spec = TargetLayoutSpec.host_x86_64_linux(domain_sym);
+    let req_features = pipeline_features_for(.tpde, opts.target_cpu);
+    var groups = HydrateGroupTable.new();
+
+    let resolved_attrs = resolve_item_attrs(fc, u, bindings, .tpde, opts, groups.ref)!;
+    var plan = resolved_attrs.plan;
+    let aug_hash = plan.compute_augment_hash(fc.strings);
+
+    let _rep = run_compliance_gate(u, fc.pool, layout_spec.ref, req_features)! {
+        _ => return null,
+    }
+
+    let sym = if u.symbol.* != SymId.empty {
+        u.symbol.*
+    } else {
+        lookup_unit_symbol(fc, units.as_slice(), target_decl)
+    }
+    let atom_key = CguAtomKey {
+        domain: plan.effective_domain(),
+        role: EntryRole.normal_fn,
+        kind: AtomKind.fn_unit,
+        augment_hash: aug_hash,
+        physical: u.physical_key.*,
+    }
+
+    var maybe_summary: ?FnVerificationSummary = null;
+    var extra_words = Vec<u32>.new();
+    if fc.certificate(target_decl) is cert_opt! do {
+        if cert_opt is cert? do {
+            maybe_summary = cert.summary;
+            extra_words.extend_from_slice(cert.words.as_slice());
+        }
+    }
+
+    var low =
+        lower_unit_structured(
+            fc,
+            u,
+            units.as_slice(),
+            info.ref,
+            sym,
+            maybe_summary,
+            extra_words.as_slice(),
+            layout_world.ref,
+            rodata.ref,
+            false,
+        )!;
+    return null while not low.import_syms.is_empty();
+
+    let profile = plan.profile.unwrap_or(.debug);
+    pre_inline_clean_flow(low.graph.ref, profile)!;
+    optimize_flow_midend(low.graph.ref, plan.ref, profile, req_features)!;
+
+    let x86_feats = x86_features_for(opts.target_cpu);
+    let tcfg = TpdeConfig {
+        key: atom_key,
+        hydrate_group: plan.hydrate_group,
+        call_conv: calling_conv_for(u),
+        certified_max_frame: plan.max_frame_bytes,
+        interface_hash: u.abi_sig_hash.*,
+        is_address_taken: false,
+        features: x86_feats,
+    }
+    let out = compile_flow_tpde(low.graph.ref, tcfg)! {
+        _ => return null,
+    }
+    var prod = out.product;
+    finalize_user_product_pre_seal(
+        fc,
+        prod.ref,
+        plan.section,
+        plan.align_section,
+        plan.is_naked,
+        low.import_syms.as_slice(),
+        x86_feats.to_u64(),
+    )!;
+
+    let pos_abi = native_hotpatch.compute_pos_indep_abi_hash(fc.pool, u);
+    let pwire = prod.header.wire;
+    let frame_bytes = prod.header.ipra.actual_frame_bytes;
+    var code_bytes = Vec<u8>.new();
+    var patchable = false;
+    prod.payload match {
+        .native_sections { sections, relocs, debug_bytes: _ } => {
+            if sections.len() == 1usize and relocs.is_empty() {
+                let s0 = sections.get_ref(0usize).unwrap();
+                if is_text_section_kind(s0.toc.*.kind) {
+                    code_bytes.extend_from_slice(s0.bytes.as_slice());
+                    patchable = true;
+                }
+            }
+        },
+        _ => {},
+    }
+    return null while not patchable;
+
+    native_hotpatch.CompiledLeafPatch {
+        pos_indep_abi_hash: pos_abi,
+        augment_hash: aug_hash,
+        digest: pwire.cgu_digest,
+        code_bytes: code_bytes,
+        frame_bytes: frame_bytes,
+    }
+}

@@ -238,7 +238,7 @@ fn physical(
 }
 
 pub struct MonoQueue where quote fc: *Fcu {
-    impl use @discovery.expansion;
+    impl use discovery.expansion;
 
     pending: Vec<Instance> = Vec<Instance>.new(),
     cursor: usize = 0usize,

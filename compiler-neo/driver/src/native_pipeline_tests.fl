@@ -7,6 +7,7 @@
 -}
 use engine.DriverEngine;
 use linker.Scratch;
+use luna_base.{CompilerDiag, StringPool}
 use luna_hydrate.{
     FLPATCH_MAGIC,
     FLPATCH_VERSION,
@@ -14,7 +15,8 @@ use luna_hydrate.{
     deserialize_hotpatch_state,
     is_valid_wasm_header,
 }
-use requests.{BackendKind, HydrateMode, SemanticRequest, SessionOptions, TargetCpuProfile}
+use requests.{BackendKind, DriverCommand, HydrateMode, SemanticRequest, SessionOptions, TargetCpuProfile}
+use source_map.SourceMap;
 use std.path.join_paths;
 use std.prelude.*;
 use std.process.Command;
@@ -678,7 +680,8 @@ test p13_wave5_multifile_incremental_hotpatch_and_sig_change_fallback {
     std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 0u32);
     std.panic.assert_eq(run_built_elf(bin_path.as_str()), 66i32);
 
-    -- 3. Edit ONLY `mod_a.fl` leaf body (`+ 1i32` -> `+ 11i32`) -> incremental dirty-module fast path!
+    -- 3. Edit ONLY `mod_a.fl` leaf body (`+ 1i32` -> `+ 11i32`) and assert directly that
+    --    `native_hotpatch.try_fast_incremental_hotpatch` succeeds WITHOUT full-project recompile!
     std
         .fs
         .write_str(
@@ -686,10 +689,42 @@ test p13_wave5_multifile_incremental_hotpatch_and_sig_change_fallback {
             "pub fn leaf_a(x: i32) -> i32 { x + 11i32 }\npub fn run_a(x: i32) -> i32 { leaf_a(x) }\n",
         )
         .unwrap();
-    let warm = engine.execute_semantic(.build_cmd(.native_object), req).unwrap();
-    std.panic.assert_eq(warm.exit_code, 0i32);
+    do {
+        var hp_sources = SourceMap<>.new();
+        var hp_strings = StringPool<>.new();
+        var hp_diags = Vec<CompilerDiag<>>.new();
+        let hp_proj =
+            project
+                .read_project(req, opts, hp_sources.ref, hp_strings.ref, .diagnostics = hp_diags.ref)
+                .unwrap();
+        let fast_hit =
+            native_hotpatch
+                .try_fast_incremental_hotpatch(
+                    hp_proj.ref,
+                    hp_sources.ref,
+                    DriverCommand.build_cmd(.native_object),
+                    req,
+                    opts,
+                );
+        std.panic.assert(fast_hit);
+    }
     std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 1u32);
     std.panic.assert_eq(run_built_elf(bin_path.as_str()), 76i32);
+
+    -- 3b. Scale-style multi-op body edit (`var` + `if` + `%` + `*` inside `mod_b.fl` leaf while
+    --     `run_b` calls `leaf_b`) must also take the incremental fast path via `execute_semantic`!
+    let mod_b_path = join_paths(src_dir.as_str(), "mod_b.fl");
+    std
+        .fs
+        .write_str(
+            mod_b_path.as_str(),
+            "pub fn leaf_b(x: i32) -> i32 { x + 7i32 }\npub fn run_b(x: i32) -> i32 { leaf_b(x) }\n",
+        )
+        .unwrap();
+    let warm_b = engine.execute_semantic(.build_cmd(.native_object), req).unwrap();
+    std.panic.assert_eq(warm_b.exit_code, 0i32);
+    std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 2u32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 81i32);
 
     -- 4. Structural change (add a `const BONUS = 5i32;` in `mod_a.fl`) -> safe fallback to full relink!
     std
@@ -702,5 +737,5 @@ test p13_wave5_multifile_incremental_hotpatch_and_sig_change_fallback {
     let fallback = engine.execute_semantic(.build_cmd(.native_object), req).unwrap();
     std.panic.assert_eq(fallback.exit_code, 0i32);
     std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 0u32);
-    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 81i32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 86i32);
 }

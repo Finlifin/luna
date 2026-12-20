@@ -1,0 +1,738 @@
+{-
+    `luna_driver.native_lower_state` — Core `FlowLowerer` region, packet, stack-slot,
+    memory, arithmetic/SIMD, and structured-control emission helpers (`impl:state`).
+
+    Invariants:
+    - Fixed-arity packet helpers avoid per-node heap `Vec.new()` allocations by using
+      stack-allocated fixed arrays and slices (`[...].as_slice()` / `Slice.empty()`).
+    - All integer binary and scalar comparison emitters accept canonical typed
+      `FlowIntBinOp` / `FlowCmpKind` values rather than raw `u32` opcode constants.
+    - Structured control (`gamma_branch` / `gamma_switch` / `theta_loop`) propagates
+      exact IO/memory state chains whenever any child region touches memory or effects.
+-}
+use luna_base.{ExtraSlice, ItemRelSpan, SymId}
+use luna_body_ir.LocalIdx;
+use luna_flow_ir.{
+    EarlyExitKind,
+    FlowCmpKind,
+    FlowIntBinOp,
+    FlowNodeColdRow,
+    FlowNodeFlags,
+    FlowNodeHotRow,
+    FlowNodeId,
+    FlowOpKind,
+    FlowRegionId,
+    FlowRegionRow,
+    FlowValId,
+    OverflowMode,
+    RegionKind,
+    StateChainId,
+}
+use luna_iir.{IirInstId, IirInstView}
+use luna_pool.{RuntimeEnvId, TermId, TypeId}
+use native_lower.{
+    FlowLowerer,
+    StateChainsPair,
+    find_or_push_import,
+    is_void_or_unit_term,
+    layout_elem_stride_bytes,
+    layout_field_byte_offset,
+    layout_type_size_bytes,
+    width_hint_for_term,
+}
+use requests.DriverErr;
+use std.prelude.*;
+
+impl:state FlowLowerer {
+    fn region_push_node(*self, rid: FlowRegionId, nid: FlowNodeId) {
+        while self.region_nodes.len() <= rid.index() {
+            self.region_nodes.push(Vec<u32>.new());
+        }
+        self.region_nodes[rid.index()].push(nid.raw_u32());
+    }
+
+    fn alloc_child_region(*self, parent: FlowRegionId, kind: RegionKind) -> FlowRegionId {
+        let rid =
+            self
+                .graph
+                .append_region(
+                    FlowRegionRow {
+                        kind: kind,
+                        purity_bound: self.state_plan.fn_purity.*,
+                        owner_node: null,
+                        parent: parent,
+                        args: ExtraSlice.EMPTY,
+                        results: ExtraSlice.EMPTY,
+                        state_in: ExtraSlice.EMPTY,
+                        state_out: ExtraSlice.EMPTY,
+                        nodes: ExtraSlice.EMPTY,
+                    },
+                );
+        while self.region_nodes.len() <= rid.index() {
+            self.region_nodes.push(Vec<u32>.new());
+        }
+        rid
+    }
+
+    fn set_region_owner(*self, rid: FlowRegionId, owner: FlowNodeId) -> !DriverErr void {
+        let row? = self.graph.region_row(rid) else { return error DriverErr.CompilationFailed; }
+        var next = row;
+        next.owner_node = owner;
+        self.graph.try_update_region_row(rid, next)! {
+            _ => error DriverErr.CompilationFailed,
+        }
+    }
+
+    fn set_region_results(*self, rid: FlowRegionId, vals: Slice<FlowValId>) -> !DriverErr void {
+        let row? = self.graph.region_row(rid) else { return error DriverErr.CompilationFailed; }
+        let slice = if vals.is_empty() {
+            ExtraSlice.EMPTY
+        } else if vals.len() == 1usize {
+            let one = [vals[0usize].*.raw_u32()];
+            self.graph.push_extra_words(one.as_slice())
+        } else {
+            var words = Vec<u32>.with_capacity(vals.len());
+            for i in 0usize..vals.len() {
+                words.push(vals[i].*.raw_u32());
+            }
+            self.graph.push_extra_words(words.as_slice())
+        }
+        var next = row;
+        next.results = slice;
+        self.graph.try_update_region_row(rid, next)! {
+            _ => error DriverErr.CompilationFailed,
+        }
+    }
+
+    fn emit_inline(
+        *self,
+        rid: FlowRegionId,
+        op: FlowOpKind,
+        ty: TypeId,
+        data: u64,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let nid =
+            self
+                .graph
+                .append_node(
+                    FlowNodeHotRow {
+                        op: op,
+                        flags: FlowNodeFlags.PURE_INLINE,
+                        region: rid,
+                        result_ty: ty,
+                        data: data,
+                    },
+                    FlowNodeColdRow { span: span, origin_inst: origin, dialect_op: null, proof_tag: 0u32 },
+                    RuntimeEnvId.empty,
+                );
+        self.region_push_node(rid, nid);
+        FlowValId.out_at(nid.raw_u32()).unwrap()
+    }
+
+    fn emit_packet(
+        *self,
+        rid: FlowRegionId,
+        op: FlowOpKind,
+        flags: FlowNodeFlags,
+        ty: TypeId,
+        val_in: Slice<FlowValId>,
+        state_in: Slice<StateChainId>,
+        val_out_tys: Slice<TypeId>,
+        state_out: Slice<StateChainId>,
+        aux: Slice<u32>,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> Tuple<FlowNodeId, FlowValId> {
+        let data = self.graph.encode_packet(val_in, state_in, val_out_tys, state_out, aux);
+        let nid =
+            self
+                .graph
+                .append_node(
+                    FlowNodeHotRow { op: op, flags: flags, region: rid, result_ty: ty, data: data },
+                    FlowNodeColdRow { span: span, origin_inst: origin, dialect_op: null, proof_tag: 0u32 },
+                    RuntimeEnvId.empty,
+                );
+        self.region_push_node(rid, nid);
+        (nid, FlowValId.out_at(nid.raw_u32()).unwrap())
+    }
+
+    fn emit_pure_packet(
+        *self,
+        rid: FlowRegionId,
+        op: FlowOpKind,
+        ty: TypeId,
+        val_in: Slice<FlowValId>,
+        aux: Slice<u32>,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let vout = [ty];
+        let (_, fv) =
+            self
+                .emit_packet(
+                    rid,
+                    op,
+                    FlowNodeFlags.PURE_PACKET,
+                    ty,
+                    val_in,
+                    Slice<StateChainId>.empty(),
+                    vout.as_slice(),
+                    Slice<StateChainId>.empty(),
+                    aux,
+                    span,
+                    origin,
+                );
+        fv
+    }
+
+    fn emit_const_int(*self, rid: FlowRegionId, ty: TypeId, value: u64, span: ItemRelSpan) -> FlowValId {
+        self.emit_inline(rid, .const_int, ty, value, span, null)
+    }
+
+    fn emit_const_unit(*self, _rid: FlowRegionId, span: ItemRelSpan) -> FlowValId {
+        if self.unit_val.* is cached? do {
+            return cached;
+        }
+        let v = self.emit_inline(self.root_rid.*, .const_unit, self.ty_unit.*, 0u64, span, null);
+        self.unit_val.* = v;
+        v
+    }
+
+    fn emit_runtime_trap(*self, rid: FlowRegionId, span: ItemRelSpan, origin: ?IirInstId) {
+        let st = [self.state_plan.io_chain.*];
+        let _ =
+            self
+                .emit_packet(
+                    rid,
+                    .runtime_trap,
+                    FlowNodeFlags.STATEFUL_PACKET.with_cold(true),
+                    self.ty_unit.*,
+                    Slice<FlowValId>.empty(),
+                    st.as_slice(),
+                    Slice<TypeId>.empty(),
+                    st.as_slice(),
+                    Slice<u32>.empty(),
+                    span,
+                    origin,
+                );
+    }
+
+    fn alloc_root_stack_slot(*self, size_bytes: u32, span: ItemRelSpan) -> FlowValId {
+        let aligned = if size_bytes < 8u32 { 8u32 } else { (size_bytes + 7u32) / 8u32 * 8u32 }
+        self.call_facts.local_frame_est_bytes.* =
+            self.call_facts.local_frame_est_bytes.*.saturating_add(aligned);
+        self.emit_inline(self.root_rid.*, .stack_slot, self.ty_u64.*, aligned.as(u64), span, null)
+    }
+
+    fn emit_mem_load(
+        *self,
+        rid: FlowRegionId,
+        ptr_val: FlowValId,
+        disp: i32,
+        ty: TypeId,
+        is_volatile: bool,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let chain = self.state_plan.fallback_mem_chain();
+        let st = [chain];
+        let vin = [ptr_val];
+        let single_ty = [ty];
+        let vout = if is_void_or_unit_term(ty.term()) {
+            Slice<TypeId>.empty()
+        } else {
+            single_ty.as_slice()
+        }
+        let width_hint = width_hint_for_term(self.layouts.*, ty.term());
+        let aux = [disp'bitvec.as(u32), width_hint];
+        var flags = FlowNodeFlags.STATEFUL_PACKET;
+        if is_volatile {
+            flags = flags.with_volatile(true);
+        }
+        let (_, fv) =
+            self
+                .emit_packet(
+                    rid,
+                    .mem_load,
+                    flags,
+                    ty,
+                    vin.as_slice(),
+                    st.as_slice(),
+                    vout,
+                    st.as_slice(),
+                    aux.as_slice(),
+                    span,
+                    origin,
+                );
+        fv
+    }
+
+    fn emit_mem_store(
+        *self,
+        rid: FlowRegionId,
+        ptr_val: FlowValId,
+        val: FlowValId,
+        val_ty: TypeId,
+        disp: i32,
+        is_volatile: bool,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) {
+        let width_hint = width_hint_for_term(self.layouts.*, val_ty.term());
+        return while width_hint == 0u32 and not is_volatile;
+        let chain = self.state_plan.fallback_mem_chain();
+        let st = [chain];
+        let vin = [ptr_val, val];
+        let aux = [disp'bitvec.as(u32), width_hint];
+        var flags = FlowNodeFlags.STATEFUL_PACKET;
+        if is_volatile {
+            flags = flags.with_volatile(true);
+        }
+        let _ =
+            self
+                .emit_packet(
+                    rid,
+                    .mem_store,
+                    flags,
+                    self.ty_unit.*,
+                    vin.as_slice(),
+                    st.as_slice(),
+                    Slice<TypeId>.empty(),
+                    st.as_slice(),
+                    aux.as_slice(),
+                    span,
+                    origin,
+                );
+    }
+
+    fn try_const_u32_of(*self, inst: IirInstId) -> ?u32 {
+        let u = self.unit.*;
+        let view = IirInstView<.unit = u> { id: inst }
+        view match {
+            .lit_u64(v) if v <= u32.MAX.as(u64) => v.as(u32),
+            .lit_i64(v) if v >= 0i64 and v.as(u64) <= u32.MAX.as(u64) => v.as(u32),
+            _ => null,
+        }
+    }
+
+    fn emit_int_unary_bitop(
+        *self,
+        rid: FlowRegionId,
+        sub_op: FlowIntBinOp,
+        ty: TypeId,
+        x: FlowValId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let vin = [x];
+        let aux = [sub_op.code(), 0u32];
+        self.emit_pure_packet(rid, .int_binary, ty, vin.as_slice(), aux.as_slice(), span, origin)
+    }
+
+    fn emit_int_binop(
+        *self,
+        rid: FlowRegionId,
+        sub_op: FlowIntBinOp,
+        overflow: OverflowMode,
+        ty: TypeId,
+        lhs: FlowValId,
+        rhs: FlowValId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let vin = [lhs, rhs];
+        let vout = [ty];
+        let aux = [sub_op.code(), overflow.code()];
+        var flags = FlowNodeFlags.PURE_PACKET;
+        flags.no_trap = overflow != .checked_trap;
+        let (_, fv) =
+            self
+                .emit_packet(
+                    rid,
+                    .int_binary,
+                    flags,
+                    ty,
+                    vin.as_slice(),
+                    Slice<StateChainId>.empty(),
+                    vout.as_slice(),
+                    Slice<StateChainId>.empty(),
+                    aux.as_slice(),
+                    span,
+                    origin,
+                );
+        fv
+    }
+
+    fn emit_scalar_cmp(
+        *self,
+        rid: FlowRegionId,
+        cc: FlowCmpKind,
+        ty: TypeId,
+        lhs: FlowValId,
+        rhs: FlowValId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let vin = [lhs, rhs];
+        let aux = [cc.code()];
+        self.emit_pure_packet(rid, .scalar_cmp, ty, vin.as_slice(), aux.as_slice(), span, origin)
+    }
+
+    fn emit_simd_op(
+        *self,
+        rid: FlowRegionId,
+        sub_op: u32,
+        lane_bits: u32,
+        lanes: u32,
+        imm: u32,
+        ty: TypeId,
+        vin: Slice<FlowValId>,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let aux = [sub_op, lane_bits, lanes, imm];
+        self.emit_pure_packet(rid, .simd_op, ty, vin, aux.as_slice(), span, origin)
+    }
+
+    fn emit_simd_mem(
+        *self,
+        rid: FlowRegionId,
+        mode: u32,
+        width_bytes: u32,
+        disp: i32,
+        ty: TypeId,
+        vin: Slice<FlowValId>,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let chain = self.state_plan.fallback_mem_chain();
+        let st = [chain];
+        let single_ty = [ty];
+        let is_store = mode == 2u32 or mode == 3u32;
+        let vout = if is_store or is_void_or_unit_term(ty.term()) {
+            Slice<TypeId>.empty()
+        } else {
+            single_ty.as_slice()
+        }
+        let aux = [mode, width_bytes, disp'bitvec.as(u32)];
+        let (_, fv) =
+            self
+                .emit_packet(
+                    rid,
+                    .simd_mem,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    if is_store { self.ty_unit.* } else { ty },
+                    vin,
+                    st.as_slice(),
+                    vout,
+                    st.as_slice(),
+                    aux.as_slice(),
+                    span,
+                    origin,
+                );
+        if is_store { self.emit_const_unit(rid, span) } else { fv }
+    }
+
+    fn emit_multiword_aggregate(
+        *self,
+        rid: FlowRegionId,
+        agg_size: u32,
+        agg_term: TermId,
+        field_vals: Slice<FlowValId>,
+        field_tys: Slice<TypeId>,
+        tag_opt: ?u32,
+        is_array: bool,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let slot = self.alloc_root_stack_slot(agg_size, span);
+        if tag_opt is tag_val? do {
+            let tag_v = self.emit_const_int(rid, self.ty_u64.*, tag_val.as(u64), span);
+            self.emit_mem_store(rid, slot, tag_v, self.ty_u64.*, 0i32, false, span, origin);
+        }
+        let elem_stride = if is_array {
+            layout_elem_stride_bytes(self.layouts.*, self.fc.*, self.info.*, agg_term).as(i32)
+        } else {
+            0i32
+        }
+        let base_payload_off: i32 = if tag_opt.is_some() { 8i32 } else { 0i32 }
+        for k in 0usize..field_vals.len() {
+            let fty = if k < field_tys.len() { field_tys[k].* } else { self.ty_u64.* }
+            let foff = if is_array {
+                k.as(i32) * elem_stride
+            } else if tag_opt.is_some() {
+                base_payload_off + (k * 8usize).as(i32)
+            } else {
+                layout_field_byte_offset(self.layouts.*, self.fc.*, agg_term, k.as(u32))
+            }
+            self.emit_mem_store(rid, slot, field_vals[k].*, fty, foff, false, span, origin);
+        }
+        slot
+    }
+
+    fn emit_apply_direct(
+        *self,
+        rid: FlowRegionId,
+        callee_sym: SymId,
+        ty: TypeId,
+        args: Slice<FlowValId>,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let imp_idx = find_or_push_import(self.import_syms, callee_sym);
+        let st = [self.state_plan.io_chain.*];
+        let single_ty = [ty];
+        let vout = if is_void_or_unit_term(ty.term()) {
+            Slice<TypeId>.empty()
+        } else {
+            single_ty.as_slice()
+        }
+        let aux = [imp_idx];
+        let (_, fv) =
+            self
+                .emit_packet(
+                    rid,
+                    .apply_direct,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    ty,
+                    args,
+                    st.as_slice(),
+                    vout,
+                    st.as_slice(),
+                    aux.as_slice(),
+                    span,
+                    origin,
+                );
+        fv
+    }
+
+    fn emit_early_exit(
+        *self,
+        rid: FlowRegionId,
+        kind: EarlyExitKind,
+        val: ?FlowValId,
+        ret_ty: TypeId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) {
+        let aux = [kind.code()];
+        let effective_val: ?FlowValId = if val is v? do {
+            v
+        } else if kind == .ret_val and self.is_entry_or_test.* and is_void_or_unit_term(ret_ty.term()) {
+            -- Void `main()` / `test` must explicitly materialize 0 in `rax` for `_start`.
+            self.emit_const_int(rid, self.ty_i32.*, 0u64, span)
+        } else {
+            null
+        }
+        if effective_val is ev? do {
+            let vin = [ev];
+            let _ =
+                self
+                    .emit_packet(
+                        rid,
+                        .early_exit,
+                        FlowNodeFlags.PURE_PACKET,
+                        ret_ty,
+                        vin.as_slice(),
+                        Slice<StateChainId>.empty(),
+                        Slice<TypeId>.empty(),
+                        Slice<StateChainId>.empty(),
+                        aux.as_slice(),
+                        span,
+                        origin,
+                    );
+            return;
+        }
+        let _ =
+            self
+                .emit_packet(
+                    rid,
+                    .early_exit,
+                    FlowNodeFlags.PURE_PACKET,
+                    ret_ty,
+                    Slice<FlowValId>.empty(),
+                    Slice<StateChainId>.empty(),
+                    Slice<TypeId>.empty(),
+                    Slice<StateChainId>.empty(),
+                    aux.as_slice(),
+                    span,
+                    origin,
+                );
+    }
+
+    fn ensure_local_slot(*self, lidx: usize, ty: TypeId, span: ItemRelSpan) -> FlowValId {
+        while self.local_slots.len() <= lidx {
+            self.local_slots.push(null);
+        }
+        if self.local_slots.get(lidx).unwrap() is existing? do {
+            return existing;
+        }
+        let sz = layout_type_size_bytes(self.layouts.*, ty.term());
+        let slot = self.alloc_root_stack_slot(sz, span);
+        self.local_slots.set(lidx, slot);
+        slot
+    }
+
+    fn bind_local_val(
+        *self,
+        rid: FlowRegionId,
+        lidx: usize,
+        val: FlowValId,
+        ty: TypeId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) {
+        if lidx < self.needs_slot.len() and self.needs_slot.get(lidx).unwrap() {
+            let slot = self.ensure_local_slot(lidx, ty, span);
+            self.emit_mem_store(rid, slot, val, ty, 0i32, false, span, origin);
+            return;
+        }
+        while self.local_ssa.len() <= lidx {
+            self.local_ssa.push(null);
+        }
+        self.local_ssa.set(lidx, val);
+    }
+
+    fn find_active_loop_idx(*self, label: LocalIdx) -> ?usize {
+        let n = self.loops.len();
+        return null while n == 0usize;
+        for step in 0usize..n {
+            let i = n - 1usize - step;
+            return i while self.loops.get(i).unwrap().label == label;
+        }
+        n - 1usize
+    }
+
+    fn region_is_stateful(*self, rid: FlowRegionId) -> bool {
+        let idx = rid.index();
+        return false while idx >= self.region_nodes.len();
+        let list = self.region_nodes[idx];
+        for i in 0usize..list.len() {
+            let nid? = FlowNodeId.new(list.get(i).unwrap()) else { continue; }
+            let hot? = self.graph.hot_row(nid) else { continue; }
+            return true while hot.flags.has_state_edge or hot.op == .early_exit or hot.op == .runtime_trap;
+        }
+        false
+    }
+
+    fn control_state_chains(*self) -> StateChainsPair {
+        let io = self.state_plan.io_chain.*;
+        let mc = self.state_plan.fallback_mem_chain();
+        if mc != io {
+            StateChainsPair { count: 2usize, chains: [io, mc] }
+        } else {
+            StateChainsPair { count: 1usize, chains: [io, io] }
+        }
+    }
+
+    -- Emit structured control (`gamma_branch` / `gamma_switch` / `theta_loop`) with full
+    -- memory/IO state edges whenever any child region touches memory or effects.
+    fn emit_structured_control(
+        *self,
+        rid: FlowRegionId,
+        op: FlowOpKind,
+        base_flags: FlowNodeFlags,
+        vin: Slice<FlowValId>,
+        child_rids: Slice<FlowRegionId>,
+        aux: Slice<u32>,
+        force_stateful: bool,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+        .result_ty: ?TypeId = null,
+    ) -> !DriverErr FlowNodeId {
+        var stateful = force_stateful;
+        if not stateful {
+            for i in 0usize..child_rids.len() {
+                if self.region_is_stateful(child_rids[i].*) {
+                    stateful = true;
+                    break;
+                }
+            }
+        }
+        var flags = base_flags;
+        let pair = self.control_state_chains();
+        let ch = pair.chains;
+        let ch_all = ch.as_slice();
+        let chains_slice = ch_all.slice(0usize, pair.count).unwrap();
+        let st_slice = if stateful {
+            flags.has_state_edge = true;
+            flags.no_trap = false;
+            if flags.purity_bits > 1u3 {
+                flags.purity_bits = 1u3;
+            }
+            chains_slice
+        } else {
+            Slice<StateChainId>.empty()
+        }
+        let eff_ty = result_ty.unwrap_or(self.ty_unit.*);
+        let single_ty = [eff_ty];
+        let vout = if result_ty.is_some() { single_ty.as_slice() } else { Slice<TypeId>.empty() }
+        let (nid, _) =
+            self.emit_packet(rid, op, flags, eff_ty, vin, st_slice, vout, st_slice, aux, span, origin);
+
+        var child_st = ExtraSlice.EMPTY;
+        if stateful {
+            let st_words = [ch[0usize].*.raw_u32(), ch[1usize].*.raw_u32()];
+            let st_words_all = st_words.as_slice();
+            child_st = self.graph.push_extra_words(st_words_all.slice(0usize, pair.count).unwrap());
+        }
+        for i in 0usize..child_rids.len() {
+            let crid = child_rids[i].*;
+            let crow? = self.graph.region_row(crid) else { return error DriverErr.CompilationFailed; }
+            var next = crow;
+            next.owner_node = nid;
+            if stateful and next.state_in.is_empty() {
+                next.state_in = child_st;
+                next.state_out = child_st;
+            }
+            self.graph.try_update_region_row(crid, next)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+        }
+        nid
+    }
+
+    fn emit_gamma_branch(
+        *self,
+        rid: FlowRegionId,
+        cond_val: FlowValId,
+        yes_rid: FlowRegionId,
+        no_rid: FlowRegionId,
+        force_stateful: bool,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+        .result_ty: ?TypeId = null,
+    ) -> !DriverErr FlowNodeId {
+        let vin = [cond_val];
+        let kids = [yes_rid, no_rid];
+        let aux = [yes_rid.raw_u32(), no_rid.raw_u32()];
+        self
+            .emit_structured_control(
+                rid,
+                .gamma_branch,
+                FlowNodeFlags.PURE_PACKET,
+                vin.as_slice(),
+                kids.as_slice(),
+                aux.as_slice(),
+                force_stateful,
+                span,
+                origin,
+                .result_ty = result_ty,
+            )
+    }
+
+    fn flush_all_regions(*self) -> !DriverErr void {
+        for r_idx in 0usize..self.region_nodes.len() {
+            let rid = FlowRegionId.from_index(r_idx).unwrap();
+            let row? = self.graph.region_row(rid) else { continue; }
+            let slice = self.graph.push_extra_words(self.region_nodes[r_idx].as_slice());
+            var updated = row;
+            updated.nodes = slice;
+            self.graph.try_update_region_row(rid, updated)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+        }
+    }
+}

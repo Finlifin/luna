@@ -9,6 +9,7 @@
     - Non-executable, read-only `SectionKind.rodata` with Safe ICF canonical hash and
       zero ELF TLS, consumed directly by `luna_hydrate` Path 1 / Path 2 / Path 3.
 -}
+use binary_kit.Cursor;
 use luna_base.{Blake3Hasher, DeclId, Digest128, Digest256, SymId, str_as_bytes}
 use luna_fcu.Fcu;
 use luna_hydrate.compute_canonical_section_hash;
@@ -50,36 +51,12 @@ struct RodataTable {
 }
 
 fn push_u64_le(out: *Vec<u8>, v: u64) {
-    let bv = v'bitvec;
-    out.push(bv[0..8].as(u8));
-    out.push(bv[8..16].as(u8));
-    out.push(bv[16..24].as(u8));
-    out.push(bv[24..32].as(u8));
-    out.push(bv[32..40].as(u8));
-    out.push(bv[40..48].as(u8));
-    out.push(bv[48..56].as(u8));
-    out.push(bv[56..64].as(u8));
-}
-
-pure fn hex_nibble_str(v: u8) -> str {
-    v match {
-        0u8 => "0",
-        1u8 => "1",
-        2u8 => "2",
-        3u8 => "3",
-        4u8 => "4",
-        5u8 => "5",
-        6u8 => "6",
-        7u8 => "7",
-        8u8 => "8",
-        9u8 => "9",
-        10u8 => "a",
-        11u8 => "b",
-        12u8 => "c",
-        13u8 => "d",
-        14u8 => "e",
-        _ => "f",
+    let raw = Array<u8, 8usize>.from_repeat(0u8);
+    let cur = Cursor.new(raw.as_slice());
+    cur.put(8usize, v)! {
+        _ => {},
     }
+    out.extend_from_slice(raw.as_slice());
 }
 
 fn format_digest_prefix_sym(fc: *Fcu<>, prefix: str, digest: Digest256) -> !DriverErr SymId {
@@ -87,8 +64,8 @@ fn format_digest_prefix_sym(fc: *Fcu<>, prefix: str, digest: Digest256) -> !Driv
     let dbytes = digest.bytes;
     for i in 0usize..8usize {
         let b = dbytes[i].*;
-        name.push_str(hex_nibble_str(b / 16u8));
-        name.push_str(hex_nibble_str(b % 16u8));
+        name.push_char(char.from_digit((b / 16u8).as(u32), 16u32).unwrap());
+        name.push_char(char.from_digit((b % 16u8).as(u32), 16u32).unwrap());
     }
     fc.strings.intern(name.as_str())! {
         _ => error DriverErr.CompilationFailed,

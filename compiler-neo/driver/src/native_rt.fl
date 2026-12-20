@@ -407,6 +407,423 @@ where
     pulled.push(PulledRtSummary { sym: sym, frame_bytes: frame });
 }
 
+fn pull_rt_if_missing(
+    fc: *Fcu<>,
+    products: *Vec<CguProduct<>>,
+    pulled: *Vec<PulledRtSummary>,
+    name: str,
+    decl_raw: u32,
+    sec_kind: SectionKind,
+    frame_bytes: u32,
+    code_slice: Slice<u8>,
+) -> !DriverErr void
+where
+    requires separated(fc, products),
+    requires separated(fc, pulled),
+    requires separated(products, pulled),
+{
+    let sym = intern_rt_sym(fc, name)!;
+    return while has_exported_sym(products, sym);
+    products
+        .push(
+            build_rt_code_cgu(
+                fc,
+                name,
+                decl_raw,
+                sec_kind,
+                frame_bytes,
+                code_slice,
+                Vec<CompactReloc>.new(),
+                Vec<ImportedRef>.new(),
+            )!,
+        );
+    pulled.push(PulledRtSummary { sym: sym, frame_bytes: frame_bytes });
+}
+
+fn pull_osdc_and_core_rt_cgus(
+    fc: *Fcu<>,
+    products: *Vec<CguProduct<>>,
+    pulled: *Vec<PulledRtSummary>,
+    uses_capturing_continuations: bool,
+) -> !DriverErr void
+where
+    requires separated(fc, products),
+    requires separated(fc, pulled),
+    requires separated(products, pulled),
+{
+    let sw_sym = intern_rt_sym(fc, "flurry_ctx_switch")!;
+    if uses_capturing_continuations or needs_rt_sym(products, sw_sym) {
+        let sw_bytes = flurry_ctx_switch_x86_64_bytes();
+        pull_rt_if_missing(
+            fc,
+            products,
+            pulled,
+            "flurry_ctx_switch",
+            0x7FFF_FFFDu32,
+            SectionKind.text_hot,
+            rt_min_frame_for("flurry_ctx_switch"),
+            sw_bytes.as_slice(),
+        )!;
+        let tr_bytes = flurry_ctx_trampoline_x86_64_bytes();
+        pull_rt_if_missing(
+            fc,
+            products,
+            pulled,
+            "flurry_ctx_trampoline",
+            0x7FFF_FFFCu32,
+            SectionKind.text_hot,
+            0u32,
+            tr_bytes.as_slice(),
+        )!;
+        let seed_bytes = flurry_ctx_seed_x86_64_bytes();
+        pull_rt_if_missing(
+            fc,
+            products,
+            pulled,
+            "flurry_ctx_seed",
+            0x7FFF_FFE7u32,
+            SectionKind.text_hot,
+            0u32,
+            seed_bytes.as_slice(),
+        )!;
+    } else {
+        let seed_bytes = flurry_ctx_seed_x86_64_bytes();
+        pull_rt_if_needed(
+            fc,
+            products,
+            pulled,
+            "flurry_ctx_seed",
+            0x7FFF_FFE7u32,
+            SectionKind.text_hot,
+            seed_bytes.as_slice(),
+        )!;
+    }
+
+    let noop_bytes = flurry_osdc_drop_noop_x86_64_bytes();
+    pull_rt_if_needed(
+        fc,
+        products,
+        pulled,
+        "flurry_osdc_drop_noop",
+        0x7FFF_FFE6u32,
+        SectionKind.text_cold,
+        noop_bytes.as_slice(),
+    )!;
+    let abort_bytes = flurry_runtime_abort_x86_64_bytes();
+    pull_rt_if_needed(
+        fc,
+        products,
+        pulled,
+        "flurry_runtime_abort",
+        0x7FFF_FFFBu32,
+        SectionKind.text_cold,
+        abort_bytes.as_slice(),
+    )!;
+    let probe_bytes = flurry_stack_probe_x86_64_bytes();
+    pull_rt_if_needed(
+        fc,
+        products,
+        pulled,
+        "flurry_stack_probe",
+        0x7FFF_FFFAu32,
+        SectionKind.text_normal,
+        probe_bytes.as_slice(),
+    )!;
+}
+
+fn pull_syscall_rt_cgus(
+    fc: *Fcu<>,
+    products: *Vec<CguProduct<>>,
+    pulled: *Vec<PulledRtSummary>,
+) -> !DriverErr void
+where
+    requires separated(fc, products),
+    requires separated(fc, pulled),
+    requires separated(products, pulled),
+{
+    let sw = flurry_sys_write_x86_64_bytes();
+    pull_rt_if_needed(
+        fc,
+        products,
+        pulled,
+        "flurry_sys_write",
+        0x7FFF_FFF5u32,
+        .text_normal,
+        sw.as_slice(),
+    )!;
+    let sm = flurry_sys_mmap_x86_64_bytes();
+    pull_rt_if_needed(
+        fc,
+        products,
+        pulled,
+        "flurry_sys_mmap",
+        0x7FFF_FFF4u32,
+        .text_normal,
+        sm.as_slice(),
+    )!;
+    let su = flurry_sys_munmap_x86_64_bytes();
+    pull_rt_if_needed(
+        fc,
+        products,
+        pulled,
+        "flurry_sys_munmap",
+        0x7FFF_FFF3u32,
+        .text_normal,
+        su.as_slice(),
+    )!;
+    let sp = flurry_sys_mprotect_x86_64_bytes();
+    pull_rt_if_needed(
+        fc,
+        products,
+        pulled,
+        "flurry_sys_mprotect",
+        0x7FFF_FFF2u32,
+        .text_normal,
+        sp.as_slice(),
+    )!;
+    let se = flurry_sys_exit_group_x86_64_bytes();
+    pull_rt_if_needed(
+        fc,
+        products,
+        pulled,
+        "flurry_sys_exit_group",
+        0x7FFF_FFF1u32,
+        .text_cold,
+        se.as_slice(),
+    )!;
+    let st = flurry_sys_gettid_x86_64_bytes();
+    pull_rt_if_needed(
+        fc,
+        products,
+        pulled,
+        "flurry_sys_gettid",
+        0x7FFF_FFF0u32,
+        .text_normal,
+        st.as_slice(),
+    )!;
+
+    let sc0 = flurry_syscall0_x86_64_bytes();
+    pull_rt_if_needed(
+        fc,
+        products,
+        pulled,
+        "flurry_syscall0",
+        0x7FFF_FFEFu32,
+        .text_normal,
+        sc0.as_slice(),
+    )!;
+    let sc1 = flurry_syscall1_x86_64_bytes();
+    pull_rt_if_needed(
+        fc,
+        products,
+        pulled,
+        "flurry_syscall1",
+        0x7FFF_FFEEu32,
+        .text_normal,
+        sc1.as_slice(),
+    )!;
+    let sc2 = flurry_syscall2_x86_64_bytes();
+    pull_rt_if_needed(
+        fc,
+        products,
+        pulled,
+        "flurry_syscall2",
+        0x7FFF_FFEDu32,
+        .text_normal,
+        sc2.as_slice(),
+    )!;
+    let sc3 = flurry_syscall3_x86_64_bytes();
+    pull_rt_if_needed(
+        fc,
+        products,
+        pulled,
+        "flurry_syscall3",
+        0x7FFF_FFECu32,
+        .text_normal,
+        sc3.as_slice(),
+    )!;
+    let sc4 = flurry_syscall4_x86_64_bytes();
+    pull_rt_if_needed(
+        fc,
+        products,
+        pulled,
+        "flurry_syscall4",
+        0x7FFF_FFEBu32,
+        .text_normal,
+        sc4.as_slice(),
+    )!;
+    let sc5 = flurry_syscall5_x86_64_bytes();
+    pull_rt_if_needed(
+        fc,
+        products,
+        pulled,
+        "flurry_syscall5",
+        0x7FFF_FFEAu32,
+        .text_normal,
+        sc5.as_slice(),
+    )!;
+    let sc6 = flurry_syscall6_x86_64_bytes();
+    pull_rt_if_needed(
+        fc,
+        products,
+        pulled,
+        "flurry_syscall6",
+        0x7FFF_FFE9u32,
+        .text_normal,
+        sc6.as_slice(),
+    )!;
+}
+
+fn emit_lazy_mem_rt_cgu(
+    fc: *Fcu<>,
+    products: *Vec<CguProduct<>>,
+    pulled: *Vec<PulledRtSummary>,
+    sym: SymId,
+    name: str,
+    decl_raw: u32,
+    code_slice: Slice<u8>,
+) -> !DriverErr void
+where
+    requires separated(fc, products),
+    requires separated(fc, pulled),
+    requires separated(products, pulled),
+{
+    let frame = rt_min_frame_for(name);
+    let prod =
+        build_rt_code_cgu(
+            fc,
+            name,
+            decl_raw,
+            SectionKind.text_hot,
+            frame,
+            code_slice,
+            Vec<CompactReloc>.new(),
+            Vec<ImportedRef>.new(),
+        )!;
+    products.push(prod);
+    pulled.push(PulledRtSummary { sym: sym, frame_bytes: frame });
+}
+
+fn pull_mem_ops_rt_cgus(
+    fc: *Fcu<>,
+    products: *Vec<CguProduct<>>,
+    pulled: *Vec<PulledRtSummary>,
+    use_avx2: bool,
+) -> !DriverErr void
+where
+    requires separated(fc, products),
+    requires separated(fc, pulled),
+    requires separated(products, pulled),
+{
+    let memcpy_sym = intern_rt_sym(fc, "flurry_memcpy")!;
+    if needs_rt_sym(products, memcpy_sym) {
+        if use_avx2 {
+            let bytes = flurry_memcpy_avx2_x86_64_bytes();
+            emit_lazy_mem_rt_cgu(
+                fc,
+                products,
+                pulled,
+                memcpy_sym,
+                "flurry_memcpy",
+                0x7FFF_FFF9u32,
+                bytes.as_slice(),
+            )!;
+        } else {
+            let bytes = flurry_memcpy_baseline_x86_64_bytes();
+            emit_lazy_mem_rt_cgu(
+                fc,
+                products,
+                pulled,
+                memcpy_sym,
+                "flurry_memcpy",
+                0x7FFF_FFF9u32,
+                bytes.as_slice(),
+            )!;
+        }
+    }
+
+    let memmove_sym = intern_rt_sym(fc, "flurry_memmove")!;
+    if needs_rt_sym(products, memmove_sym) {
+        if use_avx2 {
+            let bytes = flurry_memmove_avx2_x86_64_bytes();
+            emit_lazy_mem_rt_cgu(
+                fc,
+                products,
+                pulled,
+                memmove_sym,
+                "flurry_memmove",
+                0x7FFF_FFF8u32,
+                bytes.as_slice(),
+            )!;
+        } else {
+            let bytes = flurry_memmove_baseline_x86_64_bytes();
+            emit_lazy_mem_rt_cgu(
+                fc,
+                products,
+                pulled,
+                memmove_sym,
+                "flurry_memmove",
+                0x7FFF_FFF8u32,
+                bytes.as_slice(),
+            )!;
+        }
+    }
+
+    let memset_sym = intern_rt_sym(fc, "flurry_memset")!;
+    if needs_rt_sym(products, memset_sym) {
+        if use_avx2 {
+            let bytes = flurry_memset_avx2_x86_64_bytes();
+            emit_lazy_mem_rt_cgu(
+                fc,
+                products,
+                pulled,
+                memset_sym,
+                "flurry_memset",
+                0x7FFF_FFF7u32,
+                bytes.as_slice(),
+            )!;
+        } else {
+            let bytes = flurry_memset_baseline_x86_64_bytes();
+            emit_lazy_mem_rt_cgu(
+                fc,
+                products,
+                pulled,
+                memset_sym,
+                "flurry_memset",
+                0x7FFF_FFF7u32,
+                bytes.as_slice(),
+            )!;
+        }
+    }
+
+    let memcmp_sym = intern_rt_sym(fc, "flurry_memcmp")!;
+    if needs_rt_sym(products, memcmp_sym) {
+        if use_avx2 {
+            let bytes = flurry_memcmp_avx2_x86_64_bytes();
+            emit_lazy_mem_rt_cgu(
+                fc,
+                products,
+                pulled,
+                memcmp_sym,
+                "flurry_memcmp",
+                0x7FFF_FFF6u32,
+                bytes.as_slice(),
+            )!;
+        } else {
+            let bytes = flurry_memcmp_baseline_x86_64_bytes();
+            emit_lazy_mem_rt_cgu(
+                fc,
+                products,
+                pulled,
+                memcmp_sym,
+                "flurry_memcmp",
+                0x7FFF_FFF6u32,
+                bytes.as_slice(),
+            )!;
+        }
+    }
+}
+
 {-
     Demand-pull strictly the `flurry_rt` atomic CGUs required by the compiled user CGUs
     (plus `_start` when building an executable and OSDC switch primitives when capturing
@@ -424,7 +841,6 @@ where
     requires separated(fc, products),
 {
     var pulled = Vec<PulledRtSummary>.new();
-
     if entry_sym is sym? do {
         let start_sym = intern_rt_sym(fc, "_start")!;
         if not has_exported_sym(products, start_sym) {
@@ -432,371 +848,9 @@ where
             pulled.push(PulledRtSummary { sym: start_sym, frame_bytes: rt_min_frame_for("_start") });
         }
     }
-
-    let sw_sym = intern_rt_sym(fc, "flurry_ctx_switch")!;
-    let tr_sym = intern_rt_sym(fc, "flurry_ctx_trampoline")!;
-    let seed_sym = intern_rt_sym(fc, "flurry_ctx_seed")!;
-    if uses_capturing_continuations or needs_rt_sym(products, sw_sym) {
-        if not has_exported_sym(products, sw_sym) {
-            let bytes = flurry_ctx_switch_x86_64_bytes();
-            let frame = rt_min_frame_for("flurry_ctx_switch");
-            products
-                .push(
-                    build_rt_code_cgu(
-                        fc,
-                        "flurry_ctx_switch",
-                        0x7FFF_FFFDu32,
-                        SectionKind.text_hot,
-                        frame,
-                        bytes.as_slice(),
-                        Vec<CompactReloc>.new(),
-                        Vec<ImportedRef>.new(),
-                    )!,
-                );
-            pulled.push(PulledRtSummary { sym: sw_sym, frame_bytes: frame });
-        }
-        if not has_exported_sym(products, tr_sym) {
-            let bytes = flurry_ctx_trampoline_x86_64_bytes();
-            products
-                .push(
-                    build_rt_code_cgu(
-                        fc,
-                        "flurry_ctx_trampoline",
-                        0x7FFF_FFFCu32,
-                        SectionKind.text_hot,
-                        0u32,
-                        bytes.as_slice(),
-                        Vec<CompactReloc>.new(),
-                        Vec<ImportedRef>.new(),
-                    )!,
-                );
-            pulled.push(PulledRtSummary { sym: tr_sym, frame_bytes: 0u32 });
-        }
-        if not has_exported_sym(products, seed_sym) {
-            let bytes = flurry_ctx_seed_x86_64_bytes();
-            products
-                .push(
-                    build_rt_code_cgu(
-                        fc,
-                        "flurry_ctx_seed",
-                        0x7FFF_FFE7u32,
-                        SectionKind.text_hot,
-                        0u32,
-                        bytes.as_slice(),
-                        Vec<CompactReloc>.new(),
-                        Vec<ImportedRef>.new(),
-                    )!,
-                );
-            pulled.push(PulledRtSummary { sym: seed_sym, frame_bytes: 0u32 });
-        }
-    } else {
-        let seed_bytes = flurry_ctx_seed_x86_64_bytes();
-        pull_rt_if_needed(
-            fc,
-            products,
-            pulled.ref,
-            "flurry_ctx_seed",
-            0x7FFF_FFE7u32,
-            SectionKind.text_hot,
-            seed_bytes.as_slice(),
-        )!;
-    }
-
-    let noop_bytes = flurry_osdc_drop_noop_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled.ref,
-        "flurry_osdc_drop_noop",
-        0x7FFF_FFE6u32,
-        SectionKind.text_cold,
-        noop_bytes.as_slice(),
-    )!;
-
-    let abort_bytes = flurry_runtime_abort_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled.ref,
-        "flurry_runtime_abort",
-        0x7FFF_FFFBu32,
-        SectionKind.text_cold,
-        abort_bytes.as_slice(),
-    )!;
-
-    let probe_bytes = flurry_stack_probe_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled.ref,
-        "flurry_stack_probe",
-        0x7FFF_FFFAu32,
-        SectionKind.text_normal,
-        probe_bytes.as_slice(),
-    )!;
-
-    -- Named Linux syscall stubs (`flurry_sys_*`) + general `X86.syscall0..6` (`#212` §2).
-    let sw_bytes = flurry_sys_write_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled.ref,
-        "flurry_sys_write",
-        0x7FFF_FFF5u32,
-        .text_normal,
-        sw_bytes.as_slice(),
-    )!;
-    let sm_bytes = flurry_sys_mmap_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled.ref,
-        "flurry_sys_mmap",
-        0x7FFF_FFF4u32,
-        .text_normal,
-        sm_bytes.as_slice(),
-    )!;
-    let su_bytes = flurry_sys_munmap_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled.ref,
-        "flurry_sys_munmap",
-        0x7FFF_FFF3u32,
-        .text_normal,
-        su_bytes.as_slice(),
-    )!;
-    let sp_bytes = flurry_sys_mprotect_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled.ref,
-        "flurry_sys_mprotect",
-        0x7FFF_FFF2u32,
-        .text_normal,
-        sp_bytes.as_slice(),
-    )!;
-    let se_bytes = flurry_sys_exit_group_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled.ref,
-        "flurry_sys_exit_group",
-        0x7FFF_FFF1u32,
-        .text_cold,
-        se_bytes.as_slice(),
-    )!;
-    let st_bytes = flurry_sys_gettid_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled.ref,
-        "flurry_sys_gettid",
-        0x7FFF_FFF0u32,
-        .text_normal,
-        st_bytes.as_slice(),
-    )!;
-
-    let sc0 = flurry_syscall0_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled.ref,
-        "flurry_syscall0",
-        0x7FFF_FFEFu32,
-        .text_normal,
-        sc0.as_slice(),
-    )!;
-    let sc1 = flurry_syscall1_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled.ref,
-        "flurry_syscall1",
-        0x7FFF_FFEEu32,
-        .text_normal,
-        sc1.as_slice(),
-    )!;
-    let sc2 = flurry_syscall2_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled.ref,
-        "flurry_syscall2",
-        0x7FFF_FFEDu32,
-        .text_normal,
-        sc2.as_slice(),
-    )!;
-    let sc3 = flurry_syscall3_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled.ref,
-        "flurry_syscall3",
-        0x7FFF_FFECu32,
-        .text_normal,
-        sc3.as_slice(),
-    )!;
-    let sc4 = flurry_syscall4_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled.ref,
-        "flurry_syscall4",
-        0x7FFF_FFEBu32,
-        .text_normal,
-        sc4.as_slice(),
-    )!;
-    let sc5 = flurry_syscall5_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled.ref,
-        "flurry_syscall5",
-        0x7FFF_FFEAu32,
-        .text_normal,
-        sc5.as_slice(),
-    )!;
-    let sc6 = flurry_syscall6_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled.ref,
-        "flurry_syscall6",
-        0x7FFF_FFE9u32,
-        .text_normal,
-        sc6.as_slice(),
-    )!;
-
-    -- Fast AVX2 vs baseline x86-64 memory primitives (lazily allocate AVX2 Vec only when imported!).
-    let memcpy_sym = intern_rt_sym(fc, "flurry_memcpy")!;
-    if needs_rt_sym(products, memcpy_sym) {
-        let frame = rt_min_frame_for("flurry_memcpy");
-        let prod = if use_avx2 {
-            let bytes = flurry_memcpy_avx2_x86_64_bytes();
-            build_rt_code_cgu(
-                fc,
-                "flurry_memcpy",
-                0x7FFF_FFF9u32,
-                SectionKind.text_hot,
-                frame,
-                bytes.as_slice(),
-                Vec<CompactReloc>.new(),
-                Vec<ImportedRef>.new(),
-            )!
-        } else {
-            let bytes = flurry_memcpy_baseline_x86_64_bytes();
-            build_rt_code_cgu(
-                fc,
-                "flurry_memcpy",
-                0x7FFF_FFF9u32,
-                SectionKind.text_hot,
-                frame,
-                bytes.as_slice(),
-                Vec<CompactReloc>.new(),
-                Vec<ImportedRef>.new(),
-            )!
-        }
-        products.push(prod);
-        pulled.push(PulledRtSummary { sym: memcpy_sym, frame_bytes: frame });
-    }
-
-    let memmove_sym = intern_rt_sym(fc, "flurry_memmove")!;
-    if needs_rt_sym(products, memmove_sym) {
-        let frame = rt_min_frame_for("flurry_memmove");
-        let prod = if use_avx2 {
-            let bytes = flurry_memmove_avx2_x86_64_bytes();
-            build_rt_code_cgu(
-                fc,
-                "flurry_memmove",
-                0x7FFF_FFF8u32,
-                SectionKind.text_hot,
-                frame,
-                bytes.as_slice(),
-                Vec<CompactReloc>.new(),
-                Vec<ImportedRef>.new(),
-            )!
-        } else {
-            let bytes = flurry_memmove_baseline_x86_64_bytes();
-            build_rt_code_cgu(
-                fc,
-                "flurry_memmove",
-                0x7FFF_FFF8u32,
-                SectionKind.text_hot,
-                frame,
-                bytes.as_slice(),
-                Vec<CompactReloc>.new(),
-                Vec<ImportedRef>.new(),
-            )!
-        }
-        products.push(prod);
-        pulled.push(PulledRtSummary { sym: memmove_sym, frame_bytes: frame });
-    }
-
-    let memset_sym = intern_rt_sym(fc, "flurry_memset")!;
-    if needs_rt_sym(products, memset_sym) {
-        let frame = rt_min_frame_for("flurry_memset");
-        let prod = if use_avx2 {
-            let bytes = flurry_memset_avx2_x86_64_bytes();
-            build_rt_code_cgu(
-                fc,
-                "flurry_memset",
-                0x7FFF_FFF7u32,
-                SectionKind.text_hot,
-                frame,
-                bytes.as_slice(),
-                Vec<CompactReloc>.new(),
-                Vec<ImportedRef>.new(),
-            )!
-        } else {
-            let bytes = flurry_memset_baseline_x86_64_bytes();
-            build_rt_code_cgu(
-                fc,
-                "flurry_memset",
-                0x7FFF_FFF7u32,
-                SectionKind.text_hot,
-                frame,
-                bytes.as_slice(),
-                Vec<CompactReloc>.new(),
-                Vec<ImportedRef>.new(),
-            )!
-        }
-        products.push(prod);
-        pulled.push(PulledRtSummary { sym: memset_sym, frame_bytes: frame });
-    }
-
-    let memcmp_sym = intern_rt_sym(fc, "flurry_memcmp")!;
-    if needs_rt_sym(products, memcmp_sym) {
-        let frame = rt_min_frame_for("flurry_memcmp");
-        let prod = if use_avx2 {
-            let bytes = flurry_memcmp_avx2_x86_64_bytes();
-            build_rt_code_cgu(
-                fc,
-                "flurry_memcmp",
-                0x7FFF_FFF6u32,
-                SectionKind.text_hot,
-                frame,
-                bytes.as_slice(),
-                Vec<CompactReloc>.new(),
-                Vec<ImportedRef>.new(),
-            )!
-        } else {
-            let bytes = flurry_memcmp_baseline_x86_64_bytes();
-            build_rt_code_cgu(
-                fc,
-                "flurry_memcmp",
-                0x7FFF_FFF6u32,
-                SectionKind.text_hot,
-                frame,
-                bytes.as_slice(),
-                Vec<CompactReloc>.new(),
-                Vec<ImportedRef>.new(),
-            )!
-        }
-        products.push(prod);
-        pulled.push(PulledRtSummary { sym: memcmp_sym, frame_bytes: frame });
-    }
-
+    pull_osdc_and_core_rt_cgus(fc, products, pulled.ref, uses_capturing_continuations)!;
+    pull_syscall_rt_cgus(fc, products, pulled.ref)!;
+    pull_mem_ops_rt_cgus(fc, products, pulled.ref, use_avx2)!;
     pulled
 }
 

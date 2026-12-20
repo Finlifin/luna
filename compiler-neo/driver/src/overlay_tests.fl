@@ -619,8 +619,8 @@ test canonical_mounts_preserve_lexical_scope_and_compete_in_the_ordinary_index {
     let calls = "fn main()->i32 { (Thing.value() + Thing.add()).as(i32) }";
     for
         location in [
-            "pub struct Thing { impl use @parts.{build, extra}; } ",
-            "pub struct Thing {} impl use @parts.build; impl use @parts.extra; ",
+            "pub struct Thing { impl use parts.{build, extra}; } ",
+            "pub struct Thing {} impl use parts.build; impl use parts.extra; ",
         ]
     {
         let source = std.fmt.format("{}{}{}", parts, location, calls);
@@ -630,7 +630,7 @@ test canonical_mounts_preserve_lexical_scope_and_compete_in_the_ordinary_index {
 
     let api = "trait Key { fn read(*self)->u32; } ";
     let consumer =
-        "struct Thing { p:u32, impl use @parts.show; } "
+        "struct Thing { p:u32, impl use parts.show; } "
         "fn main()->i32 { Thing { p:1u32 }.as(Key).read().as(i32) }";
     for
         provider in [
@@ -674,20 +674,20 @@ test invalid_mounts_do_not_bind_or_reactivate_the_fragment {
         "pub impl:exposed Thing {} } ";
     for
         invalid in [
-            "impl use @parts.build; impl use @parts.build;",
-            "use parts.build as b; impl use b; impl use @parts.build;",
-            "impl use @parts.exposed;",
-            "struct Wrong { impl use @parts.build; }",
-            "mod wrong { impl use @parts.build; }",
-            "impl use @parts.build as chosen;",
-            "impl use @parts.*;",
-            "pub impl use @parts.build;",
-            "comptime impl use @parts.build;",
-            "trait Other { impl use @parts.build; }",
-            "impl Thing { impl use @parts.build; }",
-            "impl use @Thing;",
-            "impl use @parts.build; fn w(t:Thing)->Thing { t.as(parts.build) }",
-            "impl use @parts.build; fn w()->u32 { build.value() }",
+            "impl use parts.build; impl use parts.build;",
+            "use parts.build as b; impl use b; impl use parts.build;",
+            "impl use parts.exposed;",
+            "struct Wrong { impl use parts.build; }",
+            "mod wrong { impl use parts.build; }",
+            "impl use parts.build as chosen;",
+            "impl use parts.*;",
+            "pub impl use parts.build;",
+            "comptime impl use parts.build;",
+            "trait Other { impl use parts.build; }",
+            "impl Thing { impl use parts.build; }",
+            "impl use Thing;",
+            "impl use parts.build; fn w(t:Thing)->Thing { t.as(parts.build) }",
+            "impl use parts.build; fn w()->u32 { build.value() }",
             "use parts.build; fn w()->u32 { Thing.value() }",
         ]
     {

@@ -1,0 +1,521 @@
+{-
+    `luna_driver.native_pipeline_codegen` — Target machine code generation stage of
+    the Proposal 0013 native pipeline: x86-64 microarchitectural latency/port tables,
+    Pre-RA/3-tier-RA/Post-RA `MachFunc` lowering, Track 1 (`tpde`) & Track 2 (`max-opt`)
+    `CguProduct` emission with `flurry_rt` demand pulling & Proposal 0004 closure
+    certification, and Track 3 (`wasm32`) compilation & merging.
+-}
+use luna_base.SymId;
+use luna_fcu.Fcu;
+use luna_flow_ir.FlowGraph;
+use luna_hydrate.merge_wasm32_modules;
+use luna_iir.IirUnit;
+use luna_mach_ir.{
+    MachBlockId,
+    MachFunc,
+    MachInstId,
+    MicroArchProfile,
+    RegTargetConfig,
+    SchedInstDesc,
+    SplDpConfig,
+    VReg,
+    allocate_chordal,
+    allocate_hybrid_3tier,
+    apply_post_ra_schedule,
+    elide_redundant_post_ra_moves,
+    eliminate_dead_mach_insts,
+    materialize_spills_and_remats,
+    schedule_post_ra,
+    schedule_pre_ra,
+    verify_allocation,
+}
+use luna_pipeline.{AtomicCguSet, AugmentPlan, CguFactsTable, CguProduct, DomainId}
+use luna_target_wasm.{WasmLowerConfig, lower_flow_to_wasm}
+use luna_target_x86_64.{
+    EmitMachConfig,
+    IselConfig,
+    TpdeConfig,
+    X86MachOp,
+    compile_flow_tpde,
+    emit_mach_func_x86,
+    lower_flow_to_mach_x86,
+}
+use native_attrs.x86_features_for;
+use native_pipeline_lower.{LoweredFlowUnit, LoweredSession, calling_conv_for}
+use native_rt.{
+    CompiledUserMeta,
+    certify_user_closure_bounds,
+    finalize_user_product_pre_seal,
+    pull_required_rt_cgus,
+}
+use requests.{BackendKind, DriverErr, SessionOptions, TargetCpuProfile}
+use std.prelude.*;
+
+pure fn microarch_for(cpu: TargetCpuProfile) -> MicroArchProfile {
+    cpu match {
+        .baseline => .generic_x86_64,
+        .x86_64_v3 or .native_cpu => .zen4_5,
+    }
+}
+
+-- Skylake / Zen 4-5 instruction latency table for Pre-RA CC '22 DDG scheduling.
+fn x86_pre_ra_latency(raw_op: u16) -> u16 {
+    let op? = X86MachOp.from_code(raw_op) else { return 1u16; }
+    op match {
+        .sdiv_rr64 or .udiv_rr64 or .srem_rr64 or .urem_rr64 => 24u16,
+        .vmovdqu_ym or .vmovdqa_ym or .vmovdqu_xm or .vmovdqa_xm => 7u16,
+        .pclmul_prefix_xor => 6u16,
+        .call_sym
+        or .call_r
+        or .mov_rm64_sib
+        or .mov_rm32_sib
+        or .movzx_r64_m8_sib
+        or .movzx_r64_m16_sib => 5u16,
+        .mov_rm64 or .mov_rm32 or .movzx_r64_m8 or .movzx_r64_m16 or .mulhi_u64 or .mulhi_s64 => 4u16,
+        .imul_rr64
+        or .imul_rri32
+        or .popcnt_rr64
+        or .lzcnt_rr64
+        or .tzcnt_rr64
+        or .pext_rrr64
+        or .pdep_rrr64
+        or .lea_sib
+        or .vpbroadcastb_yr
+        or .vpmovmskb_ry
+        or .vextract_byte_ryi
+        or .shl_cl64
+        or .shr_cl64
+        or .sar_cl64
+        or .rol_cl64
+        or .ror_cl64 => 3u16,
+        .bswap_r64 or .vpblendvb_yyyy => 2u16,
+        _ => 1u16,
+    }
+}
+
+-- Complete Skylake / Zen 4-5 execution-port & latency model for Post-RA reservation scheduling.
+-- Port bits: p0=0x0001, p1=0x0002, p2/p3(load)=0x000C, p4(store)=0x0010, p5=0x0020, p6=0x0040.
+fn x86_post_ra_desc(raw_op: u16) -> SchedInstDesc {
+    let op? = X86MachOp.from_code(raw_op) else { return SchedInstDesc.default_alu(); }
+    op match {
+        .sdiv_rr64
+        or .udiv_rr64
+        or .srem_rr64
+        or .urem_rr64 => SchedInstDesc { latency: 24u8, uops: 10u8, port_mask: 0x0001u16'bitvec },
+        .vmovdqu_ym
+        or .vmovdqa_ym
+        or .vmovdqu_xm
+        or .vmovdqa_xm => SchedInstDesc { latency: 7u8, uops: 1u8, port_mask: 0x000Cu16'bitvec },
+        .pclmul_prefix_xor => SchedInstDesc { latency: 6u8, uops: 1u8, port_mask: 0x0020u16'bitvec },
+        .mov_rm64_sib
+        or .mov_rm32_sib
+        or .movzx_r64_m8_sib
+        or .movzx_r64_m16_sib => SchedInstDesc { latency: 5u8, uops: 1u8, port_mask: 0x000Cu16'bitvec },
+        .mov_rm64
+        or .mov_rm32
+        or .movzx_r64_m8
+        or .movzx_r64_m16 => SchedInstDesc { latency: 4u8, uops: 1u8, port_mask: 0x000Cu16'bitvec },
+        .mov_mr64
+        or .mov_mr32
+        or .mov_mr16
+        or .mov_mr8
+        or .mov_mr64_sib
+        or .mov_mr32_sib
+        or .mov_mr16_sib
+        or .mov_mr8_sib
+        or .vmovdqu_my
+        or .vmovdqa_my
+        or .vmovdqu_mx
+        or .vmovdqa_mx => SchedInstDesc { latency: 1u8, uops: 2u8, port_mask: 0x001Cu16'bitvec },
+        .mulhi_u64 or .mulhi_s64 => SchedInstDesc { latency: 4u8, uops: 2u8, port_mask: 0x0002u16'bitvec },
+        .imul_rr64
+        or .imul_rri32
+        or .popcnt_rr64
+        or .lzcnt_rr64
+        or .tzcnt_rr64
+        or .pext_rrr64
+        or .pdep_rrr64
+        or .lea_sib => SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0002u16'bitvec },
+        .vpbroadcastb_yr => SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0020u16'bitvec },
+        .vpshufb_yyy => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0020u16'bitvec },
+        .vpblendvb_yyyy => SchedInstDesc { latency: 2u8, uops: 2u8, port_mask: 0x0020u16'bitvec },
+        .vpmovmskb_ry
+        or .vextract_byte_ryi => SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0001u16'bitvec },
+        .vpcmpeqb_yyy
+        or .vpcmpgtb_yyy
+        or .vpmaxub_yyy
+        or .vpminub_yyy
+        or .vpaddb_yyy
+        or .vpsubb_yyy
+        or .vpand_yyy
+        or .vpor_yyy
+        or .vpxor_yyy
+        or .vpandn_yyy
+        or .vpsrld_yyi => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0023u16'bitvec },
+        .lea_disp or .lea_rip_sym => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0022u16'bitvec },
+        .bswap_r64 => SchedInstDesc { latency: 2u8, uops: 2u8, port_mask: 0x0022u16'bitvec },
+        .cmovcc_rr64
+        or .shlx_rrr64
+        or .shrx_rrr64
+        or .sarx_rrr64
+        or .shl_ri8
+        or .shr_ri8
+        or .sar_ri8
+        or .rol_ri8
+        or .ror_ri8
+        or .blsr_rr64
+        or .andn_rrr64 => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0041u16'bitvec },
+        .shl_cl64
+        or .shr_cl64
+        or .sar_cl64
+        or .rol_cl64
+        or .ror_cl64 => SchedInstDesc { latency: 3u8, uops: 3u8, port_mask: 0x0041u16'bitvec },
+        .jmp
+        or .jcc_nz
+        or .jcc_z
+        or .jcc_cc
+        or .jmp_sym
+        or .jmp_r => SchedInstDesc { latency: 1u8, uops: 1u8, port_mask: 0x0040u16'bitvec },
+        .call_sym
+        or .call_r
+        or .ret => SchedInstDesc { latency: 5u8, uops: 3u8, port_mask: 0x0041u16'bitvec },
+        _ => SchedInstDesc.default_alu(),
+    }
+}
+
+struct BlockOrderScratch {
+    params: Vec<VReg>,
+    succs: Vec<MachBlockId>,
+    preds: Vec<MachBlockId>,
+    edge_args: Vec<VReg>,
+}
+
+impl BlockOrderScratch {
+    fn new() -> Self {
+        Self {
+            params: Vec<VReg>.new(),
+            succs: Vec<MachBlockId>.new(),
+            preds: Vec<MachBlockId>.new(),
+            edge_args: Vec<VReg>.new(),
+        }
+    }
+}
+
+fn apply_block_order(
+    mfunc: *MachFunc<>,
+    bid: MachBlockId,
+    order: Slice<MachInstId>,
+    scratch: *BlockOrderScratch,
+) -> !DriverErr void
+where
+    requires separated(mfunc, scratch),
+{
+    scratch.params.clear();
+    let ps = mfunc.block_param_slice(bid);
+    for i in 0usize..ps.len() {
+        scratch.params.push(ps[i].*);
+    }
+    scratch.succs.clear();
+    let ss = mfunc.block_succ_slice(bid);
+    for i in 0usize..ss.len() {
+        scratch.succs.push(ss[i].*);
+    }
+    scratch.preds.clear();
+    let prs = mfunc.block_pred_slice(bid);
+    for i in 0usize..prs.len() {
+        scratch.preds.push(prs[i].*);
+    }
+    scratch.edge_args.clear();
+    for si in 0usize..scratch.succs.len() {
+        let ea = mfunc.block_edge_args_for_succ(bid, si);
+        for k in 0usize..ea.len() {
+            scratch.edge_args.push(ea[k].*);
+        }
+    }
+    mfunc
+        .set_block_contents(
+            bid,
+            order,
+            scratch.params.as_slice(),
+            scratch.succs.as_slice(),
+            scratch.preds.as_slice(),
+            scratch.edge_args.as_slice(),
+        )! {
+        _ => error DriverErr.CompilationFailed,
+    }
+}
+
+fn compile_flow_to_allocated_mach(
+    unit: *IirUnit<>,
+    flow: *FlowGraph<>,
+    plan: *AugmentPlan<>,
+    opts: SessionOptions,
+) -> !DriverErr MachFunc<> {
+    let isel_cfg = IselConfig {
+        call_conv: calling_conv_for(unit),
+        features: x86_features_for(opts.target_cpu),
+        certified_max_frame: plan.max_frame_bytes.*,
+    }
+    var mfunc = lower_flow_to_mach_x86(flow, isel_cfg)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+
+    let reg_target = if calling_conv_for(unit) == .sysv64 {
+        RegTargetConfig.x86_64_sysv()
+    } else {
+        RegTargetConfig.x86_64_flurry_fast()
+    }
+
+    -- Pre-RA DCE + CC '22 DDG register-pressure-aware list scheduling.
+    let _dce_pre = eliminate_dead_mach_insts(mfunc.ref);
+    var scratch = BlockOrderScratch.new();
+    for bi in 0usize..mfunc.block_count() {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        continue while mfunc.block_inst_slice(bid).len() <= 1usize;
+        let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, x86_pre_ra_latency)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        apply_block_order(mfunc.ref, bid, pre.order.as_slice(), scratch.ref)!;
+    }
+
+    -- 3-tier hybrid SSA RA: Tier A SPL-DP + Tier B Unison + Tier C Chordal + mandatory verifier.
+    let uarch = microarch_for(opts.target_cpu);
+    if plan.joint_ra_sched.*.unwrap_or(.auto_select) == .ssa_chordal {
+        let _ch = allocate_chordal(mfunc.ref, reg_target)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+    } else {
+        let _hyb = allocate_hybrid_3tier(
+            mfunc.ref,
+            reg_target,
+            uarch,
+            x86_post_ra_desc,
+            .spl_cfg = SplDpConfig {},
+        )! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+    }
+
+    -- Materialize `.stack`/`.remat` operands into physical scratch registers and verify.
+    let _mat = materialize_spills_and_remats(mfunc.ref, reg_target)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    verify_allocation(mfunc.ref, reg_target)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+
+    -- Post-RA 64-cycle reservation-table scheduling + redundant move elision + re-verification.
+    for bi in 0usize..mfunc.block_count() {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        continue while mfunc.block_inst_slice(bid).len() <= 1usize;
+        let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc, .target = reg_target)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        apply_post_ra_schedule(mfunc.ref, bid, post.ref);
+    }
+    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, .target = reg_target);
+    verify_allocation(mfunc.ref, reg_target)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    mfunc
+}
+
+fn build_compiled_user_meta(
+    item: *LoweredFlowUnit,
+    decl: luna_base.DeclId,
+    frame_bytes: u32,
+    code_bytes: u32,
+    cgu_digest: luna_base.Digest256,
+) -> CompiledUserMeta {
+    var imps_copy = Vec<SymId>.with_capacity(item.import_syms.len());
+    imps_copy.extend_from_slice(item.import_syms.as_slice());
+    CompiledUserMeta {
+        atom_id: item.atom_id.*,
+        atom_key: item.atom_key.*,
+        decl: decl,
+        sym: item.sym.*,
+        frame_bytes: frame_bytes,
+        code_bytes: code_bytes,
+        cgu_digest: cgu_digest,
+        max_frame_bound: item.plan.max_frame_bytes.*,
+        call_facts: item.call_facts.*,
+        import_syms: imps_copy,
+    }
+}
+
+fn compile_x86_user_unit(
+    fc: *Fcu<>,
+    u: *IirUnit<>,
+    item: *LoweredFlowUnit,
+    backend: BackendKind,
+    opts: SessionOptions,
+    x86_feats: luna_target_x86_64.IsaFeatureMask,
+    feat_superset: u64,
+) -> !DriverErr Tuple<CguProduct<>, CompiledUserMeta> {
+    let decl = u.key.decl.*;
+    if backend == .tpde {
+        let tcfg = TpdeConfig {
+            key: item.atom_key.*,
+            hydrate_group: item.plan.hydrate_group.*,
+            call_conv: calling_conv_for(u),
+            certified_max_frame: item.plan.max_frame_bytes.*,
+            interface_hash: u.abi_sig_hash.*,
+            is_address_taken: false,
+            features: x86_feats,
+        }
+        let out = compile_flow_tpde(item.flow, tcfg)! {
+            _ =>
+                return error codegen
+                    .failure(fc, decl, "TPDE code generation", "x86-64 TPDE emission failed"),
+        }
+        var prod = out.product;
+        finalize_user_product_pre_seal(
+            fc,
+            prod.ref,
+            item.plan.section.*,
+            item.plan.align_section.*,
+            item.plan.is_naked.*,
+            item.import_syms.as_slice(),
+            feat_superset,
+        )!;
+        let meta =
+            build_compiled_user_meta(
+                item,
+                decl,
+                out.frame_bytes,
+                out.code_bytes.as(u32),
+                prod.header.wire.cgu_digest,
+            );
+        return (prod, meta);
+    }
+
+    let mfunc = compile_flow_to_allocated_mach(u, item.flow, item.plan, opts)!;
+    let reg_target = if calling_conv_for(u) == .sysv64 {
+        RegTargetConfig.x86_64_sysv()
+    } else {
+        RegTargetConfig.x86_64_flurry_fast()
+    }
+    let ecfg = EmitMachConfig {
+        key: item.atom_key.*,
+        hydrate_group: item.plan.hydrate_group.*,
+        target: reg_target,
+        features: x86_feats,
+        interface_hash: u.abi_sig_hash.*,
+        is_address_taken: false,
+    }
+    let out = emit_mach_func_x86(mfunc.ref, ecfg)! {
+        _ =>
+            return error codegen
+                .failure(fc, decl, "max-opt code generation", "x86-64 MachIR emission failed"),
+    }
+    var prod = out.product;
+    finalize_user_product_pre_seal(
+        fc,
+        prod.ref,
+        item.plan.section.*,
+        item.plan.align_section.*,
+        item.plan.is_naked.*,
+        item.import_syms.as_slice(),
+        feat_superset,
+    )!;
+    let meta =
+        build_compiled_user_meta(
+            item,
+            decl,
+            out.layout.total_frame_bytes,
+            out.code_bytes.as(u32),
+            prod.header.wire.cgu_digest,
+        );
+    (prod, meta)
+}
+
+fn compile_x86_products(
+    fc: *Fcu<>,
+    session: *LoweredSession,
+    atom_set: *AtomicCguSet<>,
+    facts: *CguFactsTable<>,
+    backend: BackendKind,
+    opts: SessionOptions,
+    entry_sym: ?SymId,
+) -> !DriverErr Vec<CguProduct<>>
+where
+    requires separated(fc, session),
+{
+    var products = Vec<CguProduct<>>.with_capacity(session.lowered.len() + 4usize);
+    var user_metas = Vec<CompiledUserMeta>.with_capacity(session.lowered.len());
+    let x86_feats = x86_features_for(opts.target_cpu);
+    let feat_superset = x86_feats.to_u64();
+
+    -- 1. Emit user function atomic CGUs & run pre-seal finalization + contract verification.
+    for i in 0usize..session.lowered.len() {
+        let item = session.lowered[i];
+        let u = session.units[item.unit_idx.*];
+        let (prod, meta) = compile_x86_user_unit(fc, u, item, backend, opts, x86_feats, feat_superset)!;
+        user_metas.push(meta);
+        products.push(prod);
+    }
+
+    -- 2. Emit deduplicated `.rodata` `AtomKind.data_unit` CGUs for string literals & constants.
+    var ro_vec = session.rodata.emit_products(fc, DomainId.HOST_NATIVE)!;
+    ro_vec.reverse();
+    while ro_vec.pop() is rp? do {
+        products.push(rp);
+    }
+
+    -- 3. Demand-pull strictly required `flurry_rt` atomic CGUs.
+    let pulled_rt =
+        pull_required_rt_cgus(
+            fc,
+            products.ref,
+            entry_sym,
+            atom_set.uses_capturing_continuations(),
+            x86_feats.avx2,
+        )!;
+
+    -- 4. Certify static call-closure `bounded_stack_bytes` across user + pulled `flurry_rt` CGUs.
+    certify_user_closure_bounds(fc, user_metas.ref, pulled_rt.as_slice(), facts)!;
+    products
+}
+
+fn compile_wasm_products(
+    fc: *Fcu<>,
+    session: *LoweredSession,
+) -> !DriverErr Tuple<Vec<luna_target_wasm.WasmModule<>>, Vec<CguProduct<>>> {
+    var modules = Vec<luna_target_wasm.WasmModule<>>.with_capacity(session.lowered.len());
+    var products = Vec<CguProduct<>>.with_capacity(session.lowered.len());
+    for i in 0usize..session.lowered.len() {
+        let item = session.lowered[i];
+        let u = session.units[item.unit_idx.*];
+        let sym_str = fc.strings.get(item.flow.symbol.*).unwrap_or("main");
+        let wcfg = WasmLowerConfig {
+            key: item.atom_key.*,
+            hydrate_group: item.plan.hydrate_group.*,
+            export_name: sym_str,
+            enable_simd128: true,
+            tier1_plugin: false,
+            interface_hash: u.abi_sig_hash.*,
+        }
+        let out = lower_flow_to_wasm(item.flow, wcfg)! {
+            _ =>
+                return error codegen
+                    .failure(fc, u.key.decl.*, "Wasm32 lowering", "failed to emit Wasm32 module"),
+        }
+        modules.push(out.module);
+        products.push(out.product);
+    }
+    (modules, products)
+}
+
+fn merge_wasm_products(products: *Vec<CguProduct<>>) -> !DriverErr Vec<u8> {
+    var slices = Vec<Slice<u8>>.with_capacity(products.len());
+    for i in 0usize..products.len() {
+        let p = products.get_ref(i).unwrap();
+        p.payload match {
+            .wasm_module { bytes } => slices.push(bytes.as_slice()),
+            _ => return error DriverErr.LinkFailed,
+        }
+    }
+    merge_wasm32_modules(slices.as_slice())! {
+        _ => error DriverErr.LinkFailed,
+    }
+}

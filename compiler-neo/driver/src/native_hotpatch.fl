@@ -9,9 +9,10 @@
     - Zero-file-diff builds return immediately (`0i32`) once the snapshot, `.flpatch`
       digest, and output executable are verified intact.
     - Single-to-few dirty non-entry module edits (`<= 4` files, `sysroot_count == 0`,
-      `backend == .tpde`, `opt_level == 0`, `hydrate_mode == .hotpatch`) compile ONLY
-      the dirty file(s) through the full Flurry frontend, elaborator, verifier, IIR,
-      FlowIR, and TPDE compiler.
+      `backend == .tpde`, `opt_level == 0`, `hydrate_mode == .hotpatch`) construct an
+      in-memory minimal `PackageSources` preserving the exact package name and module
+      path (`<pkg_name>.<submod>`), compiling ONLY the dirty file(s) through the full
+      Flurry frontend, elaborator, verifier, IIR, FlowIR, and TPDE compiler.
     - Every HIR owner in every dirty file is checked for identical count, `item_tag`,
       `name`, `visibility`, all 12 `FnModifiers` bits, `lexical_parent`, `header_hash`,
       `pos_indep_abi_hash`, and `augment_hash`. Any change to non-`fn_def` items
@@ -20,13 +21,24 @@
       rodata, `alloc_cap`, or `certified_max_frame` aborts with ZERO writes to the
       output binary and cleanly falls back to full project recompilation.
 -}
+use binary_kit.Cursor;
 use builtin.math.{bit_and, bit_or}
-use luna_base.{Blake3Hasher, CompilerDiag, DeclId, Digest128, Digest256, PackageId, str_as_bytes}
+use luna_base.{
+    Blake3Hasher,
+    CompilerDiag,
+    DeclId,
+    Digest128,
+    Digest256,
+    PackageId,
+    StringPool,
+    str_as_bytes,
+}
 use luna_fcu.{Fcu, compiler_abi_hash}
 use luna_hir.HirOwnerRecord;
 use luna_hydrate.{
     DirtyCguPatch,
     HOTPATCH_MAX_DIRTY_PCT,
+    HotpatchState,
     deserialize_hotpatch_state,
     patch_elf_file_in_place,
     serialize_hotpatch_state,
@@ -35,18 +47,18 @@ use luna_hydrate.{
 use luna_iir.IirUnit;
 use luna_pipeline.{CguAtomKey, CguProduct, CompactReloc}
 use luna_pool.SemanticPool;
+use luna_resolve.PackageSources;
 use project.Project;
 use requests.{BackendKind, DriverCommand, DriverErr, HydrateMode, SemanticRequest, SessionOptions}
 use source_map.{FileId, SourceMap}
 use std.path.{Path, join_paths}
 use std.prelude.*;
-use vfs_kit.Vfs;
 
 const SNAP_MAGIC_0: u8 = 70u8; -- 'F'
 const SNAP_MAGIC_1: u8 = 76u8; -- 'L'
 const SNAP_MAGIC_2: u8 = 72u8; -- 'H'
 const SNAP_MAGIC_3: u8 = 80u8; -- 'P'
-const SNAP_VERSION: u32 = 1u32;
+const SNAP_VERSION: u32 = 2u32;
 
 const OWNER_FLAG_PATCHABLE_LEAF: u8 = 1u8;
 const OWNER_FLAG_IS_ENTRY: u8 = 2u8;
@@ -79,6 +91,8 @@ derive Clone, Copy, Eq for SnapOwner;
 struct HotpatchSnapshot {
     config_digest: Digest256,
     flpatch_digest: Digest256,
+    primary_pkg_name: String<>,
+    primary_entry_path: String<>,
     files: Vec<SnapFile>,
     owners: Vec<SnapOwner>,
 }
@@ -101,6 +115,11 @@ struct CompiledLeafPatch {
     frame_bytes: u32,
 }
 
+struct MiniModuleBuild {
+    proj: Project,
+    target_fid: FileId,
+}
+
 fn is_plain_patchable_owner(owner: HirOwnerRecord) -> bool {
     owner.item_tag == .fn_def
         and owner.lexical_parent.is_none()
@@ -109,6 +128,48 @@ fn is_plain_patchable_owner(owner: HirOwnerRecord) -> bool {
         and not owner.modifiers.is_inline
         and not owner.modifiers.is_open
         and not owner.is_transparent_body
+}
+
+fn pack_fn_modifier_bits(owner: HirOwnerRecord) -> u32 {
+    let m = owner.modifiers;
+    var bits: u32 = 0u32;
+    if m.is_pure {
+        bits = bit_or(bits, 1u32);
+    }
+    if m.is_comptime {
+        bits = bit_or(bits, 2u32);
+    }
+    if m.is_inline {
+        bits = bit_or(bits, 4u32);
+    }
+    if m.is_unsafe {
+        bits = bit_or(bits, 8u32);
+    }
+    if m.is_spec {
+        bits = bit_or(bits, 16u32);
+    }
+    if m.is_verified {
+        bits = bit_or(bits, 32u32);
+    }
+    if m.is_atomic {
+        bits = bit_or(bits, 64u32);
+    }
+    if m.is_async {
+        bits = bit_or(bits, 128u32);
+    }
+    if m.is_quote {
+        bits = bit_or(bits, 256u32);
+    }
+    if m.is_open {
+        bits = bit_or(bits, 512u32);
+    }
+    if m.is_mutable {
+        bits = bit_or(bits, 1024u32);
+    }
+    if m.is_negative {
+        bits = bit_or(bits, 2048u32);
+    }
+    bits
 }
 
 fn compute_owner_meta_digest(owner: HirOwnerRecord, name_str: str) -> Digest128 {
@@ -122,54 +183,14 @@ fn compute_owner_meta_digest(owner: HirOwnerRecord, name_str: str) -> Digest128 
     h.write_u32(owner.is_transparent_body.select(1u32, 0u32));
     h.write_u32(owner.named_impl_or_derive.is_some().select(1u32, 0u32));
     h.write_u32(owner.mount_parent.is_some().select(1u32, 0u32));
-
-    let m = owner.modifiers;
-    var mbits: u32 = 0u32;
-    if m.is_pure {
-        mbits = bit_or(mbits, 1u32);
-    }
-    if m.is_comptime {
-        mbits = bit_or(mbits, 2u32);
-    }
-    if m.is_inline {
-        mbits = bit_or(mbits, 4u32);
-    }
-    if m.is_unsafe {
-        mbits = bit_or(mbits, 8u32);
-    }
-    if m.is_spec {
-        mbits = bit_or(mbits, 16u32);
-    }
-    if m.is_verified {
-        mbits = bit_or(mbits, 32u32);
-    }
-    if m.is_atomic {
-        mbits = bit_or(mbits, 64u32);
-    }
-    if m.is_async {
-        mbits = bit_or(mbits, 128u32);
-    }
-    if m.is_quote {
-        mbits = bit_or(mbits, 256u32);
-    }
-    if m.is_open {
-        mbits = bit_or(mbits, 512u32);
-    }
-    if m.is_mutable {
-        mbits = bit_or(mbits, 1024u32);
-    }
-    if m.is_negative {
-        mbits = bit_or(mbits, 2048u32);
-    }
-    h.write_u32(mbits);
+    h.write_u32(pack_fn_modifier_bits(owner));
     let hh = owner.header_hash.bytes;
     h.write_bytes(hh.as_slice());
     h.finish_128()
 }
 
 -- Position-independent ABI signature hash (excludes `DeclId` / `PackageId` / `ModuleId`
--- so a standalone single-file compilation of a dirty module proves exact ABI parity
--- with the cold full-project link!).
+-- so an isolated dirty-module compilation proves exact ABI parity with the cold link).
 fn compute_pos_indep_abi_hash(pool: *SemanticPool<>, unit: *IirUnit<>) -> Digest128 {
     var h = Blake3Hasher.new();
     h.write_str("flhp-pos-indep-abi/v1");
@@ -249,49 +270,72 @@ fn snapshot_path(cache_dir: str, opts: SessionOptions, req: SemanticRequest, out
 }
 
 fn push_u32_le(buf: *Vec<u8>, v: u32) {
-    buf.push(bit_and(v, 0xFFu32).as(u8));
-    buf.push(bit_and(v.wrapping_shr(8u32), 0xFFu32).as(u8));
-    buf.push(bit_and(v.wrapping_shr(16u32), 0xFFu32).as(u8));
-    buf.push(bit_and(v.wrapping_shr(24u32), 0xFFu32).as(u8));
+    let raw = Array<u8, 4usize>.from_repeat(0u8);
+    let cur = Cursor.new(raw.as_slice());
+    cur.put(4usize, v.as(u64))! {
+        _ => {},
+    }
+    buf.extend_from_slice(raw.as_slice());
 }
 
-fn read_u32_le(buf: Slice<u8>, pos: usize) -> ?u32 {
-    return null while pos + 4usize > buf.len();
-    let b0 = buf[pos].*.as(u32);
-    let b1 = buf[pos + 1usize].*.as(u32).wrapping_shl(8u32);
-    let b2 = buf[pos + 2usize].*.as(u32).wrapping_shl(16u32);
-    let b3 = buf[pos + 3usize].*.as(u32).wrapping_shl(24u32);
-    bit_or(bit_or(b0, b1), bit_or(b2, b3))
+fn push_str_le(buf: *Vec<u8>, text: str) {
+    let bytes = str_as_bytes(text);
+    push_u32_le(buf, bytes.len().as(u32));
+    buf.extend_from_slice(bytes);
 }
 
 fn push_d128(buf: *Vec<u8>, d: Digest128) {
     let bytes = d.bytes;
-    for i in 0usize..16usize {
-        buf.push(bytes[i].*);
-    }
-}
-
-fn read_d128(buf: Slice<u8>, pos: usize) -> ?Digest128 {
-    return null while pos + 16usize > buf.len();
-    var arr = Array<u8, 16usize>.from_repeat(0u8);
-    for i in 0usize..16usize {
-        arr[i].* = buf[pos + i].*;
-    }
-    Digest128 { bytes: arr }
+    buf.extend_from_slice(bytes.as_slice());
 }
 
 fn push_d256(buf: *Vec<u8>, d: Digest256) {
     let bytes = d.bytes;
-    for i in 0usize..32usize {
-        buf.push(bytes[i].*);
+    buf.extend_from_slice(bytes.as_slice());
+}
+
+fn read_u8_cur(cur: *Cursor) -> ?u8 {
+    let v = cur.read(1usize)! {
+        _ => return null,
+    }
+    v.as(u8)
+}
+
+fn read_u32_cur(cur: *Cursor) -> ?u32 {
+    let v = cur.read(4usize)! {
+        _ => return null,
+    }
+    v.as(u32)
+}
+
+fn read_str_cur(cur: *Cursor) -> ?String<> {
+    let len = read_u32_cur(cur)?.as(usize);
+    let slice = cur.take(len)! {
+        _ => return null,
+    }
+    String<>.from_utf8(slice)! {
+        _ => return null,
     }
 }
 
-fn read_d256(buf: Slice<u8>, pos: usize) -> ?Digest256 {
-    return null while pos + 32usize > buf.len();
+fn read_d128_cur(cur: *Cursor) -> ?Digest128 {
+    let slice = cur.take(16usize)! {
+        _ => return null,
+    }
+    var arr = Array<u8, 16usize>.from_repeat(0u8);
+    for i in 0usize..16usize {
+        arr[i].* = slice[i].*;
+    }
+    Digest128 { bytes: arr }
+}
+
+fn read_d256_cur(cur: *Cursor) -> ?Digest256 {
+    let slice = cur.take(32usize)! {
+        _ => return null,
+    }
     var arr = Array<u8, 32usize>.from_repeat(0u8);
     for i in 0usize..32usize {
-        arr[i].* = buf[pos + i].*;
+        arr[i].* = slice[i].*;
     }
     Digest256 { bytes: arr }
 }
@@ -305,14 +349,14 @@ fn serialize_snapshot(snap: *HotpatchSnapshot) -> Vec<u8> {
     push_u32_le(buf.ref, SNAP_VERSION);
     push_d256(buf.ref, snap.config_digest.*);
     push_d256(buf.ref, snap.flpatch_digest.*);
+    push_str_le(buf.ref, snap.primary_pkg_name.as_str());
+    push_str_le(buf.ref, snap.primary_entry_path.as_str());
     push_u32_le(buf.ref, snap.files.len().as(u32));
     push_u32_le(buf.ref, snap.owners.len().as(u32));
 
     for i in 0usize..snap.files.len() {
         let f = snap.files[i];
-        let pb = str_as_bytes(f.path.as_str());
-        push_u32_le(buf.ref, pb.len().as(u32));
-        buf.extend_from_slice(pb);
+        push_str_le(buf.ref, f.path.as_str());
         push_d128(buf.ref, f.text_hash.*);
         buf.push(f.is_primary_pkg.*.select(1u8, 0u8));
         buf.push(f.is_entry_file.*.select(1u8, 0u8));
@@ -335,38 +379,32 @@ fn serialize_snapshot(snap: *HotpatchSnapshot) -> Vec<u8> {
 }
 
 fn deserialize_snapshot(buf: Slice<u8>) -> ?HotpatchSnapshot {
-    return null while buf.len() < 80usize;
-    return null while buf[0usize].* != SNAP_MAGIC_0
-        or buf[1usize].* != SNAP_MAGIC_1
-        or buf[2usize].* != SNAP_MAGIC_2
-        or buf[3usize].* != SNAP_MAGIC_3;
-    let ver = read_u32_le(buf, 4usize)?;
+    var cur = Cursor.new(buf);
+    let magic = cur.take(4usize)! {
+        _ => return null,
+    }
+    return null while magic[0usize].* != SNAP_MAGIC_0
+        or magic[1usize].* != SNAP_MAGIC_1
+        or magic[2usize].* != SNAP_MAGIC_2
+        or magic[3usize].* != SNAP_MAGIC_3;
+    let ver = read_u32_cur(cur.ref)?;
     return null while ver != SNAP_VERSION;
 
-    let config_digest = read_d256(buf, 8usize)?;
-    let flpatch_digest = read_d256(buf, 40usize)?;
-    let n_files = read_u32_le(buf, 72usize)?.as(usize);
-    let n_owners = read_u32_le(buf, 76usize)?.as(usize);
-    var pos = 80usize;
+    let config_digest = read_d256_cur(cur.ref)?;
+    let flpatch_digest = read_d256_cur(cur.ref)?;
+    let primary_pkg_name = read_str_cur(cur.ref)?;
+    let primary_entry_path = read_str_cur(cur.ref)?;
+    let n_files = read_u32_cur(cur.ref)?.as(usize);
+    let n_owners = read_u32_cur(cur.ref)?.as(usize);
 
     var files = Vec<SnapFile>.with_capacity(n_files);
     for _ in 0usize..n_files {
-        let plen = read_u32_le(buf, pos)?.as(usize);
-        pos += 4usize;
-        return null while pos + plen + 26usize > buf.len();
-        let pslice = buf.slice(pos, pos + plen)?;
-        let path = String<>.from_utf8(pslice)! {
-            _ => return null,
-        }
-        pos += plen;
-        let text_hash = read_d128(buf, pos)?;
-        pos += 16usize;
-        let is_primary_pkg = buf[pos].* != 0u8;
-        let is_entry_file = buf[pos + 1usize].* != 0u8;
-        pos += 2usize;
-        let owner_start = read_u32_le(buf, pos)?;
-        let owner_count = read_u32_le(buf, pos + 4usize)?;
-        pos += 8usize;
+        let path = read_str_cur(cur.ref)?;
+        let text_hash = read_d128_cur(cur.ref)?;
+        let is_primary_pkg = read_u8_cur(cur.ref)? != 0u8;
+        let is_entry_file = read_u8_cur(cur.ref)? != 0u8;
+        let owner_start = read_u32_cur(cur.ref)?;
+        let owner_count = read_u32_cur(cur.ref)?;
         files
             .push(
                 SnapFile {
@@ -382,16 +420,14 @@ fn deserialize_snapshot(buf: Slice<u8>) -> ?HotpatchSnapshot {
 
     var owners = Vec<SnapOwner>.with_capacity(n_owners);
     for _ in 0usize..n_owners {
-        return null while pos + 117usize > buf.len();
-        let cgu_idx = read_u32_le(buf, pos)?;
-        let flags = buf[pos + 4usize].*;
-        let meta_digest = read_d128(buf, pos + 5usize)?;
-        let body_hash = read_d128(buf, pos + 21usize)?;
-        let interface_hash = read_d128(buf, pos + 37usize)?;
-        let pos_indep_abi_hash = read_d128(buf, pos + 53usize)?;
-        let augment_hash = read_d128(buf, pos + 69usize)?;
-        let cgu_digest = read_d256(buf, pos + 85usize)?;
-        pos += 117usize;
+        let cgu_idx = read_u32_cur(cur.ref)?;
+        let flags = read_u8_cur(cur.ref)?;
+        let meta_digest = read_d128_cur(cur.ref)?;
+        let body_hash = read_d128_cur(cur.ref)?;
+        let interface_hash = read_d128_cur(cur.ref)?;
+        let pos_indep_abi_hash = read_d128_cur(cur.ref)?;
+        let augment_hash = read_d128_cur(cur.ref)?;
+        let cgu_digest = read_d256_cur(cur.ref)?;
         owners
             .push(
                 SnapOwner {
@@ -407,10 +443,12 @@ fn deserialize_snapshot(buf: Slice<u8>) -> ?HotpatchSnapshot {
             );
     }
 
-    return null while pos != buf.len();
+    return null while cur.remaining() != 0usize;
     HotpatchSnapshot {
         config_digest: config_digest,
         flpatch_digest: flpatch_digest,
+        primary_pkg_name: primary_pkg_name,
+        primary_entry_path: primary_entry_path,
         files: files,
         owners: owners,
     }
@@ -433,11 +471,81 @@ fn is_eligible_hotpatch_build(
         and proj.roots.len() == 1usize
 }
 
+fn product_is_single_leaf_text(prod: *CguProduct<>) -> bool {
+    return false while prod.header.key.*.kind != .fn_unit;
+    prod.payload match {
+        .native_sections { sections, relocs, debug_bytes: _ } => {
+            return false while sections.len() != 1usize or not relocs.is_empty();
+            let s0 = sections.get_ref(0usize).unwrap();
+            native_pipeline_hydrate.is_text_section_kind(s0.toc.*.kind)
+        },
+        _ => false,
+    }
+}
+
+fn build_snap_owner(
+    fc: *Fcu<>,
+    decl: DeclId,
+    owner: HirOwnerRecord,
+    session: *native_pipeline_lower.LoweredSession,
+    products: *Vec<CguProduct<>>,
+    low_to_cgu: Slice<u32>,
+) -> SnapOwner {
+    let name_str = fc.strings.get(owner.name).unwrap_or("");
+    let meta_digest = compute_owner_meta_digest(owner, name_str);
+
+    var flags: u8 = if is_plain_patchable_owner(owner) { OWNER_FLAG_IS_PLAIN_FN } else { 0u8 }
+    var cgu_idx = u32.MAX;
+    var iface_hash = Digest128.ZERO;
+    var pos_abi = Digest128.ZERO;
+    var aug_hash = Digest128.ZERO;
+    var cgu_digest = Digest256.ZERO;
+    var decl_matches = 0u32;
+
+    for li in 0usize..session.lowered.len() {
+        let item = session.lowered[li];
+        let u = session.units[item.unit_idx.*];
+        continue while u.key.decl.* != decl;
+        decl_matches += 1u32;
+        if decl_matches > 1u32 {
+            flags = bit_and(flags, bit_or(OWNER_FLAG_IS_PLAIN_FN, OWNER_FLAG_IS_ENTRY));
+            cgu_idx = u32.MAX;
+            break;
+        }
+        let mapped_si = low_to_cgu[li].*;
+        continue while mapped_si == u32.MAX or li >= products.len();
+
+        let prod = products.get_ref(li).unwrap();
+        cgu_idx = mapped_si;
+        iface_hash = prod.header.wire.*.interface_hash;
+        pos_abi = compute_pos_indep_abi_hash(fc.pool, u);
+        aug_hash = item.atom_key.*.augment_hash;
+        cgu_digest = prod.header.wire.*.cgu_digest;
+        if item.atom_key.*.role matches .domain_entry(_) {
+            flags = bit_or(flags, OWNER_FLAG_IS_ENTRY);
+        }
+        if product_is_single_leaf_text(prod) {
+            flags = bit_or(flags, OWNER_FLAG_PATCHABLE_LEAF);
+        }
+    }
+
+    SnapOwner {
+        cgu_idx: cgu_idx,
+        flags: flags,
+        meta_digest: meta_digest,
+        body_hash: owner.body_hash,
+        interface_hash: iface_hash,
+        pos_indep_abi_hash: pos_abi,
+        augment_hash: aug_hash,
+        cgu_digest: cgu_digest,
+    }
+}
+
 fn persist_hotpatch_snapshot(
     fc: *Fcu<>,
     proj: *Project,
     sources: *SourceMap<>,
-    session: *native_pipeline.LoweredSession,
+    session: *native_pipeline_lower.LoweredSession,
     products: *Vec<CguProduct<>>,
     cmd: DriverCommand,
     req: SemanticRequest,
@@ -474,7 +582,10 @@ fn persist_hotpatch_snapshot(
     }
 
     let primary_pkg = proj.primary.*;
-    let primary_entry = proj.packages[primary_pkg.index()].entry.*;
+    let primary_src = proj.packages[primary_pkg.index()];
+    let primary_entry = primary_src.entry.*;
+    let primary_pkg_name = fc.strings.get(primary_src.name.*).unwrap_or("");
+    let primary_entry_path = sources.name(primary_entry).unwrap_or("");
     let single_pkg = proj.packages.len() == 1usize;
 
     var snap_files = Vec<SnapFile>.with_capacity(sources.len());
@@ -494,73 +605,8 @@ fn persist_hotpatch_snapshot(
             if src.pkg == primary_pkg {
                 saw_primary = true;
             }
-
-            let owner = src.owner;
-            let name_str = fc.strings.get(owner.name).unwrap_or("");
-            let meta_digest = compute_owner_meta_digest(owner, name_str);
-
-            var flags: u8 = 0u8;
-            if is_plain_patchable_owner(owner) {
-                flags = bit_or(flags, OWNER_FLAG_IS_PLAIN_FN);
-            }
-            var cgu_idx = u32.MAX;
-            var iface_hash = Digest128.ZERO;
-            var pos_abi = Digest128.ZERO;
-            var aug_hash = Digest128.ZERO;
-            var cgu_digest = Digest256.ZERO;
-            var decl_matches = 0u32;
-
-            for li in 0usize..n_low {
-                let item = session.lowered[li];
-                let u = session.units[item.unit_idx.*];
-                continue while u.key.decl.* != decl;
-                decl_matches += 1u32;
-                if decl_matches > 1u32 {
-                    flags = bit_and(flags, bit_or(OWNER_FLAG_IS_PLAIN_FN, OWNER_FLAG_IS_ENTRY));
-                    cgu_idx = u32.MAX;
-                    break;
-                }
-
-                let mapped_si = low_to_cgu.get(li).unwrap();
-                if mapped_si != u32.MAX and li < products.len() {
-                    let prod = products.get_ref(li).unwrap();
-                    cgu_idx = mapped_si;
-                    iface_hash = prod.header.wire.*.interface_hash;
-                    pos_abi = compute_pos_indep_abi_hash(fc.pool, u);
-                    aug_hash = item.atom_key.*.augment_hash;
-                    cgu_digest = prod.header.wire.*.cgu_digest;
-                    if item.atom_key.*.role matches .domain_entry(_) {
-                        flags = bit_or(flags, OWNER_FLAG_IS_ENTRY);
-                    }
-                    if prod.header.key.*.kind == .fn_unit {
-                        prod.payload match {
-                            .native_sections { sections, relocs, debug_bytes: _ } => {
-                                if sections.len() == 1usize and relocs.is_empty() {
-                                    let s0 = sections.get_ref(0usize).unwrap();
-                                    if native_pipeline.is_text_section_kind(s0.toc.*.kind) {
-                                        flags = bit_or(flags, OWNER_FLAG_PATCHABLE_LEAF);
-                                    }
-                                }
-                            },
-                            _ => {},
-                        }
-                    }
-                }
-            }
-
             snap_owners
-                .push(
-                    SnapOwner {
-                        cgu_idx: cgu_idx,
-                        flags: flags,
-                        meta_digest: meta_digest,
-                        body_hash: owner.body_hash,
-                        interface_hash: iface_hash,
-                        pos_indep_abi_hash: pos_abi,
-                        augment_hash: aug_hash,
-                        cgu_digest: cgu_digest,
-                    },
-                );
+                .push(build_snap_owner(fc, decl, src.owner, session, products, low_to_cgu.as_slice()));
         }
 
         let owner_count = snap_owners.len().as(u32) - owner_start;
@@ -580,6 +626,8 @@ fn persist_hotpatch_snapshot(
     let snap = HotpatchSnapshot {
         config_digest: compute_config_digest(proj, opts, req, output_path),
         flpatch_digest: flpatch_digest,
+        primary_pkg_name: String<>.from_str(primary_pkg_name),
+        primary_entry_path: String<>.from_str(primary_entry_path),
         files: snap_files,
         owners: snap_owners,
     }
@@ -588,9 +636,325 @@ fn persist_hotpatch_snapshot(
         _ => return,
     }
     let spath = snapshot_path(req.cache_dir, opts, req, output_path);
-    let _ = native_pipeline.publish_file_atomic(spath.as_str(), blob.as_slice(), false)! {
+    let _ = native_pipeline_hydrate.publish_file_atomic(spath.as_str(), blob.as_slice(), false)! {
         _ => return,
     }
+}
+
+fn collect_dirty_files(
+    sources: *SourceMap<>,
+    snap: *HotpatchSnapshot,
+    dirty_files: *Vec<usize>,
+    dirty_hashes: *Vec<Digest128>,
+) -> bool {
+    return false while snap.files.len() != sources.len();
+    for fi in 0usize..sources.len() {
+        let fid = FileId.from_raw(fi.as(u32)).unwrap();
+        let cur_path = sources.name(fid).unwrap_or("");
+        let cur_text = sources.text(fid).unwrap_or("");
+        return false while cur_path != snap.files[fi].path.as_str();
+        let h = Digest128.hash_str(cur_text);
+        if h != snap.files[fi].text_hash.* {
+            dirty_files.push(fi);
+            dirty_hashes.push(h);
+        }
+    }
+    true
+}
+
+fn dirty_files_are_patchable_modules(snap: *HotpatchSnapshot, dirty_files: Slice<usize>) -> bool {
+    for di in 0usize..dirty_files.len() {
+        let fi = dirty_files[di].*;
+        let sf = snap.files[fi];
+        return false while not sf.is_primary_pkg.* or sf.is_entry_file.*;
+        let leaf = Path.new(sf.path.as_str()).file_name().unwrap_or("");
+        return false while not leaf.ends_with(".fl") or leaf == "package.fl" or leaf == "umbrella.fl";
+    }
+    true
+}
+
+{-
+    Construct an in-memory minimal `Project` containing ONLY the dirty module file plus
+    tiny synthetic `mod <child>;` stubs along its ancestor path so `ModuleTree` assigns
+    the EXACT `<pkg_name>.<submod>` path as the cold full-project build (keeping
+    `owner.header_hash` and unchanged callers' `owner.body_hash` bit-for-bit identical!).
+-}
+fn build_dirty_module_project(
+    entry_path: str,
+    pkg_name: str,
+    pkg_id: PackageId,
+    file_path: str,
+    file_text: str,
+    opts: SessionOptions,
+    mini_sources: *SourceMap<>,
+    strings: *StringPool<>,
+) -> ?MiniModuleBuild {
+    return null while entry_path.is_empty() or pkg_name.is_empty();
+    let root = Path.new(entry_path).parent().unwrap_or(Path.new("")).as_str();
+    var base = join_paths(root, "").into_string();
+    if not base.is_empty() and not base.as_str().ends_with("/") {
+        base.push_str("/");
+    }
+    return null while base.is_empty() or not file_path.starts_with(base.as_str());
+    let rel = file_path.slice(base.len().as(u64), file_path.len().as(u64))?;
+    return null while not rel.ends_with(".fl") or rel.contains("\0");
+
+    let rel_len = rel.byte_length();
+    var part_spans = Vec<Tuple<u64, u64>>.new();
+    var seg_start = 0u64;
+    for i in 0u64..rel_len + 1u64 {
+        if i == rel_len or rel.byte(i).unwrap_or(0u8) == 47u8 {
+            let seg = rel.slice(seg_start, i)?;
+            return null while seg.is_empty() or seg == "." or seg == "..";
+            part_spans.push((seg_start, i));
+            seg_start = i + 1u64;
+        }
+    }
+    return null while part_spans.is_empty();
+    let (last_s, last_e) = part_spans.get(part_spans.len() - 1usize).unwrap();
+    let last = rel.slice(last_s, last_e)?;
+    return null while last.len() <= 3usize;
+    let stem = last.slice(0u64, (last.len() - 3usize).as(u64))?;
+    return null while stem.is_empty();
+    return null while part_spans.len() == 1usize and stem == "mod";
+
+    let pkg_name_sym = strings.intern(pkg_name)! {
+        _ => return null,
+    }
+    let (first_s, first_e) = part_spans.get(0usize).unwrap();
+    let root_child = if part_spans.len() == 1usize { stem } else { rel.slice(first_s, first_e)? }
+    let root_text = std.fmt.format("mod {};\n", root_child);
+    let root_fid = mini_sources.add(entry_path, root_text.as_str());
+    var pkg_src =
+        PackageSources.new(pkg_id, pkg_name_sym, root_fid, .is_sysroot = false, .auto_prelude = false);
+
+    if part_spans.len() > 1usize {
+        var dir_rel = String<>.new();
+        let last_dir_idx = part_spans.len() - 2usize;
+        for d in 0usize..part_spans.len() - 1usize {
+            if d > 0usize {
+                dir_rel.push_str("/");
+            }
+            let (ds, de) = part_spans.get(d).unwrap();
+            dir_rel.push_str(rel.slice(ds, de)?);
+            let is_last_dir = d == last_dir_idx;
+            break while is_last_dir and stem == "mod";
+            let (ns, ne) = part_spans.get(d + 1usize).unwrap();
+            let child_name = if is_last_dir { stem } else { rel.slice(ns, ne)? }
+            let stub_rel = std.fmt.format("{}/mod.fl", dir_rel.as_str());
+            let stub_path = std.fmt.format("{}{}", base.as_str(), stub_rel.as_str());
+            let stub_text = std.fmt.format("mod {};\n", child_name);
+            let stub_fid = mini_sources.add(stub_path.as_str(), stub_text.as_str());
+            pkg_src.add_file(stub_rel.as_str(), stub_fid)! {
+                _ => return null,
+            }
+        }
+    }
+
+    let target_fid = mini_sources.add(file_path, file_text);
+    pkg_src.add_file(rel, target_fid)! {
+        _ => return null,
+    }
+
+    var pkgs = Vec<PackageSources>.new();
+    pkgs.push(pkg_src);
+    var roots = Vec<PackageId>.new();
+    roots.push(pkg_id);
+    let mini_proj = Project {
+        build_mode: opts.build_mode,
+        primary: pkg_id,
+        roots: roots,
+        sysroot_count: 0usize,
+        packages: pkgs,
+        key: Digest256.ZERO,
+        configuration: Digest256.ZERO,
+        eval_name: String<>.new(),
+        original_files: mini_sources.len(),
+    }
+    MiniModuleBuild { proj: mini_proj, target_fid: target_fid }
+}
+
+fn compile_dirty_file_patches(
+    snap: *HotpatchSnapshot,
+    state: *HotpatchState,
+    pkg_id: PackageId,
+    fi: usize,
+    file_path: str,
+    file_text: str,
+    opts: SessionOptions,
+    req: SemanticRequest,
+    pending: *Vec<PendingLeafPatch>,
+) -> bool {
+    var mini_opts = opts;
+    mini_opts.no_sysroot = true;
+    mini_opts.no_cache = true;
+    mini_opts.jobs = 1u16;
+
+    var mini_sources = SourceMap<>.new();
+    var mini_diags = Vec<CompilerDiag<>>.new();
+    var mini_fc = Fcu<>.new(opts.target);
+    let built? = build_dirty_module_project(
+        snap.primary_entry_path.as_str(),
+        snap.primary_pkg_name.as_str(),
+        pkg_id,
+        file_path,
+        file_text,
+        mini_opts,
+        mini_sources.ref,
+        mini_fc.ref.strings,
+    ) else {
+        return false;
+    }
+    let mini_proj = built.proj;
+    let target_fid = built.target_fid;
+
+    var mini_bindings = codegen.Bindings {}
+    var mini_expansions = Vec<luna_resolve.ExpansionRecord>.new();
+    let _sel = semantic
+        .compile(
+            mini_fc.ref,
+            mini_proj.ref,
+            mini_sources.ref,
+            mini_diags.ref,
+            1u16,
+            req.fuel,
+            "",
+            false,
+            mini_bindings.ref,
+            mini_expansions.ref,
+            .keep_sources = true,
+        )! {
+        _ => return false,
+    }
+    return false while frontend.has_errors(mini_diags.ref);
+    let fc_diags = mini_fc.ref.take_diagnostics().sorted(mini_sources.ref);
+    return false while not fc_diags.is_empty();
+
+    var mini_decls = Vec<DeclId>.new();
+    for k in 0usize..mini_fc.decls.len() {
+        let decl = DeclId.new(mini_fc.decls.first_local() + k.as(u32)).unwrap();
+        let src? = mini_fc.decls.source(decl) else { continue; }
+        continue while src.file != target_fid;
+        mini_decls.push(decl);
+    }
+
+    let sf = snap.files[fi];
+    let o_start = sf.owner_start.*.as(usize);
+    let o_count = sf.owner_count.*.as(usize);
+    return false while mini_decls.len() != o_count or o_start + o_count > snap.owners.len();
+
+    for ord in 0usize..o_count {
+        let snap_oi = o_start + ord;
+        let so = snap.owners.get(snap_oi).unwrap();
+        let mdecl = mini_decls.get(ord).unwrap();
+        let msrc? = mini_fc.decls.source(mdecl) else { return false; }
+        let mowner = msrc.owner;
+        let mname = mini_fc.strings.get(mowner.name).unwrap_or("");
+        let mmeta = compute_owner_meta_digest(mowner, mname);
+
+        -- Any structural/signature/modifier/visibility/attribute/order drift -> full compile!
+        return false while mmeta != so.meta_digest;
+        continue while mowner.body_hash == so.body_hash;
+
+        -- Body changed: MUST be a plain, non-entry, self-contained patchable leaf `fn_def`!
+        let is_plain = bit_and(so.flags, OWNER_FLAG_IS_PLAIN_FN) != 0u8;
+        let is_leaf = bit_and(so.flags, OWNER_FLAG_PATCHABLE_LEAF) != 0u8;
+        let is_entry = bit_and(so.flags, OWNER_FLAG_IS_ENTRY) != 0u8;
+        return false while not is_plain
+            or not is_leaf
+            or is_entry
+            or not is_plain_patchable_owner(mowner)
+            or so.cgu_idx == u32.MAX;
+
+        let si = so.cgu_idx.as(usize);
+        return false while si >= state.entries.len();
+        let entry = state.entries.get(si).unwrap();
+        return false while entry.interface_hash != so.interface_hash
+            or entry.file_off == 0u64
+            or entry.alloc_cap == 0u64;
+
+        let compiled_opt = native_pipeline_lower
+            .compile_single_leaf_for_hotpatch<
+                mini_fc.ref>(mini_proj.primary, mdecl, mini_opts, mini_bindings.ref)! {
+            _ => return false,
+        }
+        let compiled? = compiled_opt else { return false; }
+
+        -- Prove exact ABI, AugmentPlan, code-slot capacity, and CertifiedBound headroom!
+        return false while compiled.pos_indep_abi_hash != so.pos_indep_abi_hash
+            or compiled.augment_hash != so.augment_hash
+            or compiled.code_bytes.len().as(u64) > entry.alloc_cap;
+        if entry.certified_max_frame is bound? do {
+            return false while compiled.frame_bytes > bound;
+        }
+
+        if compiled.digest == entry.digest {
+            var upd_same = snap.owners.get(snap_oi).unwrap();
+            upd_same.body_hash = mowner.body_hash;
+            snap.owners.set(snap_oi, upd_same);
+            continue;
+        }
+
+        pending
+            .push(
+                PendingLeafPatch {
+                    cgu_idx: si,
+                    snap_owner_idx: snap_oi,
+                    interface_hash: so.interface_hash,
+                    new_digest: compiled.digest,
+                    new_body_hash: mowner.body_hash,
+                    new_code: compiled.code_bytes,
+                    new_frame_bytes: compiled.frame_bytes,
+                },
+            );
+    }
+    true
+}
+
+fn apply_pending_hotpatches(
+    output_path: str,
+    state: *HotpatchState,
+    snap: *HotpatchSnapshot,
+    pending: *Vec<PendingLeafPatch>,
+) -> bool {
+    let dirty_count = pending.len();
+    let total_cgus = state.entries.len();
+    return false while total_cgus >= 10usize
+        and dirty_count * 100usize > total_cgus * HOTPATCH_MAX_DIRTY_PCT;
+
+    var empty_relocs = Vec<CompactReloc>.new();
+    var empty_slots = Vec<u32>.new();
+    for pi in 0usize..dirty_count {
+        let p = pending[pi];
+        let out = patch_elf_file_in_place(
+            output_path,
+            state,
+            DirtyCguPatch {
+                cgu_idx: p.cgu_idx.*,
+                new_interface_hash: p.interface_hash.*,
+                new_digest: p.new_digest.*,
+                new_code: p.new_code.as_slice(),
+                new_frame_bytes: p.new_frame_bytes.*,
+                outbound_relocs: empty_relocs.as_slice(),
+                outbound_target_plt_slots: empty_slots.as_slice(),
+            },
+            dirty_count,
+        )! {
+            _ => return false,
+        }
+        let ok = out match {
+            .patched_in_place { cgu_idx: _, bytes_written: _ } => true,
+            _ => false,
+        }
+        return false while not ok;
+
+        let soi = p.snap_owner_idx.*;
+        var upd_o = snap.owners.get(soi).unwrap();
+        upd_o.body_hash = p.new_body_hash.*;
+        upd_o.cgu_digest = p.new_digest.*;
+        snap.owners.set(soi, upd_o);
+    }
+    true
 }
 
 {-
@@ -626,44 +990,21 @@ fn try_fast_incremental_hotpatch(
 
     let cur_cfg = compute_config_digest(proj, opts, req, output_path.as_str());
     return false while snap.config_digest != cur_cfg;
-    return false while snap.files.len() != sources.len();
 
     let hp_bytes = std.fs.read_str(hp_path.as_str())! {
         _ => return false,
     }
     return false while Digest256.blake3_bytes(hp_bytes.as_slice()) != snap.flpatch_digest;
 
-    -- Exact file-level diff across the whole workspace (takes ~0.1ms for 100 files).
     var dirty_files = Vec<usize>.new();
     var dirty_hashes = Vec<Digest128>.new();
-    for fi in 0usize..sources.len() {
-        let fid = FileId.from_raw(fi.as(u32)).unwrap();
-        let cur_path = sources.name(fid).unwrap_or("");
-        let cur_text = sources.text(fid).unwrap_or("");
-        return false while cur_path != snap.files[fi].path.as_str();
-        let h = Digest128.hash_str(cur_text);
-        if h != snap.files[fi].text_hash.* {
-            dirty_files.push(fi);
-            dirty_hashes.push(h);
-        }
-    }
-
-    -- 0 dirty files: existing ELF64 binary is bit-for-bit up-to-date!
+    return false while not collect_dirty_files(sources, snap.ref, dirty_files.ref, dirty_hashes.ref);
     return true while dirty_files.is_empty();
 
-    -- Dirty-file standalone incremental compile requires `--no-sysroot` single-package layout
-    -- and at most `MAX_INCREMENTAL_DIRTY_FILES` non-entry primary-package files.
     return false while proj.sysroot_count.* != 0usize
         or proj.packages.len() != 1usize
-        or dirty_files.len() > MAX_INCREMENTAL_DIRTY_FILES;
-
-    for di in 0usize..dirty_files.len() {
-        let fi = dirty_files.get(di).unwrap();
-        let sf = snap.files[fi];
-        return false while not sf.is_primary_pkg.* or sf.is_entry_file.*;
-        let leaf = Path.new(sf.path.as_str()).file_name().unwrap_or("");
-        return false while not leaf.ends_with(".fl") or leaf == "package.fl" or leaf == "umbrella.fl";
-    }
+        or dirty_files.len() > MAX_INCREMENTAL_DIRTY_FILES
+        or not dirty_files_are_patchable_modules(snap.ref, dirty_files.as_slice());
 
     var state = deserialize_hotpatch_state(hp_bytes.as_slice())! {
         _ => return false,
@@ -671,190 +1012,34 @@ fn try_fast_incremental_hotpatch(
 
     -- Pass 1: Compile & strictly validate EVERY dirty file BEFORE touching `output_path`!
     var pending = Vec<PendingLeafPatch>.new();
+    let pkg_id = proj.primary.*;
     for di in 0usize..dirty_files.len() {
         let fi = dirty_files.get(di).unwrap();
         let fid = FileId.from_raw(fi.as(u32)).unwrap();
         let file_path = sources.name(fid).unwrap_or("");
         let file_text = sources.text(fid).unwrap_or("");
-
-        var mini_vfs = Vfs<>.new();
-        mini_vfs.set_text(file_path, file_text)! {
-            _ => return false,
-        }
-        var mini_opts = opts;
-        mini_opts.no_sysroot = true;
-        mini_opts.no_cache = true;
-        mini_opts.jobs = 1u16;
-        let mini_req = SemanticRequest { path: file_path, fuel: req.fuel }
-
-        var mini_sources = SourceMap<>.new();
-        var mini_diags = Vec<CompilerDiag<>>.new();
-        var mini_fc = Fcu<>.new(opts.target);
-        let mini_proj = project
-            .read_project(
-                mini_req,
-                mini_opts,
-                mini_sources.ref,
-                mini_fc.ref.strings,
-                .vfs = mini_vfs.ref,
-                .diagnostics = mini_diags.ref,
-            )! {
-            _ => return false,
-        }
-        var mini_bindings = codegen.Bindings {}
-        var mini_expansions = Vec<luna_resolve.ExpansionRecord>.new();
-        let _sel = semantic
-            .compile(
-                mini_fc.ref,
-                mini_proj.ref,
-                mini_sources.ref,
-                mini_diags.ref,
-                1u16,
-                req.fuel,
-                "",
-                false,
-                mini_bindings.ref,
-                mini_expansions.ref,
-                .keep_sources = true,
-            )! {
-            _ => return false,
-        }
-        return false while frontend.has_errors(mini_diags.ref);
-        let fc_diags = mini_fc.ref.take_diagnostics().sorted(mini_sources.ref);
-        return false while not fc_diags.is_empty();
-
-        -- Collect all owners in standalone `FileId(0)` and verify 1-to-1 structural identity!
-        let f0 = FileId.from_raw(0u32).unwrap();
-        var mini_decls = Vec<DeclId>.new();
-        for k in 0usize..mini_fc.decls.len() {
-            let decl = DeclId.new(mini_fc.decls.first_local() + k.as(u32)).unwrap();
-            let src? = mini_fc.decls.source(decl) else { continue; }
-            continue while src.file != f0;
-            mini_decls.push(decl);
-        }
-
-        let sf = snap.files[fi];
-        let o_start = sf.owner_start.*.as(usize);
-        let o_count = sf.owner_count.*.as(usize);
-        return false while mini_decls.len() != o_count or o_start + o_count > snap.owners.len();
-
-        for ord in 0usize..o_count {
-            let snap_oi = o_start + ord;
-            let so = snap.owners.get(snap_oi).unwrap();
-            let mdecl = mini_decls.get(ord).unwrap();
-            let msrc? = mini_fc.decls.source(mdecl) else { return false; }
-            let mowner = msrc.owner;
-            let mname = mini_fc.strings.get(mowner.name).unwrap_or("");
-            let mmeta = compute_owner_meta_digest(mowner, mname);
-
-            -- Any structural/signature/modifier/visibility/attribute/order drift -> full compile!
-            return false while mmeta != so.meta_digest;
-            continue while mowner.body_hash == so.body_hash;
-
-            -- Body changed: MUST be a plain, non-entry, self-contained patchable leaf `fn_def`!
-            let is_plain = bit_and(so.flags, OWNER_FLAG_IS_PLAIN_FN) != 0u8;
-            let is_leaf = bit_and(so.flags, OWNER_FLAG_PATCHABLE_LEAF) != 0u8;
-            let is_entry = bit_and(so.flags, OWNER_FLAG_IS_ENTRY) != 0u8;
-            return false while not is_plain
-                or not is_leaf
-                or is_entry
-                or not is_plain_patchable_owner(mowner)
-                or so.cgu_idx == u32.MAX;
-
-            let si = so.cgu_idx.as(usize);
-            return false while si >= state.entries.len();
-            let entry = state.entries.get(si).unwrap();
-            return false while entry.interface_hash != so.interface_hash
-                or entry.file_off == 0u64
-                or entry.alloc_cap == 0u64;
-
-            let compiled_opt = native_pipeline
-                .compile_single_leaf_for_hotpatch<
-                    mini_fc.ref>(mini_proj.primary, mdecl, mini_opts, mini_bindings.ref)! {
-                _ => return false,
-            }
-            let compiled? = compiled_opt else { return false; }
-
-            -- Prove exact ABI, AugmentPlan, code-slot capacity, and CertifiedBound headroom!
-            return false while compiled.pos_indep_abi_hash != so.pos_indep_abi_hash
-                or compiled.augment_hash != so.augment_hash
-                or compiled.code_bytes.len().as(u64) > entry.alloc_cap;
-            if entry.certified_max_frame is bound? do {
-                return false while compiled.frame_bytes > bound;
-            }
-
-            if compiled.digest == entry.digest {
-                var upd_same = snap.owners.get(snap_oi).unwrap();
-                upd_same.body_hash = mowner.body_hash;
-                snap.owners.set(snap_oi, upd_same);
-                continue;
-            }
-
-            pending
-                .push(
-                    PendingLeafPatch {
-                        cgu_idx: si,
-                        snap_owner_idx: snap_oi,
-                        interface_hash: so.interface_hash,
-                        new_digest: compiled.digest,
-                        new_body_hash: mowner.body_hash,
-                        new_code: compiled.code_bytes,
-                        new_frame_bytes: compiled.frame_bytes,
-                    },
-                );
-        }
+        return false while not compile_dirty_file_patches(
+            snap.ref,
+            state.ref,
+            pkg_id,
+            fi,
+            file_path,
+            file_text,
+            opts,
+            req,
+            pending.ref,
+        );
     }
 
     -- Pass 2: Apply true sub-ms in-place `pwrite` via `patch_elf_file_in_place`!
-    let dirty_count = pending.len();
-    let total_cgus = state.entries.len();
-    if total_cgus >= 10usize and dirty_count * 100usize > total_cgus * HOTPATCH_MAX_DIRTY_PCT {
-        return false;
-    }
+    return false while not apply_pending_hotpatches(output_path.as_str(), state.ref, snap.ref, pending.ref);
 
-    var empty_relocs = Vec<CompactReloc>.new();
-    var empty_slots = Vec<u32>.new();
-    for pi in 0usize..dirty_count {
-        let p = pending[pi];
-        let out = patch_elf_file_in_place(
-            output_path.as_str(),
-            state.ref,
-            DirtyCguPatch {
-                cgu_idx: p.cgu_idx.*,
-                new_interface_hash: p.interface_hash.*,
-                new_digest: p.new_digest.*,
-                new_code: p.new_code.as_slice(),
-                new_frame_bytes: p.new_frame_bytes.*,
-                outbound_relocs: empty_relocs.as_slice(),
-                outbound_target_plt_slots: empty_slots.as_slice(),
-            },
-            dirty_count,
-        )! {
-            _ => return false,
-        }
-        var ok = false;
-        out match {
-            .patched_in_place { cgu_idx: _, bytes_written: _ } => {
-                ok = true;
-            },
-            _ => {},
-        }
-        return false while not ok;
-
-        let soi = p.snap_owner_idx.*;
-        var upd_o = snap.owners.get(soi).unwrap();
-        upd_o.body_hash = p.new_body_hash.*;
-        upd_o.cgu_digest = p.new_digest.*;
-        snap.owners.set(soi, upd_o);
-    }
-
-    -- Persist updated `.flpatch` (when code actually changed) and refreshed snapshot!
-    if dirty_count > 0usize {
+    if not pending.is_empty() {
         let next_hp = serialize_hotpatch_state(state.ref)! {
             _ => return false,
         }
         snap.flpatch_digest = Digest256.blake3_bytes(next_hp.as_slice());
-        native_pipeline.publish_file_atomic(hp_path.as_str(), next_hp.as_slice(), false)! {
+        native_pipeline_hydrate.publish_file_atomic(hp_path.as_str(), next_hp.as_slice(), false)! {
             _ => return false,
         }
     }
@@ -863,7 +1048,7 @@ fn try_fast_incremental_hotpatch(
         snap.files[fi].text_hash.* = dirty_hashes.get(di).unwrap();
     }
     let next_snap = serialize_snapshot(snap.ref);
-    let _ = native_pipeline.publish_file_atomic(spath.as_str(), next_snap.as_slice(), false)! {
+    let _ = native_pipeline_hydrate.publish_file_atomic(spath.as_str(), next_snap.as_slice(), false)! {
         _ => return true,
     }
     true

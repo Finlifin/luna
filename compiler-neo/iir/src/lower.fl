@@ -76,15 +76,15 @@ struct Lower {
     captures: Vec<ExtraSlice>,
     depth: usize = 0usize,
 
-    impl use @lower_drop.drops;
-    impl use @lower_types.types;
-    impl use @lower_env.carriers;
-    impl use @projection.projections;
-    impl use @lower_rows.rows;
-    impl use @lower_pack.packing;
-    impl use @lower_data.values;
-    impl use @lower_call.calls;
-    impl use @lower_control.control;
+    impl use lower_drop.drops;
+    impl use lower_types.types;
+    impl use lower_env.carriers;
+    impl use projection.projections;
+    impl use lower_rows.rows;
+    impl use lower_pack.packing;
+    impl use lower_data.values;
+    impl use lower_call.calls;
+    impl use lower_control.control;
 }
 
 impl Lower {

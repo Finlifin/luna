@@ -3,7 +3,8 @@ use std.prelude.*;
 use unit.{BehaviorAttributes, IirInstId, PointerParamAttrs}
 
 test iir_compact_layouts {
-    std.panic.assert_eq(Type.size_of(?IirInstId), 4usize);
+    std.panic.assert_eq(Type.size_of(IirInstId), 4usize);
+    std.panic.assert(IirInstId.invalid.is_invalid());
     std.panic.assert_eq(Type.size_of(?RuntimeEnvShapeId), 4usize);
     std.panic.assert_eq(Type.size_of(PointerParamAttrs), 1usize);
     std.panic.assert_eq(Type.size_of(BehaviorAttributes), 1usize);
@@ -340,13 +341,16 @@ test checked_rawiirop_wire_codes {
 test dense_index_bounds {
     std.panic.assert(RuntimeEnvShapeId.from_index(0x7FFF_FFFFusize).is_some());
     std.panic.assert(RuntimeEnvShapeId.from_index(0x8000_0000usize).is_none());
-    std.panic.assert(IirInstId.from_index(0x7FFF_FFFFusize).is_some());
-    std.panic.assert(IirInstId.from_index(0x8000_0000usize).is_none());
+    std.panic.assert(IirInstId.from_index(0xFFFF_FFFEusize).is_some());
+    std.panic.assert(IirInstId.from_index(0xFFFF_FFFFusize).is_none());
+    std.panic.assert(IirInstId.new(0xFFFF_FFFFu32).is_none());
+    std.panic.assert_eq(IirInstId.invalid.raw_u32(), 0xFFFF_FFFFu32);
+    std.panic.assert(IirInstId.at(7u32).is_valid());
 }
 
 test compact_index_layouts {
     std.panic.assert_eq(Type.size_of(RuntimeEnvShapeId), 4usize);
     std.panic.assert_eq(Type.size_of(?RuntimeEnvShapeId), Type.size_of(RuntimeEnvShapeId));
     std.panic.assert_eq(Type.size_of(IirInstId), 4usize);
-    std.panic.assert_eq(Type.size_of(?IirInstId), Type.size_of(IirInstId));
+    std.panic.assert_eq(IirInstId.INVALID, IirInstId.invalid);
 }

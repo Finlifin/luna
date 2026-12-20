@@ -1,0 +1,483 @@
+{-
+    `luna_driver.native_lower_intrinsics` — Categorized `IntrinsicOperation` and
+    `X86.syscall0..6` lowering (`impl:intrinsics`): scalar/bitop ops (using canonical
+    `FlowIntBinOp`), SSE2/SSSE3/AVX2/portable SIMD memory and ALU ops, 16B `{ptr, len}`
+    string intrinsics, and raw/volatile memory + runtime abort intrinsics.
+-}
+use luna_base.ItemRelSpan;
+use luna_body_ir.IntrinsicOperation;
+use luna_flow_ir.{FlowIntBinOp, FlowNodeFlags, FlowRegionId, FlowValId, StateChainId}
+use luna_iir.{Call, IirInstId}
+use luna_pool.{TermId, TypeId}
+use native_lower.{
+    FlowLowerer,
+    find_or_push_import,
+    intern_driver_sym,
+    is_void_or_unit_term,
+    lookup_unit_symbol,
+    simd_geometry_for_term,
+    syscall_stub_name_for_arity,
+    syscall_stub_name_for_decl_name,
+}
+use requests.DriverErr;
+use std.prelude.*;
+
+pure fn intrinsic_wrapping_binop(op: IntrinsicOperation) -> ?FlowIntBinOp {
+    op match {
+        .wrapping_add => FlowIntBinOp.int_add,
+        .wrapping_sub => FlowIntBinOp.int_sub,
+        .wrapping_mul => FlowIntBinOp.int_mul,
+        .bit_and => FlowIntBinOp.bit_and,
+        .bit_or => FlowIntBinOp.bit_or,
+        .bit_xor => FlowIntBinOp.bit_xor,
+        .bit_left or .wrapping_shl => FlowIntBinOp.bit_shl,
+        .bit_right or .wrapping_shr => FlowIntBinOp.bit_shr,
+        .bit_signed_right => FlowIntBinOp.bit_sar,
+        .x86_bmi2_pext64 => FlowIntBinOp.bit_pext,
+        .x86_bmi2_pdep64 => FlowIntBinOp.bit_pdep,
+        _ => null,
+    }
+}
+
+pure fn intrinsic_unary_bitop(op: IntrinsicOperation) -> ?FlowIntBinOp {
+    op match {
+        .count_ones => FlowIntBinOp.bit_popcnt,
+        .trailing_zeros or .x86_bmi1_tzcnt64 => FlowIntBinOp.bit_tzcnt,
+        .leading_zeros => FlowIntBinOp.bit_lzcnt,
+        .x86_bmi1_blsr64 => FlowIntBinOp.bit_blsr,
+        .x86_bmi1_blsi64 => FlowIntBinOp.bit_blsi,
+        .x86_pclmul_clmul_prefix_xor => FlowIntBinOp.simd_prefix_xor,
+        _ => null,
+    }
+}
+
+pure fn intrinsic_rt_mem_symbol(op: IntrinsicOperation) -> ?str {
+    op match {
+        .copy_memory => "flurry_memcpy",
+        .move_memory => "flurry_memmove",
+        .fill_memory => "flurry_memset",
+        .mem_compare_bytes => "flurry_memcmp",
+        _ => null,
+    }
+}
+
+impl:intrinsics FlowLowerer {
+    fn try_lower_intrinsic_scalar(
+        *self,
+        rid: FlowRegionId,
+        op: IntrinsicOperation,
+        args: Slice<FlowValId>,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> ?FlowValId {
+        if intrinsic_wrapping_binop(op) is bop? do {
+            return null while args.len() < 2usize;
+            return self.emit_int_binop(rid, bop, .wrapping, ty, args[0usize].*, args[1usize].*, span, inst);
+        }
+        if intrinsic_unary_bitop(op) is uop? do {
+            return null while args.is_empty();
+            return self.emit_int_unary_bitop(rid, uop, ty, args[0usize].*, span, inst);
+        }
+        if op == .swap_bytes and not args.is_empty() {
+            let vin = [args[0usize].*];
+            let aux = [5u32];
+            return self.emit_pure_packet(rid, .int_unary, ty, vin.as_slice(), aux.as_slice(), span, inst);
+        }
+        null
+    }
+
+    fn try_lower_intrinsic_simd_mem(
+        *self,
+        rid: FlowRegionId,
+        op: IntrinsicOperation,
+        call: Call,
+        args: Slice<FlowValId>,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> ?FlowValId {
+        op match {
+            .x86_sse2_loadu_128 if args.len() >= 1usize => {
+                let vin = [args[0usize].*];
+                self.emit_simd_mem(rid, 0u32, 16u32, 0i32, ty, vin.as_slice(), span, inst)
+            },
+            .x86_sse2_loada_128 if args.len() >= 1usize => {
+                let vin = [args[0usize].*];
+                self.emit_simd_mem(rid, 1u32, 16u32, 0i32, ty, vin.as_slice(), span, inst)
+            },
+            .x86_sse2_storeu_128 if args.len() >= 2usize => {
+                let vin = [args[0usize].*, args[1usize].*];
+                self.emit_simd_mem(rid, 2u32, 16u32, 0i32, ty, vin.as_slice(), span, inst)
+            },
+            .x86_sse2_storea_128 if args.len() >= 2usize => {
+                let vin = [args[0usize].*, args[1usize].*];
+                self.emit_simd_mem(rid, 3u32, 16u32, 0i32, ty, vin.as_slice(), span, inst)
+            },
+            .x86_avx2_loadu_256 or .simd_load_unaligned if args.len() >= 1usize => {
+                let (_, lanes) = simd_geometry_for_term(self.layouts.*, ty.term());
+                let w = if op == .x86_avx2_loadu_256 { 32u32 } else { lanes }
+                let vin = [args[0usize].*];
+                self.emit_simd_mem(rid, 0u32, w, 0i32, ty, vin.as_slice(), span, inst)
+            },
+            .x86_avx2_loada_256 or .simd_load_aligned if args.len() >= 1usize => {
+                let (_, lanes) = simd_geometry_for_term(self.layouts.*, ty.term());
+                let w = if op == .x86_avx2_loada_256 { 32u32 } else { lanes }
+                let vin = [args[0usize].*];
+                self.emit_simd_mem(rid, 1u32, w, 0i32, ty, vin.as_slice(), span, inst)
+            },
+            .x86_avx2_storeu_256 or .simd_store_unaligned or .x86_avx2_storea_256 or .simd_store_aligned
+                if args.len() >= 2usize => {
+                let vty_term =
+                    self
+                        .unit
+                        .*
+                        .input(call.arguments, 1usize)
+                        .and_then(|cid| self.unit.*.ty_of(cid))
+                        .map(|t| t.term())
+                        .unwrap_or(TermId.ty_u64);
+                let (_, lanes) = simd_geometry_for_term(self.layouts.*, vty_term);
+                let is_avx = op == .x86_avx2_storeu_256 or op == .x86_avx2_storea_256;
+                let w = if is_avx { 32u32 } else { lanes }
+                let mode = if op == .x86_avx2_storea_256 or op == .simd_store_aligned { 3u32 } else { 2u32 }
+                let vin = [args[0usize].*, args[1usize].*];
+                self.emit_simd_mem(rid, mode, w, 0i32, ty, vin.as_slice(), span, inst)
+            },
+            _ => null,
+        }
+    }
+
+    fn try_lower_intrinsic_simd_alu(
+        *self,
+        rid: FlowRegionId,
+        op: IntrinsicOperation,
+        call: Call,
+        args: Slice<FlowValId>,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> ?FlowValId {
+        let (def_lb, def_ln) = simd_geometry_for_term(self.layouts.*, ty.term());
+        op match {
+            .x86_sse2_splat_epi8
+            or .x86_sse2_splat_epi32
+            or .x86_sse2_splat_epi64
+            or .x86_avx2_splat_epi8
+            or .x86_avx2_splat_epi32
+            or .x86_avx2_splat_epi64
+            or .simd_splat
+                if args.len() >= 1usize => {
+                let (lb, ln) = op match {
+                    .x86_sse2_splat_epi8 => (8u32, 16u32),
+                    .x86_sse2_splat_epi32 => (32u32, 4u32),
+                    .x86_sse2_splat_epi64 => (64u32, 2u32),
+                    .x86_avx2_splat_epi8 => (8u32, 32u32),
+                    .x86_avx2_splat_epi32 => (32u32, 8u32),
+                    .x86_avx2_splat_epi64 => (64u32, 4u32),
+                    _ => (def_lb, def_ln),
+                }
+                let vin = [args[0usize].*];
+                self.emit_simd_op(rid, 0u32, lb, ln, 0u32, ty, vin.as_slice(), span, inst)
+            },
+            .x86_sse2_pcmpeqb or .x86_avx2_vpcmpeqb or .simd_eq if args.len() >= 2usize => {
+                let (lb, ln) = op match {
+                    .x86_sse2_pcmpeqb => (8u32, 16u32),
+                    .x86_avx2_vpcmpeqb => (8u32, 32u32),
+                    _ => (def_lb, def_ln),
+                }
+                let vin = [args[0usize].*, args[1usize].*];
+                self.emit_simd_op(rid, 1u32, lb, ln, 0u32, ty, vin.as_slice(), span, inst)
+            },
+            .x86_sse2_pcmpgtb or .x86_avx2_vpcmpgtb or .simd_gt if args.len() >= 2usize => {
+                let (lb, ln) = op match {
+                    .x86_sse2_pcmpgtb => (8u32, 16u32),
+                    .x86_avx2_vpcmpgtb => (8u32, 32u32),
+                    _ => (def_lb, def_ln),
+                }
+                let vin = [args[0usize].*, args[1usize].*];
+                self.emit_simd_op(rid, 2u32, lb, ln, 0u32, ty, vin.as_slice(), span, inst)
+            },
+            .x86_sse2_pcmpltu8 or .x86_avx2_vpcmpltu8 or .simd_lt if args.len() >= 2usize => {
+                let (lb, ln) = op match {
+                    .x86_sse2_pcmpltu8 => (8u32, 16u32),
+                    .x86_avx2_vpcmpltu8 => (8u32, 32u32),
+                    _ => (def_lb, def_ln),
+                }
+                let vin = [args[0usize].*, args[1usize].*];
+                self.emit_simd_op(rid, 3u32, lb, ln, 0u32, ty, vin.as_slice(), span, inst)
+            },
+            .x86_sse2_pand or .x86_avx2_vpand or .simd_and if args.len() >= 2usize => {
+                let ln = if op == .x86_sse2_pand { 16u32 } else { 32u32 }
+                let vin = [args[0usize].*, args[1usize].*];
+                self.emit_simd_op(rid, 4u32, 8u32, ln, 0u32, ty, vin.as_slice(), span, inst)
+            },
+            .x86_sse2_por or .x86_avx2_vpor or .simd_or if args.len() >= 2usize => {
+                let ln = if op == .x86_sse2_por { 16u32 } else { 32u32 }
+                let vin = [args[0usize].*, args[1usize].*];
+                self.emit_simd_op(rid, 5u32, 8u32, ln, 0u32, ty, vin.as_slice(), span, inst)
+            },
+            .x86_sse2_pxor or .x86_avx2_vpxor or .simd_xor if args.len() >= 2usize => {
+                let ln = if op == .x86_sse2_pxor { 16u32 } else { 32u32 }
+                let vin = [args[0usize].*, args[1usize].*];
+                self.emit_simd_op(rid, 6u32, 8u32, ln, 0u32, ty, vin.as_slice(), span, inst)
+            },
+            .x86_sse2_pandn or .x86_avx2_vpandn or .simd_andnot if args.len() >= 2usize => {
+                let ln = if op == .x86_sse2_pandn { 16u32 } else { 32u32 }
+                let vin = [args[0usize].*, args[1usize].*];
+                self.emit_simd_op(rid, 7u32, 8u32, ln, 0u32, ty, vin.as_slice(), span, inst)
+            },
+            .x86_sse2_paddb or .x86_sse2_paddd or .x86_avx2_vpaddb or .x86_avx2_vpaddd or .simd_add
+                if args.len() >= 2usize => {
+                let (lb, ln) = op match {
+                    .x86_sse2_paddb => (8u32, 16u32),
+                    .x86_sse2_paddd => (32u32, 4u32),
+                    .x86_avx2_vpaddb => (8u32, 32u32),
+                    .x86_avx2_vpaddd => (32u32, 8u32),
+                    _ => (def_lb, def_ln),
+                }
+                let vin = [args[0usize].*, args[1usize].*];
+                self.emit_simd_op(rid, 8u32, lb, ln, 0u32, ty, vin.as_slice(), span, inst)
+            },
+            .x86_sse2_psubb or .x86_sse2_psubd or .x86_avx2_vpsubb or .x86_avx2_vpsubd or .simd_sub
+                if args.len() >= 2usize => {
+                let (lb, ln) = op match {
+                    .x86_sse2_psubb => (8u32, 16u32),
+                    .x86_sse2_psubd => (32u32, 4u32),
+                    .x86_avx2_vpsubb => (8u32, 32u32),
+                    .x86_avx2_vpsubd => (32u32, 8u32),
+                    _ => (def_lb, def_ln),
+                }
+                let vin = [args[0usize].*, args[1usize].*];
+                self.emit_simd_op(rid, 9u32, lb, ln, 0u32, ty, vin.as_slice(), span, inst)
+            },
+            .x86_sse2_pminub or .x86_avx2_vpminub or .simd_min if args.len() >= 2usize => {
+                let ln = if op == .x86_sse2_pminub { 16u32 } else { 32u32 }
+                let vin = [args[0usize].*, args[1usize].*];
+                self.emit_simd_op(rid, 10u32, 8u32, ln, 0u32, ty, vin.as_slice(), span, inst)
+            },
+            .x86_sse2_pmaxub or .x86_avx2_vpmaxub or .simd_max if args.len() >= 2usize => {
+                let ln = if op == .x86_sse2_pmaxub { 16u32 } else { 32u32 }
+                let vin = [args[0usize].*, args[1usize].*];
+                self.emit_simd_op(rid, 11u32, 8u32, ln, 0u32, ty, vin.as_slice(), span, inst)
+            },
+            .x86_ssse3_pshufb or .x86_avx2_vpshufb or .simd_swizzle_dyn if args.len() >= 2usize => {
+                let ln = if op == .x86_ssse3_pshufb { 16u32 } else { 32u32 }
+                let vin = [args[0usize].*, args[1usize].*];
+                self.emit_simd_op(rid, 12u32, 8u32, ln, 0u32, ty, vin.as_slice(), span, inst)
+            },
+            .x86_sse2_pmovmskb or .x86_avx2_vpmovmskb or .simd_msb_mask if args.len() >= 1usize => {
+                let ln = if op == .x86_sse2_pmovmskb { 16u32 } else { 32u32 }
+                let vin = [args[0usize].*];
+                self.emit_simd_op(rid, 13u32, 8u32, ln, 0u32, ty, vin.as_slice(), span, inst)
+            },
+            .x86_sse2_psrl_nibble or .x86_avx2_vpsrl_nibble if args.len() >= 1usize => {
+                let ln = if op == .x86_sse2_psrl_nibble { 16u32 } else { 32u32 }
+                let vin = [args[0usize].*];
+                self.emit_simd_op(rid, 14u32, 8u32, ln, 4u32, ty, vin.as_slice(), span, inst)
+            },
+            .simd_select if args.len() >= 3usize => {
+                let vin = [args[0usize].*, args[1usize].*, args[2usize].*];
+                self.emit_simd_op(rid, 15u32, def_lb, def_ln, 0u32, ty, vin.as_slice(), span, inst)
+            },
+            .simd_extract if args.len() >= 2usize => {
+                let lane_imm =
+                    self
+                        .unit
+                        .*
+                        .input(call.arguments, 1usize)
+                        .and_then(|cid| self.try_const_u32_of(cid))
+                        .unwrap_or(0u32);
+                let vin = [args[0usize].*, args[1usize].*];
+                self.emit_simd_op(rid, 16u32, 8u32, 32u32, lane_imm, ty, vin.as_slice(), span, inst)
+            },
+            _ => null,
+        }
+    }
+
+    fn try_lower_intrinsic_str_or_mem(
+        *self,
+        rid: FlowRegionId,
+        op: IntrinsicOperation,
+        call: Call,
+        args: Slice<FlowValId>,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr ?FlowValId {
+        if intrinsic_rt_mem_symbol(op) is rt_name? do {
+            let sym = intern_driver_sym(self.fc.*, rt_name)!;
+            return self.emit_apply_direct(rid, sym, ty, args, span, inst);
+        }
+        op match {
+            .str_byte_length
+                if args.len()
+                    >= 1usize => self.emit_mem_load(rid, args[0usize].*, 8i32, ty, false, span, inst),
+            .str_byte if args.len() >= 2usize => {
+                let data_ptr =
+                    self.emit_mem_load(rid, args[0usize].*, 0i32, self.ty_u64.*, false, span, inst);
+                let vin = [data_ptr, args[1usize].*];
+                let aux = [1u32, 0u32];
+                let elem_ptr =
+                    self
+                        .emit_pure_packet(
+                            rid,
+                            .ptr_elem,
+                            self.ty_u64.*,
+                            vin.as_slice(),
+                            aux.as_slice(),
+                            span,
+                            inst,
+                        );
+                self.emit_mem_load(rid, elem_ptr, 0i32, ty, false, span, inst)
+            },
+            .str_slice if args.len() >= 3usize => {
+                let data_ptr =
+                    self.emit_mem_load(rid, args[0usize].*, 0i32, self.ty_u64.*, false, span, inst);
+                let start_v = args[1usize].*;
+                let end_v = args[2usize].*;
+                let p_vin = [data_ptr, start_v];
+                let p_aux = [1u32, 0u32];
+                let sliced_ptr =
+                    self
+                        .emit_pure_packet(
+                            rid,
+                            .ptr_elem,
+                            self.ty_u64.*,
+                            p_vin.as_slice(),
+                            p_aux.as_slice(),
+                            span,
+                            inst,
+                        );
+                let sliced_len =
+                    self
+                        .emit_int_binop(
+                            rid,
+                            FlowIntBinOp.int_sub,
+                            .wrapping,
+                            self.ty_u64.*,
+                            end_v,
+                            start_v,
+                            span,
+                            inst,
+                        );
+                let slot = self.alloc_root_stack_slot(16u32, span);
+                self.emit_mem_store(rid, slot, sliced_ptr, self.ty_u64.*, 0i32, false, span, inst);
+                self.emit_mem_store(rid, slot, sliced_len, self.ty_u64.*, 8i32, false, span, inst);
+                slot
+            },
+            .abort => {
+                let sym = intern_driver_sym(self.fc.*, "flurry_runtime_abort")!;
+                self.emit_apply_direct(rid, sym, ty, Slice<FlowValId>.empty(), span, inst)
+            },
+            .mem_raw_read or .mem_ptr_read or .mem_read_unaligned
+                if args.len()
+                    >= 1usize => self.emit_mem_load(rid, args[0usize].*, 0i32, ty, false, span, inst),
+            .mem_volatile_read
+                if args.len()
+                    >= 1usize => self.emit_mem_load(rid, args[0usize].*, 0i32, ty, true, span, inst),
+            .mem_raw_write or .mem_ptr_write or .mem_write_unaligned or .mem_volatile_write
+                if args.len() >= 2usize => {
+                let vty =
+                    self
+                        .unit
+                        .*
+                        .input(call.arguments, 1usize)
+                        .and_then(|cid| self.unit.*.ty_of(cid))
+                        .unwrap_or(self.ty_u64.*);
+                let is_vol = op == .mem_volatile_write;
+                self.emit_mem_store(rid, args[0usize].*, args[1usize].*, vty, 0i32, is_vol, span, inst);
+                self.emit_const_unit(rid, span)
+            },
+            .mem_ptr_addr or .mem_raw_ptr or .mem_manually_drop_wrap or .mem_manually_drop_unwrap
+                if args.len() >= 1usize => args[0usize].*,
+            .mem_zeroed or .mem_uninit => self.emit_const_int(rid, ty, 0u64, span),
+            _ => null,
+        }
+    }
+
+    fn lower_intrinsic(
+        *self,
+        rid: FlowRegionId,
+        inst: IirInstId,
+        call: Call,
+        ty: TypeId,
+        span: ItemRelSpan,
+    ) -> !DriverErr FlowValId {
+        var args = Vec<FlowValId>.with_capacity(call.arguments.len());
+        for i in 0usize..call.arguments.len() {
+            let child = self.unit.*.input(call.arguments, i).ok_or(DriverErr.CompilationFailed)!;
+            args.push(self.lower_inst(rid, child)!);
+        }
+        let extra = self.unit.*.extra_slice();
+        let bstart = call.bindings.start_usize();
+        let op_opt = if call.bindings.len >= 3u32 {
+            IntrinsicOperation.from_code(extra[bstart + 2usize].*)
+        } else {
+            null
+        }
+
+        -- 1. `X86.syscall0..6`: route directly to demand-pulled `flurry_syscall0..6` atomic CGUs.
+        let target_decl_name = if self.fc.*.decls.metadata(call.target) is dmeta? do {
+            self.fc.*.strings.get(dmeta.name).unwrap_or("")
+        } else {
+            ""
+        }
+        if target_decl_name == "X86" and call.bindings.len >= 2u32 {
+            let var_idx = extra[bstart + 1usize].*;
+            if syscall_stub_name_for_arity(var_idx) is stub_name? do {
+                let sym = intern_driver_sym(self.fc.*, stub_name)!;
+                return self.emit_apply_direct(rid, sym, ty, args.as_slice(), span, inst);
+            }
+        }
+        if syscall_stub_name_for_decl_name(target_decl_name) is stub_name? do {
+            let sym = intern_driver_sym(self.fc.*, stub_name)!;
+            return self.emit_apply_direct(rid, sym, ty, args.as_slice(), span, inst);
+        }
+
+        if op_opt is op? do {
+            if self.try_lower_intrinsic_scalar(rid, op, args.as_slice(), ty, span, inst) is v? do {
+                return v;
+            }
+            if self.try_lower_intrinsic_simd_mem(rid, op, call, args.as_slice(), ty, span, inst) is v? do {
+                return v;
+            }
+            if self.try_lower_intrinsic_simd_alu(rid, op, call, args.as_slice(), ty, span, inst) is v? do {
+                return v;
+            }
+            let str_mem =
+                self.try_lower_intrinsic_str_or_mem(rid, op, call, args.as_slice(), ty, span, inst)!;
+            if str_mem is v? do {
+                return v;
+            }
+        }
+
+        -- Fallback `intrinsic_call`: `aux = [import_sym_idx, optional IntrinsicOperation.code()]`.
+        let imp_sym = lookup_unit_symbol(self.fc.*, self.all_units.*, call.target);
+        let imp_idx = find_or_push_import(self.import_syms, imp_sym);
+        let op_code = if op_opt is op? do { op.code() } else { 0u32 }
+        let aux = [imp_idx, op_code];
+        let st = [self.state_plan.io_chain.*];
+        let single_ty = [ty];
+        let vout = if is_void_or_unit_term(ty.term()) {
+            Slice<TypeId>.empty()
+        } else {
+            single_ty.as_slice()
+        }
+        let (_, fv) =
+            self
+                .emit_packet(
+                    rid,
+                    .intrinsic_call,
+                    FlowNodeFlags.STATEFUL_PACKET,
+                    ty,
+                    args.as_slice(),
+                    st.as_slice(),
+                    vout,
+                    st.as_slice(),
+                    aux.as_slice(),
+                    span,
+                    inst,
+                );
+        fv
+    }
+}

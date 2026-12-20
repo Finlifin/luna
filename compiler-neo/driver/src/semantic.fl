@@ -1,3 +1,9 @@
+{-
+    `luna_driver.semantic` — End-to-end semantic driver session orchestration:
+    workspace resolution, HIR lowering, derivation expansion, parallel FCU
+    elaboration/verification, cache mount/publish, incremental revision refresh,
+    Path-1 warm hot-patch fast path, and dispatch into native/LLVM codegen.
+-}
 use frontend.has_errors;
 use jobs.analyze;
 use luna_base.{CompilerDiag, DeclId, DiagSpan, ModuleId, SymId, diag_codes}
