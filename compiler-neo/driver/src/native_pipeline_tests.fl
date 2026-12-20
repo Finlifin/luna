@@ -516,3 +516,191 @@ test p13_wave4_loop_helper_inlines_zero_calls_and_eliminates_loop_slots {
     }
     std.panic.assert(not kl_body.contains("x86.call_sym"));
 }
+
+fn count_substr(haystack: str, needle: str) -> usize {
+    return 0usize while needle.is_empty();
+    var rest = haystack;
+    var count = 0usize;
+    while rest.split_once(needle) is pair? do {
+        let (_, tail) = pair;
+        count += 1usize;
+        rest = tail;
+    }
+    count
+}
+
+test p13_wave5_loop_inversion_single_latch_and_zero_iter_correctness {
+    let src_path = std.fmt.format("/tmp/luna-p13-w5inv-{}.fl", std.process.id());
+    let source =
+        "fn sum_steps(n: i32) -> i32 {\n    var acc = 17i32;\n    var i = 0i32;\n    while i < n {\n        acc = acc + (i * 3i32 + 1i32);\n        i = i + 1i32;\n    }\n    acc\n}\npub fn main() -> i32 {\n    let z = sum_steps(0i32);\n    let s = sum_steps(10i32);\n    if z == 17i32 { s - 100i32 } else { 99i32 }\n}\n";
+
+    -- 1. Track 1 (`tpde -O0`) reference execution: 0-iter == 17, 10-iter == 162 -> exit 62.
+    var tpde_opts = SessionOptions.default_options();
+    tpde_opts.no_cache = true;
+    tpde_opts.backend = BackendKind.tpde;
+    tpde_opts.opt_level = 0u8;
+    var tpde_engine = DriverEngine<>.new(tpde_opts);
+    tpde_engine.set_overlay(src_path.as_str(), source).unwrap();
+    let tpde_run =
+        tpde_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(tpde_run.diagnostics.is_empty());
+    std.panic.assert_eq(tpde_run.exit_code, 62i32);
+
+    -- 2. Track 2 (`max-opt -O3`) execution must match identically on both 0-iter and 10-iter calls!
+    var opt_opts = SessionOptions.default_options();
+    opt_opts.no_cache = true;
+    opt_opts.backend = BackendKind.max_opt;
+    opt_opts.opt_level = 3u8;
+    opt_opts.target_cpu = TargetCpuProfile.x86_64_v3;
+    var opt_engine = DriverEngine<>.new(opt_opts);
+    opt_engine.set_overlay(src_path.as_str(), source).unwrap();
+    let opt_run =
+        opt_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(opt_run.diagnostics.is_empty());
+    std.panic.assert_eq(opt_run.exit_code, 62i32);
+
+    -- 3. Verify FlowIR loop inversion: `gamma_branch` guards `theta_loop`, with ZERO inner `gamma_branch` inside `theta_loop`!
+    let flow =
+        opt_engine
+            .execute_semantic(.dump_cmd(.flow_ir), SemanticRequest { path: src_path.as_str() })
+            .unwrap();
+    std.panic.assert_eq(flow.exit_code, 0i32);
+    let (_, after_ss_flow) =
+        flow.payload.as_str().split_once("(flow-graph (symbol \"sum_steps\")").unwrap();
+    let ss_flow = if after_ss_flow.split_once("(flow-graph ") is pair? do {
+        let (head, _) = pair;
+        head
+    } else {
+        after_ss_flow
+    }
+    let (_, after_theta) = ss_flow.split_once("(op theta_loop)").unwrap();
+    std.panic.assert(not after_theta.contains("(op gamma_branch)"));
+
+    -- 4. Verify MachIR of `sum_steps` has exactly 2 conditional jumps total (1 entry guard + 1 single loop latch)!
+    let mach =
+        opt_engine
+            .execute_semantic(.dump_cmd(.mach_ir), SemanticRequest { path: src_path.as_str() })
+            .unwrap();
+    std.panic.assert_eq(mach.exit_code, 0i32);
+    let (_, after_ss_mach) = mach.payload.as_str().split_once("(mach-func (name \"sum_steps\")").unwrap();
+    let ss_mach = if after_ss_mach.split_once("(mach-func ") is pair? do {
+        let (head, _) = pair;
+        head
+    } else {
+        after_ss_mach
+    }
+    std.panic.assert_eq(count_substr(ss_mach, "x86.jcc_"), 2usize);
+}
+
+test p13_wave5_multifile_incremental_hotpatch_and_sig_change_fallback {
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let proj_dir = join_paths(scratch.path.as_str(), "mf_proj");
+    let src_dir = join_paths(proj_dir.as_str(), "src");
+    let cache_dir = join_paths(scratch.path.as_str(), "hp_cache");
+    let bin_path = join_paths(scratch.path.as_str(), "mf_app");
+    let hp_path = std.fmt.format("{}.flpatch", bin_path.as_str());
+    std.fs.create_dir_all(src_dir.as_str()).unwrap();
+    std.fs.create_dir_all(cache_dir.as_str()).unwrap();
+
+    std
+        .fs
+        .write_str(
+            join_paths(proj_dir.as_str(), "package.fl").as_str(),
+            "pub const PACKAGE = {\n    name: \"mf_hotpatch\",\n    version: \"0.1.0\",\n    entry: \"src/main.fl\",\n}\n",
+        )
+        .unwrap();
+    let mod_a_path = join_paths(src_dir.as_str(), "mod_a.fl");
+    std
+        .fs
+        .write_str(
+            mod_a_path.as_str(),
+            "pub fn leaf_a(x: i32) -> i32 { x + 1i32 }\npub fn run_a(x: i32) -> i32 { leaf_a(x) }\n",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            join_paths(src_dir.as_str(), "mod_b.fl").as_str(),
+            "pub fn leaf_b(x: i32) -> i32 { x + 2i32 }\npub fn run_b(x: i32) -> i32 { leaf_b(x) }\n",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            join_paths(src_dir.as_str(), "mod_c.fl").as_str(),
+            "pub fn leaf_c(x: i32) -> i32 { x + 3i32 }\npub fn run_c(x: i32) -> i32 { leaf_c(x) }\n",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            join_paths(src_dir.as_str(), "main.fl").as_str(),
+            "mod mod_a;\nmod mod_b;\nmod mod_c;\npub fn main() -> i32 {\n    mod_a.run_a(10i32) + mod_b.run_b(20i32) + mod_c.run_c(30i32)\n}\n",
+        )
+        .unwrap();
+
+    var opts = SessionOptions.default_options();
+    opts.no_sysroot = true;
+    opts.no_cache = false;
+    opts.backend = BackendKind.tpde;
+    opts.opt_level = 0u8;
+    opts.hydrate_mode = HydrateMode.hotpatch;
+    var engine = DriverEngine<>.new(opts);
+
+    let req = SemanticRequest {
+        path: proj_dir.as_str(),
+        output: bin_path.as_str(),
+        cache_dir: cache_dir.as_str(),
+    }
+
+    -- 1. Cold build -> creates ELF64 + `.flpatch` + `flhp_*.snap`; exit code = 11 + 22 + 33 = 66.
+    let cold = engine.execute_semantic(.build_cmd(.native_object), req).unwrap();
+    std.panic.assert_eq(cold.exit_code, 0i32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 66i32);
+    let hp0 = read_hotpatch_state(hp_path.as_str());
+    std.panic.assert_eq(hp0.patch_generation, 0u32);
+
+    -- Verify snapshot file was persisted in `cache_dir`.
+    let cache_entries = std.fs.read_dir(cache_dir.as_str()).unwrap();
+    var has_snap = false;
+    for i in 0usize..cache_entries.len() {
+        let name = cache_entries.get_ref(i).unwrap().file_name();
+        if name.starts_with("flhp_") and name.ends_with(".snap") {
+            has_snap = true;
+        }
+    }
+    std.panic.assert(has_snap);
+
+    -- 2. Warm no-op rebuild (0 files edited) -> fast-path return 0, `patch_generation` stays 0.
+    let noop = engine.execute_semantic(.build_cmd(.native_object), req).unwrap();
+    std.panic.assert_eq(noop.exit_code, 0i32);
+    std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 0u32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 66i32);
+
+    -- 3. Edit ONLY `mod_a.fl` leaf body (`+ 1i32` -> `+ 11i32`) -> incremental dirty-module fast path!
+    std
+        .fs
+        .write_str(
+            mod_a_path.as_str(),
+            "pub fn leaf_a(x: i32) -> i32 { x + 11i32 }\npub fn run_a(x: i32) -> i32 { leaf_a(x) }\n",
+        )
+        .unwrap();
+    let warm = engine.execute_semantic(.build_cmd(.native_object), req).unwrap();
+    std.panic.assert_eq(warm.exit_code, 0i32);
+    std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 1u32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 76i32);
+
+    -- 4. Structural change (add a `const BONUS = 5i32;` in `mod_a.fl`) -> safe fallback to full relink!
+    std
+        .fs
+        .write_str(
+            mod_a_path.as_str(),
+            "const BONUS: i32 = 5i32;\npub fn leaf_a(x: i32) -> i32 { x + 11i32 + BONUS }\npub fn run_a(x: i32) -> i32 { leaf_a(x) }\n",
+        )
+        .unwrap();
+    let fallback = engine.execute_semantic(.build_cmd(.native_object), req).unwrap();
+    std.panic.assert_eq(fallback.exit_code, 0i32);
+    std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 0u32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 81i32);
+}

@@ -360,6 +360,17 @@ fn process(
         err => return error err,
     }
 
+    -- Wave-5 `< 5ms` Path-1 incremental hot-patch fast path: skip lexing/parsing/elaborating
+    -- untouched modules when a verified `.flpatch` + workspace snapshot matches on disk.
+    if native_hotpatch.try_fast_incremental_hotpatch(project.ref, sources.ref, cmd, req, opts) {
+        return DriverResponse<> {
+            exit_code: 0i32,
+            payload: String<>.new(),
+            sources: sources,
+            diagnostics: diags,
+        }
+    }
+
     let cache =
         not opts.no_cache
             and not req.cache_dir.is_empty()
@@ -460,7 +471,17 @@ fn process(
     } else if code == 0i32 and use_p13_stack and (entry.is_empty() or selected.is_some()) {
         let p13_status =
             native_pipeline
-                .execute<fc.ref>(project.primary, selected, cmd, req, opts, bindings.ref, payload.ref);
+                .execute<fc.ref>(
+                    project.primary,
+                    selected,
+                    cmd,
+                    req,
+                    opts,
+                    bindings.ref,
+                    payload.ref,
+                    .proj = project.ref,
+                    .sources = sources.ref,
+                );
         code = p13_status! {
             .CompilationFailed or .LinkFailed => 1i32,
             err => return error err,

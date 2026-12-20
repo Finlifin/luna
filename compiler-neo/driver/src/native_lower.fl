@@ -515,6 +515,48 @@ fn is_plain_break_for_loop(unit: *IirUnit<>, inst: IirInstId, target_label: Loca
     }
 }
 
+-- Pure, non-binding, bounded-depth condition check for loop inversion (`while c { body }` ->
+-- `if c { do { body } while c }`). Rejects calls, `let` bindings, assignments, and control-flow
+-- ops so duplicating the head check into entry-guard + latch never causes code bloat or SSA drift.
+fn is_lightweight_invertible_cond(unit: *IirUnit<>, inst: IirInstId, depth: u32) -> bool {
+    return false while depth >= 12u32;
+    let next_d = depth + 1u32;
+    let view = IirInstView<.unit = unit> { id: inst }
+    view match {
+        .unit_op
+        or .lit_bool(_)
+        or .lit_char(_)
+        or .lit_i64(_)
+        or .lit_u64(_)
+        or .lit_f16(_)
+        or .lit_bf16(_)
+        or .lit_f32(_)
+        or .lit_f64(_)
+        or .local(_) => true,
+        .int_neg(src)
+        or .float_neg(src)
+        or .logical_not(src)
+        or .read_ptr(src) => is_lightweight_invertible_cond(unit, src, next_d),
+        .unary_conv(cv) => is_lightweight_invertible_cond(unit, cv.source, next_d),
+        .field(proj)
+        or .anon_field(proj)
+        or .ptr_field(proj)
+        or .ptr_anon_field(proj) => is_lightweight_invertible_cond(unit, proj.base, next_d),
+        .int_binary(b)
+        or .float_binary(b)
+        or .scalar_cmp(b)
+        or .bit_eq(b)
+        or .and_op(b)
+        or .or_op(b)
+        or .ptr_elem(
+            b,
+        ) =>
+            is_lightweight_invertible_cond(unit, b.left, next_d)
+                and is_lightweight_invertible_cond(unit, b.right, next_d),
+        _ => false,
+    }
+}
+
 fn stmts_jump_to_active_loop(
     unit: *IirUnit<>,
     stmts: InstList,
@@ -2059,6 +2101,292 @@ impl FlowLowerer {
         }
     }
 
+    fn emit_bool_not(
+        *self,
+        rid: FlowRegionId,
+        cond: FlowValId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> FlowValId {
+        let zero = self.emit_const_int(rid, self.ty_bool.*, 0u64, span);
+        let cmp_in = [cond, zero];
+        let cmp_out = [self.ty_bool.*];
+        let cmp_aux = [4u32]; -- eq (logical NOT of bool)
+        let (_, inverted) =
+            self
+                .emit_packet(
+                    rid,
+                    .scalar_cmp,
+                    FlowNodeFlags.PURE_PACKET,
+                    self.ty_bool.*,
+                    cmp_in.as_slice(),
+                    Slice<StateChainId>.empty(),
+                    cmp_out.as_slice(),
+                    Slice<StateChainId>.empty(),
+                    cmp_aux.as_slice(),
+                    span,
+                    origin,
+                );
+        inverted
+    }
+
+    fn emit_inverted_theta(
+        *self,
+        enter_rid: FlowRegionId,
+        body_rid: FlowRegionId,
+        back_keep: FlowValId,
+        cycle: luna_iir.Loop,
+        span: ItemRelSpan,
+        origin: IirInstId,
+    ) -> !DriverErr void {
+        let pred_res = [back_keep];
+        self.set_region_results(body_rid, pred_res.as_slice())!;
+
+        var flags = FlowNodeFlags.STATEFUL_PACKET;
+        flags.terminates = false;
+        var aux = Vec<u32>.new();
+        aux.push(body_rid.raw_u32());
+        if cycle.vector_width > 0u32 {
+            flags.is_vector_hint = true;
+            aux.push(cycle.vector_width);
+        }
+        let kids = [body_rid];
+        let _ =
+            self
+                .emit_structured_control(
+                    enter_rid,
+                    .theta_loop,
+                    flags,
+                    Slice<FlowValId>.empty(),
+                    kids.as_slice(),
+                    aux.as_slice(),
+                    true,
+                    span,
+                    origin,
+                )!;
+    }
+
+    -- Wave-5 Loop Inversion (`#361` §2.1): transform break/continue-free `while cond { body }`
+    -- with a lightweight pure condition into guarded `do-while` (`gamma_branch(entry_cond)` ->
+    -- `theta_loop { body; back_cond }`) with ZERO inner `gamma_branch` inside `theta_loop`!
+    -- Cuts per-iteration loop control to a single fused latch `cmp + jcc`, preserves exact
+    -- 0-iteration and N-iteration semantics, and lets `Mem2Reg` + `hoist_opt` place loop
+    -- invariants cleanly in the preheader (`enter_rid`).
+    fn try_lower_inverted_while(
+        *self,
+        rid: FlowRegionId,
+        cycle: luna_iir.Loop,
+        span: ItemRelSpan,
+        origin: IirInstId,
+    ) -> !DriverErr bool {
+        let u = self.unit.*;
+        let outer = self.loops.as_slice();
+        let bview = IirInstView<.unit = u> { id: cycle.body }
+        bview match {
+            .block(blk) => {
+                return false while blk.statements.is_empty();
+                let first_id = u.input(blk.statements, 0usize).unwrap();
+                let fview = IirInstView<.unit = u> { id: first_id }
+                let .if_op(head_br) = fview else { return false; }
+                return false while not is_lightweight_invertible_cond(u, head_br.condition, 0u32);
+
+                -- Case A: `if exit_cond { break; }; body...`
+                if
+                    head_br.no.is_none()
+                        and is_plain_break_for_loop(u, head_br.yes, cycle.label)
+                        and not subtree_jumps_to_active_loop(u, head_br.condition, cycle.label, outer, 0u32)
+                        and not stmts_jump_to_active_loop(u, blk.statements, 1usize, cycle.label, outer)
+                {
+                    let entry_exit = self.lower_inst(rid, head_br.condition)!;
+                    let skip_rid = self.alloc_child_region(rid, .gamma);
+                    let enter_rid = self.alloc_child_region(rid, .gamma);
+                    let body_rid = self.alloc_child_region(enter_rid, .theta);
+
+                    self
+                        .loops
+                        .push(
+                            ActiveLoop {
+                                label: cycle.label,
+                                cont_slot: null,
+                                iter_active_slot: null,
+                                result_slot: null,
+                            },
+                        );
+                    let body_res =
+                        self
+                            .lower_stmt_sequence(
+                                body_rid,
+                                blk.statements,
+                                1usize,
+                                false,
+                                self.ty_unit.*,
+                                span,
+                                cycle.body,
+                            );
+                    let _ = self.loops.pop();
+                    let _ = body_res!;
+
+                    let back_exit = self.lower_inst(body_rid, head_br.condition)!;
+                    let back_keep = self.emit_bool_not(body_rid, back_exit, span, first_id);
+                    self.emit_inverted_theta(enter_rid, body_rid, back_keep, cycle, span, origin)!;
+
+                    let vin = [entry_exit];
+                    let kids = [skip_rid, enter_rid];
+                    let aux = [skip_rid.raw_u32(), enter_rid.raw_u32()];
+                    let _ =
+                        self
+                            .emit_structured_control(
+                                rid,
+                                .gamma_branch,
+                                FlowNodeFlags.PURE_PACKET,
+                                vin.as_slice(),
+                                kids.as_slice(),
+                                aux.as_slice(),
+                                false,
+                                span,
+                                first_id,
+                            )!;
+                    return true;
+                }
+
+                -- Case B: `if keep_cond { body } else { break; }; tail...`
+                if head_br.no is no_id? do {
+                    if
+                        is_plain_break_for_loop(u, no_id, cycle.label)
+                            and not subtree_jumps_to_active_loop(
+                                u,
+                                head_br.condition,
+                                cycle.label,
+                                outer,
+                                0u32,
+                            )
+                            and not subtree_jumps_to_active_loop(u, head_br.yes, cycle.label, outer, 0u32)
+                            and not stmts_jump_to_active_loop(u, blk.statements, 1usize, cycle.label, outer)
+                    {
+                        let entry_keep = self.lower_inst(rid, head_br.condition)!;
+                        let enter_rid = self.alloc_child_region(rid, .gamma);
+                        let skip_rid = self.alloc_child_region(rid, .gamma);
+                        let body_rid = self.alloc_child_region(enter_rid, .theta);
+
+                        self
+                            .loops
+                            .push(
+                                ActiveLoop {
+                                    label: cycle.label,
+                                    cont_slot: null,
+                                    iter_active_slot: null,
+                                    result_slot: null,
+                                },
+                            );
+                        let head_res = self.lower_inst(body_rid, head_br.yes);
+                        if head_res is error err do {
+                            let _ = self.loops.pop();
+                            return error err;
+                        }
+                        if blk.statements.len() > 1usize {
+                            let tail_res =
+                                self
+                                    .lower_stmt_sequence(
+                                        body_rid,
+                                        blk.statements,
+                                        1usize,
+                                        false,
+                                        self.ty_unit.*,
+                                        span,
+                                        cycle.body,
+                                    );
+                            if tail_res is error err do {
+                                let _ = self.loops.pop();
+                                return error err;
+                            }
+                        }
+                        let _ = self.loops.pop();
+
+                        let back_keep = self.lower_inst(body_rid, head_br.condition)!;
+                        self.emit_inverted_theta(enter_rid, body_rid, back_keep, cycle, span, origin)!;
+
+                        let vin = [entry_keep];
+                        let kids = [enter_rid, skip_rid];
+                        let aux = [enter_rid.raw_u32(), skip_rid.raw_u32()];
+                        let _ =
+                            self
+                                .emit_structured_control(
+                                    rid,
+                                    .gamma_branch,
+                                    FlowNodeFlags.PURE_PACKET,
+                                    vin.as_slice(),
+                                    kids.as_slice(),
+                                    aux.as_slice(),
+                                    false,
+                                    span,
+                                    first_id,
+                                )!;
+                        return true;
+                    }
+                }
+                false
+            },
+            .if_op(head_br) => {
+                return false while not is_lightweight_invertible_cond(u, head_br.condition, 0u32);
+                if head_br.no is no_id? do {
+                    if
+                        is_plain_break_for_loop(u, no_id, cycle.label)
+                            and not subtree_jumps_to_active_loop(
+                                u,
+                                head_br.condition,
+                                cycle.label,
+                                outer,
+                                0u32,
+                            )
+                            and not subtree_jumps_to_active_loop(u, head_br.yes, cycle.label, outer, 0u32)
+                    {
+                        let entry_keep = self.lower_inst(rid, head_br.condition)!;
+                        let enter_rid = self.alloc_child_region(rid, .gamma);
+                        let skip_rid = self.alloc_child_region(rid, .gamma);
+                        let body_rid = self.alloc_child_region(enter_rid, .theta);
+
+                        self
+                            .loops
+                            .push(
+                                ActiveLoop {
+                                    label: cycle.label,
+                                    cont_slot: null,
+                                    iter_active_slot: null,
+                                    result_slot: null,
+                                },
+                            );
+                        let body_res = self.lower_inst(body_rid, head_br.yes);
+                        let _ = self.loops.pop();
+                        let _ = body_res!;
+
+                        let back_keep = self.lower_inst(body_rid, head_br.condition)!;
+                        self.emit_inverted_theta(enter_rid, body_rid, back_keep, cycle, span, origin)!;
+
+                        let vin = [entry_keep];
+                        let kids = [enter_rid, skip_rid];
+                        let aux = [enter_rid.raw_u32(), skip_rid.raw_u32()];
+                        let _ =
+                            self
+                                .emit_structured_control(
+                                    rid,
+                                    .gamma_branch,
+                                    FlowNodeFlags.PURE_PACKET,
+                                    vin.as_slice(),
+                                    kids.as_slice(),
+                                    aux.as_slice(),
+                                    false,
+                                    span,
+                                    cycle.body,
+                                )!;
+                        return true;
+                    }
+                }
+                false
+            },
+            _ => false,
+        }
+    }
+
     -- Recognize `while` leading exit-check pattern (`block([if_op(exit_cond, break_op, null), rest...])`)
     -- and lower into a pure tail-controlled RVSDG `Theta` with zero premature `early_exit` jumps!
     -- Fast zero-slot lowering for structured `while` loops whose body has NO interior
@@ -2530,6 +2858,79 @@ impl FlowLowerer {
         }
     }
 
+    fn lower_lit_term(
+        *self,
+        rid: FlowRegionId,
+        term: TermId,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> FlowValId {
+        let p = self.fc.*.pool;
+        if not p.contains(term) {
+            return self.emit_inline(rid, .const_term, ty, term.raw_u32().as(u64), span, inst);
+        }
+        let tag = p.tag_of(term);
+        let data = p.data_of(term);
+        tag match {
+            .val_unit => self.emit_const_unit(rid, span),
+            .val_bool or .val_char => self.emit_inline(rid, .const_int, ty, data.as(u64), span, inst),
+            .val_int => {
+                let signed_val = data'bitvec.as(i32).as(i64)'bitvec.as(u64);
+                self.emit_inline(rid, .const_int, ty, signed_val, span, inst)
+            },
+            .val_int_big or .val_bitvec => {
+                let head = p.extra_word(term, 0usize).unwrap_or(0u32);
+                let extra_len = p.extra_slice(term).len_usize();
+                let n = if extra_len > 1usize { extra_len - 1usize } else { 0usize }
+                let lo = if n >= 1usize { p.extra_word(term, 1usize).unwrap_or(0u32) } else { 0u32 }
+                let hi = if n >= 2usize { p.extra_word(term, 2usize).unwrap_or(0u32) } else { 0u32 }
+                var raw = (hi'bitvec ++ lo'bitvec).as(u64);
+                if tag == RawTermTag.val_int_big and head >= 0x8000_0000u32 {
+                    raw = 0u64.wrapping_sub(raw);
+                }
+                self.emit_inline(rid, .const_int, ty, raw, span, inst)
+            },
+            .val_f16
+            or .val_bf16
+            or .val_f32 => self.emit_inline(rid, .const_float, ty, data.as(u64), span, inst),
+            .val_f64 => {
+                let lo = p.extra_word(term, 0usize).unwrap_or(0u32);
+                let hi = p.extra_word(term, 1usize).unwrap_or(0u32);
+                self.emit_inline(rid, .const_float, ty, (hi'bitvec ++ lo'bitvec).as(u64), span, inst)
+            },
+            .val_opt_none => self.emit_inline(rid, .opt_none, ty, 0u64, span, inst),
+            .val_symbol => self.emit_inline(rid, .const_sym, ty, data.as(u64), span, inst),
+            .val_str => {
+                if SymId.new(data) is sym? do {
+                    let ro_sym = self.rodata.*.lookup_str_sym(sym).unwrap_or(sym);
+                    let imp_idx = find_or_push_import(self.import_syms, ro_sym);
+                    let byte_len = self.fc.*.strings.get(sym).unwrap_or("").byte_length().as(u32);
+                    let vout = [ty];
+                    let aux = [imp_idx, byte_len];
+                    let (_, fv) =
+                        self
+                            .emit_packet(
+                                rid,
+                                .const_str,
+                                FlowNodeFlags.PURE_PACKET,
+                                ty,
+                                Slice<FlowValId>.empty(),
+                                Slice<StateChainId>.empty(),
+                                vout.as_slice(),
+                                Slice<StateChainId>.empty(),
+                                aux.as_slice(),
+                                span,
+                                inst,
+                            );
+                    return fv;
+                }
+                self.emit_inline(rid, .const_term, ty, term.raw_u32().as(u64), span, inst)
+            },
+            _ => self.emit_inline(rid, .const_term, ty, term.raw_u32().as(u64), span, inst),
+        }
+    }
+
     fn lower_inst(*self, rid: FlowRegionId, inst: IirInstId) -> !DriverErr FlowValId {
         let u = self.unit.*;
         let ty = u.ty_of(inst).ok_or(DriverErr.CompilationFailed)!;
@@ -2571,7 +2972,7 @@ impl FlowLowerer {
                 fv
             },
             .lit_sym(sym) => self.emit_inline(rid, .const_sym, ty, sym.raw_u32().as(u64), span, inst),
-            .lit_term(term) => self.emit_inline(rid, .const_term, ty, term.raw_u32().as(u64), span, inst),
+            .lit_term(term) => self.lower_lit_term(rid, term, ty, span, inst),
             .fn_ref(decl) => {
                 let sym = lookup_unit_symbol(self.fc.*, self.all_units.*, decl);
                 let imp_idx = find_or_push_import(self.import_syms, sym);
@@ -2827,6 +3228,12 @@ impl FlowLowerer {
 
             .loop_op(cycle) => {
                 let produces_val = not is_void_or_unit_term(ty.term());
+                if not produces_val {
+                    let inverted = self.try_lower_inverted_while(rid, cycle, span, inst)!;
+                    if inverted {
+                        return self.emit_const_unit(rid, span);
+                    }
+                }
                 let result_slot: ?FlowValId = if produces_val {
                     self.alloc_root_stack_slot(layout_type_size_bytes(self.layouts.*, ty.term()), span)
                 } else {

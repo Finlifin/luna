@@ -1364,9 +1364,18 @@ fn optimize_flow_midend(
         }
     }
 
-    -- HO-DOSL `separated`-guarded + LOSPRE pressure-capped loop-invariant hoisting on high-opt tracks.
+    -- HO-DOSL `separated`-guarded + LOSPRE pressure-capped loop-invariant hoisting AFTER
+    -- E-Graph writeback, using fresh post-EGraph SPL-PCSP liveness so newly materialized
+    -- magic-div multipliers and invariant constants hoist cleanly within GPR headroom!
     if profile == .max_opt or profile == .release_safe {
-        let _hoist = hoist_loop_invariants_with_lospre(graph, LospreConfig.X86_64_DEFAULT, live.peak_gpr)! {
+        let post_live = analyze_flow_liveness(graph)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        let _hoist = hoist_loop_invariants_with_lospre(
+            graph,
+            LospreConfig.X86_64_DEFAULT,
+            post_live.peak_gpr,
+        )! {
             _ => return error DriverErr.CompilationFailed,
         }
     }

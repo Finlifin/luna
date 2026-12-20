@@ -154,6 +154,7 @@ use requests.{
     SessionOptions,
     TargetCpuProfile,
 }
+use source_map.SourceMap;
 use std.path.{Path, join_paths}
 use std.prelude.*;
 use std.process.Command;
@@ -1422,6 +1423,148 @@ fn emit_all_flprod_artifacts(
 }
 
 {-
+    Compile a single dirty self-contained leaf `DeclId` through the real IIR -> FlowIR
+    -> TPDE pipeline for `< 5ms` incremental Path-1 hot-patching (`native_hotpatch`).
+    Returns `null` (triggering clean full-project fallback) if the function pulls in
+    any callee, rodata, outbound symbol relocation, or multiple sections.
+-}
+fn compile_single_leaf_for_hotpatch(
+    pkg: PackageId,
+    target_decl: DeclId,
+    opts: SessionOptions,
+    bindings: *Bindings,
+) -> !DriverErr ?native_hotpatch.CompiledLeafPatch
+where
+    quote fc: *Fcu,
+    requires separated(fc, bindings),
+{
+    var option_cases = Vec<CodegenOptionCase>.new();
+    var methods = Vec<CodegenMethod>.new();
+    let units =
+        codegen
+            .instances<
+                fc>(
+                pkg,
+                target_decl,
+                opts,
+                bindings,
+                null,
+                .cases = option_cases.ref,
+                .methods = methods.ref,
+            )!;
+    return null while units.len() != 1usize;
+    let u = units[0usize];
+    return null while u.key.decl.* != target_decl;
+
+    let info = codegen_inputs.snapshot(fc, units.as_slice(), option_cases, .methods = methods)!;
+    var layout_world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = 8u32);
+    populate_layout_world(layout_world.ref, info.ref);
+    var rodata = RodataTable.collect_from_units(fc, units.as_slice(), info.ref)!;
+
+    let domain = DomainId.HOST_NATIVE;
+    let domain_sym = intern_str(fc, "host.native")!;
+    let layout_spec = TargetLayoutSpec.host_x86_64_linux(domain_sym);
+    let req_features = pipeline_features_for(.tpde, opts.target_cpu);
+    var groups = HydrateGroupTable.new();
+
+    let resolved_attrs = resolve_item_attrs(fc, u, bindings, .tpde, opts, groups.ref)!;
+    let plan = resolved_attrs.plan;
+    let aug_hash = plan.compute_augment_hash(fc.strings);
+
+    let _rep = run_compliance_gate(u, fc.pool, layout_spec.ref, req_features)! {
+        _ => return null,
+    }
+
+    let sym = if u.symbol.* != SymId.empty {
+        u.symbol.*
+    } else {
+        lookup_unit_symbol(fc, units.as_slice(), target_decl)
+    }
+    let atom_key = CguAtomKey {
+        domain: plan.effective_domain(),
+        role: EntryRole.normal_fn,
+        kind: AtomKind.fn_unit,
+        augment_hash: aug_hash,
+        physical: u.physical_key.*,
+    }
+
+    var maybe_summary: ?FnVerificationSummary = null;
+    var extra_words = Vec<u32>.new();
+    if fc.certificate(target_decl) is cert_opt! do {
+        if cert_opt is cert? do {
+            maybe_summary = cert.summary;
+            extra_words.extend_from_slice(cert.words.as_slice());
+        }
+    }
+
+    var low =
+        lower_unit_structured(
+            fc,
+            u,
+            units.as_slice(),
+            info.ref,
+            sym,
+            maybe_summary,
+            extra_words.as_slice(),
+            layout_world.ref,
+            rodata.ref,
+            false,
+        )!;
+    return null while not low.import_syms.is_empty();
+
+    let x86_feats = x86_features_for(opts.target_cpu);
+    let tcfg = TpdeConfig {
+        key: atom_key,
+        hydrate_group: plan.hydrate_group,
+        call_conv: calling_conv_for(u),
+        certified_max_frame: plan.max_frame_bytes,
+        interface_hash: u.abi_sig_hash.*,
+        is_address_taken: false,
+        features: x86_feats,
+    }
+    let out = compile_flow_tpde(low.graph.ref, tcfg)! {
+        _ => return null,
+    }
+    var prod = out.product;
+    finalize_user_product_pre_seal(
+        fc,
+        prod.ref,
+        plan.section,
+        plan.align_section,
+        plan.is_naked,
+        low.import_syms.as_slice(),
+        x86_feats.to_u64(),
+    )!;
+
+    let pos_abi = native_hotpatch.compute_pos_indep_abi_hash(fc.pool, u);
+    let pwire = prod.header.wire;
+    let frame_bytes = prod.header.ipra.actual_frame_bytes;
+    var code_bytes = Vec<u8>.new();
+    var patchable = false;
+    prod.payload match {
+        .native_sections { sections, relocs, debug_bytes: _ } => {
+            if sections.len() == 1usize and relocs.is_empty() {
+                let s0 = sections.get_ref(0usize).unwrap();
+                if is_text_section_kind(s0.toc.*.kind) {
+                    code_bytes.extend_from_slice(s0.bytes.as_slice());
+                    patchable = true;
+                }
+            }
+        },
+        _ => {},
+    }
+    return null while not patchable;
+
+    native_hotpatch.CompiledLeafPatch {
+        pos_indep_abi_hash: pos_abi,
+        augment_hash: aug_hash,
+        digest: pwire.cgu_digest,
+        code_bytes: code_bytes,
+        frame_bytes: frame_bytes,
+    }
+}
+
+{-
     Main Proposal 0013 native pipeline entry point for `build`, `run`, `test`, and
     `dump`/`--emit={flow-ir, mach-ir, flprod, wasm}`. Zero `libLLVM` invocation!
 -}
@@ -1433,6 +1576,8 @@ fn execute(
     opts: SessionOptions,
     bindings: *Bindings,
     log: *String<>,
+    .proj: ?*Project = null,
+    .sources: ?*SourceMap<> = null,
 ) -> !DriverErr i32
 where
     quote fc: *Fcu,
@@ -1584,6 +1729,22 @@ where
 
     let output = native_build.destination(req, "")!;
     hydrate_and_publish_elf64(fc, products.ref, backend, opts, output.as_str())!;
+    if proj is p? do {
+        if sources is srcs? do {
+            native_hotpatch
+                .persist_hotpatch_snapshot(
+                    fc,
+                    p,
+                    srcs,
+                    session.ref,
+                    products.ref,
+                    cmd,
+                    req,
+                    opts,
+                    output.as_str(),
+                );
+        }
+    }
     0i32
 }
 
