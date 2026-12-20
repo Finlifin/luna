@@ -57,15 +57,20 @@ use luna_mach_ir.{
     MachInstFlags,
     MachInstId,
     MachOperand,
+    MicroArchProfile,
     PReg,
     PhysLoc,
     RegAllocErr,
     RegClass,
     RegTargetConfig,
+    SchedInstDesc,
     SpillSlotDesc,
     SpillSlotKind,
+    SplDpConfig,
     VReg,
     allocate_chordal,
+    allocate_hybrid_3tier,
+    propagate_ssa_mach_copies,
     verify_allocation,
 }
 use luna_pipeline.{
@@ -11139,4 +11144,484 @@ test wave10_sibling_tail_call_direct_indirect_and_negative_safety_e2e {
     }
     std.panic.assert_eq(cnt_jmp_sym, 0usize);
     std.panic.assert_eq(cnt_call_sym, 1usize);
+}
+
+fn test_default_sched_desc(_raw_op: u16) -> SchedInstDesc = SchedInstDesc.default_alu();
+
+test fixed_def_live_across_consecutive_calls_and_div_rem_hybrid_ra_e2e {
+    var pool = SemanticPool.new();
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let key = make_test_cgu_key();
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    let st = [StateChainId.root_io];
+
+    -- (a) Consecutive scalar `apply_direct` calls `f(a) + f(b)`: first call result live across second call!
+    var g_dir = FlowGraph.new(key.physical, SymId.empty);
+    let da = g_dir.alloc_region_arg_val().unwrap();
+    let db = g_dir.alloc_region_arg_val().unwrap();
+    let droot =
+        g_dir
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: PurityTier.p1,
+                    owner_node: null,
+                    parent: null,
+                    args: g_dir.push_extra_words([da.raw_u32(), db.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g_dir.root_region = droot;
+    let dc1 =
+        g_dir
+            .append_node(
+                FlowNodeHotRow {
+                    op: .apply_direct,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: droot,
+                    result_ty: ty_u64,
+                    data: g_dir
+                        .encode_packet(
+                            [da].as_slice(),
+                            st.as_slice(),
+                            [ty_u64].as_slice(),
+                            st.as_slice(),
+                            [1u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let vc1 = FlowValId.out_at(dc1.raw_u32()).unwrap();
+    let dc2 =
+        g_dir
+            .append_node(
+                FlowNodeHotRow {
+                    op: .apply_direct,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: droot,
+                    result_ty: ty_u64,
+                    data: g_dir
+                        .encode_packet(
+                            [db].as_slice(),
+                            st.as_slice(),
+                            [ty_u64].as_slice(),
+                            st.as_slice(),
+                            [1u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let vc2 = FlowValId.out_at(dc2.raw_u32()).unwrap();
+    let dsum =
+        g_dir
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: droot,
+                    result_ty: ty_u64,
+                    data: g_dir
+                        .encode_packet(
+                            [vc1, vc2].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_u64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.int_add.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let vsum = FlowValId.out_at(dsum.raw_u32()).unwrap();
+    let dret =
+        g_dir
+            .append_node(
+                FlowNodeHotRow {
+                    op: .early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: droot,
+                    result_ty: ty_u64,
+                    data: g_dir
+                        .encode_packet(
+                            [vsum].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            Slice<TypeId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            Slice<u32>.empty(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var drow = g_dir.region_row(droot).unwrap();
+    drow.nodes =
+        g_dir.push_extra_words([dc1.raw_u32(), dc2.raw_u32(), dsum.raw_u32(), dret.raw_u32()].as_slice());
+    g_dir.try_update_region_row(droot, drow)! {
+        _ => std.panic.panic("update consecutive apply_direct root failed"),
+    }
+    var mf_dir = lower_flow_to_mach_x86(g_dir.ref, IselConfig { certified_max_frame: 256u32 })! {
+        _ => std.panic.panic("consecutive apply_direct ISel failed"),
+    }
+    let _cp_dir = propagate_ssa_mach_copies(mf_dir.ref)! {
+        _ => std.panic.panic("consecutive apply_direct copy_prop failed"),
+    }
+    let _ra_dir = allocate_hybrid_3tier(
+        mf_dir.ref,
+        target,
+        MicroArchProfile.zen4_5,
+        test_default_sched_desc,
+        .spl_cfg = SplDpConfig {},
+    )! {
+        _ => std.panic.panic("consecutive apply_direct hybrid_ra failed"),
+    }
+    verify_allocation(mf_dir.ref, target)! {
+        _ => std.panic.panic("consecutive apply_direct verifier failed"),
+    }
+    let out_dir = emit_mach_func_x86(
+        mf_dir.ref,
+        EmitMachConfig { key: key, hydrate_group: HydrateGroupId.primary, target: target },
+    )! {
+        _ => std.panic.panic("consecutive apply_direct emit failed"),
+    }
+    std.panic.assert(out_dir.code_bytes >= 16usize);
+
+    -- (b) Consecutive scalar `apply_indirect` calls `fp(a) + fp(b)`.
+    var g_ind = FlowGraph.new(key.physical, SymId.empty);
+    let ifp = g_ind.alloc_region_arg_val().unwrap();
+    let ia = g_ind.alloc_region_arg_val().unwrap();
+    let ib = g_ind.alloc_region_arg_val().unwrap();
+    let iroot =
+        g_ind
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: PurityTier.p1,
+                    owner_node: null,
+                    parent: null,
+                    args: g_ind.push_extra_words([ifp.raw_u32(), ia.raw_u32(), ib.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g_ind.root_region = iroot;
+    let ic1 =
+        g_ind
+            .append_node(
+                FlowNodeHotRow {
+                    op: .apply_indirect,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: iroot,
+                    result_ty: ty_u64,
+                    data: g_ind
+                        .encode_packet(
+                            [ifp, ia].as_slice(),
+                            st.as_slice(),
+                            [ty_u64].as_slice(),
+                            st.as_slice(),
+                            Slice<u32>.empty(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let vic1 = FlowValId.out_at(ic1.raw_u32()).unwrap();
+    let ic2 =
+        g_ind
+            .append_node(
+                FlowNodeHotRow {
+                    op: .apply_indirect,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: iroot,
+                    result_ty: ty_u64,
+                    data: g_ind
+                        .encode_packet(
+                            [ifp, ib].as_slice(),
+                            st.as_slice(),
+                            [ty_u64].as_slice(),
+                            st.as_slice(),
+                            Slice<u32>.empty(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let vic2 = FlowValId.out_at(ic2.raw_u32()).unwrap();
+    let isum =
+        g_ind
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: iroot,
+                    result_ty: ty_u64,
+                    data: g_ind
+                        .encode_packet(
+                            [vic1, vic2].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_u64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.int_add.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let visum = FlowValId.out_at(isum.raw_u32()).unwrap();
+    let iret =
+        g_ind
+            .append_node(
+                FlowNodeHotRow {
+                    op: .early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: iroot,
+                    result_ty: ty_u64,
+                    data: g_ind
+                        .encode_packet(
+                            [visum].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            Slice<TypeId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            Slice<u32>.empty(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var irow = g_ind.region_row(iroot).unwrap();
+    irow.nodes =
+        g_ind.push_extra_words([ic1.raw_u32(), ic2.raw_u32(), isum.raw_u32(), iret.raw_u32()].as_slice());
+    g_ind.try_update_region_row(iroot, irow)! {
+        _ => std.panic.panic("update consecutive apply_indirect root failed"),
+    }
+    var mf_ind = lower_flow_to_mach_x86(g_ind.ref, IselConfig { certified_max_frame: 256u32 })! {
+        _ => std.panic.panic("consecutive apply_indirect ISel failed"),
+    }
+    let _cp_ind = propagate_ssa_mach_copies(mf_ind.ref)! {
+        _ => std.panic.panic("consecutive apply_indirect copy_prop failed"),
+    }
+    let _ra_ind = allocate_hybrid_3tier(
+        mf_ind.ref,
+        target,
+        MicroArchProfile.zen4_5,
+        test_default_sched_desc,
+        .spl_cfg = SplDpConfig {},
+    )! {
+        _ => std.panic.panic("consecutive apply_indirect hybrid_ra failed"),
+    }
+    verify_allocation(mf_ind.ref, target)! {
+        _ => std.panic.panic("consecutive apply_indirect verifier failed"),
+    }
+    let out_ind = emit_mach_func_x86(
+        mf_ind.ref,
+        EmitMachConfig { key: key, hydrate_group: HydrateGroupId.primary, target: target },
+    )! {
+        _ => std.panic.panic("consecutive apply_indirect emit failed"),
+    }
+    std.panic.assert(out_ind.code_bytes >= 16usize);
+
+    -- (c) `(a / b) + (c % d) + f(a)`: both `div` and `rem` fixed-def outputs live across another `div`/`rem` AND a call!
+    var g_div = FlowGraph.new(key.physical, SymId.empty);
+    let qa = g_div.alloc_region_arg_val().unwrap();
+    let qb = g_div.alloc_region_arg_val().unwrap();
+    let qc = g_div.alloc_region_arg_val().unwrap();
+    let qd = g_div.alloc_region_arg_val().unwrap();
+    let qroot =
+        g_div
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: PurityTier.p1,
+                    owner_node: null,
+                    parent: null,
+                    args: g_div
+                        .push_extra_words(
+                            [qa.raw_u32(), qb.raw_u32(), qc.raw_u32(), qd.raw_u32()].as_slice(),
+                        ),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g_div.root_region = qroot;
+    let n_q =
+        g_div
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: qroot,
+                    result_ty: ty_u64,
+                    data: g_div
+                        .encode_packet(
+                            [qa, qb].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_u64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.int_udiv.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_q = FlowValId.out_at(n_q.raw_u32()).unwrap();
+    let n_r =
+        g_div
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: qroot,
+                    result_ty: ty_u64,
+                    data: g_div
+                        .encode_packet(
+                            [qc, qd].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_u64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.int_urem.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_r = FlowValId.out_at(n_r.raw_u32()).unwrap();
+    let n_fc =
+        g_div
+            .append_node(
+                FlowNodeHotRow {
+                    op: .apply_direct,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: qroot,
+                    result_ty: ty_u64,
+                    data: g_div
+                        .encode_packet(
+                            [qa].as_slice(),
+                            st.as_slice(),
+                            [ty_u64].as_slice(),
+                            st.as_slice(),
+                            [2u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_fc = FlowValId.out_at(n_fc.raw_u32()).unwrap();
+    let n_qr =
+        g_div
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: qroot,
+                    result_ty: ty_u64,
+                    data: g_div
+                        .encode_packet(
+                            [v_q, v_r].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_u64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.int_add.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_qr = FlowValId.out_at(n_qr.raw_u32()).unwrap();
+    let n_tot =
+        g_div
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: qroot,
+                    result_ty: ty_u64,
+                    data: g_div
+                        .encode_packet(
+                            [v_qr, v_fc].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_u64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.int_add.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_tot = FlowValId.out_at(n_tot.raw_u32()).unwrap();
+    let n_qret =
+        g_div
+            .append_node(
+                FlowNodeHotRow {
+                    op: .early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: qroot,
+                    result_ty: ty_u64,
+                    data: g_div
+                        .encode_packet(
+                            [v_tot].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            Slice<TypeId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            Slice<u32>.empty(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var qrow = g_div.region_row(qroot).unwrap();
+    qrow.nodes =
+        g_div
+            .push_extra_words(
+                [
+                    n_q.raw_u32(),
+                    n_r.raw_u32(),
+                    n_fc.raw_u32(),
+                    n_qr.raw_u32(),
+                    n_tot.raw_u32(),
+                    n_qret.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    g_div.try_update_region_row(qroot, qrow)! {
+        _ => std.panic.panic("update div_rem live-across-call root failed"),
+    }
+    var mf_div = lower_flow_to_mach_x86(g_div.ref, IselConfig { certified_max_frame: 256u32 })! {
+        _ => std.panic.panic("div_rem live-across-call ISel failed"),
+    }
+    let _cp_div = propagate_ssa_mach_copies(mf_div.ref)! {
+        _ => std.panic.panic("div_rem live-across-call copy_prop failed"),
+    }
+    let _ra_div = allocate_hybrid_3tier(
+        mf_div.ref,
+        target,
+        MicroArchProfile.zen4_5,
+        test_default_sched_desc,
+        .spl_cfg = SplDpConfig {},
+    )! {
+        _ => std.panic.panic("div_rem live-across-call hybrid_ra failed"),
+    }
+    verify_allocation(mf_div.ref, target)! {
+        _ => std.panic.panic("div_rem live-across-call verifier failed"),
+    }
+    let out_div = emit_mach_func_x86(
+        mf_div.ref,
+        EmitMachConfig { key: key, hydrate_group: HydrateGroupId.primary, target: target },
+    )! {
+        _ => std.panic.panic("div_rem live-across-call emit failed"),
+    }
+    std.panic.assert(out_div.code_bytes >= 24usize);
 }

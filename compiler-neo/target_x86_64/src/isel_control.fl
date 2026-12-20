@@ -731,12 +731,8 @@ where
                 }
             }
         }
-        let ret0 = if ret_abi == FLOW_RET_ABI_PAIR16 {
-            self.func.try_new_vreg(RegClass.gpr64)! {
-                _ => return error X86CodegenErr.MachIrFailure,
-            }
-        } else {
-            dst
+        let ret0 = self.func.try_new_vreg(RegClass.gpr64)! {
+            _ => return error X86CodegenErr.MachIrFailure,
         }
         var call_ops = Vec<MachOperand, .A = A, .allocator = alloc>.new();
         call_ops.try_push(MachOperand.fixed_def_reg(ret0, RegClass.gpr64, PReg.gp(0u8).unwrap()))!;
@@ -833,6 +829,20 @@ where
             }
             insts.try_push(s0)!;
             insts.try_push(s1)!;
+        } else {
+            var cf = MachInstFlags.empty();
+            cf.is_copy = true;
+            let cid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_rr64.code(),
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(ret0, RegClass.gpr64)]
+                        .as_slice(),
+                    .flags = cf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(cid)!;
         }
     }
 
@@ -932,12 +942,8 @@ where
                 }
             }
         }
-        let ret0 = if ret_abi == FLOW_RET_ABI_PAIR16 {
-            self.func.try_new_vreg(RegClass.gpr64)! {
-                _ => return error X86CodegenErr.MachIrFailure,
-            }
-        } else {
-            dst
+        let ret0 = self.func.try_new_vreg(RegClass.gpr64)! {
+            _ => return error X86CodegenErr.MachIrFailure,
         }
         var call_ops = Vec<MachOperand, .A = A, .allocator = alloc>.new();
         call_ops.try_push(MachOperand.fixed_def_reg(ret0, RegClass.gpr64, PReg.gp(0u8).unwrap()))!;
@@ -1033,6 +1039,20 @@ where
             }
             insts.try_push(s0)!;
             insts.try_push(s1)!;
+        } else {
+            var cf = MachInstFlags.empty();
+            cf.is_copy = true;
+            let cid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_rr64.code(),
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(ret0, RegClass.gpr64)]
+                        .as_slice(),
+                    .flags = cf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(cid)!;
         }
     }
 
@@ -1454,15 +1474,31 @@ where
             bb.edge_args.clear();
             bb.has_terminator.* = false;
         } else {
+            let raw_err = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
             let id = self
                 .func
                 .try_push_inst(
                     X86MachOp.nop.code(),
-                    [MachOperand.fixed_def_reg(dst, RegClass.gpr64, PReg.gp(2u8).unwrap())].as_slice(),
+                    [MachOperand.fixed_def_reg(raw_err, RegClass.gpr64, PReg.gp(2u8).unwrap())].as_slice(),
                 )! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
             bb.insts.try_push(id)!;
+            var cf = MachInstFlags.empty();
+            cf.is_copy = true;
+            let cid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_rr64.code(),
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(raw_err, RegClass.gpr64)]
+                        .as_slice(),
+                    .flags = cf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            bb.insts.try_push(cid)!;
         }
     }
 

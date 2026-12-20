@@ -1266,6 +1266,9 @@ where
                     else => r_r,
                 }
                 let lt = self.try_copy_gpr(insts, l_norm)!;
+                let res_tmp = self.func.try_new_vreg(RegClass.gpr64)! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
                 let dst_p = if is_rem { PReg.gp(2u8).unwrap() } else { PReg.gp(0u8).unwrap() }
                 let clob_p = if is_rem { PReg.gp(0u8).unwrap() } else { PReg.gp(2u8).unwrap() }
                 var flags = MachInstFlags.empty();
@@ -1273,7 +1276,7 @@ where
                 flags.defs_flags = true;
                 let ops =
                     [
-                        MachOperand.fixed_def_reg(dst, RegClass.gpr64, dst_p),
+                        MachOperand.fixed_def_reg(res_tmp, RegClass.gpr64, dst_p),
                         MachOperand.fixed_use_reg(lt, RegClass.gpr64, PReg.gp(0u8).unwrap()),
                         MachOperand.use_reg(r_norm, RegClass.gpr64),
                         MachOperand.clobber(clob_p, RegClass.gpr64),
@@ -1282,6 +1285,22 @@ where
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
                 insts.try_push(id)!;
+                var cf = MachInstFlags.empty();
+                cf.is_copy = true;
+                let cid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.mov_rr64.code(),
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(res_tmp, RegClass.gpr64),
+                        ]
+                            .as_slice(),
+                        .flags = cf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(cid)!;
             },
             .int_add or .int_sub or .int_mul or .bit_and or .bit_or or .bit_xor => {
                 -- Unscaled materialized `base + idx`: record `[base + idx*1 + disp]` SIB metadata for downstream loads/stores.
