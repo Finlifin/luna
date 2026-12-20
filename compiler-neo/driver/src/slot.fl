@@ -194,7 +194,16 @@ test mml_slot_delivery {
     if response.exit_code != 0i32 {
         std.panic.panic("{}", response.diagnostics[0usize].message.as_str());
     }
-    std.panic.assert(response.payload.as_str().contains("(slot-v1 (ok) (store 7 0) (error) (fork 1 2))"));
+    let file = std.fs.read_str("formal/slot-v1.sexp").unwrap();
+    let fixture = String<>.from_utf8(file.as_slice()).unwrap();
+    let proof =
+        std
+            .fmt
+            .format(
+                "(mml (expected 7) {} (source_iir_proof MmLReplayed) (backend_transform_trust unclaimed))",
+                fixture.as_str().trim(),
+            );
+    std.panic.assert(response.payload.as_str().contains(proof.as_str()));
     std.panic.assert_eq(probe(example, 8u8).exit_code, 1i32);
 }
 
