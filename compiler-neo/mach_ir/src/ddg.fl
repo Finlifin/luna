@@ -5,7 +5,7 @@
 -}
 use errors.SchedErr;
 use ids.{MachBlockId, MachInstId, PReg, VReg}
-use ir.{MachFunc, MachOperand, OperandRole}
+use ir.{MachFunc, MachOperand, OperandRole, RegTargetConfig}
 use luna_base.deliver_domain_alloc;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
@@ -256,6 +256,25 @@ fn compute_heights_and_verify_acyclic(ddg: *MachDdg<>) -> !SchedErr void {
     }
 }
 
+fn record_preg_write(
+    arcs: *Vec<RawArc>,
+    preg_last_def: *Array<?u16, 73usize>,
+    preg_readers: *Vec<Vec<u16>>,
+    pf: usize,
+    i: usize,
+) {
+    if preg_readers.get_ref(pf) is pr? do {
+        for ri in 0usize..pr.len() {
+            push_arc(arcs, pr.get(ri).unwrap().as(usize), i, 0u16, .anti_war, 1u8);
+        }
+        pr.clear();
+    }
+    if preg_last_def[pf].* is pd? do {
+        push_arc(arcs, pd.as(usize), i, 1u16, .output_waw, 1u8);
+    }
+    preg_last_def[pf].* = i.as(u16);
+}
+
 -- Build CSR DDG for a single basic block using precomputed per-instruction latencies.
 -- Disjoint HO-DOSL `mem_chain` values emit ZERO memory dependence edges.
 pub fn build_block_ddg_latencies(
@@ -263,6 +282,7 @@ pub fn build_block_ddg_latencies(
     block: MachBlockId,
     latencies: Slice<u16>,
     .post_ra: bool = false,
+    .target: RegTargetConfig = RegTargetConfig.x86_64_sysv(),
 ) -> !SchedErr MachDdg<> where A :- Allocator, quote alloc: lift *A {
     let insts = func.block_inst_slice(block);
     let n = insts.len();
@@ -493,16 +513,7 @@ pub fn build_block_ddg_latencies(
                     vreg_def_local.set(v.index(), i.as(u16));
                     if op.reg_class == .flags {
                         explicit_flags_def = true;
-                        if preg_readers.get_ref(flags_pf) is pr? do {
-                            for ri in 0usize..pr.len() {
-                                push_arc(arcs.ref, pr.get(ri).unwrap().as(usize), i, 0u16, .anti_war, 1u8);
-                            }
-                            pr.clear();
-                        }
-                        if preg_last_def[flags_pf].* is pd? do {
-                            push_arc(arcs.ref, pd.as(usize), i, 1u16, .output_waw, 1u8);
-                        }
-                        preg_last_def[flags_pf].* = i.as(u16);
+                        record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, flags_pf, i);
                     } else if post_ra {
                         if func.assigned_loc(v) is loc? do {
                             if loc.as_reg() is p? do {
@@ -510,23 +521,7 @@ pub fn build_block_ddg_latencies(
                                 if pf == flags_pf {
                                     explicit_flags_def = true;
                                 }
-                                if preg_readers.get_ref(pf) is pr? do {
-                                    for ri in 0usize..pr.len() {
-                                        push_arc(
-                                            arcs.ref,
-                                            pr.get(ri).unwrap().as(usize),
-                                            i,
-                                            0u16,
-                                            .anti_war,
-                                            1u8,
-                                        );
-                                    }
-                                    pr.clear();
-                                }
-                                if preg_last_def[pf].* is pd? do {
-                                    push_arc(arcs.ref, pd.as(usize), i, 1u16, .output_waw, 1u8);
-                                }
-                                preg_last_def[pf].* = i.as(u16);
+                                record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, pf, i);
                             }
                         }
                     }
@@ -536,16 +531,7 @@ pub fn build_block_ddg_latencies(
                     if pf == flags_pf {
                         explicit_flags_def = true;
                     }
-                    if preg_readers.get_ref(pf) is pr? do {
-                        for ri in 0usize..pr.len() {
-                            push_arc(arcs.ref, pr.get(ri).unwrap().as(usize), i, 0u16, .anti_war, 1u8);
-                        }
-                        pr.clear();
-                    }
-                    if preg_last_def[pf].* is pd? do {
-                        push_arc(arcs.ref, pd.as(usize), i, 1u16, .output_waw, 1u8);
-                    }
-                    preg_last_def[pf].* = i.as(u16);
+                    record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, pf, i);
                 }
             } else if op.role == .clobber_preg {
                 if op.as_fixed_preg() is cp? do {
@@ -553,32 +539,38 @@ pub fn build_block_ddg_latencies(
                     if pf == flags_pf {
                         explicit_flags_def = true;
                     }
-                    if preg_readers.get_ref(pf) is pr? do {
-                        for ri in 0usize..pr.len() {
-                            push_arc(arcs.ref, pr.get(ri).unwrap().as(usize), i, 0u16, .anti_war, 1u8);
-                        }
-                        pr.clear();
-                    }
-                    if preg_last_def[pf].* is pd? do {
-                        push_arc(arcs.ref, pd.as(usize), i, 1u16, .output_waw, 1u8);
-                    }
-                    preg_last_def[pf].* = i.as(u16);
+                    record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, pf, i);
                 }
             }
         }
 
         let writes_flags = row.flags.defs_flags or row.flags.is_macro_fusible or row.flags.is_call;
         if writes_flags and not explicit_flags_def {
-            if preg_readers.get_ref(flags_pf) is pr? do {
-                for ri in 0usize..pr.len() {
-                    push_arc(arcs.ref, pr.get(ri).unwrap().as(usize), i, 0u16, .anti_war, 1u8);
+            record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, flags_pf, i);
+        }
+
+        -- Implicit ABI caller-saved physical-register clobbers on `is_call` (matching `ra_verify`):
+        -- emits WAR from prior readers and WAW to/from writers so neither Pre-RA fixed constraints
+        -- nor Post-RA scheduling can ever hoist or sink caller-saved register ops across a call.
+        if row.flags.is_call {
+            for hw in 0u8..32u8 {
+                let bit = 1u32.wrapping_shl(hw.as(u32));
+                if builtin.math.bit_and(target.gpr_caller_saved_mask, bit) != 0u32 {
+                    if PReg.gp(hw) is p? do {
+                        record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, p.flat_index(), i);
+                    }
                 }
-                pr.clear();
+                if builtin.math.bit_and(target.vec_caller_saved_mask, bit) != 0u32 {
+                    if PReg.vec_reg(hw) is p? do {
+                        record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, p.flat_index(), i);
+                    }
+                }
             }
-            if preg_last_def[flags_pf].* is pd? do {
-                push_arc(arcs.ref, pd.as(usize), i, 1u16, .output_waw, 1u8);
+            for hw in 0u8..8u8 {
+                if PReg.kmask_reg(hw) is p? do {
+                    record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, p.flat_index(), i);
+                }
             }
-            preg_last_def[flags_pf].* = i.as(u16);
         }
 
         -- 4. Pin terminator at the very end of the block.
@@ -609,6 +601,7 @@ pub fn build_block_ddg(
     block: MachBlockId,
     lat_of: fn(u16) -> u16,
     .post_ra: bool = false,
+    .target: RegTargetConfig = RegTargetConfig.x86_64_sysv(),
 ) -> !SchedErr MachDdg<> where A :- Allocator, quote alloc: lift *A {
     let insts = func.block_inst_slice(block);
     var lats = Vec<u16>.new();
@@ -616,7 +609,7 @@ pub fn build_block_ddg(
         let op = func.inst_row(insts[i].*).unwrap().opcode;
         lats.push(lat_of(op));
     }
-    build_block_ddg_latencies(func, block, lats.as_slice(), .post_ra = post_ra)
+    build_block_ddg_latencies(func, block, lats.as_slice(), .post_ra = post_ra, .target = target)
 }
 
 -- Shobaki CC '22 optimality-preserving DDG graph transformations:

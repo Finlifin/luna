@@ -142,7 +142,7 @@ pub fn schedule_pre_ra(
 ) -> !SchedErr PreRaSchedResult where A :- Allocator, quote alloc: lift *A {
     let insts = func.block_inst_slice(block);
     let n = insts.len();
-    var ddg = build_block_ddg(func, block, lat_of, .post_ra = false)!;
+    var ddg = build_block_ddg(func, block, lat_of, .post_ra = false, .target = target)!;
     let reductions = apply_cc22_reductions(ddg.ref, func, block)!;
 
     let vcount = func.vreg_count();
@@ -385,6 +385,7 @@ pub fn schedule_post_ra(
     block: MachBlockId,
     profile: MicroArchProfile,
     desc_of: fn(u16) -> SchedInstDesc,
+    .target: RegTargetConfig = RegTargetConfig.x86_64_sysv(),
 ) -> !SchedErr PostRaSchedResult where A :- Allocator, quote alloc: lift *A {
     let insts = func.block_inst_slice(block);
     let n = insts.len();
@@ -434,7 +435,7 @@ pub fn schedule_post_ra(
         let op = func.inst_row(insts[i].*).unwrap().opcode;
         lats.push(desc_of(op).latency.as(u16));
     }
-    var ddg = build_block_ddg_latencies(func, block, lats.as_slice(), .post_ra = true)!;
+    var ddg = build_block_ddg_latencies(func, block, lats.as_slice(), .post_ra = true, .target = target)!;
     var table = X64ReservationTable.new(profile.issue_width());
 
     -- Identify macro-fusion partner: if instruction u has a `macro_fuse` edge to terminator t,

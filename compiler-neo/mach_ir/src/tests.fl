@@ -2409,3 +2409,124 @@ test chordal_tied_def_live_across_call_avoids_caller_saved_and_fixed_def_rax {
     std.panic.assert_eq(f2.assigned_loc(u_ret).unwrap(), PhysLoc.from_reg(rax));
     verify_allocation(f2.ref, target).unwrap();
 }
+
+test post_ra_scheduler_never_hoists_caller_saved_def_above_call {
+    -- Regression for #285: Post-RA DDG must emit WAR/WAW edges for implicit `is_call`
+    -- caller-saved physical-register clobbers so `schedule_post_ra` never hoists post-call
+    -- defs (`rcx`, `rdx`) above `call_sym` and never sinks pre-call reads (`rcx`) below it.
+    var strings = StringPool<>.new();
+    let sym = strings.intern("demo.post_ra_call_clobber").unwrap();
+    var f = MachFunc<>.new(sym);
+    let b0 = f.add_block().unwrap();
+    let v_arg = f.new_vreg(.gpr64).unwrap();
+    let v_saved = f.new_vreg(.gpr64).unwrap();
+    let v_ret = f.new_vreg(.gpr64).unwrap();
+    let v_after1 = f.new_vreg(.gpr64).unwrap();
+    let v_after2 = f.new_vreg(.gpr64).unwrap();
+    let v_sum = f.new_vreg(.gpr64).unwrap();
+
+    let rax = PReg.gp(0u8).unwrap();
+    let rcx = PReg.gp(1u8).unwrap();
+    let rdx = PReg.gp(2u8).unwrap();
+    let rbx = PReg.gp(3u8).unwrap();
+    let target = RegTargetConfig.x86_64_flurry_fast();
+
+    var copy_f = MachInstFlags.empty();
+    copy_f.is_copy = true;
+    var call_f = MachInstFlags.empty();
+    call_f.is_call = true;
+    var ret_f = MachInstFlags.empty();
+    ret_f.is_terminator = true;
+
+    -- i0: pre-call read of caller-saved `rcx` into callee-saved `rbx`
+    let i0 =
+        f
+            .push_inst(
+                3u16,
+                [MachOperand.def_reg(v_saved, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+
+    -- i1: call clobbering all caller-saved GPR/VEC/KMASK regs, defining `rax`
+    let i1 =
+        f
+            .push_inst(9u16, [MachOperand.fixed_def_reg(v_ret, .gpr64, rax)].as_slice(), .flags = call_f)
+            .unwrap();
+
+    -- i2/i3: pure post-call defs into caller-saved `rcx` and `rdx` (high-latency opcode 2u16
+    -- so list scheduler would aggressively hoist them above `i1` without WAW clobber edges!)
+    let i2 = f.push_inst(2u16, [MachOperand.def_reg(v_after1, .gpr64)].as_slice()).unwrap();
+    let i3 = f.push_inst(2u16, [MachOperand.def_reg(v_after2, .gpr64)].as_slice()).unwrap();
+
+    -- i4: consumes post-call defs + call return + callee-saved `v_saved`
+    let i4 =
+        f
+            .push_inst(
+                1u16,
+                [
+                    MachOperand.def_reg(v_sum, .gpr64),
+                    MachOperand.use_reg(v_after1, .gpr64),
+                    MachOperand.use_reg(v_after2, .gpr64),
+                    MachOperand.use_reg(v_ret, .gpr64),
+                    MachOperand.use_reg(v_saved, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let i5 =
+        f
+            .push_inst(8u16, [MachOperand.fixed_use_reg(v_sum, .gpr64, rax)].as_slice(), .flags = ret_f)
+            .unwrap();
+
+    f
+        .set_block_contents(
+            b0,
+            [i0, i1, i2, i3, i4, i5].as_slice(),
+            [v_arg].as_slice(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+
+    f.assign_vreg(v_arg, PhysLoc.from_reg(rcx)).unwrap();
+    f.assign_vreg(v_saved, PhysLoc.from_reg(rbx)).unwrap();
+    f.assign_vreg(v_ret, PhysLoc.from_reg(rax)).unwrap();
+    f.assign_vreg(v_after1, PhysLoc.from_reg(rcx)).unwrap();
+    f.assign_vreg(v_after2, PhysLoc.from_reg(rdx)).unwrap();
+    f.assign_vreg(v_sum, PhysLoc.from_reg(rax)).unwrap();
+
+    verify_allocation(f.ref, target).unwrap();
+
+    let ddg = build_block_ddg(f.ref, b0, test_latency, .post_ra = true, .target = target).unwrap();
+    std.panic.assert(ddg.has_edge(0usize, 1usize));
+    std.panic.assert(ddg.has_edge(1usize, 2usize));
+    std.panic.assert(ddg.has_edge(1usize, 3usize));
+
+    let post = schedule_post_ra(f.ref, b0, .zen4_5, test_sched_desc, .target = target).unwrap();
+    apply_post_ra_schedule(f.ref, b0, post.ref);
+
+    -- Verify ordering: i0 < i1 < i2 and i1 < i3, and full post-sched symbolic verification passes.
+    let sched_insts = f.block_inst_slice(b0);
+    var p0 = 0usize;
+    var p1 = 0usize;
+    var p2 = 0usize;
+    var p3 = 0usize;
+    for idx in 0usize..sched_insts.len() {
+        let cur = sched_insts[idx].*;
+        if cur == i0 {
+            p0 = idx;
+        } else if cur == i1 {
+            p1 = idx;
+        } else if cur == i2 {
+            p2 = idx;
+        } else if cur == i3 {
+            p3 = idx;
+        }
+    }
+    std.panic.assert(p0 < p1);
+    std.panic.assert(p1 < p2);
+    std.panic.assert(p1 < p3);
+    verify_allocation(f.ref, target).unwrap();
+}
