@@ -1524,3 +1524,600 @@ test continuation_intrinsics_enforce_effects_escape_and_read_only_metadata {
     std.panic.assert_eq(out3.summary.memory_effect, 4u8);
     std.panic.assert(not out3.summary.flags.terminates);
 }
+
+-- ── Wave 11 (Sysroot verifier parity: 4 library/ clusters + negative controls) ─
+test wave11_trait_effect_system_opens_bound_while_bounded_and_direct_stay_strict {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let id = ExprId.new(1u32).unwrap();
+    let p0 = Place { root: .param, ordinal: 0u32 }
+
+    -- Trait `Eq` whose `eq` delegates via `.trait_effect`.
+    let iface = fc.decls.add();
+    let eq_name = fc.strings.intern("eq").unwrap();
+    let required = fc.decls.add(.name = eq_name, .exported = true);
+    let req_list = [required];
+    std.panic.assert(fc.decls.set_associated(iface, req_list.as_slice()));
+    var req_words = Vec<u32>.new();
+    Fact { action: .trait_effect, place: p0, target: Place { root: .global, ordinal: required.raw_u32() } }
+        .encode(req_words.ref);
+    std.panic.assert(fc.decls.set_contract(required, req_words.as_slice()));
+
+    -- Impl 1: default `eq_effect` expands to `read(self) and system()` -> open footprint bound.
+    let impl_open = fc.decls.add();
+    let member_open = fc.decls.add(.name = eq_name, .exported = true);
+    let m1_list = [member_open];
+    std.panic.assert(fc.decls.set_associated(impl_open, m1_list.as_slice()));
+    var open_bound = Vec<u32>.new();
+    Fact { action: .read, place: p0 }.encode(open_bound.ref);
+    Fact { action: .system_event, place: Place.EXTERNAL }.encode(open_bound.ref);
+    std
+        .panic
+        .assert(
+            fc.decls.set_contract(member_open, Slice<u32>.empty(), .trait_bound = open_bound.as_slice()),
+        );
+
+    -- Impl 2: overridden `eq_effect` expands to `read(self)` only -> stays strictly bounded.
+    let impl_strict = fc.decls.add();
+    let member_strict = fc.decls.add(.name = eq_name, .exported = true);
+    let m2_list = [member_strict];
+    std.panic.assert(fc.decls.set_associated(impl_strict, m2_list.as_slice()));
+    var strict_bound = Vec<u32>.new();
+    Fact { action: .read, place: p0 }.encode(strict_bound.ref);
+    std
+        .panic
+        .assert(
+            fc
+                .decls
+                .set_contract(member_strict, Slice<u32>.empty(), .trait_bound = strict_bound.as_slice()),
+        );
+
+    -- Trait 2: direct `outcomes read(self) and system()` (NO `.trait_effect`) -> stays strict.
+    let iface_direct = fc.decls.add();
+    let visit_name = fc.strings.intern("visit").unwrap();
+    let req_direct = fc.decls.add(.name = visit_name, .exported = true);
+    let rd_list = [req_direct];
+    std.panic.assert(fc.decls.set_associated(iface_direct, rd_list.as_slice()));
+    std.panic.assert(fc.decls.set_contract(req_direct, open_bound.as_slice()));
+    let impl_direct = fc.decls.add();
+    let member_direct = fc.decls.add(.name = visit_name, .exported = true);
+    let md_list = [member_direct];
+    std.panic.assert(fc.decls.set_associated(impl_direct, md_list.as_slice()));
+
+    var builder = ImplIndexBuilder.new();
+    std
+        .panic
+        .assert(
+            builder
+                .add_for(
+                    fc.pool,
+                    ImplEntry {
+                        impl_decl: impl_open,
+                        trait_decl: iface,
+                        subject: TermId.ty_u8,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            builder
+                .add_for(
+                    fc.pool,
+                    ImplEntry {
+                        impl_decl: impl_strict,
+                        trait_decl: iface,
+                        subject: TermId.ty_u16,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            builder
+                .add_for(
+                    fc.pool,
+                    ImplEntry {
+                        impl_decl: impl_direct,
+                        trait_decl: iface_direct,
+                        subject: TermId.ty_u32,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    fc.impl_index.* = builder.freeze();
+
+    -- 1. Open expanded TraitEffect (`system()`) permits `write(self)`...
+    var g_open = ResourceGraph {}
+    g_open.record(Fact { action: .write, place: p0 }, id).unwrap();
+    check_method(fc, member_open, id, g_open.ref).unwrap();
+
+    -- ...but STILL rejects formal address capture (`connect(self, .external)`).
+    g_open.record(Fact { action: .connect, place: p0, target: Place.EXTERNAL }, id).unwrap();
+    std
+        .panic
+        .assert(check_method(fc, member_open, id, g_open.ref) matches error VerifyErr.TraitContract(_));
+
+    -- 2. Bounded expanded TraitEffect (no `system()`) STILL rejects `write(self)`.
+    var g_strict = ResourceGraph {}
+    g_strict.record(Fact { action: .write, place: p0 }, id).unwrap();
+    std
+        .panic
+        .assert(check_method(fc, member_strict, id, g_strict.ref) matches error VerifyErr.TraitContract(_));
+
+    -- 3. Direct `read(self) and system()` (not `.trait_effect`) STILL rejects `write(self)`.
+    var g_direct = ResourceGraph {}
+    g_direct.record(Fact { action: .write, place: p0 }, id).unwrap();
+    std
+        .panic
+        .assert(check_method(fc, member_direct, id, g_direct.ref) matches error VerifyErr.TraitContract(_));
+}
+
+test wave11_contracts_accept_comptime_and_view_locals_in_effect_blocks {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let ptr_u8 = ptr_of(fc, TermId.ty_u8);
+    let eff_ty = ty(TermId.ty_memory_effect);
+    let decl = fc.decls.add(.exported = true);
+    var b = BodyIrBuilder.new(decl);
+    let p_self = b.push_local(param_meta(ptr_u8)).unwrap();
+    let c_local =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: ty(TermId.ty_usize),
+                    is_param: false,
+                    is_mutable: false,
+                    is_comptime: true,
+                    is_env_param: false,
+                },
+            )
+            .unwrap();
+    let v_local = b.push_local(local_meta(ptr_u8, .mutable = false)).unwrap();
+    let acc = b.push_local(local_meta(eff_ty)).unwrap();
+
+    -- Non-constant comptime local (`1 + 2`).
+    let lit1 = b.push_expr(RawOp.lit_u64, 1u64, ty(TermId.ty_usize));
+    let lit2 = b.push_expr(RawOp.lit_u64, 2u64, ty(TermId.ty_usize));
+    let c_init = b.push_expr(RawOp.int_add, pack2(lit1.raw_u32(), lit2.raw_u32()), ty(TermId.ty_usize));
+    let st_ct = b.push_expr(RawOp.let_op, pack2(c_local.raw_u32(), c_init.raw_u32()), ty(TermId.ty_unit));
+
+    -- View-carrying local via `enum_variant_field_ptr(self, 0, 1)`.
+    let r_self0 = b.local_read(p_self).unwrap();
+    let v_tag = b.push_expr(RawOp.lit_u64, 0u64, ty(TermId.ty_usize));
+    let f_idx = b.push_expr(RawOp.lit_u64, 1u64, ty(TermId.ty_usize));
+    let proj_pkt = [BodyOperand.expr(v_tag), .expr(f_idx)];
+    let proj =
+        b.packet_expr(RawOp.enum_variant_field_ptr, .expr(r_self0), proj_pkt.as_slice(), ptr_u8).unwrap();
+    let st_view = b.push_expr(RawOp.let_op, pack2(v_local.raw_u32(), proj.raw_u32()), ty(TermId.ty_unit));
+
+    -- `var acc = read(self); acc = acc and read(lopt); acc`
+    let r_self1 = b.local_read(p_self).unwrap();
+    let read0_pkt = [BodyOperand.expr(r_self1), .word(u32.MAX)];
+    let read0 = b.packet_expr(RawOp.mem_effect_atomic, .word(0u32), read0_pkt.as_slice(), eff_ty).unwrap();
+    let st_acc0 = b.push_expr(RawOp.let_op, pack2(acc.raw_u32(), read0.raw_u32()), ty(TermId.ty_unit));
+
+    let r_acc0 = b.local_read(acc).unwrap();
+    let r_view = b.local_read(v_local).unwrap();
+    let read1_pkt = [BodyOperand.expr(r_view), .word(u32.MAX)];
+    let read1 = b.packet_expr(RawOp.mem_effect_atomic, .word(0u32), read1_pkt.as_slice(), eff_ty).unwrap();
+    let joined = b.push_expr(RawOp.mem_effect_join, pack2(r_acc0.raw_u32(), read1.raw_u32()), eff_ty);
+    let st_acc1 =
+        b.push_expr(RawOp.assign_local, pack2(acc.raw_u32(), joined.raw_u32()), ty(TermId.ty_unit));
+
+    let r_acc1 = b.local_read(acc).unwrap();
+    let stmts = [st_ct, st_view, st_acc0, st_acc1];
+    let eff_blk = b.block(stmts.as_slice(), r_acc1, eff_ty).unwrap();
+    let ret_u = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_unit));
+    let out_exprs = [eff_blk];
+    var contract = BodyContracts.EMPTY;
+    contract.outcomes_exprs = b.push_exprs(out_exprs.as_slice()).unwrap();
+    b.set_contracts(contract).unwrap();
+    let body = b.finish(ret_u).unwrap();
+    let words = contracts.public_contract(body.ref, .pool = fc.pool).unwrap();
+    var decoded = oracle.Draft.seed();
+    decoded.decode(words.as_slice()).unwrap();
+    let p0 = Place { root: .param, ordinal: 0u32 }
+    let p0_f1 = p0.project(1u32, ret_u).unwrap();
+    std.panic.assert(Fact { action: .read, place: p0 }.permits(decoded.facts.as_slice()));
+    std.panic.assert(Fact { action: .read, place: p0_f1 }.permits(decoded.facts.as_slice()));
+}
+
+test wave11_indirect_buffer_kill_renews_container_result_and_kills_prior_views {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let ptr_u32 = ptr_of(fc, TermId.ty_u32);
+    let site = ExprId.new(1u32).unwrap();
+    let p0 = Place { root: .param, ordinal: 0u32 }
+    let p1 = Place { root: .param, ordinal: 1u32 }
+    let self_deref = p0.pointee(site).unwrap();
+    let self_buf = p0.project(0u32, site).unwrap().pointee(site).unwrap();
+    let other_buf = p1.project(0u32, site).unwrap().pointee(site).unwrap();
+
+    -- `&self.* *u32` return reachability term.
+    let b_self = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let w_deref = [b_self.raw_u32(), u32.MAX];
+    let p_deref = fc.pool.intern(RawTermTag.runtime_field, 0u32, w_deref.as_slice());
+    let reach_words = [ptr_u32.core.raw_u32(), TermId.ty_reachability.raw_u32(), p_deref.raw_u32()];
+    let reach_ret = fc.pool.intern(RawTermTag.refinement, 0u32, reach_words.as_slice());
+
+    -- 1. `replace(*self) -> &self.* *u32` with `write(self)` + `kill(self.raw_addr.*)`.
+    let rep_decl = fc.decls.add(.exported = true);
+    let rep_params = [ptr_u32.core];
+    set_fn_sig(fc, rep_decl, rep_params.as_slice(), reach_ret);
+    let rep_sig = ty(fc.signature(rep_decl).unwrap().unwrap().term());
+    var rep_words = Vec<u32>.new();
+    Fact { action: .write, place: p0 }.encode(rep_words.ref);
+    Fact { action: .kill, place: self_buf }.encode(rep_words.ref);
+    std.panic.assert(fc.decls.set_contract(rep_decl, rep_words.as_slice()));
+    let rep_draft = oracle.Draft.from_declaration(fc, rep_decl).unwrap();
+    std.panic.assert_eq(rep_draft.renewed_results.len(), 1usize);
+    std.panic.assert_eq(rep_draft.renewed_results.get(0usize).unwrap(), self_deref);
+
+    -- Positive: `let r = c.replace(); r.*` succeeds (result is attached AFTER `kill(self.raw_addr.*)`).
+    let f_ok = fc.decls.add();
+    var b_ok = BodyIrBuilder.new(f_ok);
+    let c_ok = b_ok.push_local(param_meta(ptr_u32)).unwrap();
+    let rc_ok = b_ok.local_read(c_ok).unwrap();
+    let fn_ok = b_ok.push_expr(RawOp.function, rep_decl.raw_u32().as(u64), rep_sig);
+    let a_ok = [rc_ok];
+    let call_ok = b_ok.call(fn_ok, a_ok.as_slice(), ptr_u32).unwrap();
+    let deref_ok = b_ok.push_expr(RawOp.read_ptr, call_ok.raw_u32().as(u64), ty(TermId.ty_u32));
+    let body_ok = b_ok.finish(deref_ok).unwrap();
+    let cfg_ok = build_cfg(body_ok.ref).unwrap();
+    verify_memory_effects(fc, body_ok.ref, cfg_ok.ref, Slice<CleanupSite>.empty()).unwrap();
+
+    -- Negative control A: `let old = c.replace(); let _ = c.replace(); old.*` STILL fails `UseAfterKill`.
+    let f_stale = fc.decls.add();
+    var b_st = BodyIrBuilder.new(f_stale);
+    let c_st = b_st.push_local(param_meta(ptr_u32)).unwrap();
+    let old_l = b_st.push_local(local_meta(ptr_u32)).unwrap();
+    let rc1 = b_st.local_read(c_st).unwrap();
+    let fn1 = b_st.push_expr(RawOp.function, rep_decl.raw_u32().as(u64), rep_sig);
+    let a1 = [rc1];
+    let call1 = b_st.call(fn1, a1.as_slice(), ptr_u32).unwrap();
+    let let_old = b_st.push_expr(RawOp.let_op, pack2(old_l.raw_u32(), call1.raw_u32()), ty(TermId.ty_unit));
+    let rc2 = b_st.local_read(c_st).unwrap();
+    let fn2 = b_st.push_expr(RawOp.function, rep_decl.raw_u32().as(u64), rep_sig);
+    let a2 = [rc2];
+    let call2 = b_st.call(fn2, a2.as_slice(), ptr_u32).unwrap();
+    let r_old = b_st.local_read(old_l).unwrap();
+    let deref_st = b_st.push_expr(RawOp.read_ptr, r_old.raw_u32().as(u64), ty(TermId.ty_u32));
+    let stmts_st = [let_old, call2];
+    let blk_st = b_st.block(stmts_st.as_slice(), deref_st, ty(TermId.ty_u32)).unwrap();
+    let body_st = b_st.finish(blk_st).unwrap();
+    let cfg_st = build_cfg(body_st.ref).unwrap();
+    std
+        .panic
+        .assert(
+            verify_memory_effects(fc, body_st.ref, cfg_st.ref, Slice<CleanupSite>.empty())
+                matches error VerifyErr.UseAfterKill(_),
+        );
+
+    -- Negative control B: killing a DIFFERENT formal (`param(1).0.*`) stays in `pending` and kills `r`.
+    let rep2_decl = fc.decls.add(.exported = true);
+    let rep2_params = [ptr_u32.core, ptr_u32.core];
+    set_fn_sig(fc, rep2_decl, rep2_params.as_slice(), reach_ret);
+    let rep2_sig = ty(fc.signature(rep2_decl).unwrap().unwrap().term());
+    var rep2_words = Vec<u32>.new();
+    Fact { action: .write, place: p0 }.encode(rep2_words.ref);
+    Fact { action: .kill, place: self_buf }.encode(rep2_words.ref);
+    Fact { action: .kill, place: other_buf }.encode(rep2_words.ref);
+    std.panic.assert(fc.decls.set_contract(rep2_decl, rep2_words.as_slice()));
+
+    let f_alias = fc.decls.add();
+    var b_al = BodyIrBuilder.new(f_alias);
+    let c_al = b_al.push_local(param_meta(ptr_u32)).unwrap();
+    let d_al = b_al.push_local(param_meta(ptr_u32)).unwrap();
+    let rc_al = b_al.local_read(c_al).unwrap();
+    let rd_al = b_al.local_read(d_al).unwrap();
+    let fn_al = b_al.push_expr(RawOp.function, rep2_decl.raw_u32().as(u64), rep2_sig);
+    let a_al = [rc_al, rd_al];
+    let call_al = b_al.call(fn_al, a_al.as_slice(), ptr_u32).unwrap();
+    let deref_al = b_al.push_expr(RawOp.read_ptr, call_al.raw_u32().as(u64), ty(TermId.ty_u32));
+    let body_al = b_al.finish(deref_al).unwrap();
+    let cfg_al = build_cfg(body_al.ref).unwrap();
+    std
+        .panic
+        .assert(
+            verify_memory_effects(fc, body_al.ref, cfg_al.ref, Slice<CleanupSite>.empty())
+                matches error VerifyErr.UseAfterKill(_),
+        );
+}
+
+test wave11_isolated_fresh_local_proves_separation_while_aliased_and_mutated_reject {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let ptr_u32 = ptr_of(fc, TermId.ty_u32);
+    let ptr_ptr = ptr_of(fc, ptr_u32.core);
+    let site = ExprId.new(1u32).unwrap();
+    let p0 = Place { root: .param, ordinal: 0u32 }
+    let p1 = Place { root: .param, ordinal: 1u32 }
+    let p1_buf = p1.project(0u32, site).unwrap().pointee(site).unwrap();
+
+    -- `pub pure fn vec_new() -> *u32` (0 args, empty effect)
+    let new_decl = fc.decls.add(.exported = true);
+    let empty_params = Slice<TermId>.empty();
+    set_fn_sig(fc, new_decl, empty_params, ptr_u32.core, .pure_fn = true);
+    let new_sig = ty(fc.signature(new_decl).unwrap().unwrap().term());
+
+    -- `pub fn opaque_new() -> *u32` (impure default bound)
+    let opq_decl = fc.decls.add(.exported = true);
+    set_fn_sig(fc, opq_decl, empty_params, ptr_u32.core);
+    let opq_sig = ty(fc.signature(opq_decl).unwrap().unwrap().term());
+
+    -- `pub fn read_to_end(*self, *buf)` with `requires separated(self, buf.0.*)` and `outcomes write(self, buf)`
+    let r2e_decl = fc.decls.add(.exported = true);
+    let r2e_params = [ptr_u32.core, ptr_ptr.core];
+    set_fn_sig(fc, r2e_decl, r2e_params.as_slice(), TermId.ty_unit);
+    let r2e_sig = ty(fc.signature(r2e_decl).unwrap().unwrap().term());
+    var r2e_words = Vec<u32>.new();
+    Fact { action: .separated, place: p0, target: p1_buf }.encode(r2e_words.ref);
+    Fact { action: .write, place: p0 }.encode(r2e_words.ref);
+    Fact { action: .write, place: p1 }.encode(r2e_words.ref);
+    std.panic.assert(fc.decls.set_contract(r2e_decl, r2e_words.as_slice()));
+
+    -- Positive A: `var tmp = vec_new(); read_to_end(self, tmp.ref)` passes.
+    let f1 = fc.decls.add();
+    var b1 = BodyIrBuilder.new(f1);
+    let s1 = b1.push_local(param_meta(ptr_u32)).unwrap();
+    let t1 = b1.push_local(local_meta(ptr_u32)).unwrap();
+    let fn_n1 = b1.push_expr(RawOp.function, new_decl.raw_u32().as(u64), new_sig);
+    let c_n1 = b1.call(fn_n1, Slice<ExprId>.empty(), ptr_u32).unwrap();
+    let st_t1 = b1.push_expr(RawOp.let_op, pack2(t1.raw_u32(), c_n1.raw_u32()), ty(TermId.ty_unit));
+    let rs1 = b1.local_read(s1).unwrap();
+    let rt1 = b1.local_read(t1).unwrap();
+    let at1 = b1.push_expr(RawOp.address_of, rt1.raw_u32().as(u64), ptr_ptr);
+    let fn_r1 = b1.push_expr(RawOp.function, r2e_decl.raw_u32().as(u64), r2e_sig);
+    let args1 = [rs1, at1];
+    let call1 = b1.call(fn_r1, args1.as_slice(), ty(TermId.ty_unit)).unwrap();
+    let sm1 = [st_t1];
+    let blk1 = b1.block(sm1.as_slice(), call1, ty(TermId.ty_unit)).unwrap();
+    let body1 = b1.finish(blk1).unwrap();
+    let cfg1 = build_cfg(body1.ref).unwrap();
+    verify_memory_effects(fc, body1.ref, cfg1.ref, Slice<CleanupSite>.empty()).unwrap();
+
+    -- Positive B: distinct direct local `var file = opaque_new(); var out = vec_new(); read_to_end(file.ref, out.ref)` passes.
+    let f2 = fc.decls.add();
+    var b2 = BodyIrBuilder.new(f2);
+    let file2 = b2.push_local(local_meta(ty(TermId.ty_u32))).unwrap();
+    let out2 = b2.push_local(local_meta(ptr_u32)).unwrap();
+    let z2 = b2.push_expr(RawOp.lit_u64, 0u64, ty(TermId.ty_u32));
+    let st_f2 = b2.push_expr(RawOp.let_op, pack2(file2.raw_u32(), z2.raw_u32()), ty(TermId.ty_unit));
+    let fn_n2 = b2.push_expr(RawOp.function, new_decl.raw_u32().as(u64), new_sig);
+    let c_n2 = b2.call(fn_n2, Slice<ExprId>.empty(), ptr_u32).unwrap();
+    let st_o2 = b2.push_expr(RawOp.let_op, pack2(out2.raw_u32(), c_n2.raw_u32()), ty(TermId.ty_unit));
+    let rf2 = b2.local_read(file2).unwrap();
+    let af2 = b2.push_expr(RawOp.address_of, rf2.raw_u32().as(u64), ptr_u32);
+    let ro2 = b2.local_read(out2).unwrap();
+    let ao2 = b2.push_expr(RawOp.address_of, ro2.raw_u32().as(u64), ptr_ptr);
+    let fn_r2 = b2.push_expr(RawOp.function, r2e_decl.raw_u32().as(u64), r2e_sig);
+    let args2 = [af2, ao2];
+    let call2 = b2.call(fn_r2, args2.as_slice(), ty(TermId.ty_unit)).unwrap();
+    let sm2 = [st_f2, st_o2];
+    let blk2 = b2.block(sm2.as_slice(), call2, ty(TermId.ty_unit)).unwrap();
+    let body2 = b2.finish(blk2).unwrap();
+    let cfg2 = build_cfg(body2.ref).unwrap();
+    verify_memory_effects(fc, body2.ref, cfg2.ref, Slice<CleanupSite>.empty()).unwrap();
+
+    -- Negative control A: aliased local `var tmp = self; read_to_end(self, tmp.ref)` STILL fails `E7307`.
+    let f3 = fc.decls.add();
+    var b3 = BodyIrBuilder.new(f3);
+    let s3 = b3.push_local(param_meta(ptr_u32)).unwrap();
+    let t3 = b3.push_local(local_meta(ptr_u32)).unwrap();
+    let rs3_a = b3.local_read(s3).unwrap();
+    let st_t3 = b3.push_expr(RawOp.let_op, pack2(t3.raw_u32(), rs3_a.raw_u32()), ty(TermId.ty_unit));
+    let rs3_b = b3.local_read(s3).unwrap();
+    let rt3 = b3.local_read(t3).unwrap();
+    let at3 = b3.push_expr(RawOp.address_of, rt3.raw_u32().as(u64), ptr_ptr);
+    let fn_r3 = b3.push_expr(RawOp.function, r2e_decl.raw_u32().as(u64), r2e_sig);
+    let args3 = [rs3_b, at3];
+    let call3 = b3.call(fn_r3, args3.as_slice(), ty(TermId.ty_unit)).unwrap();
+    let sm3 = [st_t3];
+    let blk3 = b3.block(sm3.as_slice(), call3, ty(TermId.ty_unit)).unwrap();
+    let body3 = b3.finish(blk3).unwrap();
+    let cfg3 = build_cfg(body3.ref).unwrap();
+    std
+        .panic
+        .assert(
+            verify_memory_effects(fc, body3.ref, cfg3.ref, Slice<CleanupSite>.empty())
+                matches error VerifyErr.SeparationUnproven(_),
+        );
+
+    -- Negative control B: opaque constructor `var tmp = opaque_new(); read_to_end(self, tmp.ref)` STILL fails `E7307`.
+    let f4 = fc.decls.add();
+    var b4 = BodyIrBuilder.new(f4);
+    let s4 = b4.push_local(param_meta(ptr_u32)).unwrap();
+    let t4 = b4.push_local(local_meta(ptr_u32)).unwrap();
+    let fn_o4 = b4.push_expr(RawOp.function, opq_decl.raw_u32().as(u64), opq_sig);
+    let c_o4 = b4.call(fn_o4, Slice<ExprId>.empty(), ptr_u32).unwrap();
+    let st_t4 = b4.push_expr(RawOp.let_op, pack2(t4.raw_u32(), c_o4.raw_u32()), ty(TermId.ty_unit));
+    let rs4 = b4.local_read(s4).unwrap();
+    let rt4 = b4.local_read(t4).unwrap();
+    let at4 = b4.push_expr(RawOp.address_of, rt4.raw_u32().as(u64), ptr_ptr);
+    let fn_r4 = b4.push_expr(RawOp.function, r2e_decl.raw_u32().as(u64), r2e_sig);
+    let args4 = [rs4, at4];
+    let call4 = b4.call(fn_r4, args4.as_slice(), ty(TermId.ty_unit)).unwrap();
+    let sm4 = [st_t4];
+    let blk4 = b4.block(sm4.as_slice(), call4, ty(TermId.ty_unit)).unwrap();
+    let body4 = b4.finish(blk4).unwrap();
+    let cfg4 = build_cfg(body4.ref).unwrap();
+    std
+        .panic
+        .assert(
+            verify_memory_effects(fc, body4.ref, cfg4.ref, Slice<CleanupSite>.empty())
+                matches error VerifyErr.SeparationUnproven(_),
+        );
+
+    -- Negative control C: mutation clears isolation -> second `read_to_end(self, tmp.ref)` STILL fails `E7307`.
+    let f5 = fc.decls.add();
+    var b5 = BodyIrBuilder.new(f5);
+    let s5 = b5.push_local(param_meta(ptr_u32)).unwrap();
+    let t5 = b5.push_local(local_meta(ptr_u32)).unwrap();
+    let fn_n5 = b5.push_expr(RawOp.function, new_decl.raw_u32().as(u64), new_sig);
+    let c_n5 = b5.call(fn_n5, Slice<ExprId>.empty(), ptr_u32).unwrap();
+    let st_t5 = b5.push_expr(RawOp.let_op, pack2(t5.raw_u32(), c_n5.raw_u32()), ty(TermId.ty_unit));
+    let rs5_a = b5.local_read(s5).unwrap();
+    let rt5_a = b5.local_read(t5).unwrap();
+    let at5_a = b5.push_expr(RawOp.address_of, rt5_a.raw_u32().as(u64), ptr_ptr);
+    let fn_r5_a = b5.push_expr(RawOp.function, r2e_decl.raw_u32().as(u64), r2e_sig);
+    let args5_a = [rs5_a, at5_a];
+    let call5_a = b5.call(fn_r5_a, args5_a.as_slice(), ty(TermId.ty_unit)).unwrap();
+    let rs5_b = b5.local_read(s5).unwrap();
+    let rt5_b = b5.local_read(t5).unwrap();
+    let at5_b = b5.push_expr(RawOp.address_of, rt5_b.raw_u32().as(u64), ptr_ptr);
+    let fn_r5_b = b5.push_expr(RawOp.function, r2e_decl.raw_u32().as(u64), r2e_sig);
+    let args5_b = [rs5_b, at5_b];
+    let call5_b = b5.call(fn_r5_b, args5_b.as_slice(), ty(TermId.ty_unit)).unwrap();
+    let sm5 = [st_t5, call5_a];
+    let blk5 = b5.block(sm5.as_slice(), call5_b, ty(TermId.ty_unit)).unwrap();
+    let body5 = b5.finish(blk5).unwrap();
+    let cfg5 = build_cfg(body5.ref).unwrap();
+    std
+        .panic
+        .assert(
+            verify_memory_effects(fc, body5.ref, cfg5.ref, Slice<CleanupSite>.empty())
+                matches error VerifyErr.SeparationUnproven(_),
+        );
+
+    -- Negative control D: record built from `int_add` or non-zero `lit_u64` is NOT isolated (`E7307`).
+    let f6 = fc.decls.add();
+    var b6 = BodyIrBuilder.new(f6);
+    let s6 = b6.push_local(param_meta(ptr_u32)).unwrap();
+    let t6 = b6.push_local(local_meta(ptr_u32)).unwrap();
+    let fake_addr = b6.push_expr(RawOp.lit_u64, 4096u64, ty(TermId.ty_usize));
+    let zero_u = b6.push_expr(RawOp.lit_u64, 0u64, ty(TermId.ty_usize));
+    let sum_addr =
+        b6.push_expr(RawOp.int_add, pack2(fake_addr.raw_u32(), zero_u.raw_u32()), ty(TermId.ty_usize));
+    let rec_pkt = [BodyOperand.word(1u32), .expr(sum_addr)];
+    let fake_rec = b6.packet_expr(RawOp.record, .decl(r2e_decl), rec_pkt.as_slice(), ptr_u32).unwrap();
+    let st_t6 = b6.push_expr(RawOp.let_op, pack2(t6.raw_u32(), fake_rec.raw_u32()), ty(TermId.ty_unit));
+    let rs6 = b6.local_read(s6).unwrap();
+    let rt6 = b6.local_read(t6).unwrap();
+    let at6 = b6.push_expr(RawOp.address_of, rt6.raw_u32().as(u64), ptr_ptr);
+    let fn_r6 = b6.push_expr(RawOp.function, r2e_decl.raw_u32().as(u64), r2e_sig);
+    let args6 = [rs6, at6];
+    let call6 = b6.call(fn_r6, args6.as_slice(), ty(TermId.ty_unit)).unwrap();
+    let sm6 = [st_t6];
+    let blk6 = b6.block(sm6.as_slice(), call6, ty(TermId.ty_unit)).unwrap();
+    let body6 = b6.finish(blk6).unwrap();
+    let cfg6 = build_cfg(body6.ref).unwrap();
+    std
+        .panic
+        .assert(
+            verify_memory_effects(fc, body6.ref, cfg6.ref, Slice<CleanupSite>.empty())
+                matches error VerifyErr.SeparationUnproven(_),
+        );
+}
+
+test wave11_unsafe_ffi_indirect_call_allows_local_ptr_only_in_unsafe_and_rejects_return_escape {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let ptr_i32 = ptr_of(fc, TermId.ty_i32);
+    let abi_sym = fc.strings.intern("system").unwrap();
+
+    -- `^attrs.abi(.system) fn(*i32) -> usize`
+    let ffi_words = [TermId.ty_usize.raw_u32(), 1u32, ptr_i32.core.raw_u32(), 2u32, abi_sym.raw_u32()];
+    let ffi_ty = ty(fc.pool.intern(RawTermTag.function, 0u32, ffi_words.as_slice()));
+
+    -- `^attrs.abi(.system) fn(*i32) -> *i32`
+    let ffi_ret_words = [ptr_i32.core.raw_u32(), 1u32, ptr_i32.core.raw_u32(), 2u32, abi_sym.raw_u32()];
+    let ffi_ret_ty = ty(fc.pool.intern(RawTermTag.function, 0u32, ffi_ret_words.as_slice()));
+
+    -- Safe plain `fn(*i32) -> usize` (no foreign ABI, not unsafe)
+    let plain_words = [TermId.ty_usize.raw_u32(), 1u32, ptr_i32.core.raw_u32(), 2u32];
+    let plain_ty = ty(fc.pool.intern(RawTermTag.function, 0u32, plain_words.as_slice()));
+
+    -- 1. Positive: `unsafe { ffi_fn(count.ref) }` passes.
+    let f_ok = fc.decls.add();
+    var b1 = BodyIrBuilder.new(f_ok);
+    let p_fn1 = b1.push_local(param_meta(ffi_ty)).unwrap();
+    let count1 = b1.push_local(local_meta(ty(TermId.ty_i32))).unwrap();
+    let z1 = b1.push_expr(RawOp.lit_i64, 0u64, ty(TermId.ty_i32));
+    let st1 = b1.push_expr(RawOp.let_op, pack2(count1.raw_u32(), z1.raw_u32()), ty(TermId.ty_unit));
+    let rf1 = b1.local_read(p_fn1).unwrap();
+    let rc1 = b1.local_read(count1).unwrap();
+    let ac1 = b1.push_expr(RawOp.address_of, rc1.raw_u32().as(u64), ptr_i32);
+    let args1 = [ac1];
+    let call1 = b1.call(rf1, args1.as_slice(), ty(TermId.ty_usize)).unwrap();
+    let u1 = b1.push_expr(RawOp.unsafe_scope, call1.raw_u32().as(u64), ty(TermId.ty_usize));
+    let sm1 = [st1];
+    let blk1 = b1.block(sm1.as_slice(), u1, ty(TermId.ty_usize)).unwrap();
+    let body1 = b1.finish(blk1).unwrap();
+    let cfg1 = build_cfg(body1.ref).unwrap();
+    verify_memory_effects(fc, body1.ref, cfg1.ref, Slice<CleanupSite>.empty()).unwrap();
+
+    -- 2. Negative control A: `ffi_fn(count.ref)` OUTSIDE `unsafe` STILL fails `StackEscape` (`E7306`).
+    let f_no_unsafe = fc.decls.add();
+    var b2 = BodyIrBuilder.new(f_no_unsafe);
+    let p_fn2 = b2.push_local(param_meta(ffi_ty)).unwrap();
+    let count2 = b2.push_local(local_meta(ty(TermId.ty_i32))).unwrap();
+    let z2 = b2.push_expr(RawOp.lit_i64, 0u64, ty(TermId.ty_i32));
+    let st2 = b2.push_expr(RawOp.let_op, pack2(count2.raw_u32(), z2.raw_u32()), ty(TermId.ty_unit));
+    let rf2 = b2.local_read(p_fn2).unwrap();
+    let rc2 = b2.local_read(count2).unwrap();
+    let ac2 = b2.push_expr(RawOp.address_of, rc2.raw_u32().as(u64), ptr_i32);
+    let args2 = [ac2];
+    let call2 = b2.call(rf2, args2.as_slice(), ty(TermId.ty_usize)).unwrap();
+    let sm2 = [st2];
+    let blk2 = b2.block(sm2.as_slice(), call2, ty(TermId.ty_usize)).unwrap();
+    let body2 = b2.finish(blk2).unwrap();
+    let cfg2 = build_cfg(body2.ref).unwrap();
+    std
+        .panic
+        .assert(
+            verify_memory_effects(fc, body2.ref, cfg2.ref, Slice<CleanupSite>.empty())
+                matches error VerifyErr.StackEscape(_),
+        );
+
+    -- 3. Negative control B: safe plain `fn(*i32) -> usize` even inside `unsafe` STILL fails `StackEscape`.
+    let f_plain = fc.decls.add();
+    var b3 = BodyIrBuilder.new(f_plain);
+    let p_fn3 = b3.push_local(param_meta(plain_ty)).unwrap();
+    let count3 = b3.push_local(local_meta(ty(TermId.ty_i32))).unwrap();
+    let z3 = b3.push_expr(RawOp.lit_i64, 0u64, ty(TermId.ty_i32));
+    let st3 = b3.push_expr(RawOp.let_op, pack2(count3.raw_u32(), z3.raw_u32()), ty(TermId.ty_unit));
+    let rf3 = b3.local_read(p_fn3).unwrap();
+    let rc3 = b3.local_read(count3).unwrap();
+    let ac3 = b3.push_expr(RawOp.address_of, rc3.raw_u32().as(u64), ptr_i32);
+    let args3 = [ac3];
+    let call3 = b3.call(rf3, args3.as_slice(), ty(TermId.ty_usize)).unwrap();
+    let u3 = b3.push_expr(RawOp.unsafe_scope, call3.raw_u32().as(u64), ty(TermId.ty_usize));
+    let sm3 = [st3];
+    let blk3 = b3.block(sm3.as_slice(), u3, ty(TermId.ty_usize)).unwrap();
+    let body3 = b3.finish(blk3).unwrap();
+    let cfg3 = build_cfg(body3.ref).unwrap();
+    std
+        .panic
+        .assert(
+            verify_memory_effects(fc, body3.ref, cfg3.ref, Slice<CleanupSite>.empty())
+                matches error VerifyErr.StackEscape(_),
+        );
+
+    -- 4. Negative control C: returning pointer from `unsafe { ffi_ret_ptr(count.ref) }` STILL fails `StackEscape`.
+    let f_ret = fc.decls.add();
+    var b4 = BodyIrBuilder.new(f_ret);
+    let p_fn4 = b4.push_local(param_meta(ffi_ret_ty)).unwrap();
+    let count4 = b4.push_local(local_meta(ty(TermId.ty_i32))).unwrap();
+    let z4 = b4.push_expr(RawOp.lit_i64, 0u64, ty(TermId.ty_i32));
+    let st4 = b4.push_expr(RawOp.let_op, pack2(count4.raw_u32(), z4.raw_u32()), ty(TermId.ty_unit));
+    let rf4 = b4.local_read(p_fn4).unwrap();
+    let rc4 = b4.local_read(count4).unwrap();
+    let ac4 = b4.push_expr(RawOp.address_of, rc4.raw_u32().as(u64), ptr_i32);
+    let args4 = [ac4];
+    let call4 = b4.call(rf4, args4.as_slice(), ptr_i32).unwrap();
+    let u4 = b4.push_expr(RawOp.unsafe_scope, call4.raw_u32().as(u64), ptr_i32);
+    let sm4 = [st4];
+    let blk4 = b4.block(sm4.as_slice(), u4, ptr_i32).unwrap();
+    let body4 = b4.finish(blk4).unwrap();
+    let cfg4 = build_cfg(body4.ref).unwrap();
+    std
+        .panic
+        .assert(
+            verify_memory_effects(fc, body4.ref, cfg4.ref, Slice<CleanupSite>.empty())
+                matches error VerifyErr.StackEscape(_),
+        );
+}

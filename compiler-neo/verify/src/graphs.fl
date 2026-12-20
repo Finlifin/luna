@@ -322,6 +322,11 @@ struct DependencyGraph {
     -- True only when every incoming path preserves the entry memory
     -- snapshot used by conditional outcomes. Joins can only lose it.
     entry_preserved: bool = false,
+
+    -- Bitmask of local slots (< 64) known to hold freshly initialized
+    -- isolated values with zero external origins (e.g. `Vec.new()`).
+    -- Cleared on any mutation or connect, and intersected at joins.
+    isolated_mask: u64 = 0u64,
     edges: Vec<Link> = Vec<Link>.new(),
 }
 
@@ -330,7 +335,39 @@ impl DependencyGraph {
     fn copy(*self) -> Self {
         var edges = Vec<Link>.with_capacity(self.edges.len());
         edges.extend_from_slice(self.edges.as_slice());
-        Self { edges: edges, entry_preserved: self.entry_preserved.* }
+        Self { edges: edges, entry_preserved: self.entry_preserved.*, isolated_mask: self.isolated_mask.* }
+    }
+
+    ^attrs.compilation.inline_always
+    fn set_isolated(*self, local: LocalIdx, isolated: bool) {
+        let ord = local.raw_u32();
+        return while ord >= 64u32;
+        let bit = 1u64.wrapping_shl(ord);
+        if isolated {
+            self.isolated_mask.* = builtin.math.bit_or(self.isolated_mask.*, bit);
+        } else {
+            self.isolated_mask.* = builtin.math.bit_and(self.isolated_mask.*, u64.MAX - bit);
+        }
+    }
+
+    ^attrs.compilation.inline_always
+    fn clear_isolated_place(*self, p: Place) {
+        return while p.root != .stack or p.ordinal >= 64u32;
+        let bit = 1u64.wrapping_shl(p.ordinal);
+        self.isolated_mask.* = builtin.math.bit_and(self.isolated_mask.*, u64.MAX - bit);
+    }
+
+    ^attrs.compilation.inline_always
+    fn is_isolated_local(*self, local: LocalIdx) -> bool {
+        let ord = local.raw_u32();
+        return false while ord >= 64u32;
+        builtin.math.bit_and(self.isolated_mask.*, 1u64.wrapping_shl(ord)) != 0u64
+    }
+
+    ^attrs.compilation.inline_always
+    fn is_isolated_indirect(*self, p: Place) -> bool {
+        return false while p.root != .stack or p.indirect == 0u32 or p.ordinal >= 64u32;
+        builtin.math.bit_and(self.isolated_mask.*, 1u64.wrapping_shl(p.ordinal)) != 0u64
     }
 
     fn insert(*self, link: Link) -> bool {
@@ -370,8 +407,12 @@ impl DependencyGraph {
     }
 
     fn join(*self, incoming: *Self) -> bool {
-        var changed = self.entry_preserved.* and not incoming.entry_preserved.*;
+        let next_isolated = builtin.math.bit_and(self.isolated_mask.*, incoming.isolated_mask.*);
+        var changed =
+            (self.entry_preserved.* and not incoming.entry_preserved.*)
+                or next_isolated != self.isolated_mask.*;
         self.entry_preserved.* = self.entry_preserved.* and incoming.entry_preserved.*;
+        self.isolated_mask.* = next_isolated;
         let n = incoming.edges.len();
         for i in 0usize..n {
             changed = self.insert(incoming.edges[i].*) or changed;
@@ -552,6 +593,7 @@ impl DependencyGraph {
         .fc: ?*luna_fcu.Fcu = null,
         .body: ?*luna_body_ir.BodyIr = null,
     ) {
+        self.clear_isolated_place(p);
         return while self.edges.is_empty();
         for i in 0usize..self.edges.len() {
             var link = self.edges[i].*;
@@ -596,9 +638,13 @@ impl DependencyGraph {
             .kill => self.invalidate(fact.place, at, .resources = resources, .fc = fc, .body = body),
             .move => self.invalidate(fact.place, at),
             .write => self.invalidate(fact.place, at, .layout_only = true),
-            .connect if fact.target.root == .stack => {
-                let slot = LocalIdx.new(fact.target.ordinal).ok_or(VerifyErr.CfgMalformed)!;
-                self.depend(.local(slot), fact.place, .created = at);
+            .connect => {
+                self.clear_isolated_place(fact.place);
+                if fact.target.root == .stack {
+                    self.clear_isolated_place(fact.target);
+                    let slot = LocalIdx.new(fact.target.ordinal).ok_or(VerifyErr.CfgMalformed)!;
+                    self.depend(.local(slot), fact.place, .created = at);
+                }
             },
             _ => {},
         }

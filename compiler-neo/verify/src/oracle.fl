@@ -339,7 +339,14 @@ impl Draft {
             if fact.action == .write and path.reached_through(fact.place) {
                 write_owner = true;
             }
-            if fact.action == .kill and fact.place == path {
+            if
+                fact.action == .kill
+                    and (fact.place == path
+                        or (fact.place.root == path.root
+                            and fact.place.ordinal == path.ordinal
+                            and fact.place.indirect != 0u32
+                            and not fact.place.disjoint(path)))
+            {
                 kill_target = true;
             }
         }

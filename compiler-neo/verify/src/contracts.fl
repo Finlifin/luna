@@ -195,11 +195,7 @@ fn view_step(
             let meta = body.locals_slice().get(local.index()).ok_or(VerifyErr.CfgMalformed)!;
             return error VerifyErr.CfgMalformed while meta.is_param or meta.is_env_param;
             if meta.is_comptime {
-                let init = BodyExprView<.body = body> { id: value }
-                if init is .constant(_) do {
-                    return;
-                }
-                return error VerifyErr.CfgMalformed;
+                return;
             }
             return error VerifyErr.CfgMalformed while meta.ty.core != TermId.ty_memory_view;
             var paths = Vec<Place>.new();
@@ -467,6 +463,18 @@ fn views(
                 out.set(i, out.get(i).unwrap().project(index, id)!);
             }
         },
+        .reflection(.projection { op: .enum_variant_field_ptr, subject, variant: _, field }) => {
+            let first = out.len();
+            views(pool, body, subject, out, depth + 1u32, .bindings = bindings, .slot = slot)!;
+            if memory_effects.field_index(body, field) is index? do {
+                for i in first..out.len() {
+                    out.set(i, out.get(i).unwrap().project(index, id)!);
+                }
+            }
+        },
+        .arithmetic(.convert { value: x, ... }) => {
+            views(pool, body, x, out, depth + 1u32, .bindings = bindings, .slot = slot)!;
+        },
         .aggregate(.field { op: _, value: x, index }) or .memory(.field { op: _, pointer: x, index }) => {
             let first = out.len();
             views(pool, body, x, out, depth + 1u32, .bindings = bindings, .slot = slot)!;
@@ -613,7 +621,7 @@ fn effect_step(
     id: ExprId,
     scope: *Vec<EffectBinding>,
     depth: u32,
-    bindings: Slice<Binding>,
+    bindings: *Vec<Binding>,
     choices: ?Slice<Place>,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
@@ -640,13 +648,28 @@ fn effect_step(
             let meta = body.locals_slice().get(local.index()).ok_or(VerifyErr.CfgMalformed)!;
             return error VerifyErr.CfgMalformed while meta.is_param or meta.is_env_param;
             if meta.is_comptime {
-                let init = BodyExprView<.body = body> { id: value }
-                if init is .constant(_) do {
-                    return;
-                }
-                return error VerifyErr.CfgMalformed;
+                return;
             }
-            return error VerifyErr.CfgMalformed while meta.ty.core != TermId.ty_memory_effect;
+            if meta.ty.core != TermId.ty_memory_effect {
+                var paths = Vec<Place>.new();
+                views(pool, body, value, paths.ref, depth + 1u32, .bindings = bindings.as_slice())!;
+                var i = bindings.len();
+                while i > 0usize {
+                    i -= 1usize;
+                    if bindings.get(i).unwrap().local == local {
+                        let _ = bindings.swap_remove(i);
+                    }
+                }
+                return error VerifyErr
+                    .MemoryBudgetExceeded(id) while bindings.len() + paths.len() >= 65536usize;
+                if paths.is_empty() {
+                    bindings.push(Binding { local: local, origin: null });
+                }
+                for j in 0usize..paths.len() {
+                    bindings.push(Binding { local: local, origin: paths.get(j) });
+                }
+                return;
+            }
             var next = Vec<Fact>.new();
             collect(
                 pool,
@@ -655,7 +678,7 @@ fn effect_step(
                 next.ref,
                 depth + 1u32,
                 false,
-                .bindings = bindings,
+                .bindings = bindings.as_slice(),
                 .choices = choices,
                 .effect_bindings = scope.as_slice(),
             )!;
@@ -700,6 +723,8 @@ fn collect(
                 )!;
                 return;
             }
+            var view_scope = Vec<Binding>.new();
+            view_scope.extend_from_slice(bindings);
             var scope = Vec<EffectBinding>.new();
             for i in 0usize..effect_bindings.len() {
                 var copied = Vec<Fact>.new();
@@ -713,7 +738,7 @@ fn collect(
                     extra_expr(body, statements, i)!,
                     scope.ref,
                     depth + 1u32,
-                    bindings,
+                    view_scope.ref,
                     choices,
                 )!;
             }
@@ -724,7 +749,7 @@ fn collect(
                 out,
                 depth + 1u32,
                 false,
-                .bindings = bindings,
+                .bindings = view_scope.as_slice(),
                 .choices = choices,
                 .effect_bindings = scope.as_slice(),
             )!;

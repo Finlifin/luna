@@ -45,6 +45,8 @@ struct Analysis {
     async_arm: ?ExprId = null,
     captures: ExtraSlice = ExtraSlice.EMPTY,
     escaping_exit: bool = false,
+    is_unsafe: bool = false,
+    isolated_exprs: Vec<bool> = Vec<bool>.new(),
     empty_views: ?*pipeline.EmptyViews = null,
     ptc: ?*luna_resolution.PtcSolver = null,
 }
@@ -241,6 +243,62 @@ fn read_only_contract(draft: *Draft) -> bool {
     true
 }
 
+fn in_unsafe_scope(body: *BodyIr, cfg: *Cfg, id: ExprId, fn_unsafe: bool) -> bool {
+    return true while fn_unsafe and cfg.reachable(id);
+    var parent = cfg.parent(id);
+    while parent is current? do {
+        let op = body.op_of(current).unwrap();
+        break while op == RawOp.closure;
+        return true while op == RawOp.unsafe_scope;
+        parent = cfg.parent(current);
+    }
+    false
+}
+
+fn is_unsafe_or_ffi_fn(pool: *SemanticPool, sig: TermId) -> bool {
+    var t = sig;
+    var seen_unsafe = false;
+    while true {
+        let tag = pool.tag_of(t);
+        if tag == RawTermTag.function {
+            return seen_unsafe or pool.function_abi(t).is_some();
+        }
+        if tag == RawTermTag.unsafe_function {
+            seen_unsafe = true;
+        }
+        return false while not (tag
+            matches .comptime_function
+            or .unsafe_function
+            or .pure_function
+            or .nf_function
+            or .nf_function_collected);
+        let raw = if tag == RawTermTag.nf_function_collected {
+            let w? = pool.extra_word(t, 0usize) else { return false; }
+            w
+        } else {
+            pool.data_of(t)
+        }
+        let next? = TermId.from_raw(raw) else { return false; }
+        t = next;
+    }
+    false
+}
+
+fn isolated_disjoint(other: Place, local_ordinal: u32) -> bool {
+    return true while other.direct_global()
+        or other.direct_constant()
+        or (other.root matches .param or .env_param or .impl_quote);
+    other.direct_private() and (other.root != .stack or other.ordinal != local_ordinal)
+}
+
+fn isolated_facts(facts: Slice<Fact>) -> bool {
+    for i in 0usize..facts.len() {
+        let act = facts[i].action.*;
+        return false while not (act matches .empty or .separated or .sub_view or .capability);
+    }
+    true
+}
+
 impl Analysis {
     fn capture(*self, index: u32) -> !VerifyErr LocalIdx {
         let slots = self.captures.*;
@@ -255,6 +313,7 @@ impl Analysis {
         while pos < packet.end_usize() {
             return error VerifyErr.CfgMalformed while packet.end_usize() - pos < 4usize;
             let local = LocalIdx.new(words[pos].*).ok_or(VerifyErr.CfgMalformed)!;
+            graph.set_isolated(local, false);
             let source = if ExprId.new(words[pos + 3usize].*) is init? do {
                 Slot.register(init)
             } else {
@@ -338,11 +397,23 @@ impl Analysis {
         id: ExprId,
         items: ExtraSlice,
         stride: usize,
+        .track_isolated: bool = false,
     ) -> !VerifyErr void {
         let body = self.body.*;
+        var all_isolated = track_isolated;
         for i in 0usize..items.len_usize() / stride {
             let x = extra_expr(body, items, (i + 1usize) * stride - 1usize)!;
             graph.transfer(.register(x), .register(id), id)!;
+            if
+                all_isolated
+                    and (not self.isolated_exprs.get(x.index()).unwrap_or(false)
+                        or graph.has_origin(.register(x)))
+            {
+                all_isolated = false;
+            }
+        }
+        if all_isolated {
+            self.isolated_exprs.set(id.index(), true);
         }
     }
 
@@ -351,6 +422,7 @@ impl Analysis {
         let idx = id.index();
         let op = body.ops_slice()[idx].*;
         let reg = Slot.register(id);
+        self.isolated_exprs.set(idx, false);
         if not self.local_arms.is_empty() {
             self.async_arm.* = async_boundary(body, cfg, id)!;
         }
@@ -416,6 +488,21 @@ impl Analysis {
             or .bit_window
             or .bit_assign
             or .bit_update => {
+                if
+                    (op
+                        matches .unit
+                        or .optional_absent
+                        or .variant_unit
+                        or .lit_bool
+                        or .lit_char
+                        or .lit_f16
+                        or .lit_bf16
+                        or .lit_f32
+                        or .lit_f64)
+                        or ((op matches .lit_i64 or .lit_u64) and body.data_slice()[idx].* == 0u64)
+                {
+                    self.isolated_exprs.set(idx, true);
+                }
                 self.bind_source(graph, cfg, id)!;
                 if self.root.* == id {
                     returned(self, graph, id, id)!;
@@ -430,6 +517,9 @@ impl Analysis {
                 return error VerifyErr.CfgMalformed while l.index() >= body.locals_slice().len();
                 if not graph.edges.is_empty() {
                     graph.transfer(.local(l), reg, id, .preserve = true)!;
+                }
+                if graph.is_isolated_local(l) and not graph.has_origin(.local(l)) {
+                    self.isolated_exprs.set(idx, true);
                 }
                 self.bind_source(graph, cfg, id)!;
                 if self.root.* == id {
@@ -450,9 +540,13 @@ impl Analysis {
                     self.check_mutation(id, address)!;
                 }
                 self.check_local(graph, id, local, value)!;
+                let iso =
+                    self.isolated_exprs.get(value.index()).unwrap_or(false)
+                        and not graph.has_origin(.register(value));
                 graph.invalidate(address, id, .layout_only = true);
                 graph.reset(.local(local));
                 graph.transfer(.register(value), .local(local), id, .preserve = true)!;
+                graph.set_isolated(local, iso);
                 self.bind_source(graph, cfg, id)!;
                 if self.root.* == id {
                     returned(self, graph, id, id)!;
@@ -467,14 +561,20 @@ impl Analysis {
             .constant(.term(term)) if self.fc.*.pool.sort(term) == .runtime_val => {
                 graph.depend(reg, quote_origins.body_origin(body, self.fc.*.pool, term)!);
             },
-            .local_read(l) => graph.transfer(.local(l), reg, id, .preserve = true)!,
+            .local_read(l) => {
+                graph.transfer(.local(l), reg, id, .preserve = true)!;
+                if graph.is_isolated_local(l) and not graph.has_origin(.local(l)) {
+                    self.isolated_exprs.set(idx, true);
+                }
+            },
             .capture(.load(idx)) => {
                 let source = self.capture(idx.raw_u32())!;
                 self.output.scoped.capture(body, id, source);
                 graph.transfer(.local(source), reg, id)!;
             },
             .capture(.store { capture, value }) => {
-                let cell = Slot.local(self.capture(capture.raw_u32())!);
+                let slot = self.capture(capture.raw_u32())!;
+                let cell = Slot.local(slot);
                 let origins = graph.origins(.register(value), id)!;
 
                 for i in 0usize..origins.len() {
@@ -489,6 +589,7 @@ impl Analysis {
                         )!;
                 }
 
+                graph.set_isolated(slot, false);
                 graph.reset(cell);
                 graph.transfer(.register(value), cell, id)!;
             },
@@ -505,9 +606,13 @@ impl Analysis {
                 }
 
                 self.check_local(graph, id, local, value)!;
+                let iso =
+                    self.isolated_exprs.get(value.index()).unwrap_or(false)
+                        and not graph.has_origin(.register(value));
                 graph.invalidate(address, id, .layout_only = true);
                 graph.reset(.local(local));
                 graph.transfer(.register(value), .local(local), id, .preserve = true)!;
+                graph.set_isolated(local, iso);
             },
 
             .memory(.store_field { local, field: _, value })
@@ -617,10 +722,18 @@ impl Analysis {
             or .effect_op(.resume_with(x))
             or .effect_op(.async_op(x))
             or .effect_op(.propagate(x))
-            or .constant(.present(x))
+            or .take_view(x) => graph.transfer(.register(x), reg, id)!,
+            .constant(.present(x))
             or .control_flow(.scope { op: _, child: x })
-            or .take_view(x)
-            or .error_op(.convert { conversion: _, value: x }) => graph.transfer(.register(x), reg, id)!,
+            or .error_op(.convert { conversion: _, value: x }) => {
+                graph.transfer(.register(x), reg, id)!;
+                if
+                    self.isolated_exprs.get(x.index()).unwrap_or(false)
+                        and not graph.has_origin(.register(x))
+                {
+                    self.isolated_exprs.set(idx, true);
+                }
+            },
             .error_op(.propagate(x)) => {
                 -- This edge can return before the enclosing tail expression.
                 let origins = graph.origins(.register(x), id)!;
@@ -630,19 +743,35 @@ impl Analysis {
                     }
                 }
                 graph.transfer(.register(x), reg, id)!;
+                if
+                    self.isolated_exprs.get(x.index()).unwrap_or(false)
+                        and not graph.has_origin(.register(x))
+                {
+                    self.isolated_exprs.set(idx, true);
+                }
             },
 
             -- A block returns its final operand unchanged. This includes
             -- the transparent ascription produced by a proven type equality.
-            .control_flow(
-                .block { op: _, statements: _, result: x? },
-            ) => graph.transfer(.register(x), reg, id, .preserve = true)!,
-            .aggregate(.sequence { op: _, items }) => self.aggregate(graph, id, items, 1usize)!,
-            .aggregate(.object { fields }) => self.aggregate(graph, id, fields, 2usize)!,
+            .control_flow(.block { op: _, statements: _, result: x? }) => {
+                graph.transfer(.register(x), reg, id, .preserve = true)!;
+                if
+                    self.isolated_exprs.get(x.index()).unwrap_or(false)
+                        and not graph.has_origin(.register(x))
+                {
+                    self.isolated_exprs.set(idx, true);
+                }
+            },
+            .aggregate(
+                .sequence { op: _, items },
+            ) => self.aggregate(graph, id, items, 1usize, .track_isolated = true)!,
+            .aggregate(
+                .object { fields },
+            ) => self.aggregate(graph, id, fields, 2usize, .track_isolated = true)!,
             .aggregate(.record { decl: _, fields })
             or .aggregate(
                 .variant { decl: _, index: _, fields },
-            ) => self.aggregate(graph, id, fields, 1usize)!,
+            ) => self.aggregate(graph, id, fields, 1usize, .track_isolated = true)!,
             .control_flow(.ret(x?)) => returned(self, graph, x, id)!,
             .control_flow(.branch { condition: _, yes, no }) => {
                 graph.transfer(.register(yes), reg, id)!;
@@ -1002,7 +1131,13 @@ impl Analysis {
                     continue;
                 }
                 if f.action == .separated {
-                    self.output.resources.require_separation(p, t, id)!;
+                    let isolated_sep =
+                        not p.overlaps(t)
+                            and ((graph.is_isolated_indirect(p) and isolated_disjoint(t, p.ordinal))
+                                or (graph.is_isolated_indirect(t) and isolated_disjoint(p, t.ordinal)));
+                    if not isolated_sep {
+                        self.output.resources.require_separation(p, t, id)!;
+                    }
                     continue;
                 }
 
@@ -1054,8 +1189,8 @@ impl Analysis {
             if forwarded is branches? do {
                 var other = graph.copy();
                 let alternate = self.oracle.*.resolve(fc, body.owner.*, site.callee.unwrap())!;
-                self.apply_case(graph, id, site, d, branches.ref.yes, branches.ref.no)!;
-                self.apply_case(other.ref, id, site, alternate, branches.ref.no, branches.ref.yes)!;
+                self.apply_case(graph, id, site, cfg, d, branches.ref.yes, branches.ref.no)!;
+                self.apply_case(other.ref, id, site, cfg, alternate, branches.ref.no, branches.ref.yes)!;
                 let _ = graph.join(other.ref);
                 return;
             }
@@ -1073,7 +1208,7 @@ impl Analysis {
                         site,
                         self.output.resources.result_views.as_slice(),
                     )!;
-        self.apply_call(graph, id, site, d, .result_view = result_view)
+        self.apply_call(graph, id, site, cfg, d, .result_view = result_view)
     }
 
     -- The permission travels with the actual value. It never authorizes
@@ -1134,6 +1269,7 @@ impl Analysis {
         graph: *DependencyGraph,
         id: ExprId,
         site: Call,
+        cfg: *Cfg,
         draft: Draft,
         selected: *outcome_cases.Cases,
         excluded: *outcome_cases.Cases,
@@ -1177,7 +1313,7 @@ impl Analysis {
             keep += 1usize;
         }
         d.facts.truncate(keep);
-        self.apply_call(graph, id, site, d)!;
+        self.apply_call(graph, id, site, cfg, d)!;
         bounds.truncate(mark);
     }
 
@@ -1186,6 +1322,7 @@ impl Analysis {
         graph: *DependencyGraph,
         id: ExprId,
         site: Call,
+        cfg: *Cfg,
         draft: Draft,
         .result_view: bool = false,
     ) -> !VerifyErr void {
@@ -1269,6 +1406,7 @@ impl Analysis {
             -- Its environment still uses the ordinary call footprint.
             var confined = false;
             var through_result = false;
+            var unsafe_ffi = false;
             if site.callee.is_none() {
                 if site.function is value? do {
                     let ty = body.ty_of(value).ok_or(VerifyErr.CfgMalformed)!;
@@ -1278,6 +1416,9 @@ impl Analysis {
                     through_result =
                         fc.pool.callback_guarantee(ty.core, .returns_only)
                             or self.output.scoped.contains(body, value, .allow_result = true);
+                    if in_unsafe_scope(body, cfg, id, self.is_unsafe.*) {
+                        unsafe_ffi = is_unsafe_or_ffi_fn(fc.pool, ty.core);
+                    }
                 }
             }
             let unknown_contract = not d.declared_bound;
@@ -1301,7 +1442,7 @@ impl Analysis {
                         graph,
                         id,
                         site.argument(body, i)!,
-                        unknown_contract and not confined and not through_result,
+                        unknown_contract and not confined and not through_result and not unsafe_ffi,
                         infer_result and not confined,
                         .projected = projected,
                         .result_view = result_view,
@@ -1403,9 +1544,19 @@ impl Analysis {
                 continue;
             }
             continue while empty_elements and fact.action == .returned;
-            if not results.is_empty() and d.renewed_results.as_slice().contains(fact.place.ref) {
-                continue while fact.action == .returned;
-                if fact.action == .kill {
+            if not results.is_empty() {
+                if d.renewed_results.as_slice().contains(fact.place.ref) {
+                    continue while fact.action == .returned;
+                    if fact.action == .kill {
+                        self.relocate(graph, site, id, fact, previous.ref)!;
+                        continue;
+                    }
+                } else if
+                    fact.action == .kill
+                        and fact.place.root == .param
+                        and fact.place.indirect != 0u32
+                        and d.renewed_results.get(0usize).unwrap().ordinal == fact.place.ordinal
+                {
                     self.relocate(graph, site, id, fact, previous.ref)!;
                     continue;
                 }
@@ -1447,6 +1598,17 @@ impl Analysis {
                 continue while pass == 1usize != (f.action matches .kill or .move);
                 graph.apply(f, id, self.output.resources, .fc = fc, .body = body)!;
             }
+        }
+        if
+            site.callee.is_some()
+                and site.count() == 0usize
+                and not d.default_bound
+                and d.behavior.purity >= 4u8
+                and not d.transports_elements
+                and not graph.has_origin(.register(id))
+                and isolated_facts(d.facts.as_slice())
+        {
+            self.isolated_exprs.set(id.index(), true);
         }
     }
 }
@@ -1516,7 +1678,12 @@ struct FlowTable {
 
 impl FlowTable {
     fn new(cfg: *Cfg, count: usize, sites: Slice<CleanupSite>) -> !VerifyErr Self {
-        var table = Self {}
+        var table = Self {
+            incoming: Vec<?DependencyGraph>.with_capacity(count),
+            degree: Vec<u8>.with_capacity(count),
+            first: Vec<?usize>.with_capacity(count),
+            next: Vec<?usize>.with_capacity(sites.len()),
+        }
         for _ in 0usize..count {
             table.incoming.push(null);
             table.degree.push(0u8);
@@ -1613,53 +1780,82 @@ fn run_region(
     start.entry_preserved = bounds.active;
     table.incoming.set(entry, start);
 
+    let has_bounds = bounds.active;
+    let has_sites = not sites.is_empty();
+    if not has_bounds {
+        ctx.guard_facts.clear();
+    }
     let _ = work.schedule(entry).unwrap();
-    while work.pop() is i? do {
-        let id = ExprId.new(i.as(u32)).unwrap();
-        visits += 1usize;
-        return error VerifyErr.MemoryBudgetExceeded(id) while visits > budget;
+    while work.pop() is popped? do {
+        var cur = popped;
+        var state = table.take_state(cur)!;
+        while true {
+            let id = ExprId.new(cur.as(u32)).unwrap();
+            visits += 1usize;
+            return error VerifyErr.MemoryBudgetExceeded(id) while visits > budget;
 
-        var state = table.take_state(i)!;
-        bounds.ref.install(body, cfg, id, ctx.output.resources.obligations, ctx.guard_facts)!;
-        state.entry_preserved = state.entry_preserved and preserves_entry(body, id);
-        ctx.step(state.ref, id, cfg)!;
+            if has_bounds {
+                bounds.ref.install(body, cfg, id, ctx.output.resources.obligations, ctx.guard_facts)!;
+                state.entry_preserved = state.entry_preserved and preserves_entry(body, id);
+            }
+            ctx.step(state.ref, id, cfg)!;
 
-        var cleanup = table.first.get(i).unwrap();
-        while cleanup is j? do {
-            state.entry_preserved = false;
-            let site = sites[j].*;
-            cleanup = table.next.get(j).unwrap();
+            if has_sites {
+                var cleanup = table.first.get(cur).unwrap();
+                while cleanup is j? do {
+                    state.entry_preserved = false;
+                    let site = sites[j].*;
+                    cleanup = table.next.get(j).unwrap();
 
-            var projected = false;
-            if projected_drops.get(j) is permission? do {
-                if permission.action == .drop_outcomes {
-                    projected = true;
-                    ctx.output.resources.record(permission, id, .verified_drop = true)!;
+                    var projected = false;
+                    if projected_drops.get(j) is permission? do {
+                        if permission.action == .drop_outcomes {
+                            projected = true;
+                            ctx.output.resources.record(permission, id, .verified_drop = true)!;
+                        }
+                    }
+                    let wi? = site.witness else {
+                        drop_effects
+                            .opaque_drop(
+                                ctx.output.resources,
+                                ctx.output.calls,
+                                id,
+                                true,
+                                .projected = projected,
+                            )!;
+                        continue;
+                    }
+
+                    implicit_drop(
+                        fc,
+                        body,
+                        ctx.oracle.*,
+                        ctx.output.resources,
+                        state.ref,
+                        ctx.output.calls,
+                        site,
+                        wi,
+                        paths,
+                        .projected = projected,
+                    )!;
                 }
             }
-            let wi? = site.witness else {
-                drop_effects
-                    .opaque_drop(ctx.output.resources, ctx.output.calls, id, true, .projected = projected)!;
-                continue;
+
+            let edges = cfg.outgoing(id);
+            if edges.len() == 1usize {
+                let next = edges[0usize].to.*.index();
+                if table.degree.get(next).unwrap() == 1u8 {
+                    cur = next;
+                    continue;
+                }
             }
-
-            implicit_drop(
-                fc,
-                body,
-                ctx.oracle.*,
-                ctx.output.resources,
-                state.ref,
-                ctx.output.calls,
-                site,
-                wi,
-                paths,
-                .projected = projected,
-            )!;
+            break;
         }
-
-        table.dispatch(work, cfg.outgoing(id), state);
+        table.dispatch(work, cfg.outgoing(ExprId.new(cur.as(u32)).unwrap()), state);
     }
-    bounds.ref.restore(ctx.output.resources.obligations);
+    if has_bounds {
+        bounds.ref.restore(ctx.output.resources.obligations);
+    }
 }
 
 fn analyze(
@@ -1708,10 +1904,11 @@ fn analyze(
         resources.obligations.push(Fact { action: .returned, place: sig.returns.get(i).unwrap() });
     }
 
+    let count = body.expr_count();
     let output = MemoryEffects {
         resources: ResourceGraph {},
         calls: Behavior.identity(),
-        callsite_behaviors: Vec<u32>.new(),
+        callsite_behaviors: Vec<u32>.with_capacity(count),
     }
 
     var ctx = Analysis {
@@ -1720,11 +1917,15 @@ fn analyze(
         oracle: oracle,
         output: output,
         root: cfg.entry.*,
+        is_unsafe: sig.is_unsafe.*,
+        isolated_exprs: Vec<bool>.with_capacity(count),
         empty_views: empty_views,
         ptc: ptc,
     }
     ctx.drop_calls = drop_calls;
-    let count = body.expr_count();
+    for _ in 0usize..count {
+        ctx.isolated_exprs.push(false);
+    }
     if body.flags.*.has_async_effect or body.ops_slice().contains(RawOp.effect_handle.ref) {
         for _ in 0usize..body.locals_slice().len() {
             ctx.local_arms.push(null);
