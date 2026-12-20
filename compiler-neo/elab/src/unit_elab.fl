@@ -30,7 +30,7 @@ pub enum ElabErr {
 derive Clone, Copy, Eq, Debug for ElabErr;
 
 impl ElabErr {
-    pub fn diagnostic(self, span: luna_base.DiagSpan) -> luna_base.CompilerDiag<> {
+    pub fn diagnostic(self, span: luna_base.DiagSpan) -> luna_base.CompilerDiag {
         let (code, message) = self match {
             .UnknownName => (luna_base.diag_codes.E2201, "unresolved declaration or pattern target"),
             .TypeMismatch => (luna_base.diag_codes.E2202, "expression does not satisfy the required type"),
@@ -50,7 +50,7 @@ impl ElabErr {
             .UnresolvedMandatoryObligation =>
                 (luna_base.diag_codes.E2902, "a required generic constraint remains unresolved"),
         }
-        luna_base.CompilerDiag<>.new(code, .error_sev, span, message)
+        luna_base.CompilerDiag.new(code, .error_sev, span, message)
     }
 }
 
@@ -108,7 +108,7 @@ where
     pub budgets: UnitBudgets,
     pub trial_depth: u32,
     pending_effect: ?luna_comptime.ComptimeSideEffect = null,
-    pub deferred_diags: Vec<luna_base.CompilerDiag<>, .A = A, .allocator = allocator>,
+    pub deferred_diags: Vec<luna_base.CompilerDiag, .A = A, .allocator = allocator>,
     pub staged: StagedSynthDefs,
 
     -- Contract terms refer to the impl substitution directly. Body
@@ -137,7 +137,7 @@ where
             scheduler: LocalScheduler.new(),
             budgets: UnitBudgets { steps: 10000000u64, trials: 65536u32, depth: 256u32 },
             trial_depth: 0u32,
-            deferred_diags: Vec<luna_base.CompilerDiag<>, .A = A, .allocator = alloc>.new(),
+            deferred_diags: Vec<luna_base.CompilerDiag, .A = A, .allocator = alloc>.new(),
             staged: StagedSynthDefs.new(),
             body: BodyIrBuilder<.A = A, .allocator = alloc>.new(owner),
         }
@@ -227,7 +227,7 @@ where
 use candidate.{CandidateOutcome, probe_candidate}
 use luna_comptime.comptime_side_effect;
 
-impl UnitElab<> {
+impl UnitElab {
     -- Probe every alternative with commit=false, then re-run only the
     -- selected candidate under the same handlers before committing it.
     fn probe(

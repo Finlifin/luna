@@ -24,7 +24,7 @@ pub fn body_assumptions(
     input: UnitInput,
     owner: DeclId,
 ) -> !ElabErr luna_resolution.BodyAssumptions where quote fc: *Fcu {
-    var unit = UnitElab<>.new(owner);
+    var unit = UnitElab.new(owner);
     ingest.register_protocols<fc>(input, unit.ref);
     bind<fc>(unit.ref, input, owner)!;
     luna_resolution.BodyAssumptions { owner: owner, overlay: unit.overlay, ptc: unit.ptc }
@@ -133,7 +133,7 @@ fn is_proposition(
 
 fn assumption(
     b: *Binder,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     subject: TermId,
     request: HirNodeId,
     phase: StagePhase,
@@ -157,7 +157,7 @@ fn assumption(
 
 fn assume_trait(
     b: *Binder,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     subject: TermId,
     request: HirNodeId,
     phase: StagePhase,
@@ -172,7 +172,7 @@ fn assume_trait(
 -- same receiver. Instantiate each edge in the declaring trait's scope.
 fn provide_trait(
     source: UnitInput,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     subject: TermId,
     iface: DeclId,
     args: Slice<TermId>,
@@ -235,7 +235,7 @@ fn provide_trait(
     }
 }
 
-fn trait_phase(fc: *Fcu<>, iface: DeclId, requested: StagePhase) -> StagePhase {
+fn trait_phase(fc: *Fcu, iface: DeclId, requested: StagePhase) -> StagePhase {
     let item? = fc.decls.source(iface) else { return requested; }
     if item.owner.modifiers.is_comptime { .comptime_phase } else { requested }
 }
@@ -262,7 +262,7 @@ fn conjuncts(
 
 fn bind_fact(
     b: *Binder,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     file: UnitInput,
     id: HirNodeId,
     phase: StagePhase,
@@ -317,7 +317,7 @@ struct AssocScope {
 impl AssocScope {
     -- Validate the entire local dependency chain before publishing any
     -- equation. A recursive definition cannot justify its own equality.
-    fn visit(*self, fc: *Fcu<>, unit: *UnitElab<>, term: TermId, frames: u32, depth: u32) -> !ElabErr void {
+    fn visit(*self, fc: *Fcu, unit: *UnitElab, term: TermId, frames: u32, depth: u32) -> !ElabErr void {
         return error ElabErr.BudgetExhausted while depth >= 128u32;
         unit.budgets.spend(1u64)!;
         let pool = fc.pool;
@@ -360,7 +360,7 @@ impl AssocScope {
 -- in this signature introduces a distinct scope for its argument slots.
 fn collect_family_calls(
     b: *Binder,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     out: *Vec<AssocEquation>,
     term: TermId,
     depth: u32,
@@ -386,7 +386,7 @@ fn collect_family_calls(
     }
 }
 
-fn bind_associated(b: *Binder, unit: *UnitElab<>) -> !ElabErr void {
+fn bind_associated(b: *Binder, unit: *UnitElab) -> !ElabErr void {
     let hir = b.input.hir.*;
     let fc = b.fc.*;
     let root = b.owner.node.*;
@@ -451,7 +451,7 @@ fn bind_associated(b: *Binder, unit: *UnitElab<>) -> !ElabErr void {
 -- A disjunction is not a choice of a preferred constructor. Only
 -- publish the marker if each alternative proves it with its own facts.
 -- Calls still resolve through the usual overlay and dispatch protocol.
-fn common_copy(file: UnitInput, b: *Binder, unit: *UnitElab<>) -> !ElabErr void
+fn common_copy(file: UnitInput, b: *Binder, unit: *UnitElab) -> !ElabErr void
 where
     quote fc: *Fcu,
     requires separated(b, unit),
@@ -494,7 +494,7 @@ where
 }
 
 fn bind(
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     file: UnitInput,
     decl: DeclId,
     .frames: u32 = 0u32,
@@ -1146,7 +1146,7 @@ test qualified_associated_names_remain_type_operands {
 }
 
 test bare_trait_item_evidence_discharges_an_applied_projection {
-    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(

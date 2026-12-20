@@ -237,7 +237,7 @@ fn analyze(b: *Binder, base_type: ?TermId, declared_width: ?u32) -> !ElabErr Enc
 }
 
 fn inspect(source: str) -> !ElabErr EncodingTable {
-    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let prefix =
         "pub typealias Bits<n: Integer> = .BitVec'builtin<n>; "
         "pub pure comptime fn storage(t:Type) -> Object = { __flurry_enum_base_type:t } "

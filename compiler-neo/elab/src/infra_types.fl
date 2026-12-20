@@ -766,7 +766,7 @@ test qualified_type_values_before_signature_publication {
 }
 
 test inherited_quote_reads_use_the_carrier_in_the_enclosing_binder {
-    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let text =
         "struct Box where T, quote .p: lift *T = default {} "
         "impl Box<T,.p=p> where T, quote p: lift *T { fn get(*self) -> *T { p } }";

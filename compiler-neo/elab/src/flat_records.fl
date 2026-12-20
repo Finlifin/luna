@@ -8,7 +8,7 @@ use std.prelude.*;
 
 -- Wire identities must survive a different declaration registration order.
 -- Neither a local type without a path nor a process-local handle qualifies.
-fn path(fc: *Fcu<>, input: UnitInput, ty: TermId, variant: bool) -> ?String<> {
+fn path(fc: *Fcu, input: UnitInput, ty: TermId, variant: bool) -> ?String {
     let head = infra_reflect.head(fc, ty)?;
     let file = input.for_decl(head)?;
     let owner = file.owner(head)?;
@@ -65,7 +65,7 @@ fn encode_nominal(writer: *Encoder, value: TermId, ty: TermId, depth: usize) -> 
 }
 
 fn variant_payload(
-    fc: *Fcu<>,
+    fc: *Fcu,
     input: UnitInput,
     ty: TermId,
     index: usize,

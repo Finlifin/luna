@@ -30,7 +30,7 @@ impl RuntimeScope {
     -- call argument delivery, and retain its pointer carrier for checking.
     fn origin(
         *self,
-        pool: *luna_pool.SemanticPool<>,
+        pool: *luna_pool.SemanticPool,
         name: SymId,
         .address: bool = false,
     ) -> !ElabErr ?TermId {

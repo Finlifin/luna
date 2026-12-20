@@ -78,7 +78,7 @@ impl QuoteCaptures {
 }
 
 fn push_extra_exprs(
-    body: *luna_body_ir.BodyIr<>,
+    body: *luna_body_ir.BodyIr,
     slice: luna_base.ExtraSlice,
     stride: usize,
     offset: usize,
@@ -100,7 +100,7 @@ fn push_extra_exprs(
 }
 
 fn push_match_plan_exprs(
-    body: *luna_body_ir.BodyIr<>,
+    body: *luna_body_ir.BodyIr,
     plan_idx: luna_body_ir.MatchPlanIdx,
     work: *Vec<ExprId>,
 ) {
@@ -119,8 +119,8 @@ fn push_match_plan_exprs(
 }
 
 fn fragment_contains_unsafe(
-    pool: *luna_pool.SemanticPool<>,
-    body: *luna_body_ir.BodyIr<>,
+    pool: *luna_pool.SemanticPool,
+    body: *luna_body_ir.BodyIr,
     root: ExprId,
 ) -> bool {
     let n = body.expr_count();
@@ -503,7 +503,7 @@ impl:code Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
 
         let text = std.fmt.format("{} `{}`", message, key);
-        var d = CompilerDiag<>.new(code, .error_sev, span, text.as_str());
+        var d = CompilerDiag.new(code, .error_sev, span, text.as_str());
         diagnostics
             .label(d.ref, self.input.*.span(fragment), "this fragment determines the context interface");
         diagnostics.help(d.ref, advice);

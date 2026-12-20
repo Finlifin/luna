@@ -14,19 +14,19 @@ use std.prelude.*;
 use type_display.{TypePrinter, param}
 use unit_elab.ElabErr;
 
-fn label(d: *CompilerDiag<>, span: DiagSpan, text: str) {
+fn label(d: *CompilerDiag, span: DiagSpan, text: str) {
     deliver_alloc<DefaultAllocator.default>(d.try_add_label(span, text));
 }
 
-fn note(d: *CompilerDiag<>, text: str) {
+fn note(d: *CompilerDiag, text: str) {
     deliver_alloc<DefaultAllocator.default>(d.try_add_note(text));
 }
 
-fn help(d: *CompilerDiag<>, text: str) {
+fn help(d: *CompilerDiag, text: str) {
     deliver_alloc<DefaultAllocator.default>(d.try_add_help(text));
 }
 
-fn suggest(d: *CompilerDiag<>, span: DiagSpan, replacement: str, message: str) {
+fn suggest(d: *CompilerDiag, span: DiagSpan, replacement: str, message: str) {
     help(d, message);
     deliver_alloc<
         DefaultAllocator.default>(
@@ -34,7 +34,7 @@ fn suggest(d: *CompilerDiag<>, span: DiagSpan, replacement: str, message: str) {
     );
 }
 
-fn spelling(d: *CompilerDiag<>, name: str, candidates: Slice<str>) {
+fn spelling(d: *CompilerDiag, name: str, candidates: Slice<str>) {
     let index? = luna_base.best_did_you_mean(name, candidates) else { return; }
     let better = candidates[index].*;
     let msg = std.fmt.format("did you mean `{}`?", better);
@@ -51,12 +51,12 @@ fn spelling(d: *CompilerDiag<>, name: str, candidates: Slice<str>) {
 -- Keep the failing application as the primary range and point back
 -- to the declaration that specifies its parameter list.
 fn signature_issue(
-    fc: *Fcu<>,
+    fc: *Fcu,
     file: UnitInput,
     at: sigs.TypeFailure,
     code: DiagCode,
     message: str,
-) -> CompilerDiag<> {
+) -> CompilerDiag {
     var head = at.node;
     if file.hir.element(at.node) is .expr(expr)? do {
         if file.hir.expr_tag(expr) == .nf_call {
@@ -67,12 +67,12 @@ fn signature_issue(
     let node = file.hir.node(head).unwrap();
     let name = fc.strings.get(node.name.unwrap_or(SymId.empty)).unwrap_or("");
     let detail = when {
-        at.bad_layout_abi => String<>.from_str("struct and union layout ABI must be .c"),
-        name.is_empty() => String<>.from_str(message),
+        at.bad_layout_abi => String.from_str("struct and union layout ABI must be .c"),
+        name.is_empty() => String.from_str(message),
         else => std.fmt.format("{} at `{}`", message, name),
     }
 
-    var d = CompilerDiag<>.new(code, .error_sev, file.span(at.node), detail.as_str());
+    var d = CompilerDiag.new(code, .error_sev, file.span(at.node), detail.as_str());
     if head != at.node {
         if file.resolved(head) is decl? do {
             if file.for_decl(decl) is source? do {
@@ -87,11 +87,11 @@ fn signature_issue(
     d
 }
 
-fn unknown(fc: *Fcu<>, file: UnitInput, id: HirNodeId, locals: Slice<SymId>) -> CompilerDiag<> {
+fn unknown(fc: *Fcu, file: UnitInput, id: HirNodeId, locals: Slice<SymId>) -> CompilerDiag {
     let node = file.hir.node(id).unwrap();
     let name = fc.strings.get(node.name.unwrap_or(SymId.empty)).unwrap_or("");
     let msg = std.fmt.format("cannot find `{}` in this scope", name);
-    var d = CompilerDiag<>.new(diag_codes.E4005, .error_sev, file.span(id), msg.as_str());
+    var d = CompilerDiag.new(diag_codes.E4005, .error_sev, file.span(id), msg.as_str());
     var names = Vec<str>.new();
     for i in 0usize..locals.len() {
         if fc.strings.get(locals[i].*) is key? do {
@@ -120,7 +120,7 @@ struct Refinement {
 
 derive Clone, Copy for Refinement;
 
-fn mismatch_code(fc: *Fcu<>, expected: TypeRef, actual: TypeRef) -> DiagCode {
+fn mismatch_code(fc: *Fcu, expected: TypeRef, actual: TypeRef) -> DiagCode {
     let left = fc.pool.tag_of(expected.core);
     let right = fc.pool.tag_of(actual.core);
     return diag_codes.E6004 while expected.core == actual.core and expected.env != actual.env;
@@ -148,7 +148,7 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         .at: ?DiagSpan = null,
     ) -> ElabErr {
         let span = at.unwrap_or(self.input.*.span(self.site.*));
-        var d = CompilerDiag<>.new(code, .error_sev, span, message);
+        var d = CompilerDiag.new(code, .error_sev, span, message);
         if not hint.is_empty() {
             help(d.ref, hint);
         }
@@ -178,7 +178,7 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let kind = if phase == .runtime_phase { "runtime" } else { "comptime" }
         let msg = std.fmt.format("the selected trait implementation has no {} phase", kind);
         var d =
-            CompilerDiag<>.new(diag_codes.E6005, .error_sev, self.input.*.span(self.site.*), msg.as_str());
+            CompilerDiag.new(diag_codes.E6005, .error_sev, self.input.*.span(self.site.*), msg.as_str());
         if self.input.*.for_decl(decl) is file? do {
             label(d.ref, file.span(file.owner(decl).unwrap().node), "selected implementation");
         }
@@ -193,7 +193,7 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let name = fc.strings.get(meta.name).unwrap_or("_");
         let msg = std.fmt.format("cannot assign to immutable binding `{}`", name);
         let anchor = self.input.*.span(id);
-        var d = CompilerDiag<>.new(diag_codes.E2261, .error_sev, anchor, msg.as_str());
+        var d = CompilerDiag.new(diag_codes.E2261, .error_sev, anchor, msg.as_str());
 
         if meta.is_param {
             if param(self.input.*, self.source_owner(), .argument, local.index()) is p? do {
@@ -306,7 +306,7 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             else => diag_codes.E2201,
         }
 
-        var d = CompilerDiag<>.new(code, .error_sev, self.input.*.span(id), msg.as_str());
+        var d = CompilerDiag.new(code, .error_sev, self.input.*.span(id), msg.as_str());
         var names = Vec<SymId>.new();
         if iface is decl? do {
             self.member_candidates(decl, true, names.ref);
@@ -359,7 +359,7 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         ElabErr.UnknownName
     }
 
-    fn declared_result(*self, d: *CompilerDiag<>) {
+    fn declared_result(*self, d: *CompilerDiag) {
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())! {
             _ => return,
         }
@@ -368,7 +368,7 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     }
 
     fn propagate_failure(*self, err: ElabErr, message: str) -> ElabErr {
-        var d = CompilerDiag<>.new(diag_codes.E2241, .error_sev, self.input.*.span(self.site.*), message);
+        var d = CompilerDiag.new(diag_codes.E2241, .error_sev, self.input.*.span(self.site.*), message);
         self.declared_result(d.ref);
         help(d.ref, "handle the failure here or include it in the enclosing return type");
         self.issues.push(d);
@@ -397,7 +397,7 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
     }
 
-    fn type_parameter(*self, d: *CompilerDiag<>, t: TypeRef) {
+    fn type_parameter(*self, d: *CompilerDiag, t: TypeRef) {
         let tag = fc.pool.tag_of(t.core);
         return while tag != RawTermTag.bound and tag != RawTermTag.bound_large;
         let (level, index, sort) = fc.pool.bound_parts(t.core);
@@ -412,7 +412,7 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         );
     }
 
-    fn branch_explanation(*self, d: *CompilerDiag<>, expected: TermId, found: TermId) {
+    fn branch_explanation(*self, d: *CompilerDiag, expected: TermId, found: TermId) {
         var i = self.facts.len();
         while i > 0usize {
             i -= 1usize;
@@ -456,7 +456,7 @@ impl:reporting Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let message =
             std.fmt.format("type mismatch: expected `{}`, found `{}`", left.as_str(), right.as_str());
         let code = mismatch_code(fc, expected, found);
-        var d = CompilerDiag<>.new(code, .error_sev, self.input.*.span(self.site.*), message.as_str());
+        var d = CompilerDiag.new(code, .error_sev, self.input.*.span(self.site.*), message.as_str());
 
         if self.result_context.* {
             self.declared_result(d.ref);

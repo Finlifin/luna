@@ -30,7 +30,7 @@ struct RuntimeOwner {}
 struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     pt: *PerThread<fc>,
     input: UnitInput,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     returns: ?TypeRef,
     ambient: ?TypeRef = null,
     resume_type: ?TypeRef = null,
@@ -45,12 +45,12 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     fragments: Vec<expr_stage.LocalFragment> = Vec<expr_stage.LocalFragment>.new(),
     loops: Vec<control.LoopScope> = Vec<control.LoopScope>.new(),
     loop_floor: usize = 0usize,
-    issues: Vec<CompilerDiag<>> = Vec<CompilerDiag<>>.new(),
+    issues: Vec<CompilerDiag> = Vec<CompilerDiag>.new(),
     unavailable: Vec<control.FailedBinding> = Vec<control.FailedBinding>.new(),
     failed_reads: usize = 0usize,
     facts: Vec<diagnostics.Refinement> = Vec<diagnostics.Refinement>.new(),
     result_context: bool = false,
-    unreachable: Vec<CompilerDiag<>> = Vec<CompilerDiag<>>.new(),
+    unreachable: Vec<CompilerDiag> = Vec<CompilerDiag>.new(),
 
     impl use diagnostics.reporting;
 
@@ -567,7 +567,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .error_prop => self.propagate(n)!,
             .error_handle => self.error_handler(n)!,
             .ext_call => self.product(n, want)!,
-            .projection => self.projection(n)!,
+            .projection => self.projection(n, want)!,
             .object_expr => self.object_literal(n, want)!,
             .list_expr or .tuple_expr => self.sequence_literal(n, tag == .list_expr, want)!,
             .index_expr => self.index(n)!,
@@ -634,7 +634,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 }
 
-fn drain(issues: *Vec<CompilerDiag<>>) -> #emit_diag void {
+fn drain(issues: *Vec<CompilerDiag>) -> #emit_diag void {
     issues.reverse();
     while issues.pop() is d? do {
         emit_diag(d)#;
@@ -644,7 +644,7 @@ fn drain(issues: *Vec<CompilerDiag<>>) -> #emit_diag void {
 fn elaborate_body(
     pt: *PerThread<fc>,
     input: UnitInput,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
 ) -> #emit_diag !ElabErr ExprId where quote fc: *Fcu {
     let owner? = input.owner(unit.owner.*) else { return error ElabErr.InvalidDeclaration; }
     if owner.modifiers.is_comptime or owner.item_tag == .const_def {
@@ -707,7 +707,7 @@ fn initializer_member(
     let kind = input.hir.expr_tag(receiver)?;
     return null while not (kind matches .ty_self or .resolved_def or .path or .nf_call);
 
-    var unit = UnitElab<>.new(owner);
+    var unit = UnitElab.new(owner);
     var state = Expressions<
         fc,
         OwnerPhase> {
@@ -734,7 +734,7 @@ fn initializer_member(
 fn check_in_phase(
     pt: *PerThread<fc>,
     input: UnitInput,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     owner: HirOwnerRecord,
 ) -> #emit_diag !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let id? = owner.body else { return error ElabErr.InvalidDeclaration; }
@@ -778,7 +778,7 @@ fn check_in_phase(
 pub fn elaborate_contract(
     pt: *PerThread<fc>,
     input: UnitInput,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     .scalar_specs: ?*Vec<DeclId> = null,
     .abstract_scalars: bool = false,
 ) -> #emit_diag !ElabErr void where quote fc: *Fcu {

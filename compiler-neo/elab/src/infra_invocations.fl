@@ -73,7 +73,7 @@ impl Invocations {
         return error ElabErr.InvalidCall while owner.body.is_none();
         pt.observe(Observation.new(.src_body_hash, d.raw_u32().as(u64), owner.body_hash));
 
-        var unit = UnitElab<>.new(d);
+        var unit = UnitElab.new(d);
         unit.ref.subst.extend_from_slice(self.substitutions.as_slice());
         sigs.bind_parameters<fc>(input, unit.ref)!;
 

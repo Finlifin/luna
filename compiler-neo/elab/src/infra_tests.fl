@@ -21,13 +21,13 @@ fn register(input: UnitInput, pt: *PerThread<fc>) where quote fc: *Fcu {
     }
 }
 
-fn find(fc: *Fcu<>, input: UnitInput, name: str) -> DeclId {
+fn find(fc: *Fcu, input: UnitInput, name: str) -> DeclId {
     let sym = fc.strings.intern(name).unwrap();
     sigs.lookup(fc, input, sym).unwrap()
 }
 
 test registered_owners_publish_structural_signatures_and_nominal_impl_heads {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let text =
         "pub struct Point { pub x: i32, pub y: u32, } pub trait Mark {} impl Mark for Point {} impl "
         "Mark for T where T {} pub fn id(x: T) -> T where T { x }";
@@ -61,7 +61,7 @@ test registered_owners_publish_structural_signatures_and_nominal_impl_heads {
 }
 
 test runtime_clause_bindings_and_nested_binder_depth {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let text =
         "pub struct Cell where T, quote .q: lift *T = default { pub value: T, } pub fn relay(x: "
         "Cell<u32, .q = q>) -> Cell<u32, .q = q> where quote .q: lift *u32 = default { x } pub fn "
@@ -74,7 +74,7 @@ test runtime_clause_bindings_and_nested_binder_depth {
         register(input, pt.ref);
     }
     let relay = find(fc.ref, input, "relay");
-    var unit = UnitElab<>.new(relay);
+    var unit = UnitElab.new(relay);
     sigs.bind_parameters<fc.ref>(input, unit.ref).unwrap();
     std.panic.assert_eq(unit.ref.body.body.env_params_slice().len(), 1usize);
     let result = unit.result.unwrap();
@@ -93,7 +93,7 @@ test runtime_clause_bindings_and_nested_binder_depth {
 }
 
 test caller_defaults_preserve_referenced_global_storage_across_aliases {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let text =
         "pub struct Device { const SINGLE: Device = Device {} pub const shared: *Device = SINGLE.ref; "
         "} pub typealias Provider = Device; pub struct Bag where T, .A: Type = Provider, quote "
@@ -104,7 +104,7 @@ test caller_defaults_preserve_referenced_global_storage_across_aliases {
     var pt = PerThread<fc.ref>.new(0u8);
     register(input, pt.ref);
     let transfer = find(fc.ref, input, "transfer");
-    var unit = UnitElab<>.new(transfer);
+    var unit = UnitElab.new(transfer);
     sigs.bind_parameters<fc.ref>(input, unit.ref).unwrap();
     let result = unit.result.unwrap();
     std.panic.assert_eq(result, unit.ref.body.body.locals_slice()[0usize].ty.*);
@@ -116,7 +116,7 @@ test caller_defaults_preserve_referenced_global_storage_across_aliases {
 }
 
 test variadic_collector_keeps_ordinary_value_and_head {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let hir =
         frontend(
             "pub struct Group where T {} pub pure comptime fn Product<...Parts: Group<Type>> -> Type; "
@@ -142,7 +142,7 @@ test variadic_collector_keeps_ordinary_value_and_head {
 }
 
 test requirements_enter_only_their_own_semantic_domain {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let hir =
         frontend(
             "pub trait Mark {} pub fn relay(x:T) -> T where T :- Mark, requires T != u32 { x } pub "
@@ -155,7 +155,7 @@ test requirements_enter_only_their_own_semantic_domain {
     var pt = PerThread<fc.ref>.new(0u8);
     register(input, pt.ref);
     let relay = find(fc.ref, input, "relay");
-    var unit = UnitElab<>.new(relay);
+    var unit = UnitElab.new(relay);
     sigs.bind_parameters<fc.ref>(input, unit.ref).unwrap();
     std.panic.assert_eq(unit.ref.overlay.assumption_count(), 1usize);
     let t = unit.result.unwrap().core;
@@ -178,7 +178,7 @@ test requirements_enter_only_their_own_semantic_domain {
 }
 
 test primitive_constructor_is_bound_at_its_declaration_and_aliases_reduce_after_substitution {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let hir =
         frontend(
             "pub typealias Bits<n: Integer> = .BitVec'builtin<n>; typealias Alias<w: Integer> = "
@@ -209,7 +209,7 @@ test primitive_constructor_is_bound_at_its_declaration_and_aliases_reduce_after_
 }
 
 test primitive_constructor_rejects_foreign_binding_and_non_integer_width {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let hir =
         frontend(
             "typealias Bits<n: Integer> = .BitVec'builtin<n>; typealias Bad = Bits<true>;",
@@ -232,7 +232,7 @@ test primitive_constructor_rejects_foreign_binding_and_non_integer_width {
 }
 
 test trait_members_preserve_rigid_projection_identity_across_both_spellings {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let hir =
         frontend(
             "pub trait Stream where T { assoc Item: Type; fn next(*self) -> ?Item; fn last(*self) -> "
@@ -268,7 +268,7 @@ test trait_members_preserve_rigid_projection_identity_across_both_spellings {
     std.panic.assert(cores.get(0usize) != cores.get(2usize));
 }
 
-fn registered_signature(fc: *Fcu<>, input: UnitInput, name: str) -> TermId {
+fn registered_signature(fc: *Fcu, input: UnitInput, name: str) -> TermId {
     let decl = find(fc, input, name);
     var pt = PerThread<fc>.new(0u8);
     let result = elaborate_decl_sig(pt.ref, input, decl)# {
@@ -278,7 +278,7 @@ fn registered_signature(fc: *Fcu<>, input: UnitInput, name: str) -> TermId {
 }
 
 test reach_lists_preserve_field_and_pointee_origins {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Cell { text: str, } fn read(x: *Cell, y: str) -> &(x.text.*, y) str;",
@@ -300,7 +300,7 @@ test reach_lists_preserve_field_and_pointee_origins {
 }
 
 test requires_and_supertraits_preserve_declaring_interface {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait Base where T { assoc Item: Type; } trait Derived :- Base<i32> {} fn read(x: U) -> "
@@ -317,7 +317,7 @@ test requires_and_supertraits_preserve_declaring_interface {
 }
 
 test deferred_result_recipe_uses_named_result_domain {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pure comptime fn Choose(w: bool) -> R: Type { if w { u8 } else { u16 } } fn "
@@ -334,7 +334,7 @@ test deferred_result_recipe_uses_named_result_domain {
 }
 
 test function_type_preserves_the_bound_abi_symbol {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub pure comptime fn abi(name: Symbol) -> Object { { __flurry_abi: name } } typealias "
@@ -351,7 +351,7 @@ test function_type_preserves_the_bound_abi_symbol {
 }
 
 test nested_enum_variants_collect_only_data_payloads {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file = frontend("enum Tags { group.{ letter = 0x41, other, }, value(i32), }", fc.ref.strings);
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     let sig = registered_signature(fc.ref, input, "Tags");
@@ -363,7 +363,7 @@ test nested_enum_variants_collect_only_data_payloads {
 }
 
 test associated_family_distinguishes_trait_and_family_arguments {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait A where U { assoc Next: for<X: Type> Type; fn map(*self) -> Next<u8>; }",
@@ -385,7 +385,7 @@ test associated_family_distinguishes_trait_and_family_arguments {
 }
 
 test inherited_type_constraint_selects_the_method_before_impl_freeze {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Frame where T {} impl Frame<T> where T { pure comptime fn Slot(i: usize) -> Type "
@@ -414,7 +414,7 @@ test inherited_type_constraint_selects_the_method_before_impl_freeze {
 }
 
 test signature_call_binds_one_value_per_clause_parameter {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Pack where T {} pure comptime fn Choose(index: usize) -> Type where ...Ts: "
@@ -436,7 +436,7 @@ test signature_call_binds_one_value_per_clause_parameter {
 }
 
 test ordinary_comptime_type_invocations_use_concrete_clause_values {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Box where T {} comptime fn Wrap() -> Type where T { Box<T> } typealias A = Wrap<u8>();",
@@ -450,7 +450,7 @@ test ordinary_comptime_type_invocations_use_concrete_clause_values {
 }
 
 test distinct_calls_in_one_signature_resume_each_occurrence_once {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Cell where T {} comptime fn Wrap(T: Type) -> Type { Cell<T> } fn relay(x: "
@@ -468,7 +468,7 @@ test distinct_calls_in_one_signature_resume_each_occurrence_once {
 }
 
 test shape_evidence_requires_the_bound_constructor_and_matching_subject {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Pack where T {} pub const Product: pure comptime fn<...xs: Pack<Type>> -> Type = "
@@ -498,7 +498,7 @@ test shape_evidence_requires_the_bound_constructor_and_matching_subject {
 }
 
 test source_inherent_call_can_precede_global_header_publication {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Token {} impl Token { pub comptime fn Make() -> Type { u32 } } comptime fn "
@@ -521,7 +521,7 @@ test source_inherent_call_can_precede_global_header_publication {
 }
 
 test unavailable_member_body_preserves_the_nested_source_diagnostic {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Token {} impl Token { pub comptime fn Make() -> Type { missing } } comptime fn "
@@ -545,7 +545,7 @@ test unavailable_member_body_preserves_the_nested_source_diagnostic {
 }
 
 test generic_inherent_call_specializes_reordered_receiver_arguments {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Cell where A, B {} impl Cell<Y, X> where X, Y { pub comptime fn read(self, v: X) "
@@ -563,7 +563,7 @@ test generic_inherent_call_specializes_reordered_receiver_arguments {
 }
 
 test trusted_comptime_sequence_binding_preserves_the_declared_element_domain {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub const Elements: pure comptime fn<T: Type> -> Type = .List'builtin; comptime fn "
@@ -579,8 +579,8 @@ test trusted_comptime_sequence_binding_preserves_the_declared_element_domain {
 }
 
 test cross_file_default_argument_diagnostic_uses_the_callee_file {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
-    var files = Vec<luna_hir.FileHir<>>.new();
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var files = Vec<luna_hir.FileHir>.new();
     files.push(frontend("pub comptime fn New() -> Type { create() }", fc.ref.strings));
     files
         .push(
@@ -609,7 +609,7 @@ test cross_file_default_argument_diagnostic_uses_the_callee_file {
 }
 
 test dynamic_type_application_evaluates_argument_expressions_in_the_vm {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Pair where L, R {} pub const Elements: pure comptime fn<T: Type> -> Type = "
@@ -627,7 +627,7 @@ test dynamic_type_application_evaluates_argument_expressions_in_the_vm {
 }
 
 test dynamic_normal_form_application_retains_the_opaque_head {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub const Elements: pure comptime fn<T: Type> -> Type = .List'builtin; comptime fn "
@@ -644,7 +644,7 @@ test dynamic_normal_form_application_retains_the_opaque_head {
 }
 
 test nested_comptime_calls_materialize_only_the_temporary_receiver {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Cell { item: Type, } impl Cell { pub comptime fn read(self) -> Type { self.item } "
@@ -665,7 +665,7 @@ test nested_comptime_calls_materialize_only_the_temporary_receiver {
 }
 
 test signature_construction_before_record_header_publication {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Cell { item: Type, } impl Cell { pub comptime fn new() -> Self { Self { item: u32 "
@@ -679,7 +679,7 @@ test signature_construction_before_record_header_publication {
 }
 
 test dependent_callable_value_uses_its_own_parameter_frame {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; pub const size: "
@@ -700,7 +700,7 @@ test dependent_callable_value_uses_its_own_parameter_frame {
 }
 
 test nested_callable_frames_lift_outer_names_and_restore_shadowing {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "typealias Nested = comptime fn(comptime T: Type, comptime fn(comptime U: Type, T) -> U, "
@@ -727,7 +727,7 @@ test nested_callable_frames_lift_outer_names_and_restore_shadowing {
 }
 
 test collection_bindings_apply_declared_domains_during_signature_evaluation {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; pub const size: "
@@ -744,7 +744,7 @@ test collection_bindings_apply_declared_domains_during_signature_evaluation {
 }
 
 test generic_collection_method_preserves_element_type_for_concat_and_length {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; pub const size: "
@@ -777,7 +777,7 @@ test collection_binding_rejects_mismatched_domain {
 }
 
 test pure_calls_require_concrete_arguments_and_respect_explicit_defer {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pure comptime fn Which(flag: bool) -> Type { if flag { u64 } else { bool } } typealias "
@@ -798,8 +798,8 @@ test pure_calls_require_concrete_arguments_and_respect_explicit_defer {
 }
 
 test effect_and_quote_lookup_switch_to_the_defining_file {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
-    var files = Vec<luna_hir.FileHir<>>.new();
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var files = Vec<luna_hir.FileHir>.new();
     files.push(frontend("pub fn run() -> #ask u32 { twice(ask(1)#) }", fc.ref.strings));
     files
         .push(
@@ -839,7 +839,7 @@ test constrained_normal_forms_validate_static_and_computed_inputs {
             "-> Type { let u: Type = u32; Gate<u> } typealias Chosen = Build();",
         ];
     for i in 0usize..examples.len() {
-        var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let file = frontend(examples[i].*, fc.ref.strings);
         let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
         var pt = PerThread<fc.ref>.new(0u8);
@@ -860,7 +860,7 @@ test constrained_normal_forms_validate_static_and_computed_inputs {
 }
 
 test associated_lambda_retains_its_decl_and_implementation_substitution {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait Rebind { assoc F: for<U: Type> Type; } struct Batch where T, N: usize {} impl "
@@ -895,7 +895,7 @@ test associated_lambda_retains_its_decl_and_implementation_substitution {
 }
 
 test associated_lambda_rejects_a_mismatched_domain {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait View { assoc F: for<U: Type> Type; } impl View for u8 { assoc F: for<S: Type> Type "
@@ -912,7 +912,7 @@ test associated_lambda_rejects_a_mismatched_domain {
 }
 
 test signature_arguments_use_vm_scalar_identity_and_signed_minimum {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Keys where text: str, n: i8, wide: u32, code: char {} typealias Data = "
@@ -937,7 +937,7 @@ test signature_arguments_use_vm_scalar_identity_and_signed_minimum {
 }
 
 test trait_headers_bind_named_operands_and_self_defaults_in_declaration_order {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait Combine where .Rhs: Type = Self, .symbol: str = \"\", .shift: i32 = -1i32 {} impl "
@@ -963,7 +963,7 @@ test trait_headers_bind_named_operands_and_self_defaults_in_declaration_order {
 }
 
 test applied_trait_bounds_are_checked_after_impl_substitution {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait Supports where .For: Type = Self {} trait Use {} struct Boxed where T {} impl "
@@ -981,7 +981,7 @@ test applied_trait_bounds_are_checked_after_impl_substitution {
     let iface = find(fc.ref, input, "Use");
     let head = find(fc.ref, input, "Boxed");
     var pt = PerThread<fc.ref>.new(0u8);
-    var unit = UnitElab<>.new(iface);
+    var unit = UnitElab.new(iface);
     let choices = [TermId.ty_i32, TermId.ty_u32];
     for i in 0usize..choices.len() {
         let args = [choices[i].*];
@@ -1008,7 +1008,7 @@ test applied_trait_bounds_are_checked_after_impl_substitution {
 }
 
 test impl_disjunctions_keep_both_branches_and_negated_type_predicates {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait Marker {} impl Marker for T where T, requires (T == f16 or T == f32 or T == f64) "
@@ -1024,7 +1024,7 @@ test impl_disjunctions_keep_both_branches_and_negated_type_predicates {
     fc.ref.impl_index.* = builder.freeze();
     let iface = find(fc.ref, input, "Marker");
     var pt = PerThread<fc.ref>.new(0u8);
-    var unit = UnitElab<>.new(iface);
+    var unit = UnitElab.new(iface);
     let cases = [TermId.ty_f16, TermId.ty_f32, TermId.ty_f64, TermId.ty_u32];
     for i in 0usize..cases.len() {
         let subject = luna_pool.TypeRef.pure_core(cases[i].*);
@@ -1049,7 +1049,7 @@ test impl_disjunctions_keep_both_branches_and_negated_type_predicates {
 }
 
 test shadowed_predicate_namespace_is_not_compiler_evidence {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Custom {} trait Marker {} impl Marker for T where T, requires "
@@ -1066,7 +1066,7 @@ test shadowed_predicate_namespace_is_not_compiler_evidence {
 }
 
 test invalid_impl_headers_report_each_independent_owner {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait Family { assoc Map: for<S: Type> Type; } impl Family for i32 { assoc Map: for<S: "
@@ -1089,7 +1089,7 @@ test invalid_impl_headers_report_each_independent_owner {
 }
 
 test associated_lambda_does_not_capture_quote_origins {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait Rebind { assoc F: for<U: Type> Type; } struct Buffer where T, N: usize, quote "
@@ -1115,7 +1115,7 @@ test associated_lambda_does_not_capture_quote_origins {
 }
 
 test associated_slots_follow_the_trait_and_substitute_defaults {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "trait Slots where X { fn marker(); assoc A: Type; assoc B: Type = Self; assoc C: Type = "
@@ -1137,7 +1137,7 @@ test associated_slots_follow_the_trait_and_substitute_defaults {
     let iface = find(fc.ref, input, "Slots");
     let args = [luna_pool.TypeRef.pure_core(TermId.ty_u32)];
     let subject = luna_pool.TypeRef.pure_core(TermId.ty_u8);
-    var u = UnitElab<>.new(iface);
+    var u = UnitElab.new(iface);
     var pt = PerThread<fc.ref>.new(0u8);
     let method =
         luna_resolution
@@ -1174,7 +1174,7 @@ test associated_slots_follow_the_trait_and_substitute_defaults {
 }
 
 test pure_boolean_predicates_substitute_nested_type_and_value_parameters {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pure comptime fn narrow(T: Type) -> bool { T == i8 or T == u8 } pure comptime fn "
@@ -1193,7 +1193,7 @@ test pure_boolean_predicates_substitute_nested_type_and_value_parameters {
     let iface = find(fc.ref, input, "Selectable");
     let pack = find(fc.ref, input, "Pack");
     var pt = PerThread<fc.ref>.new(0u8);
-    var unit = UnitElab<>.new(iface);
+    var unit = UnitElab.new(iface);
     let types = [TermId.ty_i8, TermId.ty_u8, TermId.ty_i32, TermId.ty_i8];
     let counts = [2u32, 4u32, 4u32, 3u32];
     for i in 0usize..4usize {
@@ -1222,7 +1222,7 @@ test pure_boolean_predicates_substitute_nested_type_and_value_parameters {
 }
 
 test predicate_expansion_never_discards_statements_or_effects {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pure comptime fn extra(T:Type) -> bool { let v = T; T == u8 } comptime fn effectful(T: "
@@ -1366,7 +1366,7 @@ test implementation_signatures_separate_effects_and_errors {
 }
 
 fn inherited_item_result(text: str) -> bool {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file = frontend(text, fc.ref.strings);
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     do {
@@ -1455,7 +1455,7 @@ test associated_callable_references_keep_identity_and_check_their_full_signature
             "Payload; }",
         ];
     for i in 0usize..inputs.len() {
-        var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let file = frontend(inputs[i].*, fc.ref.strings);
         let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
         var builder = ImplIndexBuilder.new();
@@ -1497,7 +1497,7 @@ test method_domains_wait_for_the_full_index_and_reject_missing_evidence {
             "i32 {}",
         ];
     for i in 0usize..inputs.len() {
-        var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let file = frontend(inputs[i].*, fc.ref.strings);
         let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
         var builder = ImplIndexBuilder.new();
@@ -1522,7 +1522,7 @@ test method_domains_wait_for_the_full_index_and_reject_missing_evidence {
 }
 
 test type_patterns_bind_retained_arguments_only_under_the_selected_head {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "struct Wrapper where T {} struct Other where T {} "
@@ -1540,7 +1540,7 @@ test type_patterns_bind_retained_arguments_only_under_the_selected_head {
 }
 
 test normal_form_pattern_exposes_arguments_without_expanding_the_head {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub const Elements: pure comptime fn<T: Type> -> Type = .List'builtin; "
@@ -1556,7 +1556,7 @@ test normal_form_pattern_exposes_arguments_without_expanding_the_head {
 }
 
 test enum_field_lists_preserve_shape_names_and_substitution {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; "
@@ -1601,7 +1601,7 @@ test enum_field_lists_preserve_shape_names_and_substitution {
 }
 
 test field_list_bindings_preserve_order_and_generic_field_types {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; "
@@ -1649,7 +1649,7 @@ test reflection_bindings_validate_collection_domains {
 }
 
 test ordinary_comptime_iteration_freezes_the_collection_and_binds_each_element {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; "
@@ -1666,7 +1666,7 @@ test ordinary_comptime_iteration_freezes_the_collection_and_binds_each_element {
 }
 
 test discrete_pattern_variants_follow_three_way_shape_and_domain_rules {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let file =
         frontend(
             "pub const Seq: pure comptime fn<T: Type> -> Type = .List'builtin; "
@@ -1751,7 +1751,7 @@ test discrete_pattern_variants_follow_three_way_shape_and_domain_rules {
     std.panic.assert(dyn_bad_val matches error _);
 
     -- Out-of-domain constant constructor argument (`SlotId.at(0xFFFFu16)`) must be rejected.
-    var bad_fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var bad_fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let bad_file =
         frontend(
             "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "

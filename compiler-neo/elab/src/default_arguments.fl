@@ -17,7 +17,7 @@ struct Supplier {
 
 derive Copy, Clone for Supplier;
 
-fn calls(fc: *Fcu<>, file: UnitInput, start: HirNodeId) -> Vec<Supplier> {
+fn calls(fc: *Fcu, file: UnitInput, start: HirNodeId) -> Vec<Supplier> {
     let hir = file.hir;
     var result = Vec<Supplier>.new();
     var pending = Vec<HirNodeId>.new();
@@ -53,7 +53,7 @@ fn calls(fc: *Fcu<>, file: UnitInput, start: HirNodeId) -> Vec<Supplier> {
     result
 }
 
-fn recursive(fc: *Fcu<>, input: UnitInput, id: DeclId, stack: *Vec<DeclId>, done: *Vec<DeclId>) -> bool {
+fn recursive(fc: *Fcu, input: UnitInput, id: DeclId, stack: *Vec<DeclId>, done: *Vec<DeclId>) -> bool {
     return true while stack.as_slice().contains(id.ref);
     return false while stack.len() >= 128usize or done.as_slice().contains(id.ref);
     let file? = input.for_decl(id) else { return false; }
@@ -76,7 +76,7 @@ fn recursive(fc: *Fcu<>, input: UnitInput, id: DeclId, stack: *Vec<DeclId>, done
     false
 }
 
-fn validate(fc: *Fcu<>, input: UnitInput, owner: HirOwnerRecord) -> #emit_diag !ElabErr void {
+fn validate(fc: *Fcu, input: UnitInput, owner: HirOwnerRecord) -> #emit_diag !ElabErr void {
     return while not (owner.item_tag matches .fn_def or .fn_decl) or owner.modifiers.is_comptime;
     let hir = input.hir;
     var stack = Vec<DeclId>.new();
@@ -97,7 +97,7 @@ fn validate(fc: *Fcu<>, input: UnitInput, owner: HirOwnerRecord) -> #emit_diag !
             let msg =
                 std.fmt.format("default argument supplier `{}` may diverge without `decreases`", name);
             var d =
-                CompilerDiag<>.new(diag_codes.E2254, .error_sev, input.span(dependency.call), msg.as_str());
+                CompilerDiag.new(diag_codes.E2254, .error_sev, input.span(dependency.call), msg.as_str());
             for k in 0usize..stack.len() {
                 let decl = stack.get(k).unwrap();
                 let file = input.for_decl(decl).unwrap();

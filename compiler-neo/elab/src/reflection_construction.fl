@@ -64,7 +64,7 @@ fn schema(
 
 fn unpack(
     state: *Expressions<fc, Phase>,
-    dest: *BodyIrBuilder<>,
+    dest: *BodyIrBuilder,
     span: ItemRelSpan,
     fields: ExprId,
     types: Slice<TypeRef>,
@@ -145,7 +145,7 @@ fn specialize(
 
 fn construct(
     state: *Expressions<fc, Phase>,
-    dest: *BodyIrBuilder<>,
+    dest: *BodyIrBuilder,
     span: ItemRelSpan,
     fields: ExprId,
     variant: ?usize,

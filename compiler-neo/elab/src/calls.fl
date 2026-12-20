@@ -44,7 +44,7 @@ struct Argument {
 
 derive Clone, Copy for Argument;
 
-fn static_target(body: *BodyIr<>, id: ExprId, witness: bool) -> !ElabErr ?DeclId {
+fn static_target(body: *BodyIr, id: ExprId, witness: bool) -> !ElabErr ?DeclId {
     let view = BodyExprView<.body = body> { id: id }
     view match {
         .constant(.function(d)) or .call(.function { decl: d, ... }) if not witness => return d,
@@ -60,7 +60,7 @@ fn static_target(body: *BodyIr<>, id: ExprId, witness: bool) -> !ElabErr ?DeclId
 -- A computed receiver needs its own slot for the duration of a
 -- comptime call. Projections of a caller's place must instead keep
 -- their original root so a mutation can reach the calling frame.
-fn temporary_receiver(body: *BodyIr<>, id: ExprId) -> !ElabErr bool {
+fn temporary_receiver(body: *BodyIr, id: ExprId) -> !ElabErr bool {
     var current = id;
     while true {
         let view = BodyExprView<.body = body> { id: current }
@@ -593,7 +593,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             domain: TermId.ty_type,
         }
 
-        var messages = Vec<luna_base.CompilerDiag<>>.new();
+        var messages = Vec<luna_base.CompilerDiag>.new();
         let result = invocation.ref.evaluate(self.pt.*, source)# {
             luna_base.emit_diag(diag) => host.capture(messages.ref, diag),
         }
@@ -1145,7 +1145,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     std.fmt.format("arguments do not match the callable signature ({} parameters)", count);
                 var d =
                     luna_base
-                        .CompilerDiag<>
+                        .CompilerDiag
                         .new(
                             luna_base.diag_codes.E2267,
                             .error_sev,
@@ -1451,7 +1451,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 }
 
-fn witness_call(body: *BodyIr<>) -> luna_body_ir.WitnessCall {
+fn witness_call(body: *BodyIr) -> luna_body_ir.WitnessCall {
     for i in 0usize..body.expr_count() {
         let view = BodyExprView<.body = body> { id: ExprId.new(i.as(u32)).unwrap() }
         if view is .call_witness(call) do {
@@ -1785,7 +1785,7 @@ impl:closed_guards Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase:
             }
         }
         return while goals.is_empty();
-        var checked = unit_elab.UnitElab<>.new(decl);
+        var checked = unit_elab.UnitElab.new(decl);
         checked.normalized_instance = true;
         checked.ref.subst.extend_from_slice(actual.as_slice());
         sigs.bind_parameters<fc>(file, checked.ref)!;

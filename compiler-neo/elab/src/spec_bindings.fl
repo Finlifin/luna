@@ -55,7 +55,7 @@ impl Operation {
         }
     }
 
-    fn signature(self, fc: *Fcu<>) -> TermId {
+    fn signature(self, fc: *Fcu) -> TermId {
         let view = TermId.ty_memory_view;
         let effects = TermId.ty_memory_effect;
         let empty = Slice<TermId>.empty();

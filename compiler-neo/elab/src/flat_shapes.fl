@@ -5,7 +5,7 @@ use luna_pool.{RawTermTag, SemanticPool, TermId}
 use std.prelude.*;
 
 -- Read through the compiler binding, independently of the public name.
-fn sequence(fc: *Fcu<>, input: UnitInput, ty: TermId) -> ?Tag {
+fn sequence(fc: *Fcu, input: UnitInput, ty: TermId) -> ?Tag {
     return null while fc.pool.tag_of(ty) != RawTermTag.normal_form_type;
     let head = infra_reflect.head(fc, ty)?;
     let binding = ingest.compiler_symbol(input, head)?;
@@ -19,7 +19,7 @@ fn sequence(fc: *Fcu<>, input: UnitInput, ty: TermId) -> ?Tag {
 -- only through children of the same domain. Charge empty nodes too, so
 -- an exponentially shared DAG cannot bypass the snapshot size budget.
 fn gather(
-    pool: *SemanticPool<>,
+    pool: *SemanticPool,
     t: TermId,
     ty: TermId,
     out: *Vec<TermId>,
@@ -54,7 +54,7 @@ fn gather(
     }
 }
 
-fn elements(pool: *SemanticPool<>, value: TermId, ty: TermId) -> !FlatErr Vec<TermId> {
+fn elements(pool: *SemanticPool, value: TermId, ty: TermId) -> !FlatErr Vec<TermId> {
     var fuel = flat_wire.MAX_BYTES;
     var parts = Vec<TermId>.new();
     gather(pool, value, ty, parts.ref, 0usize, fuel.ref)!;

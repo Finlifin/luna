@@ -27,7 +27,7 @@ fn constrained(file: UnitInput, owner: HirNodeId) -> bool {
 
 fn bind_branch(
     scope: *Binder,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     file: UnitInput,
     terms: Slice<HirNodeId>,
     phase: StagePhase,
@@ -42,7 +42,7 @@ fn bind_branch(
 -- the caller. Every alternative has a separate trial, including failures.
 fn by_cases(
     source: UnitInput,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     frames: u32,
     lambda prove: %c fn() -> !ElabErr bool,
 ) -> !ElabErr bool where quote fc: *Fcu, c: Type.vars.Closure {
@@ -232,7 +232,7 @@ impl OriginScope {
 struct Requirements where quote fc: *Fcu {
     construction: ?*derivation.Construction = null,
     pt: *PerThread<fc>,
-    u: *UnitElab<>,
+    u: *UnitElab,
     binder: *Binder,
     inputs: Slice<TypeRef>,
     receiver: ?TypeRef = null,
@@ -426,7 +426,7 @@ impl Requirements<fc> where quote fc: *Fcu {
 struct TraitQuery where quote fc: *Fcu {
     construction: ?*derivation.Construction = null,
     pt: *PerThread<fc>,
-    u: *UnitElab<>,
+    u: *UnitElab,
 }
 
 impl TraitQuery<fc> where quote fc: *Fcu {
@@ -471,7 +471,7 @@ impl TraitQuery<fc> where quote fc: *Fcu {
 
 fn check(
     pt: *PerThread<fc>,
-    u: *UnitElab<>,
+    u: *UnitElab,
     b: *Binder,
     owner: HirNodeId,
     args: Slice<TypeRef>,
@@ -507,14 +507,14 @@ where
     if caller.evidence.* is live? do {
         return check(pt.ref, live, callee, owner, args, .frames = caller.frames.*);
     }
-    var unit = UnitElab<>.new(caller.decl.*);
+    var unit = UnitElab.new(caller.decl.*);
     infra_contracts.bind<fc>(unit.ref, caller.input.*, caller.decl.*, .frames = caller.frames.*)!;
     check(pt.ref, unit.ref, callee, owner, args, .frames = caller.frames.*)
 }
 
 fn dynamic(
     pt: *PerThread<fc>,
-    unit: *UnitElab<>,
+    unit: *UnitElab,
     file: UnitInput,
     id: DeclId,
     term: TermId,
@@ -540,7 +540,7 @@ fn dynamic(
 -- clauses refer to the substitution retained by its committed witness.
 fn parent_arguments(
     b: *Binder,
-    body: *luna_body_ir.BodyIr<>,
+    body: *luna_body_ir.BodyIr,
     invoke: expr_methods.Invocation,
 ) -> !ElabErr Vec<TypeRef> {
     let subject? = invoke.subject else { return Vec<TypeRef>.new(); }
@@ -572,7 +572,7 @@ fn parent_arguments(
 
 fn call(
     pt: *PerThread<fc>,
-    u: *UnitElab<>,
+    u: *UnitElab,
     input: UnitInput,
     d: DeclId,
     invoke: expr_methods.Invocation,
@@ -636,7 +636,7 @@ where
 -- slot even when only later type arguments occur in a proposition.
 fn append_formals(
     b: *Binder,
-    body: *luna_body_ir.BodyIr<>,
+    body: *luna_body_ir.BodyIr,
     args: Slice<calls.Argument>,
     inputs: *Vec<TypeRef>,
 ) -> !ElabErr void {

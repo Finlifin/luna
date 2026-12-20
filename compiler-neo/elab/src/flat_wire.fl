@@ -44,13 +44,13 @@ enum FlatErr {
     TooDeep,
 }
 
-fn arg(pool: *SemanticPool<>, t: TermId, i: usize) -> ?TermId {
+fn arg(pool: *SemanticPool, t: TermId, i: usize) -> ?TermId {
     let id = TermId.from_raw(pool.extra_word(t, i)?)?;
     return null while not pool.contains(id);
     id
 }
 
-fn bytes_of(pool: *SemanticPool<>, t: TermId) -> ?Vec<u8> {
+fn bytes_of(pool: *SemanticPool, t: TermId) -> ?Vec<u8> {
     if pool.tag_of(t) == RawTermTag.val_list_concat {
         let parts = flat_shapes.elements(pool, t, arg(pool, t, 0usize)?)! {
             _ => return null,
@@ -75,7 +75,7 @@ fn bytes_of(pool: *SemanticPool<>, t: TermId) -> ?Vec<u8> {
     bytes
 }
 
-fn key_for(target: str, input: Slice<u8>) -> String<> {
+fn key_for(target: str, input: Slice<u8>) -> String {
     var target_hash = Sha256Hasher.new();
     target_hash.write_str(target);
     let code = target_hash.finish_256().bytes;
@@ -99,7 +99,7 @@ fn key_for(target: str, input: Slice<u8>) -> String<> {
     crypto_hash.to_hex(digest.as_slice())
 }
 
-fn cache_key(fc: *Fcu<>, target: SymId, input: TermId) -> ?HostObserveReply {
+fn cache_key(fc: *Fcu, target: SymId, input: TermId) -> ?HostObserveReply {
     let bytes = bytes_of(fc.pool, input)?;
     let key = key_for(fc.strings.get(target)?, bytes.as_slice());
     let symbol = fc.strings.intern_generated(key.as_str())! {
@@ -110,7 +110,7 @@ fn cache_key(fc: *Fcu<>, target: SymId, input: TermId) -> ?HostObserveReply {
 }
 
 struct Encoder {
-    fc: *Fcu<>,
+    fc: *Fcu,
     input: UnitInput,
     out: Vec<u8>,
 }
@@ -197,7 +197,7 @@ impl Encoder {
     }
 }
 
-fn encode(fc: *Fcu<>, input: UnitInput, value: TermId) -> ?HostObserveReply {
+fn encode(fc: *Fcu, input: UnitInput, value: TermId) -> ?HostObserveReply {
     var writer = Encoder { fc: fc, input: input, out: Vec<u8>.new() }
     writer.out.extend_from_slice([70u8, 76u8, 86u8, 49u8, 1u8, 0u8].as_slice());
     writer.encode(value, 0usize)! {
@@ -213,7 +213,7 @@ fn encode(fc: *Fcu<>, input: UnitInput, value: TermId) -> ?HostObserveReply {
 }
 
 struct Decoder {
-    fc: *Fcu<>,
+    fc: *Fcu,
     input: UnitInput,
     bytes: Slice<u8>,
     at: usize = 0usize,
@@ -237,11 +237,11 @@ impl Decoder {
         count
     }
 
-    fn text(*self) -> ?String<> {
+    fn text(*self) -> ?String {
         let length = self.length()?;
         let start = self.at.*;
         self.at.* += length;
-        String<>.from_utf8(self.bytes.*.slice(start, self.at.*)?)! {
+        String.from_utf8(self.bytes.*.slice(start, self.at.*)?)! {
             _ => return null,
         }
     }
@@ -305,7 +305,7 @@ impl Decoder {
     }
 }
 
-fn decode(fc: *Fcu<>, input: UnitInput, target: TermId, raw: TermId) -> HostObserveReply {
+fn decode(fc: *Fcu, input: UnitInput, target: TermId, raw: TermId) -> HostObserveReply {
     let ty = fc.pool.alloc_term(RawTermTag.optional, target.raw_u32());
     let missing = HostObserveReply.ready(ComptimeVal.null_of(ty));
     let bytes? = bytes_of(fc.pool, raw) else { return missing; }

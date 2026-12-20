@@ -8,7 +8,7 @@ use luna_pool.{RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
-fn spec_member(fc: *Fcu<>, d: DeclId) -> !ElabErr bool {
+fn spec_member(fc: *Fcu, d: DeclId) -> !ElabErr bool {
     if fc.decls.source(d) is source? do {
         return source.owner.modifiers.is_spec;
     }

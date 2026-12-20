@@ -8,7 +8,7 @@ use luna_pool.{PoolLayoutWorld, PoolTypeIdWorld, RawTermTag, TermId, TypeLayout,
 use std.collections.HashMap;
 use std.prelude.*;
 
-fn measure(fc: *Fcu<>, id: TermId, selector: u32, value: TypeLayout) -> ?u64 {
+fn measure(fc: *Fcu, id: TermId, selector: u32, value: TypeLayout) -> ?u64 {
     selector match {
         0u32 => value.size,
         1u32 => value.align.as(u64),
@@ -29,7 +29,7 @@ fn measure(fc: *Fcu<>, id: TermId, selector: u32, value: TypeLayout) -> ?u64 {
     }
 }
 
-fn layout(fc: *Fcu<>, id: TermId, selector: u32, key: u32) -> ?u64 {
+fn layout(fc: *Fcu, id: TermId, selector: u32, key: u32) -> ?u64 {
     return null while not fc.pool.contains(id);
     let tag = fc.pool.tag_of(id);
     if tag == RawTermTag.nominal_nullary and selector != 3u32 {
@@ -53,7 +53,7 @@ fn layout(fc: *Fcu<>, id: TermId, selector: u32, key: u32) -> ?u64 {
     }
 
     let target = fc.target.*;
-    var world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = target.pointer_bytes().as(u32));
+    var world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = target.pointer_bytes().as(u32));
     if (tag matches .primitive or .primitive_bitvec or .pointer) {
         let simple = world.try_layout_of(id)! {
             _ => return null,
@@ -101,7 +101,7 @@ fn layout(fc: *Fcu<>, id: TermId, selector: u32, key: u32) -> ?u64 {
 -- Custom alignment is a property of the generated header. Compute the
 -- same natural field positions as the layout world, then round only the
 -- trailing padding to the requested (possibly larger) alignment.
-fn aligned_layout(fc: *Fcu<>, fields: Slice<TermId>, requested: u32, offsets: *Vec<u64>) -> ?TypeLayout {
+fn aligned_layout(fc: *Fcu, fields: Slice<TermId>, requested: u32, offsets: *Vec<u64>) -> ?TypeLayout {
     var size = 0u64;
     var alignment = requested.as(u64);
     for i in 0usize..fields.len() {
@@ -125,13 +125,13 @@ fn aligned_layout(fc: *Fcu<>, fields: Slice<TermId>, requested: u32, offsets: *V
     }
 }
 
-fn head(fc: *Fcu<>, id: TermId) -> ?DeclId = luna_resolution.nominal_head(fc, id);
+fn head(fc: *Fcu, id: TermId) -> ?DeclId = luna_resolution.nominal_head(fc, id);
 
-fn kind(fc: *Fcu<>, t: TermId, axis: u32) -> ?bool = luna_resolution.type_kind(fc, t, axis);
+fn kind(fc: *Fcu, t: TermId, axis: u32) -> ?bool = luna_resolution.type_kind(fc, t, axis);
 
 fn qualified(tag: RawTermTag, axis: u32) -> ?bool = luna_resolution.type_qualifier(tag, axis);
 
-fn members(fc: *Fcu<>, t: TermId, names: bool, input: ?UnitInput) -> ?Vec<ComptimeVal> {
+fn members(fc: *Fcu, t: TermId, names: bool, input: ?UnitInput) -> ?Vec<ComptimeVal> {
     var fields = Vec<ComptimeVal>.new();
     let pool = fc.pool;
     let tag = pool.tag_of(t);
@@ -216,7 +216,7 @@ fn members(fc: *Fcu<>, t: TermId, names: bool, input: ?UnitInput) -> ?Vec<Compti
 -- A single positional field can itself be a record or unit. Inspect
 -- the declaration shape before interpreting the substituted payload.
 fn variant_fields(
-    fc: *Fcu<>,
+    fc: *Fcu,
     file: UnitInput,
     owner: DeclId,
     index: usize,
@@ -270,7 +270,7 @@ fn variant_fields(
 }
 
 fn enum_metadata(
-    fc: *Fcu<>,
+    fc: *Fcu,
     input: UnitInput,
     owner: DeclId,
     variants: Slice<ComptimeVal>,
@@ -333,8 +333,8 @@ fn enum_metadata(
     HostObserveReply.groups(groups)
 }
 
-fn type_id(fc: *Fcu<>, id: TermId) -> ?TermId {
-    var world = PoolTypeIdWorld<>.new(fc.pool);
+fn type_id(fc: *Fcu, id: TermId) -> ?TermId {
+    var world = PoolTypeIdWorld.new(fc.pool);
     let hash = world.try_abi_type_id(TypeRef.pure_core(id))! {
         _ => return null,
     }
@@ -373,9 +373,9 @@ fn align_up(n: u64, a: u32) -> ?u64 {
     n.checked_add((width - n % width) % width)
 }
 
-fn populated_layout_world(fc: *Fcu<>) -> ?PoolLayoutWorld<> {
+fn populated_layout_world(fc: *Fcu) -> ?PoolLayoutWorld {
     let target = fc.target.*;
-    var world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = target.pointer_bytes().as(u32));
+    var world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = target.pointer_bytes().as(u32));
     for i in 0usize..fc.decls.first_local().as(usize) + fc.decls.len() {
         let decl = DeclId.new(i.as(u32))?;
         let md = fc.metadata(decl)! {
@@ -397,7 +397,7 @@ fn populated_layout_world(fc: *Fcu<>) -> ?PoolLayoutWorld<> {
     world
 }
 
-fn slot_layout(fc: *Fcu<>, world: *PoolLayoutWorld<>, t: TermId) -> ?TypeLayout {
+fn slot_layout(fc: *Fcu, world: *PoolLayoutWorld, t: TermId) -> ?TypeLayout {
     if fc.pool.tag_of(t) == RawTermTag.nominal_nullary {
         let decl = DeclId.new(fc.pool.data_of(t))?;
         let registered = fc.layout(decl)! {
@@ -412,7 +412,7 @@ fn slot_layout(fc: *Fcu<>, world: *PoolLayoutWorld<>, t: TermId) -> ?TypeLayout 
     }
 }
 
-fn frame_bytes(fc: *Fcu<>, body: *BodyIr<>, subst: Slice<TypeRef>) -> ?u64 {
+fn frame_bytes(fc: *Fcu, body: *BodyIr, subst: Slice<TypeRef>) -> ?u64 {
     let word = fc.target.*.pointer_bytes().as(u32);
     let locals = body.locals_slice();
     var raw_slots = Vec<TypeRef>.new();
@@ -445,7 +445,7 @@ fn frame_bytes(fc: *Fcu<>, body: *BodyIr<>, subst: Slice<TypeRef>) -> ?u64 {
     align_up(total, max_align)
 }
 
-fn resolve_witness_callee(fc: *Fcu<>, body: *BodyIr<>, impl_decl: DeclId, head: ExprId) -> ?DeclId {
+fn resolve_witness_callee(fc: *Fcu, body: *BodyIr, impl_decl: DeclId, head: ExprId) -> ?DeclId {
     let view = BodyExprView<.body = body> { id: head }
     let member = view match {
         .call(.method { member: m, ... }) => m,
@@ -517,8 +517,8 @@ fn bounded_scalar_intrinsic(op: IntrinsicOperation) -> bool {
 }
 
 fn instantiate_instance_args(
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     args: luna_body_ir.InstanceArgs,
     outer_subst: Slice<TypeRef>,
 ) -> ?Vec<TypeRef> {
@@ -545,7 +545,7 @@ fn instantiate_instance_args(
 fn inspect_body_stack(
     pt: *PerThread<fc>,
     input: ?UnitInput,
-    body: *BodyIr<>,
+    body: *BodyIr,
     subst: Slice<TypeRef>,
     visiting: *Vec<DeclId>,
     memo: *HashMap<DeclId, StackBoundResult>,
@@ -722,7 +722,7 @@ fn stack_bound_of(
     outcome
 }
 
-fn encode_u64_term(fc: *Fcu<>, value: u64) -> TermId {
+fn encode_u64_term(fc: *Fcu, value: u64) -> TermId {
     return fc.pool.alloc_term(RawTermTag.val_int, value.as(u32)) while value <= i32.MAX.as(u64);
     let lo = value'bitvec[0..32].as(u32);
     let hi = value.wrapping_shr(32u32)'bitvec[0..32].as(u32);
@@ -929,7 +929,7 @@ fn query(
 }
 
 test local_symbol_arguments_force_dependent_field_results_in_the_current_frame {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(
@@ -971,7 +971,7 @@ test local_symbol_arguments_force_dependent_field_results_in_the_current_frame {
 }
 
 test bounded_stack_bytes_certifies_bounded_and_rejects_recursive_functions {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let source =
         "const raw_bound: pure comptime fn(comptime F: Type, F) -> ?usize = .bounded_stack_bytes'builtin; "
         "pure comptime fn bound_of(entry: F) -> ?usize where F: Type { raw_bound(F, entry) } "
@@ -1035,7 +1035,7 @@ test bounded_stack_bytes_certifies_bounded_and_rejects_recursive_functions {
 }
 
 test multilevel_enum_reflection_and_header_names_use_full_dotted_paths {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let source =
         "const sym: comptime fn(str) -> Symbol = .str_to_symbol'builtin; "
         "enum Tree { top, a.{ b.{ c(u32), d, s { x: u8, }, }, leaf, }, } "

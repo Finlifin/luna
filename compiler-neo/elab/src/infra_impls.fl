@@ -16,7 +16,7 @@ use unit_elab.ElabErr;
 
 -- Resolve just the declaration when checking which bounds could
 -- introduce a member. Actual arguments may themselves project that name.
-fn trait_target(fc: *Fcu<>, input: UnitInput, id: HirNodeId) -> !ElabErr Tuple<DeclId, bool> {
+fn trait_target(fc: *Fcu, input: UnitInput, id: HirNodeId) -> !ElabErr Tuple<DeclId, bool> {
     let h = input.hir;
     let row = h.node(id).unwrap();
     let .expr(e) = row.element else { return error ElabErr.InvalidType; }
@@ -905,7 +905,7 @@ fn entry_for(
 }
 
 pub fn collect_impls(
-    fc: *Fcu<>,
+    fc: *Fcu,
     input: UnitInput,
     builder: *ImplIndexBuilder,
     .pending: ?*Vec<infra_methods.SignatureObligation> = null,
@@ -996,7 +996,7 @@ where
                     );
             var d =
                 luna_base
-                    .CompilerDiag<>
+                    .CompilerDiag
                     .new(luna_base.diag_codes.E2601, .error_sev, input.span(owner.node), msg.as_str());
             if input.for_decl(earlier) is file? do {
                 diagnostics

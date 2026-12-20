@@ -47,8 +47,8 @@ fn evaluate(
 where
     quote fc: *Fcu,
     quote pt: *PerThread<fc>,
-    quote unit: *UnitElab<>,
-    quote body: *BodyIr<>,
+    quote unit: *UnitElab,
+    quote body: *BodyIr,
 {
     let limit = budget.max_synth_defs.*;
     eval_code(fc.pool, body, args, budget, .root = root, .implicit_site = site)# {
@@ -62,7 +62,7 @@ where
 
 -- A direct reflection wrapper cannot hide initialization, side effects
 -- or an earlier exit. Inspect the root after stripping an empty block.
-fn query_root(body: *BodyIr<>) -> ?ExprId {
+fn query_root(body: *BodyIr) -> ?ExprId {
     let root = body.root.*?;
     let top = BodyExprView<.body = body> { id: root }
     if top is .control_flow(.block { statements, result, ... }) do {
@@ -75,7 +75,7 @@ fn query_root(body: *BodyIr<>) -> ?ExprId {
 -- A VM evaluating a subexpression has a fresh frame. Only replay
 -- immutable leaf bindings, never an initializer that might call user
 -- code. An open local belongs to the enclosing comptime invocation.
-fn local_binding(body: *BodyIr<>, slot: LocalIdx, limit: usize) -> ?Tuple<ExprId, ExprId> {
+fn local_binding(body: *BodyIr, slot: LocalIdx, limit: usize) -> ?Tuple<ExprId, ExprId> {
     var i = limit;
     while i != 0usize {
         i -= 1usize;
@@ -93,8 +93,8 @@ fn local_binding(body: *BodyIr<>, slot: LocalIdx, limit: usize) -> ?Tuple<ExprId
 -- interval since its mark. Inspect only that interval so earlier predicates
 -- cannot inhibit folding an independent, closed call.
 fn open_comptime_call(
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     mark: luna_body_ir.BodyMark,
     bindings: *Vec<ExprId>,
     .selector: bool = false,
@@ -524,7 +524,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- and its open ports survive in this independent buffer.
     fn materialize_fragment(*self, n: HirNode, proof: *CodeWitness) -> !ElabErr Materialized {
         let u = self.unit.*;
-        var buffer = BodyIrBuilder<>.new(u.owner.*);
+        var buffer = BodyIrBuilder.new(u.owner.*);
         var ports = Vec<CodePort>.new();
         for i in 0usize..proof.ports.len() {
             var port = proof.ports.get(i).unwrap();
@@ -562,7 +562,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
 struct Materialized {
     proof: CodeWitness,
-    body: BodyIr<>,
+    body: BodyIr,
 }
 
 fn reads_owner(proof: *CodeWitness, owner: DeclId) -> bool {
@@ -576,16 +576,16 @@ fn reads_owner(proof: *CodeWitness, owner: DeclId) -> bool {
 struct LocalFragment {
     local: LocalIdx,
     proof: CodeWitness,
-    body: BodyIr<>,
+    body: BodyIr,
 }
 
 fn expand_fragment(
     caller: *Expressions<fc, OwnerPhase>,
-    dest: *BodyIrBuilder<>,
+    dest: *BodyIrBuilder,
     span: ItemRelSpan,
     w: *CodeWitness,
     ports: Slice<CodePort>,
-    .active: ?*BodyIr<> = null,
+    .active: ?*BodyIr = null,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     return error ElabErr.InvalidType while w.is_pattern.*;
     if w.form.* != .fragment {
@@ -605,11 +605,11 @@ fn expand_fragment(
 -- locals and expression cache, even if both arms reuse a generator.
 fn expand_composition(
     caller: *Expressions<fc, OwnerPhase>,
-    dest: *BodyIrBuilder<>,
+    dest: *BodyIrBuilder,
     span: ItemRelSpan,
     w: *CodeWitness,
     ports: Slice<CodePort>,
-    active: ?*BodyIr<>,
+    active: ?*BodyIr,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let branch = w.form.* == .branch;
     return error ElabErr.InvalidExpression while w.nested.len() != branch.select(3usize, 2usize)
@@ -663,7 +663,7 @@ fn expand_composition(
 
 fn splice_arm(
     fc: *Fcu,
-    dest: *BodyIrBuilder<>,
+    dest: *BodyIrBuilder,
     span: ItemRelSpan,
     arm: ExprId,
     target: TypeRef,
@@ -678,12 +678,12 @@ fn splice_arm(
 
 fn copy_fragment(
     caller: *Expressions<fc, OwnerPhase>,
-    dest: *BodyIrBuilder<>,
+    dest: *BodyIrBuilder,
     span: ItemRelSpan,
     w: *CodeWitness,
     ports: Slice<CodePort>,
-    src: *BodyIr<>,
-    .active: ?*BodyIr<> = null,
+    src: *BodyIr,
+    .active: ?*BodyIr = null,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let base = dest.body.locals_slice().len().as(u32);
     let plan = w.bind(dest.body, ports, base)! {
@@ -745,10 +745,10 @@ impl RelocatedRows {
 
 struct Remap where quote fc: *Fcu, OwnerPhase: Type {
     caller: *Expressions<fc, OwnerPhase>,
-    source: *BodyIr<>,
-    active: ?*BodyIr<> = null,
+    source: *BodyIr,
+    active: ?*BodyIr = null,
     witness: *CodeWitness,
-    dest: *BodyIrBuilder<>,
+    dest: *BodyIrBuilder,
     plan: *SplicePlan,
     span: ItemRelSpan,
     cache: Vec<?ExprId>,

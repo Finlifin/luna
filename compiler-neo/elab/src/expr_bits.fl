@@ -30,7 +30,7 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return error ElabErr.InvalidType while width > u32.MAX.as(u64);
             return width.as(u32);
         }
-        var world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = fc.target.*.pointer_bytes().as(u32));
+        var world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = fc.target.*.pointer_bytes().as(u32));
         world.try_bit_width(t.core)! {
             _ => return error ElabErr.InvalidType,
         }

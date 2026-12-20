@@ -16,7 +16,7 @@ use unit_elab.ElabErr;
 -- only applies to a value projection. A field projected through a loaded
 -- pointer must keep the intervening dereference and its distinct owner.
 fn projected_field(
-    pool: *luna_pool.SemanticPool<>,
+    pool: *luna_pool.SemanticPool,
     base: TermId,
     ordinal: u32,
     through_pointer: bool,
@@ -47,7 +47,7 @@ fn child_named(scope: UnitInput, decl: DeclId, name: SymId) -> ?DeclId {
 
 -- A builtin binding and a suffixed literal must intern the same
 -- primitive, including widths outside the preinterned set.
-fn integer_or_primitive(fc: *luna_fcu.Fcu<>, text: str) -> ?TermId {
+fn integer_or_primitive(fc: *luna_fcu.Fcu, text: str) -> ?TermId {
     if primitive(text) is id? do {
         return id;
     }
@@ -714,7 +714,7 @@ impl:scopes Binder {
 }
 
 test borrowed_record_fields_keep_loaded_pointer_boundaries {
-    var pool = luna_pool.SemanticPool<>.new();
+    var pool = luna_pool.SemanticPool.new();
     let p = pool.ref;
     let arg = p.try_bound(0u32, 1u32, 2u32).unwrap();
     let loaded = p.intern(RawTermTag.runtime_field, 0u32, [arg.raw_u32(), u32.MAX].as_slice());

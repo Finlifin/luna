@@ -13,10 +13,10 @@ use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
 
 fn diagnostic(input: UnitInput, node: HirNodeId, code: DiagCode, message: str) -> #emit_diag void {
-    emit_diag(CompilerDiag<>.new(code, .error_sev, input.span(node), message))#;
+    emit_diag(CompilerDiag.new(code, .error_sev, input.span(node), message))#;
 }
 
-fn members(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> !ElabErr void {
+fn members(fc: *Fcu, input: UnitInput, decl: DeclId) -> !ElabErr void {
     let owner = input.owner(decl).unwrap();
     let hir = input.hir;
     var ids = Vec<DeclId>.new();
@@ -60,9 +60,52 @@ fn members(fc: *Fcu<>, input: UnitInput, decl: DeclId) -> !ElabErr void {
 
 -- Nested enum groups contribute leaf discriminants in declaration
 -- order. Explicit discriminants are values, never payload types.
+enum EnumPathMatch {
+    leaf(HirNodeId),
+    group(HirNodeId),
+}
+
+derive Copy, Clone, Eq for EnumPathMatch;
+
+-- Resolve a root-to-leaf sequence of variant or group names inside an enum.
+-- Intermediate segments must be groups (`flags == 1`); the final segment may
+-- name either a leaf variant or a variant group.
+fn resolve_variant_path(
+    file: UnitInput,
+    root: HirNodeId,
+    path: Slice<luna_base.SymId>,
+) -> !ElabErr ?EnumPathMatch {
+    return null while path.is_empty();
+    let h = file.hir;
+    var parent = root;
+    for step in 0usize..path.len() {
+        let key = path[step].*;
+        let n = h.node(parent).ok_or(ElabErr.InvalidDeclaration)!;
+        var found: ?HirNodeId = null;
+        for i in 0usize..n.children.len_usize() {
+            let id = h.child(parent, i).ok_or(ElabErr.InvalidDeclaration)!;
+            let member = h.node(id).ok_or(ElabErr.InvalidDeclaration)!;
+            continue while not (member.element matches .clause(.enum_variant)) or member.name != key;
+            return error ElabErr.Ambiguous while found.is_some();
+            found = id;
+        }
+        let next? = found else { return null; }
+        let is_group = h.node(next).unwrap().flags == 1u16;
+        if step + 1usize < path.len() {
+            return null while not is_group;
+            parent = next;
+        } else if is_group {
+            return EnumPathMatch.group(next);
+        } else {
+            return EnumPathMatch.leaf(next);
+        }
+    }
+    null
+}
+
 struct VariantPaths {
-    strings: *luna_base.StringPool<>,
-    names: Vec<String<>> = Vec<String<>>.new(),
+    strings: *luna_base.StringPool,
+    names: Vec<String> = Vec<String>.new(),
 }
 
 -- Keep the original symbols for reflection. A dotted spelling is not
@@ -149,7 +192,7 @@ struct VariantPayload {
     children: Vec<VariantField> = Vec<VariantField>.new(),
 }
 
-fn variant_encoding_leaf(fc: *Fcu<>, decl: DeclId, index: usize) -> ?Tuple<luna_pool.BitEncoding, u32> {
+fn variant_encoding_leaf(fc: *Fcu, decl: DeclId, index: usize) -> ?Tuple<luna_pool.BitEncoding, u32> {
     let meta = fc.metadata(decl)! {
         _ => return null,
     }
@@ -159,7 +202,7 @@ fn variant_encoding_leaf(fc: *Fcu<>, decl: DeclId, index: usize) -> ?Tuple<luna_
 }
 
 fn variant_payload_for(
-    fc: *Fcu<>,
+    fc: *Fcu,
     input: UnitInput,
     decl: DeclId,
     index: usize,
@@ -485,7 +528,7 @@ pub fn elaborate_decl_sig(
                 }
             }
 
-            var unit = UnitElab<>.new(decl);
+            var unit = UnitElab.new(decl);
             let root = exprs.elaborate_body(pt, input, unit.ref)#!;
             let ty = unit.ref.body.body.ty_of(root).ok_or(ElabErr.InvalidType)!;
             return error ElabErr.FreezeFailed while ty.has_runtime_env();
@@ -514,7 +557,7 @@ pub fn elaborate_decl_sig(
                                 let site = calls.pending.unwrap();
                                 let caller = input.for_decl(site.caller).unwrap_or(input);
                                 var d =
-                                    CompilerDiag<>
+                                    CompilerDiag
                                         .new(
                                             luna_base.diag_codes.E6008,
                                             .error_sev,
@@ -628,7 +671,7 @@ test associated_slots_retain_their_phase_after_mount {
     let path = std.fmt.format("/tmp/luna-slot-phase-{}.flimg", std.process.id());
     let target = luna_base.TargetSpec.host_x86_64_linux();
     let (key, runtime, staged) = do {
-        var upstream = Fcu<>.new(target);
+        var upstream = Fcu.new(target);
         let file =
             expr_tests
                 .frontend(
@@ -644,7 +687,7 @@ test associated_slots_retain_their_phase_after_mount {
         let digest = upstream.export_flimg(file.pkg, path.as_str()).unwrap();
         (digest, ordinary, pure_iface)
     }
-    var reader = Fcu<>.new(target);
+    var reader = Fcu.new(target);
     reader.mount_upstream_flimg(path.as_str(), key).unwrap();
     let ordinary = reader.associated(runtime, 0usize).unwrap();
     let other = reader.associated(staged, 0usize).unwrap();

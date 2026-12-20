@@ -30,7 +30,7 @@ fn event_span(origin: DiagSpan, fallback: DiagSpan, rel: ItemRelSpan) -> DiagSpa
     DiagSpan.new(origin.file, start, len)
 }
 
-fn event_diag(fc: *Fcu<>, row: Event, site: DiagSpan) -> CompilerDiag<> {
+fn event_diag(fc: *Fcu, row: Event, site: DiagSpan) -> CompilerDiag {
     let message = fc.strings.get(row.msg).unwrap_or("comptime diagnostic");
     let pos = if fc.decls.source(row.owner) is src? do {
         event_span(DiagSpan.new(src.file, src.byte_origin, 0u32), site, row.span)
@@ -38,7 +38,7 @@ fn event_diag(fc: *Fcu<>, row: Event, site: DiagSpan) -> CompilerDiag<> {
         site
     }
     let code = if row.warn { DiagCode.USER_MESSAGE } else { luna_base.diag_codes.E2501 }
-    var diag = CompilerDiag<>.new(code, if row.warn { .warning } else { .error_sev }, pos, message);
+    var diag = CompilerDiag.new(code, if row.warn { .warning } else { .error_sev }, pos, message);
     if site.file != pos.file or site.start != pos.start {
         diagnostics.label(diag.ref, site, "evaluated at compile time here");
     }
@@ -71,7 +71,7 @@ fn send(
     let value = outcome! {
         e => {
             let reason = failure_code(e, code);
-            var diag = CompilerDiag<>.new(reason, .error_sev, span, failure(e));
+            var diag = CompilerDiag.new(reason, .error_sev, span, failure(e));
             diagnostics.label(diag.ref, origin, "evaluation started in this declaration");
             emit_diag(diag)#;
             return error ElabErr.ComptimeFailed;
@@ -83,8 +83,8 @@ fn send(
 }
 
 fn publish(
-    fc: *Fcu<>,
-    unit: *UnitElab<>,
+    fc: *Fcu,
+    unit: *UnitElab,
     keys: *Vec<SynthDefinition>,
     origin: DiagSpan,
 ) -> #emit_diag !ElabErr void {
@@ -92,8 +92,8 @@ fn publish(
 }
 
 fn publish_result(
-    fc: *Fcu<>,
-    unit: *UnitElab<>,
+    fc: *Fcu,
+    unit: *UnitElab,
     keys: *Vec<SynthDefinition>,
     origin: DiagSpan,
     result: TermId,
@@ -155,7 +155,7 @@ fn publish_result(
 -- Nested source calls cannot deliver diagnostics while the VM host is
 -- suspended. Forward them at the outer handler, preserving their source
 -- positions and replacing the VM's generic HostFailed on a source error.
-fn flush_source_diags(unit: *UnitElab<>) -> #emit_diag !ElabErr void {
+fn flush_source_diags(unit: *UnitElab) -> #emit_diag !ElabErr void {
     var failed = false;
     unit.deferred_diags.reverse();
     while unit.deferred_diags.pop() is d? do {
@@ -167,7 +167,7 @@ fn flush_source_diags(unit: *UnitElab<>) -> #emit_diag !ElabErr void {
 
 pub fn eval_frozen(
     pt: *PerThread<fc>,
-    body: *BodyIr<>,
+    body: *BodyIr,
     args: Slice<TermId>,
     budget: *VmBudget,
     .memo: ?*ComptimeMemo = null,
@@ -184,7 +184,7 @@ where
             and kill(pt.scratch(), memo'cell, .heap, .external)
             and system(),
 {
-    var unit = UnitElab<>.new(body.owner.*);
+    var unit = UnitElab.new(body.owner.*);
     let origin = initial_span(fc, body.owner.*);
     let span = body_span(input, body.owner.*, origin);
     var events = Vec<Event>.new();
@@ -208,7 +208,7 @@ fn builtin_kind(symbol: str) -> ?NominalKind {
 -- A binding to a compiler-supplied function has a declaration and a
 -- signature, but no executable initializer. Resolve the compiler symbol
 -- at its defining take-view, never through the public declaration name.
-fn builtin_value(fc: *Fcu<>, input: UnitInput, decl: DeclId, node: luna_hir.HirNodeId) -> !ElabErr TermId {
+fn builtin_value(fc: *Fcu, input: UnitInput, decl: DeclId, node: luna_hir.HirNodeId) -> !ElabErr TermId {
     let key = input.hir.child(node, 0usize).ok_or(ElabErr.InvalidDeclaration)!;
     let name = input.hir.node(key).unwrap().name.ok_or(ElabErr.InvalidDeclaration)!;
     let symbol = fc.strings.get(name).ok_or(ElabErr.InvalidDeclaration)!;
@@ -237,7 +237,7 @@ fn builtin_value(fc: *Fcu<>, input: UnitInput, decl: DeclId, node: luna_hir.HirN
 
 -- Address constants refer to a single validated storage declaration.
 -- Do not feed pointer operations into the comptime interpreter.
-fn relocation(fc: *Fcu<>, input: UnitInput, decl: DeclId, node: luna_hir.HirNodeId) -> !ElabErr TermId {
+fn relocation(fc: *Fcu, input: UnitInput, decl: DeclId, node: luna_hir.HirNodeId) -> !ElabErr TermId {
     var binder = sigs.Binder.open(fc, input, decl)!;
     let address = binder.address(binder.child(node, 0usize)!)!;
     let target = DeclId.new(fc.pool.data_of(address)).ok_or(ElabErr.InvalidDeclaration)!;
@@ -283,7 +283,7 @@ where
     var budget = VmBudget.default_budget();
     budget.max_steps = fuel;
 
-    var unit = UnitElab<>.new(decl);
+    var unit = UnitElab.new(decl);
     ingest.register_protocols<fc>(input, unit.ref);
     var events = Vec<Event>.new();
     var generated: ?SynthDefinition = null;
@@ -310,7 +310,7 @@ where
 }
 
 test generated_structure_replays_by_owner_and_keeps_declared_fields {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(
@@ -343,7 +343,7 @@ test generated_structure_replays_by_owner_and_keeps_declared_fields {
 }
 
 test invalid_structure_fields_do_not_allocate_declarations {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(
@@ -372,7 +372,7 @@ test invalid_structure_fields_do_not_allocate_declarations {
 }
 
 test vector_layout_follows_only_a_unique_trusted_constructor_binding {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let hir =
         expr_tests
             .frontend(

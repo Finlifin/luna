@@ -310,18 +310,170 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         (tags, WitnessIdx.new(index), view.is_stable)
     }
 
+    fn pattern_variant_path(*self, head_id: HirNodeId, out: *Vec<SymId>) -> !ElabErr ?HirNodeId {
+        let head = self.node(head_id);
+        let .pattern(p) = head.element else { return error ElabErr.InvalidPattern; }
+        let tag = self.input.hir.*.pat_tag(p).unwrap();
+        if tag == .symbol {
+            out.push(head.name.ok_or(ElabErr.InvalidPattern)!);
+            return null;
+        }
+        return error ElabErr.InvalidPattern while tag != .projection;
+
+        var rev = Vec<SymId>.new();
+        var cur = head_id;
+        var prefix: ?HirNodeId = null;
+        while true {
+            return error ElabErr.BudgetExhausted while rev.len() >= 128usize;
+            let row = self.node(cur);
+            let .pattern(cp) = row.element else { return error ElabErr.InvalidPattern; }
+            let ctag = self.input.hir.*.pat_tag(cp).unwrap();
+            if ctag == .symbol {
+                rev.push(row.name.ok_or(ElabErr.InvalidPattern)!);
+                break;
+            }
+            if ctag == .projection {
+                if not rev.is_empty() and (self.resolve_pattern_type(cur)!).is_some() {
+                    prefix = cur;
+                    break;
+                }
+                rev.push(row.name.ok_or(ElabErr.InvalidPattern)!);
+                cur = self.child(row, 0usize)!;
+                continue;
+            }
+            prefix = cur;
+            break;
+        }
+        return error ElabErr.InvalidPattern while rev.is_empty();
+        var k = rev.len();
+        while k > 0usize {
+            k -= 1usize;
+            out.push(rev.get(k).unwrap());
+        }
+        prefix
+    }
+
     fn variant_pattern(
         *self,
+        id: HirNodeId,
         n: HirNode,
         kind: HirPatTag,
         subject: TypeRef,
         domains: *PatternDomains,
     ) -> !ElabErr PatId {
-        let head = if kind == .symbol { n } else { self.node(self.child(n, 0usize)!) }
-        let name? = head.name else { return error ElabErr.InvalidPattern; }
+        let head_id = if kind == .symbol { id } else { self.child(n, 0usize)! }
+        var path = Vec<SymId>.new();
+        let prefix = self.pattern_variant_path(head_id, path.ref)!;
+        let name = path.get(path.len() - 1usize).unwrap();
         let shape = self.value_operand(subject).ok_or(ElabErr.InvalidType)!;
         let (tags, witness, stable) = self.variant_domain(shape, domains)!;
-        let (decl, index, v, count) = self.variant(tags, name)! {
+
+        if prefix is type_node? do {
+            let pnode = self.node(type_node);
+            let .pattern(pp) = pnode.element else { return error ElabErr.InvalidPattern; }
+            if self.input.hir.*.pat_tag(pp).unwrap() == .nf_pat {
+                let applied = self.local_type(type_node, .pattern_owner = true)!;
+                return error ElabErr.TypeMismatch while applied != tags;
+            } else {
+                let prefix_ty? = self.resolve_pattern_type(type_node)! else {
+                    return error ElabErr.InvalidPattern;
+                }
+                return error ElabErr.TypeMismatch while self.nominal(prefix_ty.core)
+                    != self.nominal(tags.core);
+            }
+        }
+
+        let decl? = self.nominal(tags.core) else { return error ElabErr.InvalidPattern; }
+        let scope? = self.input.*.for_decl(decl) else { return error ElabErr.UnknownName; }
+        let owner = scope.owner(decl).unwrap();
+        let matched = infra_headers.resolve_variant_path(scope, owner.node, path.as_slice())!;
+
+        var target_leaf: ?HirNodeId = null;
+        if matched is found_path? do {
+            found_path match {
+                .group(group_node) => {
+                    return error ElabErr.InvalidPattern while kind != .symbol;
+                    var all_leaves = Vec<HirNodeId>.new();
+                    infra_headers.leaves(scope, owner.node, all_leaves.ref, 0u32)!;
+                    let count = all_leaves.len().as(u32);
+                    var found_domain = false;
+                    for i in 0usize..domains.variants.len() {
+                        let domain = domains.variants.get(i).unwrap();
+                        continue while domain.decl != decl;
+                        return error ElabErr.InvalidPattern while domain.witness != witness;
+                        found_domain = true;
+                    }
+                    if not found_domain {
+                        domains
+                            .variants
+                            .push(
+                                VariantDomain {
+                                    decl: decl,
+                                    tag_count: count,
+                                    witness: witness,
+                                    stable: stable,
+                                },
+                            );
+                    }
+
+                    var group_leaves = Vec<HirNodeId>.new();
+                    infra_headers.leaves(scope, group_node, group_leaves.ref, 0u32)!;
+                    if group_leaves.is_empty() {
+                        let wild = self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+                        let never = self.emit(n, RawOp.lit_bool, 0u64, ty(TermId.ty_bool));
+                        return self
+                            .unit
+                            .*
+                            .body
+                            .push_pattern(
+                                RawPatOp.guard,
+                                pack2(wild.raw_u32(), never.raw_u32()),
+                                .span = n.span,
+                            );
+                    }
+
+                    var group_pats = Vec<PatId>.new();
+                    for gi in 0usize..group_leaves.len() {
+                        let leaf_id = group_leaves.get(gi).unwrap();
+                        var leaf_idx: ?u32 = null;
+                        for ai in 0usize..all_leaves.len() {
+                            if all_leaves.get(ai).unwrap() == leaf_id {
+                                leaf_idx = ai.as(u32);
+                                break;
+                            }
+                        }
+                        let ordinal = leaf_idx.ok_or(ElabErr.InvalidPattern)!;
+                        let payload =
+                            infra_headers.variant_payload_for(fc, scope, decl, ordinal.as(usize), leaf_id)!;
+                        var wilds = Vec<PatId>.new();
+                        for _ in 0usize..payload.children.len() {
+                            wilds.push(self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span));
+                        }
+                        let leaf_pat = self
+                            .unit
+                            .*
+                            .body
+                            .variant_pattern(decl, ordinal, wilds.as_slice(), .span = n.span)! {
+                            _ => return error ElabErr.InvalidPattern,
+                        }
+                        group_pats.push(leaf_pat);
+                    }
+                    if group_pats.len() == 1usize {
+                        return group_pats.get(0usize).unwrap();
+                    }
+                    return self.unit.*.body.or_pattern(group_pats.as_slice(), .span = n.span)! {
+                        _ => return error ElabErr.InvalidPattern,
+                    }
+                },
+                .leaf(leaf_id) => {
+                    target_leaf = leaf_id;
+                },
+            }
+        } else if path.len() > 1usize {
+            let _ = self.missing_member(self.site.*, tags, name, "variant");
+            return error ElabErr.InvalidPattern;
+        }
+        let (_, index, v, count) = self.variant(tags, name, .target = target_leaf)! {
             .InvalidPattern => {
                 let _ = self.missing_member(self.site.*, tags, name, "variant");
 
@@ -353,27 +505,30 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             fields.push(null);
         }
 
-        for i in 1usize..n.children.len_usize() {
-            var child = self.child(n, i)!;
-            var at = i - 1usize;
+        if not bare {
+            for i in 1usize..n.children.len_usize() {
+                var child = self.child(n, i)!;
+                var at = i - 1usize;
 
-            if named {
-                let property = self.node(child);
-                let .pattern(p) = property.element else { return error ElabErr.InvalidPattern; }
-                let tag = self.input.hir.*.pat_tag(p).unwrap();
-                continue while (tag matches .struct_rest or .range_pat) and property.children.is_empty();
-                at = self.payload_index(v.ref, property.name.ok_or(ElabErr.InvalidPattern)!)!;
+                if named {
+                    let property = self.node(child);
+                    let .pattern(p) = property.element else { return error ElabErr.InvalidPattern; }
+                    let tag = self.input.hir.*.pat_tag(p).unwrap();
+                    continue while (tag matches .struct_rest or .range_pat)
+                        and property.children.is_empty();
+                    at = self.payload_index(v.ref, property.name.ok_or(ElabErr.InvalidPattern)!)!;
 
-                if tag == .property {
-                    child = self.child(property, 0usize)!;
+                    if tag == .property {
+                        child = self.child(property, 0usize)!;
+                    }
                 }
-            }
 
-            return error ElabErr.InvalidPattern while at >= fields.len()
-                or fields.get(at).unwrap().is_some();
-            let t = self.payload_field(tags, decl, v.ref, at)!;
-            self.partial_move(shape, t, child)!;
-            fields[at].* = self.pattern(child, t, domains)!;
+                return error ElabErr.InvalidPattern while at >= fields.len()
+                    or fields.get(at).unwrap().is_some();
+                let t = self.payload_field(tags, decl, v.ref, at)!;
+                self.partial_move(shape, t, child)!;
+                fields[at].* = self.pattern(child, t, domains)!;
+            }
         }
 
         var args = Vec<PatId>.new();
@@ -1609,7 +1764,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
 
             .code_splice => self.splice_pattern(n, subject)!,
             .const_pat => self.constant_pattern(n, subject)!,
-            .projection => { self.variant_pattern(n, .symbol, subject, domains)! },
+            .projection => { self.variant_pattern(id, n, .symbol, subject, domains)! },
             .nf_pat => self.head_pattern(n, subject, domains)!,
             .tuple_pat => self.tuple_pattern(n, subject, domains)!,
             .list_pat => self.list_pattern(n, subject, domains)!,
@@ -1622,14 +1777,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     return self.record_pattern(n, subject, true, domains);
                 }
 
-                self.variant_pattern(n, kind, subject, domains)!
+                self.variant_pattern(id, n, kind, subject, domains)!
             },
             .symbol if subject.core == TermId.ty_symbol => {
                 let name = n.name.ok_or(ElabErr.InvalidPattern)!;
                 self.literal_term(n, fc.pool.alloc_term(RawTermTag.val_symbol, name.raw_u32()))
             },
 
-            .symbol or .app_tuple => self.variant_pattern(n, kind, subject, domains)!,
+            .symbol or .app_tuple => self.variant_pattern(id, n, kind, subject, domains)!,
             .range_pat => self.range_pattern(n, subject)!,
             .bitvec_pat => self.bitvec_pattern(n, subject, domains)!,
             .not_pat => self.negated_pattern(n, subject)!,
@@ -1743,7 +1898,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             }
         }
 
-        var missing = String<>.new();
+        var missing = String.new();
         let buffer = missing.ref;
         let add = |index: u32, name: str|
             do {
@@ -1879,7 +2034,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                     let source = self.child(n, i + 1usize)!;
                     var warning =
                         luna_base
-                            .CompilerDiag<>
+                            .CompilerDiag
                             .new(
                                 luna_base.diag_codes.W2302,
                                 .warning,
@@ -2701,4 +2856,213 @@ test bare_variant_symbol_matches_unnamed_payload_with_implicit_wildcards {
             );
     std.panic.assert(bad_arity.is_err());
     std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
+}
+
+test grouped_enum_constructors_patterns_and_whole_group_match {
+    var code = 0u16;
+    let base =
+        "enum Event { "
+        "    network.{ "
+        "        connected, "
+        "        received(u8), "
+        "        pair { ready: bool, value: u8, }, "
+        "        nested.{ stalled, }, "
+        "    }, "
+        "    stopped, "
+        "} "
+        "enum Other { network.{ connected, }, } "
+        "enum Status where T: Type { network.{ ready(T), idle, }, stopped, } "
+        "enum Dup { a.{ x(u32), }, b.{ x(u32), }, } "
+        "enum Split { a.{ x, }, ab.{ y, }, } "
+        "enum EmptyG { empty.{}, ok, } ";
+
+    -- Whole-group pattern matches every descendant leaf and satisfies exhaustiveness without `_`.
+    let whole_group_rt =
+        expr_tests
+            .program(
+                std
+                    .fmt
+                    .format(
+                        "{}fn run(e: Event) -> bool {{ "
+                        "    let a: Event = .network.connected; "
+                        "    let b: Event = .network.received(3u8); "
+                        "    let c: Event = .network.pair {{ ready: true, value: 4u8 }}; "
+                        "    let d: Event = .network.nested.stalled; "
+                        "    let _ = a; let _ = b; let _ = c; let _ = d; let _ = Event.stopped; "
+                        "    e match {{ .network => true, .stopped => false, }} "
+                        "}}",
+                        base,
+                    )
+                    .as_str(),
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(whole_group_rt.ref, RawOp.variant_op));
+    std.panic.assert(expr_tests.contains(whole_group_rt.ref, RawOp.match_op));
+
+    -- Comptime evaluation verifies whole-group match, chained leaf payloads, duplicate-leaf
+    -- disambiguation, generic prefixed patterns, neighbor isolation, and empty-group non-match.
+    let ct_src =
+        std
+            .fmt
+            .format(
+                "{}comptime fn is_net(e: Event) -> bool {{ e match {{ .network => true, .stopped => false, }} }} "
+                "comptime fn extract(e: Event) -> u32 {{ "
+                "    e match {{ "
+                "        .network.connected => 1u32, "
+                "        Event.network.received(b) => b.as(u32), "
+                "        .network.pair {{ ready, value }} => if ready {{ value.as(u32) }} else {{ 0u32 }}, "
+                "        .network.nested => 9u32, "
+                "        Event.stopped => 0u32, "
+                "    }} "
+                "}} "
+                "comptime fn disambig(d: Dup) -> u32 {{ "
+                "    d match {{ .a.x(v) => v + 10u32, Dup.b.x(v) => v + 20u32, }} "
+                "}} "
+                "comptime fn status_val(s: Status<bool>) -> u32 {{ "
+                "    s match {{ Status<bool>.network.ready(v) => if v {{ 5u32 }} else {{ 0u32 }}, .network.idle => 2u32, .stopped => 1u32, }} "
+                "}} "
+                "comptime fn empty_check(g: EmptyG) -> u32 {{ g match {{ .empty => 99u32, .ok => 7u32, }} }} "
+                "fn run() -> u32 {{ "
+                "    inline if is_net(Event.network.connected) "
+                "        and is_net(Event.network.received(3u8)) "
+                "        and is_net(Event.network.nested.stalled) "
+                "        and not is_net(Event.stopped) "
+                "        and extract(Event.network.connected) == 1u32 "
+                "        and extract(Event.network.received(6u8)) == 6u32 "
+                "        and extract(Event.network.pair {{ ready: true, value: 8u8 }}) == 8u32 "
+                "        and extract(Event.network.nested.stalled) == 9u32 "
+                "        and disambig(Dup.a.x(1u32)) == 11u32 "
+                "        and disambig(Dup.b.x(2u32)) == 22u32 "
+                "        and status_val(Status<bool>.network.ready(true)) == 5u32 "
+                "        and empty_check(EmptyG.ok) == 7u32 "
+                "    {{ 42u32 }} else {{ 0u32 }} "
+                "}}",
+                base,
+            );
+    let ct_body = expr_tests.program(ct_src.as_str(), code.ref).unwrap();
+    std.panic.assert_eq(literals.literal_index(ct_body.ref, ExprId.new(0u32).unwrap()).unwrap(), 42u64);
+
+    -- Neighbor groups `a` and `ab` are isolated: `.a` + `.ab` is exhaustive, `.a` alone is not.
+    let split_ok =
+        expr_tests
+            .program(
+                std
+                    .fmt
+                    .format("{}fn run(s: Split) -> u32 {{ s match {{ .a => 1u32, .ab => 2u32, }} }}", base)
+                    .as_str(),
+                code.ref,
+            );
+    std.panic.assert(split_ok.is_ok());
+
+    let split_non_exhaustive =
+        expr_tests
+            .program(
+                std.fmt.format("{}fn run(s: Split) -> u32 {{ s match {{ .a => 1u32, }} }}", base).as_str(),
+                code.ref,
+            );
+    std.panic.assert(split_non_exhaustive.is_err());
+
+    -- Empty group does not cover any leaf, so `.empty` alone is non-exhaustive.
+    let empty_non_exhaustive =
+        expr_tests
+            .program(
+                std
+                    .fmt
+                    .format("{}fn run(g: EmptyG) -> u32 {{ g match {{ .empty => 1u32, }} }}", base)
+                    .as_str(),
+                code.ref,
+            );
+    std.panic.assert(empty_non_exhaustive.is_err());
+
+    -- Constructing a variant group as a value is rejected (explicit, implicit, nested).
+    code = 0u16;
+    let bad_group_explicit =
+        expr_tests
+            .program(std.fmt.format("{}fn run() -> Event {{ Event.network }}", base).as_str(), code.ref);
+    std.panic.assert(bad_group_explicit matches error ElabErr.InvalidExpression);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
+
+    code = 0u16;
+    let bad_group_implicit =
+        expr_tests.program(std.fmt.format("{}fn run() -> Event {{ .network }}", base).as_str(), code.ref);
+    std.panic.assert(bad_group_implicit matches error ElabErr.InvalidExpression);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
+
+    code = 0u16;
+    let bad_group_nested =
+        expr_tests
+            .program(
+                std.fmt.format("{}fn run() -> Event {{ Event.network.nested }}", base).as_str(),
+                code.ref,
+            );
+    std.panic.assert(bad_group_nested matches error ElabErr.InvalidExpression);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
+
+    -- Group patterns cannot bind payloads (neither tuple nor struct syntax).
+    let bad_group_tuple_pat =
+        expr_tests
+            .program(
+                std
+                    .fmt
+                    .format(
+                        "{}fn run(e: Event) -> u32 {{ e match {{ .network(x) => 1u32, _ => 0u32, }} }}",
+                        base,
+                    )
+                    .as_str(),
+                code.ref,
+            );
+    std.panic.assert(bad_group_tuple_pat matches error ElabErr.InvalidPattern);
+
+    let bad_group_struct_pat =
+        expr_tests
+            .program(
+                std
+                    .fmt
+                    .format(
+                        "{}fn run(e: Event) -> u32 {{ e match {{ .network {{ x }} => 1u32, _ => 0u32, }} }}",
+                        base,
+                    )
+                    .as_str(),
+                code.ref,
+            );
+    std.panic.assert(bad_group_struct_pat matches error ElabErr.InvalidPattern);
+
+    -- Bare duplicate leaf remains ambiguous without a group qualifier.
+    let bad_bare_dup =
+        expr_tests
+            .program(
+                std.fmt.format("{}fn run(d: Dup) -> u32 {{ d match {{ .x(v) => v, }} }}", base).as_str(),
+                code.ref,
+            );
+    std.panic.assert(bad_bare_dup matches error ElabErr.Ambiguous);
+
+    -- Mismatched explicit enum prefix or generic instantiation is rejected.
+    let bad_prefix =
+        expr_tests
+            .program(
+                std
+                    .fmt
+                    .format(
+                        "{}fn run(e: Event) -> u32 {{ e match {{ Other.network.connected => 1u32, _ => 0u32, }} }}",
+                        base,
+                    )
+                    .as_str(),
+                code.ref,
+            );
+    std.panic.assert(bad_prefix matches error ElabErr.TypeMismatch);
+
+    let bad_generic_prefix =
+        expr_tests
+            .program(
+                std
+                    .fmt
+                    .format(
+                        "{}fn run(s: Status<bool>) -> u32 {{ s match {{ Status<u32>.network.ready(_) => 1u32, _ => 0u32, }} }}",
+                        base,
+                    )
+                    .as_str(),
+                code.ref,
+            );
+    std.panic.assert(bad_generic_prefix matches error ElabErr.TypeMismatch);
 }

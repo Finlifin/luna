@@ -7,7 +7,7 @@ use luna_pool.{RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
-fn operation(fc: *Fcu<>, symbol: str, t: TermId) -> !ElabErr RawOp {
+fn operation(fc: *Fcu, symbol: str, t: TermId) -> !ElabErr RawOp {
     let fp = is_float(t);
     let integral = int_info(fc, t).is_some();
     let numeric = integral or fp;
@@ -36,10 +36,10 @@ fn operation(fc: *Fcu<>, symbol: str, t: TermId) -> !ElabErr RawOp {
     }
 }
 
-fn scalar_cast_type(fc: *Fcu<>, t: TermId, source: bool) -> bool =
+fn scalar_cast_type(fc: *Fcu, t: TermId, source: bool) -> bool =
     int_info(fc, t).is_some() or is_float(t) or t == TermId.ty_char or (source and t == TermId.ty_bool);
 
-fn scalar_code(fc: *Fcu<>, symbol: str, t: TermId, unary: bool) -> ?RawOp {
+fn scalar_code(fc: *Fcu, symbol: str, t: TermId, unary: bool) -> ?RawOp {
     if unary {
         return RawOp.float_neg while symbol == "-" and is_float(t);
         return RawOp.int_neg while symbol == "-" and int_info(fc, t).is_some();

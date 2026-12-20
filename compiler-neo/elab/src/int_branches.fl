@@ -352,7 +352,7 @@ fn contains_sym(items: Slice<SymId>, target: SymId) -> bool {
 }
 
 fn collect_pat_symbols(
-    h: *luna_hir.FileHir<>,
+    h: *luna_hir.FileHir,
     id: HirNodeId,
     syms: *Vec<SymId>,
     wildcard: *bool,
@@ -385,7 +385,7 @@ fn collect_pat_symbols(
 }
 
 fn collect_guard_symbols(
-    fc: *Fcu<>,
+    fc: *Fcu,
     b: *Binder,
     id: HirNodeId,
     param_name: SymId,

@@ -20,7 +20,7 @@ pub struct SynthMethod {
 
 derive Copy, Clone for SynthMethod;
 
-fn intern(fc: *Fcu<>, text: str) -> !ElabErr SymId {
+fn intern(fc: *Fcu, text: str) -> !ElabErr SymId {
     fc.strings.intern(text)! {
         _ => return error ElabErr.BudgetExhausted,
     }
@@ -35,7 +35,7 @@ derive Clone, Copy for SynthImplDraft;
 
 impl SynthImplDraft {
     -- Capture strings under exclusive pool ownership before entering a worker.
-    pub fn capture(fc: *Fcu<>, header: TermId, methods: Slice<SynthMethod>) -> !ElabErr Self
+    pub fn capture(fc: *Fcu, header: TermId, methods: Slice<SynthMethod>) -> !ElabErr Self
     where
         outcomes
             modify(fc)
@@ -44,7 +44,7 @@ impl SynthImplDraft {
                 and write(.heap, .external)
                 and system(),
     {
-        var world = PoolTypeIdWorld<>.new(fc.pool);
+        var world = PoolTypeIdWorld.new(fc.pool);
         let digest = world.abi_type_id(TypeRef.pure_core(header))! {
             _ => return error ElabErr.InvalidType,
         }
@@ -88,7 +88,7 @@ impl SynthImplDraft {
         Self { packet: packet, digest: hash.finish_128() }
     }
 
-    pub fn stage(self, unit: *UnitElab<>, limit: u32) -> !ElabErr u32
+    pub fn stage(self, unit: *UnitElab, limit: u32) -> !ElabErr u32
     where
         outcomes
             modify(unit)
@@ -110,7 +110,7 @@ impl SynthImplDraft {
     }
 }
 
-fn capture(errors: *Vec<CompilerDiag<>>, d: CompilerDiag<>) {
+fn capture(errors: *Vec<CompilerDiag>, d: CompilerDiag) {
     if d.severity == .error_sev {
         errors.push(d);
     }
@@ -120,17 +120,17 @@ fn capture(errors: *Vec<CompilerDiag<>>, d: CompilerDiag<>) {
 -- trailing values follow the normal grammar. Never use offsets in this
 -- temporary source map as positions in the generating file.
 fn check_method(name: str, source: str, origin: DiagSpan) -> #emit_diag !ElabErr void {
-    var wrapped = String<>.from_str("fn generated() {\n");
+    var wrapped = String.from_str("fn generated() {\n");
     wrapped.push_str(source);
     wrapped.push_str("\n}\n");
 
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let id = map.add("<generated method>", wrapped.as_str())! {
         _ => return error ElabErr.BudgetExhausted,
     }
 
-    var strings = StringPool<>.new();
-    var errors = Vec<CompilerDiag<>>.new();
+    var strings = StringPool.new();
+    var errors = Vec<CompilerDiag>.new();
     let scanned = luna_lex.tokenize_file<map.ref, id>(strings.ref)# {
         emit_diag(d) => capture(errors.ref, d),
     }
@@ -152,7 +152,7 @@ fn check_method(name: str, source: str, origin: DiagSpan) -> #emit_diag !ElabErr
 
     return while valid;
     let message = std.fmt.format("invalid generated body for method `{}`", name);
-    var diag = CompilerDiag<>.new(diag_codes.E2510, .error_sev, origin, message.as_str());
+    var diag = CompilerDiag.new(diag_codes.E2510, .error_sev, origin, message.as_str());
     diag.try_add_label(origin, "this declaration generated the method", .is_primary = true).unwrap();
 
     if errors.is_empty() {
@@ -169,13 +169,13 @@ fn check_method(name: str, source: str, origin: DiagSpan) -> #emit_diag !ElabErr
     return error ElabErr.ComptimeFailed;
 }
 
-fn field_name(fc: *Fcu<>, row: TermId, i: usize) -> ?SymId =
+fn field_name(fc: *Fcu, row: TermId, i: usize) -> ?SymId =
     SymId.new(fc.pool.extra_word(row, 1usize + 2usize * i)?);
 
-fn field_value(fc: *Fcu<>, row: TermId, i: usize) -> ?TermId =
+fn field_value(fc: *Fcu, row: TermId, i: usize) -> ?TermId =
     TermId.from_raw(fc.pool.extra_word(row, 2usize + 2usize * i)?);
 
-fn validate(fc: *Fcu<>, entries: Slice<SynthDefinition>, origin: DiagSpan) -> #emit_diag !ElabErr void {
+fn validate(fc: *Fcu, entries: Slice<SynthDefinition>, origin: DiagSpan) -> #emit_diag !ElabErr void {
     var failed = false;
     for i in 0usize..entries.len() {
         let entry = entries[i].*;
@@ -212,12 +212,12 @@ fn validate(fc: *Fcu<>, entries: Slice<SynthDefinition>, origin: DiagSpan) -> #e
 }
 
 test generated_methods_are_checked_before_batch_publication {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let hir = expr_tests.frontend("pub struct Example { value: u32 }", fc.ref.strings);
     let input = input.UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
     let id = input.decl(0usize).unwrap();
     let span = input.span(input.owner(id).unwrap().node);
-    var unit = UnitElab<>.new(id);
+    var unit = UnitElab.new(id);
     let limit = VmBudget.default_budget().max_synth_defs;
     let valid = [SynthMethod { name: "get", body_source: "self.value" }];
     let broken =

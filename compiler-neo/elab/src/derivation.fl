@@ -110,7 +110,7 @@ fn condition(
     active: *Construction,
 ) -> !ElabErr void {
     var b = Binder.open(fc, file, owner)!;
-    var unit = UnitElab<>.new(owner);
+    var unit = UnitElab.new(owner);
     ingest.register_protocols<fc>(file, unit.ref);
     infra_contracts.bind<fc>(unit.ref, file, owner)!;
     b.evidence = unit.ref;

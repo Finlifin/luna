@@ -531,10 +531,42 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         n.magnitude
     }
 
-    fn constructor(*self, n: HirNode, t: TypeRef, name: SymId, args: ?HirNode) -> !ElabErr ExprId {
-        let target = self.value_operand(t).ok_or(ElabErr.InvalidType)!;
-        let (id, index, entry, _) = self.variant(target, name)! {
+    fn constructor(
+        *self,
+        n: HirNode,
+        t: TypeRef,
+        name: SymId,
+        args: ?HirNode,
+        .target: ?HirNodeId = null,
+    ) -> !ElabErr ExprId {
+        let receiver = self.value_operand(t).ok_or(ElabErr.InvalidType)!;
+        let (id, index, entry, _) = self.variant(receiver, name, .target = target)! {
             .InvalidPattern => {
+                if target.is_none() {
+                    if self.nominal(receiver.core) is decl? do {
+                        if self.input.*.for_decl(decl) is file? do {
+                            if file.owner(decl) is owner? do {
+                                if owner.item_tag == .enum_def {
+                                    let single = [name];
+                                    let found =
+                                        infra_headers
+                                            .resolve_variant_path(file, owner.node, single.as_slice())!;
+                                    if found is matched? do {
+                                        if matched is .group(_) do {
+                                            return error self
+                                                .reject(
+                                                    .InvalidExpression,
+                                                    luna_base.diag_codes.E2202,
+                                                    "cannot construct an enum variant group as a value",
+                                                    .hint = "select a leaf variant inside this group",
+                                                );
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let _ = self.missing_member(self.site.*, t, name, "variant");
 
                 return error ElabErr.InvalidPattern;
@@ -573,7 +605,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
 
                 return error ElabErr.InvalidCall while values.get(at).unwrap().is_some();
-                let kind = self.payload_field(target, id, entry.ref, at)!;
+                let kind = self.payload_field(receiver, id, entry.ref, at)!;
                 var value = self.check(source, kind)!;
                 var materialized = false;
 
@@ -701,7 +733,8 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return self.error_head(self.child(n, 0usize)!, row);
         }
         return null while kind != .projection;
-        let path = self.child(n, 0usize)!;
+        var segs = Vec<SymId>.new();
+        let path? = self.pattern_variant_path(id, segs.ref)! else { return null; }
         let owner = self.node(path);
         let .pattern(head) = owner.element else { return error ElabErr.InvalidPattern; }
         if self.input.hir.*.pat_tag(head) == .binding {

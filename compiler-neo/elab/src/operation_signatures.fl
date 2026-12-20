@@ -8,7 +8,7 @@ use luna_pool.{RawTermTag, TermId}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
-fn callable(fc: *Fcu<>, result: TermId, params: Slice<TermId>, .pure_value: bool = false) -> TermId {
+fn callable(fc: *Fcu, result: TermId, params: Slice<TermId>, .pure_value: bool = false) -> TermId {
     var words = Vec<u32>.new();
     words.push(result.raw_u32());
     words.push(params.len().as(u32));
@@ -24,11 +24,11 @@ fn callable(fc: *Fcu<>, result: TermId, params: Slice<TermId>, .pure_value: bool
     if pure_value { fc.pool.alloc_term(RawTermTag.pure_function, sig.raw_u32()) } else { sig }
 }
 
-fn integer(fc: *Fcu<>, t: TermId) -> bool {
+fn integer(fc: *Fcu, t: TermId) -> bool {
     t == TermId.ty_usize or t == TermId.ty_isize or fc.pool.integer_shape(t).is_some()
 }
 
-fn schema(fc: *Fcu<>, name: str) -> !ElabErr TermId {
+fn schema(fc: *Fcu, name: str) -> !ElabErr TermId {
     if spec_bindings.Operation.lookup(name) is operation? do {
         return operation.signature(fc);
     }

@@ -37,7 +37,7 @@ derive Clone, Copy for Bound;
 
 fn resume_bound(
     pt: *PerThread<fc>,
-    u: *UnitElab<>,
+    u: *UnitElab,
     goal: Bound,
     wait: WaitKey,
     seen: u64,

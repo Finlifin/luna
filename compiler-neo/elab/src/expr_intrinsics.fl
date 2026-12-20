@@ -105,7 +105,7 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             or not ingest.trusted(scope, file.hir.pkg.*)
             or not variant.children.is_empty();
         let name = fc.strings.get(row.name).ok_or(ElabErr.InvalidCall)!;
-        var label = String<>.new();
+        var label = String.new();
         var left = path.len();
         while left > 0usize {
             left -= 1usize;

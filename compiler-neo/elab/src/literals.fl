@@ -11,7 +11,7 @@ use unit_elab.ElabErr;
 
 -- Decode while the driver still owns the string pool exclusively.
 -- A malformed literal is diagnosed at its expression site by the worker.
-pub fn prepare_literals(fc: *Fcu<>, input: UnitInput)
+pub fn prepare_literals(fc: *Fcu, input: UnitInput)
 where
     outcomes
         modify(fc)
@@ -37,7 +37,7 @@ where
                         -- suffix before passing it back into that pool.
                         continue while fc.strings.lookup(suffix).is_some();
 
-                        var saved = String<>.new();
+                        var saved = String.new();
                         saved.push_str(suffix);
                         let _ = fc.strings.intern(saved.as_str())! {
                             _ => return,
@@ -62,9 +62,9 @@ where
 -- Adjacency is a left-associated syntax tree. Decode each token in its
 -- own escape context and publish only the complete value. An explicit
 -- stack also handles generated inputs with very long chains.
-fn joined_key(fc: *Fcu<>, input: UnitInput, root: HirNode) -> !ElabErr luna_base.SymId {
+fn joined_key(fc: *Fcu, input: UnitInput, root: HirNode) -> !ElabErr luna_base.SymId {
     let hir = input.hir;
-    var text = String<>.new();
+    var text = String.new();
     var pending = Vec<HirNodeId>.new();
     var current = root;
     while true {
@@ -140,7 +140,7 @@ fn integer(text: str) -> !ElabErr u128 {
     value
 }
 
-fn wide_integer(fc: *Fcu<>, magnitude: u128, negative: bool) -> TermId {
+fn wide_integer(fc: *Fcu, magnitude: u128, negative: bool) -> TermId {
     var limbs = Vec<u32>.new();
     limbs.push(0u32);
     var value = magnitude;
@@ -152,7 +152,7 @@ fn wide_integer(fc: *Fcu<>, magnitude: u128, negative: bool) -> TermId {
     fc.pool.intern(RawTermTag.val_int_big, 0u32, limbs.as_slice())
 }
 
-fn literal_index(body: *BodyIr<>, id: ExprId) -> ?u64 {
+fn literal_index(body: *BodyIr, id: ExprId) -> ?u64 {
     let view = BodyExprView<.body = body> { id: id }
     view match {
         .constant(.unsigned(n)) => n,
@@ -160,12 +160,12 @@ fn literal_index(body: *BodyIr<>, id: ExprId) -> ?u64 {
     }
 }
 
-fn is_true(body: *BodyIr<>, id: ExprId) -> bool {
+fn is_true(body: *BodyIr, id: ExprId) -> bool {
     let view = BodyExprView<.body = body> { id: id }
     view matches .constant(.boolean(true))
 }
 
-fn int_info(fc: *Fcu<>, core: TermId) -> ?Tuple<u32, bool> {
+fn int_info(fc: *Fcu, core: TermId) -> ?Tuple<u32, bool> {
     return (128u32, true) while core == TermId.ty_integer;
     if core == TermId.ty_isize or core == TermId.ty_usize {
         return (fc.target.pointer_bits.*.as(u32), core == TermId.ty_isize);
@@ -185,7 +185,7 @@ fn fits_integer(magnitude: u128, negative: bool, width: u32, signed: bool) -> bo
 fn is_float(t: TermId) -> bool = t == TermId.ty_float or (t.raw_u32() >= 26u32 and t.raw_u32() <= 29u32);
 
 fn float_bits(raw: str, t: TermId) -> !ElabErr Tuple<RawOp, u64> {
-    var cleaned = String<>.new();
+    var cleaned = String.new();
     for i in 0u64..raw.len().as(u64) {
         let b = raw.byte(i).unwrap();
 
@@ -524,7 +524,7 @@ test fixed_width_literal_suffixes_use_the_declared_primitive_shape {
 }
 
 test adjacent_literal_fragments_are_decoded_in_order_before_emission {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file = expr_tests.frontend("const text = \"α\\n\"\n \"\" \"\\\\\" \"n\" \"尾\";", fc.ref.strings);
     let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     prepare_literals(fc.ref, input);
@@ -545,7 +545,7 @@ test adjacent_literal_fragments_are_decoded_in_order_before_emission {
 }
 
 test adjacent_literal_signature_arguments_share_scalar_identity {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(

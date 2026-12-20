@@ -437,7 +437,7 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             let span = self.input.*.span(self.site.*);
             var diag =
                 luna_base
-                    .CompilerDiag<>
+                    .CompilerDiag
                     .new(
                         luna_base.diag_codes.E2231,
                         .error_sev,
@@ -707,7 +707,7 @@ test selectors_replay_immutable_inputs_in_a_fresh_frame {
 }
 
 test multilevel_enum_tag_names_emit_full_dotted_paths {
-    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let source =
         "pub typealias Bits<n: Integer> = .BitVec'builtin<n>; "
         "pub pure comptime fn storage(t:Type) -> Object = { __flurry_enum_base_type:t } "
@@ -733,16 +733,29 @@ test multilevel_enum_tag_names_emit_full_dotted_paths {
         "        }, "
         "    }, "
         "} "
+        "enum Status where T: Type { network.{ ready(T), idle, }, stopped, } "
+        "comptime fn id_event(e: Event) -> Event { e } "
         "fn runtime_event(x: Event) -> str { x'tag_name } "
         "fn runtime_packet(p: Packet) -> str { p'tag_name } "
         "fn comptime_check() -> u32 { "
         "    inline if Event.top'tag_name == \"top\" "
         "        and Event.c(7u32)'tag_name == \"a.b.c\" "
+        "        and Event.a.b.c(7u32)'tag_name == \"a.b.c\" "
+        "        and id_event(.a.b.c(7u32))'tag_name == \"a.b.c\" "
         "        and Event.d'tag_name == \"a.b.d\" "
+        "        and Event.a.b.d'tag_name == \"a.b.d\" "
+        "        and id_event(.a.b.d)'tag_name == \"a.b.d\" "
         "        and (Event.s { x: 1u8 })'tag_name == \"a.b.s\" "
+        "        and (Event.a.b.s { x: 1u8 })'tag_name == \"a.b.s\" "
+        "        and id_event(.a.b.s { x: 1u8 })'tag_name == \"a.b.s\" "
         "        and Event.leaf'tag_name == \"a.leaf\" "
+        "        and Event.a.leaf'tag_name == \"a.leaf\" "
         "        and Packet.zero'tag_name == \"hi.sub.zero\" "
+        "        and Packet.hi.sub.zero'tag_name == \"hi.sub.zero\" "
         "        and Packet.one'tag_name == \"hi.sub.one\" "
+        "        and Packet.hi.sub.one'tag_name == \"hi.sub.one\" "
+        "        and Status<bool>.network.ready(true)'tag_name == \"network.ready\" "
+        "        and Status<bool>.network.idle'tag_name == \"network.idle\" "
         "    { 42u32 } else { 0u32 } "
         "}";
     let file = expr_tests.frontend(source, fc.ref.strings);
@@ -752,6 +765,12 @@ test multilevel_enum_tag_names_emit_full_dotted_paths {
     literals.prepare_literals(fc.ref, unit_in);
     var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
     infra_tests.register(unit_in, pt.ref);
+    let id_decl = infra_tests.find(fc.ref, unit_in, "id_event");
+    let _ =
+        freeze.elaborate_and_publish_body(pt.ref, unit_in, id_decl)# {
+            luna_base.emit_diag(d) => std.panic.panic("id_event {} {}", d.code.number, d.message.as_str()),
+        }
+            .unwrap();
 
     -- Comptime evaluation folds all 2- and 3-level variants (unit, tuple, struct, pattern) to 42.
     let ct_decl = infra_tests.find(fc.ref, unit_in, "comptime_check");

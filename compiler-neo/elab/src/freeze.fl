@@ -15,7 +15,7 @@ use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
 
 struct Audit {
-    fc: *Fcu<>,
+    fc: *Fcu,
     seen: HashSet<TermId>,
     scope: usize,
     count: usize = 0usize,
@@ -81,7 +81,7 @@ impl BodyWordSink for Audit {
 -- An impl binder can identify an address without containing a pointer
 -- constant. Confirm both the lexical binder and the unlifted carrier.
 fn bound_carrier(
-    fc: *Fcu<>,
+    fc: *Fcu,
     file: UnitInput,
     owner: DeclId,
     term: TermId,
@@ -105,7 +105,7 @@ fn bound_carrier(
     error ElabErr.FreezeFailed
 }
 
-fn validate(fc: *Fcu<>, body: *BodyIr<>, source: ?UnitInput, contract_end: usize) -> !ElabErr void {
+fn validate(fc: *Fcu, body: *BodyIr, source: ?UnitInput, contract_end: usize) -> !ElabErr void {
     let root? = body.root.* else { return error ElabErr.FreezeFailed; }
     return error ElabErr.FreezeFailed while root.index() >= body.expr_count();
 
@@ -167,7 +167,7 @@ fn validate(fc: *Fcu<>, body: *BodyIr<>, source: ?UnitInput, contract_end: usize
     return error ElabErr.FreezeFailed while audit.count != body.word_count();
 }
 
-fn close_region(unit: *UnitElab<>) -> !ElabErr void where quote fc: *Fcu {
+fn close_region(unit: *UnitElab) -> !ElabErr void where quote fc: *Fcu {
     return error ElabErr.FreezeFailed while unit.trial_depth.* != 0u32 or unit.ptc.scope_depth() != 0u32;
     unit.scheduler.drain()! {
         .BudgetExhausted => return error ElabErr.BudgetExhausted,
@@ -186,7 +186,7 @@ fn close_region(unit: *UnitElab<>) -> !ElabErr void where quote fc: *Fcu {
 }
 
 struct Frozen {
-    body: BodyIr<>,
+    body: BodyIr,
     keys: Vec<SynthDefinition>,
 }
 
@@ -199,7 +199,7 @@ fn snapshot(defs: *StagedSynthDefs) -> Vec<SynthDefinition> {
 }
 
 fn freeze(
-    unit: UnitElab<>,
+    unit: UnitElab,
     root: ExprId,
     .source: ?UnitInput = null,
 ) -> !ElabErr Frozen where quote fc: *Fcu {
@@ -222,7 +222,7 @@ fn elaborate(
     .normalized_instance: bool = false,
 ) -> #emit_diag !ElabErr Frozen where quote fc: *Fcu {
     let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
-    var unit = UnitElab<>.new(decl);
+    var unit = UnitElab.new(decl);
     unit.normalized_instance = normalized_instance;
     if actuals is args? do {
         unit.ref.subst.extend_from_slice(args);
@@ -278,7 +278,7 @@ pub fn elaborate_verified_instance(
     input: UnitInput,
     decl: DeclId,
     actuals: Slice<TypeRef>,
-) -> #emit_diag !ElabErr BodyIr<> where quote fc: *Fcu {
+) -> #emit_diag !ElabErr BodyIr where quote fc: *Fcu {
     let saved = fc.certificate(decl)! {
         _ => return error ElabErr.InvalidDeclaration,
     }
@@ -293,7 +293,7 @@ pub fn elaborate_fn_body(
     input: UnitInput,
     decl: DeclId,
     .actuals: ?Slice<TypeRef> = null,
-) -> #emit_diag !ElabErr BodyIr<> where quote fc: *Fcu {
+) -> #emit_diag !ElabErr BodyIr where quote fc: *Fcu {
     let frozen = elaborate(pt, input, decl, .actuals = actuals)#!;
     return error ElabErr.FreezeFailed while not frozen.keys.is_empty();
     frozen.body

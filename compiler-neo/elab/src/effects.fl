@@ -28,7 +28,7 @@ derive Copy, Clone for Operation;
 
 -- An operation group is a namespace. Resolve its member against the
 -- declaring owner, including when the group was imported under an alias.
-fn operation_ref(fc: *Fcu<>, input: UnitInput, head: HirNodeId) -> ?DeclId {
+fn operation_ref(fc: *Fcu, input: UnitInput, head: HirNodeId) -> ?DeclId {
     let h = input.hir;
     let node = h.node(head)?;
     let name = node.name?;
@@ -45,7 +45,7 @@ fn operation_ref(fc: *Fcu<>, input: UnitInput, head: HirNodeId) -> ?DeclId {
     sigs.reference(fc, input, head, name)
 }
 
-fn operation_shape(fc: *Fcu<>, input: UnitInput, id: DeclId) -> !ElabErr Tuple<u32, usize, ?usize> {
+fn operation_shape(fc: *Fcu, input: UnitInput, id: DeclId) -> !ElabErr Tuple<u32, usize, ?usize> {
     let item = input.owner(id).ok_or(ElabErr.InvalidDeclaration)!;
     let node = input.hir.node(item.node).ok_or(ElabErr.InvalidDeclaration)!;
     var abi = item.modifiers.is_async.select(3u32, 0u32);
@@ -201,7 +201,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let msg = std.fmt.format("unhandled algebraic effect `{}`", name);
         var d =
             luna_base
-                .CompilerDiag<>
+                .CompilerDiag
                 .new(luna_base.diag_codes.E2243, .error_sev, self.input.*.span(self.site.*), msg.as_str());
         if self.input.*.for_decl(op.id) is file? do {
             diagnostics.label(d.ref, file.span(file.owner(op.id).unwrap().node), "effect declared here");
@@ -413,7 +413,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 )
             }
 
-            var d = luna_base.CompilerDiag<>.new(code, .error_sev, source, msg);
+            var d = luna_base.CompilerDiag.new(code, .error_sev, source, msg);
             if self.input.*.for_decl(id) is file? do {
                 diagnostics
                     .label(d.ref, file.span(file.owner(id).unwrap().node), "operation declared here");

@@ -8,7 +8,7 @@ use luna_hir.{FileHir, HirItemId, HirNodeId, HirOwnerRecord}
 use std.prelude.*;
 
 pub struct UnitInput {
-    pub hir: *FileHir<>,
+    pub hir: *FileHir,
     pub range: ExtraSlice,
 
     -- Scope of default argument expressions while elaborating a call.
@@ -25,7 +25,7 @@ pub struct UnitInput {
     pub module_name: ?SymId = null,
     pub package_names: ?Slice<SymId> = null,
     pub module_names: ?Slice<SymId> = null,
-    pub files: ?Slice<FileHir<>> = null,
+    pub files: ?Slice<FileHir> = null,
     pub ranges: ?Slice<ExtraSlice> = null,
     pub links: ?*Vec<?DeclId> = null,
     pub memo: ?*luna_comptime.ComptimeMemo = null,
@@ -35,7 +35,7 @@ pub struct UnitInput {
 derive Clone, Copy for UnitInput;
 
 impl UnitInput {
-    pub fn new(hir: *FileHir<>, range: ExtraSlice) -> &hir ?Self {
+    pub fn new(hir: *FileHir, range: ExtraSlice) -> &hir ?Self {
         return null while range.len_usize() != hir.owner_count();
         Self { hir: hir, range: range }
     }

@@ -12,7 +12,7 @@ use std.collections.HashSet;
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
 
-fn deliveries(fc: *Fcu<>, ty: TypeRef) -> !ElabErr Vec<RuntimeDelivery> {
+fn deliveries(fc: *Fcu, ty: TypeRef) -> !ElabErr Vec<RuntimeDelivery> {
     var result = Vec<RuntimeDelivery>.new();
     for i in 0usize..fc.pool.env_len(ty.env) {
         let a = fc.pool.env_atom(ty.env, i).ok_or(ElabErr.InvalidType)!;
@@ -86,7 +86,7 @@ enum EvidenceErr {
     Missing(TypeRef, ElabErr, str, str),
 }
 
-fn collect(pt: *PerThread<fc>, u: *UnitElab<>) -> !EvidenceErr void where quote fc: *Fcu {
+fn collect(pt: *PerThread<fc>, u: *UnitElab) -> !EvidenceErr void where quote fc: *Fcu {
     let iface? = u.overlay.lookup(.resource(.drop)) else { return; }
     var seen = HashSet<TypeRef>.new();
     var subjects = Vec<TypeRef>.new();
@@ -167,7 +167,7 @@ fn collect(pt: *PerThread<fc>, u: *UnitElab<>) -> !EvidenceErr void where quote 
 }
 
 fn frozen_drop_count(code: str, .total: ?usize = null) -> usize {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let hir = expr_tests.frontend(code, fc.ref.strings);
     var input = input.UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
     input.builtin_root = hir.module;

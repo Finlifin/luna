@@ -14,7 +14,7 @@ use sigs.Binder;
 use std.prelude.*;
 use unit_elab.ElabErr;
 
-fn type_argument(body: *luna_body_ir.BodyIr<>, id: ExprId) -> !ElabErr TypeRef {
+fn type_argument(body: *luna_body_ir.BodyIr, id: ExprId) -> !ElabErr TypeRef {
     let view = BodyExprView<.body = body> { id: id }
     let .constant(.type_value(t)) = view else { return error ElabErr.UnresolvedMandatoryObligation; }
     t

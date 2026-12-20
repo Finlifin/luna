@@ -10,7 +10,7 @@ use unit_elab.ElabErr;
 -- A contextual closure stores [context, signature]. Its local capture
 -- order is semantic. Substituting all references together renames runtime
 -- holes consistently even when several fields share one runtime origin.
-fn contextual(pool: *SemanticPool<>, sig: TypeRef, captures: Slice<TypeRef>) -> TypeRef {
+fn contextual(pool: *SemanticPool, sig: TypeRef, captures: Slice<TypeRef>) -> TypeRef {
     return sig while captures.is_empty();
     var fields = Vec<u32>.new();
     var inputs = Vec<TypeRef>.new();
@@ -302,7 +302,7 @@ test plain_function_requires_an_empty_capture_context {
 }
 
 test contextual_signature_follows_captures_with_shared_origins {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let words = [TermId.ty_u8.raw_u32(), 0u32];
     let sig = ty(pool.intern(RawTermTag.function, 0u32, words.as_slice()));
     let empty = contextual(pool.ref, sig, Slice<TypeRef>.empty());

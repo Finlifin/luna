@@ -3,12 +3,12 @@ use luna_base.{CompilerDiag, DiagCode, TargetSpec, diag_codes, emit_diag}
 use luna_fcu.{Fcu, PerThread}
 use std.prelude.*;
 
-fn record(diagnostics: *Vec<CompilerDiag<>>, diag: CompilerDiag<>) {
+fn record(diagnostics: *Vec<CompilerDiag>, diag: CompilerDiag) {
     diagnostics.push(diag);
 }
 
-fn rejected(text: str, .attributes: bool = false, .register_builtin: bool = false) -> Vec<CompilerDiag<>> {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+fn rejected(text: str, .attributes: bool = false, .register_builtin: bool = false) -> Vec<CompilerDiag> {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let hir = expr_tests.frontend(text, fc.ref.strings);
     var input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
 
@@ -32,7 +32,7 @@ fn rejected(text: str, .attributes: bool = false, .register_builtin: bool = fals
     built.unwrap();
     fc.ref.impl_index.* = candidates.freeze();
     var pt = PerThread<fc.ref>.new(0u8);
-    var diagnostics = Vec<CompilerDiag<>>.new();
+    var diagnostics = Vec<CompilerDiag>.new();
     let decl = input.decl(input.range.len_usize() - 1usize).unwrap();
     let result = freeze.elaborate_and_publish_body(pt.ref, input, decl)# {
         emit_diag(d) => record(diagnostics.ref, d),
@@ -63,7 +63,7 @@ fn expect(text: str, code: DiagCode) {
     std.panic.assert(errors[0usize].primary.len.* > 0u32);
 }
 
-fn labelled(diag: *CompilerDiag<>, message: str) -> bool {
+fn labelled(diag: *CompilerDiag, message: str) -> bool {
     for i in 0usize..diag.labels.len() {
         return true while diag.labels[i].message.as_str().contains(message);
     }
@@ -218,7 +218,7 @@ test pattern_failures_name_the_missing_constructor {
 }
 
 test identical_impls_are_labelled_before_any_selection_query {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let hir =
         expr_tests
             .frontend(
@@ -229,7 +229,7 @@ test identical_impls_are_labelled_before_any_selection_query {
     var pt = PerThread<fc.ref>.new(0u8);
     infra_tests.register(input, pt.ref);
     var candidates = luna_fcu.ImplIndexBuilder.new();
-    var diagnostics = Vec<CompilerDiag<>>.new();
+    var diagnostics = Vec<CompilerDiag>.new();
     let built = infra_impls.collect_impls(fc.ref, input, candidates.ref)# {
         emit_diag(d) => record(diagnostics.ref, d),
     }
@@ -245,7 +245,7 @@ test type_printer_reconstructs_owner_bound_names_and_rows {
         "struct Field { ptr:*i32 } enum IoErr { Fault } enum AllocErr { Full } effect read() -> bool; "
         "fn keep(a:Field) -> &a.ptr *i32 { a.ptr } fn read_result(x:?u32) -> ![AllocErr, IoErr] "
         "usize; fn signal() -> #read bool; comptime fn create() -> <x: u32 |- u32> { '(x) }";
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let hir = expr_tests.frontend(fixture, fc.ref.strings);
     let input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
     var pt = PerThread<fc.ref>.new(0u8);
@@ -290,12 +290,12 @@ test default_parameters_detect_direct_and_mutual_recursion {
             "fn first() -> u32 { 1u32 } fn f(n:u32 = first()) -> u32 { n }",
         ];
     for i in 0usize..fixtures.len() {
-        var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let hir = expr_tests.frontend(fixtures[i].*, fc.ref.strings);
         let input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
         var pt = PerThread<fc.ref>.new(0u8);
         let decl = input.decl(input.range.len_usize() - 1usize).unwrap();
-        var diagnostics = Vec<CompilerDiag<>>.new();
+        var diagnostics = Vec<CompilerDiag>.new();
         let result = infra_headers.elaborate_decl_sig(pt.ref, input, decl)# {
             emit_diag(d) => record(diagnostics.ref, d),
         }
@@ -322,11 +322,11 @@ test repeated_member_or_discriminant_reports_both_declarations {
         ];
     let codes = [diag_codes.E2103, diag_codes.E2104, diag_codes.E2105, diag_codes.E2105, diag_codes.E2105];
     for i in 0usize..fixtures.len() {
-        var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let hir = expr_tests.frontend(fixtures[i].*, fc.ref.strings);
         let input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
         var pt = PerThread<fc.ref>.new(0u8);
-        var diagnostics = Vec<CompilerDiag<>>.new();
+        var diagnostics = Vec<CompilerDiag>.new();
         let result = infra_headers.elaborate_decl_sig(pt.ref, input, input.decl(0usize).unwrap())# {
             emit_diag(d) => record(diagnostics.ref, d),
         }
@@ -347,7 +347,7 @@ test nominal_layout_rejects_only_recursive_value_edges_and_invalid_bit_fields {
             "struct Head { nested:Tail } struct Tail { item:*Head }",
         ];
     for i in 0usize..fixtures.len() {
-        var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let hir = expr_tests.frontend(fixtures[i].*, fc.ref.strings);
         var input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
         if i == 1usize {
@@ -355,7 +355,7 @@ test nominal_layout_rejects_only_recursive_value_edges_and_invalid_bit_fields {
         }
         var pt = PerThread<fc.ref>.new(0u8);
         infra_tests.register(input, pt.ref);
-        var diagnostics = Vec<CompilerDiag<>>.new();
+        var diagnostics = Vec<CompilerDiag>.new();
         let result = layouts.validate_layouts(pt.ref, input)# {
             emit_diag(d) => record(diagnostics.ref, d),
         }
@@ -428,11 +428,11 @@ test grouped_variant_names_are_scoped_but_discriminants_are_enum_wide {
             "enum Ops { left.{ emit = 1 }, right.{ emit = 2 } }",
         ];
     for i in 0usize..fixtures.len() {
-        var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let hir = expr_tests.frontend(fixtures[i].*, fc.ref.strings);
         let input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
         var pt = PerThread<fc.ref>.new(0u8);
-        var diagnostics = Vec<CompilerDiag<>>.new();
+        var diagnostics = Vec<CompilerDiag>.new();
         let decl = input.decl(0usize).unwrap();
         let result = infra_headers.elaborate_decl_sig(pt.ref, input, decl)# {
             emit_diag(d) => record(diagnostics.ref, d),

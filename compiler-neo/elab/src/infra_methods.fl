@@ -16,7 +16,7 @@ use unit_elab.ElabErr;
 use unit_elab.UnitElab;
 
 fn specialize(
-    fc: *Fcu<>,
+    fc: *Fcu,
     original: TermId,
     iface: DeclId,
     t: TypeRef,
@@ -29,7 +29,7 @@ fn specialize(
 -- A single substitution for the complete function gives all argument and
 -- result holes the same numbering, even if they occur in different orders.
 fn specialize_ref(
-    fc: *Fcu<>,
+    fc: *Fcu,
     original: TypeRef,
     iface: DeclId,
     t: TypeRef,
@@ -73,7 +73,7 @@ fn specialize_ref(
     TypeRef.with_env(wrap_signature(fc, original.core, rebuilt)!, actual.env)
 }
 
-fn wrap_signature(fc: *Fcu<>, original: TermId, sig: TermId) -> !ElabErr TermId {
+fn wrap_signature(fc: *Fcu, original: TermId, sig: TermId) -> !ElabErr TermId {
     let tag = fc.pool.tag_of(original);
     return sig while tag == RawTermTag.function;
     if tag == RawTermTag.nf_function_collected {
@@ -138,7 +138,7 @@ struct Interface {
     args: Slice<TypeRef>,
     slots: Slice<TermId>,
     delayed: bool = false,
-    evidence: ?*UnitElab<> = null,
+    evidence: ?*UnitElab = null,
 }
 
 impl Interface {
@@ -214,7 +214,7 @@ impl Interface {
 
 -- Error alternatives and effect applications have distinct encodings.
 -- A narrower row is legal only on the result and only within its own family.
-fn row_contains(fc: *Fcu<>, declared: TermId, given: TermId, is_effect: bool) -> bool {
+fn row_contains(fc: *Fcu, declared: TermId, given: TermId, is_effect: bool) -> bool {
     let pool = fc.pool;
     let limit = pool.extra_slice(declared).len_usize();
     var offset = 2usize;
@@ -256,13 +256,13 @@ fn row_contains(fc: *Fcu<>, declared: TermId, given: TermId, is_effect: bool) ->
 }
 
 -- A refinement shares this physical tag but has no reachability sort.
-fn reachability(fc: *Fcu<>, term: TermId) -> bool {
+fn reachability(fc: *Fcu, term: TermId) -> bool {
     fc.pool.tag_of(term) == RawTermTag.refinement
         and fc.pool.extra_slice(term).len == 3u32
         and fc.pool.extra_word(term, 1usize) == TermId.ty_reachability.raw_u32()
 }
 
-fn compatible_result(fc: *Fcu<>, contract: TermId, implementation: TermId) -> bool {
+fn compatible_result(fc: *Fcu, contract: TermId, implementation: TermId) -> bool {
     var expected = contract;
     var given = implementation;
     let pool = fc.pool;
@@ -394,7 +394,7 @@ fn member_index(b: *Binder, iface: DeclId, member: DeclId) -> ?usize {
     null
 }
 
-fn resolve_projection(b: *Binder, facts: *UnitElab<>, term: TermId) -> !ElabErr TermId {
+fn resolve_projection(b: *Binder, facts: *UnitElab, term: TermId) -> !ElabErr TermId {
     let t = resolve_projection_ref(b, facts, TypeRef.pure_core(term))!;
     return error ElabErr.InvalidType while t.has_runtime_env();
     t.core
@@ -402,14 +402,14 @@ fn resolve_projection(b: *Binder, facts: *UnitElab<>, term: TermId) -> !ElabErr 
 
 -- Projecting one component can renumber or discard holes from the full
 -- environment. Give each operand its own canonical substitution first.
-fn projection_input(fc: *Fcu<>, projection: TypeRef, i: usize) -> !ElabErr TypeRef {
+fn projection_input(fc: *Fcu, projection: TypeRef, i: usize) -> !ElabErr TypeRef {
     let word = fc.pool.extra_word(projection.core, i).ok_or(ElabErr.InvalidType)!;
     let core = TermId.from_raw(word).ok_or(ElabErr.InvalidType)!;
     return TypeRef.pure_core(core) while not projection.has_runtime_env();
     fc.pool.try_instantiate(TypeRef.with_env(core, projection.env), Slice<TypeRef>.empty()).unwrap()
 }
 
-fn resolve_projection_ref(b: *Binder, facts: *UnitElab<>, projection: TypeRef) -> !ElabErr TypeRef {
+fn resolve_projection_ref(b: *Binder, facts: *UnitElab, projection: TypeRef) -> !ElabErr TypeRef {
     let term = projection.core;
     let fc = b.fc.*;
     let pool = fc.pool;
@@ -448,10 +448,10 @@ fn resolve_projection_ref(b: *Binder, facts: *UnitElab<>, projection: TypeRef) -
     }
 }
 
-fn discharge(fc: *Fcu<>, file: UnitInput, obligation: ProjectionObligation) -> !ElabErr void {
+fn discharge(fc: *Fcu, file: UnitInput, obligation: ProjectionObligation) -> !ElabErr void {
     let method = obligation.implementation;
     var scope = Binder.open(fc, file, method)!;
-    var unit = UnitElab<>.new(method);
+    var unit = UnitElab.new(method);
     infra_contracts.bind<fc>(unit.ref, file, method)!;
     var instance = Interface {
         scope: scope.ref,
@@ -467,7 +467,7 @@ fn discharge(fc: *Fcu<>, file: UnitInput, obligation: ProjectionObligation) -> !
     error ElabErr.TypeMismatch
 }
 
-fn validate_pair(fc: *Fcu<>, file: UnitInput, row: luna_fcu.ImplEntry, pair: MethodPair) -> !ElabErr void {
+fn validate_pair(fc: *Fcu, file: UnitInput, row: luna_fcu.ImplEntry, pair: MethodPair) -> !ElabErr void {
     var binding = Binder.open(fc, file, row.impl_decl)!;
     var args = Vec<TypeRef>.new();
     var slots = Vec<TermId>.new();
@@ -497,7 +497,7 @@ fn validate_pair(fc: *Fcu<>, file: UnitInput, row: luna_fcu.ImplEntry, pair: Met
 -- A method can reference a constrained nominal whose evidence is supplied
 -- by a later file. Never ask an incomplete candidate index for that proof.
 pub fn validate_methods(
-    fc: *Fcu<>,
+    fc: *Fcu,
     inputs: Slice<UnitInput>,
     pending: Slice<SignatureObligation>,
 ) -> #emit_diag !ElabErr void {
@@ -588,7 +588,7 @@ pub fn validate_methods(
 }
 
 test associated_projection_inputs_keep_only_their_own_runtime_origins {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let pool = fc.ref.pool;
     let a = luna_pool.RuntimeAtom.local_slot(3u32);
     let b = luna_pool.RuntimeAtom.local_slot(5u32);
@@ -609,7 +609,7 @@ test associated_projection_inputs_keep_only_their_own_runtime_origins {
 }
 
 test trait_receiver_projections_keep_symbolic_self_in_the_contract {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(
@@ -623,7 +623,7 @@ test trait_receiver_projections_keep_symbolic_self_in_the_contract {
     var pt = PerThread<fc.ref>.new(0u8);
     infra_tests.register(input, pt.ref);
     let iface = infra_tests.find(fc.ref, input, "Apply");
-    var unit = UnitElab<>.new(fc.associated(iface, 0usize).unwrap());
+    var unit = UnitElab.new(fc.associated(iface, 0usize).unwrap());
     let checked = exprs.elaborate_contract(pt.ref, input, unit.ref)# {
         emit_diag(_) => {},
     }

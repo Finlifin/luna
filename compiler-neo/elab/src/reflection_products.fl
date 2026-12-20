@@ -18,8 +18,8 @@ use unit_elab.{ElabErr, UnitElab}
 fn empty(t: TermId) -> bool = t == TermId.ty_unit or t == TermId.ty_void;
 
 fn append_type(
-    fc: *Fcu<>,
-    unit: *UnitElab<>,
+    fc: *Fcu,
+    unit: *UnitElab,
     input: UnitInput,
     prefix: TermId,
     element: TermId,
@@ -48,7 +48,7 @@ fn append_type(
 
 -- Check the result against the certified type observation. Merely
 -- returning a type function applied to the same inputs is insufficient.
-fn result_type(fc: *Fcu<>, input: UnitInput, result: TermId, prefix: TermId, element: TermId) -> bool {
+fn result_type(fc: *Fcu, input: UnitInput, result: TermId, prefix: TermId, element: TermId) -> bool {
     let pool = fc.pool;
     return false while pool.tag_of(result) != RawTermTag.comptime_call
         or pool.extra_word(result, 2usize) != 0u32
@@ -125,7 +125,7 @@ fn specialize(
 
 fn append(
     state: *Expressions<fc, Phase>,
-    dest: *BodyIrBuilder<>,
+    dest: *BodyIrBuilder,
     span: ItemRelSpan,
     left: ExprId,
     right: ExprId,
@@ -199,7 +199,7 @@ test reflected_append_type_matches_the_product_literal_binder {
     std.panic.assert(expr_tests.contains(body.ref, RawOp.let_pattern));
 }
 
-fn product_template(run: str) -> !ElabErr luna_body_ir.BodyIr<> {
+fn product_template(run: str) -> !ElabErr luna_body_ir.BodyIr {
     let defs =
         "pure comptime fn Extend(comptime T:Type, comptime E:Type) -> Type { "
         ".tuple_append_type'builtin(T,E) } "

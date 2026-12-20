@@ -412,7 +412,7 @@ impl:rows Binder {
 }
 
 test rigid_error_computations_lift_known_members_into_the_outer_row {
-    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(
@@ -444,7 +444,7 @@ test rigid_error_computations_lift_known_members_into_the_outer_row {
 }
 
 test explicit_value_domain_and_receiver_view_are_recorded_in_the_header {
-    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file =
         expr_tests
             .frontend(
@@ -472,7 +472,7 @@ test explicit_value_domain_and_receiver_view_are_recorded_in_the_header {
 }
 
 test signature_views_follow_generic_bounds_and_supertraits {
-    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let text =
         "trait Store { spec fn region(*self) -> MemoryView; } trait Reader :- Store { fn load(*self) "
         "-> &self.region() ?*u32; } fn read(x:*T) -> &x.region() ?*u32 where T :- Store;";
@@ -509,7 +509,7 @@ test signature_views_reject_unrelated_and_ambiguous_providers {
             "requires T :- Second;",
         ];
     for i in 0usize..fixtures.len() {
-        var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+        var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
         let file = expr_tests.frontend(fixtures[i].*, fc.ref.strings);
         let input = input.UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
         let read = infra_tests.find(fc.ref, input, "read");

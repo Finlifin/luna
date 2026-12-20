@@ -33,7 +33,7 @@ struct Invocation {
 
 derive Copy, Clone for Invocation;
 
-fn type_arguments(body: *luna_body_ir.BodyIr<>, span: luna_base.ExtraSlice) -> !ElabErr Vec<TypeRef> {
+fn type_arguments(body: *luna_body_ir.BodyIr, span: luna_base.ExtraSlice) -> !ElabErr Vec<TypeRef> {
     let words = body.extra_slice();
     var out = Vec<TypeRef>.new();
     let at = span.start_usize();
@@ -1245,7 +1245,7 @@ test mounted_upstream_metadata_preserves_traits_nominals_statics_and_comptime_me
     let path = std.fmt.format("/tmp/luna-upstream-meta-{}.flimg", std.process.id());
     let target = luna_base.TargetSpec.host_x86_64_linux();
     let (key, builder, tag, imm_s, mut_s, len_m, elem_m) = do {
-        var upstream = Fcu<>.new(target);
+        var upstream = Fcu.new(target);
         let file =
             expr_tests
                 .frontend(
@@ -1282,7 +1282,7 @@ test mounted_upstream_metadata_preserves_traits_nominals_statics_and_comptime_me
         let digest = upstream.export_flimg(file.pkg, path.as_str()).unwrap();
         (digest, b, t, s1, s2, m1, m2)
     }
-    var mounted = Fcu<>.new(target);
+    var mounted = Fcu.new(target);
     mounted.mount_upstream_flimg(path.as_str(), key).unwrap();
     std.panic.assert(mounted.ref.decls.source(builder).is_none());
     let b_sig = mounted.signature(builder).unwrap().unwrap().term();
@@ -1305,7 +1305,7 @@ test mounted_upstream_metadata_preserves_traits_nominals_statics_and_comptime_me
         input.UnitInput.new(local_file.ref, ingest.ingest_file(mounted.ref, local_file.ref)).unwrap();
     var pt = luna_fcu.PerThread<mounted.ref>.new(0u8);
     let dummy_decl = local_in.decl(0usize).unwrap();
-    var unit = unit_elab.UnitElab<>.new(dummy_decl);
+    var unit = unit_elab.UnitElab.new(dummy_decl);
     var state = Expressions<mounted.ref, exprs.RuntimeOwner> {
         pt: pt.ref,
         input: local_in,
