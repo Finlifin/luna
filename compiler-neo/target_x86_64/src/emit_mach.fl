@@ -232,6 +232,7 @@ fn try_emit_block_body(
     saved_regs: Slice<Gpr64>,
     has_frame: bool,
     emit_vzeroupper: bool,
+    use_vex: bool,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] void
 where
@@ -254,7 +255,16 @@ where
         let handled =
             try_handle_term_edge_split(func, b_id, bi, pos, inst_slice.len(), inst_id, bb_labels, code)!;
         if not handled {
-            try_emit_mach_inst(func, inst_id, bb_labels, saved_regs, has_frame, emit_vzeroupper, code)!;
+            try_emit_mach_inst(
+                func,
+                inst_id,
+                bb_labels,
+                saved_regs,
+                has_frame,
+                emit_vzeroupper,
+                use_vex,
+                code,
+            )!;
         }
         for ei in 0usize..func.edits.len() {
             let ed = func.edits.get(ei).unwrap();
@@ -525,6 +535,7 @@ where
             saved_regs.as_slice(),
             has_frame,
             emit_vzeroupper,
+            config.features.avx2,
             code.ref,
         )!;
         let bb_end = code.cur_offset_u32()! {

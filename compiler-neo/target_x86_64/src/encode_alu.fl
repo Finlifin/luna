@@ -77,6 +77,54 @@ where
         self.try_alu_rr(true, 0x31u8, dst, src)
     }
 
+    pub fn try_add_rr32(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_alu_rr(false, 0x01u8, dst, src)
+    }
+
+    pub fn try_sub_rr32(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_alu_rr(false, 0x29u8, dst, src)
+    }
+
+    pub fn try_and_rr32(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_alu_rr(false, 0x21u8, dst, src)
+    }
+
+    pub fn try_or_rr32(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_alu_rr(false, 0x09u8, dst, src)
+    }
+
     pub fn try_xor_rr32(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
         outcomes
@@ -171,6 +219,66 @@ where
                 and system(),
     {
         self.try_alu_ri32(true, 6, dst, imm)
+    }
+
+    pub fn try_add_ri32_w32(*self, dst: Gpr64, imm: i32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_alu_ri32(false, 0, dst, imm)
+    }
+
+    pub fn try_sub_ri32_w32(*self, dst: Gpr64, imm: i32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_alu_ri32(false, 5, dst, imm)
+    }
+
+    pub fn try_and_ri32_w32(*self, dst: Gpr64, imm: i32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_alu_ri32(false, 4, dst, imm)
+    }
+
+    pub fn try_or_ri32_w32(*self, dst: Gpr64, imm: i32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_alu_ri32(false, 1, dst, imm)
+    }
+
+    pub fn try_xor_ri32_w32(*self, dst: Gpr64, imm: i32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_alu_ri32(false, 6, dst, imm)
     }
 
     pub fn try_cmp_ri32(*self, dst: Gpr64, imm: i32) -> !AllocErr void
@@ -283,6 +391,18 @@ where
         self.try_unary_f7(true, 3, dst)
     }
 
+    pub fn try_neg_r32(*self, dst: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_unary_f7(false, 3, dst)
+    }
+
     pub fn try_shl_ri8(*self, dst: Gpr64, count: u8) -> !AllocErr void
     where
         outcomes
@@ -305,6 +425,30 @@ where
                 and system(),
     {
         self.try_shift_ri8(true, 5, dst, count)
+    }
+
+    pub fn try_shl_ri8_w32(*self, dst: Gpr64, count: u8) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_shift_ri8(false, 4, dst, count)
+    }
+
+    pub fn try_shr_ri8_w32(*self, dst: Gpr64, count: u8) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_shift_ri8(false, 5, dst, count)
     }
 
     pub fn try_sar_ri8(*self, dst: Gpr64, count: u8) -> !AllocErr void
@@ -711,6 +855,42 @@ where
                 and system(),
     {
         deliver_alloc<alloc>(self.try_imul_rr64(dst, src))
+    }
+
+    pub fn try_imul_rr32(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_rex_opt(0, dst.hi1(), 0, src.hi1(), false)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0xAFu8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+    }
+
+    pub fn try_imul_rri32_w32(*self, dst: Gpr64, src: Gpr64, imm: i32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_rex_opt(0, dst.hi1(), 0, src.hi1(), false)!;
+        if fits_i8(imm) {
+            self.try_emit_u8(0x6Bu8)!;
+            self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+            self.try_emit_u8(imm'bitvec[0..8].as(u8))!;
+        } else {
+            self.try_emit_u8(0x69u8)!;
+            self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+            self.try_emit_i32(imm)!;
+        }
     }
 
     pub fn try_imul_rri32(*self, dst: Gpr64, src: Gpr64, imm: i32) -> !AllocErr void

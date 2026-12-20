@@ -322,6 +322,18 @@ where
         self.try_rm_op(true, 0x8Du8, dst, addr)
     }
 
+    pub fn try_lea32(*self, dst: Gpr64, addr: MemAddr) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_rm_op(false, 0x8Du8, dst, addr)
+    }
+
     pub fn lea(*self, dst: Gpr64, addr: MemAddr) -> !DecideAllocErr(alloc) !X86EncodeErr void
     where
         outcomes

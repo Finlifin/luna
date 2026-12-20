@@ -31,19 +31,22 @@ use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
 pure fn pow2_shift_i32(imm: i32) -> ?u8 {
-    imm match {
-        2i32 => 1u8,
-        4i32 => 2u8,
-        8i32 => 3u8,
-        16i32 => 4u8,
-        32i32 => 5u8,
-        64i32 => 6u8,
-        128i32 => 7u8,
-        256i32 => 8u8,
-        512i32 => 9u8,
-        1024i32 => 10u8,
-        _ => null,
+    return null while imm <= 1i32;
+    let u = imm.as(u32);
+    return null while builtin.math.bit_and(u, u - 1u32) != 0u32;
+    var sh: u8 = 0u8;
+    var cur = u;
+    while cur > 1u32 {
+        cur = builtin.math.wrapping_shr(cur, 1u32);
+        sh += 1u8;
     }
+    sh
+}
+
+pure fn checked_add_disp(a: i32, b: i32) -> ?i32 {
+    let sum = a.as(i64) + b.as(i64);
+    return null while sum < i32.MIN.as(i64) or sum > i32.MAX.as(i64);
+    sum.as(i32)
 }
 
 fn try_add_block_pred(
@@ -188,6 +191,8 @@ where
     -- Partitioned value tables: `FlowValId.region_arg(k)` and `FlowValId.node_out(k)`
     -- share numeric `slot_index()` values, so they MUST live in disjoint tables!
     arg_to_vreg: Vec<?VReg, .A = A, .allocator = alloc>,
+    arg_is_sext32: Vec<bool, .A = A, .allocator = alloc>,
+    arg_is_zext32: Vec<bool, .A = A, .allocator = alloc>,
     node_to_vreg: Vec<?VReg, .A = A, .allocator = alloc>,
     node_const_imm: Vec<?i32, .A = A, .allocator = alloc>,
     node_const_u64: Vec<?u64, .A = A, .allocator = alloc>,
@@ -197,11 +202,13 @@ where
     node_ptr_field_base: Vec<?VReg, .A = A, .allocator = alloc>,
     node_ptr_field_disp: Vec<i32, .A = A, .allocator = alloc>,
 
-    -- SIB addressing-mode folding (`ptr_elem` -> `[base + idx * scale + disp]`).
+    -- SIB addressing-mode folding (`ptr_elem` / `int_add(base, scaled)` -> `[base + idx * scale + disp]`).
     node_sib_base: Vec<?VReg, .A = A, .allocator = alloc>,
     node_sib_idx: Vec<?VReg, .A = A, .allocator = alloc>,
     node_sib_scale: Vec<u8, .A = A, .allocator = alloc>,
     node_sib_disp: Vec<i32, .A = A, .allocator = alloc>,
+    node_scaled_src: Vec<?VReg, .A = A, .allocator = alloc>,
+    node_scaled_factor: Vec<u8, .A = A, .allocator = alloc>,
 
     -- Compare-and-branch macro-fusion (`scalar_cmp`/`bit_eq` -> fused `cmp + jcc_cc` / `cmovcc`).
     node_cmp_lhs: Vec<?VReg, .A = A, .allocator = alloc>,
@@ -210,10 +217,11 @@ where
     node_cmp_cc: Vec<u8, .A = A, .allocator = alloc>,
     node_cmp_active: Vec<bool, .A = A, .allocator = alloc>,
 
-    -- Pre-analysis: branch-only `scalar_cmp` elision, single-use `shl 32` fusion, and `region_out`.
+    -- Pre-analysis: branch-only `scalar_cmp` elision, single-use `shl 32` / `mask32` fusion, and `region_out`.
     node_use_count: Vec<u32, .A = A, .allocator = alloc>,
     node_branch_use_count: Vec<u32, .A = A, .allocator = alloc>,
     node_shl32_fusible_use_count: Vec<u32, .A = A, .allocator = alloc>,
+    node_mask32_fusible_use_count: Vec<u32, .A = A, .allocator = alloc>,
     node_max_region_out: Vec<u32, .A = A, .allocator = alloc>,
     region_extra_owner: Vec<usize, .A = A, .allocator = alloc>,
     region_extra_idx: Vec<usize, .A = A, .allocator = alloc>,
@@ -241,6 +249,15 @@ where
                 self.arg_to_vreg.try_push(null)!;
             }
         }
+        if idx >= self.arg_is_sext32.len() {
+            let need = idx + 1usize - self.arg_is_sext32.len();
+            self.arg_is_sext32.try_reserve(need)!;
+            self.arg_is_zext32.try_reserve(need)!;
+            for _ in 0usize..need {
+                self.arg_is_sext32.try_push(false)!;
+                self.arg_is_zext32.try_push(false)!;
+            }
+        }
     }
 
     fn try_ensure_node(*self, idx: usize) -> !AllocErr void {
@@ -250,14 +267,14 @@ where
             self.node_const_imm.try_reserve(need)!;
             self.node_const_u64.try_reserve(need)!;
             self.node_shl32_src.try_reserve(need)!;
-            self.node_is_sext32.try_reserve(need)!;
-            self.node_is_zext32.try_reserve(need)!;
             self.node_ptr_field_base.try_reserve(need)!;
             self.node_ptr_field_disp.try_reserve(need)!;
             self.node_sib_base.try_reserve(need)!;
             self.node_sib_idx.try_reserve(need)!;
             self.node_sib_scale.try_reserve(need)!;
             self.node_sib_disp.try_reserve(need)!;
+            self.node_scaled_src.try_reserve(need)!;
+            self.node_scaled_factor.try_reserve(need)!;
             self.node_cmp_lhs.try_reserve(need)!;
             self.node_cmp_rhs.try_reserve(need)!;
             self.node_cmp_imm.try_reserve(need)!;
@@ -268,19 +285,28 @@ where
                 self.node_const_imm.try_push(null)!;
                 self.node_const_u64.try_push(null)!;
                 self.node_shl32_src.try_push(null)!;
-                self.node_is_sext32.try_push(false)!;
-                self.node_is_zext32.try_push(false)!;
                 self.node_ptr_field_base.try_push(null)!;
                 self.node_ptr_field_disp.try_push(0i32)!;
                 self.node_sib_base.try_push(null)!;
                 self.node_sib_idx.try_push(null)!;
                 self.node_sib_scale.try_push(0u8)!;
                 self.node_sib_disp.try_push(0i32)!;
+                self.node_scaled_src.try_push(null)!;
+                self.node_scaled_factor.try_push(0u8)!;
                 self.node_cmp_lhs.try_push(null)!;
                 self.node_cmp_rhs.try_push(null)!;
                 self.node_cmp_imm.try_push(null)!;
                 self.node_cmp_cc.try_push(FlowCmpKind.eq.code_u8())!;
                 self.node_cmp_active.try_push(false)!;
+            }
+        }
+        if idx >= self.node_is_sext32.len() {
+            let need = idx + 1usize - self.node_is_sext32.len();
+            self.node_is_sext32.try_reserve(need)!;
+            self.node_is_zext32.try_reserve(need)!;
+            for _ in 0usize..need {
+                self.node_is_sext32.try_push(false)!;
+                self.node_is_zext32.try_push(false)!;
             }
         }
     }
@@ -339,17 +365,56 @@ where
     }
 
     fn is_sext32_val(*self, fv: FlowValId) -> bool {
-        return false while fv.is_region_arg();
         let idx = fv.slot_index();
+        if fv.is_region_arg() {
+            return false while idx >= self.arg_is_sext32.len();
+            return self.arg_is_sext32.get(idx).unwrap();
+        }
         return false while idx >= self.node_is_sext32.len();
         self.node_is_sext32.get(idx).unwrap()
     }
 
     fn is_zext32_val(*self, fv: FlowValId) -> bool {
-        return false while fv.is_region_arg();
         let idx = fv.slot_index();
+        if fv.is_region_arg() {
+            return false while idx >= self.arg_is_zext32.len();
+            return self.arg_is_zext32.get(idx).unwrap();
+        }
         return false while idx >= self.node_is_zext32.len();
         self.node_is_zext32.get(idx).unwrap()
+    }
+
+    fn is_mask32_only_fused(*self, slot: usize) -> bool {
+        return false while slot >= self.node_use_count.len()
+            or slot >= self.node_mask32_fusible_use_count.len();
+        let u = self.node_use_count.get(slot).unwrap();
+        let f = self.node_mask32_fusible_use_count.get(slot).unwrap();
+        u == 1u32 and f == 1u32
+    }
+
+    fn try_emit_lea_sib_op(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        dst: VReg,
+        base: VReg,
+        idx: VReg,
+        scale: i32,
+        disp: i32,
+        is_w32: bool,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let op = if is_w32 { X86MachOp.lea_sib32 } else { X86MachOp.lea_sib }
+        let ops =
+            [
+                MachOperand.def_reg(dst, RegClass.gpr64),
+                MachOperand.use_reg(base, RegClass.gpr64),
+                MachOperand.use_reg(idx, RegClass.gpr64),
+                MachOperand.imm_i32(scale),
+                MachOperand.imm_i32(disp),
+            ];
+        let id = self.func.try_push_inst(op.code(), ops.as_slice())! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
     }
 
     fn try_record_node_const_val(*self, slot: usize, val: u64) -> !AllocErr void {
@@ -377,6 +442,20 @@ where
         let u = self.node_use_count.get(slot).unwrap();
         let f = self.node_shl32_fusible_use_count.get(slot).unwrap();
         u == 1u32 and f == 1u32
+    }
+
+    fn sib_base_of(*self, fv: FlowValId) -> ?VReg {
+        return null while fv.is_region_arg();
+        let slot = fv.slot_index();
+        return null while slot >= self.node_sib_base.len();
+        self.node_sib_base.get(slot).unwrap()
+    }
+
+    fn ptr_field_base_of(*self, fv: FlowValId) -> ?VReg {
+        return null while fv.is_region_arg();
+        let slot = fv.slot_index();
+        return null while slot >= self.node_ptr_field_base.len();
+        self.node_ptr_field_base.get(slot).unwrap()
     }
 
     fn max_region_out_of(*self, owner_slot: usize) -> usize {

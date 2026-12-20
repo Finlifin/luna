@@ -92,6 +92,28 @@ where
                 }
                 insts.try_push(eid)!;
             }
+        } else if not is_signed {
+            -- Unsigned `(x << 32) >>u (32 + rem_sh)` (`rem_sh in 1..31`):
+            -- single 32-bit `shr r32, rem_sh` clears bits 32..63 implicitly (zero `mov_rr32`!).
+            let sh_in = self.try_copy_gpr(insts, orig_r)!;
+            var sf = MachInstFlags.empty();
+            sf.is_two_addr = true;
+            sf.defs_flags = true;
+            let sid = self
+                .func
+                .try_push_inst(
+                    X86MachOp.shr_ri8_w32.code(),
+                    [
+                        MachOperand.def_reg(dst, RegClass.gpr64),
+                        MachOperand.tied_use(sh_in, RegClass.gpr64, 0u8),
+                        MachOperand.imm_i32(rem_sh.as(i32)),
+                    ]
+                        .as_slice(),
+                    .flags = sf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(sid)!;
         } else {
             let ext_v = if already_ext {
                 self.try_copy_gpr(insts, orig_r)!
@@ -114,7 +136,7 @@ where
                 insts.try_push(eid)!;
                 tmp
             }
-            let sh_op = if is_signed { X86MachOp.sar_ri8 } else { X86MachOp.shr_ri8 }
+            let sh_op = X86MachOp.sar_ri8;
             var sf = MachInstFlags.empty();
             sf.is_two_addr = true;
             sf.defs_flags = true;
@@ -138,6 +160,9 @@ where
             self.node_is_sext32.set(out_slot, true);
         } else {
             self.node_is_zext32.set(out_slot, true);
+            if rem_sh >= 1u32 {
+                self.node_is_sext32.set(out_slot, true);
+            }
         }
         true
     }
