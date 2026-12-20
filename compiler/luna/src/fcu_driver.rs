@@ -3132,7 +3132,7 @@ fn lower_reachable_mono_units(
     let mut drop_glue_count = 0usize;
     let mut per_decl_mono_counts: BTreeMap<DeclId, usize> = BTreeMap::new();
     const MAX_MONO_TYPE_DEPTH: u32 = 48;
-    const MAX_MONO_PER_DECL: usize = 512;
+    const MAX_MONO_PER_DECL: usize = 65536;
 
     fn term_nesting_depth(pool: &semantic_pool::SemanticPool, term: TermId, limit: u32) -> u32 {
         if limit == 0 {
@@ -3147,7 +3147,9 @@ fn lower_reachable_mono_units(
             | TermData::UnsafeFunction(inner)
             | TermData::ComptimeFunction(inner)
             | TermData::AbiFunction { inner, .. }
-            | TermData::NormalFormFunction { inner, .. } => {
+            | TermData::NormalFormFunction { inner, .. }
+            | TermData::RefinedCallback { base: inner, .. }
+            | TermData::Computation { result: inner, .. } => {
                 1 + term_nesting_depth(pool, inner, limit - 1)
             }
             TermData::Nominal { args, .. }
@@ -3162,7 +3164,19 @@ fn lower_reachable_mono_units(
                 }
                 1 + best
             }
-            TermData::Tuple(elems) => {
+            TermData::RefinedTrait { base, args, .. } => {
+                let mut best = term_nesting_depth(pool, base, limit - 1);
+                for a in args {
+                    best = best.max(term_nesting_depth(pool, a, limit - 1));
+                    if best >= limit {
+                        break;
+                    }
+                }
+                1 + best
+            }
+            TermData::Tuple(elems)
+            | TermData::ValTuple(elems)
+            | TermData::ClosureContextValue(elems) => {
                 let mut best = 0;
                 for a in elems {
                     best = best.max(term_nesting_depth(pool, a, limit - 1));
@@ -3171,6 +3185,44 @@ fn lower_reachable_mono_units(
                     }
                 }
                 1 + best
+            }
+            TermData::Record(fields) => {
+                let mut best = 0;
+                for (_, ft) in fields {
+                    best = best.max(term_nesting_depth(pool, ft, limit - 1));
+                    if best >= limit {
+                        break;
+                    }
+                }
+                1 + best
+            }
+            TermData::Function { params, result } => {
+                let mut best = term_nesting_depth(pool, result, limit - 1);
+                for p in params {
+                    best = best.max(term_nesting_depth(pool, p.ty, limit - 1));
+                    if best >= limit {
+                        break;
+                    }
+                }
+                1 + best
+            }
+            TermData::Closure {
+                environment,
+                signature,
+            } => {
+                let mut best = term_nesting_depth(pool, signature, limit - 1);
+                for e in environment {
+                    best = best.max(term_nesting_depth(pool, e, limit - 1));
+                    if best >= limit {
+                        break;
+                    }
+                }
+                1 + best
+            }
+            TermData::ContextualClosure { context, signature } => {
+                let d1 = term_nesting_depth(pool, context, limit - 1);
+                let d2 = term_nesting_depth(pool, signature, limit - 1);
+                1 + d1.max(d2)
             }
             TermData::ErrorResult { errors, result } => {
                 let mut best = term_nesting_depth(pool, result, limit - 1);

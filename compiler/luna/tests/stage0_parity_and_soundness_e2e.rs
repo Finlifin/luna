@@ -1070,3 +1070,71 @@ pub fn main() -> i32 {
         0
     );
 }
+
+#[test]
+fn bug8_mono_allows_over_512_flat_instantiations_and_rejects_polymorphic_recursion() {
+    let dir = fresh_temp_dir("s0-bug8-mono-limits");
+
+    // 1. >512 distinct flat instantiations of a single generic function (`flat_size<Array<u8, N>>`)
+    //    must succeed cleanly (mirrors 25+ package workspaces instantiating `builtin.raw_read<T>`).
+    let flat_src = r#"
+use std.prelude.*;
+
+fn flat_size() -> usize where T: Type {
+    Type.size_of(T)
+}
+
+pub fn main() -> i32 {
+    var acc = 0usize;
+    inline for i in 1..541 {
+        const n: usize = i.as(usize);
+        acc += flat_size<Array<u8, n>>();
+    }
+    -- Sum of 1..=540 = 540 * 541 / 2 = 146070.
+    if acc == 146070usize { 0 } else { 1 }
+}
+"#;
+    assert_eq!(
+        build_and_run_case(&dir, "flat_mono_540", flat_src, OptimizationLevel::O0),
+        0
+    );
+
+    // 2. Real infinite polymorphic recursion through a growing type constructor (`*T`) must still
+    //    fail fast at `MAX_MONO_TYPE_DEPTH` with a clear diagnostic.
+    let poly_rec_src = r#"
+use std.prelude.*;
+
+fn poly_rec(n: u32) -> u32 where T: Type {
+    if n == 0u32 {
+        0u32
+    } else {
+        poly_rec<*T>(n - 1u32)
+    }
+}
+
+pub fn main() -> i32 {
+    poly_rec<u32>(3u32).as(i32)
+}
+"#;
+    let sysroot = repo_root().join("library");
+    let cache_dir = common::shared_cache_dir();
+    let bad_path = dir.join("poly_rec.fl");
+    let bad_bin = dir.join("poly_rec_bin");
+    fs::write(&bad_path, poly_rec_src).unwrap();
+    let err = build_path_fcu(
+        &bad_path,
+        &sysroot,
+        cache_dir,
+        &bad_bin,
+        FcuBuildOptions {
+            jobs: 1,
+            opt_level: OptimizationLevel::O0,
+            ..Default::default()
+        },
+    )
+    .expect_err("expected infinite polymorphic recursion to fail monomorphization");
+    assert!(
+        err.contains("monomorphization recursion limit exceeded"),
+        "expected monomorphization recursion limit diagnostic, got: {err}"
+    );
+}
