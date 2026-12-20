@@ -1,0 +1,5 @@
+join sku product
+where units > 0
+group by tag
+sum net
+order by sum desc
