@@ -282,31 +282,89 @@ fn write_node_sexpr(
                 output.write_str(")")!;
             }
             if hot.op.is_structural() {
-                -- 仅对由当前结构节点拥有的子区域槽位递归（核验 rrow.owner_node == nid，杜绝把标量 aux 误当 FlowRegionId）
-                let max_reg_aux = hot.op match {
-                    .gamma_branch => 2usize,
-                    .gamma_switch or .handle_scope => pkt.aux.len_usize(),
-                    _ => 1usize,
-                }
-                let limit = if max_reg_aux < pkt.aux.len_usize() {
-                    max_reg_aux
+                if hot.op.code() == FlowOpKind.gamma_switch.code() {
+                    -- #212 §1 canonical gamma_switch header: [num_cases, default_rid_or_0, tag_0, arm_rid_0, ...]
+                    if pkt.aux.len_usize() >= 2usize {
+                        let num_cases = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+                        let def_raw = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                        for ci in 0usize..num_cases {
+                            let tag_idx = 2usize + 2usize * ci;
+                            let arm_idx = tag_idx + 1usize;
+                            break while arm_idx >= pkt.aux.len_usize();
+                            let tag_v = graph.packet_aux(pkt, tag_idx).unwrap_or(0u32);
+                            let arm_raw = graph.packet_aux(pkt, arm_idx).unwrap_or(0u32);
+                            if FlowRegionId.new(arm_raw) is child_r? do {
+                                if graph.region_row(child_r) is child_row? do {
+                                    if child_row.owner_node is owner? do {
+                                        if owner.raw_u32() == nid.raw_u32() {
+                                            output.write_str("\n")!;
+                                            write_indent(output, indent + 2usize)!;
+                                            let c_hdr = std.fmt.format("(case {}", tag_v);
+                                            output.write_str(c_hdr.as_str())!;
+                                            write_region_sexpr(
+                                                graph,
+                                                pool,
+                                                child_r,
+                                                indent + 4usize,
+                                                output,
+                                                depth + 1usize,
+                                            )!;
+                                            output.write_str(")")!;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if def_raw != 0u32 {
+                            if FlowRegionId.new(def_raw) is def_r? do {
+                                if graph.region_row(def_r) is def_row? do {
+                                    if def_row.owner_node is owner? do {
+                                        if owner.raw_u32() == nid.raw_u32() {
+                                            output.write_str("\n")!;
+                                            write_indent(output, indent + 2usize)!;
+                                            output.write_str("(default")!;
+                                            write_region_sexpr(
+                                                graph,
+                                                pool,
+                                                def_r,
+                                                indent + 4usize,
+                                                output,
+                                                depth + 1usize,
+                                            )!;
+                                            output.write_str(")")!;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 } else {
-                    pkt.aux.len_usize()
-                }
-                for j in 0usize..limit {
-                    if graph.packet_aux(pkt, j) is raw_r? do {
-                        if FlowRegionId.new(raw_r) is child_r? do {
-                            if graph.region_row(child_r) is child_row? do {
-                                if child_row.owner_node is owner? do {
-                                    if owner.raw_u32() == nid.raw_u32() {
-                                        write_region_sexpr(
-                                            graph,
-                                            pool,
-                                            child_r,
-                                            indent + 2usize,
-                                            output,
-                                            depth + 1usize,
-                                        )!;
+                    -- 仅对由当前结构节点拥有的子区域槽位递归（核验 rrow.owner_node == nid）
+                    let max_reg_aux = hot.op match {
+                        .gamma_branch => 2usize,
+                        .handle_scope => pkt.aux.len_usize(),
+                        _ => 1usize,
+                    }
+                    let limit = if max_reg_aux < pkt.aux.len_usize() {
+                        max_reg_aux
+                    } else {
+                        pkt.aux.len_usize()
+                    }
+                    for j in 0usize..limit {
+                        if graph.packet_aux(pkt, j) is raw_r? do {
+                            if FlowRegionId.new(raw_r) is child_r? do {
+                                if graph.region_row(child_r) is child_row? do {
+                                    if child_row.owner_node is owner? do {
+                                        if owner.raw_u32() == nid.raw_u32() {
+                                            write_region_sexpr(
+                                                graph,
+                                                pool,
+                                                child_r,
+                                                indent + 2usize,
+                                                output,
+                                                depth + 1usize,
+                                            )!;
+                                        }
                                     }
                                 }
                             }

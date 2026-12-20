@@ -10,7 +10,7 @@
     8. `EGraphDisplay` / `AeGraphDisplay` / `ProofCertDisplay` 纯 Lisp 平衡括号与转义验证；
     9. 自定义 Arena 分配器（非默认分配器路径）验证。
 -}
-use aegraph.{AeGraph, AeSubOp}
+use aegraph.{AeGraph, AeSubOp, small_const_mul_decomp}
 use builtin.math.{bit_and, bit_xor}
 use display.{ProofCertDisplay, dump_aegraph, dump_slotted_egraph}
 use egglog.{BitRangeFact, EgglogRelDb, PatternDomainFact, SaturationBudget, try_run_bounded_saturation}
@@ -38,6 +38,14 @@ use luna_flow_ir.{
 use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
 use luna_pipeline.{IsaFeatureMask, PluginTrustTier, RulePkgId, SandboxLimits}
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
+use magic_div.{
+    compute_magic_u32,
+    compute_magic_u64,
+    eval_magic_u32,
+    eval_magic_u64,
+    verify_magic_u32_edges,
+    verify_magic_u64_edges,
+}
 use proof_cert.{ProofCert, export_rule_smtlib2, verify_bv8_predicate_rule}
 use rule_loader.{DeclarativeRule, RulePackageDescriptor, RulePool, SandboxRunTelemetry}
 use slotted.{AppliedId, SlottedEGraph, SmallSlotMap}
@@ -1530,4 +1538,388 @@ test flow_bridge_inplace_aegraph_and_statewalk_writeback {
     std.panic.assert(g2.flags_of(n_m2).unwrap().is_dead);
     let r2_after = g2.region_row(r2).unwrap();
     std.panic.assert_eq(g2.extra_word(r2_after.results.start_usize()).unwrap(), v_m1.raw_u32());
+}
+
+test wave3_granlund_montgomery_magic_u32_and_u64_exactness {
+    -- 拒绝 0、1 与所有 2 的幂（由移位处理）
+    std.panic.assert(compute_magic_u32(0u32).is_none());
+    std.panic.assert(compute_magic_u32(1u32).is_none());
+    std.panic.assert(compute_magic_u32(2u32).is_none());
+    std.panic.assert(compute_magic_u32(64u32).is_none());
+    std.panic.assert(compute_magic_u64(0u64).is_none());
+    std.panic.assert(compute_magic_u64(1u64).is_none());
+    std.panic.assert(compute_magic_u64(1024u64).is_none());
+
+    -- Phase-1 全部工作负载除数（含 Adler-32 65521、UTF-8/JSON/Hash/Decimal 常量）精确验真
+    let ds32 =
+        [
+            3u32,
+            5u32,
+            7u32,
+            9u32,
+            10u32,
+            15u32,
+            17u32,
+            31u32,
+            95u32,
+            97u32,
+            250u32,
+            1009u32,
+            1021u32,
+            10000u32,
+            65521u32,
+            0x8000_0001u32,
+            u32.MAX,
+        ];
+    for i in 0usize..ds32.len() {
+        let d = ds32[i].*;
+        let cfg = compute_magic_u32(d).unwrap();
+        std.panic.assert(verify_magic_u32_edges(d, cfg));
+        let sample = 123_456_789u32;
+        std.panic.assert_eq(eval_magic_u32(sample, cfg), sample / d);
+    }
+
+    -- 校验 Adler-32 经典除数 65521 的无 add_indicator 最优魔数
+    let m65521 = compute_magic_u32(65521u32).unwrap();
+    std.panic.assert_eq(m65521.multiplier, 0x8007_8071u32);
+    std.panic.assert_eq(m65521.shift, 15u8);
+    std.panic.assert(not m65521.add_indicator);
+
+    let ds64 =
+        [3u64, 5u64, 7u64, 10u64, 95u64, 97u64, 250u64, 1009u64, 1021u64, 10000u64, 65521u64, u64.MAX];
+    for i in 0usize..ds64.len() {
+        let d = ds64[i].*;
+        let cfg = compute_magic_u64(d).unwrap();
+        std.panic.assert(verify_magic_u64_edges(d, cfg));
+        let sample = 9_876_543_210_987_654u64;
+        std.panic.assert_eq(eval_magic_u64(sample, cfg), sample / d);
+    }
+}
+
+test wave3_egglog_magic_div_small_const_mul_and_pdep {
+    var pool = SemanticPool<>.new();
+    let u32_ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+
+    -- 校验 #212 统一 0..=26 规范表含 bit_pdep(26)，且内部未降级子操绝不暴露为 flow_aux
+    std.panic.assert_eq(flow_subop_from_aux(26u32).code(), AeSubOp.bit_pdep.code());
+    std.panic.assert_eq(ae_subop_to_flow_aux(.bit_pdep).unwrap(), 26u32);
+    std.panic.assert(ae_subop_to_flow_aux(.int_mulhi_u).is_none());
+    std.panic.assert(ae_subop_to_flow_aux(.bit_not).is_none());
+
+    -- 校验小常量乘法分解表
+    let (k3, a3) = small_const_mul_decomp(3u64).unwrap();
+    std.panic.assert_eq(k3, 1u32);
+    std.panic.assert(a3);
+    let (k7, a7) = small_const_mul_decomp(7u64).unwrap();
+    std.panic.assert_eq(k7, 3u32);
+    std.panic.assert(not a7);
+    let (k17, a17) = small_const_mul_decomp(17u64).unwrap();
+    std.panic.assert_eq(k17, 4u32);
+    std.panic.assert(a17);
+    let (k31, a31) = small_const_mul_decomp(31u64).unwrap();
+    std.panic.assert_eq(k31, 5u32);
+    std.panic.assert(not a31);
+    std.panic.assert(small_const_mul_decomp(11u64).is_none());
+
+    -- 在 SlottedEGraph 中同时饱和 udiv(x, 65521)、urem(x, 65521)、mul(x, 7)
+    var eg = SlottedEGraph<>.new();
+    let x_app =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .stack_slot,
+                    .none,
+                    u32_ty,
+                    null,
+                    null,
+                    null,
+                    1u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    let c65521 = ok_eg(eg.try_add_const(u32_ty, 65521u64));
+    let c7 = ok_eg(eg.try_add_const(u32_ty, 7u64));
+
+    let udiv_app =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_binary,
+                    .int_udiv,
+                    u32_ty,
+                    x_app,
+                    c65521,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    let urem_app =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_binary,
+                    .int_urem,
+                    u32_ty,
+                    x_app,
+                    c65521,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    let mul7_app =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_binary,
+                    .int_mul,
+                    u32_ty,
+                    x_app,
+                    c7,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+
+    var db = EgglogRelDb<>.new();
+    let _rep = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
+
+    let plan_div =
+        ok_eg(try_extract_statewalk_dp(eg.ref, udiv_app.class_id, StatewalkExtractorConfig.DEFAULT));
+    let best_div = plan_div.chosen_nodes.get(eg.find(udiv_app.class_id).index()).unwrap().unwrap();
+    let div_row = eg.node_row(best_div).unwrap();
+    std.panic.assert_eq(div_row.sub_op.code(), AeSubOp.bit_shr.code());
+    let hi_cls = eg.find(div_row.lhs_class.unwrap());
+    let hi_enid = plan_div.chosen_nodes.get(hi_cls.index()).unwrap().unwrap();
+    std.panic.assert_eq(eg.node_row(hi_enid).unwrap().sub_op.code(), AeSubOp.int_mulhi_u.code());
+
+    let plan_rem =
+        ok_eg(try_extract_statewalk_dp(eg.ref, urem_app.class_id, StatewalkExtractorConfig.DEFAULT));
+    let best_rem = plan_rem.chosen_nodes.get(eg.find(urem_app.class_id).index()).unwrap().unwrap();
+    std.panic.assert_eq(eg.node_row(best_rem).unwrap().sub_op.code(), AeSubOp.int_sub.code());
+
+    let plan_mul =
+        ok_eg(try_extract_statewalk_dp(eg.ref, mul7_app.class_id, StatewalkExtractorConfig.DEFAULT));
+    let best_mul = plan_mul.chosen_nodes.get(eg.find(mul7_app.class_id).index()).unwrap().unwrap();
+    std.panic.assert_eq(eg.node_row(best_mul).unwrap().sub_op.code(), AeSubOp.int_sub.code());
+}
+
+test wave3_flow_bridge_ancestor_const_checked_urem_and_not_to_andn {
+    var pool = SemanticPool<>.new();
+    let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    var bmi1_mask = IsaFeatureMask.X86_64_BASELINE;
+    bmi1_mask.bmi1 = true;
+
+    -- 构造 2 层区域（root_r 定义 const 64，子区域 body_r 内执行 checked_trap urem(x, c64) 与 x & ~y）
+    var g = FlowGraph<>.new(test_bridge_phys_key(95u32), SymId.empty);
+    let x_arg = g.alloc_region_arg_val().unwrap();
+    let y_arg = g.alloc_region_arg_val().unwrap();
+    let root_r =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([x_arg.raw_u32(), y_arg.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root_r;
+
+    let c64 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_r,
+                    result_ty: u64_ty,
+                    data: 64u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let fv_c64 = FlowValId.out_at(c64.raw_u32()).unwrap();
+
+    let body_r =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .theta,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: root_r,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+
+    -- 刻意将 urem 标为 no_trap=false + checked_trap，验证已证非零祖先常量除数依然可安全归约为 bit_and(x, 63)！
+    var trap_flags = FlowNodeFlags.PURE_PACKET;
+    trap_flags.no_trap = false;
+    let n_urem =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: trap_flags,
+                    region: body_r,
+                    result_ty: u64_ty,
+                    data: g
+                        .encode_packet(
+                            [x_arg, fv_c64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [u64_ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [12u32, OverflowMode.checked_trap.code()].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let n_not =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_unary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: body_r,
+                    result_ty: u64_ty,
+                    data: g
+                        .encode_packet(
+                            [y_arg].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [u64_ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [1u32].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let fv_not = FlowValId.out_at(n_not.raw_u32()).unwrap();
+    let n_and =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: body_r,
+                    result_ty: u64_ty,
+                    data: g
+                        .encode_packet(
+                            [x_arg, fv_not].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [u64_ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [3u32, OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let theta_nid =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .theta_loop,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_r,
+                    result_ty: u64_ty,
+                    data: g
+                        .encode_packet(
+                            Slice<FlowValId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            [u64_ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [body_r.raw_u32()].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    var brow = g.region_row(body_r).unwrap();
+    brow.owner_node = theta_nid;
+    brow.nodes = g.push_extra_words([n_urem.raw_u32(), n_not.raw_u32(), n_and.raw_u32()].as_slice());
+    brow.results = g.push_extra_words([FlowValId.out_at(n_and.raw_u32()).unwrap().raw_u32()].as_slice());
+    g.try_update_region_row(body_r, brow) match {
+        _! => {},
+        error _ => std.panic.panic("update body_r failed"),
+    }
+    var rrow = g.region_row(root_r).unwrap();
+    rrow.nodes = g.push_extra_words([c64.raw_u32(), theta_nid.raw_u32()].as_slice());
+    rrow.results =
+        g.push_extra_words([FlowValId.out_at(theta_nid.raw_u32()).unwrap().raw_u32()].as_slice());
+    g.try_update_region_row(root_r, rrow) match {
+        _! => {},
+        error _ => std.panic.panic("update root_r failed"),
+    }
+
+    -- 1. Baseline 禁止发射 BMI1 andn（DR-0017），但跨区域祖先常量 checked_trap urem(x, 64) 仍安全归约为 bit_and(x, 63)！
+    let _st_base = apply_aegraph_to_flow(g.ref, .active_features = IsaFeatureMask.X86_64_BASELINE).unwrap();
+    verify_flow_graph(g.ref).unwrap();
+    let urem_pkt = g.decode_packet(n_urem).unwrap();
+    std.panic.assert_eq(g.packet_aux(urem_pkt, 0usize).unwrap(), 3u32);
+    std.panic.assert(g.flags_of(n_urem).unwrap().no_trap);
+    let and_pkt_base = g.decode_packet(n_and).unwrap();
+    std.panic.assert_eq(g.packet_aux(and_pkt_base, 0usize).unwrap(), 3u32);
+
+    -- 2. 开启 BMI1 后，x & ~y 原地融合为 bit_andn(y, x) (aux[0] = 15)！
+    let _st_bmi = apply_statewalk_extraction_to_flow(g.ref, .active_features = bmi1_mask).unwrap();
+    verify_flow_graph(g.ref).unwrap();
+    let and_pkt_bmi = g.decode_packet(n_and).unwrap();
+    std.panic.assert_eq(g.packet_aux(and_pkt_bmi, 0usize).unwrap(), 15u32);
+    std.panic.assert_eq(g.packet_val_in(and_pkt_bmi, 0usize).unwrap().raw_u32(), y_arg.raw_u32());
+    std.panic.assert_eq(g.packet_val_in(and_pkt_bmi, 1usize).unwrap().raw_u32(), x_arg.raw_u32());
 }

@@ -21,6 +21,7 @@ use lower_iir.verify_flow_graph;
 use luna_base.deliver_domain_alloc;
 use nesting.{NestingTree, try_build_nesting_tree}
 use ops.{FlowOpKind, RegionKind, StateChainKind, purity_rank}
+use spl_liveness.try_analyze_flow_liveness;
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
 use std.sync.{Send, Sync}
@@ -55,6 +56,7 @@ pure fn op_may_mutate_state(op: FlowOpKind) -> bool {
     op match {
         .mem_store
         or .bit_mem_write
+        or .simd_mem
         or .apply_direct
         or .apply_indirect
         or .apply_dyn
@@ -276,6 +278,15 @@ where
         0u16
     }
 
+    let auto_spl_peak_gpr: u16 = if base_loop_gpr_pressure == 0u16 {
+        try_analyze_flow_liveness(graph) match {
+            lv! => lv.peak_gpr,
+            error _ => 0u16,
+        }
+    } else {
+        0u16
+    }
+
     for r in 0usize..graph.region_count() {
         let loop_rid = FlowRegionId.from_index(r).ok_or(AllocErr.InvalidLayout)!;
         let lrow? = graph.region_row(loop_rid) else { continue; }
@@ -287,9 +298,13 @@ where
         var writers = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
         collect_subtree_writers(graph, nesting.ref, loop_nest, writers.ref)!;
 
-        -- 估算循环入口当前活跃寄存器压力：外部自由变量数 + 基准压力
+        -- 估算循环入口当前活跃寄存器压力：显式基准非零时叠加自由变量数，否则采用真实 SPL 活跃峰值
         let fv_live = nesting.free_var_count(loop_nest).as(u16);
-        var cur_pressure = base_loop_gpr_pressure.saturating_add(fv_live);
+        var cur_pressure = if base_loop_gpr_pressure == 0u16 {
+            if auto_spl_peak_gpr > fv_live { auto_spl_peak_gpr } else { fv_live }
+        } else {
+            base_loop_gpr_pressure.saturating_add(fv_live)
+        }
 
         -- 快照循环内候选节点，避免边迭代边修改 region.nodes
         var cands = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();

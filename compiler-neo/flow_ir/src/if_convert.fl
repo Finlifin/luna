@@ -1,0 +1,424 @@
+{-
+    `luna_flow_ir.if_convert` — 纯 RVSDG `gamma_branch` → 无分支 `cmov_select` (`aux[0] = 25u32`) 转换。
+
+    核心不变量（对齐 Wave-3 统一契约 #212 与 `target_x86_64.isel` line 943）：
+    - 仅转换**纯无状态、无陷阱、单输出、小规模**（每臂存活节点数 ≤ `max_arm_nodes`，默认 4）的
+      `gamma_branch`；任何可能触发 trap/写内存/调用/早退/嵌套控制流的臂均严格拒绝推测求值；
+    - 将两臂全部存活纯节点按原序提升至父区域中 `gamma_nid` 之前，再将 `gamma_nid` **原地**改写为
+      3 输入 `FlowOpKind.int_binary`（`val_in = [cond, then_val, else_val]`，`aux = [25u32, wrapping]`），
+      保持 `FlowValId.out_at(gamma_nid)` 不变，零下游重映射开销；
+    - 全程包裹 `Linear FlowTx` 事务并通过 `verify_flow_graph` 验真，失败零污染回滚。
+-}
+use errors.FlowErr;
+use graph.{FlowGraph, FlowNodeHotRow}
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use lower_iir.verify_flow_graph;
+use luna_base.{ExtraSlice, deliver_domain_alloc}
+use ops.{FlowNodeFlags, FlowOpKind, OverflowMode, purity_rank}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub const DEFAULT_IF_CONVERT_MAX_ARM_NODES: u32 = 4u32;
+pub const CMOV_SELECT_SUBOP: u32 = 25u32;
+
+pub struct IfConvertReport {
+    pub gammas_scanned: u32,
+    pub gammas_converted: u32,
+    pub nodes_speculated: u32,
+    pub skipped_stateful_or_trap: u32,
+    pub skipped_too_large: u32,
+    pub skipped_multi_output: u32,
+}
+
+derive Clone, Copy, Eq, Debug for IfConvertReport;
+
+unsafe impl Send for IfConvertReport {}
+
+unsafe impl Sync for IfConvertReport {}
+
+impl IfConvertReport {
+    pub const EMPTY: Self = Self {
+        gammas_scanned: 0u32,
+        gammas_converted: 0u32,
+        nodes_speculated: 0u32,
+        skipped_stateful_or_trap: 0u32,
+        skipped_too_large: 0u32,
+        skipped_multi_output: 0u32,
+    }
+}
+
+pure fn op_is_speculation_safe(op: FlowOpKind) -> bool {
+    op match {
+        .const_unit
+        or .const_int
+        or .const_float
+        or .const_str
+        or .const_sym
+        or .const_term
+        or .fn_addr
+        or .static_addr
+        or .const_addr
+        or .int_unary
+        or .int_binary
+        or .float_unary
+        or .float_binary
+        or .scalar_cmp
+        or .bit_eq
+        or .bool_logic
+        or .scalar_conv
+        or .bit_index
+        or .bit_concat
+        or .bit_slice
+        or .bit_window
+        or .bit_update
+        or .ptr_field
+        or .ptr_elem
+        or .tuple_make
+        or .array_make
+        or .record_make
+        or .variant_make
+        or .field_get
+        or .opt_some
+        or .opt_none
+        or .enum_tag_get
+        or .simd_op => true,
+        _ => false,
+    }
+}
+
+-- 严格校验单节点是否可安全推测求值（拒绝硬件 #DE 除余、内存读取 simd_byte_lut/is_addr 与多字聚合）
+fn node_is_speculation_safe(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nid: FlowNodeId,
+    hot: FlowNodeHotRow,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return false while hot.flags.has_state_edge
+        or hot.flags.is_volatile
+        or not hot.flags.no_trap
+        or not op_is_speculation_safe(hot.op);
+    if not hot.op.is_inline_const() and purity_rank(hot.flags.purity()) < 4u8 {
+        return false;
+    }
+    hot.op match {
+        .int_binary => {
+            let pkt? = graph.decode_packet(nid) else { return false; }
+            let sub? = graph.packet_aux(pkt, 0usize) else { return false; }
+
+            -- 9=sdiv, 10=udiv, 11=srem, 12=urem 可触发硬件 #DE (SIGFPE)；23=simd_byte_lut 会发射 vmovdqu 读内存
+            return false while sub == 9u32 or sub == 10u32 or sub == 11u32 or sub == 12u32 or sub == 23u32;
+            if pkt.aux.len_usize() >= 2usize {
+                if graph.packet_aux(pkt, 1usize) == OverflowMode.checked_trap.code() {
+                    return false;
+                }
+            }
+            true
+        },
+        .field_get => {
+            let pkt? = graph.decode_packet(nid) else { return false; }
+
+            -- #212 §3: 仅允许寄存器承载的 field_get (aux[3] == 0)，禁止 is_addr == 1 的指针读内存
+            return false while pkt.aux.len_usize() < 4usize;
+            graph.packet_aux(pkt, 3usize).unwrap_or(1u32) == 0u32
+        },
+        .enum_tag_get => {
+            let pkt? = graph.decode_packet(nid) else { return false; }
+
+            -- #212 §3: 仅允许寄存器承载的 enum_tag_get (aux[2] == 0)，禁止 is_addr == 1 的指针读内存
+            return false while pkt.aux.len_usize() < 3usize;
+            graph.packet_aux(pkt, 2usize).unwrap_or(1u32) == 0u32
+        },
+        .tuple_make or .array_make or .record_make or .variant_make => {
+            let pkt? = graph.decode_packet(nid) else { return false; }
+            pkt.val_in.len_usize() <= 1usize
+        },
+        _ => true,
+    }
+}
+
+-- 检查单臂区域是否 100% 可安全推测求值，并收集该臂全部存活节点
+fn inspect_speculatable_arm(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    arm_rid: FlowRegionId,
+    max_arm_nodes: u32,
+    out_nodes: *Vec<FlowNodeId, .A = A, .allocator = alloc>,
+) -> !AllocErr u8
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    -- 返回码：0 = 可转换，1 = 有状态/陷阱/不安全，2 = 节点数超限，3 = 端口形状不匹配
+    let rrow? = graph.region_row(arm_rid) else { return 3u8; }
+    return 3u8 while rrow.args.len_usize() != 0usize or rrow.results.len_usize() != 1usize;
+    return 1u8 while rrow.state_in.len_usize() != 0usize or rrow.state_out.len_usize() != 0usize;
+
+    var live_cnt: u32 = 0u32;
+    for k in 0usize..rrow.nodes.len_usize() {
+        let nw? = graph.extra_word(rrow.nodes.start_usize() + k) else { continue; }
+        let nid? = FlowNodeId.new(nw) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+        if not node_is_speculation_safe(graph, nid, hot) {
+            return 1u8;
+        }
+        live_cnt += 1u32;
+        return 2u8 while live_cnt > max_arm_nodes;
+        out_nodes.try_push(nid)!;
+    }
+    0u8
+}
+
+fn try_if_convert_body(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    max_arm_nodes: u32,
+) -> ![AllocErr, FlowErr] IfConvertReport
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var report = IfConvertReport.EMPTY;
+
+    for r in 0usize..graph.region_count() {
+        let rid = FlowRegionId.from_index(r).ok_or(AllocErr.InvalidLayout)!;
+        let rrow? = graph.region_row(rid) else { continue; }
+        continue while rrow.nodes.len_usize() == 0usize;
+
+        var orig_nodes =
+            Vec<FlowNodeId, .A = A, .allocator = alloc>.try_with_capacity(rrow.nodes.len_usize())!;
+        for k in 0usize..rrow.nodes.len_usize() {
+            if graph.extra_word(rrow.nodes.start_usize() + k) is nw? do {
+                if FlowNodeId.new(nw) is nid? do {
+                    orig_nodes.try_push(nid)!;
+                }
+            }
+        }
+
+        var next_nodes = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(orig_nodes.len())!;
+        var region_changed = false;
+
+        for ni in 0usize..orig_nodes.len() {
+            let nid = orig_nodes[ni].*;
+            let hot? = graph.hot_row(nid) else { continue; }
+            if hot.flags.is_dead or hot.op.code() != FlowOpKind.gamma_branch.code() {
+                next_nodes.try_push(nid.raw_u32())!;
+                continue;
+            }
+
+            report.gammas_scanned += 1u32;
+
+            if hot.flags.has_state_edge or not hot.flags.is_packet {
+                report.skipped_stateful_or_trap += 1u32;
+                next_nodes.try_push(nid.raw_u32())!;
+                continue;
+            }
+
+            let pkt? = graph.decode_packet(nid) else {
+                report.skipped_multi_output += 1u32;
+                next_nodes.try_push(nid.raw_u32())!;
+                continue;
+            }
+            if pkt.state_in.len_usize() != 0usize or pkt.state_out.len_usize() != 0usize {
+                report.skipped_stateful_or_trap += 1u32;
+                next_nodes.try_push(nid.raw_u32())!;
+                continue;
+            }
+            if pkt.val_in.len_usize() != 1usize or pkt.val_out_tys.len_usize() > 1usize {
+                report.skipped_multi_output += 1u32;
+                next_nodes.try_push(nid.raw_u32())!;
+                continue;
+            }
+            let cond_v? = graph.packet_val_in(pkt, 0usize) else {
+                report.skipped_multi_output += 1u32;
+                next_nodes.try_push(nid.raw_u32())!;
+                continue;
+            }
+            let then_rid? = graph.packet_aux(pkt, 0usize).and_then(|w: u32| FlowRegionId.new(w)) else {
+                report.skipped_multi_output += 1u32;
+                next_nodes.try_push(nid.raw_u32())!;
+                continue;
+            }
+            let else_rid? = graph.packet_aux(pkt, 1usize).and_then(|w: u32| FlowRegionId.new(w)) else {
+                report.skipped_multi_output += 1u32;
+                next_nodes.try_push(nid.raw_u32())!;
+                continue;
+            }
+
+            var then_nodes = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+            var else_nodes = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+            let tc = inspect_speculatable_arm(graph, then_rid, max_arm_nodes, then_nodes.ref)!;
+            let ec = inspect_speculatable_arm(graph, else_rid, max_arm_nodes, else_nodes.ref)!;
+            if tc != 0u8 or ec != 0u8 {
+                if tc == 1u8 or ec == 1u8 {
+                    report.skipped_stateful_or_trap += 1u32;
+                } else if tc == 2u8 or ec == 2u8 {
+                    report.skipped_too_large += 1u32;
+                } else {
+                    report.skipped_multi_output += 1u32;
+                }
+                next_nodes.try_push(nid.raw_u32())!;
+                continue;
+            }
+
+            let trow = graph.region_row(then_rid).unwrap();
+            let erow = graph.region_row(else_rid).unwrap();
+            let then_val? = graph
+                .extra_word(trow.results.start_usize())
+                .and_then(|w: u32| FlowValId.new(w)) else {
+                report.skipped_multi_output += 1u32;
+                next_nodes.try_push(nid.raw_u32())!;
+                continue;
+            }
+            let else_val? = graph
+                .extra_word(erow.results.start_usize())
+                .and_then(|w: u32| FlowValId.new(w)) else {
+                report.skipped_multi_output += 1u32;
+                next_nodes.try_push(nid.raw_u32())!;
+                continue;
+            }
+
+            -- 1. 将两臂纯节点按原序迁移至父区域中 gamma_nid 之前
+            for ti in 0usize..then_nodes.len() {
+                let tn = then_nodes[ti].*;
+                var th = graph.hot_row(tn).unwrap();
+                th.region = rid;
+                graph.try_update_hot_row(tn, th)!;
+                next_nodes.try_push(tn.raw_u32())!;
+                report.nodes_speculated += 1u32;
+            }
+            for ei in 0usize..else_nodes.len() {
+                let en = else_nodes[ei].*;
+                var eh = graph.hot_row(en).unwrap();
+                eh.region = rid;
+                graph.try_update_hot_row(en, eh)!;
+                next_nodes.try_push(en.raw_u32())!;
+                report.nodes_speculated += 1u32;
+            }
+
+            -- 2. 清空已归并的分支子区域并解除 owner_node 关联
+            var cleared_t = trow;
+            cleared_t.nodes = ExtraSlice.EMPTY;
+            cleared_t.results = ExtraSlice.EMPTY;
+            cleared_t.owner_node = null;
+            graph.try_update_region_row(then_rid, cleared_t)!;
+
+            var cleared_e = erow;
+            cleared_e.nodes = ExtraSlice.EMPTY;
+            cleared_e.results = ExtraSlice.EMPTY;
+            cleared_e.owner_node = null;
+            graph.try_update_region_row(else_rid, cleared_e)!;
+
+            -- 3. 原地将 gamma_nid 改写为 3 输入 cmov_select (`int_binary`, `aux[0] = 25u32`)
+            let vin = [cond_v, then_val, else_val];
+            let vout = [hot.result_ty];
+            let aux = [CMOV_SELECT_SUBOP, OverflowMode.wrapping.code()];
+            let cmov_data =
+                graph
+                    .try_encode_packet(
+                        vin.as_slice(),
+                        Slice<StateChainId>.empty(),
+                        vout.as_slice(),
+                        Slice<StateChainId>.empty(),
+                        aux.as_slice(),
+                    )!;
+            var cmov_hot = hot;
+            cmov_hot.op = FlowOpKind.int_binary;
+            cmov_hot.flags = FlowNodeFlags.PURE_PACKET;
+            cmov_hot.data = cmov_data;
+            graph.try_update_hot_row(nid, cmov_hot)!;
+
+            next_nodes.try_push(nid.raw_u32())!;
+            report.gammas_converted += 1u32;
+            region_changed = true;
+        }
+
+        if region_changed {
+            var updated_r = graph.region_row(rid).unwrap();
+            updated_r.nodes = graph.try_push_extra_words(next_nodes.as_slice())!;
+            graph.try_update_region_row(rid, updated_r)!;
+        }
+    }
+
+    report
+}
+
+-- 在 Linear FlowTx 事务内执行纯 Gamma -> cmov_select 转换并校验图完整性
+pub fn try_if_convert_pure_gammas(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    .max_arm_nodes: u32 = DEFAULT_IF_CONVERT_MAX_ARM_NODES,
+) -> ![AllocErr, FlowErr] IfConvertReport
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.region_view(),
+                graph.extra_view(),
+                graph.state_view(),
+                graph.undo_view(),
+                graph.env_view(),
+                .heap,
+            )
+            and system(),
+{
+    let tx = graph.begin_tx();
+    let res = try_if_convert_body(graph, max_arm_nodes);
+    res match {
+        report! => {
+            let vres = verify_flow_graph(graph);
+            vres match {
+                _! => {
+                    tx.commit(graph);
+                    report
+                },
+                error e => {
+                    tx.rollback(graph);
+                    error e
+                },
+            }
+        },
+        error e => {
+            tx.rollback(graph);
+            error e
+        },
+    }
+}
+
+pub fn if_convert_pure_gammas(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    .max_arm_nodes: u32 = DEFAULT_IF_CONVERT_MAX_ARM_NODES,
+) -> !DecideAllocErr(alloc) !FlowErr IfConvertReport
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.region_view(),
+                graph.extra_view(),
+                graph.state_view(),
+                graph.undo_view(),
+                graph.env_view(),
+                .heap,
+            )
+            and system(),
+{
+    deliver_domain_alloc<alloc>(FlowErr, try_if_convert_pure_gammas(graph, .max_arm_nodes = max_arm_nodes))
+}

@@ -3,12 +3,14 @@
     对真实 `FlowGraph` 的事务安全原地回写桥接（unblocks `driver/native_pipeline.fl`）。
 
     核心契约与安全门禁（对齐 #163 & #166）：
-    1. 全仓统一 `FlowOpKind.int_binary` `aux[0]` 规范编码 `0..=25`：
+    1. 全仓统一 `FlowOpKind.int_binary` `aux[0]` 规范编码 `0..=26`：
        `0=add, 1=sub, 2=mul, 3=and, 4=or, 5=xor, 6=shl, 7=shr(u), 8=sar(s), 9=sdiv, 10=udiv,`
        `11=srem, 12=urem, 13=rol, 14=ror, 15=andn, 16=bextr, 17=blsr, 18=blsi, 19=popcnt,`
-       `20=tzcnt, 21=lzcnt, 22=pext, 23=simd_byte_lut, 24=simd_prefix_xor, 25=cmov_select`；
+       `20=tzcnt, 21=lzcnt, 22=pext, 23=simd_byte_lut, 24=simd_prefix_xor, 25=cmov_select, 26=pdep`；
     2. 严格陷阱守卫与 DR-0017：
-       - 仅摄入 `hot.flags.no_trap` 且非 `OverflowMode.checked_trap` 的纯 `int_binary`，绝不抹除溢出陷阱；
+       - 仅摄入 `hot.flags.no_trap` 且非 `OverflowMode.checked_trap` 的纯 `int_binary`，或已证右操作数为
+         非零常量的无符号 `int_udiv`/`int_urem`（永不除零且永不溢出），绝不抹除溢出或除零陷阱；
+       - 摄入祖先区域 `const_int` 种子与纯 `int_unary(not, aux[0] == 1)` 以支持跨循环常量传播与 BMI1 `andn`；
        - 透传 `active_features: IsaFeatureMask` 至 `AeGraph` 与 `egglog`，BMI1 发射受 `active_features.bmi1` 硬门禁；
     3. 全程包裹 `Linear FlowTx` 事务，提取后对区域内全部候选根执行 `verify_effectful_extraction`，
        提交前强制通过 `verify_flow_graph`；常量物化前先做只读可解析性预检，零孤儿节点。
@@ -70,7 +72,7 @@ impl FlowRewriteStats {
     }
 }
 
--- #166 全仓统一 FlowOpKind.int_binary aux[0] 规范表（0..=25）
+-- #166 / #212 全仓统一 FlowOpKind.int_binary aux[0] 规范表（0..=26）
 pub pure fn flow_subop_from_aux(code: u32) -> AeSubOp {
     code match {
         0u32 => .int_add,
@@ -99,6 +101,7 @@ pub pure fn flow_subop_from_aux(code: u32) -> AeSubOp {
         23u32 => .simd_byte_lut,
         24u32 => .simd_prefix_xor,
         25u32 => .cmov_select,
+        26u32 => .bit_pdep,
         _ => .none,
     }
 }
@@ -131,6 +134,7 @@ pub pure fn ae_subop_to_flow_aux(sub: AeSubOp) -> ?u32 {
         .simd_byte_lut => 23u32,
         .simd_prefix_xor => 24u32,
         .cmov_select => 25u32,
+        .bit_pdep => 26u32,
         _ => null,
     }
 }
@@ -156,6 +160,39 @@ where
         }
     }
     true
+}
+
+fn is_safe_to_ingest_binary(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    hot: FlowNodeHotRow,
+    pkt: FlowPacket,
+    sub: AeSubOp,
+    rhs_const: ?u64,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return true while is_non_trapping_binary(graph, hot, pkt);
+
+    -- 无符号 udiv / urem 当右操作数为已证非零常量时永不除零且永不溢出，可安全摄入改写
+    if sub.code() == AeSubOp.int_udiv.code() or sub.code() == AeSubOp.int_urem.code() {
+        if rhs_const is rv? do {
+            return rv != 0u64;
+        }
+    }
+    false
+}
+
+fn lookup_u64_pair(pairs: Slice<Tuple<u32, u64>>, key: u32) -> ?u64 {
+    var i = pairs.len();
+    while i > 0usize {
+        i -= 1usize;
+        let (k, v) = pairs[i].*;
+        return v while k == key;
+    }
+    null
 }
 
 fn lookup_u32_pair(pairs: Slice<Tuple<u32, u32>>, key: u32) -> ?u32 {
@@ -281,10 +318,26 @@ where
     words.set(4usize, new_lhs.raw_u32());
     words.set(5usize, new_rhs.raw_u32());
     words.set(aux_off, new_aux0);
+    let is_never_trapping_aux =
+        new_aux0 == 3u32
+            or new_aux0 == 4u32
+            or new_aux0 == 5u32
+            or new_aux0 == 6u32
+            or new_aux0 == 7u32
+            or new_aux0 == 8u32
+            or (new_aux0 >= 13u32 and new_aux0 <= 26u32);
+    if is_never_trapping_aux and aux_off + 1usize < words.len() {
+        if words.get(aux_off + 1usize).unwrap() == OverflowMode.checked_trap.code() {
+            words.set(aux_off + 1usize, OverflowMode.wrapping.code());
+        }
+    }
 
     let es = graph.try_push_extra_words(words.as_slice())!;
     var next_hot = hot;
     next_hot.data = pack_extra_u64(es.start, es.len);
+    if is_never_trapping_aux {
+        next_hot.flags.no_trap = true;
+    }
     graph.try_update_hot_row(nid, next_hot)! {
         AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
         AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
@@ -546,9 +599,33 @@ where
         ae.try_push_scope()!;
         var val_to_ae = Vec<Tuple<u32, AeNodeId>, .A = A, .allocator = alloc>.new();
         var ae_to_live_val = Vec<Tuple<u32, u32>, .A = A, .allocator = alloc>.new();
+        var val_to_const = Vec<Tuple<u32, u64>, .A = A, .allocator = alloc>.new();
         var cands = Vec<AeCandidate, .A = A, .allocator = alloc>.new();
 
-        -- 1. 区域内单遍前向摄入（const_int + 无陷阱纯 int_binary；checked_trap 严格跳过）
+        -- 0. 跨区域祖先 const_int 种子注入（使循环体/分支臂内可见外层已提升常量）
+        var anc = rrow.parent;
+        var anc_hops: usize = 0usize;
+        while anc is arid? do {
+            break while anc_hops >= graph.region_count();
+            anc_hops += 1usize;
+            let arow? = graph.region_row(arid) else { break; }
+            for ai in 0usize..arow.nodes.len_usize() {
+                let raw_anid? = graph.extra_word(arow.nodes.start_usize() + ai) else { continue; }
+                let anid? = FlowNodeId.new(raw_anid) else { continue; }
+                let ahot? = graph.hot_row(anid) else { continue; }
+                continue while ahot.flags.is_dead;
+                if ahot.op.code() == FlowOpKind.const_int.code() and not ahot.flags.is_packet {
+                    let aout = FlowValId.out_at(anid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+                    let ae_c = ae.try_add_const(ahot.result_ty, ahot.data)!;
+                    val_to_ae.try_push((aout.raw_u32(), ae_c))!;
+                    ae_to_live_val.try_push((ae_c.raw_u32(), aout.raw_u32()))!;
+                    val_to_const.try_push((aout.raw_u32(), ahot.data))!;
+                }
+            }
+            anc = arow.parent;
+        }
+
+        -- 1. 区域内单遍前向摄入（const_int + int_unary(not) + 无陷阱/非零常量除数 int_binary）
         let n_start = rrow.nodes.start_usize();
         let n_len = rrow.nodes.len_usize();
         for idx in 0usize..n_len {
@@ -562,7 +639,40 @@ where
                 let ae_c = ae.try_add_const(hot.result_ty, hot.data)!;
                 val_to_ae.try_push((out_val.raw_u32(), ae_c))!;
                 ae_to_live_val.try_push((ae_c.raw_u32(), out_val.raw_u32()))!;
+                val_to_const.try_push((out_val.raw_u32(), hot.data))!;
                 stats.nodes_ingested += 1u32;
+                continue;
+            }
+
+            -- 摄入纯按位取反 `int_unary(aux[0] == 1)` -> `AeSubOp.bit_not`，驱动 BMI1 `andn` 融合
+            if
+                hot.op.code() == FlowOpKind.int_unary.code()
+                    and hot.flags.is_packet
+                    and not hot.flags.has_state_edge
+            {
+                if graph.decode_packet(nid) is pkt? do {
+                    if pkt.val_in.len_usize() == 1usize and graph.packet_aux(pkt, 0usize) == 1u32 {
+                        let raw_s = graph.packet_val_in(pkt, 0usize).unwrap();
+                        let src_v =
+                            FlowValId
+                                .new(resolve_val_transitive(val_remap.as_slice(), raw_s.raw_u32()))
+                                .unwrap_or(raw_s);
+                        let src_ae = if lookup_ae_map(val_to_ae.as_slice(), src_v.raw_u32()) is hit? do {
+                            hit
+                        } else {
+                            let p = ae.try_add_param(hot.result_ty, src_v.raw_u32().as(u64))!;
+                            val_to_ae.try_push((src_v.raw_u32(), p))!;
+                            p
+                        }
+                        let not_ae = ae.try_add_unary(.int_unary, .bit_not, hot.result_ty, src_ae)!;
+                        val_to_ae.try_push((out_val.raw_u32(), not_ae))!;
+                        ae_to_live_val.try_push((not_ae.raw_u32(), out_val.raw_u32()))!;
+                        if ae.const_val_of(not_ae) is cv? do {
+                            val_to_const.try_push((out_val.raw_u32(), cv))!;
+                        }
+                        stats.nodes_ingested += 1u32;
+                    }
+                }
                 continue;
             }
 
@@ -572,7 +682,6 @@ where
                     and not hot.flags.has_state_edge
             {
                 let pkt? = graph.decode_packet(nid) else { continue; }
-                continue while not is_non_trapping_binary(graph, hot, pkt);
                 continue while pkt.val_in.len_usize() != 2usize or pkt.aux.len_usize() == 0usize;
                 let aux0 = graph.packet_aux(pkt, 0usize).unwrap();
                 let sub = flow_subop_from_aux(aux0);
@@ -588,6 +697,8 @@ where
                     FlowValId
                         .new(resolve_val_transitive(val_remap.as_slice(), raw_r.raw_u32()))
                         .unwrap_or(raw_r);
+                let rhs_const = lookup_u64_pair(val_to_const.as_slice(), rhs_v.raw_u32());
+                continue while not is_safe_to_ingest_binary(graph, hot, pkt, sub, rhs_const);
 
                 let lhs_ae = if lookup_ae_map(val_to_ae.as_slice(), lhs_v.raw_u32()) is hit? do {
                     hit
@@ -606,6 +717,9 @@ where
 
                 let res_ae = ae.try_add_binary(.int_binary, sub, hot.result_ty, lhs_ae, rhs_ae)!;
                 val_to_ae.try_push((out_val.raw_u32(), res_ae))!;
+                if ae.const_val_of(res_ae) is cv? do {
+                    val_to_const.try_push((out_val.raw_u32(), cv))!;
+                }
                 cands
                     .try_push(
                         AeCandidate {
@@ -988,9 +1102,33 @@ where
         var db = EgglogRelDb<.A = A, .allocator = alloc>.new();
         var val_to_app = Vec<Tuple<u32, AppliedId>, .A = A, .allocator = alloc>.new();
         var cls_to_live_val = Vec<Tuple<u32, u32>, .A = A, .allocator = alloc>.new();
+        var val_to_const = Vec<Tuple<u32, u64>, .A = A, .allocator = alloc>.new();
         var cands = Vec<SwCandidate, .A = A, .allocator = alloc>.new();
 
-        -- 1. 区域前向摄入 SlottedEGraph（仅无陷阱纯 int_binary）
+        -- 0. 跨区域祖先 const_int 种子注入（使循环体/分支臂内可见外层常量）
+        var anc = rrow.parent;
+        var anc_hops: usize = 0usize;
+        while anc is arid? do {
+            break while anc_hops >= graph.region_count();
+            anc_hops += 1usize;
+            let arow? = graph.region_row(arid) else { break; }
+            for ai in 0usize..arow.nodes.len_usize() {
+                let raw_anid? = graph.extra_word(arow.nodes.start_usize() + ai) else { continue; }
+                let anid? = FlowNodeId.new(raw_anid) else { continue; }
+                let ahot? = graph.hot_row(anid) else { continue; }
+                continue while ahot.flags.is_dead;
+                if ahot.op.code() == FlowOpKind.const_int.code() and not ahot.flags.is_packet {
+                    let aout = FlowValId.out_at(anid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+                    let app_c = eg.try_add_const(ahot.result_ty, ahot.data)!;
+                    val_to_app.try_push((aout.raw_u32(), app_c))!;
+                    cls_to_live_val.try_push((eg.find(app_c.class_id).raw_u32(), aout.raw_u32()))!;
+                    val_to_const.try_push((aout.raw_u32(), ahot.data))!;
+                }
+            }
+            anc = arow.parent;
+        }
+
+        -- 1. 区域前向摄入 SlottedEGraph（const_int + int_unary(not) + 无陷阱/非零常量除数 int_binary）
         let n_start = rrow.nodes.start_usize();
         let n_len = rrow.nodes.len_usize();
         for idx in 0usize..n_len {
@@ -1004,7 +1142,69 @@ where
                 let app_c = eg.try_add_const(hot.result_ty, hot.data)!;
                 val_to_app.try_push((out_val.raw_u32(), app_c))!;
                 cls_to_live_val.try_push((eg.find(app_c.class_id).raw_u32(), out_val.raw_u32()))!;
+                val_to_const.try_push((out_val.raw_u32(), hot.data))!;
                 stats.nodes_ingested += 1u32;
+                continue;
+            }
+
+            -- 摄入纯按位取反 `int_unary(aux[0] == 1)` -> `AeSubOp.bit_not`
+            if
+                hot.op.code() == FlowOpKind.int_unary.code()
+                    and hot.flags.is_packet
+                    and not hot.flags.has_state_edge
+            {
+                if graph.decode_packet(nid) is pkt? do {
+                    if pkt.val_in.len_usize() == 1usize and graph.packet_aux(pkt, 0usize) == 1u32 {
+                        let raw_s = graph.packet_val_in(pkt, 0usize).unwrap();
+                        let src_v =
+                            FlowValId
+                                .new(resolve_val_transitive(val_remap.as_slice(), raw_s.raw_u32()))
+                                .unwrap_or(raw_s);
+                        let src_app = if
+                            lookup_applied_map(val_to_app.as_slice(), src_v.raw_u32()) is hit? do
+                        {
+                            hit
+                        } else {
+                            let p =
+                                eg
+                                    .try_add_node(
+                                        .stack_slot,
+                                        .none,
+                                        hot.result_ty,
+                                        null,
+                                        null,
+                                        null,
+                                        src_v.raw_u32().as(u64),
+                                        0u32,
+                                        .p5,
+                                        false,
+                                        false,
+                                        Digest128.ZERO,
+                                    )!;
+                            val_to_app.try_push((src_v.raw_u32(), p))!;
+                            p
+                        }
+                        let not_app =
+                            eg
+                                .try_add_node(
+                                    .int_unary,
+                                    .bit_not,
+                                    hot.result_ty,
+                                    src_app,
+                                    null,
+                                    null,
+                                    0u64,
+                                    0u32,
+                                    .p5,
+                                    false,
+                                    false,
+                                    Digest128.ZERO,
+                                )!;
+                        val_to_app.try_push((out_val.raw_u32(), not_app))!;
+                        cls_to_live_val.try_push((eg.find(not_app.class_id).raw_u32(), out_val.raw_u32()))!;
+                        stats.nodes_ingested += 1u32;
+                    }
+                }
                 continue;
             }
 
@@ -1014,7 +1214,6 @@ where
                     and not hot.flags.has_state_edge
             {
                 let pkt? = graph.decode_packet(nid) else { continue; }
-                continue while not is_non_trapping_binary(graph, hot, pkt);
                 continue while pkt.val_in.len_usize() != 2usize or pkt.aux.len_usize() == 0usize;
                 let aux0 = graph.packet_aux(pkt, 0usize).unwrap();
                 let sub = flow_subop_from_aux(aux0);
@@ -1030,6 +1229,8 @@ where
                     FlowValId
                         .new(resolve_val_transitive(val_remap.as_slice(), raw_r.raw_u32()))
                         .unwrap_or(raw_r);
+                let rhs_const = lookup_u64_pair(val_to_const.as_slice(), rhs_v.raw_u32());
+                continue while not is_safe_to_ingest_binary(graph, hot, pkt, sub, rhs_const);
 
                 let lhs_app = if lookup_applied_map(val_to_app.as_slice(), lhs_v.raw_u32()) is hit? do {
                     hit

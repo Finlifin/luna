@@ -17,7 +17,16 @@ use luna_body_ir.RawOp;
 use luna_fcu.FnVerificationSummary;
 use luna_iir.{IirInstId, IirInstView, IirUnit, RawIirOp}
 use luna_pool.{RuntimeEnvId, TermId, TypeId}
-use ops.{EarlyExitKind, FlowNodeFlags, FlowOpKind, OverflowMode, RegionKind, StateChainKind}
+use ops.{
+    EarlyExitKind,
+    FlowNodeFlags,
+    FlowOpKind,
+    OverflowMode,
+    RegionKind,
+    SimdMemMode,
+    SimdSubOp,
+    StateChainKind,
+}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 
@@ -1443,13 +1452,21 @@ where
                 build_child_region_for_op(graph.ref, root_rid, next_node_id, child_kind, plan.fn_purity)!;
 
             -- 子区域 ID 放在 aux 头部供 FlowNodeView 与 Display 读取
-            var reordered =
-                Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(aux_words.len() + 1usize)!;
-            reordered.try_push(child_rid.raw_u32())!;
-            for k in 0usize..aux_words.len() {
-                reordered.try_push(aux_words[k].*)!;
+            -- `gamma_switch` 严格遵循 #212 §1 规范头: [num_cases, default_rid_or_0, tag_0, arm_rid_0, ...]
+            if flow_op.code() == FlowOpKind.gamma_switch.code() {
+                var sw_aux = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(2usize)!;
+                sw_aux.try_push(0u32)!;
+                sw_aux.try_push(child_rid.raw_u32())!;
+                aux_words = sw_aux;
+            } else {
+                var reordered =
+                    Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(aux_words.len() + 1usize)!;
+                reordered.try_push(child_rid.raw_u32())!;
+                for k in 0usize..aux_words.len() {
+                    reordered.try_push(aux_words[k].*)!;
+                }
+                aux_words = reordered;
             }
-            aux_words = reordered;
         }
 
         let maybe_chain = if op_needs_state(raw_op) {
@@ -1577,6 +1594,62 @@ where
             for j in 0usize..pkt.state_out.len_usize() {
                 let _s? = graph.packet_state_out(pkt, j) else { return error FlowErr.InvalidStateChain; }
             }
+
+            -- 3. #212 §1 规范 `gamma_switch` 头校验：[num_cases, default_rid_or_0, tag_0, arm_rid_0, ...]
+            if hot.op.code() == FlowOpKind.gamma_switch.code() {
+                return error FlowErr.MalformedPacket while pkt.val_in.len_usize() < 1usize;
+                return error FlowErr.MalformedPacket while pkt.aux.len_usize() < 2usize;
+                let num_cases = graph.packet_aux(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
+                let default_raw = graph.packet_aux(pkt, 1usize).ok_or(FlowErr.MalformedPacket)!;
+                let expected_len = 2usize + 2usize * num_cases.as(usize);
+                return error FlowErr.MalformedPacket while pkt.aux.len_usize() != expected_len;
+                if default_raw != 0u32 {
+                    let drid? = FlowRegionId.new(default_raw) else { return error FlowErr.InvalidRegionId; }
+                    let drow? = graph.region_row(drid) else { return error FlowErr.InvalidRegionId; }
+                    return error FlowErr.MalformedPacket while not (drow.kind matches .gamma);
+                    if drow.owner_node is own? do {
+                        return error FlowErr.MalformedPacket while own.raw_u32() != nid.raw_u32();
+                    }
+                }
+                for ci in 0usize..num_cases.as(usize) {
+                    let tag_i = graph.packet_aux(pkt, 2usize + 2usize * ci).ok_or(FlowErr.MalformedPacket)!;
+                    let arm_raw =
+                        graph.packet_aux(pkt, 3usize + 2usize * ci).ok_or(FlowErr.MalformedPacket)!;
+                    for cj in 0usize..ci {
+                        let tag_j =
+                            graph.packet_aux(pkt, 2usize + 2usize * cj).ok_or(FlowErr.MalformedPacket)!;
+                        return error FlowErr.MalformedPacket while tag_i == tag_j;
+                    }
+                    return error FlowErr.InvalidRegionId while arm_raw == 0u32;
+                    let arid? = FlowRegionId.new(arm_raw) else { return error FlowErr.InvalidRegionId; }
+                    let arow? = graph.region_row(arid) else { return error FlowErr.InvalidRegionId; }
+                    return error FlowErr.MalformedPacket while not (arow.kind matches .gamma);
+                    if arow.owner_node is own? do {
+                        return error FlowErr.MalformedPacket while own.raw_u32() != nid.raw_u32();
+                    }
+                }
+            }
+
+            -- 4. #212 §2 规范 `simd_op`（纯节点）与 `simd_mem`（有状态节点）契约校验
+            if hot.op.code() == FlowOpKind.simd_op.code() {
+                return error FlowErr.MalformedPacket while hot.flags.has_state_edge;
+                return error FlowErr.MalformedPacket while pkt.state_in.len_usize() != 0usize;
+                return error FlowErr.MalformedPacket while pkt.state_out.len_usize() != 0usize;
+                return error FlowErr.MalformedPacket while pkt.aux.len_usize() < 4usize;
+                let sub_raw = graph.packet_aux(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
+                let _sub? = SimdSubOp.decode(sub_raw) else { return error FlowErr.MalformedPacket; }
+            }
+            if hot.op.code() == FlowOpKind.simd_mem.code() {
+                return error FlowErr.MalformedPacket while pkt.aux.len_usize() < 3usize;
+                let mode_raw = graph.packet_aux(pkt, 0usize).ok_or(FlowErr.MalformedPacket)!;
+                let _mode? = SimdMemMode.decode(mode_raw) else { return error FlowErr.MalformedPacket; }
+                let width_bytes = graph.packet_aux(pkt, 1usize).ok_or(FlowErr.MalformedPacket)!;
+                return error FlowErr.MalformedPacket while width_bytes != 16u32 and width_bytes != 32u32;
+            }
+        } else {
+            return error FlowErr.MalformedPacket while hot.op.code() == FlowOpKind.gamma_switch.code()
+                or hot.op.code() == FlowOpKind.simd_op.code()
+                or hot.op.code() == FlowOpKind.simd_mem.code();
         }
     }
 }

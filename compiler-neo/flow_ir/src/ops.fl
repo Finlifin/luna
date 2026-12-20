@@ -136,7 +136,7 @@ pub enum FlowOpKind {
     const_addr = 24,
     stack_slot = 25,
 
-    -- 算术、比较与零 poison 位向量 (28..40)
+    -- 算术、比较、零 poison 位向量与可移植 SIMD (28..42)
     int_unary = 28,
     int_binary = 29,
     float_unary = 30,
@@ -150,6 +150,8 @@ pub enum FlowOpKind {
     bit_slice = 38,
     bit_window = 39,
     bit_update = 40,
+    simd_op = 41,
+    simd_mem = 42,
 
     -- 聚合与内存 (46..58)
     tuple_make = 46,
@@ -258,6 +260,8 @@ impl FlowOpKind {
             .bit_slice => "bit_slice",
             .bit_window => "bit_window",
             .bit_update => "bit_update",
+            .simd_op => "simd_op",
+            .simd_mem => "simd_mem",
             .tuple_make => "tuple_make",
             .array_make => "array_make",
             .record_make => "record_make",
@@ -466,6 +470,127 @@ impl FlowNodeFlags {
     }
 
     pub pure fn to_u16(self) -> u16 = self'bitvec.as(u16);
+}
+
+pub enum SimdSubOp {
+    splat,
+    cmpeq,
+    cmpgt_s,
+    cmplt_u,
+    bit_and,
+    bit_or,
+    bit_xor,
+    bit_andnot,
+    add,
+    sub,
+    min_u,
+    max_u,
+    shuf_lut,
+    msb_mask,
+    srl_nibble,
+    select,
+    extract_lane,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for SimdSubOp;
+
+unsafe impl Send for SimdSubOp {}
+
+unsafe impl Sync for SimdSubOp {}
+
+impl SimdSubOp {
+    pub pure fn code(self) -> u32 {
+        self match {
+            .splat => 0u32,
+            .cmpeq => 1u32,
+            .cmpgt_s => 2u32,
+            .cmplt_u => 3u32,
+            .bit_and => 4u32,
+            .bit_or => 5u32,
+            .bit_xor => 6u32,
+            .bit_andnot => 7u32,
+            .add => 8u32,
+            .sub => 9u32,
+            .min_u => 10u32,
+            .max_u => 11u32,
+            .shuf_lut => 12u32,
+            .msb_mask => 13u32,
+            .srl_nibble => 14u32,
+            .select => 15u32,
+            .extract_lane => 16u32,
+        }
+    }
+
+    pub pure fn decode(raw: u32) -> ?Self {
+        raw match {
+            0u32 => .splat,
+            1u32 => .cmpeq,
+            2u32 => .cmpgt_s,
+            3u32 => .cmplt_u,
+            4u32 => .bit_and,
+            5u32 => .bit_or,
+            6u32 => .bit_xor,
+            7u32 => .bit_andnot,
+            8u32 => .add,
+            9u32 => .sub,
+            10u32 => .min_u,
+            11u32 => .max_u,
+            12u32 => .shuf_lut,
+            13u32 => .msb_mask,
+            14u32 => .srl_nibble,
+            15u32 => .select,
+            16u32 => .extract_lane,
+            _ => null,
+        }
+    }
+
+    pub pure fn result_is_gpr(self) -> bool {
+        self match {
+            .msb_mask or .extract_lane => true,
+            _ => false,
+        }
+    }
+}
+
+pub enum SimdMemMode {
+    loadu,
+    loada,
+    storeu,
+    storea,
+}
+
+derive Clone, Copy, Eq, Ord, Hash, Debug for SimdMemMode;
+
+unsafe impl Send for SimdMemMode {}
+
+unsafe impl Sync for SimdMemMode {}
+
+impl SimdMemMode {
+    pub pure fn code(self) -> u32 {
+        self match {
+            .loadu => 0u32,
+            .loada => 1u32,
+            .storeu => 2u32,
+            .storea => 3u32,
+        }
+    }
+
+    pub pure fn decode(raw: u32) -> ?Self {
+        raw match {
+            0u32 => .loadu,
+            1u32 => .loada,
+            2u32 => .storeu,
+            3u32 => .storea,
+            _ => null,
+        }
+    }
+
+    pub pure fn is_store(self) -> bool {
+        self match {
+            .storeu or .storea => true,
+            _ => false,
+        }
+    }
 }
 
 pub enum StateChainKind {

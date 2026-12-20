@@ -92,6 +92,15 @@ where
 
 -- 默认 x86-64 微架构代价模型（区分算术、乘除、移位、SIMD、内存与展开屏障）
 pub pure fn default_microarch_cost(row: ENodeRow) -> MicroArchCost {
+    if row.op.code() == FlowOpKind.stack_slot.code() {
+        return MicroArchCost {
+            latency_x10: 0u32,
+            uops_x10: 0u32,
+            reg_pressure_delta: 0i16,
+            code_bytes: 0u16,
+            frame_delta_bytes: 0u16,
+        }
+    }
     if row.op.code() == FlowOpKind.const_int.code() {
         return MicroArchCost {
             latency_x10: 5u32,
@@ -131,7 +140,8 @@ pub pure fn default_microarch_cost(row: ENodeRow) -> MicroArchCost {
                 code_bytes: 5u16,
                 frame_delta_bytes: 0u16,
             },
-        .int_mul =>
+        .int_mul
+        or .int_mulhi_u =>
             MicroArchCost {
                 latency_x10: 30u32,
                 uops_x10: 10u32,
@@ -156,7 +166,8 @@ pub pure fn default_microarch_cost(row: ENodeRow) -> MicroArchCost {
         or .bit_popcnt
         or .bit_tzcnt
         or .bit_lzcnt
-        or .bit_pext =>
+        or .bit_pext
+        or .bit_pdep =>
             MicroArchCost {
                 latency_x10: 20u32,
                 uops_x10: 10u32,
@@ -180,7 +191,8 @@ pub pure fn default_microarch_cost(row: ENodeRow) -> MicroArchCost {
         or .int_sub
         or .bit_and
         or .bit_or
-        or .bit_xor =>
+        or .bit_xor
+        or .bit_not =>
             MicroArchCost {
                 latency_x10: 10u32,
                 uops_x10: 10u32,

@@ -16,6 +16,7 @@ pub use aegraph.{
     bit_width_of_ty,
     cont_low_mask_len,
     pow2_shift_u64,
+    small_const_mul_decomp,
     type_all_ones_mask,
 }
 pub use display.{
@@ -48,6 +49,18 @@ pub use flow_bridge.{
     try_apply_statewalk_extraction_to_flow,
 }
 pub use ids.{AeNodeId, EClassId, ENodeId, SlotId}
+pub use magic_div.{
+    MagicU32,
+    MagicU64,
+    compute_magic_u32,
+    compute_magic_u64,
+    eval_magic_u32,
+    eval_magic_u64,
+    mulhi_u32,
+    mulhi_u64,
+    verify_magic_u32_edges,
+    verify_magic_u64_edges,
+}
 pub use proof_cert.{ProofCert, SmtSolverKind, export_rule_smtlib2, verify_bv8_predicate_rule}
 pub use rule_loader.{
     DeclarativeRule,

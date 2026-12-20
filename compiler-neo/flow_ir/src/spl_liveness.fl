@@ -13,9 +13,9 @@ use builtin.fmt.{ByteWriter, Display}
 use builtin.math.{bit_and, bit_or, bit_xor}
 use errors.SplErr;
 use graph.FlowGraph;
-use ids.{FlowNodeId, FlowRegionId, SplNodeId}
+use ids.{FlowNodeId, FlowRegionId, FlowValId, SplNodeId}
 use luna_base.deliver_domain_alloc;
-use ops.{EarlyExitKind, FlowOpKind, RegionKind}
+use ops.{EarlyExitKind, FlowOpKind, RegionKind, SimdMemMode, SimdSubOp}
 use soa_kit.{SoaRecord, SoaVec}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
@@ -479,20 +479,281 @@ where
     }
 }
 
--- 从 FlowGraph 直接零图分解税投影出后序 SplSkeleton
-pub fn try_project_flow_to_spl(
-    graph: *FlowGraph<.A = A, .allocator = alloc>,
-) -> ![AllocErr, SplErr] SplSkeleton<.A = A, .allocator = alloc>
+pub struct SplFlowProjection
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub skel: SplSkeleton<.A = A, .allocator = allocator>,
+    pub gen_def: Vec<AtomGenDef, .A = A, .allocator = allocator>,
+    pub var_classes: Vec<RegClass, .A = A, .allocator = allocator>,
+    pub total_ssa_values: u32,
+}
+
+struct SplProjectCtx
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    skel: SplSkeleton<.A = A, .allocator = allocator>,
+    gen_def: Vec<AtomGenDef, .A = A, .allocator = allocator>,
+    var_classes: Vec<RegClass, .A = A, .allocator = allocator>,
+    val_keys: Vec<u32, .A = A, .allocator = allocator>,
+    total_ssa_values: u32,
+}
+
+fn classify_flow_val_reg_class(graph: *FlowGraph<.A = A, .allocator = alloc>, fv: FlowValId) -> RegClass
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    var skel = SplSkeleton<.A = A, .allocator = alloc>.new();
-    let root_r? = graph.root_region.* else { return skel; }
-    let rrow? = graph.region_row(root_r) else { return skel; }
+    return RegClass.gpr while fv.is_region_arg();
+    let nid? = FlowNodeId.from_index(fv.slot_index()) else { return RegClass.gpr; }
+    let hot? = graph.hot_row(nid) else { return RegClass.gpr; }
+    hot.op match {
+        .const_unit
+        or .mem_store
+        or .bit_mem_write
+        or .runtime_trap
+        or .early_exit
+        or .osdc_drop_node
+        or .osdc_drop_call => RegClass.ignored_zst_or_state,
+        .simd_op => {
+            if graph.decode_packet(nid) is pkt? do {
+                if graph.packet_aux(pkt, 0usize).and_then(|r: u32| SimdSubOp.decode(r)) is sub? do {
+                    return if sub.result_is_gpr() { RegClass.gpr } else { RegClass.vec }
+                }
+            }
+            RegClass.vec
+        },
+        .simd_mem => {
+            if graph.decode_packet(nid) is pkt? do {
+                if graph.packet_aux(pkt, 0usize).and_then(|r: u32| SimdMemMode.decode(r)) is mode? do {
+                    return if mode.is_store() { RegClass.ignored_zst_or_state } else { RegClass.vec }
+                }
+            }
+            RegClass.vec
+        },
+        .gamma_branch or .gamma_switch or .theta_loop or .seq_node or .handle_scope => {
+            if graph.decode_packet(nid) is pkt? do {
+                if pkt.val_out_tys.len_usize() == 0usize {
+                    return RegClass.ignored_zst_or_state;
+                }
+            }
+            RegClass.gpr
+        },
+        _ => RegClass.gpr,
+    }
+}
+
+fn intern_val_bit(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    ctx: *SplProjectCtx<.A = A, .allocator = alloc>,
+    fv: FlowValId,
+) -> !AllocErr u64
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let raw = fv.raw_u32();
+    for i in 0usize..ctx.val_keys.len() {
+        if ctx.val_keys[i].* == raw {
+            return if i < 64usize { 1u64.wrapping_shl(i.as(u32)) } else { 0u64 }
+        }
+    }
+    let cls = classify_flow_val_reg_class(graph, fv);
+    return 0u64 while cls matches .ignored_zst_or_state;
+    ctx.total_ssa_values.* += 1u32;
+    let idx = ctx.val_keys.len();
+    return 0u64 while idx >= 64usize;
+    ctx.val_keys.try_push(raw)!;
+    ctx.var_classes.try_push(cls)!;
+    1u64.wrapping_shl(idx.as(u32))
+}
+
+fn push_atom_with_gd(
+    ctx: *SplProjectCtx<.A = A, .allocator = alloc>,
+    kind: SplNodeKind,
+    loop_depth: u16,
+    is_cold: bool,
+    anchor: ?FlowNodeId,
+    gd: AtomGenDef,
+) -> !AllocErr SplNodeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let id = ctx.skel.try_push_atom(kind, loop_depth, is_cold, anchor)!;
+    ctx.gen_def.try_push(gd)!;
+    id
+}
+
+fn push_series_with_gd(
+    ctx: *SplProjectCtx<.A = A, .allocator = alloc>,
+    lhs: SplNodeId,
+    rhs: SplNodeId,
+    loop_depth: u16,
+) -> ![AllocErr, SplErr] SplNodeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let id = ctx.skel.try_push_series(lhs, rhs, loop_depth)!;
+    ctx.gen_def.try_push(AtomGenDef.EMPTY)!;
+    id
+}
+
+fn push_parallel_with_gd(
+    ctx: *SplProjectCtx<.A = A, .allocator = alloc>,
+    lhs: SplNodeId,
+    rhs: SplNodeId,
+    loop_depth: u16,
+    anchor: ?FlowNodeId,
+    cond_mask: u64,
+) -> ![AllocErr, SplErr] SplNodeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let id = ctx.skel.try_push_parallel(lhs, rhs, loop_depth, anchor)!;
+    ctx
+        .gen_def
+        .try_push(
+            AtomGenDef { gen_mask: 0u64, def_mask: 0u64, cond_use_mask: cond_mask, ret_use_mask: 0u64 },
+        )!;
+    id
+}
+
+fn push_loop_with_gd(
+    ctx: *SplProjectCtx<.A = A, .allocator = alloc>,
+    body: SplNodeId,
+    is_theta: bool,
+    outer_depth: u16,
+    anchor: ?FlowNodeId,
+    cond_mask: u64,
+) -> ![AllocErr, SplErr] SplNodeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let id = ctx.skel.try_push_loop(body, is_theta, outer_depth, anchor)!;
+    ctx
+        .gen_def
+        .try_push(
+            AtomGenDef { gen_mask: 0u64, def_mask: 0u64, cond_use_mask: cond_mask, ret_use_mask: 0u64 },
+        )!;
+    id
+}
+
+fn append_to_seq(
+    ctx: *SplProjectCtx<.A = A, .allocator = alloc>,
+    acc: ?SplNodeId,
+    item: SplNodeId,
+    loop_depth: u16,
+) -> ![AllocErr, SplErr] SplNodeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if acc is prev? do { push_series_with_gd(ctx, prev, item, loop_depth) } else { item }
+}
+
+fn packet_val_in_mask(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    ctx: *SplProjectCtx<.A = A, .allocator = alloc>,
+    nid: FlowNodeId,
+) -> !AllocErr u64
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let pkt? = graph.decode_packet(nid) else { return 0u64; }
+    var mask: u64 = 0u64;
+    for i in 0usize..pkt.val_in.len_usize() {
+        if graph.packet_val_in(pkt, i) is fv? do {
+            mask = bit_or(mask, intern_val_bit(graph, ctx, fv)!);
+        }
+    }
+    mask
+}
+
+fn region_words_mask(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    ctx: *SplProjectCtx<.A = A, .allocator = alloc>,
+    start: usize,
+    len: usize,
+) -> !AllocErr u64
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var mask: u64 = 0u64;
+    for i in 0usize..len {
+        if graph.extra_word(start + i) is rw? do {
+            if FlowValId.new(rw) is fv? do {
+                mask = bit_or(mask, intern_val_bit(graph, ctx, fv)!);
+            }
+        }
+    }
+    mask
+}
+
+fn project_region_to_spl(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    ctx: *SplProjectCtx<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    loop_depth: u16,
+    is_root: bool,
+    depth: usize,
+) -> ![AllocErr, SplErr] SplNodeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if depth > graph.region_count() {
+        return push_atom_with_gd(ctx, .atom_eps, loop_depth, false, null, AtomGenDef.EMPTY)!;
+    }
+    let rrow? = graph.region_row(rid) else {
+        return push_atom_with_gd(ctx, .atom_eps, loop_depth, false, null, AtomGenDef.EMPTY)!;
+    }
 
     var acc: ?SplNodeId = null;
+
+    -- 1. 区域入口形参定义（根函数形参与 Theta 循环携带形参）
+    if rrow.args.len_usize() > 0usize {
+        let arg_def_mask = region_words_mask(graph, ctx, rrow.args.start_usize(), rrow.args.len_usize())!;
+        if arg_def_mask != 0u64 {
+            let entry_atom =
+                push_atom_with_gd(
+                    ctx,
+                    .atom_eps,
+                    loop_depth,
+                    false,
+                    null,
+                    AtomGenDef {
+                        gen_mask: 0u64,
+                        def_mask: arg_def_mask,
+                        cond_use_mask: 0u64,
+                        ret_use_mask: 0u64,
+                    },
+                )!;
+            acc = append_to_seq(ctx, acc, entry_atom, loop_depth)!;
+        }
+    }
+
+    -- 2. 按顺序投影区域内全部存活节点（递归展开嵌套 Gamma / Theta / Seq / Handle）
     for i in 0usize..rrow.nodes.len_usize() {
         let nw? = graph.extra_word(rrow.nodes.start_usize() + i) else { continue; }
         let nid? = FlowNodeId.new(nw) else { continue; }
@@ -501,14 +762,259 @@ where
 
         let item_id = hot.op match {
             .theta_loop => {
-                let body = skel.try_push_atom(.atom_eps, 1u16, hot.flags.is_cold, nid)!;
-                skel.try_push_loop(body, true, 0u16, nid)!
+                let in_mask = packet_val_in_mask(graph, ctx, nid)!;
+                if in_mask != 0u64 {
+                    let pre =
+                        push_atom_with_gd(
+                            ctx,
+                            .atom_eps,
+                            loop_depth,
+                            hot.flags.is_cold,
+                            nid,
+                            AtomGenDef {
+                                gen_mask: in_mask,
+                                def_mask: 0u64,
+                                cond_use_mask: 0u64,
+                                ret_use_mask: 0u64,
+                            },
+                        )!;
+                    acc = append_to_seq(ctx, acc, pre, loop_depth)!;
+                }
+                var cond_mask: u64 = 0u64;
+                let body_spl = if graph.decode_packet(nid) is pkt? do {
+                    if graph.packet_aux(pkt, 0usize).and_then(|r: u32| FlowRegionId.new(r)) is br? do {
+                        if graph.region_row(br) is brow? do {
+                            cond_mask =
+                                region_words_mask(
+                                    graph,
+                                    ctx,
+                                    brow.results.start_usize(),
+                                    brow.results.len_usize(),
+                                )!;
+                        }
+                        project_region_to_spl(graph, ctx, br, loop_depth + 1u16, false, depth + 1usize)!
+                    } else {
+                        push_atom_with_gd(
+                            ctx,
+                            .atom_eps,
+                            loop_depth + 1u16,
+                            hot.flags.is_cold,
+                            nid,
+                            AtomGenDef.EMPTY,
+                        )!
+                    }
+                } else {
+                    push_atom_with_gd(
+                        ctx,
+                        .atom_eps,
+                        loop_depth + 1u16,
+                        hot.flags.is_cold,
+                        nid,
+                        AtomGenDef.EMPTY,
+                    )!
+                }
+                let loop_id = push_loop_with_gd(ctx, body_spl, true, loop_depth, nid, cond_mask)!;
+                let out_fv = FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+                let def_mask = intern_val_bit(graph, ctx, out_fv)!;
+                if def_mask != 0u64 {
+                    let post =
+                        push_atom_with_gd(
+                            ctx,
+                            .atom_eps,
+                            loop_depth,
+                            hot.flags.is_cold,
+                            nid,
+                            AtomGenDef {
+                                gen_mask: 0u64,
+                                def_mask: def_mask,
+                                cond_use_mask: 0u64,
+                                ret_use_mask: 0u64,
+                            },
+                        )!;
+                    push_series_with_gd(ctx, loop_id, post, loop_depth)!
+                } else {
+                    loop_id
+                }
             },
-            .gamma_branch or .gamma_switch => {
-                let left = skel.try_push_atom(.atom_eps, 0u16, false, nid)!;
-                let right = skel.try_push_atom(.atom_eps, 0u16, hot.flags.is_cold, nid)!;
-                skel.try_push_parallel(left, right, 0u16, nid)!
+
+            .gamma_branch => {
+                let cond_mask = packet_val_in_mask(graph, ctx, nid)!;
+                var then_spl: ?SplNodeId = null;
+                var else_spl: ?SplNodeId = null;
+                if graph.decode_packet(nid) is pkt? do {
+                    if graph.packet_aux(pkt, 0usize).and_then(|r: u32| FlowRegionId.new(r)) is tr? do {
+                        then_spl =
+                            project_region_to_spl(graph, ctx, tr, loop_depth, false, depth + 1usize)!;
+                    }
+                    if graph.packet_aux(pkt, 1usize).and_then(|r: u32| FlowRegionId.new(r)) is er? do {
+                        else_spl =
+                            project_region_to_spl(graph, ctx, er, loop_depth, false, depth + 1usize)!;
+                    }
+                }
+                let lhs = if then_spl is ts? do {
+                    ts
+                } else {
+                    push_atom_with_gd(ctx, .atom_eps, loop_depth, false, nid, AtomGenDef.EMPTY)!
+                }
+                let rhs = if else_spl is es? do {
+                    es
+                } else {
+                    push_atom_with_gd(ctx, .atom_eps, loop_depth, hot.flags.is_cold, nid, AtomGenDef.EMPTY)!
+                }
+                let par_id = push_parallel_with_gd(ctx, lhs, rhs, loop_depth, nid, cond_mask)!;
+                let out_fv = FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+                let def_mask = intern_val_bit(graph, ctx, out_fv)!;
+                if def_mask != 0u64 {
+                    let post =
+                        push_atom_with_gd(
+                            ctx,
+                            .atom_eps,
+                            loop_depth,
+                            hot.flags.is_cold,
+                            nid,
+                            AtomGenDef {
+                                gen_mask: 0u64,
+                                def_mask: def_mask,
+                                cond_use_mask: 0u64,
+                                ret_use_mask: 0u64,
+                            },
+                        )!;
+                    push_series_with_gd(ctx, par_id, post, loop_depth)!
+                } else {
+                    par_id
+                }
             },
+
+            .gamma_switch => {
+                -- 按 #212 §1 规范头 [num_cases, default_rid_or_0, tag_0, arm_rid_0, ...] 折叠为 Parallel 树
+                let cond_mask = packet_val_in_mask(graph, ctx, nid)!;
+                var arm_spls = Vec<SplNodeId, .A = A, .allocator = alloc>.new();
+                if graph.decode_packet(nid) is pkt? do {
+                    if pkt.aux.len_usize() >= 2usize {
+                        let num_cases = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                        let default_raw = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                        if pkt.aux.len_usize() == 2usize + 2usize * num_cases.as(usize) {
+                            for ci in 0usize..num_cases.as(usize) {
+                                let arm_raw = graph.packet_aux(pkt, 3usize + 2usize * ci).unwrap_or(0u32);
+                                if FlowRegionId.new(arm_raw) is arid? do {
+                                    let aspl =
+                                        project_region_to_spl(
+                                            graph,
+                                            ctx,
+                                            arid,
+                                            loop_depth,
+                                            false,
+                                            depth + 1usize,
+                                        )!;
+                                    arm_spls.try_push(aspl)!;
+                                }
+                            }
+                            if default_raw != 0u32 {
+                                if FlowRegionId.new(default_raw) is drid? do {
+                                    let dspl =
+                                        project_region_to_spl(
+                                            graph,
+                                            ctx,
+                                            drid,
+                                            loop_depth,
+                                            false,
+                                            depth + 1usize,
+                                        )!;
+                                    arm_spls.try_push(dspl)!;
+                                }
+                            }
+                        }
+                    }
+                }
+                let sw_id = if arm_spls.len() == 0usize {
+                    let l = push_atom_with_gd(ctx, .atom_eps, loop_depth, false, nid, AtomGenDef.EMPTY)!;
+                    let r =
+                        push_atom_with_gd(
+                            ctx,
+                            .atom_eps,
+                            loop_depth,
+                            hot.flags.is_cold,
+                            nid,
+                            AtomGenDef.EMPTY,
+                        )!;
+                    push_parallel_with_gd(ctx, l, r, loop_depth, nid, cond_mask)!
+                } else if arm_spls.len() == 1usize {
+                    let r =
+                        push_atom_with_gd(
+                            ctx,
+                            .atom_eps,
+                            loop_depth,
+                            hot.flags.is_cold,
+                            nid,
+                            AtomGenDef.EMPTY,
+                        )!;
+                    push_parallel_with_gd(ctx, arm_spls[0usize].*, r, loop_depth, nid, cond_mask)!
+                } else {
+                    var folded = arm_spls[0usize].*;
+                    for ai in 1usize..arm_spls.len() {
+                        let cm = if ai + 1usize == arm_spls.len() { cond_mask } else { 0u64 }
+                        folded = push_parallel_with_gd(ctx, folded, arm_spls[ai].*, loop_depth, nid, cm)!;
+                    }
+                    folded
+                }
+                let out_fv = FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+                let def_mask = intern_val_bit(graph, ctx, out_fv)!;
+                if def_mask != 0u64 {
+                    let post =
+                        push_atom_with_gd(
+                            ctx,
+                            .atom_eps,
+                            loop_depth,
+                            hot.flags.is_cold,
+                            nid,
+                            AtomGenDef {
+                                gen_mask: 0u64,
+                                def_mask: def_mask,
+                                cond_use_mask: 0u64,
+                                ret_use_mask: 0u64,
+                            },
+                        )!;
+                    push_series_with_gd(ctx, sw_id, post, loop_depth)!
+                } else {
+                    sw_id
+                }
+            },
+
+            .seq_node or .handle_scope => {
+                var child_opt: ?FlowRegionId = null;
+                if graph.decode_packet(nid) is pkt? do {
+                    if graph.packet_aux(pkt, 0usize).and_then(|r: u32| FlowRegionId.new(r)) is cr? do {
+                        if graph.region_row(cr) is crow? do {
+                            if crow.owner_node is own? do {
+                                if own.raw_u32() == nid.raw_u32() {
+                                    child_opt = cr;
+                                }
+                            }
+                        }
+                    }
+                }
+                if child_opt is cr? do {
+                    project_region_to_spl(graph, ctx, cr, loop_depth, false, depth + 1usize)!
+                } else {
+                    let gen_mask = packet_val_in_mask(graph, ctx, nid)!;
+                    let out_fv = FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+                    let def_mask = intern_val_bit(graph, ctx, out_fv)!;
+                    push_atom_with_gd(
+                        ctx,
+                        .atom_eps,
+                        loop_depth,
+                        hot.flags.is_cold,
+                        nid,
+                        AtomGenDef {
+                            gen_mask: gen_mask,
+                            def_mask: def_mask,
+                            cond_use_mask: 0u64,
+                            ret_use_mask: 0u64,
+                        },
+                    )!
+                }
+            },
+
             .early_exit => {
                 let exit_kind = if graph.decode_packet(nid) is pkt? do {
                     if graph.packet_aux(pkt, 0usize) is raw? do {
@@ -519,23 +1025,138 @@ where
                 } else {
                     EarlyExitKind.ret_val
                 }
+                let use_mask = packet_val_in_mask(graph, ctx, nid)!;
                 let akind = exit_kind match {
                     .break_loop => SplNodeKind.atom_break,
                     .continue_loop => SplNodeKind.atom_continue,
                     _ => SplNodeKind.atom_return,
                 }
-                skel.try_push_atom(akind, 0u16, hot.flags.is_cold, nid)!
+                let gd = akind match {
+                    .atom_return => {
+                        AtomGenDef {
+                            gen_mask: 0u64,
+                            def_mask: 0u64,
+                            cond_use_mask: 0u64,
+                            ret_use_mask: use_mask,
+                        }
+                    },
+                    _ => {
+                        AtomGenDef {
+                            gen_mask: use_mask,
+                            def_mask: 0u64,
+                            cond_use_mask: 0u64,
+                            ret_use_mask: 0u64,
+                        }
+                    },
+                }
+                push_atom_with_gd(ctx, akind, loop_depth, hot.flags.is_cold, nid, gd)!
             },
-            _ => skel.try_push_atom(.atom_eps, 0u16, hot.flags.is_cold, nid)!,
+
+            _ => {
+                let gen_mask = packet_val_in_mask(graph, ctx, nid)!;
+                let out_fv = FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+                let def_mask = intern_val_bit(graph, ctx, out_fv)!;
+                push_atom_with_gd(
+                    ctx,
+                    .atom_eps,
+                    loop_depth,
+                    hot.flags.is_cold,
+                    nid,
+                    AtomGenDef {
+                        gen_mask: gen_mask,
+                        def_mask: def_mask,
+                        cond_use_mask: 0u64,
+                        ret_use_mask: 0u64,
+                    },
+                )!
+            },
         }
 
-        if acc is prev? do {
-            acc = skel.try_push_series(prev, item_id, 0u16)!;
-        } else {
-            acc = item_id;
+        acc = append_to_seq(ctx, acc, item_id, loop_depth)!;
+    }
+
+    -- 3. 区域出口 results 使用汇总（根区域发射 atom_return，子区域发射尾部使用 atom_eps）
+    if rrow.results.len_usize() > 0usize {
+        let res_mask = region_words_mask(graph, ctx, rrow.results.start_usize(), rrow.results.len_usize())!;
+        if res_mask != 0u64 {
+            let tail_atom = if is_root {
+                push_atom_with_gd(
+                    ctx,
+                    .atom_return,
+                    loop_depth,
+                    false,
+                    null,
+                    AtomGenDef {
+                        gen_mask: 0u64,
+                        def_mask: 0u64,
+                        cond_use_mask: 0u64,
+                        ret_use_mask: res_mask,
+                    },
+                )!
+            } else {
+                push_atom_with_gd(
+                    ctx,
+                    .atom_eps,
+                    loop_depth,
+                    false,
+                    null,
+                    AtomGenDef {
+                        gen_mask: res_mask,
+                        def_mask: 0u64,
+                        cond_use_mask: 0u64,
+                        ret_use_mask: 0u64,
+                    },
+                )!
+            }
+            acc = append_to_seq(ctx, acc, tail_atom, loop_depth)!;
         }
     }
-    skel
+
+    if acc is final_id? do {
+        final_id
+    } else {
+        push_atom_with_gd(ctx, .atom_eps, loop_depth, false, null, AtomGenDef.EMPTY)!
+    }
+}
+
+-- 从 FlowGraph 完整递归投影后序 SplSkeleton + 真实 SSA AtomGenDef + 分寄存器类 RegClass
+pub fn try_project_flow_to_spl_with_defs(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+) -> ![AllocErr, SplErr] SplFlowProjection<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var ctx = SplProjectCtx<.A = A, .allocator = alloc> {
+        skel: SplSkeleton<.A = A, .allocator = alloc>.new(),
+        gen_def: Vec<AtomGenDef, .A = A, .allocator = alloc>.new(),
+        var_classes: Vec<RegClass, .A = A, .allocator = alloc>.new(),
+        val_keys: Vec<u32, .A = A, .allocator = alloc>.new(),
+        total_ssa_values: 0u32,
+    }
+    if graph.root_region.* is root_r? do {
+        let _ = project_region_to_spl(graph, ctx.ref, root_r, 0u16, true, 0usize)!;
+    }
+    SplFlowProjection<.A = A, .allocator = alloc> {
+        skel: ctx.skel,
+        gen_def: ctx.gen_def,
+        var_classes: ctx.var_classes,
+        total_ssa_values: ctx.total_ssa_values,
+    }
+}
+
+-- 从 FlowGraph 直接零图分解税投影出后序 SplSkeleton（保持原有签名完全兼容）
+pub fn try_project_flow_to_spl(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+) -> ![AllocErr, SplErr] SplSkeleton<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let proj = try_project_flow_to_spl_with_defs(graph)!;
+    proj.skel
 }
 
 -- ============================================================================
@@ -988,6 +1609,30 @@ where
     quote alloc: lift *A,
 {
     deliver_domain_alloc<alloc>(SplErr, try_run_spl_liveness(skel, gen_def, var_classes))
+}
+
+-- 一步从 FlowGraph 完成真实 SPL 投影 + 两遍 O(n) 活跃分析，直接输出精确 peak_gpr / peak_vec 供 LOSPRE 使用
+pub fn try_analyze_flow_liveness(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+) -> ![AllocErr, SplErr] LivenessResult<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let proj = try_project_flow_to_spl_with_defs(graph)!;
+    try_run_spl_liveness(proj.skel.ref, proj.gen_def.as_slice(), proj.var_classes.as_slice())
+}
+
+pub fn analyze_flow_liveness(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+) -> !DecideAllocErr(alloc) !SplErr LivenessResult<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    deliver_domain_alloc<alloc>(SplErr, try_analyze_flow_liveness(graph))
 }
 
 pub struct SplSkeletonDisplay {

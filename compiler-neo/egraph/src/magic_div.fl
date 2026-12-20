@@ -1,0 +1,226 @@
+{-
+    `luna_egraph.magic_div` — Granlund-Montgomery 无符号整数常量除法魔数综合与边界验真。
+
+    核心算法（Warren, *Hacker's Delight* 2nd ed., §10-8 Figure 10-2 `magicu`）：
+    - 纯无符号定宽算术（`u32` / `u64`，全程零溢出、零 `u128` 依赖）；
+    - 为任意非零、非 2 的幂除数 `d >= 3` 计算精确三元组 `(multiplier, add_indicator, shift)`：
+      * 当 `add_indicator == false`：`floor(x / d) == mulhi(x, multiplier) >> shift`；
+      * 当 `add_indicator == true`：`t = mulhi(x, multiplier)`，
+        `floor(x / d) == (((x - t) >> 1) + t) >> (shift - 1)`（永不溢出）；
+    - 提供 `eval_magic_u32` / `eval_magic_u64` 与 `verify_magic_u32_edges` / `verify_magic_u64_edges`
+      在极值与临界点上二次验证精确性，支撑 `egglog` 饱和重写与 `Statewalk DP` 提取。
+-}
+use builtin.math.bit_and;
+use std.prelude.*;
+use std.sync.{Send, Sync}
+
+pub struct MagicU32 {
+    pub multiplier: u32,
+    pub shift: u8,
+    pub add_indicator: bool,
+}
+
+derive Clone, Copy, Eq, Debug for MagicU32;
+
+unsafe impl Send for MagicU32 {}
+
+unsafe impl Sync for MagicU32 {}
+
+pub struct MagicU64 {
+    pub multiplier: u64,
+    pub shift: u8,
+    pub add_indicator: bool,
+}
+
+derive Clone, Copy, Eq, Debug for MagicU64;
+
+unsafe impl Send for MagicU64 {}
+
+unsafe impl Sync for MagicU64 {}
+
+-- 精确无溢出 64x64 -> 高 64 位无符号乘法（纯 u64 32 位分块实现）
+pub pure fn mulhi_u64(a: u64, b: u64) -> u64 {
+    let al = bit_and(a, 0xFFFF_FFFFu64);
+    let ah = a.wrapping_shr(32u32);
+    let bl = bit_and(b, 0xFFFF_FFFFu64);
+    let bh = b.wrapping_shr(32u32);
+    let p0 = al.wrapping_mul(bl);
+    let p1 = al.wrapping_mul(bh);
+    let p2 = ah.wrapping_mul(bl);
+    let p3 = ah.wrapping_mul(bh);
+    let mid =
+        p0
+            .wrapping_shr(32u32)
+            .wrapping_add(bit_and(p1, 0xFFFF_FFFFu64))
+            .wrapping_add(bit_and(p2, 0xFFFF_FFFFu64));
+    p3
+        .wrapping_add(p1.wrapping_shr(32u32))
+        .wrapping_add(p2.wrapping_shr(32u32))
+        .wrapping_add(mid.wrapping_shr(32u32))
+}
+
+pub pure fn mulhi_u32(a: u32, b: u32) -> u32 {
+    a.as(u64).wrapping_mul(b.as(u64)).wrapping_shr(32u32).as(u32)
+}
+
+-- 计算 32 位无符号常量除法的精确 Granlund-Montgomery 魔数（拒绝 0、1 与 2^k）
+pub pure fn compute_magic_u32(d: u32) -> ?MagicU32 {
+    return null while d <= 1u32 or bit_and(d, d - 1u32) == 0u32;
+
+    let two31: u32 = 0x8000_0000u32;
+    let rem0 = 0u32.wrapping_sub(d) % d;
+    let nc = u32.MAX - rem0;
+
+    var p: u32 = 31u32;
+    var q1: u32 = two31 / nc;
+    var r1: u32 = two31 - q1.wrapping_mul(nc);
+    var q2: u32 = (two31 - 1u32) / d;
+    var r2: u32 = two31 - 1u32 - q2.wrapping_mul(d);
+    var add_ind = false;
+
+    while true {
+        p += 1u32;
+        if r1 >= nc - r1 {
+            q1 = q1.wrapping_add(q1).wrapping_add(1u32);
+            r1 = r1 - (nc - r1);
+        } else {
+            q1 = q1.wrapping_add(q1);
+            r1 = r1 + r1;
+        }
+        if r2 + 1u32 >= d - r2 {
+            if q2 >= two31 - 1u32 {
+                add_ind = true;
+            }
+            q2 = q2.wrapping_add(q2).wrapping_add(1u32);
+            r2 = r2 + 1u32 - (d - r2);
+        } else {
+            if q2 >= two31 {
+                add_ind = true;
+            }
+            q2 = q2.wrapping_add(q2);
+            r2 = r2 + r2 + 1u32;
+        }
+        let delta = d - 1u32 - r2;
+        break while not (p < 64u32 and (q1 < delta or (q1 == delta and r1 == 0u32)));
+    }
+
+    MagicU32 { multiplier: q2.wrapping_add(1u32), shift: (p - 32u32).as(u8), add_indicator: add_ind }
+}
+
+pub pure fn eval_magic_u32(x: u32, cfg: MagicU32) -> u32 {
+    let t = mulhi_u32(x, cfg.multiplier);
+    if not cfg.add_indicator {
+        t.wrapping_shr(cfg.shift.as(u32))
+    } else {
+        let avg = x.wrapping_sub(t).wrapping_shr(1u32).wrapping_add(t);
+        avg.wrapping_shr((cfg.shift - 1u8).as(u32))
+    }
+}
+
+pub fn verify_magic_u32_edges(d: u32, cfg: MagicU32) -> bool {
+    return false while d <= 1u32;
+    let nc = u32.MAX - (0u32.wrapping_sub(d) % d);
+    let edges =
+        [
+            0u32,
+            1u32,
+            2u32,
+            d - 1u32,
+            d,
+            d.saturating_add(1u32),
+            d.saturating_mul(2u32).saturating_sub(1u32),
+            d.saturating_mul(2u32),
+            nc.saturating_sub(1u32),
+            nc,
+            0x7FFF_FFFFu32,
+            0x8000_0000u32,
+            u32.MAX - 1u32,
+            u32.MAX,
+        ];
+    for i in 0usize..edges.len() {
+        let x = edges[i].*;
+        return false while eval_magic_u32(x, cfg) != x / d;
+    }
+    true
+}
+
+-- 计算 64 位无符号常量除法的精确 Granlund-Montgomery 魔数（拒绝 0、1 与 2^k）
+pub pure fn compute_magic_u64(d: u64) -> ?MagicU64 {
+    return null while d <= 1u64 or bit_and(d, d - 1u64) == 0u64;
+
+    let two63: u64 = 0x8000_0000_0000_0000u64;
+    let rem0 = 0u64.wrapping_sub(d) % d;
+    let nc = u64.MAX - rem0;
+
+    var p: u32 = 63u32;
+    var q1: u64 = two63 / nc;
+    var r1: u64 = two63 - q1.wrapping_mul(nc);
+    var q2: u64 = (two63 - 1u64) / d;
+    var r2: u64 = two63 - 1u64 - q2.wrapping_mul(d);
+    var add_ind = false;
+
+    while true {
+        p += 1u32;
+        if r1 >= nc - r1 {
+            q1 = q1.wrapping_add(q1).wrapping_add(1u64);
+            r1 = r1 - (nc - r1);
+        } else {
+            q1 = q1.wrapping_add(q1);
+            r1 = r1 + r1;
+        }
+        if r2 + 1u64 >= d - r2 {
+            if q2 >= two63 - 1u64 {
+                add_ind = true;
+            }
+            q2 = q2.wrapping_add(q2).wrapping_add(1u64);
+            r2 = r2 + 1u64 - (d - r2);
+        } else {
+            if q2 >= two63 {
+                add_ind = true;
+            }
+            q2 = q2.wrapping_add(q2);
+            r2 = r2 + r2 + 1u64;
+        }
+        let delta = d - 1u64 - r2;
+        break while not (p < 128u32 and (q1 < delta or (q1 == delta and r1 == 0u64)));
+    }
+
+    MagicU64 { multiplier: q2.wrapping_add(1u64), shift: (p - 64u32).as(u8), add_indicator: add_ind }
+}
+
+pub pure fn eval_magic_u64(x: u64, cfg: MagicU64) -> u64 {
+    let t = mulhi_u64(x, cfg.multiplier);
+    if not cfg.add_indicator {
+        t.wrapping_shr(cfg.shift.as(u32))
+    } else {
+        let avg = x.wrapping_sub(t).wrapping_shr(1u32).wrapping_add(t);
+        avg.wrapping_shr((cfg.shift - 1u8).as(u32))
+    }
+}
+
+pub fn verify_magic_u64_edges(d: u64, cfg: MagicU64) -> bool {
+    return false while d <= 1u64;
+    let nc = u64.MAX - (0u64.wrapping_sub(d) % d);
+    let edges =
+        [
+            0u64,
+            1u64,
+            2u64,
+            d - 1u64,
+            d,
+            d.saturating_add(1u64),
+            d.saturating_mul(2u64).saturating_sub(1u64),
+            d.saturating_mul(2u64),
+            nc.saturating_sub(1u64),
+            nc,
+            0x7FFF_FFFF_FFFF_FFFFu64,
+            0x8000_0000_0000_0000u64,
+            u64.MAX - 1u64,
+            u64.MAX,
+        ];
+    for i in 0usize..edges.len() {
+        let x = edges[i].*;
+        return false while eval_magic_u64(x, cfg) != x / d;
+    }
+    true
+}

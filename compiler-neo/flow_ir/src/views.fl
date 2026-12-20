@@ -28,6 +28,8 @@ pub enum FlowNodeViewTag {
     const_val,
     int_binary,
     bit_op,
+    simd_op,
+    simd_mem,
     mem_load,
     mem_store,
     err_elim,
@@ -80,6 +82,8 @@ pub pure comptime fn FlowNodeViewPayload(tag: Symbol) -> Type {
         or .apply_dyn
         or .int_binary
         or .bit_op
+        or .simd_op
+        or .simd_mem
         or .mem_load
         or .mem_store
         or .err_elim
@@ -135,6 +139,8 @@ impl FlowNodeReader {
             .apply_dyn => .apply_dyn,
             .int_binary => .int_binary,
             .bit_eq or .bit_index or .bit_concat or .bit_slice or .bit_window or .bit_update => .bit_op,
+            .simd_op => .simd_op,
+            .simd_mem => .simd_mem,
             .mem_load => .mem_load,
             .mem_store or .bit_mem_write => .mem_store,
             .err_elim => .err_elim,
@@ -171,7 +177,31 @@ where
         let raw_data = graph.raw_data_of(id)?;
         let pkt = if flags.is_packet { graph.decode_packet(id) } else { null }
         let child_region = if pkt is p? do {
-            if p.aux.len_usize() > 0usize {
+            if op.code() == FlowOpKind.gamma_switch.code() {
+                -- #212 §1 canonical header: [num_cases, default_rid_or_0, tag_0, arm_rid_0, ...]
+                var found_r: ?FlowRegionId = null;
+                if p.aux.len_usize() >= 4usize {
+                    if graph.packet_aux(p, 3usize) is arm0? do {
+                        if FlowRegionId.new(arm0) is rid? do {
+                            if rid.index() < graph.region_count() {
+                                found_r = rid;
+                            }
+                        }
+                    }
+                }
+                if found_r.is_none() and p.aux.len_usize() >= 2usize {
+                    if graph.packet_aux(p, 1usize) is def_r? do {
+                        if def_r != 0u32 {
+                            if FlowRegionId.new(def_r) is rid? do {
+                                if rid.index() < graph.region_count() {
+                                    found_r = rid;
+                                }
+                            }
+                        }
+                    }
+                }
+                found_r
+            } else if p.aux.len_usize() > 0usize {
                 let raw_r = graph.packet_aux(p, 0usize)?;
                 let rid = FlowRegionId.new(raw_r)?;
                 if rid.index() < graph.region_count() { rid } else { null }

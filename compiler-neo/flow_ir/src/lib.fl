@@ -19,6 +19,13 @@ pub use ho_dosl.{
 }
 pub use hoist_opt.{HoistReport, hoist_loop_invariants_with_lospre, try_hoist_loop_invariants_with_lospre}
 pub use ids.{DialectOpId, FlowNodeId, FlowRegionId, FlowValId, NestNodeId, SplNodeId, StateChainId}
+pub use if_convert.{
+    CMOV_SELECT_SUBOP,
+    DEFAULT_IF_CONVERT_MAX_ARM_NODES,
+    IfConvertReport,
+    if_convert_pure_gammas,
+    try_if_convert_pure_gammas,
+}
 pub use inline_summary.{
     DEFAULT_INLINE_COST_BUDGET,
     FrameBudget,
@@ -63,6 +70,7 @@ pub use lower_iir.{
     try_lower_iir_to_flow_structured,
     verify_flow_graph,
 }
+pub use mem2reg.{Mem2RegReport, promote_stack_slots_to_ssa, try_promote_stack_slots_to_ssa}
 pub use nesting.{NestNodeRow, NestingTree, NestingTreeDisplay, build_nesting_tree, try_build_nesting_tree}
 pub use ops.{
     EarlyExitKind,
@@ -71,6 +79,8 @@ pub use ops.{
     FlowPacket,
     OverflowMode,
     RegionKind,
+    SimdMemMode,
+    SimdSubOp,
     StateChainKind,
     purity_from_u3,
     purity_min,
@@ -86,14 +96,18 @@ pub use spl_liveness.{
     RegClass,
     SlabBitset,
     SplBoundaryRow,
+    SplFlowProjection,
     SplHotRow,
     SplNodeFlags,
     SplNodeKind,
     SplSkeleton,
     SplSkeletonDisplay,
+    analyze_flow_liveness,
     run_spl_liveness,
     static_freq_q8,
+    try_analyze_flow_liveness,
     try_project_flow_to_spl,
+    try_project_flow_to_spl_with_defs,
     try_run_spl_liveness,
 }
 pub use tx.{FlowMark, FlowTx}
