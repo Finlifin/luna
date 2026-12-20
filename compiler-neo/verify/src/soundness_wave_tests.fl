@@ -1319,6 +1319,101 @@ test wave4_variant_renewal_accepts_disjoint_arm_paths_while_disjoint_rejects_der
     sig.returns.push(arm_b);
     draft.add_returns(sig.ref);
     std.panic.assert_eq(draft.renewed_results.len(), 2usize);
+
+    -- Call-site multi-arm renewal: `let p = c.renew(); p.*` succeeds, while a subsequent
+    -- `let _ = d.renew();` on another param invalidates `p` (UseAfterKill / E7302).
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let ptr_u32 = ptr_of(fc, TermId.ty_u32);
+    let choice_ty = ptr_u32.core;
+    let renew_decl = fc.decls.add(.exported = true);
+    let p_self = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let w_a = [p_self.raw_u32(), 0u32];
+    let p_a = fc.pool.intern(RawTermTag.runtime_field, 0u32, w_a.as_slice());
+    let w_a0 = [p_a.raw_u32(), 0u32];
+    let p_a0 = fc.pool.intern(RawTermTag.runtime_field, 0u32, w_a0.as_slice());
+    let w_a0d = [p_a0.raw_u32(), u32.MAX];
+    let p_a0d = fc.pool.intern(RawTermTag.runtime_field, 0u32, w_a0d.as_slice());
+    let w_a0df = [p_a0d.raw_u32(), 0u32];
+    let p_a0df = fc.pool.intern(RawTermTag.runtime_field, 0u32, w_a0df.as_slice());
+    let w_a0dfd = [p_a0df.raw_u32(), u32.MAX];
+    let p_a0dfd = fc.pool.intern(RawTermTag.runtime_field, 0u32, w_a0dfd.as_slice());
+    let w_b = [p_self.raw_u32(), 1u32];
+    let p_b = fc.pool.intern(RawTermTag.runtime_field, 0u32, w_b.as_slice());
+    let w_b0 = [p_b.raw_u32(), 0u32];
+    let p_b0 = fc.pool.intern(RawTermTag.runtime_field, 0u32, w_b0.as_slice());
+    let w_b0d = [p_b0.raw_u32(), u32.MAX];
+    let p_b0d = fc.pool.intern(RawTermTag.runtime_field, 0u32, w_b0d.as_slice());
+    let w_b0df = [p_b0d.raw_u32(), 0u32];
+    let p_b0df = fc.pool.intern(RawTermTag.runtime_field, 0u32, w_b0df.as_slice());
+    let w_b0dfd = [p_b0df.raw_u32(), u32.MAX];
+    let p_b0dfd = fc.pool.intern(RawTermTag.runtime_field, 0u32, w_b0dfd.as_slice());
+    let ri_words = [ptr_u32.core.raw_u32(), TermId.ty_reachability.raw_u32(), p_a0dfd.raw_u32()];
+    let reach_inner = fc.pool.intern(RawTermTag.refinement, 0u32, ri_words.as_slice());
+    let rr_words = [reach_inner.raw_u32(), TermId.ty_reachability.raw_u32(), p_b0dfd.raw_u32()];
+    let reach_ret = fc.pool.intern(RawTermTag.refinement, 0u32, rr_words.as_slice());
+    let renew_params = [choice_ty];
+    set_fn_sig(fc, renew_decl, renew_params.as_slice(), reach_ret);
+    let renew_sig = ty(fc.signature(renew_decl).unwrap().unwrap().term());
+    var contract_words = Vec<u32>.new();
+    Fact { action: .write, place: arm_a_owner }.encode(contract_words.ref);
+    Fact { action: .write, place: arm_b_owner }.encode(contract_words.ref);
+    Fact { action: .kill, place: arm_a }.encode(contract_words.ref);
+    Fact { action: .kill, place: arm_b }.encode(contract_words.ref);
+    std.panic.assert(fc.decls.set_contract(renew_decl, contract_words.as_slice()));
+
+    let sig_check = signatures.Signature.read(fc, renew_decl).unwrap();
+    std.panic.assert_eq(sig_check.returns.len(), 2usize);
+    let draft_check = oracle.Draft.from_signature(fc, sig_check, renew_decl).unwrap();
+    std.panic.assert_eq(draft_check.renewed_results.len(), 2usize);
+
+    -- Fresh: `let p = c.renew(); p.*` must pass.
+    let f_fresh = fc.decls.add();
+    var bf = BodyIrBuilder.new(f_fresh);
+    let c_fresh = bf.push_local(param_meta(ty(choice_ty))).unwrap();
+    let rc_fresh = bf.local_read(c_fresh).unwrap();
+    let fn_fresh = bf.push_expr(RawOp.function, renew_decl.raw_u32().as(u64), renew_sig);
+    let args_fresh = [rc_fresh];
+    let call_fresh = bf.call(fn_fresh, args_fresh.as_slice(), ptr_u32).unwrap();
+    let deref_fresh = bf.push_expr(RawOp.read_ptr, call_fresh.raw_u32().as(u64), ty(TermId.ty_u32));
+    let body_fresh = bf.finish(deref_fresh).unwrap();
+    let cfg_fresh = build_cfg(body_fresh.ref).unwrap();
+    let res_fresh = verify_memory_effects(fc, body_fresh.ref, cfg_fresh.ref, Slice<CleanupSite>.empty());
+    res_fresh match {
+        error VerifyErr.UseAfterKill(_) => std.panic.panic("fresh UseAfterKill"),
+        error VerifyErr.CfgMalformed => std.panic.panic("fresh CfgMalformed"),
+        error _ => std.panic.panic("fresh other err"),
+        _! => {},
+    }
+
+    -- Stale: `let p = c.renew(); let _ = d.renew(); p.*` must fail with UseAfterKill.
+    let f_stale = fc.decls.add();
+    var bs = BodyIrBuilder.new(f_stale);
+    let c_stale = bs.push_local(param_meta(ty(choice_ty))).unwrap();
+    let d_stale = bs.push_local(param_meta(ty(choice_ty))).unwrap();
+    let p_slot = bs.push_local(local_meta(ptr_u32)).unwrap();
+    let rc_s = bs.local_read(c_stale).unwrap();
+    let fn1 = bs.push_expr(RawOp.function, renew_decl.raw_u32().as(u64), renew_sig);
+    let args_s1 = [rc_s];
+    let call1 = bs.call(fn1, args_s1.as_slice(), ptr_u32).unwrap();
+    let bind_p = bs.push_expr(RawOp.let_op, pack2(p_slot.raw_u32(), call1.raw_u32()), ty(TermId.ty_unit));
+    let rd_s = bs.local_read(d_stale).unwrap();
+    let fn2 = bs.push_expr(RawOp.function, renew_decl.raw_u32().as(u64), renew_sig);
+    let args_s2 = [rd_s];
+    let call2 = bs.call(fn2, args_s2.as_slice(), ptr_u32).unwrap();
+    let rp = bs.local_read(p_slot).unwrap();
+    let deref_stale = bs.push_expr(RawOp.read_ptr, rp.raw_u32().as(u64), ty(TermId.ty_u32));
+    let stmts_stale = [bind_p, call2];
+    let blk_stale = bs.block(stmts_stale.as_slice(), deref_stale, ty(TermId.ty_u32)).unwrap();
+    let body_stale = bs.finish(blk_stale).unwrap();
+    let cfg_stale = build_cfg(body_stale.ref).unwrap();
+    let res_stale = verify_memory_effects(fc, body_stale.ref, cfg_stale.ref, Slice<CleanupSite>.empty());
+    res_stale match {
+        error VerifyErr.UseAfterKill(_) => {},
+        error VerifyErr.CfgMalformed => std.panic.panic("stale CfgMalformed"),
+        error _ => std.panic.panic("stale other err"),
+        _! => std.panic.panic("stale unexpectedly passed"),
+    }
 }
 
 test continuation_intrinsics_enforce_effects_escape_and_read_only_metadata {

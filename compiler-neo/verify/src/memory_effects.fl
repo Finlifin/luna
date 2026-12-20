@@ -1224,7 +1224,13 @@ impl Analysis {
             let result = paths.get(0usize).unwrap();
             var independent = true;
             for j in 0usize..results.len() {
-                if not result.disjoint(results.get(j).unwrap()) {
+                let other = results.get(j).unwrap();
+                let distinct = if result.root == other.root and result.ordinal == other.ordinal {
+                    not result.overlaps(other)
+                } else {
+                    result.disjoint(other)
+                }
+                if not distinct {
                     independent = false;
                     break;
                 }
