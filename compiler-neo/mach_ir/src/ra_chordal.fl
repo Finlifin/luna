@@ -358,7 +358,14 @@ pub struct ChordalAllocResult {
 
 derive Clone, Copy, Eq, Debug for ChordalAllocResult;
 
-fn pick_free_preg(bank: usize, alloc_mask: u32, used_mask: u32, preferred: ?PReg) -> ?PReg {
+pub fn pick_free_preg_with_avoid(
+    bank: usize,
+    alloc_mask: u32,
+    used_mask: u32,
+    preferred: ?PReg,
+    fallback_pref: ?PReg,
+    avoid_mask: u32,
+) -> ?PReg {
     let free = builtin.math.bit_and(alloc_mask, builtin.math.bit_xor(used_mask, u32.MAX));
     return null while free == 0u32;
     if preferred is pref? do {
@@ -369,8 +376,181 @@ fn pick_free_preg(bank: usize, alloc_mask: u32, used_mask: u32, preferred: ?PReg
             }
         }
     }
-    let lowest = free.trailing_zeros().as(u8);
+    if fallback_pref is fb? do {
+        if fb.bank_bits().as(usize) == bank {
+            let bit = 1u32.wrapping_shl(fb.hw_index().as(u32));
+            if builtin.math.bit_and(free, bit) != 0u32 {
+                return fb;
+            }
+        }
+    }
+    let non_avoid = builtin.math.bit_and(free, builtin.math.bit_xor(avoid_mask, u32.MAX));
+    let chosen_mask = if non_avoid != 0u32 { non_avoid } else { free }
+    let lowest = chosen_mask.trailing_zeros().as(u8);
     RegTargetConfig.preg_for_bit(bank, lowest)
+}
+
+fn pick_free_preg(bank: usize, alloc_mask: u32, used_mask: u32, preferred: ?PReg) -> ?PReg =
+    pick_free_preg_with_avoid(bank, alloc_mask, used_mask, preferred, null, 0u32);
+
+-- Chase coalescing affinity partners transitively (up to 8 hops) to find the first
+-- already-assigned PReg in `bank` (bridges `v_tmp -> acc_next -> acc_join -> loop_hdr_param`).
+pub fn resolve_affinity_preg(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    affinity: *Vec<?VReg>,
+    start_v: VReg,
+    bank: usize,
+) -> ?PReg where A :- Allocator, quote alloc: lift *A {
+    var cur = start_v;
+    for _ in 0usize..8usize {
+        let ci = cur.index();
+        break while ci >= affinity.len();
+        let next? = affinity.get(ci).unwrap() else { break; }
+        break while next == cur or next == start_v;
+        if func.assigned_loc(next) is loc? do {
+            if loc.as_reg() is pr? do {
+                if pr.bank_bits().as(usize) == bank {
+                    return pr;
+                }
+            }
+        }
+        cur = next;
+    }
+    null
+}
+
+-- Resolve an already-assigned PReg from incoming predecessor edge arguments for block param `pi`.
+pub fn resolve_incoming_edge_arg_preg(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    bid: MachBlockId,
+    pi: usize,
+    bank: usize,
+) -> ?PReg where A :- Allocator, quote alloc: lift *A {
+    let preds = func.block_pred_slice(bid);
+    for pri in 0usize..preds.len() {
+        let pred_id = preds[pri].*;
+        let p_succs = func.block_succ_slice(pred_id);
+        for psi in 0usize..p_succs.len() {
+            if p_succs[psi].* == bid {
+                let args = func.block_edge_args_for_succ(pred_id, psi);
+                if pi < args.len() {
+                    if func.assigned_loc(args[pi].*) is aloc? do {
+                        if aloc.as_reg() is pr? do {
+                            if pr.bank_bits().as(usize) == bank {
+                                return pr;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    null
+}
+
+-- Precomputed per-VReg peer edge-target anti-affinity CSR table: prevents parallel
+-- loop-backedge arguments/parameters from stealing a peer's target register and
+-- forcing a 3-move `r11` scratch cycle-break swap.
+pub struct EdgePeerAvoid {
+    pub offsets: Vec<usize>,
+    pub peers: Vec<VReg>,
+}
+
+impl EdgePeerAvoid {
+    pub fn build(
+        func: *MachFunc<.A = A, .allocator = alloc>,
+    ) -> Self where A :- Allocator, quote alloc: lift *A {
+        let vc = func.vreg_count();
+        let nb = func.block_count();
+        var buckets = Vec<Vec<VReg>>.new();
+        for _ in 0usize..vc {
+            buckets.push(Vec<VReg>.new());
+        }
+
+        for bi in 0usize..nb {
+            let bid = MachBlockId.from_index(bi).unwrap();
+            let succs = func.block_succ_slice(bid);
+            for si in 0usize..succs.len() {
+                let sid = succs[si].*;
+                let params = func.block_param_slice(sid);
+                let args = func.block_edge_args_for_succ(bid, si);
+                let k = if params.len() < args.len() { params.len() } else { args.len() }
+                continue while k < 2usize;
+
+                for j in 0usize..k {
+                    let aj = args[j].*;
+                    let pj = params[j].*;
+                    for m in 0usize..k {
+                        continue while m == j;
+                        let am = args[m].*;
+                        let pm = params[m].*;
+                        continue while am == aj;
+
+                        if buckets.get_ref(aj.index()) is bj? do {
+                            push_unique_vreg(bj, pm);
+                            push_unique_vreg(bj, am);
+                        }
+                        if buckets.get_ref(pj.index()) is bpj? do {
+                            push_unique_vreg(bpj, pm);
+                            push_unique_vreg(bpj, am);
+                        }
+                    }
+                }
+            }
+        }
+
+        var offsets = Vec<usize>.new();
+        var peers = Vec<VReg>.new();
+        offsets.push(0usize);
+        for vi in 0usize..vc {
+            if buckets.get_ref(vi) is b? do {
+                for j in 0usize..b.len() {
+                    peers.push(b.get(j).unwrap());
+                }
+            }
+            offsets.push(peers.len());
+        }
+        Self { offsets: offsets, peers: peers }
+    }
+
+    pub fn avoid_mask_for(
+        *self,
+        func: *MachFunc<.A = A, .allocator = alloc>,
+        affinity: *Vec<?VReg>,
+        v: VReg,
+        bank: usize,
+    ) -> u32 where A :- Allocator, quote alloc: lift *A {
+        let vi = v.index();
+        return 0u32 while vi + 1usize >= self.offsets.len();
+        let s = self.offsets.get(vi).unwrap();
+        let e = self.offsets.get(vi + 1usize).unwrap();
+        var mask = 0u32;
+        for i in s..e {
+            let peer = self.peers.get(i).unwrap();
+            var pr_opt: ?PReg = null;
+            if func.assigned_loc(peer) is ploc? do {
+                if ploc.as_reg() is pr? do {
+                    if pr.bank_bits().as(usize) == bank {
+                        pr_opt = pr;
+                    }
+                }
+            }
+            if pr_opt.is_none() {
+                pr_opt = resolve_affinity_preg(func, affinity, peer, bank);
+            }
+            if pr_opt is pr? do {
+                mask = builtin.math.bit_or(mask, 1u32.wrapping_shl(pr.hw_index().as(u32)));
+            }
+        }
+        mask
+    }
+}
+
+fn push_unique_vreg(vec: *Vec<VReg>, v: VReg) {
+    for i in 0usize..vec.len() {
+        return while vec.get(i).unwrap() == v;
+    }
+    vec.push(v);
 }
 
 pub fn find_fixed_constraint(
@@ -985,13 +1165,16 @@ pub fn compute_vreg_affinities(
                     if def_idx < ops.len() {
                         if op.as_vreg() is tv? do {
                             if ops[def_idx].*.as_vreg() is dv? do {
-                                let tw = w_edge *% 4u64;
-                                if tw > best_w.get(dv.index()).unwrap() {
-                                    best_w.set(dv.index(), tw);
+                                -- Direct `tv -> dv` forward (4x) so temp chains reach outgoing loop
+                                -- edge-arg targets without forming 2-cycles `dv <-> tv` (2x back).
+                                let tw_fwd = w_edge *% 4u64;
+                                let tw_back = w_edge *% 2u64;
+                                if tw_back > best_w.get(dv.index()).unwrap() {
+                                    best_w.set(dv.index(), tw_back);
                                     partner.set(dv.index(), tv);
                                 }
-                                if tw > best_w.get(tv.index()).unwrap() {
-                                    best_w.set(tv.index(), tw);
+                                if tw_fwd > best_w.get(tv.index()).unwrap() {
+                                    best_w.set(tv.index(), tw_fwd);
                                     partner.set(tv.index(), dv);
                                 }
                             }
@@ -1001,12 +1184,19 @@ pub fn compute_vreg_affinities(
             }
         }
 
-        -- 2. Bidirectional CFG edge-arg <-> block-param affinities (prioritizing loop back-edges!).
+        -- 2. Bidirectional CFG edge-arg <-> block-param affinities (prioritizing loop back-edges
+        --    and loop-internal join edges so multi-block loop chains resolve straight to header regs!).
         let succs = func.block_succ_slice(bid);
         for si in 0usize..succs.len() {
             let sid = succs[si].*;
             let sblk = func.blocks.get(sid.index()).unwrap();
-            let loop_boost = if sblk.is_loop_header and bi >= sid.index() { 10u64 } else { 1u64 }
+            let loop_boost = if sblk.is_loop_header and bi >= sid.index() {
+                16u64
+            } else if blk.loop_depth > 0u16 or sblk.loop_depth > 0u16 {
+                8u64
+            } else {
+                2u64
+            }
             let phi_w = w_edge *% loop_boost;
             let params = func.block_param_slice(sid);
             let args = func.block_edge_args_for_succ(bid, si);
@@ -1056,6 +1246,7 @@ where
     let vreg_forbidden = compute_vreg_forbidden_masks(func, live.ref, target);
     let vreg_weights = compute_vreg_spill_weights(func);
     let vreg_affinity = compute_vreg_affinities(func);
+    let peer_avoid = EdgePeerAvoid.build(func);
 
     -- Phase 1: Precompute per-VReg fixed/tied constraints and global next-use distance (Bélády MIN).
     -- Separate `vreg_has_fixed_constraint` (hard `fixed_use`/`fixed_def`) from `vreg_has_constraint`
@@ -1140,24 +1331,15 @@ where
             let cls = func.vreg_class(pv).unwrap_or(.gpr64);
             let bk = cls.bank_index();
             let fixed = find_fixed_constraint(func, pv);
-            var pref = fixed;
-            if pref.is_none() {
-                let preds = func.block_pred_slice(bid);
-                for pri in 0usize..preds.len() {
-                    let pred_id = preds[pri].*;
-                    let p_succs = func.block_succ_slice(pred_id);
-                    for psi in 0usize..p_succs.len() {
-                        if p_succs[psi].* == bid {
-                            let args = func.block_edge_args_for_succ(pred_id, psi);
-                            if pi < args.len() {
-                                if func.assigned_loc(args[pi].*) is aloc? do {
-                                    pref = aloc.as_reg();
-                                }
-                            }
-                        }
-                    }
-                }
+            let aff_pref = if fixed.is_some() {
+                fixed
+            } else {
+                resolve_affinity_preg(func, vreg_affinity.ref, pv, bk)
             }
+            let edge_pref = resolve_incoming_edge_arg_preg(func, bid, pi, bk);
+            let pref = if aff_pref.is_some() { aff_pref } else { edge_pref }
+            let fallback_pref = if aff_pref.is_some() { edge_pref } else { null }
+            let pv_avoid = peer_avoid.avoid_mask_for(func, vreg_affinity.ref, pv, bk);
 
             let alloc_mask = target.allocable_mask(bk);
             let pv_forbid =
@@ -1207,7 +1389,8 @@ where
                     chosen_reg = fr;
                 }
             } else {
-                chosen_reg = pick_free_preg(bk, alloc_mask, pv_forbid, pref);
+                chosen_reg =
+                    pick_free_preg_with_avoid(bk, alloc_mask, pv_forbid, pref, fallback_pref, pv_avoid);
             }
 
             if chosen_reg is pr? do {
@@ -1517,16 +1700,13 @@ where
                         }
                     }
                 } else {
-                    -- Prefer bidirectional loop/phi/copy affinity partner's already-colored PReg!
-                    var eff_pref = copy_pref;
-                    if eff_pref.is_none() {
-                        if vreg_affinity.get(dv.index()).unwrap() is av_partner? do {
-                            if func.assigned_loc(av_partner) is ploc? do {
-                                eff_pref = ploc.as_reg();
-                            }
-                        }
-                    }
-                    chosen = pick_free_preg(bk, alloc_mask, forbid, eff_pref);
+                    -- Prefer transitive loop/phi/copy affinity partner's already-colored PReg
+                    -- and avoid peer backedge target registers to eliminate `r11` swap cycles!
+                    let aff_pref = resolve_affinity_preg(func, vreg_affinity.ref, dv, bk);
+                    let eff_pref = if copy_pref.is_some() { copy_pref } else { aff_pref }
+                    let fb_pref = if copy_pref.is_some() { aff_pref } else { null }
+                    let dv_avoid = peer_avoid.avoid_mask_for(func, vreg_affinity.ref, dv, bk);
+                    chosen = pick_free_preg_with_avoid(bk, alloc_mask, forbid, eff_pref, fb_pref, dv_avoid);
                     if chosen.is_none() and not dv_can_remat {
                         -- 1. Remat-first eviction: prefer reclaiming a physical reg held by a cheap
                         --    rematerializable constant before allocating ANY stack spill slot!
@@ -1625,13 +1805,10 @@ where
                 }
 
                 if chosen is pr? do {
-                    var matched_pref = copy_pref;
-                    if matched_pref.is_none() {
-                        if vreg_affinity.get(dv.index()).unwrap() is av_p? do {
-                            if func.assigned_loc(av_p) is ploc? do {
-                                matched_pref = ploc.as_reg();
-                            }
-                        }
+                    let matched_pref = if copy_pref.is_some() {
+                        copy_pref
+                    } else {
+                        resolve_affinity_preg(func, vreg_affinity.ref, dv, bk)
                     }
                     if matched_pref is cp? do {
                         if cp == pr {

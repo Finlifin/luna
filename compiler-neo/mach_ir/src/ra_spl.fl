@@ -10,6 +10,7 @@ use frame.{FrameLayout, compute_frame_layout}
 use ids.{MachBlockId, MachInstId, PReg, PhysLoc, SplNodeId, VReg}
 use ir.{MachFunc, RegTargetConfig, SplKind}
 use ra_chordal.{
+    EdgePeerAvoid,
     LivenessInfo,
     allocate_chordal,
     compute_block_last_use_inst,
@@ -21,6 +22,9 @@ use ra_chordal.{
     find_fixed_constraint,
     lower_all_edge_copies,
     materialize_spills_and_remats,
+    pick_free_preg_with_avoid,
+    resolve_affinity_preg,
+    resolve_incoming_edge_arg_preg,
 }
 use ra_unison.{UnisonConfig, UnisonOutcome, is_unison_eligible, solve_unison_block}
 use ra_verify.verify_allocation;
@@ -328,6 +332,7 @@ where
     -- rolls back cleanly with ZERO stale partial assignments left for Tier C.
     let dom_order = compute_dom_preorder(func);
     let vreg_forbidden = compute_vreg_forbidden_masks(func, live.ref, target);
+    let peer_avoid = EdgePeerAvoid.build(func);
     let tx = MachTx.begin(func);
 
     var bank_used = Array<u32, 4usize>.from_repeat(0u32);
@@ -356,14 +361,15 @@ where
             let cls = func.vreg_class(pv).unwrap_or(.gpr64);
             let bk = cls.bank_index();
             let fixed = find_fixed_constraint(func, pv);
-            var pref = fixed;
-            if pref.is_none() {
-                if affinity.get(pv.index()).unwrap() is av? do {
-                    if func.assigned_loc(av) is aloc? do {
-                        pref = aloc.as_reg();
-                    }
-                }
+            let aff_pref = if fixed.is_some() {
+                fixed
+            } else {
+                resolve_affinity_preg(func, affinity.ref, pv, bk)
             }
+            let edge_pref = resolve_incoming_edge_arg_preg(func, bid, pi, bk);
+            let pref = if aff_pref.is_some() { aff_pref } else { edge_pref }
+            let fb_pref = if aff_pref.is_some() { edge_pref } else { null }
+            let pv_avoid = peer_avoid.avoid_mask_for(func, affinity.ref, pv, bk);
             let alloc_mask = target.allocable_mask(bk);
             let pv_forbid =
                 builtin.math.bit_or(bank_used[bk].*, vreg_forbidden.get(pv.index()).unwrap()[bk].*);
@@ -382,17 +388,17 @@ where
                     tx.rollback(func);
                     return .fallback(.pressure_exceeds_regs);
                 }
-                if pref is pr? do {
-                    if pr.bank_bits().as(usize) == bk {
-                        let pbit = 1u32.wrapping_shl(pr.hw_index().as(u32));
-                        if builtin.math.bit_and(free, pbit) != 0u32 {
-                            chosen = pr;
+                chosen = pick_free_preg_with_avoid(bk, alloc_mask, pv_forbid, pref, fb_pref, pv_avoid);
+                if chosen is cpr? do {
+                    if pref is pr? do {
+                        if pr == cpr {
+                            coalesced += 1u32;
+                        }
+                    } else if fb_pref is fpr? do {
+                        if fpr == cpr {
                             coalesced += 1u32;
                         }
                     }
-                }
-                if chosen.is_none() {
-                    chosen = RegTargetConfig.preg_for_bit(bk, free.trailing_zeros().as(u8));
                 }
             }
             let pr = chosen.unwrap();
@@ -528,39 +534,33 @@ where
                     }
                     chosen = tr;
                 } else {
-                    if affinity.get(dv.index()).unwrap() is av? do {
-                        if func.assigned_loc(av) is aloc? do {
-                            if aloc.as_reg() is pr? do {
-                                if pr.bank_bits().as(usize) == bk {
-                                    let pbit = 1u32.wrapping_shl(pr.hw_index().as(u32));
-                                    if builtin.math.bit_and(free, pbit) != 0u32 {
-                                        chosen = pr;
-                                        coalesced += 1u32;
-                                    }
+                    let aff_pref = resolve_affinity_preg(func, affinity.ref, dv, bk);
+                    let dv_avoid = peer_avoid.avoid_mask_for(func, affinity.ref, dv, bk);
+                    if free == 0u32 {
+                        -- Cheap rematerialization avoids unnecessary fallback when an unconstrained
+                        -- constant VReg hits register pressure inside Tier A!
+                        if not vreg_has_constraint.get(dv.index()).unwrap() {
+                            if func.vreg_remat_const.get(dv.index()).unwrap() is cid? do {
+                                func.try_assign_vreg(dv, PhysLoc.from_remat(cid).unwrap()) match {
+                                    _! => {},
+                                    error _ => {
+                                        tx.rollback(func);
+                                        return error RegAllocErr.InvalidSsaForm;
+                                    },
                                 }
+                                continue;
                             }
                         }
+                        tx.rollback(func);
+                        return .fallback(.pressure_exceeds_regs);
                     }
-                    if chosen.is_none() {
-                        if free == 0u32 {
-                            -- Cheap rematerialization avoids unnecessary fallback when an unconstrained
-                            -- constant VReg hits register pressure inside Tier A!
-                            if not vreg_has_constraint.get(dv.index()).unwrap() {
-                                if func.vreg_remat_const.get(dv.index()).unwrap() is cid? do {
-                                    func.try_assign_vreg(dv, PhysLoc.from_remat(cid).unwrap()) match {
-                                        _! => {},
-                                        error _ => {
-                                            tx.rollback(func);
-                                            return error RegAllocErr.InvalidSsaForm;
-                                        },
-                                    }
-                                    continue;
-                                }
+                    chosen = pick_free_preg_with_avoid(bk, alloc_mask, forbid, aff_pref, null, dv_avoid);
+                    if chosen is cpr? do {
+                        if aff_pref is pr? do {
+                            if pr == cpr {
+                                coalesced += 1u32;
                             }
-                            tx.rollback(func);
-                            return .fallback(.pressure_exceeds_regs);
                         }
-                        chosen = RegTargetConfig.preg_for_bit(bk, free.trailing_zeros().as(u8));
                     }
                 }
                 let pr = chosen.unwrap();

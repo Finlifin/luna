@@ -2833,3 +2833,289 @@ test wave4_post_ra_elides_self_moves_dead_overwrites_and_remaps_edits {
 
     verify_allocation(f.ref, target).unwrap();
 }
+
+test wave5_loop_backedge_peer_avoid_and_transitive_affinity_eliminate_r11_swaps {
+    -- Regression for #361 §2.1: verifies that peer edge-target anti-affinity (`EdgePeerAvoid`)
+    -- and transitive affinity resolution (`resolve_affinity_preg`) eliminate `r11` scratch
+    -- cycle-break swaps on both 2-var live-across-update loops and 3-var multi-block loops
+    -- in BOTH Tier A (`allocate_spl_dp`) and Tier C (`allocate_chordal`).
+    var strings = StringPool<>.new();
+    let sym = strings.intern("demo.wave5_backedge_no_r11").unwrap();
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let r11_loc = PhysLoc.from_reg(target.gpr_scratch.unwrap());
+    let rax = PReg.gp(0u8).unwrap();
+
+    var cmp_f = MachInstFlags.empty();
+    cmp_f.defs_flags = true;
+    cmp_f.is_macro_fusible = true;
+    var jcc_f = MachInstFlags.empty();
+    jcc_f.uses_flags = true;
+    jcc_f.is_terminator = true;
+    var jmp_f = MachInstFlags.empty();
+    jmp_f.is_terminator = true;
+    var ret_f = MachInstFlags.empty();
+    ret_f.is_terminator = true;
+
+    -- Scenario 1: 2-var loop where old `i` stays live across `i_next = i + 1` while `acc` dies first.
+    -- Without peer anti-affinity, `i_next` steals `acc`'s `rax` and forces a 3-move `r11` swap!
+    for mode in 0u32..2u32 {
+        var f = MachFunc<>.new(sym);
+        let b0 = f.add_block().unwrap();
+        let b1 = f.add_block(.is_loop_header = true, .loop_depth = 1u16, .exec_weight = 100u32).unwrap();
+        let b2 = f.add_block().unwrap();
+        let s0 = f.add_spl(.leaf_block(b0)).unwrap();
+        let s1 = f.add_spl(.leaf_block(b1)).unwrap();
+        let s2 = f.add_spl(.leaf_block(b2)).unwrap();
+        let s_loop = f.add_spl(.theta_loop { header: b1, body: s1, exit: b1, trip_hint: 64u32 }).unwrap();
+        let s_01 = f.add_spl(.seq_pair { first: s0, second: s_loop }).unwrap();
+        let s_root = f.add_spl(.seq_pair { first: s_01, second: s2 }).unwrap();
+        f.spl_root = s_root;
+
+        let v_a0 = f.new_vreg(.gpr64).unwrap();
+        let v_i0 = f.new_vreg(.gpr64).unwrap();
+        let v_acc = f.new_vreg(.gpr64).unwrap();
+        let v_i = f.new_vreg(.gpr64).unwrap();
+        let v_tmp = f.new_vreg(.gpr64).unwrap();
+        let v_i_next = f.new_vreg(.gpr64).unwrap();
+        let v_a_next = f.new_vreg(.gpr64).unwrap();
+        let v_out = f.new_vreg(.gpr64).unwrap();
+
+        let e0 = f.push_inst(2u16, [MachOperand.def_reg(v_a0, .gpr64)].as_slice()).unwrap();
+        let e1 = f.push_inst(2u16, [MachOperand.def_reg(v_i0, .gpr64)].as_slice()).unwrap();
+        let e2 = f.push_inst(7u16, Slice<MachOperand>.empty(), .flags = jmp_f).unwrap();
+
+        -- In b1: `v_tmp` kills `v_acc` (`rax` becomes free!), then `v_i_next` is defined while
+        -- `v_i` (`rcx`) is STILL live for `l3: cmp v_i, v_i_next`!
+        let l0 =
+            f
+                .push_inst(
+                    1u16,
+                    [
+                        MachOperand.def_reg(v_tmp, .gpr64),
+                        MachOperand.use_reg(v_acc, .gpr64),
+                        MachOperand.use_reg(v_i, .gpr64),
+                    ]
+                        .as_slice(),
+                )
+                .unwrap();
+        let l1 =
+            f
+                .push_inst(
+                    1u16,
+                    [MachOperand.def_reg(v_i_next, .gpr64), MachOperand.use_reg(v_i, .gpr64)].as_slice(),
+                )
+                .unwrap();
+        let l2 =
+            f
+                .push_inst(
+                    1u16,
+                    [
+                        MachOperand.def_reg(v_a_next, .gpr64),
+                        MachOperand.use_reg(v_tmp, .gpr64),
+                        MachOperand.use_reg(v_i_next, .gpr64),
+                    ]
+                        .as_slice(),
+                )
+                .unwrap();
+        let l3 =
+            f
+                .push_inst(
+                    6u16,
+                    [MachOperand.use_reg(v_i, .gpr64), MachOperand.use_reg(v_i_next, .gpr64)].as_slice(),
+                    .flags = cmp_f,
+                )
+                .unwrap();
+        let l4 = f.push_inst(7u16, Slice<MachOperand>.empty(), .flags = jcc_f).unwrap();
+
+        let x0 =
+            f
+                .push_inst(8u16, [MachOperand.fixed_use_reg(v_out, .gpr64, rax)].as_slice(), .flags = ret_f)
+                .unwrap();
+
+        f
+            .set_block_contents(
+                b0,
+                [e0, e1, e2].as_slice(),
+                Slice<VReg>.empty(),
+                [b1].as_slice(),
+                Slice<MachBlockId>.empty(),
+                [v_a0, v_i0].as_slice(),
+            )
+            .unwrap();
+        f
+            .set_block_contents(
+                b1,
+                [l0, l1, l2, l3, l4].as_slice(),
+                [v_acc, v_i].as_slice(),
+                [b1, b2].as_slice(),
+                [b0, b1].as_slice(),
+                [v_a_next, v_i_next, v_a_next].as_slice(),
+            )
+            .unwrap();
+        f
+            .set_block_contents(
+                b2,
+                [x0].as_slice(),
+                [v_out].as_slice(),
+                Slice<MachBlockId>.empty(),
+                [b1].as_slice(),
+                Slice<VReg>.empty(),
+            )
+            .unwrap();
+
+        if mode == 0u32 {
+            let out = allocate_spl_dp(f.ref, target).unwrap();
+            std.panic.assert(out matches .solved { ... });
+        } else {
+            let _ = allocate_chordal(f.ref, target).unwrap();
+        }
+        verify_allocation(f.ref, target).unwrap();
+
+        -- Zero `r11` scratch cycle-break moves on the backedge `b1 -> b1` and at most 1 copy!
+        var backedge_copies = 0u32;
+        for eci in 0usize..f.edge_copies.len() {
+            let ec = f.edge_copies.get(eci).unwrap();
+            if ec.from_block == b1 and ec.to_block == b1 {
+                std.panic.assert(ec.src != r11_loc and ec.dst != r11_loc);
+                backedge_copies += 1u32;
+            }
+        }
+        std.panic.assert(backedge_copies <= 1u32);
+    }
+
+    -- Scenario 2: 3-var multi-block loop `b_hdr -> b_body -> b_join -> b_hdr` where all 3 vars
+    -- die at their own updates: transitive affinity + peer avoid achieves ZERO backedge copies!
+    for mode in 0u32..2u32 {
+        var f = MachFunc<>.new(sym);
+        let b0 = f.add_block().unwrap();
+        let bh = f.add_block(.is_loop_header = true, .loop_depth = 1u16, .exec_weight = 100u32).unwrap();
+        let bj = f.add_block(.loop_depth = 1u16, .exec_weight = 100u32).unwrap();
+        let bx = f.add_block().unwrap();
+        let s0 = f.add_spl(.leaf_block(b0)).unwrap();
+        let sh = f.add_spl(.leaf_block(bh)).unwrap();
+        let sj = f.add_spl(.leaf_block(bj)).unwrap();
+        let sx = f.add_spl(.leaf_block(bx)).unwrap();
+        let sb = f.add_spl(.seq_pair { first: sh, second: sj }).unwrap();
+        let sl = f.add_spl(.theta_loop { header: bh, body: sb, exit: bj, trip_hint: 64u32 }).unwrap();
+        let s_01 = f.add_spl(.seq_pair { first: s0, second: sl }).unwrap();
+        let s_root = f.add_spl(.seq_pair { first: s_01, second: sx }).unwrap();
+        f.spl_root = s_root;
+
+        let a0 = f.new_vreg(.gpr64).unwrap();
+        let b_0 = f.new_vreg(.gpr64).unwrap();
+        let c0 = f.new_vreg(.gpr64).unwrap();
+        let ha = f.new_vreg(.gpr64).unwrap();
+        let hb = f.new_vreg(.gpr64).unwrap();
+        let hc = f.new_vreg(.gpr64).unwrap();
+        let na = f.new_vreg(.gpr64).unwrap();
+        let nb = f.new_vreg(.gpr64).unwrap();
+        let nc = f.new_vreg(.gpr64).unwrap();
+        let ja = f.new_vreg(.gpr64).unwrap();
+        let jb = f.new_vreg(.gpr64).unwrap();
+        let jc = f.new_vreg(.gpr64).unwrap();
+        let xo = f.new_vreg(.gpr64).unwrap();
+
+        let i_a0 = f.push_inst(2u16, [MachOperand.def_reg(a0, .gpr64)].as_slice()).unwrap();
+        let i_b0 = f.push_inst(2u16, [MachOperand.def_reg(b_0, .gpr64)].as_slice()).unwrap();
+        let i_c0 = f.push_inst(2u16, [MachOperand.def_reg(c0, .gpr64)].as_slice()).unwrap();
+        let i_j0 = f.push_inst(7u16, Slice<MachOperand>.empty(), .flags = jmp_f).unwrap();
+
+        -- Note reverse update order (nc, nb, na) to stress peer avoid-mask!
+        let h_c =
+            f
+                .push_inst(
+                    1u16,
+                    [MachOperand.def_reg(nc, .gpr64), MachOperand.use_reg(hc, .gpr64)].as_slice(),
+                )
+                .unwrap();
+        let h_b =
+            f
+                .push_inst(
+                    1u16,
+                    [MachOperand.def_reg(nb, .gpr64), MachOperand.use_reg(hb, .gpr64)].as_slice(),
+                )
+                .unwrap();
+        let h_a =
+            f
+                .push_inst(
+                    1u16,
+                    [MachOperand.def_reg(na, .gpr64), MachOperand.use_reg(ha, .gpr64)].as_slice(),
+                )
+                .unwrap();
+        let h_j = f.push_inst(7u16, Slice<MachOperand>.empty(), .flags = jmp_f).unwrap();
+
+        let j_cmp =
+            f
+                .push_inst(
+                    6u16,
+                    [MachOperand.use_reg(ja, .gpr64), MachOperand.use_reg(jc, .gpr64)].as_slice(),
+                    .flags = cmp_f,
+                )
+                .unwrap();
+        let j_br = f.push_inst(7u16, Slice<MachOperand>.empty(), .flags = jcc_f).unwrap();
+
+        let x_ret =
+            f
+                .push_inst(8u16, [MachOperand.fixed_use_reg(xo, .gpr64, rax)].as_slice(), .flags = ret_f)
+                .unwrap();
+
+        f
+            .set_block_contents(
+                b0,
+                [i_a0, i_b0, i_c0, i_j0].as_slice(),
+                Slice<VReg>.empty(),
+                [bh].as_slice(),
+                Slice<MachBlockId>.empty(),
+                [a0, b_0, c0].as_slice(),
+            )
+            .unwrap();
+        f
+            .set_block_contents(
+                bh,
+                [h_c, h_b, h_a, h_j].as_slice(),
+                [ha, hb, hc].as_slice(),
+                [bj].as_slice(),
+                [b0, bj].as_slice(),
+                [na, nb, nc].as_slice(),
+            )
+            .unwrap();
+        f
+            .set_block_contents(
+                bj,
+                [j_cmp, j_br].as_slice(),
+                [ja, jb, jc].as_slice(),
+                [bh, bx].as_slice(),
+                [bh].as_slice(),
+                [ja, jb, jc, ja].as_slice(),
+            )
+            .unwrap();
+        f
+            .set_block_contents(
+                bx,
+                [x_ret].as_slice(),
+                [xo].as_slice(),
+                Slice<MachBlockId>.empty(),
+                [bj].as_slice(),
+                Slice<VReg>.empty(),
+            )
+            .unwrap();
+
+        if mode == 0u32 {
+            let out = allocate_spl_dp(f.ref, target).unwrap();
+            std.panic.assert(out matches .solved { ... });
+        } else {
+            let _ = allocate_chordal(f.ref, target).unwrap();
+        }
+        verify_allocation(f.ref, target).unwrap();
+
+        -- Zero copies on BOTH internal loop edge `bh -> bj` AND backedge `bj -> bh`!
+        var loop_copies = 0u32;
+        for eci in 0usize..f.edge_copies.len() {
+            let ec = f.edge_copies.get(eci).unwrap();
+            if (ec.from_block == bh and ec.to_block == bj) or (ec.from_block == bj and ec.to_block == bh) {
+                loop_copies += 1u32;
+            }
+        }
+        std.panic.assert_eq(loop_copies, 0u32);
+    }
+}
