@@ -139,7 +139,7 @@ Flurry 是一门面向系统级编程的语言，在正确性、性能、抽象�
 | [安全等级](program-verification/safety.md) | 三个等级的语义、调用规则、安全哲学 |
 | [程序验证与结构化程序观测构想](program-verification/design-vision.md) | OSL + host IIR、渐进验证、RV 与 SPO（自举后构想） |
 | [Flurry 的 Lean 语义与 OSL 验证设计](program-verification/lean-osl.md) | 有限语义、渐进验证与渐近成本证明 |
-| [Proposal 0014 · Matching μ-Logic 编译期证明框架](proposal/0014-comptime-matching-mu-logic.md) | 待审查。Flurry DSL、独立证书检查与具体 host IIR 的证明义务 |
+| [Proposal 0014 · Matching μ-Logic 编译期证明框架](proposal/0014-comptime-matching-mu-logic.md) | 已批准进入阶段 A。独立重放内核与参考检查器 |
 
 ### 7. 流水线映射
 
