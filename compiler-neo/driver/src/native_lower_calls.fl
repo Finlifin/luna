@@ -192,6 +192,13 @@ impl:calls FlowLowerer {
         if pool.tag_of(ty.term()) == RawTermTag.effect_qualified {
             let ctx = self.active_ctx.*.ok_or(DriverErr.CompilationFailed)!;
             args.push(ctx);
+        } else if self.unit_syms.*.callee_takes_ctx(u.callee_for(inst), c.target) {
+            let ctx = if self.active_ctx.* is cur? do {
+                cur
+            } else {
+                self.emit_const_int(rid, self.ty_u64.*, 0u64, span)
+            }
+            args.push(ctx);
         }
         let val_ty = TypeId.from_term(pool, unwrap_effect_term(pool, ty.term())).unwrap_or(ty);
         let callee_sym = self.lookup_inst_callee_symbol(inst, c.target);
@@ -1627,7 +1634,7 @@ impl:calls FlowLowerer {
         self.emit_mem_store(rid, vtable, owner_v, self.ty_u64.*, OSDC_POOL_OWNER_OFF, false, span, inst);
 
         let saved_ctx = self.active_ctx.*;
-        let ctx = if saved_ctx is cur? do { cur } else { self.emit_root_task_context(rid, span, inst) }
+        let ctx = self.emit_cont_or_fallback_ctx(rid, span, inst)!;
         let outer_pool = self.emit_mem_load(rid, ctx, OSDC_CTX_POOL_OFF, self.ty_u64.*, false, span, inst);
         self.emit_mem_store(rid, ctx, vtable, self.ty_u64.*, OSDC_CTX_POOL_OFF, false, span, inst);
         self.active_ctx.* = ctx;
@@ -1666,7 +1673,7 @@ impl:calls FlowLowerer {
                 .as(usize);
 
         let saved_ctx = self.active_ctx.*;
-        let ctx = if saved_ctx is cur? do { cur } else { self.emit_root_task_context(rid, span, inst) }
+        let ctx = self.emit_cont_or_fallback_ctx(rid, span, inst)!;
         let frame = self.emit_capture_frame(rid, span, inst);
         let parent_n_locals = self.local_slots.len();
 

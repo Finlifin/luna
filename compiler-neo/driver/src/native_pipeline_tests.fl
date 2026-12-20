@@ -743,6 +743,22 @@ test p13_wave5_multifile_incremental_hotpatch_and_sig_change_fallback {
     std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 3u32);
     std.panic.assert_eq(run_built_elf(bin_path.as_str()), 84i32);
 
+    -- 3c-2. Comment-only edit in `mod_c.fl` must hit zero-elab fast path (`patch_generation` stays 3).
+    std
+        .fs
+        .write_str(
+            mod_c_path.as_str(),
+            "-- comment-only edit\npub fn leaf_c(x: i32) -> i32 { x + 6i32 }\npub fn run_c(x: i32) -> i32 { leaf_c(x) }\n",
+        )
+        .unwrap();
+    std
+        .panic
+        .assert(
+            native_hotpatch.try_pre_read_fast_hotpatch(DriverCommand.build_cmd(.native_object), req, opts),
+        );
+    std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 3u32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 84i32);
+
     -- 3d. Adding a new `.fl` file in a watched dir MUST invalidate pre-read fast path (zero stale skip).
     let mod_d_path = join_paths(src_dir.as_str(), "mod_d.fl");
     std.fs.write_str(mod_d_path.as_str(), "pub fn extra() -> i32 { 1i32 }\n").unwrap();
@@ -1041,4 +1057,272 @@ test wave8_stage_b_osdc_effects_direct_and_capturing_e2e {
 
     -- (10 + 2) + 9 + 11 + 10 = 42
     assert_native_tpde_and_max_opt_exit("stage-b-osdc", source, 42i32);
+}
+
+test wave9_escaping_continuation_intrinsics_and_control_panic_e2e {
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let sysroot_dir = join_paths(scratch.path.as_str(), "mini_sysroot");
+    let attrs_dir = join_paths(sysroot_dir.as_str(), "attrs");
+    let builtin_dir = join_paths(sysroot_dir.as_str(), "builtin");
+    let build_dir = join_paths(sysroot_dir.as_str(), "build");
+    let meta_dir = join_paths(sysroot_dir.as_str(), "meta");
+    let std_dir = join_paths(sysroot_dir.as_str(), "std");
+    let verif_dir = join_paths(sysroot_dir.as_str(), "verification");
+    std.fs.create_dir_all(attrs_dir.as_str()).unwrap();
+    std.fs.create_dir_all(builtin_dir.as_str()).unwrap();
+    std.fs.create_dir_all(build_dir.as_str()).unwrap();
+    std.fs.create_dir_all(meta_dir.as_str()).unwrap();
+    std.fs.create_dir_all(std_dir.as_str()).unwrap();
+    std.fs.create_dir_all(verif_dir.as_str()).unwrap();
+
+    std
+        .fs
+        .write_str(
+            join_paths(attrs_dir.as_str(), "lib.fl").as_str(),
+            "pub mod prelude {}\n"
+            "pub mod compilation {\n"
+            "    pub const intrinsic_enum = { __flurry_intrinsic_enum: true }\n"
+            "}\n",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            join_paths(builtin_dir.as_str(), "lib.fl").as_str(),
+            "pub mod prelude {}\n"
+            "pub trait Linear {}\n"
+            "pub trait Once :- Linear {}\n"
+            "impl Once for T where T {}\n"
+            "pub trait Drop {\n"
+            "    fn drop(*self);\n"
+            "}\n"
+            "pub trait Clone :- Once {\n"
+            "    fn clone(*self) -> Self;\n"
+            "}\n"
+            "pub trait Copy :- Clone {}\n"
+            "impl Clone for i32 { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for i32 {}\n"
+            "impl Clone for u64 { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for u64 {}\n"
+            "impl Clone for usize { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for usize {}\n"
+            "impl Clone for bool { fn clone(*self) -> Self { self.* } }\n"
+            "impl Copy for bool {}\n"
+            "pub mod target {\n"
+            "    ^attrs.compilation.intrinsic_enum\n"
+            "    pub enum Continuation {\n"
+            "        resume_raw,\n"
+            "        abort_raw,\n"
+            "        crosses_c_frame,\n"
+            "        origin_thread_id,\n"
+            "        ev_capture_slice,\n"
+            "        ev_swap_ancestor,\n"
+            "    }\n"
+            "    ^attrs.compilation.intrinsic_enum\n"
+            "    pub enum Control {\n"
+            "        panic,\n"
+            "        abort,\n"
+            "    }\n"
+            "    ^attrs.compilation.intrinsic_enum\n"
+            "    pub enum Memory {\n"
+            "        ptr_addr,\n"
+            "    }\n"
+            "}\n"
+            "pub unsafe fn resume_raw(k: Continuation, arg_addr: usize, out_addr: usize) -> usize {\n"
+            "    target.Continuation.resume_raw'intrinsic(k, arg_addr, out_addr).as(usize)\n"
+            "}\n"
+            "pub unsafe fn abort_raw(k: Continuation) {\n"
+            "    target.Continuation.abort_raw'intrinsic(k);\n"
+            "}\n"
+            "pub fn crosses_c_frame(k: *Continuation) -> bool {\n"
+            "    unsafe { target.Continuation.crosses_c_frame'intrinsic(k).as(bool) }\n"
+            "}\n"
+            "pub fn origin_thread_id(k: *Continuation) -> u64 {\n"
+            "    unsafe { target.Continuation.origin_thread_id'intrinsic(k).as(u64) }\n"
+            "}\n"
+            "pub unsafe fn ev_capture_slice(out_cont: *usize, out_head: *usize) {\n"
+            "    target.Continuation.ev_capture_slice'intrinsic(out_cont, out_head);\n"
+            "}\n"
+            "pub unsafe fn ev_swap_ancestor(new_anc: usize) -> usize {\n"
+            "    target.Continuation.ev_swap_ancestor'intrinsic(new_anc).as(usize)\n"
+            "}\n"
+            "pub fn runtime_panic(msg: str) -> NoReturn {\n"
+            "    unsafe { target.Control.panic'intrinsic(msg).as(NoReturn) }\n"
+            "}\n"
+            "pub unsafe fn ptr_addr(ptr: *T) -> usize where T: Type {\n"
+            "    target.Memory.ptr_addr'intrinsic(ptr).as(usize)\n"
+            "}\n",
+        )
+        .unwrap();
+    std.fs.write_str(join_paths(build_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std.fs.write_str(join_paths(meta_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std.fs.write_str(join_paths(std_dir.as_str(), "lib.fl").as_str(), "-- empty\n").unwrap();
+    std.fs.write_str(join_paths(verif_dir.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+
+    let src_path = join_paths(scratch.path.as_str(), "cont_e2e.fl");
+    let source =
+        "effect yield_step(v: i32, catch k: Continuation) -> i32;\n"
+        "effect inner_ask(v: i32) -> i32;\n"
+        "enum CoroState {\n"
+        "    done(i32),\n"
+        "    suspended(i32, Continuation),\n"
+        "}\n"
+        "fn single_coro(seed: i32) -> #yield_step CoroState {\n"
+        "    let d = yield_step(seed)#;\n"
+        "    CoroState.done(seed + d)\n"
+        "}\n"
+        "fn multi_coro(seed: i32) -> #yield_step CoroState {\n"
+        "    let d0 = yield_step(seed)#;\n"
+        "    let mid = seed + d0;\n"
+        "    let d1 = yield_step(mid)#;\n"
+        "    CoroState.done(mid + d1)\n"
+        "}\n"
+        "fn spawn_single(seed: i32) -> CoroState {\n"
+        "    single_coro(seed)# {\n"
+        "        yield_step(v, k) => CoroState.suspended(v, k),\n"
+        "    }\n"
+        "}\n"
+        "fn spawn_multi(seed: i32) -> CoroState {\n"
+        "    multi_coro(seed)# {\n"
+        "        yield_step(v, k) => CoroState.suspended(v, k),\n"
+        "    }\n"
+        "}\n"
+        "fn resume_multi_raw(k: Continuation, arg_val: i32) -> #yield_step CoroState {\n"
+        "    var arg = arg_val;\n"
+        "    var out = CoroState.done(0i32);\n"
+        "    let ctrl = unsafe { builtin.resume_raw(k, builtin.ptr_addr(arg.ref), builtin.ptr_addr(out.ref)) }\n"
+        "    if ctrl != 0usize {\n"
+        "        builtin.runtime_panic(\"unexpected residual continuation\");\n"
+        "    }\n"
+        "    out\n"
+        "}\n"
+        "fn resume_multi(k: Continuation, arg_val: i32) -> CoroState {\n"
+        "    resume_multi_raw(k, arg_val)# {\n"
+        "        yield_step(v, next_k) => CoroState.suspended(v, next_k),\n"
+        "    }\n"
+        "}\n"
+        "fn inner_probe_body() -> #inner_ask i32 {\n"
+        "    var c_in: usize = 0usize;\n"
+        "    var h_in: usize = 0usize;\n"
+        "    unsafe { builtin.ev_capture_slice(c_in.ref, h_in.ref); }\n"
+        "    let ask_v = inner_ask(1i32)#;\n"
+        "    if c_in != 0usize and h_in != 0usize and ask_v == 2i32 { 2i32 } else { 0i32 }\n"
+        "}\n"
+        "fn ev_probe_cap() -> #yield_step i32 {\n"
+        "    var c_no: usize = 1usize;\n"
+        "    var h_no: usize = 1usize;\n"
+        "    unsafe { builtin.ev_capture_slice(c_no.ref, h_no.ref); }\n"
+        "    let p1 = unsafe { builtin.ev_swap_ancestor(0x55AAusize) }\n"
+        "    let p2 = unsafe { builtin.ev_swap_ancestor(p1) }\n"
+        "    let inner_ok = inner_probe_body()# {\n"
+        "        inner_ask(v) => v + 1i32,\n"
+        "    };\n"
+        "    let y = yield_step(1i32)#;\n"
+        "    if c_no == 0usize and h_no == 0usize and p1 == 0usize and p2 == 0x55AAusize and y == 1i32 {\n"
+        "        inner_ok + 2i32\n"
+        "    } else {\n"
+        "        0i32\n"
+        "    }\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    var r_single: i32 = 0i32;\n"
+        "    var meta_ok: i32 = 0i32;\n"
+        "    spawn_single(7i32) match {\n"
+        "        .suspended(v0, k0) => {\n"
+        "            let tid = builtin.origin_thread_id(k0.ref);\n"
+        "            let crosses = builtin.crosses_c_frame(k0.ref);\n"
+        "            if v0 == 7i32 and tid != 0u64 and not crosses {\n"
+        "                meta_ok = 4i32;\n"
+        "            }\n"
+        "            var arg: i32 = 10i32;\n"
+        "            var out = CoroState.done(0i32);\n"
+        "            let ctrl = unsafe { builtin.resume_raw(k0, builtin.ptr_addr(arg.ref), builtin.ptr_addr(out.ref)) }\n"
+        "            if ctrl == 0usize {\n"
+        "                out match {\n"
+        "                    .done(v) => r_single = v,\n"
+        "                    .suspended(_, rem) => unsafe { builtin.abort_raw(rem); },\n"
+        "                }\n"
+        "            }\n"
+        "        },\n"
+        "        .done(_) => {},\n"
+        "    }\n"
+        "\n"
+        "    var r_multi: i32 = 0i32;\n"
+        "    spawn_multi(3i32) match {\n"
+        "        .suspended(v0, k0) => {\n"
+        "            if v0 == 3i32 {\n"
+        "                resume_multi(k0, 4i32) match {\n"
+        "                    .suspended(v1, k1) => {\n"
+        "                        if v1 == 7i32 {\n"
+        "                            resume_multi(k1, 5i32) match {\n"
+        "                                .done(vf) => r_multi = vf,\n"
+        "                                .suspended(_, rem) => unsafe { builtin.abort_raw(rem); },\n"
+        "                            }\n"
+        "                        } else {\n"
+        "                            unsafe { builtin.abort_raw(k1); }\n"
+        "                        }\n"
+        "                    },\n"
+        "                    .done(_) => {},\n"
+        "                }\n"
+        "            } else {\n"
+        "                unsafe { builtin.abort_raw(k0); }\n"
+        "            }\n"
+        "        },\n"
+        "        .done(_) => {},\n"
+        "    }\n"
+        "\n"
+        "    -- Explicitly abort an escaping continuation without resuming it.\n"
+        "    spawn_multi(100i32) match {\n"
+        "        .suspended(_, k_abort) => unsafe { builtin.abort_raw(k_abort); },\n"
+        "        .done(_) => {},\n"
+        "    }\n"
+        "\n"
+        "    var c0: usize = 9usize;\n"
+        "    var h0: usize = 9usize;\n"
+        "    unsafe { builtin.ev_capture_slice(c0.ref, h0.ref); }\n"
+        "    let anc0 = unsafe { builtin.ev_swap_ancestor(123usize) }\n"
+        "    let cap_ev = ev_probe_cap()# {\n"
+        "        yield_step(v, k) => { resume v; },\n"
+        "    };\n"
+        "    let ev_ok = if c0 == 0usize and h0 == 0usize and anc0 == 0usize { cap_ev + 2i32 } else { 0i32 };\n"
+        "    let safe_v = if r_single == 999i32 { builtin.runtime_panic(\"unreachable\") } else { 3i32 };\n"
+        "    r_single + r_multi + meta_ok + ev_ok + safe_v\n"
+        "}\n";
+    std.fs.write_str(src_path.as_str(), source).unwrap();
+
+    let backends = [BackendKind.tpde, BackendKind.max_opt];
+    let levels = [0u8, 3u8];
+    for i in 0usize..2usize {
+        var opts = SessionOptions.default_options();
+        opts.no_cache = true;
+        opts.backend = backends[i].*;
+        opts.opt_level = levels[i].*;
+        if backends[i].* == BackendKind.max_opt {
+            opts.target_cpu = TargetCpuProfile.x86_64_v3;
+        }
+        var engine = DriverEngine.new(opts);
+        let res =
+            engine
+                .execute_semantic(
+                    .run_cmd,
+                    SemanticRequest { path: src_path.as_str(), sysroot: sysroot_dir.as_str() },
+                )
+                .unwrap();
+        if not res.diagnostics.is_empty() {
+            let d0 = res.diagnostics[0usize];
+            std
+                .panic
+                .panic(
+                    "wave9 cont-e2e backend={} unexpected diag count={} code={} msg={}",
+                    i,
+                    res.diagnostics.len(),
+                    d0.code.number.*,
+                    d0.message.as_str(),
+                );
+        }
+
+        -- 17 + 12 + 4 + 6 + 3 = 42
+        std.panic.assert_eq(res.exit_code, 42i32);
+    }
 }

@@ -71,6 +71,27 @@ const SIMD_SUB_REDUCE_MAX_U: u32 = 45u32;
 const SIMD_SUB_INTERLEAVE_LO: u32 = 46u32;
 const SIMD_SUB_INTERLEAVE_HI: u32 = 47u32;
 
+-- Byte-accurate OSDC `TaskContext`, `EvidenceBinding`, `DropNode`, and `ContFrame`
+-- offsets matching `flurry_rt/src/abi_types.fl` and `native_pipeline_lower.fl`.
+const CONT_CTX_ACTIVE_CONT_OFF: i32 = 8i32;
+const CONT_CTX_TASK_ID_OFF: i32 = 40i32;
+const CONT_CTX_EVIDENCE_HEAD_OFF: i32 = 48i32;
+const CONT_CTX_ANCESTOR_OFF: i32 = 56i32;
+
+const CONT_EV_OWNER_OFF: i32 = 40i32;
+
+const CONT_DROP_NODE_PREV_OFF: i32 = 0i32;
+const CONT_DROP_NODE_KIND_OFF: i32 = 28i32;
+const CONT_CLEANUP_DROP: u64 = 0u64;
+const CONT_CLEANUP_BOUNDARY: u64 = 1u64;
+
+const CONT_CF_INNER_CLEANUP_HEAD_OFF: i32 = 88i32;
+const CONT_CF_INNER_TASK_ID_OFF: i32 = 128i32;
+const CONT_CF_INNER_EV_HEAD_OFF: i32 = 136i32;
+const CONT_CF_ANSWER_BYTES_OFF: i32 = 176i32;
+const CONT_CF_CHILD_OFF: i32 = 192i32;
+const CONT_CF_ORIGIN_THREAD_OFF: i32 = 224i32;
+
 pure fn intrinsic_wrapping_binop(op: IntrinsicOperation) -> ?FlowIntBinOp {
     op match {
         .wrapping_add => FlowIntBinOp.int_add,
@@ -1373,10 +1394,6 @@ impl:intrinsics FlowLowerer {
                         );
                 self.emit_mem_load(rid, elem_ptr, 0i32, self.ty_u8.*, false, span, inst)
             },
-            .abort => {
-                let sym = intern_driver_sym(self.fc.*, "flurry_runtime_abort")!;
-                self.emit_apply_direct(rid, sym, ty, Slice<FlowValId>.empty(), span, inst)
-            },
             .mem_raw_read or .mem_ptr_read or .mem_read_unaligned
                 if args.len()
                     >= 1usize => self.emit_mem_load(rid, args[0usize].*, 0i32, ty, false, span, inst),
@@ -1442,6 +1459,561 @@ impl:intrinsics FlowLowerer {
                     return slot;
                 }
                 self.emit_const_int(rid, ty, 0u64, span)
+            },
+            _ => null,
+        }
+    }
+
+    fn emit_cont_or_fallback_ctx(
+        *self,
+        rid: FlowRegionId,
+        span: ItemRelSpan,
+        origin: ?IirInstId,
+    ) -> !DriverErr FlowValId {
+        if self.active_ctx.* is ctx_arg? do {
+            let ctx_slot = self.alloc_root_stack_slot(8u32, span);
+            self.emit_mem_store(rid, ctx_slot, ctx_arg, self.ty_u64.*, 0i32, false, span, origin);
+            let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+            let is_null = self.emit_scalar_cmp(rid, .eq, self.ty_bool.*, ctx_arg, zero, span, origin);
+            let fb_rid = self.alloc_child_region(rid, .gamma);
+            let live_rid = self.alloc_child_region(rid, .gamma);
+            let fb_ctx = self.emit_root_task_context(fb_rid, span, origin);
+            self.emit_mem_store(fb_rid, ctx_slot, fb_ctx, self.ty_u64.*, 0i32, false, span, origin);
+            let _ = self.emit_gamma_branch(rid, is_null, fb_rid, live_rid, true, span, origin)!;
+            return self.emit_mem_load(rid, ctx_slot, 0i32, self.ty_u64.*, false, span, origin);
+        }
+        self.emit_root_task_context(rid, span, origin)
+    }
+
+    fn try_lower_intrinsic_cont_or_control(
+        *self,
+        rid: FlowRegionId,
+        op: IntrinsicOperation,
+        args: Slice<FlowValId>,
+        ty: TypeId,
+        span: ItemRelSpan,
+        inst: IirInstId,
+    ) -> !DriverErr ?FlowValId {
+        op match {
+            .cont_resume_raw if args.len() >= 3usize => {
+                self.mark_uses_effect_rt(true);
+                self.call_facts.osdc_suspend_count.* += 1u32;
+
+                let k_in = args[0usize].*;
+                let arg_addr = args[1usize].*;
+                let out_addr = args[2usize].*;
+                let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+
+                -- Guard against null continuation handle (`k == 0`).
+                let is_null_k = self.emit_scalar_cmp(rid, .eq, self.ty_bool.*, k_in, zero, span, inst);
+                let null_k_rid = self.alloc_child_region(rid, .gamma);
+                let ok_k_rid = self.alloc_child_region(rid, .gamma);
+                self.emit_runtime_trap(null_k_rid, span, inst);
+                let _ = self.emit_gamma_branch(rid, is_null_k, null_k_rid, ok_k_rid, true, span, inst)!;
+
+                -- Guard against null answer buffer when `k.answer_bytes != 0`.
+                let ans_len =
+                    self
+                        .emit_mem_load(
+                            rid,
+                            k_in,
+                            CONT_CF_ANSWER_BYTES_OFF,
+                            self.ty_u64.*,
+                            false,
+                            span,
+                            inst,
+                        );
+                let need_arg = self.emit_scalar_cmp(rid, .ne, self.ty_bool.*, ans_len, zero, span, inst);
+                let arg_is_null =
+                    self.emit_scalar_cmp(rid, .eq, self.ty_bool.*, arg_addr, zero, span, inst);
+                let bad_arg =
+                    self
+                        .emit_int_binop(
+                            rid,
+                            FlowIntBinOp.bit_and,
+                            .wrapping,
+                            self.ty_bool.*,
+                            need_arg,
+                            arg_is_null,
+                            span,
+                            inst,
+                        );
+                let bad_arg_rid = self.alloc_child_region(rid, .gamma);
+                let ok_arg_rid = self.alloc_child_region(rid, .gamma);
+                self.emit_runtime_trap(bad_arg_rid, span, inst);
+                let _ = self.emit_gamma_branch(rid, bad_arg, bad_arg_rid, ok_arg_rid, true, span, inst)!;
+
+                -- Claim `k` and stage resume answer bytes before driving execution.
+                let prep_sym = intern_driver_sym(self.fc.*, "flurry_cont_prepare")!;
+                let prep_args = [k_in, arg_addr, ans_len];
+                let _ =
+                    self.emit_apply_direct(rid, prep_sym, self.ty_unit.*, prep_args.as_slice(), span, inst);
+
+                let ctx = self.emit_cont_or_fallback_ctx(rid, span, inst)!;
+                let cur_k_slot = self.alloc_root_stack_slot(8u32, span);
+                let res_slot = self.alloc_root_stack_slot(8u32, span);
+                let keep_slot = self.alloc_root_stack_slot(8u32, span);
+                self.emit_mem_store(rid, cur_k_slot, k_in, self.ty_u64.*, 0i32, false, span, inst);
+                self.emit_mem_store(rid, res_slot, zero, self.ty_u64.*, 0i32, false, span, inst);
+
+                -- Drive `k`; if an enclosing capturing handler is active (`ctx.active_cont != 0`),
+                -- forward subsequent suspensions through `flurry_cont_forward` and re-drive until done.
+                let loop_rid = self.alloc_child_region(rid, .theta);
+                let ck = self.emit_mem_load(loop_rid, cur_k_slot, 0i32, self.ty_u64.*, false, span, inst);
+                let caller_ev =
+                    self
+                        .emit_mem_load(
+                            loop_rid,
+                            ctx,
+                            CONT_CTX_EVIDENCE_HEAD_OFF,
+                            self.ty_u64.*,
+                            false,
+                            span,
+                            inst,
+                        );
+                let caller_tid =
+                    self
+                        .emit_mem_load(
+                            loop_rid,
+                            ctx,
+                            CONT_CTX_TASK_ID_OFF,
+                            self.ty_u64.*,
+                            false,
+                            span,
+                            inst,
+                        );
+                self
+                    .emit_mem_store(
+                        loop_rid,
+                        ck,
+                        caller_ev,
+                        self.ty_u64.*,
+                        CONT_CF_INNER_EV_HEAD_OFF,
+                        false,
+                        span,
+                        inst,
+                    );
+                self
+                    .emit_mem_store(
+                        loop_rid,
+                        ck,
+                        caller_tid,
+                        self.ty_u64.*,
+                        CONT_CF_INNER_TASK_ID_OFF,
+                        false,
+                        span,
+                        inst,
+                    );
+
+                let cont_sym = intern_driver_sym(self.fc.*, "flurry_cont_continue")!;
+                let cont_args = [ck, out_addr, ctx];
+                let next_k =
+                    self
+                        .emit_apply_direct(
+                            loop_rid,
+                            cont_sym,
+                            self.ty_u64.*,
+                            cont_args.as_slice(),
+                            span,
+                            inst,
+                        );
+                self.emit_mem_store(loop_rid, res_slot, next_k, self.ty_u64.*, 0i32, false, span, inst);
+
+                let z_loop = self.emit_const_int(loop_rid, self.ty_u64.*, 0u64, span);
+                self.emit_mem_store(loop_rid, keep_slot, z_loop, self.ty_u64.*, 0i32, false, span, inst);
+                let has_next =
+                    self.emit_scalar_cmp(loop_rid, .ne, self.ty_bool.*, next_k, z_loop, span, inst);
+                let caller_act =
+                    self
+                        .emit_mem_load(
+                            loop_rid,
+                            ctx,
+                            CONT_CTX_ACTIVE_CONT_OFF,
+                            self.ty_u64.*,
+                            false,
+                            span,
+                            inst,
+                        );
+                let has_parent =
+                    self.emit_scalar_cmp(loop_rid, .ne, self.ty_bool.*, caller_act, z_loop, span, inst);
+                let should_fwd =
+                    self
+                        .emit_int_binop(
+                            loop_rid,
+                            FlowIntBinOp.bit_and,
+                            .wrapping,
+                            self.ty_bool.*,
+                            has_next,
+                            has_parent,
+                            span,
+                            inst,
+                        );
+
+                let fwd_rid = self.alloc_child_region(loop_rid, .gamma);
+                let stop_rid = self.alloc_child_region(loop_rid, .gamma);
+                let fwd_sym = intern_driver_sym(self.fc.*, "flurry_cont_forward")!;
+                let fwd_args = [ctx, next_k];
+                let _ =
+                    self
+                        .emit_apply_direct(
+                            fwd_rid,
+                            fwd_sym,
+                            self.ty_unit.*,
+                            fwd_args.as_slice(),
+                            span,
+                            inst,
+                        );
+                self.emit_mem_store(fwd_rid, cur_k_slot, next_k, self.ty_u64.*, 0i32, false, span, inst);
+                let one_fwd = self.emit_const_int(fwd_rid, self.ty_u64.*, 1u64, span);
+                self.emit_mem_store(fwd_rid, keep_slot, one_fwd, self.ty_u64.*, 0i32, false, span, inst);
+                let _ = self.emit_gamma_branch(loop_rid, should_fwd, fwd_rid, stop_rid, true, span, inst)!;
+
+                let keep_raw =
+                    self.emit_mem_load(loop_rid, keep_slot, 0i32, self.ty_u64.*, false, span, inst);
+                let keep_loop =
+                    self.emit_scalar_cmp(loop_rid, .ne, self.ty_bool.*, keep_raw, z_loop, span, inst);
+                let lres = [keep_loop];
+                self.set_region_results(loop_rid, lres.as_slice())!;
+                let lrids = [loop_rid];
+                let laux = [loop_rid.raw_u32()];
+                let _ =
+                    self
+                        .emit_structured_control(
+                            rid,
+                            .theta_loop,
+                            FlowNodeFlags.PURE_PACKET,
+                            Slice<FlowValId>.empty(),
+                            lrids.as_slice(),
+                            laux.as_slice(),
+                            true,
+                            span,
+                            inst,
+                        )!;
+                self.emit_mem_load(rid, res_slot, 0i32, ty, false, span, inst)
+            },
+            .cont_abort_raw if args.len() >= 1usize => {
+                self.mark_uses_effect_rt(true);
+                let k_in = args[0usize].*;
+                let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+                let non_null = self.emit_scalar_cmp(rid, .ne, self.ty_bool.*, k_in, zero, span, inst);
+                let abort_rid = self.alloc_child_region(rid, .gamma);
+                let skip_rid = self.alloc_child_region(rid, .gamma);
+                let ctx = self.emit_cont_or_fallback_ctx(abort_rid, span, inst)!;
+                let abort_sym = intern_driver_sym(self.fc.*, "flurry_cont_abort")!;
+                let abort_args = [k_in, ctx];
+                let _ =
+                    self
+                        .emit_apply_direct(
+                            abort_rid,
+                            abort_sym,
+                            self.ty_unit.*,
+                            abort_args.as_slice(),
+                            span,
+                            inst,
+                        );
+                let _ = self.emit_gamma_branch(rid, non_null, abort_rid, skip_rid, true, span, inst)!;
+                self.emit_const_unit(rid, span)
+            },
+            .cont_crosses_c_frame if args.len() >= 1usize => {
+                let res_slot = self.alloc_root_stack_slot(8u32, span);
+                let frame_slot = self.alloc_root_stack_slot(8u32, span);
+                let node_slot = self.alloc_root_stack_slot(8u32, span);
+                let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+                self.emit_mem_store(rid, res_slot, zero, self.ty_u64.*, 0i32, false, span, inst);
+                let handle =
+                    self.emit_mem_load(rid, args[0usize].*, 0i32, self.ty_u64.*, false, span, inst);
+                self.emit_mem_store(rid, frame_slot, handle, self.ty_u64.*, 0i32, false, span, inst);
+                let has_frame = self.emit_scalar_cmp(rid, .ne, self.ty_bool.*, handle, zero, span, inst);
+
+                let walk_rid = self.alloc_child_region(rid, .gamma);
+                let skip_rid = self.alloc_child_region(rid, .gamma);
+                let outer_rid = self.alloc_child_region(walk_rid, .theta);
+
+                let cur_f =
+                    self.emit_mem_load(outer_rid, frame_slot, 0i32, self.ty_u64.*, false, span, inst);
+                let head =
+                    self
+                        .emit_mem_load(
+                            outer_rid,
+                            cur_f,
+                            CONT_CF_INNER_CLEANUP_HEAD_OFF,
+                            self.ty_u64.*,
+                            false,
+                            span,
+                            inst,
+                        );
+                self.emit_mem_store(outer_rid, node_slot, head, self.ty_u64.*, 0i32, false, span, inst);
+                let z_out = self.emit_const_int(outer_rid, self.ty_u64.*, 0u64, span);
+                let has_node =
+                    self.emit_scalar_cmp(outer_rid, .ne, self.ty_bool.*, head, z_out, span, inst);
+
+                let inner_enter = self.alloc_child_region(outer_rid, .gamma);
+                let inner_skip = self.alloc_child_region(outer_rid, .gamma);
+                let inner_rid = self.alloc_child_region(inner_enter, .theta);
+
+                let cur_n =
+                    self.emit_mem_load(inner_rid, node_slot, 0i32, self.ty_u64.*, false, span, inst);
+                let kind =
+                    self
+                        .emit_mem_load(
+                            inner_rid,
+                            cur_n,
+                            CONT_DROP_NODE_KIND_OFF,
+                            self.ty_u32.*,
+                            false,
+                            span,
+                            inst,
+                        );
+                let k_drop = self.emit_const_int(inner_rid, self.ty_u32.*, CONT_CLEANUP_DROP, span);
+                let is_drop =
+                    self.emit_scalar_cmp(inner_rid, .eq, self.ty_bool.*, kind, k_drop, span, inst);
+                let drop_rid = self.alloc_child_region(inner_rid, .gamma);
+                let non_drop_rid = self.alloc_child_region(inner_rid, .gamma);
+
+                let prev_n =
+                    self
+                        .emit_mem_load(
+                            drop_rid,
+                            cur_n,
+                            CONT_DROP_NODE_PREV_OFF,
+                            self.ty_u64.*,
+                            false,
+                            span,
+                            inst,
+                        );
+                self.emit_mem_store(drop_rid, node_slot, prev_n, self.ty_u64.*, 0i32, false, span, inst);
+
+                let k_bound = self.emit_const_int(non_drop_rid, self.ty_u32.*, CONT_CLEANUP_BOUNDARY, span);
+                let is_barrier =
+                    self.emit_scalar_cmp(non_drop_rid, .ne, self.ty_bool.*, kind, k_bound, span, inst);
+                let hit_rid = self.alloc_child_region(non_drop_rid, .gamma);
+                let bound_rid = self.alloc_child_region(non_drop_rid, .gamma);
+                let one_hit = self.emit_const_int(hit_rid, self.ty_u64.*, 1u64, span);
+                self.emit_mem_store(hit_rid, res_slot, one_hit, self.ty_u64.*, 0i32, false, span, inst);
+                let _ =
+                    self.emit_gamma_branch(non_drop_rid, is_barrier, hit_rid, bound_rid, true, span, inst)!;
+                let z_nd = self.emit_const_int(non_drop_rid, self.ty_u64.*, 0u64, span);
+                self.emit_mem_store(non_drop_rid, node_slot, z_nd, self.ty_u64.*, 0i32, false, span, inst);
+
+                let _ =
+                    self.emit_gamma_branch(inner_rid, is_drop, drop_rid, non_drop_rid, true, span, inst)!;
+                let next_n =
+                    self.emit_mem_load(inner_rid, node_slot, 0i32, self.ty_u64.*, false, span, inst);
+                let z_in = self.emit_const_int(inner_rid, self.ty_u64.*, 0u64, span);
+                let keep_in =
+                    self.emit_scalar_cmp(inner_rid, .ne, self.ty_bool.*, next_n, z_in, span, inst);
+                let in_res = [keep_in];
+                self.set_region_results(inner_rid, in_res.as_slice())!;
+                let in_rids = [inner_rid];
+                let in_aux = [inner_rid.raw_u32()];
+                let _ =
+                    self
+                        .emit_structured_control(
+                            inner_enter,
+                            .theta_loop,
+                            FlowNodeFlags.PURE_PACKET,
+                            Slice<FlowValId>.empty(),
+                            in_rids.as_slice(),
+                            in_aux.as_slice(),
+                            true,
+                            span,
+                            inst,
+                        )!;
+                let _ =
+                    self.emit_gamma_branch(outer_rid, has_node, inner_enter, inner_skip, true, span, inst)!;
+
+                let found = self.emit_mem_load(outer_rid, res_slot, 0i32, self.ty_u64.*, false, span, inst);
+                let not_found =
+                    self.emit_scalar_cmp(outer_rid, .eq, self.ty_bool.*, found, z_out, span, inst);
+                let next_f =
+                    self
+                        .emit_mem_load(
+                            outer_rid,
+                            cur_f,
+                            CONT_CF_CHILD_OFF,
+                            self.ty_u64.*,
+                            false,
+                            span,
+                            inst,
+                        );
+                self.emit_mem_store(outer_rid, frame_slot, next_f, self.ty_u64.*, 0i32, false, span, inst);
+                let has_next_f =
+                    self.emit_scalar_cmp(outer_rid, .ne, self.ty_bool.*, next_f, z_out, span, inst);
+                let keep_out =
+                    self
+                        .emit_int_binop(
+                            outer_rid,
+                            FlowIntBinOp.bit_and,
+                            .wrapping,
+                            self.ty_bool.*,
+                            not_found,
+                            has_next_f,
+                            span,
+                            inst,
+                        );
+                let out_res = [keep_out];
+                self.set_region_results(outer_rid, out_res.as_slice())!;
+                let out_rids = [outer_rid];
+                let out_aux = [outer_rid.raw_u32()];
+                let _ =
+                    self
+                        .emit_structured_control(
+                            walk_rid,
+                            .theta_loop,
+                            FlowNodeFlags.PURE_PACKET,
+                            Slice<FlowValId>.empty(),
+                            out_rids.as_slice(),
+                            out_aux.as_slice(),
+                            true,
+                            span,
+                            inst,
+                        )!;
+                let _ = self.emit_gamma_branch(rid, has_frame, walk_rid, skip_rid, true, span, inst)!;
+
+                let raw_res = self.emit_mem_load(rid, res_slot, 0i32, self.ty_u64.*, false, span, inst);
+                self.emit_scalar_cmp(rid, .ne, ty, raw_res, zero, span, inst)
+            },
+            .cont_origin_thread_id if args.len() >= 1usize => {
+                let res_slot = self.alloc_root_stack_slot(8u32, span);
+                let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+                self.emit_mem_store(rid, res_slot, zero, self.ty_u64.*, 0i32, false, span, inst);
+                let handle =
+                    self.emit_mem_load(rid, args[0usize].*, 0i32, self.ty_u64.*, false, span, inst);
+                let non_null = self.emit_scalar_cmp(rid, .ne, self.ty_bool.*, handle, zero, span, inst);
+                let read_rid = self.alloc_child_region(rid, .gamma);
+                let skip_rid = self.alloc_child_region(rid, .gamma);
+                let tid =
+                    self
+                        .emit_mem_load(
+                            read_rid,
+                            handle,
+                            CONT_CF_ORIGIN_THREAD_OFF,
+                            self.ty_u64.*,
+                            false,
+                            span,
+                            inst,
+                        );
+                self.emit_mem_store(read_rid, res_slot, tid, self.ty_u64.*, 0i32, false, span, inst);
+                let _ = self.emit_gamma_branch(rid, non_null, read_rid, skip_rid, true, span, inst)!;
+                self.emit_mem_load(rid, res_slot, 0i32, ty, false, span, inst)
+            },
+            .cont_ev_capture_slice if args.len() >= 2usize => {
+                let out_cont = args[0usize].*;
+                let out_head = args[1usize].*;
+                let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+                self.emit_mem_store(rid, out_cont, zero, self.ty_u64.*, 0i32, false, span, inst);
+                self.emit_mem_store(rid, out_head, zero, self.ty_u64.*, 0i32, false, span, inst);
+                if self.active_ctx.* is ctx? do {
+                    let has_ctx = self.emit_scalar_cmp(rid, .ne, self.ty_bool.*, ctx, zero, span, inst);
+                    let live_rid = self.alloc_child_region(rid, .gamma);
+                    let null_rid = self.alloc_child_region(rid, .gamma);
+                    let z_live = self.emit_const_int(live_rid, self.ty_u64.*, 0u64, span);
+                    let act =
+                        self
+                            .emit_mem_load(
+                                live_rid,
+                                ctx,
+                                CONT_CTX_ACTIVE_CONT_OFF,
+                                self.ty_u64.*,
+                                false,
+                                span,
+                                inst,
+                            );
+                    let ev_h =
+                        self
+                            .emit_mem_load(
+                                live_rid,
+                                ctx,
+                                CONT_CTX_EVIDENCE_HEAD_OFF,
+                                self.ty_u64.*,
+                                false,
+                                span,
+                                inst,
+                            );
+                    let has_act =
+                        self.emit_scalar_cmp(live_rid, .ne, self.ty_bool.*, act, z_live, span, inst);
+                    let has_ev =
+                        self.emit_scalar_cmp(live_rid, .ne, self.ty_bool.*, ev_h, z_live, span, inst);
+                    let both =
+                        self
+                            .emit_int_binop(
+                                live_rid,
+                                FlowIntBinOp.bit_and,
+                                .wrapping,
+                                self.ty_bool.*,
+                                has_act,
+                                has_ev,
+                                span,
+                                inst,
+                            );
+                    let check_rid = self.alloc_child_region(live_rid, .gamma);
+                    let skip_rid = self.alloc_child_region(live_rid, .gamma);
+                    let owner =
+                        self
+                            .emit_mem_load(
+                                check_rid,
+                                ev_h,
+                                CONT_EV_OWNER_OFF,
+                                self.ty_u64.*,
+                                false,
+                                span,
+                                inst,
+                            );
+                    let is_mine =
+                        self.emit_scalar_cmp(check_rid, .eq, self.ty_bool.*, owner, ctx, span, inst);
+                    let store_rid = self.alloc_child_region(check_rid, .gamma);
+                    let skip2_rid = self.alloc_child_region(check_rid, .gamma);
+                    self.emit_mem_store(store_rid, out_cont, act, self.ty_u64.*, 0i32, false, span, inst);
+                    self.emit_mem_store(store_rid, out_head, ev_h, self.ty_u64.*, 0i32, false, span, inst);
+                    let _ =
+                        self.emit_gamma_branch(check_rid, is_mine, store_rid, skip2_rid, true, span, inst)!;
+                    let _ = self.emit_gamma_branch(live_rid, both, check_rid, skip_rid, true, span, inst)!;
+                    let _ = self.emit_gamma_branch(rid, has_ctx, live_rid, null_rid, true, span, inst)!;
+                }
+                self.emit_const_unit(rid, span)
+            },
+            .cont_ev_swap_ancestor if args.len() >= 1usize => {
+                if self.active_ctx.* is ctx? do {
+                    let res_slot = self.alloc_root_stack_slot(8u32, span);
+                    let zero = self.emit_const_int(rid, self.ty_u64.*, 0u64, span);
+                    self.emit_mem_store(rid, res_slot, zero, self.ty_u64.*, 0i32, false, span, inst);
+                    let has_ctx = self.emit_scalar_cmp(rid, .ne, self.ty_bool.*, ctx, zero, span, inst);
+                    let swap_rid = self.alloc_child_region(rid, .gamma);
+                    let skip_rid = self.alloc_child_region(rid, .gamma);
+                    let old =
+                        self
+                            .emit_mem_load(
+                                swap_rid,
+                                ctx,
+                                CONT_CTX_ANCESTOR_OFF,
+                                self.ty_u64.*,
+                                false,
+                                span,
+                                inst,
+                            );
+                    self
+                        .emit_mem_store(
+                            swap_rid,
+                            ctx,
+                            args[0usize].*,
+                            self.ty_u64.*,
+                            CONT_CTX_ANCESTOR_OFF,
+                            false,
+                            span,
+                            inst,
+                        );
+                    self.emit_mem_store(swap_rid, res_slot, old, self.ty_u64.*, 0i32, false, span, inst);
+                    let _ = self.emit_gamma_branch(rid, has_ctx, swap_rid, skip_rid, true, span, inst)!;
+                    return self.emit_mem_load(rid, res_slot, 0i32, ty, false, span, inst);
+                }
+                self.emit_const_int(rid, ty, 0u64, span)
+            },
+            .abort or .control_panic => {
+                let sym = intern_driver_sym(self.fc.*, "flurry_runtime_abort")!;
+                let _ =
+                    self.emit_apply_direct(rid, sym, self.ty_unit.*, Slice<FlowValId>.empty(), span, inst);
+                self.emit_runtime_trap(rid, span, inst);
+                self.emit_const_unit(rid, span)
             },
             _ => null,
         }
@@ -1546,6 +2118,11 @@ impl:intrinsics FlowLowerer {
             let str_mem =
                 self.try_lower_intrinsic_str_or_mem(rid, op, call, args.as_slice(), ty, span, inst)!;
             if str_mem is v? do {
+                return v;
+            }
+            let cont_ctrl =
+                self.try_lower_intrinsic_cont_or_control(rid, op, args.as_slice(), ty, span, inst)!;
+            if cont_ctrl is v? do {
                 return v;
             }
         }

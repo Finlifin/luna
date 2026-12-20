@@ -18,7 +18,7 @@
 -}
 use builtin.math.{bit_and, bit_xor}
 use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, SymId}
-use luna_body_ir.{LocalIdx, PatId, RawOp, RawPatOp}
+use luna_body_ir.{IntrinsicOperation, LocalIdx, PatId, RawOp, RawPatOp}
 use luna_fcu.{Fcu, FnVerificationSummary}
 use luna_flow_ir.{
     FLOW_RET_ABI_PAIR16,
@@ -533,9 +533,59 @@ struct UnitSymRecord {
     decl: DeclId,
     pk: PhysicalCodegenKey,
     keep_raw: bool,
+    takes_ctx: bool,
 }
 
 derive Clone, Copy for UnitSymRecord;
+
+fn term_carries_continuation(pool: *SemanticPool, term: TermId, depth: u32) -> bool {
+    return false while depth > 16u32;
+    return true while term == TermId.ty_continuation;
+    let tag = pool.tag_of(term);
+    if tag == RawTermTag.optional {
+        let inner? = TermId.from_raw(pool.data_of(term)) else { return false; }
+        return term_carries_continuation(pool, inner, depth + 1u32);
+    }
+    if tag == RawTermTag.effect_qualified or tag == RawTermTag.error_qualified {
+        let inner_raw? = pool.extra_word(term, 0usize) else { return false; }
+        let inner? = TermId.from_raw(inner_raw) else { return false; }
+        return term_carries_continuation(pool, inner, depth + 1u32);
+    }
+    false
+}
+
+fn unit_uses_ctx_intrinsics(u: *IirUnit) -> bool {
+    let extra = u.extra_slice();
+    for i in 0usize..u.inst_count() {
+        let id? = IirInstId.from_index(i) else { continue; }
+        let view = IirInstView<.unit = u> { id: id }
+        if view is .intrinsic(c) do {
+            continue while c.bindings.len < 3u32;
+            let code = extra[c.bindings.start_usize() + 2usize].*;
+            let op? = IntrinsicOperation.from_code(code) else { continue; }
+            return true while op
+                matches .cont_resume_raw
+                or .cont_abort_raw
+                or .cont_ev_capture_slice
+                or .cont_ev_swap_ancestor;
+        }
+    }
+    false
+}
+
+-- Canonical Stage-0-parity predicate (`unit_takes_exec_ctx`): a native Flurry function
+-- receives the trailing hidden Zero-TLS `*TaskContext` parameter whenever its effect row is
+-- non-empty, any explicit parameter carries a `Continuation`, or its body invokes a
+-- context-dependent continuation/evidence intrinsic (`resume_raw`, `abort_raw`,
+-- `ev_capture_slice`, `ev_swap_ancestor`).
+fn unit_takes_exec_ctx(pool: *SemanticPool, u: *IirUnit) -> bool {
+    return false while u.link_attrs.call_conv.* matches .c_abi or .sysv64;
+    return true while u.effect_row.*.term() != TermId.val_empty_effect_row;
+    for p in 0usize..u.params.len() {
+        return true while term_carries_continuation(pool, u.params[p].ty.*.term(), 0u32);
+    }
+    unit_uses_ctx_intrinsics(u)
+}
 
 -- O(1) monomorphized `PhysicalCodegenKey -> SymId` + `DeclId -> SymId` fallback table.
 -- Units whose short name is unique (or marked `no_mangle`/`export_c`) retain their clean
@@ -544,8 +594,10 @@ derive Clone, Copy for UnitSymRecord;
 struct UnitSymTable {
     keys: Vec<PhysicalCodegenKey>,
     syms: Vec<SymId>,
+    takes_ctx: Vec<bool>,
     key_slots: Vec<u32>,
     decl_syms: Vec<SymId>,
+    decl_takes_ctx: Vec<bool>,
 }
 
 impl UnitSymTable {
@@ -569,13 +621,16 @@ impl UnitSymTable {
                         decl: decl,
                         pk: u.physical_key.*,
                         keep_raw: keep_raw,
+                        takes_ctx: unit_takes_exec_ctx(fc.pool, u),
                     },
                 );
         }
 
         var decl_syms = Vec<SymId>.with_capacity(max_decl);
+        var decl_takes_ctx = Vec<bool>.with_capacity(max_decl);
         for _ in 0usize..max_decl {
             decl_syms.push(SymId.empty);
+            decl_takes_ctx.push(false);
         }
 
         var cap = 16usize;
@@ -615,6 +670,7 @@ impl UnitSymTable {
         }
         var keys = Vec<PhysicalCodegenKey>.with_capacity(recs.len());
         var syms = Vec<SymId>.with_capacity(recs.len());
+        var takes_ctx = Vec<bool>.with_capacity(recs.len());
 
         for i in 0usize..recs.len() {
             let rec = recs.get(i).unwrap();
@@ -650,6 +706,7 @@ impl UnitSymTable {
             let didx = rec.decl.index();
             if decl_syms.get(didx).unwrap() == SymId.empty {
                 decl_syms.set(didx, sym);
+                decl_takes_ctx.set(didx, rec.takes_ctx);
             }
             var slot = bit_and(hash_phys_key(rec.pk), mask);
             while true {
@@ -658,6 +715,7 @@ impl UnitSymTable {
                     let pos = keys.len().as(u32);
                     keys.push(rec.pk);
                     syms.push(sym);
+                    takes_ctx.push(rec.takes_ctx);
                     key_slots.set(slot, pos + 1u32);
                     break;
                 }
@@ -666,10 +724,17 @@ impl UnitSymTable {
                 slot = bit_and(slot + 1usize, mask);
             }
         }
-        Self { keys: keys, syms: syms, key_slots: key_slots, decl_syms: decl_syms }
+        Self {
+            keys: keys,
+            syms: syms,
+            takes_ctx: takes_ctx,
+            key_slots: key_slots,
+            decl_syms: decl_syms,
+            decl_takes_ctx: decl_takes_ctx,
+        }
     }
 
-    fn lookup_key(*self, key: PhysicalCodegenKey) -> ?SymId {
+    fn lookup_key_index(*self, key: PhysicalCodegenKey) -> ?usize {
         return null while self.key_slots.is_empty();
         let mask = self.key_slots.len() - 1usize;
         var slot = bit_and(hash_phys_key(key), mask);
@@ -677,10 +742,28 @@ impl UnitSymTable {
             let entry = self.key_slots.get(slot).unwrap();
             return null while entry == 0u32;
             let idx = (entry - 1u32).as(usize);
-            return self.syms.get(idx).unwrap() while self.keys.get(idx).unwrap() == key;
+            return idx while self.keys.get(idx).unwrap() == key;
             slot = bit_and(slot + 1usize, mask);
         }
         null
+    }
+
+    fn lookup_key(*self, key: PhysicalCodegenKey) -> ?SymId {
+        let idx = self.lookup_key_index(key)?;
+        self.syms.get(idx)
+    }
+
+    fn callee_takes_ctx(*self, key_opt: ?PhysicalCodegenKey, fallback_decl: DeclId) -> bool {
+        if key_opt is pk? do {
+            if self.lookup_key_index(pk) is idx? do {
+                return self.takes_ctx.get(idx).unwrap();
+            }
+            let pidx = pk.decl.index();
+            return self.decl_takes_ctx.get(pidx).unwrap() while pidx < self.decl_takes_ctx.len();
+        }
+        let fidx = fallback_decl.index();
+        return self.decl_takes_ctx.get(fidx).unwrap() while fidx < self.decl_takes_ctx.len();
+        false
     }
 
     fn lookup_decl(*self, fc: *Fcu, decl: DeclId) -> SymId {
@@ -1203,7 +1286,7 @@ impl FlowLowerer {
         -- 1. Allocate root `fn_region` ABI args: `[sret_ptr?, params..., env_params..., ctx_ptr?]`.
         let param_count = self.unit.*.params.len();
         let env_count = self.unit.*.env_params.len();
-        let needs_ctx = self.unit.*.effect_row.*.term() != TermId.val_empty_effect_row;
+        let needs_ctx = unit_takes_exec_ctx(self.fc.*.pool, self.unit.*);
         let total_args =
             (if has_sret { 1usize } else { 0usize })
                 + param_count
