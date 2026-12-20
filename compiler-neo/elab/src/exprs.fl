@@ -690,6 +690,13 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
     fn synth(*self, id: HirNodeId, want: ?TypeRef) -> !ElabErr ExprId {
         let n = self.node(id);
+        if n.element is .item(item) do {
+            if self.input.hir.*.owner(item) is owner? do {
+                if owner.item_tag == .use_stmt {
+                    return self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void));
+                }
+            }
+        }
         let tag = self.kind(id);
         tag match {
             .unit_val => self.empty_literal(n, want)!,

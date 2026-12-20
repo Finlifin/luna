@@ -30,9 +30,18 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         self.accepts_member(row, ty(t))
     }
 
+    fn error_target(*self, target: ?TypeRef) -> ?TypeRef {
+        var current = self.value_operand(target?)?;
+        for _ in 0usize..128usize {
+            return current while fc.pool.tag_of(current.core) != RawTermTag.effect_qualified;
+            let inner = TermId.from_raw(fc.pool.extra_word(current.core, 0usize)?)?;
+            current = self.value_operand(self.component(current, inner))?;
+        }
+        null
+    }
+
     fn accepts_member(*self, row: ?TypeRef, member: TypeRef) -> bool {
-        let target? = row else { return false; }
-        let result? = self.value_operand(target) else { return false; }
+        let result? = self.error_target(row) else { return false; }
         return false while fc.pool.tag_of(result.core) != RawTermTag.error_qualified;
         for i in 2usize..fc.pool.extra_slice(result.core).len_usize() {
             let candidate = TermId.from_raw(fc.pool.extra_word(result.core, i).unwrap()).unwrap();
@@ -45,7 +54,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- Identical applications can be forwarded unchanged. To widen one
     -- into a concrete row we must cover every possible returned member.
     fn forwards_recipe(*self, target: ?TypeRef, recipe: TypeRef) -> !ElabErr bool {
-        var row = self.value_operand(target.ok_or(ElabErr.TypeMismatch)!).ok_or(ElabErr.InvalidType)!;
+        var row = self.error_target(target).ok_or(ElabErr.TypeMismatch)!;
         for _ in 0usize..128usize {
             fc.pool.tag_of(row.core) match {
                 .error_qualified => row = self.component(row, self.signature_term(row.core, 0usize)!),
@@ -141,7 +150,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- reachable alternative must supply the member. Keep this dual to
     -- cover_recipe, which checks all possible errors of a source.
     fn guarantees_member(*self, target: ?TypeRef, member: TypeRef) -> !ElabErr bool {
-        var row = self.value_operand(target.ok_or(ElabErr.TypeMismatch)!).ok_or(ElabErr.InvalidType)!;
+        var row = self.error_target(target).ok_or(ElabErr.TypeMismatch)!;
         for _ in 0usize..128usize {
             fc.pool.tag_of(row.core) match {
                 .error_qualified => row = self.component(row, self.signature_term(row.core, 0usize)!),
@@ -714,7 +723,7 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             required = self.returns.*;
         }
 
-        let result? = required else { return error ElabErr.TypeMismatch; }
+        let result? = self.error_target(required) else { return error ElabErr.TypeMismatch; }
 
         -- A constructed error and a propagated label require the same
         -- membership proof. An open recipe alone cannot grant a label.
@@ -866,12 +875,10 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 );
         }
 
-        return error self
-            .reject(
-                .InvalidType,
-                luna_base.diag_codes.E6002,
-                "an error handler requires an error-qualified value",
-            ) while fc.pool.tag_of(row.core) != RawTermTag.error_qualified;
+        -- An error row simplified to empty (`![] T == T`, e.g. under
+        -- `DecideAllocErr(DefaultAllocator.default)`) has no error payload;
+        -- pass the evaluated value straight through.
+        return value while fc.pool.tag_of(row.core) != RawTermTag.error_qualified;
         let out = self.operand_type(row).unwrap();
         let end = n.children.len_usize();
         var before: ?HirNodeId = null;
@@ -1453,4 +1460,32 @@ test deferred_handlers_check_every_possible_member {
             expr_tests.program(some.as_str(), code.ref, .builtin_protocols = true)
                 matches error ElabErr.TypeMismatch,
         );
+}
+
+test stacked_effects_and_errors_allow_propagation_and_all_operations {
+    var code = 0u16;
+    let source =
+        "enum CsvErr { Bad } "
+        "inline effect on_row(x: u32); "
+        "inline effect on_field(x: u32); "
+        "fn step() -> !CsvErr u32 { 1u32 } "
+        "fn stream() -> #on_row #on_field !CsvErr void { let v = step()!; on_row(v)#; on_field(v)#; }";
+    let body = expr_tests.program(source, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.error_propagate));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.effect_request));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.effect_computation));
+}
+
+test error_handler_passes_through_collapsed_empty_error_row {
+    var code = 0u16;
+    let source =
+        "pub const Group: pure comptime fn<T: Type> -> Type = .List'builtin; "
+        "static def: u32 = 0u32; "
+        "struct Key where quote t: lift Type.vars.Any {} "
+        "pure comptime fn decide(quote t: lift Type.vars.Any) -> Group<Type> { "
+        "if Key<t> == Key<def.ref> { [] } else { [] } } "
+        "fn push() -> !decide(t) u32 where quote t: lift *u32 { 42u32 } "
+        "fn run() -> u32 { push<def.ref>()! { _ => 0u32 } }";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(not expr_tests.contains(body.ref, RawOp.error_elim));
 }

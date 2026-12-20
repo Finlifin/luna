@@ -351,12 +351,24 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                         printer.format(t).as_str(),
                         printer.format(self.value_type(b)).as_str(),
                     );
-            let protocol? = expr_overloads.binary_operation(symbol) else {
+
+            -- Compound assignments (`+=`, `-=`, `*=`, ...) dispatch through
+            -- the underlying binary operator protocol without the trailing `=`.
+            let is_compound =
+                symbol.len() >= 2usize
+                    and symbol.ends_with("=")
+                    and not (symbol matches "==" or "!=" or "<=" or ">=");
+            let op_symbol = if is_compound {
+                symbol.slice(0u64, (symbol.len() - 1usize).as(u64)).unwrap()
+            } else {
+                symbol
+            }
+            let protocol? = expr_overloads.binary_operation(op_symbol) else {
                 return error self.reject(.TypeMismatch, luna_base.diag_codes.E2269, msg.as_str());
             }
 
             let first = self.issues.len();
-            return self.protocol_operator(n, protocol, a, b)! {
+            let result = self.protocol_operator(n, protocol, a, b)! {
                 err => {
                     return error err while self.issues.len() != first
                         or err == ElabErr.Ambiguous
@@ -364,6 +376,8 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                     return error self.reject(err, luna_base.diag_codes.E2269, msg.as_str());
                 },
             }
+            return self.coerce(n, result, t) while is_compound;
+            return result;
         }
 
         let op = primitive!;
@@ -1217,4 +1231,47 @@ test static_var_and_immutable_static_enforce_dr0016_safety {
         expr_tests.program("static MASK: u8 = 0u8; fn bad() { unsafe { MASK'bitvec[0] = 1; } }", code.ref);
     std.panic.assert(bv_immut.is_err());
     std.panic.assert_eq(code, luna_base.diag_codes.E2262.number);
+}
+
+test compound_assignment_dispatches_through_binary_operator_protocols {
+    var code = 0u16;
+    let source =
+        "trait Add where .Rhs: Type = Self, .postfix: str = \"\" { assoc Output: Type; fn add(self, "
+        "rhs: Rhs) -> Output; } "
+        "trait Sub where .Rhs: Type = Self, .postfix: str = \"\" { assoc Output: Type; fn sub(self, "
+        "rhs: Rhs) -> Output; } "
+        "trait Mul where .Rhs: Type = Self, .postfix: str = \"\" { assoc Output: Type; fn mul(self, "
+        "rhs: Rhs) -> Output; } "
+        "struct Vec2 { x: i32, y: i32 } "
+        "impl Add for Vec2 { assoc Output: Type = Vec2; fn add(self, rhs: Vec2) -> Vec2 { Vec2 { x: "
+        "self.x + rhs.x, y: self.y + rhs.y } } } "
+        "impl Sub for Vec2 { assoc Output: Type = Vec2; fn sub(self, rhs: Vec2) -> Vec2 { Vec2 { x: "
+        "self.x - rhs.x, y: self.y - rhs.y } } } "
+        "impl Mul for Vec2 { assoc Output: Type = Vec2; fn mul(self, rhs: Vec2) -> Vec2 { Vec2 { x: "
+        "self.x * rhs.x, y: self.y * rhs.y } } } "
+        "fn run(a: Vec2, b: Vec2) -> Vec2 { var acc = a; acc += b; acc -= a; acc *= b; acc }";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert_eq(body.witnesses_slice().len(), 3usize);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.call_trait_witness));
+
+    -- Missing operator protocol still rejects with E2269.
+    code = 0u16;
+    let missing =
+        "struct Plain { x: i32 } fn run(a: Plain, b: Plain) -> Plain { var acc = a; acc += b; acc }";
+    std.panic.assert(expr_tests.program(missing, code.ref, .builtin_protocols = true).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2269.number);
+
+    -- Compound assignment rejects an Add impl whose Output differs from the LHS type.
+    let mismatch_output =
+        "trait Add where .Rhs: Type = Self, .postfix: str = \"\" { assoc Output: Type; fn add(self, "
+        "rhs: Rhs) -> Output; } "
+        "struct Tag { x: i32 } "
+        "impl Add for Tag { assoc Output: Type = i32; fn add(self, rhs: Tag) -> i32 { self.x + rhs.x } } "
+        "fn run(a: Tag, b: Tag) -> Tag { var acc = a; acc += b; acc }";
+    std
+        .panic
+        .assert(
+            expr_tests.program(mismatch_output, code.ref, .builtin_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
 }

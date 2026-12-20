@@ -1,6 +1,8 @@
 use builtin.text.{parse_bf16, parse_char, parse_f16, parse_f32, parse_f64}
+use expr_protocol_calls.ProtocolCall;
 use exprs.{Expressions, ty}
 use input.UnitInput;
+use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, RawOp}
 use luna_fcu.Fcu;
 use luna_hir.{HirExprTag, HirNode, HirNodeId}
@@ -30,8 +32,19 @@ where
         let text? = fc.strings.get(token) else { continue; }
 
         if node.element is .expr(expr) do {
-            if input.hir.expr_tag(expr) == .binary {
-                if expr_overloads.binary_operation(text) is op? do {
+            let tag = input.hir.expr_tag(expr).unwrap();
+            if tag == .binary or tag == .assign_op {
+                let op_text = if
+                    tag == .assign_op
+                        and text.len() >= 2usize
+                        and text.ends_with("=")
+                        and not (text matches "==" or "!=" or "<=" or ">=")
+                {
+                    text.slice(0u64, (text.len() - 1usize).as(u64)).unwrap()
+                } else {
+                    text
+                }
+                if expr_overloads.binary_operation(op_text) is op? do {
                     if op.suffix is suffix? do {
                         -- Interning can grow the source string pool. Own the
                         -- suffix before passing it back into that pool.
@@ -320,6 +333,135 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         error ElabErr.TypeMismatch
     }
 
+    fn comptime_number_term(*self, raw: str, float: bool, negative: bool) -> !ElabErr TermId {
+        if float {
+            let (_, raw_bits) = float_bits(raw, TermId.ty_f64)!;
+            let sign = 0x8000_0000_0000_0000u64;
+            let bits = if not negative {
+                raw_bits
+            } else if raw_bits >= sign {
+                raw_bits - sign
+            } else {
+                raw_bits + sign
+            }
+            let words = [bits'bitvec[0..32].as(u32), bits'bitvec[32..64].as(u32)];
+            return fc.pool.intern(RawTermTag.val_f64, 0u32, words.as_slice());
+        }
+        let magnitude = integer(raw)! {
+            err =>
+                return error self
+                    .reject(
+                        err,
+                        luna_base.diag_codes.E2238,
+                        "integer literal exceeds the representable range",
+                        .hint = "reduce the literal magnitude",
+                    ),
+        }
+        if not negative and magnitude <= i32.MAX.as(u128) {
+            return fc.pool.alloc_term(RawTermTag.val_int, magnitude.as(u32));
+        }
+        if negative and magnitude <= 0x8000_0000u128 {
+            return fc.pool.alloc_term(RawTermTag.val_int, 0u32.wrapping_sub(magnitude.as(u32)));
+        }
+        wide_integer(fc, magnitude, negative)
+    }
+
+    fn custom_numeric_literal(
+        *self,
+        n: HirNode,
+        raw: str,
+        float: bool,
+        negative: bool,
+        suffix_name: SymId,
+        want: ?TypeRef,
+    ) -> !ElabErr ExprId {
+        let suffix = fc.strings.get(suffix_name).unwrap();
+        let unit = self.unit.*;
+        let iface? = unit.overlay.lookup(.capability(.literal_into)) else {
+            return error self
+                .reject(
+                    .InvalidType,
+                    luna_base.diag_codes.E2239,
+                    std.fmt.format("unknown numeric literal suffix `{}`", suffix).as_str(),
+                );
+        }
+
+        let subject = ty(if float { TermId.ty_float } else { TermId.ty_integer });
+        let suffix_ty = ty(fc.pool.alloc_term(RawTermTag.val_symbol, suffix_name.raw_u32()));
+        var selected: ?ProtocolCall = null;
+
+        if self.operand_type(self.literal_context(want)) is expected_ty? do {
+            if
+                expected_ty.core != TermId.ty_any
+                    and expected_ty.core != TermId.ty_integer
+                    and expected_ty.core != TermId.ty_float
+            {
+                let args = [suffix_ty, expected_ty];
+                if self.trial_method(subject, iface, args.as_slice(), false)!.is_some() {
+                    selected = self.protocol_call(subject, .literal_into, self.phase(), args.as_slice())!;
+                }
+            }
+        }
+
+        if selected.is_none() {
+            let discovered =
+                luna_resolution
+                    .member_instances(self.pt.*, subject, iface, unit.overlay, unit.inf, unit.ptc);
+            discovered match {
+                .failed(.budget_exceeded) => return error ElabErr.BudgetExhausted,
+                .failed(_) => {},
+                .found(instances) => {
+                    var chosen: ?Vec<TypeRef> = null;
+                    for i in 0usize..instances.len() {
+                        let inst = instances.get_ref(i).unwrap();
+                        continue while inst.len() != 2usize or inst.get(0usize).unwrap() != suffix_ty;
+                        continue while self.trial_method(subject, iface, inst.as_slice(), false)!.is_none();
+                        return error ElabErr.Ambiguous while chosen.is_some();
+                        var copy = Vec<TypeRef>.new();
+                        copy.extend_from_slice(inst.as_slice());
+                        chosen = copy;
+                    }
+                    if chosen is args? do {
+                        selected =
+                            self.protocol_call(subject, .literal_into, self.phase(), args.as_slice())!;
+                    }
+                },
+            }
+        }
+
+        let call? = selected else {
+            return error self
+                .reject(
+                    .InvalidType,
+                    luna_base.diag_codes.E2239,
+                    std.fmt.format("unknown numeric literal suffix `{}`", suffix).as_str(),
+                );
+        }
+
+        let val_term = self.comptime_number_term(raw, float, negative)!;
+        let lit_expr = self.emit(n, RawOp.comptime_value, val_term.raw_u32().as(u64), subject);
+        let record = call.record;
+        let owner = record.kind match {
+            .frozen_impl(d) or .mounted_named_impl(d) => d,
+            .local_impl(i) => DeclId.new(i).unwrap(),
+            _ => record.trait_decl,
+        }
+        var method_name = "literal_into";
+        var extra: ?TypeRef = ty(val_term);
+        if self.phase() == .comptime_phase {
+            extra = null;
+            if fc.strings.lookup("comptime_literal_into") is key? do {
+                if self.method_id(owner, key).is_some() {
+                    method_name = "comptime_literal_into";
+                }
+            }
+        }
+
+        let member = self.protocol_member(n, call, method_name, extra)!;
+        let actuals = [lit_expr];
+        self.protocol_apply(n, call, member, actuals.as_slice())
+    }
+
     fn number(*self, n: HirNode, want: ?TypeRef, negative: bool) -> !ElabErr ExprId {
         let sym? = n.token else { return error ElabErr.InvalidExpression; }
         let raw = fc.strings.get(sym).unwrap();
@@ -329,12 +471,7 @@ impl:literals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         if n.name is name? do {
             let suffix = fc.strings.get(name).unwrap();
             let known? = infra_scopes.integer_or_primitive(fc, suffix) else {
-                return error self
-                    .reject(
-                        .InvalidType,
-                        luna_base.diag_codes.E2239,
-                        std.fmt.format("unknown numeric literal suffix `{}`", suffix).as_str(),
-                    );
+                return self.custom_numeric_literal(n, raw, float, negative, name, want);
             }
 
             target = known;
@@ -591,4 +728,58 @@ test spec_memory_roots_use_the_argument_type {
     std.panic.assert(not expr_tests.contains(accepted.ref, RawOp.lit_sym));
     let other = expr_tests.program("fn tag() -> Symbol { .immortal }", code.ref).unwrap();
     std.panic.assert(expr_tests.contains(other.ref, RawOp.lit_sym));
+}
+
+test custom_numeric_literal_suffix_dispatches_through_literal_into {
+    var code = 0u16;
+    let defs =
+        "pub const comptime_phase = { __flurry_comptime_phase: true } "
+        "pub trait LiteralInto where suffix: Symbol, R: Type { "
+        "pure fn literal_into(comptime value: Self) -> R; "
+        "^attrs.comptime_phase pure comptime fn comptime_literal_into(comptime value: Self) -> R; } "
+        "pub struct Dimension { px: f32 } "
+        "impl LiteralInto<.px, Dimension> for Integer { "
+        "pure fn literal_into(comptime value: Integer) -> Dimension { Dimension { px: 1.0f32 } } } "
+        "comptime impl LiteralInto<.px, Dimension> for Integer { "
+        "pure comptime fn comptime_literal_into(comptime value: Integer) -> Dimension { Dimension { px: "
+        "1.0f32 } } } "
+        "impl LiteralInto<.px, Dimension> for Float { "
+        "pure fn literal_into(comptime value: Float) -> Dimension { Dimension { px: 2.0f32 } } } ";
+
+    -- Explicit target type, inferred local, negative integer, and float suffixes.
+    let rt =
+        std
+            .fmt
+            .format(
+                "{}fn run() -> Dimension {{ let a: Dimension = 320px; let b = -12px; let c = 1.5px; c }}",
+                defs,
+            );
+    let body =
+        expr_tests
+            .program(rt.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
+            .unwrap();
+    std.panic.assert_eq(body.witnesses_slice().len(), 3usize);
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.call_trait_witness));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.comptime_value));
+
+    -- Comptime context selects the comptime impl (`comptime_literal_into`).
+    let ct = std.fmt.format("{}comptime fn run() -> Dimension {{ 64px }}", defs);
+    let ct_body =
+        expr_tests
+            .program(ct.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
+            .unwrap();
+    std.panic.assert_eq(ct_body.witnesses_slice().len(), 1usize);
+    std.panic.assert(expr_tests.contains(ct_body.ref, RawOp.call_trait_witness));
+
+    -- Unknown suffix still fails with E2239.
+    code = 0u16;
+    let bad = std.fmt.format("{}fn run() -> Dimension {{ 320bogus }}", defs);
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(bad.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
+                .is_err(),
+        );
+    std.panic.assert_eq(code, luna_base.diag_codes.E2239.number);
 }

@@ -340,7 +340,8 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 -- checking the actual origins at the return site.
                 let source = self.operand_type(actual).ok_or(ElabErr.InvalidType)!;
                 let value = self.value_operand(source).ok_or(ElabErr.InvalidType)!;
-                return error ElabErr.TypeMismatch while self.value_operand(child) != value;
+                return error ElabErr.TypeMismatch while self.value_operand(child) != value
+                    and value.core != TermId.ty_noreturn;
 
                 return self.emit(n, RawOp.error_convert, pack_sub(2u8, e.raw_u32()), target);
             }

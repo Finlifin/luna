@@ -760,6 +760,21 @@ impl:types Binder {
 
         if effects {
             return inner while operations == 0u32;
+
+            -- Flatten stacked `#a #b T` into a single canonical effect row
+            -- so ambient slot lookup, body return checking, and IIR verification
+            -- all observe the complete operation list and inner return type.
+            var base = inner;
+            while fc.pool.tag_of(base) == RawTermTag.effect_qualified {
+                let inner_ops = fc.pool.extra_word(base, 1usize).unwrap();
+                let end = fc.pool.extra_slice(base).len_usize();
+                for k in 2usize..end {
+                    words.push(fc.pool.extra_word(base, k).unwrap());
+                }
+                operations += inner_ops;
+                base = TermId.from_raw(fc.pool.extra_word(base, 0usize).unwrap()).unwrap();
+            }
+            words[0usize].* = base.raw_u32();
             words[1usize].* = operations;
             fc.pool.intern(RawTermTag.effect_qualified, 0u32, words.as_slice())
         } else {

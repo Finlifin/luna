@@ -86,6 +86,30 @@ fn operation_shape(fc: *Fcu, input: UnitInput, id: DeclId) -> !ElabErr Tuple<u32
     (abi, count, continuation)
 }
 
+fn push_unique_term(list: *Vec<TermId>, term: TermId) {
+    for i in 0usize..list.len() {
+        return while list.get(i).unwrap() == term;
+    }
+    list.push(term);
+}
+
+fn push_unique_type(list: *Vec<TypeRef>, item: TypeRef) {
+    for i in 0usize..list.len() {
+        return while list.get(i).unwrap() == item;
+    }
+    list.push(item);
+}
+
+struct ErrorDispatch {
+    term: TermId,
+    error_type: TypeRef,
+    subject: TypeRef,
+    depth: usize,
+    result: ?TypeRef,
+}
+
+derive Clone, Copy for ErrorDispatch;
+
 impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn operation(*self, id: DeclId, args: Slice<TermId>) -> !ElabErr Operation {
         let input = self.input.*.for_decl(id).ok_or(ElabErr.InvalidDeclaration)!;
@@ -577,11 +601,153 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             )
     }
 
+    fn resolve_handle_error_result(
+        *self,
+        subject: TypeRef,
+        error_type: TypeRef,
+        result: TypeRef,
+    ) -> !ElabErr bool {
+        let unit = self.unit.*;
+        let inputs = [error_type, result];
+        let query =
+            luna_resolution
+                .resolve_capability(
+                    self.pt.*,
+                    subject,
+                    .handle_error,
+                    self.phase(),
+                    unit.overlay,
+                    unit.inf,
+                    unit.ptc,
+                    .args = inputs.as_slice(),
+                );
+        query match {
+            .selected(_) => true,
+            .missing_phase { impl_decl: decl, expected: phase } => error self.missing_phase(decl, phase),
+            .no_matching_impl => false,
+            .ambiguous { ... } => error ElabErr.Ambiguous,
+            .budget_exceeded => error ElabErr.BudgetExhausted,
+            _ => error ElabErr.UnresolvedMandatoryObligation,
+        }
+    }
+
+    fn resolve_bound_from_subject(*self, entry_subject: TermId, subject: TypeRef, term: TermId) -> ?TermId {
+        let pool = fc.pool;
+        return term while luna_pool.all_closed(pool, [term].as_slice());
+        return null while not (pool.tag_of(term) matches .bound or .bound_large);
+        return null while pool.tag_of(entry_subject) != RawTermTag.nominal
+            or pool.tag_of(subject.core) != RawTermTag.nominal;
+        return null while pool.extra_word(entry_subject, 0usize) != pool.extra_word(subject.core, 0usize);
+        let pat_args = pool.extra_slice(entry_subject).len_usize();
+        let sub_args = pool.extra_slice(subject.core).len_usize();
+        return null while pat_args != sub_args;
+        for i in 2usize..pat_args {
+            if pool.extra_word(entry_subject, i) == term.raw_u32() {
+                return TermId.from_raw(pool.extra_word(subject.core, i)?);
+            }
+        }
+        null
+    }
+
+    fn probe_handle_error(
+        *self,
+        subject: TypeRef,
+        error_type: TypeRef,
+        ok_ty: TypeRef,
+    ) -> !ElabErr ?TypeRef {
+        return ok_ty while self.resolve_handle_error_result(subject, error_type, ok_ty)!;
+        let never = ty(TermId.ty_noreturn);
+        return never while self.resolve_handle_error_result(subject, error_type, never)!;
+
+        let unit = self.unit.*;
+        let iface? = unit.overlay.lookup(.capability(.handle_error)) else { return null; }
+        let pool = fc.pool;
+        var candidates = Vec<TypeRef>.new();
+
+        for j in 0usize..=fc.mounted_image_count() {
+            let source = if j == 0usize { 0u8 } else { (127usize + j).as(u8) }
+            let exact = fc.impl_bucket_for(source, iface, subject.core)! {
+                _ => continue,
+            }
+            let blanket = fc.impl_bucket(source, iface, luna_fcu.BLANKET)! {
+                _ => continue,
+            }
+            for bucket in [exact, blanket] {
+                for k in bucket.start_usize()..bucket.end_usize() {
+                    let entry = fc.impl_entry(source, k)! {
+                        _ => continue,
+                    }
+                    continue while entry.trait_decl != iface
+                        or entry.inherent
+                        or entry.negative
+                        or entry.args.len != 2u32;
+                    let raw_r = fc.impl_term(entry.lane, entry.args.start_usize() + 1usize)! {
+                        _ => continue,
+                    }
+                    continue while pool.tag_of(raw_r) != RawTermTag.error_qualified;
+                    let inner_raw? = pool.extra_word(raw_r, 0usize) else { continue; }
+                    let inner_r? = TermId.from_raw(inner_raw) else { continue; }
+                    var errs = Vec<TermId>.new();
+                    var closed = true;
+                    for m in 2usize..pool.extra_slice(raw_r).len_usize() {
+                        let e_raw? = pool.extra_word(raw_r, m) else {
+                            closed = false;
+                            break;
+                        }
+                        let e_term? = TermId.from_raw(e_raw) else {
+                            closed = false;
+                            break;
+                        }
+                        let resolved? = self
+                            .resolve_bound_from_subject(entry.subject, subject, e_term) else {
+                            closed = false;
+                            break;
+                        }
+                        errs.push(resolved);
+                    }
+                    continue while not closed or errs.is_empty();
+                    let base = if inner_r == TermId.ty_noreturn { TermId.ty_noreturn } else { ok_ty.core }
+                    let cand = TypeRef.with_env(pool.error_result(base, errs.as_slice()), ok_ty.env);
+                    push_unique_type(candidates.ref, cand);
+                }
+            }
+        }
+
+        var found: ?TypeRef = null;
+        for i in 0usize..candidates.len() {
+            let cand = candidates.get(i).unwrap();
+            continue while not self.resolve_handle_error_result(subject, error_type, cand)!;
+            return error ElabErr.Ambiguous while found.is_some();
+            found = cand;
+        }
+        found
+    }
+
+    fn handler_pointer(
+        *self,
+        n: HirNode,
+        root: ExprId,
+        handler_type: TypeRef,
+        subject: TypeRef,
+        depth: usize,
+    ) -> !ElabErr ExprId {
+        if depth == 0usize {
+            return self.emit(n, RawOp.address_of, root.raw_u32().as(u64), self.pointer_to(subject));
+        }
+        var current = handler_type;
+        var pointer = root;
+        for _ in 1usize..depth {
+            current = self.pointee(current).ok_or(ElabErr.InvalidType)!;
+            pointer = self.emit(n, RawOp.read_ptr, pointer.raw_u32().as(u64), current);
+        }
+        pointer
+    }
+
     fn error_application(*self, n: HirNode, root: expr_sequences.Temporary) -> !ElabErr ExprId {
         let computation = self.child(n, 0usize)!;
         let provider = self.child(n, 1usize)!;
         let work = self.check(computation, null)!;
-        let row = self.value_type(work);
+        let row = self.value_operand(self.value_type(work)).ok_or(ElabErr.InvalidType)!;
 
         if fc.pool.tag_of(row.core) != RawTermTag.error_qualified {
             return error self
@@ -594,106 +760,55 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 );
         }
 
-        let out = self.operand_type(row).ok_or(ElabErr.InvalidType)!;
+        let ok_ty = self.component(row, self.signature_term(row.core, 0usize)!);
         let unit = self.unit.*;
         let handler_type = self.value_type(root.value);
         let count = fc.pool.extra_slice(row.core).len_usize();
-        var packet = Vec<BodyOperand>.new();
-
-        for _ in 0usize..4usize {
-            packet.push(.absent);
-        }
-
-        packet.push(.word((count - 2usize).as(u32)));
+        var dispatches = Vec<ErrorDispatch>.new();
+        var out_errors = Vec<TermId>.new();
         var handled = false;
-        var unhandled = false;
 
         for i in 2usize..count {
             let term = self.signature_term(row.core, i)!;
             let error_type = self.component(row, term);
-            let inputs = [error_type, out];
             var subject = handler_type;
-            var pointer = root.value;
             var depth = 0usize;
-            var selected = false;
+            var picked: ?TypeRef = null;
 
             while true {
-                let query =
-                    luna_resolution
-                        .resolve_capability(
-                            self.pt.*,
-                            subject,
-                            .handle_error,
-                            self.phase(),
-                            unit.overlay,
-                            unit.inf,
-                            unit.ptc,
-                            .args = inputs.as_slice(),
-                        );
-                query match {
-                    .selected(_) => {
-                        selected = true;
-                        break;
-                    },
-
-                    .missing_phase {
-                        impl_decl: decl,
-                        expected: phase,
-                    } => return error self.missing_phase(decl, phase),
-                    .no_matching_impl => {},
-                    .ambiguous { ... } => return error ElabErr.Ambiguous,
-                    .budget_exceeded => return error ElabErr.BudgetExhausted,
-                    _ => return error ElabErr.UnresolvedMandatoryObligation,
+                if self.probe_handle_error(subject, error_type, ok_ty)! is r? do {
+                    picked = r;
+                    break;
                 }
-
                 let inner? = self.pointee(subject) else { break; }
                 subject = inner;
                 depth += 1usize;
                 return error ElabErr.BudgetExhausted while depth > 128usize;
+            }
 
-                if depth > 1usize {
-                    pointer =
-                        self.emit(n, RawOp.read_ptr, pointer.raw_u32().as(u64), self.pointer_to(subject));
+            if picked is r? do {
+                handled = true;
+                if fc.pool.tag_of(r.core) == RawTermTag.error_qualified {
+                    for k in 2usize..fc.pool.extra_slice(r.core).len_usize() {
+                        push_unique_term(out_errors.ref, self.signature_term(r.core, k)!);
+                    }
                 }
+            } else {
+                push_unique_term(out_errors.ref, term);
             }
 
-            packet.push(.term(term));
-            if not selected {
-                unhandled = unhandled or not self.accepts_error(self.returns.*, term);
-                packet.push(.absent);
-                continue;
-            }
-
-            handled = true;
-            if depth == 0usize {
-                pointer =
-                    self.emit(n, RawOp.address_of, pointer.raw_u32().as(u64), self.pointer_to(subject));
-            }
-
-            let call = self.protocol_call(subject, .handle_error, self.phase(), inputs.as_slice())!;
-            let member = self.protocol_member(n, call, "handle_error", null)!;
-            let slot = self.declare(SymId.empty, error_type, false, false)!;
-            let _ = unit.slots.pop();
-            let wild = unit.body.push_pattern(luna_body_ir.RawPatOp.wild, 0u64, .span = n.span);
-            let bind = unit.body.bind_pattern(slot, wild, .span = n.span)! {
-                _ => return error ElabErr.InvalidPattern,
-            }
-
-            let local = unit.body.local_read(slot, .span = n.span)! {
-                _ => return error ElabErr.InvalidExpression,
-            }
-
-            let actuals = [pointer, local];
-            let branch = self.protocol_apply(n, call, member, actuals.as_slice())!;
-            return error ElabErr.TypeMismatch while self.value_type(branch) != out;
-
-            let branches = [luna_body_ir.MatchArm { pattern: bind, body: branch }];
-            let plan = unit.body.compile_match(error_type, branches.as_slice())! {
-                _ => return error ElabErr.InvalidPattern,
-            }
-
-            packet.push(.plan(plan));
+            dispatches
+                .push(
+                    ErrorDispatch {
+                        term: term,
+                        error_type: error_type,
+                        subject: subject,
+                        depth: depth,
+                        result: picked,
+                    },
+                );
         }
+
         if not handled {
             let msg =
                 std
@@ -714,11 +829,109 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 );
         }
 
-        return error self
-            .propagate_failure(.InvalidCall, "not all errors are handled by `.use(...)`") while unhandled;
-        let value = self.packet(n, RawOp.error_elim, .expr(work), packet.as_slice(), out)!;
         let setup = [root.binding];
-        self.finish_steps(n, setup.as_slice(), value)
+        if out_errors.is_empty() {
+            var packet = Vec<BodyOperand>.new();
+            for _ in 0usize..4usize {
+                packet.push(.absent);
+            }
+            packet.push(.word(dispatches.len().as(u32)));
+
+            for i in 0usize..dispatches.len() {
+                let d = dispatches.get(i).unwrap();
+                let handler_r = d.result.unwrap();
+                let pointer = self.handler_pointer(n, root.value, handler_type, d.subject, d.depth)!;
+                let inputs = [d.error_type, handler_r];
+                let call = self.protocol_call(d.subject, .handle_error, self.phase(), inputs.as_slice())!;
+                let member = self.protocol_member(n, call, "handle_error", null)!;
+                let slot = self.declare(SymId.empty, d.error_type, false, false)!;
+                let _ = unit.slots.pop();
+                let wild = unit.body.push_pattern(luna_body_ir.RawPatOp.wild, 0u64, .span = n.span);
+                let bind = unit.body.bind_pattern(slot, wild, .span = n.span)! {
+                    _ => return error ElabErr.InvalidPattern,
+                }
+                let local = unit.body.local_read(slot, .span = n.span)! {
+                    _ => return error ElabErr.InvalidExpression,
+                }
+                let actuals = [pointer, local];
+                let branch = self.protocol_apply(n, call, member, actuals.as_slice())!;
+                let branch_ty = self.value_type(branch);
+                return error ElabErr.TypeMismatch while branch_ty != ok_ty
+                    and branch_ty.core != TermId.ty_noreturn;
+
+                let branches = [luna_body_ir.MatchArm { pattern: bind, body: branch }];
+                let plan = unit.body.compile_match(d.error_type, branches.as_slice())! {
+                    _ => return error ElabErr.InvalidPattern,
+                }
+                packet.push(.term(d.term));
+                packet.push(.plan(plan));
+            }
+
+            let value = self.packet(n, RawOp.error_elim, .expr(work), packet.as_slice(), ok_ty)!;
+            return self.finish_steps(n, setup.as_slice(), value);
+        }
+
+        let out_ty = TypeRef.with_env(fc.pool.error_result(ok_ty.core, out_errors.as_slice()), ok_ty.env);
+        var domains = PatternDomains {}
+        var arms = Vec<luna_body_ir.MatchArm>.new();
+        var row_errors = Vec<TermId>.new();
+
+        let ok_slot = self.declare(SymId.empty, ok_ty, false, false)!;
+        let _ = unit.slots.pop();
+        let ok_wild = unit.body.push_pattern(luna_body_ir.RawPatOp.wild, 0u64, .span = n.span);
+        let ok_bind = unit.body.bind_pattern(ok_slot, ok_wild, .span = n.span)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        let ok_pat = self.result_pattern(n, row.core, ok_bind, u32.MAX, domains.ref);
+        let ok_local = unit.body.local_read(ok_slot, .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+        let ok_body = self.coerce(n, ok_local, out_ty)!;
+        arms.push(luna_body_ir.MatchArm { pattern: ok_pat, body: ok_body });
+
+        for i in 0usize..dispatches.len() {
+            let d = dispatches.get(i).unwrap();
+            row_errors.push(d.term);
+
+            let slot = self.declare(SymId.empty, d.error_type, false, false)!;
+            let _ = unit.slots.pop();
+            let wild = unit.body.push_pattern(luna_body_ir.RawPatOp.wild, 0u64, .span = n.span);
+            let bind = unit.body.bind_pattern(slot, wild, .span = n.span)! {
+                _ => return error ElabErr.InvalidPattern,
+            }
+            let err_pat = self.result_pattern(n, row.core, bind, d.term.raw_u32(), domains.ref);
+            let local = unit.body.local_read(slot, .span = n.span)! {
+                _ => return error ElabErr.InvalidExpression,
+            }
+
+            let arm_body = if d.result is handler_r? do {
+                let pointer = self.handler_pointer(n, root.value, handler_type, d.subject, d.depth)!;
+                let inputs = [d.error_type, handler_r];
+                let call = self.protocol_call(d.subject, .handle_error, self.phase(), inputs.as_slice())!;
+                let member = self.protocol_member(n, call, "handle_error", null)!;
+                let actuals = [pointer, local];
+                let branch = self.protocol_apply(n, call, member, actuals.as_slice())!;
+                self.coerce(n, branch, out_ty)!
+            } else {
+                self.emit(n, RawOp.error_convert, luna_body_ir.pack_sub(1u8, local.raw_u32()), out_ty)
+            }
+            arms.push(luna_body_ir.MatchArm { pattern: err_pat, body: arm_body });
+        }
+
+        let plan = unit
+            .body
+            .compile_match(
+                row,
+                arms.as_slice(),
+                .errors = row_errors.as_slice(),
+                .error_domains = domains.errors.view(),
+            )! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        let matched = unit.body.match_expr(work, plan, out_ty, .span = n.span)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        self.finish_steps(n, setup.as_slice(), matched)
     }
 
     fn handler_application(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
@@ -1272,4 +1485,65 @@ test async_requests_deliver_a_handle_before_awaiting_the_output {
     std.panic.assert(expr_tests.contains(complete.ref, RawOp.effect_run));
     let bad = std.fmt.format("{}fn run() -> #start u32 {{ start(1u32)# }}", defs);
     std.panic.assert(expr_tests.program(bad.as_str(), code.ref, .builtin_protocols = true) matches error _);
+}
+
+test handle_error_translates_error_rows_and_preserves_residual_errors {
+    var code = 0u16;
+    let defs =
+        "pub trait HandleError where E, R { fn handle_error(*self, value: E) -> R; } "
+        "enum FontErr { Missing } enum AllocErr { Oom } enum MarkdownErr { FontFailed(FontErr), Oom } "
+        "struct FontToMarkdown {} "
+        "impl HandleError<FontErr, !MarkdownErr T> for FontToMarkdown where T { "
+        "fn handle_error(*self, err: FontErr) -> !MarkdownErr T { error MarkdownErr.FontFailed(err) } } "
+        "struct AllocToZero {} "
+        "impl HandleError<AllocErr, u32> for AllocToZero { "
+        "fn handle_error(*self, _err: AllocErr) -> u32 { 0u32 } } "
+        "fn load_font() -> !FontErr u32 { 7u32 } "
+        "fn load_both() -> ![AllocErr, FontErr] u32 { 9u32 } ";
+
+    -- Translating handler produces `!MarkdownErr u32`, which `!` propagates cleanly.
+    let translated =
+        std.fmt.format("{}fn run(h: FontToMarkdown) -> !MarkdownErr u32 {{ load_font().use(h)! }}", defs);
+    let body = expr_tests.program(translated.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.match_op));
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.error_propagate));
+
+    -- Partial handler keeps unhandled errors in the output row for chaining or explicit typing.
+    let partial =
+        std
+            .fmt
+            .format(
+                "{}fn run(h: FontToMarkdown) -> ![AllocErr, MarkdownErr] u32 {{ load_both().use(h) }}",
+                defs,
+            );
+    let partial_body = expr_tests.program(partial.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(partial_body.ref, RawOp.match_op));
+
+    let chained =
+        std
+            .fmt
+            .format(
+                "{}fn run(a: AllocToZero, f: FontToMarkdown) -> !MarkdownErr u32 {{ "
+                "load_both().use(a).use(f) }}",
+                defs,
+            );
+    let chained_body = expr_tests.program(chained.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(chained_body.ref, RawOp.match_op));
+
+    -- Diverging error-translating handler (`!MarkdownErr NoReturn`) widens into `!MarkdownErr u32`.
+    let diverging =
+        std
+            .fmt
+            .format(
+                "{}struct AlwaysFail {{}} "
+                "impl HandleError<FontErr, !MarkdownErr NoReturn> for AlwaysFail {{ "
+                "fn handle_error(*self, err: FontErr) -> !MarkdownErr NoReturn {{ "
+                "error MarkdownErr.FontFailed(err) }} }} "
+                "fn run(h: AlwaysFail) -> !MarkdownErr u32 {{ load_font().use(h)! }}",
+                defs,
+            );
+    let diverging_body =
+        expr_tests.program(diverging.as_str(), code.ref, .builtin_protocols = true).unwrap();
+    std.panic.assert(expr_tests.contains(diverging_body.ref, RawOp.match_op));
+    std.panic.assert(expr_tests.contains(diverging_body.ref, RawOp.error_convert));
 }

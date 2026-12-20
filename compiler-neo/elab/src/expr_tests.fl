@@ -1572,3 +1572,17 @@ fn method_valid(source: str) -> bool {
     }
     body.is_ok()
 }
+
+test block_local_use_statement_elaborates_as_unit {
+    var code = 0u16;
+    let body =
+        program(
+            "pub mod codes { pub const E1: u16 = 1u16; } "
+            "fn run() -> u16 { use codes; codes.E1 }",
+            code.ref,
+            .eval_consts = true,
+        )
+            .unwrap();
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(contains(body.ref, RawOp.unit));
+}
