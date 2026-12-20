@@ -372,9 +372,10 @@ where
                             fr,
                             bk,
                         )!;
-                    return error RegAllocErr.NoAllocatableRegister while not evicted;
-                    spilled_count += 1u32;
-                    chosen_reg = fr;
+                    if evicted {
+                        spilled_count += 1u32;
+                        chosen_reg = fr;
+                    }
                 }
             } else {
                 chosen_reg =
@@ -456,9 +457,11 @@ where
                 }
             }
 
-            -- Compute any `fixed_def` physical registers defined by `iid` so we NEVER emit a
-            -- post-inst call-restore into a `fixed_def` reg (evict/spill `av` permanently instead).
+            -- Compute any `fixed_def` physical registers defined by `iid` (and any spilled
+            -- `.fixed_use` reload targets) so we NEVER emit a post-inst call-restore into a
+            -- `fixed_def` reg or let a pre-inst `.fixed_use` reload clobber a live/peer reg.
             var fixed_def_mask = Array<u32, 4usize>.from_repeat(0u32);
+            var clobber_mask = compute_inst_clobber_mask(func, iid, target);
             for oi in 0usize..ops_len {
                 let op = func.inst_operands(iid)[oi].*;
                 if op.role == .fixed_def {
@@ -467,11 +470,37 @@ where
                         let fbit = 1u32.wrapping_shl(fp.hw_index().as(u32));
                         fixed_def_mask[fbk].* = builtin.math.bit_or(fixed_def_mask[fbk].*, fbit);
                     }
+                } else if op.role == .fixed_use {
+                    if op.as_vreg() is uv? do {
+                        if func.assigned_loc(uv) is uloc? do {
+                            if uloc.as_reg().is_none() {
+                                if op.as_fixed_preg() is fp? do {
+                                    for oj in 0usize..ops_len {
+                                        let peer = func.inst_operands(iid)[oj].*;
+                                        continue while not peer.is_use();
+                                        if peer.as_vreg() is pv? do {
+                                            continue while pv == uv;
+                                            if func.assigned_loc(pv) is ploc? do {
+                                                if ploc.as_reg() is pp? do {
+                                                    return error RegAllocErr.NoAllocatableRegister while pp
+                                                        == fp;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let fbk = fp.bank_bits().as(usize);
+                                    let fbit = 1u32.wrapping_shl(fp.hw_index().as(u32));
+                                    fixed_def_mask[fbk].* =
+                                        builtin.math.bit_or(fixed_def_mask[fbk].*, fbit);
+                                    clobber_mask[fbk].* = builtin.math.bit_or(clobber_mask[fbk].*, fbit);
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
             -- Enforce call + explicit clobbers: bracket surviving live-after VRegs with EditMoves.
-            let clobber_mask = compute_inst_clobber_mask(func, iid, target);
             var ai = active_vregs.len();
             while ai > 0usize {
                 ai -= 1usize;
@@ -611,9 +640,12 @@ where
                                 fr,
                                 bk,
                             )!;
-                        return error RegAllocErr.NoAllocatableRegister while not evicted;
-                        spilled_count += 1u32;
-                        chosen = fr;
+                        if evicted {
+                            spilled_count += 1u32;
+                            chosen = fr;
+                        } else if op.role == .fixed_def {
+                            return error RegAllocErr.NoAllocatableRegister;
+                        }
                     }
                 } else if tied_loc is tl? do {
                     if tl.as_reg() is tr? do {

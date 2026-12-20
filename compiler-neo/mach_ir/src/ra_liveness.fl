@@ -702,10 +702,36 @@ pub fn compute_vreg_forbidden_masks(
     let vc = func.vreg_count();
     let nb = func.block_count();
     var forbidden = Vec<Array<u32, 4usize>>.new();
+    var vreg_fixed_mask = Vec<Array<u32, 4usize>>.new();
     var live_after = Vec<bool>.new();
     for _ in 0usize..vc {
         forbidden.push(Array<u32, 4usize>.from_repeat(0u32));
+        vreg_fixed_mask.push(Array<u32, 4usize>.from_repeat(0u32));
         live_after.push(false);
+    }
+
+    -- Precompute per-VReg fixed physical register bitmasks (covering both `.fixed_def` and
+    -- `.fixed_use` across all 4 banks) so VRegs live across a fixed-constrained VReg's def
+    -- avoid colliding with its materialized fixed register.
+    for bi in 0usize..nb {
+        let insts = func.block_inst_slice(MachBlockId.from_index(bi).unwrap());
+        for ii in 0usize..insts.len() {
+            let ops = func.inst_operands(insts[ii].*);
+            for oi in 0usize..ops.len() {
+                let op = ops[oi].*;
+                if op.role == .fixed_def or op.role == .fixed_use {
+                    if op.as_vreg() is fv? do {
+                        if op.as_fixed_preg() is fp? do {
+                            let bk = fp.bank_bits().as(usize);
+                            let bit = 1u32.wrapping_shl(fp.hw_index().as(u32));
+                            var fm = vreg_fixed_mask.get(fv.index()).unwrap();
+                            fm[bk].* = builtin.math.bit_or(fm[bk].*, bit);
+                            vreg_fixed_mask.set(fv.index(), fm);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     for bi in 0usize..nb {
@@ -730,11 +756,17 @@ pub fn compute_vreg_forbidden_masks(
 
             for oi in 0usize..ops.len() {
                 let op = ops[oi].*;
-                if op.role == .fixed_def {
+                if op.is_def() {
                     if op.as_fixed_preg() is fp? do {
                         let bk = fp.bank_bits().as(usize);
                         let bit = 1u32.wrapping_shl(fp.hw_index().as(u32));
                         inst_kill_mask[bk].* = builtin.math.bit_or(inst_kill_mask[bk].*, bit);
+                    }
+                    if op.as_vreg() is dv? do {
+                        let dfm = vreg_fixed_mask.get(dv.index()).unwrap();
+                        for bk in 0usize..4usize {
+                            inst_kill_mask[bk].* = builtin.math.bit_or(inst_kill_mask[bk].*, dfm[bk].*);
+                        }
                     }
                 }
             }
@@ -761,6 +793,36 @@ pub fn compute_vreg_forbidden_masks(
                         fm[bk].* = builtin.math.bit_or(fm[bk].*, inst_kill_mask[bk].*);
                     }
                     forbidden.set(vi, fm);
+                }
+            }
+
+            -- Forbid a `.fixed_use`'s required PReg for all OTHER VRegs live-after `iid` and all
+            -- peer use operands of `iid` (without forbidding the fixed-use VReg itself), so any
+            -- spilled `.fixed_use` reload into `fp` before `iid` never collides with live or peer VRegs.
+            for oi in 0usize..ops.len() {
+                let op = ops[oi].*;
+                if op.role == .fixed_use {
+                    if op.as_fixed_preg() is fp? do {
+                        let bk = fp.bank_bits().as(usize);
+                        let bit = 1u32.wrapping_shl(fp.hw_index().as(u32));
+                        let self_vi = if op.as_vreg() is uv? do { uv.index() } else { vc }
+                        for vi in 0usize..vc {
+                            continue while vi == self_vi or not live_after.get(vi).unwrap();
+                            var fm = forbidden.get(vi).unwrap();
+                            fm[bk].* = builtin.math.bit_or(fm[bk].*, bit);
+                            forbidden.set(vi, fm);
+                        }
+                        for oj in 0usize..ops.len() {
+                            let peer = ops[oj].*;
+                            continue while not peer.is_use();
+                            if peer.as_vreg() is pv? do {
+                                continue while pv.index() == self_vi;
+                                var pfm = forbidden.get(pv.index()).unwrap();
+                                pfm[bk].* = builtin.math.bit_or(pfm[bk].*, bit);
+                                forbidden.set(pv.index(), pfm);
+                            }
+                        }
+                    }
                 }
             }
 

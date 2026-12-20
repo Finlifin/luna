@@ -4183,3 +4183,239 @@ test ddg_pins_entry_block_fixed_def_abi_args_across_pre_and_post_ra_sched {
     apply_post_ra_schedule(f.ref, b0, post.ref);
     verify_allocation(f.ref, target).unwrap();
 }
+
+test chordal_and_spl_forbid_fixed_use_def_reg_and_spill_under_tied_saturation {
+    -- Regression for #888 / #889 (`flurry_cont_abort` `i10..i14` pattern):
+    -- 1. `compute_vreg_forbidden_masks` must forbid a VReg's `.fixed_use` PReg (`rax`) for all
+    --    VRegs live across its defining instruction (`i13`), so `v10` avoids `rax` and both
+    --    Tier A SPL-DP (`allocate_hybrid_3tier`) and Tier C Chordal succeed with 0 spills!
+    -- 2. Defense-in-depth: even when `rax` is held across `j1` by a spill-protected tied VReg
+    --    (`v10`), a non-`fixed_def` def (`v13`) with a later `.fixed_use(v13, rax)` spills cleanly
+    --    to stack and reloads via `ra_spill.fl` before `cmpxchg`, passing `verify_allocation`.
+    var strings = StringPool.new();
+    let sym = strings.intern("demo.fixed_use_forbid").unwrap();
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let rax = PReg.gp(0u8).unwrap();
+
+    var copy_f = MachInstFlags.empty();
+    copy_f.is_copy = true;
+    var ret_f = MachInstFlags.empty();
+    ret_f.is_terminator = true;
+
+    -- Case 1A: Tier A / Hybrid 3-tier allocation on exact `flurry_cont_abort` `i10..i14` shape.
+    var f1 = MachFunc.new(sym);
+    let b0 = f1.add_block().unwrap();
+    let v4 = f1.new_vreg(.gpr64).unwrap();
+    let v12 = f1.new_vreg(.gpr64).unwrap();
+    let v7 = f1.new_vreg(.gpr64).unwrap();
+    let v10 = f1.new_vreg(.gpr64).unwrap();
+    let v13 = f1.new_vreg(.gpr64).unwrap();
+    let v9 = f1.new_vreg(.gpr64).unwrap();
+    let v14 = f1.new_vreg(.gpr64).unwrap();
+
+    let p0 = f1.push_inst(3u16, [MachOperand.fixed_def_reg(v7, .gpr64, rax)].as_slice()).unwrap();
+    let i10 =
+        f1
+            .push_inst(
+                3u16,
+                [MachOperand.def_reg(v10, .gpr64), MachOperand.use_reg(v7, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    let i13 =
+        f1
+            .push_inst(
+                3u16,
+                [MachOperand.def_reg(v13, .gpr64), MachOperand.use_reg(v12, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    let i11 =
+        f1
+            .push_inst(
+                1u16,
+                [
+                    MachOperand.def_reg(v9, .gpr64),
+                    MachOperand.tied_use(v10, .gpr64, 0u8),
+                    MachOperand.imm_i32(2i32),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let i14 =
+        f1
+            .push_inst(
+                6u16,
+                [
+                    MachOperand.fixed_def_reg(v14, .gpr64, rax),
+                    MachOperand.fixed_use_reg(v13, .gpr64, rax),
+                    MachOperand.use_reg(v4, .gpr64),
+                    MachOperand.use_reg(v9, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let i15 =
+        f1
+            .push_inst(8u16, [MachOperand.fixed_use_reg(v14, .gpr64, rax)].as_slice(), .flags = ret_f)
+            .unwrap();
+    f1
+        .set_block_contents(
+            b0,
+            [p0, i10, i13, i11, i14, i15].as_slice(),
+            [v4, v12].as_slice(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+
+    f1.spl_root = f1.add_spl(.leaf_block(b0)).unwrap();
+    let h_res = allocate_hybrid_3tier(f1.ref, target, .zen4_5, test_sched_desc).unwrap();
+    std.panic.assert_eq(h_res.tier, HybridAllocTier.tier_a_spl);
+    std.panic.assert_eq(h_res.spilled_vregs, 0u32);
+    std.panic.assert(f1.assigned_loc(v10).unwrap().as_reg().unwrap() != rax);
+    std.panic.assert_eq(f1.assigned_loc(v13).unwrap(), PhysLoc.from_reg(rax));
+    verify_allocation(f1.ref, target).unwrap();
+
+    -- Case 1B: Direct Tier C Chordal allocation on the exact same `i10..i14` shape (0 spills!).
+    var f1c = MachFunc.new(sym);
+    let c0 = f1c.add_block().unwrap();
+    let cv4 = f1c.new_vreg(.gpr64).unwrap();
+    let cv12 = f1c.new_vreg(.gpr64).unwrap();
+    let cv7 = f1c.new_vreg(.gpr64).unwrap();
+    let cv10 = f1c.new_vreg(.gpr64).unwrap();
+    let cv13 = f1c.new_vreg(.gpr64).unwrap();
+    let cv9 = f1c.new_vreg(.gpr64).unwrap();
+    let cv14 = f1c.new_vreg(.gpr64).unwrap();
+
+    let cp0 = f1c.push_inst(3u16, [MachOperand.fixed_def_reg(cv7, .gpr64, rax)].as_slice()).unwrap();
+    let ci10 =
+        f1c
+            .push_inst(
+                3u16,
+                [MachOperand.def_reg(cv10, .gpr64), MachOperand.use_reg(cv7, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    let ci13 =
+        f1c
+            .push_inst(
+                3u16,
+                [MachOperand.def_reg(cv13, .gpr64), MachOperand.use_reg(cv12, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    let ci11 =
+        f1c
+            .push_inst(
+                1u16,
+                [
+                    MachOperand.def_reg(cv9, .gpr64),
+                    MachOperand.tied_use(cv10, .gpr64, 0u8),
+                    MachOperand.imm_i32(2i32),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let ci14 =
+        f1c
+            .push_inst(
+                6u16,
+                [
+                    MachOperand.fixed_def_reg(cv14, .gpr64, rax),
+                    MachOperand.fixed_use_reg(cv13, .gpr64, rax),
+                    MachOperand.use_reg(cv4, .gpr64),
+                    MachOperand.use_reg(cv9, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let ci15 =
+        f1c
+            .push_inst(8u16, [MachOperand.fixed_use_reg(cv14, .gpr64, rax)].as_slice(), .flags = ret_f)
+            .unwrap();
+    f1c
+        .set_block_contents(
+            c0,
+            [cp0, ci10, ci13, ci11, ci14, ci15].as_slice(),
+            [cv4, cv12].as_slice(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+
+    let ch_res = allocate_chordal(f1c.ref, target).unwrap();
+    std.panic.assert_eq(ch_res.spilled_vregs, 0u32);
+    std.panic.assert(f1c.assigned_loc(cv10).unwrap().as_reg().unwrap() != rax);
+    std.panic.assert_eq(f1c.assigned_loc(cv13).unwrap(), PhysLoc.from_reg(rax));
+    verify_allocation(f1c.ref, target).unwrap();
+
+    -- Case 2: Defense-in-depth fallback when `rax` is held across `j1` by a spill-protected
+    -- `fixed_def(rax)` + `tied_use` VReg (`sv10`): non-`fixed_def` `sv13` spills cleanly to stack
+    -- and reloads into `rax` before `cmpxchg`, passing `verify_allocation`.
+    var f2 = MachFunc.new(sym);
+    let d0 = f2.add_block().unwrap();
+    let sv4 = f2.new_vreg(.gpr64).unwrap();
+    let sv12 = f2.new_vreg(.gpr64).unwrap();
+    let sv10 = f2.new_vreg(.gpr64).unwrap();
+    let sv13 = f2.new_vreg(.gpr64).unwrap();
+    let sv9 = f2.new_vreg(.gpr64).unwrap();
+    let sv14 = f2.new_vreg(.gpr64).unwrap();
+
+    let j0 = f2.push_inst(3u16, [MachOperand.fixed_def_reg(sv10, .gpr64, rax)].as_slice()).unwrap();
+    let j1 =
+        f2
+            .push_inst(
+                3u16,
+                [MachOperand.def_reg(sv13, .gpr64), MachOperand.use_reg(sv12, .gpr64)].as_slice(),
+                .flags = copy_f,
+            )
+            .unwrap();
+    let j2 =
+        f2
+            .push_inst(
+                1u16,
+                [
+                    MachOperand.def_reg(sv9, .gpr64),
+                    MachOperand.tied_use(sv10, .gpr64, 0u8),
+                    MachOperand.imm_i32(2i32),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let j3 =
+        f2
+            .push_inst(
+                6u16,
+                [
+                    MachOperand.fixed_def_reg(sv14, .gpr64, rax),
+                    MachOperand.fixed_use_reg(sv13, .gpr64, rax),
+                    MachOperand.use_reg(sv4, .gpr64),
+                    MachOperand.use_reg(sv9, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let j4 =
+        f2
+            .push_inst(8u16, [MachOperand.fixed_use_reg(sv14, .gpr64, rax)].as_slice(), .flags = ret_f)
+            .unwrap();
+    f2
+        .set_block_contents(
+            d0,
+            [j0, j1, j2, j3, j4].as_slice(),
+            [sv4, sv12].as_slice(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+
+    let sat_res = allocate_chordal(f2.ref, target).unwrap();
+    std.panic.assert(sat_res.spilled_vregs >= 1u32);
+    std.panic.assert(f2.assigned_loc(sv13).unwrap().is_stack());
+    std.panic.assert_eq(f2.assigned_loc(sv14).unwrap(), PhysLoc.from_reg(rax));
+    verify_allocation(f2.ref, target).unwrap();
+}
