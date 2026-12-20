@@ -18,62 +18,59 @@ fn target(t: ?DecisionIdx, first: usize) -> u32 {
 
 impl:control Lower {
     fn branch(*self, f: Frame, flow: ControlExpr) -> !IirVerifyErr IirInstId {
-        var p = Packet.new();
-        let kind = flow match {
+        flow match {
             .block { op, statements, result } => {
+                var p = Packet.new();
+                let total = statements.len_usize() + result.is_some().select(1usize, 0usize);
+                if total > 0usize {
+                    p.inputs.try_reserve(total)! {
+                        _ => {},
+                    }
+                }
                 self.inputs(p.ref, statements)!;
 
                 if result is value? do {
                     p.push(self.visit(value)!);
                 }
 
-                p.word(result.is_some().select(1u32, 0u32));
-                p.word(op.code().as(u32));
-                RawIirOp.block
+                let aux = [result.is_some().select(1u32, 0u32), op.code().as(u32)];
+                let data = self.out.*.encode(p.inputs.as_slice(), aux.as_slice());
+                self.push(f, RawIirOp.block, data)
             },
 
             .branch { condition, yes, no } => {
-                p.push(self.visit(condition)!);
-                p.push(self.visit(yes)!);
-
+                let c = self.visit(condition)!;
+                let y = self.visit(yes)!;
                 if no is value? do {
-                    p.push(self.visit(value)!);
+                    return self.emit_3_0(f, RawIirOp.if_op, c, y, self.visit(value)!);
                 }
-
-                RawIirOp.if_op
+                self.emit_2_0(f, RawIirOp.if_op, c, y)
             },
             .select_arm { scrutinee, plan, arms: _ } => {
+                var p = Packet.new();
                 p.push(self.visit(scrutinee)!);
                 self.decisions(p.ref, plan)!;
-                RawIirOp.match_op
+                self.emit(f, RawIirOp.match_op, p.ref)
             },
 
-            .cycle { label, body } => {
-                p.word(label.raw_u32());
-                p.word(0u32);
-                p.push(self.visit(body)!);
-                RawIirOp.loop_op
-            },
+            .cycle {
+                label,
+                body,
+            } => self.emit_1_2(f, RawIirOp.loop_op, self.visit(body)!, label.raw_u32(), 0u32),
 
             .leave { label, value } => {
-                p.word(label.raw_u32());
                 if value is v? do {
-                    p.push(self.visit(v)!);
+                    return self.emit_1_1(f, RawIirOp.break_op, self.visit(v)!, label.raw_u32());
                 }
-
-                RawIirOp.break_op
+                self.emit_0_1(f, RawIirOp.break_op, label.raw_u32())
             },
-            .repeat(label) => {
-                p.word(label.raw_u32());
-                RawIirOp.continue_op
-            },
+            .repeat(label) => self.emit_0_1(f, RawIirOp.continue_op, label.raw_u32()),
 
             .ret(value) => {
                 if value is v? do {
-                    p.push(self.visit(v)!);
+                    return self.emit_1_0(f, RawIirOp.return_op, self.visit(v)!);
                 }
-
-                RawIirOp.return_op
+                self.emit_0_0(f, RawIirOp.return_op)
             },
             .scope { op, child } => {
                 -- This is the definition-checking region for a symbolic
@@ -86,10 +83,9 @@ impl:control Lower {
                     RawIirOp.discard_op
                 }
 
-                return self.unary(f, kind, child);
+                self.unary(f, kind, child)
             },
         }
-        self.emit(f, kind, p.ref)
     }
 
     fn error_label(*self, raw: u32) -> !IirVerifyErr u32 {

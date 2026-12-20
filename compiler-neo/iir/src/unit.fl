@@ -717,6 +717,38 @@ where
     ^attrs.compilation.inline_always
     pub fn extra_slice(*self) -> &self.extra.buffer() Slice<u32> = self.extra.as_slice();
 
+    fn reserve_for_body(
+        *self,
+        expr_count: usize,
+        extra_words: usize,
+        locals_count: usize,
+        params_count: usize,
+    ) {
+        if expr_count > 0usize {
+            self.hot.try_reserve(expr_count)! {
+                _ => {},
+            }
+            self.spans.try_reserve(expr_count)! {
+                _ => {},
+            }
+        }
+        if extra_words > 0usize {
+            self.extra.try_reserve(extra_words)! {
+                _ => {},
+            }
+        }
+        if locals_count > 0usize {
+            self.locals.try_reserve(locals_count)! {
+                _ => {},
+            }
+        }
+        if params_count > 0usize {
+            self.params.try_reserve(params_count)! {
+                _ => {},
+            }
+        }
+    }
+
     pub fn try_append(
         *self,
         op: RawIirOp,

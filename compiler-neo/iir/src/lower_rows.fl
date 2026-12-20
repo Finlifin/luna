@@ -156,8 +156,16 @@ test runtime_carriers_discard_only_verified_reach_paths {
     std.panic.assert_eq(value_core(pool.ref, formal).unwrap(), formal);
 }
 
+^attrs.compilation.inline_always
+fn is_preinterned_plain_type(id: TermId) -> bool {
+    let raw = id.raw_u32();
+    raw <= 39u32 or (raw >= 50u32 and raw <= 54u32)
+}
+
 impl:rows Lower {
+    ^attrs.compilation.inline_always
     fn resolve_type(*self, t: TypeRef) -> !IirVerifyErr Resolved {
+        return Resolved { ty: t } while t.env.is_empty() and is_preinterned_plain_type(t.core);
         let pool = self.fc.*.pool;
         return error IirVerifyErr.MalformedTypeRef while not pool.contains(t.core);
         let core = value_core(pool, t.core)!;

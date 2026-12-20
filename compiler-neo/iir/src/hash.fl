@@ -174,16 +174,58 @@ fn stable_term(pool: *SemanticPool, raw: u32) -> u64 {
 }
 
 ^attrs.compilation.inline_always
+fn hash_env_word(pool: *SemanticPool, raw: u32) -> u64 {
+    return 0u64 while raw == 0u32;
+    let id? = RuntimeEnvId.new(raw) else { return u64.MAX; }
+    return u64.MAX while not pool.has_env(id);
+    environment_hash(pool, id)
+}
+
+fn hash_call_aux(h: *FastHasher128, pool: *SemanticPool, op: RawIirOp, words: Slice<u32>) {
+    let n = words.len();
+    let base = (op == RawIirOp.call_direct).select(1usize, 0usize);
+    if n < base + 3usize {
+        for j in 0usize..n {
+            h.write_u64(words[j].*.as(u64));
+        }
+        return;
+    }
+    let head = base + 3usize + words[base].*.as(usize) + words[base + 2usize].*.as(usize);
+    if head >= n {
+        for j in 0usize..n {
+            h.write_u64(words[j].*.as(u64));
+        }
+        return;
+    }
+    for j in 0usize..=head {
+        h.write_u64(words[j].*.as(u64));
+    }
+    let end = head + 1usize + words[head].*.as(usize) * 2usize;
+    let pair_end = if end < n { end } else { n }
+    var j = head + 1usize;
+    while j < pair_end {
+        h.write_u64(stable_term(pool, words[j].*));
+        j += 1usize;
+        if j < pair_end {
+            h.write_u64(hash_env_word(pool, words[j].*));
+            j += 1usize;
+        }
+    }
+    if end < n {
+        h.write_u64(hash_env_word(pool, words[end].*));
+        for k in (end + 1usize)..n {
+            h.write_u64(words[k].*.as(u64));
+        }
+    }
+}
+
+^attrs.compilation.inline_always
 fn aux_word_value(pool: *SemanticPool, op: RawIirOp, words: Slice<u32>, index: usize) -> u64 {
     let raw? = words.get(index) else { return u64.MAX; }
     role(op, words, index) match {
         .plain => raw.as(u64),
         .term => stable_term(pool, raw),
-        .env => {
-            let id? = RuntimeEnvId.new(raw) else { return u64.MAX; }
-            return u64.MAX while not pool.has_env(id);
-            environment_hash(pool, id)
-        },
+        .env => hash_env_word(pool, raw),
     }
 }
 
@@ -337,7 +379,10 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
                         let aux_base = in_base + n_in_u;
                         h.write_u32(aux_len);
                         if aux_len_u > 0usize {
-                            if has_semantic_aux(op) {
+                            if op matches .call_direct or .call_indirect {
+                                let words = extra.slice(aux_base, aux_base + aux_len_u).unwrap();
+                                hash_call_aux(h.ref, pool, op, words);
+                            } else if has_semantic_aux(op) {
                                 let words = extra.slice(aux_base, aux_base + aux_len_u).unwrap();
                                 for j in 0usize..aux_len_u {
                                     h.write_u64(aux_word_value(pool, op, words, j));

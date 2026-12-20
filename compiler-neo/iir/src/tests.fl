@@ -503,3 +503,77 @@ test verify_iir_type_cache_and_invocation_param_bitmask {
     ir.locals.push(TypeRef.pure_core(TermId.val_int_0));
     must_reject(ir.ref, pool.ref, .MalformedTypeRef);
 }
+
+test fast_path_verify_rejects_malformed_fast_ops_and_call_hash_stays_canonical {
+    var pool = SemanticPool.new();
+    let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let bool_ty = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let env = RuntimeEnvId.empty;
+
+    -- Malformed non-packet lit_bool (data == 2) must be rejected as MalformedInstruction.
+    var ir = empty(bool_ty);
+    ir.root = ir.append(RawIirOp.lit_bool, 2u64, bool_ty, env, origin());
+    must_reject(ir.ref, pool.ref, .MalformedInstruction);
+
+    -- Malformed int_binary with only 1 input must be rejected as MalformedInstruction.
+    var ir2 = empty(u64_ty);
+    let a = ir2.append(RawIirOp.lit_u64, 1u64, u64_ty, env, origin());
+    let bad_bin = ir2.encode([a].as_slice(), [64u32, 0u32].as_slice());
+    ir2.root = ir2.append(RawIirOp.int_binary, bad_bin, u64_ty, env, origin());
+    must_reject(ir2.ref, pool.ref, .MalformedInstruction);
+
+    -- Malformed if_op with non-bool condition must be rejected as MalformedInstruction.
+    var ir3 = empty(u64_ty);
+    let c = ir3.append(RawIirOp.lit_u64, 1u64, u64_ty, env, origin());
+    let t = ir3.append(RawIirOp.lit_u64, 2u64, u64_ty, env, origin());
+    let bad_if = ir3.encode([c, t].as_slice(), Slice<u32>.empty());
+    ir3.root = ir3.append(RawIirOp.if_op, bad_if, u64_ty, env, origin());
+    must_reject(ir3.ref, pool.ref, .MalformedInstruction);
+
+    -- Malformed let_local with out-of-bounds local must be rejected as InvalidLocal.
+    var ir4 = empty(u64_ty);
+    let v = ir4.append(RawIirOp.lit_u64, 9u64, u64_ty, env, origin());
+    let bad_let = ir4.encode([v].as_slice(), [3u32].as_slice());
+    ir4.root = ir4.append(RawIirOp.let_local, bad_let, u64_ty, env, origin());
+    must_reject(ir4.ref, pool.ref, .InvalidLocal);
+
+    -- hash_call_aux must stay invariant to worker-local TermId numbering on call_direct type args.
+    var p1 = SemanticPool.new();
+    var p2 = SemanticPool.new();
+    let _ = p2.alloc_term(RawTermTag.nominal_nullary, 777u32);
+    let t1 = p1.alloc_term(RawTermTag.nominal_nullary, 42u32);
+    let t2 = p2.alloc_term(RawTermTag.nominal_nullary, 42u32);
+    std.panic.assert(t1 != t2);
+
+    var c1 = empty(u64_ty);
+    let arg1 = c1.append(RawIirOp.lit_u64, 5u64, u64_ty, env, origin());
+    let aux1 = [9u32, 1u32, 0u32, 0u32, 0u32, 1u32, t1.raw_u32(), 0u32, 0u32];
+    c1.root =
+        c1
+            .append(
+                RawIirOp.call_direct,
+                c1.encode([arg1].as_slice(), aux1.as_slice()),
+                u64_ty,
+                env,
+                origin(),
+            );
+    verify_iir_unit(c1.ref, p1.ref).unwrap();
+    c1.refresh_hash(p1.ref);
+
+    var c2 = empty(u64_ty);
+    let arg2 = c2.append(RawIirOp.lit_u64, 5u64, u64_ty, env, origin());
+    let aux2 = [9u32, 1u32, 0u32, 0u32, 0u32, 1u32, t2.raw_u32(), 0u32, 0u32];
+    c2.root =
+        c2
+            .append(
+                RawIirOp.call_direct,
+                c2.encode([arg2].as_slice(), aux2.as_slice()),
+                u64_ty,
+                env,
+                origin(),
+            );
+    verify_iir_unit(c2.ref, p2.ref).unwrap();
+    c2.refresh_hash(p2.ref);
+
+    std.panic.assert_eq(c1.content_hash, c2.content_hash);
+}

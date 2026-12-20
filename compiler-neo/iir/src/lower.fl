@@ -88,10 +88,12 @@ struct Lower {
 }
 
 impl Lower {
+    ^attrs.compilation.inline_always
     fn read(*self, at: usize) -> !IirVerifyErr u32 {
         self.body.*.extra_slice().get(at).ok_or(IirVerifyErr.InvalidControlTarget)
     }
 
+    ^attrs.compilation.inline_always
     fn edge(*self, at: usize) -> !IirVerifyErr ExprId {
         ExprId.new(self.read(at)!).ok_or(IirVerifyErr.InvalidControlTarget)
     }
@@ -109,6 +111,7 @@ impl Lower {
         }
     }
 
+    ^attrs.compilation.inline_always
     fn push(*self, frame: Frame, op: RawIirOp, data: u64) -> IirInstId {
         let site = self.out.*.append(op, data, frame.ty, frame.env, frame.span);
         if op matches .fn_ref or .call_direct {
@@ -119,17 +122,94 @@ impl Lower {
         site
     }
 
+    ^attrs.compilation.inline_always
+    fn emit_0_0(*self, frame: Frame, op: RawIirOp) -> IirInstId {
+        let data = self.out.*.encode(Slice<IirInstId>.empty(), Slice<u32>.empty());
+        self.push(frame, op, data)
+    }
+
+    ^attrs.compilation.inline_always
+    fn emit_0_1(*self, frame: Frame, op: RawIirOp, w0: u32) -> IirInstId {
+        let aux = [w0];
+        let data = self.out.*.encode(Slice<IirInstId>.empty(), aux.as_slice());
+        self.push(frame, op, data)
+    }
+
+    ^attrs.compilation.inline_always
+    fn emit_1_0(*self, frame: Frame, op: RawIirOp, a: IirInstId) -> IirInstId {
+        let inputs = [a];
+        let data = self.out.*.encode(inputs.as_slice(), Slice<u32>.empty());
+        self.push(frame, op, data)
+    }
+
+    ^attrs.compilation.inline_always
+    fn emit_1_1(*self, frame: Frame, op: RawIirOp, a: IirInstId, w0: u32) -> IirInstId {
+        let inputs = [a];
+        let aux = [w0];
+        let data = self.out.*.encode(inputs.as_slice(), aux.as_slice());
+        self.push(frame, op, data)
+    }
+
+    ^attrs.compilation.inline_always
+    fn emit_1_2(*self, frame: Frame, op: RawIirOp, a: IirInstId, w0: u32, w1: u32) -> IirInstId {
+        let inputs = [a];
+        let aux = [w0, w1];
+        let data = self.out.*.encode(inputs.as_slice(), aux.as_slice());
+        self.push(frame, op, data)
+    }
+
+    ^attrs.compilation.inline_always
+    fn emit_1_3(*self, frame: Frame, op: RawIirOp, a: IirInstId, w0: u32, w1: u32, w2: u32) -> IirInstId {
+        let inputs = [a];
+        let aux = [w0, w1, w2];
+        let data = self.out.*.encode(inputs.as_slice(), aux.as_slice());
+        self.push(frame, op, data)
+    }
+
+    ^attrs.compilation.inline_always
+    fn emit_2_0(*self, frame: Frame, op: RawIirOp, a: IirInstId, b: IirInstId) -> IirInstId {
+        let inputs = [a, b];
+        let data = self.out.*.encode(inputs.as_slice(), Slice<u32>.empty());
+        self.push(frame, op, data)
+    }
+
+    ^attrs.compilation.inline_always
+    fn emit_2_2(
+        *self,
+        frame: Frame,
+        op: RawIirOp,
+        a: IirInstId,
+        b: IirInstId,
+        w0: u32,
+        w1: u32,
+    ) -> IirInstId {
+        let inputs = [a, b];
+        let aux = [w0, w1];
+        let data = self.out.*.encode(inputs.as_slice(), aux.as_slice());
+        self.push(frame, op, data)
+    }
+
+    ^attrs.compilation.inline_always
+    fn emit_3_0(*self, frame: Frame, op: RawIirOp, a: IirInstId, b: IirInstId, c: IirInstId) -> IirInstId {
+        let inputs = [a, b, c];
+        let data = self.out.*.encode(inputs.as_slice(), Slice<u32>.empty());
+        self.push(frame, op, data)
+    }
+
+    ^attrs.compilation.inline_always
     fn emit(*self, frame: Frame, op: RawIirOp, p: *Packet) -> IirInstId {
         let data = self.out.*.encode(p.inputs.as_slice(), p.aux.as_slice());
         self.push(frame, op, data)
     }
 
+    ^attrs.compilation.inline_always
     fn unary(*self, frame: Frame, op: RawIirOp, source: ExprId) -> !IirVerifyErr IirInstId {
         let inputs = [self.visit(source)!];
         let data = self.out.*.encode(inputs.as_slice(), Slice<u32>.empty());
         self.push(frame, op, data)
     }
 
+    ^attrs.compilation.inline_always
     fn binary(
         *self,
         frame: Frame,
@@ -218,12 +298,8 @@ impl Lower {
                 self.visit(target)
             },
             .spec_op(.condition_check { role, condition }) => {
-                var p = Packet.new();
-                p.push(self.visit(condition)!);
-                p.word(role.code().as(u32));
-
                 let op = if frame.elided { RawIirOp.discard_op } else { RawIirOp.runtime_check }
-                self.emit(frame, op, p.ref)
+                self.emit_1_1(frame, op, self.visit(condition)!, role.code().as(u32))
             },
 
             .other(_) or .invalid => error IirVerifyErr.InvalidControlTarget,
@@ -263,23 +339,42 @@ impl Lower {
 
         self.parameters(summary.words(self.words.*, 2usize).ok_or(IirVerifyErr.MalformedTypeRef)!)!;
         self.result(summary)!;
-        for i in 0usize..body.pat_count() {
-            self
-                .out
-                .*
-                .patterns
-                .hot
-                .push(PatHotRow { op: body.pat_ops_slice()[i].*, data: body.pat_data_slice()[i].* });
-            self.out.*.patterns.spans.push(body.pat_spans_slice()[i].*);
+        let pat_count = body.pat_count();
+        if pat_count > 0usize {
+            self.out.*.patterns.hot.try_reserve(pat_count)! {
+                _ => {},
+            }
+            self.out.*.patterns.spans.try_reserve(pat_count)! {
+                _ => {},
+            }
+            for i in 0usize..pat_count {
+                self
+                    .out
+                    .*
+                    .patterns
+                    .hot
+                    .push(PatHotRow { op: body.pat_ops_slice()[i].*, data: body.pat_data_slice()[i].* });
+                self.out.*.patterns.spans.push(body.pat_spans_slice()[i].*);
+            }
+            self.out.*.patterns.extra.extend_from_slice(body.pat_extra_slice());
         }
 
-        self.out.*.patterns.extra.extend_from_slice(body.pat_extra_slice());
         let cleanup = summary.words(self.words.*, 3usize).ok_or(IirVerifyErr.InvalidControlTarget)!;
         let count = luna_verify.cleanup_count(cleanup).ok_or(IirVerifyErr.InvalidControlTarget)!;
 
-        for i in 0usize..body.expr_count() {
+        let expr_count = body.expr_count();
+        for _ in 0usize..expr_count {
             self.emitted.push(null);
             self.cleanup_heads.push(null);
+        }
+
+        if count > 0usize {
+            self.cleanup_sites.try_reserve(count)! {
+                _ => {},
+            }
+            self.cleanup_next.try_reserve(count)! {
+                _ => {},
+            }
         }
 
         -- Prepend in reverse order, preserving the verifier's order within a site.
@@ -296,7 +391,7 @@ impl Lower {
             }
 
             let at = site.site_expr.index();
-            return error IirVerifyErr.InvalidControlTarget while at >= body.expr_count();
+            return error IirVerifyErr.InvalidControlTarget while at >= expr_count;
             self.cleanup_next.push(self.cleanup_heads.get(at).unwrap());
             self.cleanup_heads.set(at, self.cleanup_sites.len().as(u32));
             self.cleanup_sites.push(site);
@@ -333,6 +428,10 @@ where
     let root = body.root.*.ok_or(IirVerifyErr.InvalidControlTarget)!;
     let ty = TypeId.from_term(fc.pool, TermId.ty_unit).unwrap();
     var ir = IirUnit.new(key, physical, ty);
+    let expr_n = body.expr_count();
+    let local_n = body.locals_slice().len();
+    let param_cap = if local_n < 8usize { local_n } else { 8usize }
+    ir.reserve_for_body(expr_n, body.extra_slice().len() + expr_n * 2usize, local_n, param_cap);
     ir.simd_storage = fc.simd_storage();
     ir.root =
         materialize(
@@ -368,6 +467,7 @@ fn materialize(
     edges: ?*discovery.Discovered,
     root: ExprId,
 ) -> !IirVerifyErr IirInstId {
+    let expr_n = body.expr_count();
     var ctx = Lower {
         fc: fc,
         body: body,
@@ -380,10 +480,10 @@ fn materialize(
         overlay: overlay,
         edges: edges,
         remap: Vec<RuntimeAtom>.new(),
-        emitted: Vec<?IirInstId>.new(),
+        emitted: Vec<?IirInstId>.with_capacity(expr_n),
         frozen: Vec<?ExprId>.new(),
         flow: summary.*.words(words, 4usize).ok_or(IirVerifyErr.InvalidControlTarget)!,
-        cleanup_heads: Vec<?u32>.new(),
+        cleanup_heads: Vec<?u32>.with_capacity(expr_n),
         cleanup_sites: Vec<CleanupSite>.new(),
         cleanup_next: Vec<?u32>.new(),
         captures: Vec<ExtraSlice>.new(),

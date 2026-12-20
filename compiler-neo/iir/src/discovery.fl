@@ -41,6 +41,12 @@ struct Target {
 }
 
 fn target(body: *BodyIr, id: ExprId) -> !MonoErr ?Target {
+    let idx = id.index();
+    if idx < body.expr_count() and body.ops_slice()[idx].* == luna_body_ir.RawOp.function {
+        let raw = body.data_slice()[idx].*'bitvec[0..32].as(u32);
+        let d = DeclId.new(raw).ok_or(MonoErr.InvalidArgument)!;
+        return Target { decl: d }
+    }
     let v = BodyExprView<.body = body> { id: id }
     v match {
         .constant(.function(d)) => Target { decl: d },
@@ -164,6 +170,32 @@ fn default_body(fc: *Fcu, iface: DeclId, member: DeclId) -> !MonoErr bool {
 }
 
 fn call(fc: *Fcu, body: *BodyIr, id: ExprId) -> !MonoErr ?Target {
+    let idx = id.index();
+    let expr_count = body.expr_count();
+    if idx < expr_count and body.ops_slice()[idx].* == luna_body_ir.RawOp.call_simple {
+        let data = body.data_slice()[idx].*;
+        let callee_raw = data'bitvec[0..32].as(u32);
+        let at = data'bitvec[32..64].as(u32).as(usize);
+        let extra = body.extra_slice();
+        if callee_raw.as(usize) < expr_count and at < extra.len() {
+            let n = extra[at].*.as(usize);
+            if at + 1usize + n <= extra.len() {
+                var ok = true;
+                for j in 0usize..n {
+                    let arg = extra[at + 1usize + j].*;
+                    if arg == u32.MAX or arg.as(usize) >= expr_count {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    if ExprId.new(callee_raw) is callee? do {
+                        return target(body, callee);
+                    }
+                }
+            }
+        }
+    }
     let pool = fc.pool;
     let v = BodyExprView<.body = body> { id: id }
     v match {
@@ -258,14 +290,19 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
     ) -> !MonoErr void {
         let types = self.arguments(parent.key).ok_or(MonoErr.InvalidArgument)!;
         var args = Vec<TypeRef>.new();
-        for j in 0usize..t.args.len() {
-            let item = t.args.get(j).unwrap();
-            let rewritten = TypeRef.with_env(item.core, rename<fc>(item.env, parent, types)!);
-            args
-                .push(
-                    instantiate(fc.pool, body, rewritten, types, parent.key.self_binding())
-                        .ok_or(MonoErr.InvalidArgument)!,
-                );
+        if not t.args.is_empty() {
+            args.try_reserve(t.args.len())! {
+                _ => {},
+            }
+            for j in 0usize..t.args.len() {
+                let item = t.args.get(j).unwrap();
+                let rewritten = TypeRef.with_env(item.core, rename<fc>(item.env, parent, types)!);
+                args
+                    .push(
+                        instantiate(fc.pool, body, rewritten, types, parent.key.self_binding())
+                            .ok_or(MonoErr.InvalidArgument)!,
+                    );
+            }
         }
         var receiver: ?keys.MethodReceiver = null;
         if t.receiver.* is r? do {
@@ -313,7 +350,16 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
                 and kill(self.storage(), ir.callees.buffer(), ir.callee_sites.buffer(), .heap, .external)
                 and system(),
     {
-        for i in 0usize..edges.refs.len() {
+        let n_refs = edges.refs.len();
+        if n_refs > 0usize {
+            ir.callees.try_reserve(n_refs)! {
+                _ => {},
+            }
+            ir.callee_sites.try_reserve(n_refs)! {
+                _ => {},
+            }
+        }
+        for i in 0usize..n_refs {
             let (source, site) = edges.refs.get(i).unwrap();
             let candidate = ir.op_of(site).ok_or(MonoErr.InvalidArgument)! match {
                 .fn_ref => target(body, source)!,

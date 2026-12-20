@@ -344,6 +344,8 @@ fn check_instructions(
     let has_envs = not envs.is_empty();
     let extra = unit.extra.as_slice();
     let extra_len = extra.len();
+    let locals = unit.locals.as_slice();
+    let locals_len = locals.len();
     for i in 0usize..n {
         let id = IirInstId.new(i.as(u32)).unwrap();
         let sp = spans[i].*;
@@ -356,122 +358,211 @@ fn check_instructions(
         let env = if has_envs { envs[i].* } else { RuntimeEnvId.empty }
         types.check(TypeRef.with_env(ty, env))!;
 
-        let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
-        if op.is_packet() {
-            let data = datas[i].*;
-            let p_start = data'bitvec[0..32].as(u32);
-            let p_len = data'bitvec[32..64].as(u32);
-            if p_len > 0u32 and (p_start.as(usize) + p_len.as(usize)) <= extra_len {
-                let p_start_u = p_start.as(usize);
-                let n_in = extra[p_start_u].*;
-                if n_in < p_len {
-                    let base = p_start_u + 1usize;
-                    for j in 0usize..n_in.as(usize) {
-                        let raw_child = extra[base + j].*;
-                        return error IirVerifyErr.InvalidInstruction while raw_child == 0xFFFF_FFFFu32
-                            or raw_child.as(usize) >= i;
-                    }
-                }
+        let data = datas[i].*;
+        if not op.is_packet() {
+            op match {
+                .unit
+                or .optional_absent
+                or .abort_oom => return error IirVerifyErr.MalformedInstruction while data != 0u64,
+                .lit_bool => return error IirVerifyErr.MalformedInstruction while data > 1u64,
+                .lit_f16 or .lit_bf16 or .lit_f32 or .lit_f64 or .lit_i64 or .lit_u64 => {},
+                .lit_char
+                or .lit_str
+                or .lit_sym
+                or .fn_ref
+                or .static_addr =>
+                    return error IirVerifyErr.MalformedInstruction while data >= u32.MAX.as(u64),
+                .local => {
+                    return error IirVerifyErr.MalformedInstruction while data >= u32.MAX.as(u64);
+                    let slot_idx = data.as(usize);
+                    return error IirVerifyErr.InvalidLocal while slot_idx >= locals_len;
+                    return error IirVerifyErr.MalformedTypeRef while locals[slot_idx].*
+                        != TypeRef.with_env(ty, env);
+                },
+                .lit_term => {
+                    return error IirVerifyErr.MalformedInstruction while data > u32.MAX.as(u64);
+                    let value = TermId.from_raw(data.as(u32)).ok_or(IirVerifyErr.MalformedInstruction)!;
+                    types.term(TypeRef.with_env(value, env), 0usize, 0u32)!;
+                },
+                _ => return error IirVerifyErr.MalformedInstruction,
             }
+            check_origin(op, sp)!;
+            continue;
         }
 
-        return error IirVerifyErr.MalformedInstruction while view matches .invalid;
-        view match {
-            .enum_variant_index(pointer) => {
-                let ptr = unit.ty_of(pointer).ok_or(IirVerifyErr.MalformedTypeRef)!.term();
-                return error IirVerifyErr.MalformedTypeRef while ty != TermId.ty_usize
-                    or env != RuntimeEnvId.empty
-                    or pool.tag_of(ptr) != RawTermTag.pointer;
-                let owner = TermId.from_raw(pool.data_of(ptr)).ok_or(IirVerifyErr.MalformedTypeRef)!;
-                return error IirVerifyErr.MalformedTypeRef while not (pool.tag_of(owner)
-                    matches .nominal or .nominal_nullary);
-            },
-            .local(slot) => {
-                return error IirVerifyErr.InvalidLocal while slot.index() >= unit.locals.len();
-                return error IirVerifyErr.MalformedTypeRef while unit.locals.get(slot.index())
-                    != TypeRef.with_env(ty, env);
-            },
+        let p_start = data'bitvec[0..32].as(u32);
+        let p_len = data'bitvec[32..64].as(u32);
+        return error IirVerifyErr.MalformedInstruction while p_len == 0u32
+            or (p_start.as(usize) + p_len.as(usize)) > extra_len;
+        let p_start_u = p_start.as(usize);
+        let n_in = extra[p_start_u].*;
+        return error IirVerifyErr.MalformedInstruction while n_in >= p_len;
+        let n_in_u = n_in.as(usize);
+        let in_base = p_start_u + 1usize;
+        for j in 0usize..n_in_u {
+            let raw_child = extra[in_base + j].*;
+            return error IirVerifyErr.InvalidInstruction while raw_child == 0xFFFF_FFFFu32
+                or raw_child.as(usize) >= i;
+        }
+        let aux_base = in_base + n_in_u;
+        let aux_len_u = (p_len - n_in - 1u32).as(usize);
 
-            .let_local(store)
-            or .assign_local(store)
-            or .assign_place(
-                store,
-            ) => return error IirVerifyErr.InvalidLocal while store.target.index() >= unit.locals.len(),
-            .bit_assign(store)
-            or .bit_update(
-                store,
-            ) => return error IirVerifyErr.InvalidLocal while store.local.index() >= unit.locals.len(),
-            .let_pattern(
-                bind,
-            ) => return error IirVerifyErr.InvalidTableIndex while unit.pattern_op(bind.pat).is_none(),
-            .intrinsic(call) => {
-                let first = call.bindings.start_usize();
-                return error IirVerifyErr.UnverifiedSafety while call.bindings.len != 4u32
-                    or unit.extra.get(first + 1usize) == u32.MAX
-                    or unit.extra.get(first + 3usize).unwrap() > 1u32;
-                let code = unit.extra.get(first + 2usize).unwrap();
-                let checked =
-                    luna_body_ir.IntrinsicOperation.from_code(code).ok_or(IirVerifyErr.UnverifiedSafety)!;
-                return error IirVerifyErr.UnverifiedSafety while checked.arity() != call.arguments.len();
-                if checked.simd_signature() is signature? do {
-                    let storage = unit.simd_storage.*.ok_or(IirVerifyErr.UnverifiedSafety)!;
-                    var operands = Vec<TypeRef>.new();
-                    for j in 0usize..call.arguments.len() {
-                        let child = unit.input(call.arguments, j).ok_or(IirVerifyErr.InvalidInstruction)!;
-                        let t = unit.ty_of(child).ok_or(IirVerifyErr.MalformedTypeRef)!;
-                        let e = unit.env_of(child).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
-                        operands.push(TypeRef.with_env(t.term(), e));
+        var handled = true;
+        op match {
+            .int_binary
+            or .float_binary
+            or .scalar_cmp
+            or .bit_eq
+            or .and_op
+            or .or_op
+            or .bit_index
+            or .bit_concat
+            or .write_ptr
+            or .ptr_elem =>
+                return error IirVerifyErr.MalformedInstruction while n_in_u != 2usize or aux_len_u < 2usize,
+            .discard_op
+            or .unsafe_scope
+            or .int_neg
+            or .float_neg
+            or .not_op
+            or .address_of
+            or .read_ptr
+            or .optional_present
+            or .effect_resume => return error IirVerifyErr.MalformedInstruction while n_in_u != 1usize,
+            .let_local or .assign_local => {
+                return error IirVerifyErr.MalformedInstruction while n_in_u != 1usize
+                    or aux_len_u == 0usize
+                    or extra[aux_base].* == u32.MAX;
+                return error IirVerifyErr.InvalidLocal while extra[aux_base].*.as(usize) >= locals_len;
+            },
+            .const_addr
+            or .field
+            or .anon_field
+            or .ptr_anon_field
+            or .runtime_check =>
+                return error IirVerifyErr.MalformedInstruction while n_in_u != 1usize
+                    or aux_len_u == 0usize
+                    or extra[aux_base].* == u32.MAX,
+            .ptr_field =>
+                return error IirVerifyErr.MalformedInstruction while n_in_u != 1usize
+                    or aux_len_u == 0usize
+                    or extra[aux_base].* == u32.MAX
+                    or (aux_len_u != 1usize
+                        and (aux_len_u != 2usize or extra[aux_base + 1usize].* == u32.MAX)),
+            .block =>
+                return error IirVerifyErr.MalformedInstruction while aux_len_u == 0usize
+                    or extra[aux_base].* > 1u32
+                    or n_in_u < extra[aux_base].*.as(usize),
+            .return_op => return error IirVerifyErr.MalformedInstruction while n_in_u > 1usize,
+            .if_op => {
+                return error IirVerifyErr.MalformedInstruction while n_in_u != 2usize and n_in_u != 3usize;
+                let cond_idx = extra[in_base].*.as(usize);
+                return error IirVerifyErr.MalformedInstruction while tys[cond_idx].*.term()
+                    != TermId.ty_bool;
+            },
+            .tuple or .array or .anon_record => {},
+            .bit_slice =>
+                return error IirVerifyErr.MalformedInstruction while n_in_u != 1usize
+                    or aux_len_u != 2usize
+                    or extra[aux_base].* >= extra[aux_base + 1usize].*,
+            .bit_window => return error IirVerifyErr.MalformedInstruction while n_in_u != 3usize,
+            .bit_write_ptr => return error IirVerifyErr.MalformedInstruction while n_in_u < 2usize,
+            .loop_op =>
+                return error IirVerifyErr.MalformedInstruction while n_in_u != 1usize
+                    or aux_len_u < 2usize
+                    or extra[aux_base].* == u32.MAX,
+            .variant_unit
+            or .variant_op
+            or .union_init =>
+                return error IirVerifyErr.MalformedInstruction while aux_len_u == 0usize
+                    or extra[aux_base].* == u32.MAX,
+            _ => {
+                handled = false;
+            },
+        }
+
+        if not handled {
+            let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
+            view match {
+                .invalid => return error IirVerifyErr.MalformedInstruction,
+                .enum_variant_index(pointer) => {
+                    let ptr = unit.ty_of(pointer).ok_or(IirVerifyErr.MalformedTypeRef)!.term();
+                    return error IirVerifyErr.MalformedTypeRef while ty != TermId.ty_usize
+                        or env != RuntimeEnvId.empty
+                        or pool.tag_of(ptr) != RawTermTag.pointer;
+                    let owner = TermId.from_raw(pool.data_of(ptr)).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                    return error IirVerifyErr.MalformedTypeRef while not (pool.tag_of(owner)
+                        matches .nominal or .nominal_nullary);
+                },
+                .assign_place(
+                    store,
+                ) => return error IirVerifyErr.InvalidLocal while store.target.index() >= locals_len,
+                .bit_assign(store)
+                or .bit_update(
+                    store,
+                ) => return error IirVerifyErr.InvalidLocal while store.local.index() >= locals_len,
+                .let_pattern(
+                    bind,
+                ) => return error IirVerifyErr.InvalidTableIndex while unit.pattern_op(bind.pat).is_none(),
+                .intrinsic(call) => {
+                    let first = call.bindings.start_usize();
+                    return error IirVerifyErr.UnverifiedSafety while call.bindings.len != 4u32
+                        or extra[first + 1usize].* == u32.MAX
+                        or extra[first + 3usize].* > 1u32;
+                    let code = extra[first + 2usize].*;
+                    let checked =
+                        luna_body_ir
+                            .IntrinsicOperation
+                            .from_code(code)
+                            .ok_or(IirVerifyErr.UnverifiedSafety)!;
+                    return error IirVerifyErr.UnverifiedSafety while checked.arity()
+                        != call.arguments.len();
+                    if checked.simd_signature() is signature? do {
+                        let storage = unit.simd_storage.*.ok_or(IirVerifyErr.UnverifiedSafety)!;
+                        var operands = Vec<TypeRef>.new();
+                        for j in 0usize..call.arguments.len() {
+                            let child =
+                                unit.input(call.arguments, j).ok_or(IirVerifyErr.InvalidInstruction)!;
+                            let t = unit.ty_of(child).ok_or(IirVerifyErr.MalformedTypeRef)!;
+                            let e = unit.env_of(child).ok_or(IirVerifyErr.DanglingRuntimeEnv)!;
+                            operands.push(TypeRef.with_env(t.term(), e));
+                        }
+                        return error IirVerifyErr.UnverifiedSafety while not signature
+                            .accepts(pool, storage, operands.as_slice(), TypeRef.with_env(ty, env));
                     }
-                    return error IirVerifyErr.UnverifiedSafety while not signature
-                        .accepts(pool, storage, operands.as_slice(), TypeRef.with_env(ty, env));
-                }
-            },
-
-            .call_direct(_) or .call_indirect(_) => {
-                let site = view match {
-                    .call_direct(call) => unit.direct_call(call),
-                    .call_indirect(call) => unit.indirect_call(call),
-                    _ => null,
-                }
-
-                let details = site.ok_or(IirVerifyErr.InvalidTableIndex)!;
-                check_invocation(unit, details, types.ref)!;
-            },
-
-            .closure(closure) => check_closure(unit, closure, types.ref)!,
-            .if_op(
-                branch,
-            ) =>
-                return error IirVerifyErr.MalformedInstruction while unit
-                    .ty_of(branch.condition)
-                    .unwrap()
-                    .term()
-                    != TermId.ty_bool,
-            .match_op(
-                dispatch,
-            ) => return error IirVerifyErr.InvalidTableIndex while not unit.valid_switch(dispatch),
-            .break_op(leave) => check_label(unit, leave.label, id)!,
-            .continue_op(label) => check_label(unit, label, id)!,
-            .lit_term(value) => types.term(TypeRef.with_env(value, env), 0usize, 0u32)!,
-            .error_wrap(transfer) => check_transfer(unit, transfer, ty, env, pool.tag_of(ty), pool)!,
-            .error_elim(site) => check_catch_site(unit, site, ty, id, pool)!,
-            .effect_request(req) => check_request(unit, req, types.ref, ty, pool.tag_of(ty))!,
-            .effect_run(handler) => check_computation(unit, handler, ty, env, pool)!,
-            .effect_handle(handler) => check_handler(unit, handler, types.ref)!,
-            .drop_call(site) or .drop_trait_object(site) => {
-                return error IirVerifyErr.InvalidLocal while site.local.index() >= unit.locals.len();
-                return error IirVerifyErr.DanglingRuntimeEnv while site.deliveries.end_usize()
-                    > unit.deliveries.len();
-            },
-
-            .drop_call_ptr(temp) => {
-                return error IirVerifyErr.InvalidInstruction while temp.value.index() >= id.index();
-                return error IirVerifyErr.DanglingRuntimeEnv while temp.deliveries.end_usize()
-                    > unit.deliveries.len();
-            },
-
-            .cleanup_scope(scope) => check_cleanup(unit, scope)!,
-            _ => {},
+                },
+                .call_direct(call) => {
+                    let details = unit.direct_call(call).ok_or(IirVerifyErr.InvalidTableIndex)!;
+                    check_invocation(unit, details, types.ref)!;
+                },
+                .call_indirect(call) => {
+                    let details = unit.indirect_call(call).ok_or(IirVerifyErr.InvalidTableIndex)!;
+                    check_invocation(unit, details, types.ref)!;
+                },
+                .closure(closure) => check_closure(unit, closure, types.ref)!,
+                .match_op(
+                    dispatch,
+                ) => return error IirVerifyErr.InvalidTableIndex while not unit.valid_switch(dispatch),
+                .break_op(leave) => check_label(unit, leave.label, id)!,
+                .continue_op(label) => check_label(unit, label, id)!,
+                .error_wrap(transfer) => check_transfer(unit, transfer, ty, env, pool.tag_of(ty), pool)!,
+                .error_elim(site) => check_catch_site(unit, site, ty, id, pool)!,
+                .effect_request(req) => check_request(unit, req, types.ref, ty, pool.tag_of(ty))!,
+                .effect_run(handler) => check_computation(unit, handler, ty, env, pool)!,
+                .effect_handle(handler) => check_handler(unit, handler, types.ref)!,
+                .drop_call(site) or .drop_trait_object(site) => {
+                    return error IirVerifyErr.InvalidLocal while site.local.index() >= locals_len;
+                    return error IirVerifyErr.DanglingRuntimeEnv while site.deliveries.end_usize()
+                        > unit.deliveries.len();
+                },
+                .drop_call_ptr(temp) => {
+                    return error IirVerifyErr.InvalidInstruction while temp.value.index() >= id.index();
+                    return error IirVerifyErr.DanglingRuntimeEnv while temp.deliveries.end_usize()
+                        > unit.deliveries.len();
+                },
+                .cleanup_scope(scope) => check_cleanup(unit, scope)!,
+                _ => {},
+            }
         }
 
         check_origin(op, sp)!;
