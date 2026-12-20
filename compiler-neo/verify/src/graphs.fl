@@ -553,8 +553,8 @@ impl DependencyGraph {
                     or proof.separated(p, link.place);
                 if fc is unit? do {
                     if body is ir? do {
-                        continue while not param_is_pointer(unit, ir, p)
-                            or not param_is_pointer(unit, ir, link.place);
+                        continue while param_is_open_by_value(unit, ir, p)
+                            or param_is_open_by_value(unit, ir, link.place);
                     }
                 }
                 link.alias = p;
@@ -592,30 +592,18 @@ impl DependencyGraph {
     }
 }
 
-fn param_is_pointer(fc: *luna_fcu.Fcu<>, body: *luna_body_ir.BodyIr<>, place: Place) -> bool {
+fn param_is_open_by_value(fc: *luna_fcu.Fcu<>, body: *luna_body_ir.BodyIr<>, place: Place) -> bool {
+    return false while place.depth != 0u32 or place.root != .param;
     let locals = body.locals_slice();
     var ty: ?luna_pool.TermId = null;
-    if place.root == .env_param {
-        let envs = body.env_params_slice();
-        for i in 0usize..envs.len() {
-            if envs[i].hole_index.*.as(u32) == place.ordinal {
-                let local = envs[i].local.*;
-                if local.index() < locals.len() {
-                    ty = locals[local.index()].ty.core.*;
-                }
+    var ordinal = 0u32;
+    for i in 0usize..locals.len() {
+        if locals[i].is_param.* and not locals[i].is_env_param.* {
+            if ordinal == place.ordinal {
+                ty = locals[i].ty.core.*;
                 break;
             }
-        }
-    } else if place.root == .param {
-        var ordinal = 0u32;
-        for i in 0usize..locals.len() {
-            if locals[i].is_param.* and not locals[i].is_env_param.* {
-                if ordinal == place.ordinal {
-                    ty = locals[i].ty.core.*;
-                    break;
-                }
-                ordinal += 1u32;
-            }
+            ordinal += 1u32;
         }
     }
     let init? = ty else { return false; }
@@ -623,7 +611,8 @@ fn param_is_pointer(fc: *luna_fcu.Fcu<>, body: *luna_body_ir.BodyIr<>, place: Pl
     let pool = fc.pool;
     for _ in 0usize..16usize {
         let tag = pool.tag_of(cur);
-        return true while tag == luna_pool.RawTermTag.pointer;
+        return true while element_origins.open_parameter(pool, cur)
+            or tag == luna_pool.RawTermTag.rigid_type;
         if tag == luna_pool.RawTermTag.lift_op {
             let next? = luna_pool.TermId.from_raw(pool.data_of(cur)) else { return false; }
             cur = next;

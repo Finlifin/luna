@@ -692,8 +692,18 @@ impl:scopes Binder {
             }
         }
         let resolved = self.resolve(id)!;
+        var is_callable_param = false;
+        if row.name is key? do {
+            for i in 0usize..self.params.len() {
+                if self.params.get(i).unwrap().name == key {
+                    is_callable_param = true;
+                    break;
+                }
+            }
+        }
         if
-            (fc.pool.tag_of(resolved) matches .bound or .bound_large)
+            not is_callable_param
+                and (fc.pool.tag_of(resolved) matches .bound or .bound_large)
                 and fc.pool.sort(resolved) == .runtime_val
         {
             let (_, slot, _) = fc.pool.bound_parts(resolved);
