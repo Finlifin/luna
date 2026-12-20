@@ -627,6 +627,7 @@ where
 
         self.try_preanalyze_ext32_fixpoint(graph, n_nodes)!;
         self.preanalyze_sib_and_scale_elision(graph, n_nodes);
+        self.try_preanalyze_local_stack_escape(graph, n_nodes)!;
     }
 
     fn is_elidable_scaled_val(
@@ -890,6 +891,378 @@ where
                         self
                             .node_addr_fold_use_count
                             .set(ps, self.node_addr_fold_use_count.get(ps).unwrap() + 1u32);
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    fn is_val_local_stack_tainted(*self, fv: FlowValId) -> bool {
+        let s = fv.slot_index();
+        if fv.is_region_arg() {
+            s < self.arg_is_local_stack_addr.len() and self.arg_is_local_stack_addr.get(s).unwrap()
+        } else {
+            s < self.node_is_local_stack_addr.len() and self.node_is_local_stack_addr.get(s).unwrap()
+        }
+    }
+
+    fn region_has_tainted_result(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        rid: FlowRegionId,
+    ) -> bool
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let rrow? = graph.region_row(rid) else { return false; }
+        for ri in 0usize..rrow.results.len_usize() {
+            if graph.extra_word(rrow.results.start_usize() + ri) is raw_v? do {
+                if FlowValId.new(raw_v) is fv? do {
+                    return true while self.is_val_local_stack_tainted(fv);
+                }
+            }
+        }
+        false
+    }
+
+    {-
+        Whole-function O(N) monotone least-fixed-point local-stack-address taint and escape
+        analysis. Computes `node_is_local_stack_addr`, `arg_is_local_stack_addr`, and
+        `has_escaped_local_stack` so sibling tail-call lowering never frees a stack frame
+        whose address escaped via memory stores, atomics, prior calls, casts, or regions.
+    -}
+    fn try_preanalyze_local_stack_escape(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        n_nodes: usize,
+    ) -> !AllocErr void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let n_args = self.arg_is_sext32.len();
+        self.arg_is_local_stack_addr.try_reserve(n_args)!;
+        for _ in 0usize..n_args {
+            self.arg_is_local_stack_addr.try_push(false)!;
+        }
+        self.node_is_local_stack_addr.try_reserve(n_nodes)!;
+        for _ in 0usize..n_nodes {
+            self.node_is_local_stack_addr.try_push(false)!;
+        }
+        self.has_escaped_local_stack.* = false;
+
+        -- 1. Seed all local stack-home producers.
+        for ni in 0usize..n_nodes {
+            let nid? = FlowNodeId.from_index(ni) else { continue; }
+            let hot? = graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead;
+            let is_local_producer =
+                hot.op
+                    matches .stack_slot
+                    or .tuple_make
+                    or .array_make
+                    or .record_make
+                    or .variant_make
+                    or .union_make
+                    or .err_wrap
+                    or .osdc_drop_node;
+            if is_local_producer {
+                self.node_is_local_stack_addr.set(ni, true);
+            }
+        }
+
+        -- 2. Monotone propagation through pointer arithmetic, casts, bit ops, and regions.
+        var converged = false;
+        for _pass in 0usize..16usize {
+            var changed = false;
+            for ni in 0usize..n_nodes {
+                let nid? = FlowNodeId.from_index(ni) else { continue; }
+                let hot? = graph.hot_row(nid) else { continue; }
+                continue while hot.flags.is_dead;
+                let pkt? = graph.decode_packet(nid) else { continue; }
+
+                hot.op match {
+                    .ptr_field
+                    or .ptr_elem
+                    or .int_binary
+                    or .int_unary
+                    or .scalar_conv
+                    or .opt_some
+                    or .dyn_cast
+                    or .field_get
+                    or .enum_tag_get
+                    or .bit_index
+                    or .bit_slice
+                    or .bit_window
+                    or .bit_concat
+                    or .bit_update
+                    or .region_out => {
+                        if not self.node_is_local_stack_addr.get(ni).unwrap() {
+                            for k in 0usize..pkt.val_in.len_usize() {
+                                if graph.packet_val_in(pkt, k) is iv? do {
+                                    if self.is_val_local_stack_tainted(iv) {
+                                        self.node_is_local_stack_addr.set(ni, true);
+                                        changed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .gamma_branch => {
+                        for arm_idx in 0usize..2usize {
+                            if
+                                graph.packet_aux(pkt, arm_idx).and_then(|r| FlowRegionId.new(r)) is arid? do
+                            {
+                                if graph.region_row(arid) is arow? do {
+                                    for ai in 0usize..arow.args.len_usize() {
+                                        if graph.packet_val_in(pkt, 1usize + ai) is iv? do {
+                                            if self.is_val_local_stack_tainted(iv) {
+                                                if
+                                                    graph
+                                                        .extra_word(
+                                                            arow.args.start_usize() + ai,
+                                                        ) is raw_a? do
+                                                {
+                                                    if FlowValId.new(raw_a) is afv? do {
+                                                        if
+                                                            afv.is_region_arg()
+                                                                and afv.slot_index() < n_args
+                                                        {
+                                                            if
+                                                                not self
+                                                                    .arg_is_local_stack_addr
+                                                                    .get(afv.slot_index())
+                                                                    .unwrap()
+                                                            {
+                                                                self
+                                                                    .arg_is_local_stack_addr
+                                                                    .set(afv.slot_index(), true);
+                                                                changed = true;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if
+                                    not self.node_is_local_stack_addr.get(ni).unwrap()
+                                        and self.region_has_tainted_result(graph, arid)
+                                {
+                                    self.node_is_local_stack_addr.set(ni, true);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    },
+                    .gamma_switch => {
+                        if not self.node_is_local_stack_addr.get(ni).unwrap() {
+                            let n_cases = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+                            if graph.packet_aux(pkt, 1usize).and_then(|r| FlowRegionId.new(r)) is drid? do {
+                                if self.region_has_tainted_result(graph, drid) {
+                                    self.node_is_local_stack_addr.set(ni, true);
+                                    changed = true;
+                                }
+                            }
+                            if not self.node_is_local_stack_addr.get(ni).unwrap() {
+                                for ci in 0usize..n_cases {
+                                    if
+                                        graph
+                                            .packet_aux(pkt, 3usize + 2usize * ci)
+                                            .and_then(|r| FlowRegionId.new(r)) is arid? do
+                                    {
+                                        if self.region_has_tainted_result(graph, arid) {
+                                            self.node_is_local_stack_addr.set(ni, true);
+                                            changed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .theta_loop => {
+                        if graph.packet_aux(pkt, 0usize).and_then(|r| FlowRegionId.new(r)) is brid? do {
+                            if graph.region_row(brid) is brow? do {
+                                for ai in 0usize..brow.args.len_usize() {
+                                    var arg_tainted = false;
+                                    if graph.packet_val_in(pkt, ai) is init_v? do {
+                                        if self.is_val_local_stack_tainted(init_v) {
+                                            arg_tainted = true;
+                                        }
+                                    }
+                                    if not arg_tainted and 1usize + ai < brow.results.len_usize() {
+                                        if
+                                            graph
+                                                .extra_word(
+                                                    brow.results.start_usize() + 1usize + ai,
+                                                ) is raw_b? do
+                                        {
+                                            if FlowValId.new(raw_b) is bfv? do {
+                                                if self.is_val_local_stack_tainted(bfv) {
+                                                    arg_tainted = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if arg_tainted {
+                                        if graph.extra_word(brow.args.start_usize() + ai) is raw_a? do {
+                                            if FlowValId.new(raw_a) is afv? do {
+                                                if afv.is_region_arg() and afv.slot_index() < n_args {
+                                                    if
+                                                        not self
+                                                            .arg_is_local_stack_addr
+                                                            .get(afv.slot_index())
+                                                            .unwrap()
+                                                    {
+                                                        self
+                                                            .arg_is_local_stack_addr
+                                                            .set(afv.slot_index(), true);
+                                                        changed = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                if not self.node_is_local_stack_addr.get(ni).unwrap() {
+                                    for ri in 1usize..brow.results.len_usize() {
+                                        if graph.extra_word(brow.results.start_usize() + ri) is raw_r? do {
+                                            if FlowValId.new(raw_r) is rfv? do {
+                                                if self.is_val_local_stack_tainted(rfv) {
+                                                    self.node_is_local_stack_addr.set(ni, true);
+                                                    changed = true;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    .err_elim => {
+                        if graph.packet_aux(pkt, 1usize).and_then(|r| FlowRegionId.new(r)) is crid? do {
+                            if graph.packet_val_in(pkt, 0usize) is ev? do {
+                                if self.is_val_local_stack_tainted(ev) {
+                                    if graph.region_row(crid) is crow? do {
+                                        if crow.args.len_usize() >= 1usize {
+                                            if graph.extra_word(crow.args.start_usize()) is raw_a? do {
+                                                if FlowValId.new(raw_a) is afv? do {
+                                                    if afv.is_region_arg() and afv.slot_index() < n_args {
+                                                        if
+                                                            not self
+                                                                .arg_is_local_stack_addr
+                                                                .get(afv.slot_index())
+                                                                .unwrap()
+                                                        {
+                                                            self
+                                                                .arg_is_local_stack_addr
+                                                                .set(afv.slot_index(), true);
+                                                            changed = true;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if
+                                not self.node_is_local_stack_addr.get(ni).unwrap()
+                                    and self.region_has_tainted_result(graph, crid)
+                            {
+                                self.node_is_local_stack_addr.set(ni, true);
+                                changed = true;
+                            }
+                        }
+                    },
+                    .seq_node or .handle_scope => {
+                        if not self.node_is_local_stack_addr.get(ni).unwrap() {
+                            if graph.packet_aux(pkt, 0usize).and_then(|r| FlowRegionId.new(r)) is crid? do {
+                                if self.region_has_tainted_result(graph, crid) {
+                                    self.node_is_local_stack_addr.set(ni, true);
+                                    changed = true;
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            if not changed {
+                converged = true;
+                break;
+            }
+        }
+        if not converged {
+            self.has_escaped_local_stack.* = true;
+            return;
+        }
+
+        -- 3. Detect any escape of a local stack address into memory, atomics, or calls.
+        for ni in 0usize..n_nodes {
+            break while self.has_escaped_local_stack.*;
+            let nid? = FlowNodeId.from_index(ni) else { continue; }
+            let hot? = graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead;
+            let pkt? = graph.decode_packet(nid) else { continue; }
+            hot.op match {
+                .mem_store or .bit_mem_write => {
+                    -- Storing a tainted local stack address to ANY memory location escapes it!
+                    if graph.packet_val_in(pkt, 1usize) is val_v? do {
+                        if self.is_val_local_stack_tainted(val_v) {
+                            self.has_escaped_local_stack.* = true;
+                        }
+                    }
+                },
+                .simd_mem => {
+                    let mode = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                    if mode == 2u32 or mode == 3u32 or mode == 5u32 {
+                        for k in 1usize..pkt.val_in.len_usize() {
+                            if graph.packet_val_in(pkt, k) is iv? do {
+                                if self.is_val_local_stack_tainted(iv) {
+                                    self.has_escaped_local_stack.* = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                },
+                .atomic_op => {
+                    for k in 0usize..pkt.val_in.len_usize() {
+                        if graph.packet_val_in(pkt, k) is iv? do {
+                            if self.is_val_local_stack_tainted(iv) {
+                                self.has_escaped_local_stack.* = true;
+                                break;
+                            }
+                        }
+                    }
+                },
+                .apply_direct or .osdc_drop_call or .eff_request or .eff_resume or .intrinsic_call => {
+                    for k in 0usize..pkt.val_in.len_usize() {
+                        if graph.packet_val_in(pkt, k) is iv? do {
+                            if self.is_val_local_stack_tainted(iv) {
+                                self.has_escaped_local_stack.* = true;
+                                break;
+                            }
+                        }
+                    }
+                },
+                .apply_indirect or .apply_dyn => {
+                    for k in 1usize..pkt.val_in.len_usize() {
+                        if graph.packet_val_in(pkt, k) is iv? do {
+                            if self.is_val_local_stack_tainted(iv) {
+                                self.has_escaped_local_stack.* = true;
+                                break;
+                            }
+                        }
                     }
                 },
                 _ => {},

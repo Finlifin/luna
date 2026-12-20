@@ -1,0 +1,363 @@
+{-
+    `luna_target_x86_64.switch_phf` — 4-tier `gamma_switch` dispatch planner and
+    deterministic compile-time Multiply-Shift Minimal Perfect Hash (PHF) solver.
+
+    Tiers:
+    - Tier 1 (`<= 4` cases): linear `cmp + je` chain.
+    - Tier 2 (Pure Constant LUT): all case arms are side-effect-free single
+      `const_int` values and either dense (`span <= 256`) or PHF-solvable ->
+      branchless inline PC-relative 64-bit constant LUT load (`lut_load64`).
+    - Tier 3A (Dense `>= 5` cases, `span <= 2 * num_cases` & `span <= 256`):
+      inline PC-relative 32-bit jump table (`jmp_tbl`), zero external relocs.
+    - Tier 3B (Sparse `>= 6` cases): deterministic bounded Multiply-Shift PHF
+      `((tag ^ seed) * mul) >> shift` with `table_size` in `{next_pow2, 2*next_pow2}`
+      (`<= 512`), 1 inline `u32` tag-verify load (`phf_tag_load32`, omitted when
+      exhaustive `default_rid == 0`), and inline PC-relative jump table (`jmp_tbl`).
+    - Tier 4 (Fallback): sorted unsigned binary-search decision tree.
+-}
+use luna_flow_ir.{FlowGraph, FlowNodeId, FlowRegionId, FlowValId}
+use luna_mach_ir.MachFunc;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
+
+pub const SWITCH_LINEAR_MAX: usize = 4usize;
+pub const SWITCH_DENSE_MIN: usize = 5usize;
+pub const SWITCH_DENSE_MAX_SPAN: u64 = 256u64;
+pub const SWITCH_PHF_MIN: usize = 6usize;
+pub const SWITCH_PHF_MAX_CASES: usize = 256usize;
+pub const SWITCH_PHF_MAX_TABLE: usize = 512usize;
+
+{-
+    Solved Multiply-Shift Minimal Perfect Hash parameters.
+    Invariant: `seed <= 0x7FFF_FFFF` so x86-64 `xor r64, imm32` zero-extends
+    `seed` identically to `u64`, and `table_size == 1 << (64 - shift)` so
+    `((tag ^ seed) * mul) >> shift` is guaranteed in `0..table_size` without masking.
+-}
+pub struct SwitchPhfParams {
+    pub seed: u32,
+    pub mul: u64,
+    pub shift: u8,
+    pub table_size: u16,
+    pub mask: u16,
+}
+
+derive Clone, Copy, Eq, Debug for SwitchPhfParams;
+
+impl SwitchPhfParams {
+    pub pure fn slot_of(self, tag: u32) -> usize {
+        let x = builtin.math.bit_xor(tag.as(u64), self.seed.as(u64));
+        let prod = x.wrapping_mul(self.mul);
+        prod.wrapping_shr(self.shift.as(u32)).as(usize)
+    }
+}
+
+pub enum SwitchDispatchKind {
+    empty_default,
+    linear,
+    dense_lut { min_tag: u32, span: u32 },
+    phf_lut { params: SwitchPhfParams },
+    dense_jump_table { min_tag: u32, span: u32 },
+    phf_jump_table { params: SwitchPhfParams },
+    bst,
+}
+
+derive Clone, Copy, Eq, Debug for SwitchDispatchKind;
+
+pure fn splitmix64_mix(x_in: u64) -> u64 {
+    var z = x_in;
+    z = builtin.math.bit_xor(z, z.wrapping_shr(30u32)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64);
+    z = builtin.math.bit_xor(z, z.wrapping_shr(27u32)).wrapping_mul(0x94D0_49BB_1331_11EBu64);
+    builtin.math.bit_xor(z, z.wrapping_shr(31u32))
+}
+
+pub pure fn next_pow2_min8(n: usize) -> ?Tuple<u16, u8> {
+    var sz = 8usize;
+    var bits = 3u8;
+    while sz < n {
+        return null while sz >= SWITCH_PHF_MAX_TABLE;
+        sz = sz * 2usize;
+        bits += 1u8;
+    }
+    (sz.as(u16), bits)
+}
+
+fn try_search_phf_at_size(
+    tags: Slice<u32>,
+    table_size: u16,
+    bits: u8,
+    zero_seed_trials: usize,
+    total_trials: usize,
+    stamps: *Vec<u32, .A = A, .allocator = alloc>,
+    stamp_base: u32,
+) -> ?SwitchPhfParams
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let shift: u8 = 64u8 - bits;
+    let mask: u16 = table_size - 1u16;
+    let n = tags.len();
+
+    -- Well-distributed starter multipliers before SplitMix64 stepping.
+    let starter_muls =
+        [
+            0x9E37_79B9_7F4A_7C15u64,
+            0xBF58_476D_1CE4_E5B9u64,
+            0x94D0_49BB_1331_11EBu64,
+            0x517C_C1B7_2722_0A95u64,
+            0xFF51_AFD7_ED55_8CCDu64,
+            0xC4CE_B9FE_1A85_EC53u64,
+            0x2545_F491_4F6C_DD1Du64,
+            0xD6E8_FEB8_6659_FD93u64,
+        ];
+
+    var rng_state: u64 =
+        0x243F_6A88_85A3_08D3u64.wrapping_add(n.as(u64).wrapping_mul(0x9E37_79B9_7F4A_7C15u64));
+    for trial in 0usize..total_trials {
+        let seed: u32 = if trial < zero_seed_trials {
+            0u32
+        } else {
+            rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15u64);
+            builtin.math.bit_and(splitmix64_mix(rng_state), 0x7FFF_FFFFu64).as(u32)
+        }
+        let mul: u64 = if trial < 8usize {
+            starter_muls[trial].*
+        } else {
+            rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15u64);
+            builtin.math.bit_or(splitmix64_mix(rng_state), 1u64)
+        }
+
+        let st = stamp_base + trial.as(u32);
+        var ok = true;
+        for ti in 0usize..n {
+            let x = builtin.math.bit_xor(tags[ti].*.as(u64), seed.as(u64));
+            let slot = x.wrapping_mul(mul).wrapping_shr(shift.as(u32)).as(usize);
+            if stamps.get(slot).unwrap() == st {
+                ok = false;
+                break;
+            }
+            stamps.set(slot, st);
+        }
+        if ok {
+            return SwitchPhfParams {
+                seed: seed,
+                mul: mul,
+                shift: shift,
+                table_size: table_size,
+                mask: mask,
+            }
+        }
+    }
+    null
+}
+
+{-
+    Deterministic bounded search for a collision-free Multiply-Shift PHF over
+    distinct `tags`. Tries `next_pow2(n)` (64 trials, prioritizing `seed == 0`)
+    followed by `2 * next_pow2(n)` up to `SWITCH_PHF_MAX_TABLE` (256 trials).
+    Returns `null` if duplicate tags exist or search budget is exceeded.
+-}
+pub fn try_solve_switch_phf(tags: Slice<u32>) -> !AllocErr ?SwitchPhfParams
+where
+    .A: Type = std.mem.DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = std.mem.DefaultAllocator.default,
+{
+    let n = tags.len();
+    return null while n < SWITCH_PHF_MIN or n > SWITCH_PHF_MAX_CASES;
+
+    -- Verify strict uniqueness of tags before hashing.
+    for i in 0usize..n {
+        let ti = tags[i].*;
+        for j in (i + 1usize)..n {
+            return null while tags[j].* == ti;
+        }
+    }
+
+    let (base_sz, base_bits)? = next_pow2_min8(n) else { return null; }
+    let max_sz = if base_sz.as(usize) * 2usize <= SWITCH_PHF_MAX_TABLE {
+        base_sz.as(usize) * 2usize
+    } else {
+        base_sz.as(usize)
+    }
+    var stamps = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(max_sz)!;
+    for _ in 0usize..max_sz {
+        stamps.try_push(0u32)!;
+    }
+
+    if try_search_phf_at_size(tags, base_sz, base_bits, 16usize, 64usize, stamps.ref, 1u32) is p? do {
+        return p;
+    }
+    if base_sz.as(usize) * 2usize <= SWITCH_PHF_MAX_TABLE {
+        let dbl_sz = (base_sz.as(usize) * 2usize).as(u16);
+        let dbl_bits = base_bits + 1u8;
+        if
+            try_search_phf_at_size(tags, dbl_sz, dbl_bits, 32usize, 256usize, stamps.ref, 1000u32) is p2? do
+        {
+            return p2;
+        }
+    }
+    null
+}
+
+{-
+    Resolve a `FlowValId` to an inline integer constant (`const_int`, `const_unit`,
+    or `opt_none`). Returns `null` for region args or non-constant nodes.
+-}
+pub fn flow_region_const_val_u64(graph: *FlowGraph<.A = FA, .allocator = fa>, fv: FlowValId) -> ?u64
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    return null while fv.is_region_arg();
+    let nid? = FlowNodeId.from_index(fv.slot_index()) else { return null; }
+    let hot? = graph.hot_row(nid) else { return null; }
+    return null while hot.flags.is_dead;
+    hot.op match {
+        .const_int => hot.data,
+        .const_unit or .opt_none => 0u64,
+        _ => null,
+    }
+}
+
+{-
+    Return `Some(val)` iff `region_id` is a side-effect-free pure constant arm:
+    - zero region args, exactly 1 result value;
+    - every non-dead node inside `region_id` is pure `.const_int`/`.const_unit`/`.opt_none`;
+    - its sole result resolves to a compile-time `u64` constant (either inside the arm
+      or hoisted in a dominating outer region).
+-}
+pub fn try_extract_pure_const_arm_u64(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    region_id: FlowRegionId,
+) -> ?u64
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    let row? = graph.region_row(region_id) else { return null; }
+    return null while row.args.len_usize() != 0usize or row.results.len_usize() != 1usize;
+    for ni in 0usize..row.nodes.len_usize() {
+        let raw_nid? = graph.extra_word(row.nodes.start_usize() + ni) else { return null; }
+        let nid? = FlowNodeId.new(raw_nid) else { return null; }
+        let hot? = graph.hot_row(nid) else { return null; }
+        continue while hot.flags.is_dead;
+        let is_pure_const = hot.op matches .const_int or .const_unit or .opt_none;
+        return null while not is_pure_const;
+    }
+    let res_raw? = graph.extra_word(row.results.start_usize()) else { return null; }
+    let res_fv? = FlowValId.new(res_raw) else { return null; }
+    flow_region_const_val_u64(graph, res_fv)
+}
+
+{-
+    Choose the optimal dispatch tier for a deduplicated `gamma_switch`:
+    - `num_cases == 0` -> `.empty_default`
+    - `num_cases <= 4` -> `.linear`
+    - `num_cases >= 5`:
+      * Dense (`span <= 256` & `span <= 2 * num_cases`):
+        - `.dense_lut` when `all_cases_pure_const` and (`exhaustive` or `def_is_pure_const` or zero holes);
+        - otherwise `.dense_jump_table`.
+      * Sparse (`num_cases >= 6`, PHF solvable):
+        - `.phf_lut` when `all_cases_pure_const`;
+        - otherwise `.phf_jump_table`.
+      * Otherwise -> `.bst` (sorted binary-search decision tree).
+-}
+pub fn try_plan_gamma_switch(
+    tags: Slice<u32>,
+    all_cases_pure_const: bool,
+    def_is_exhaustive: bool,
+    def_is_pure_const: bool,
+) -> !AllocErr SwitchDispatchKind
+where
+    .A: Type = std.mem.DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = std.mem.DefaultAllocator.default,
+{
+    let n = tags.len();
+    return .empty_default while n == 0usize;
+    return .linear while n <= SWITCH_LINEAR_MAX;
+
+    var min_t = tags[0usize].*;
+    var max_t = tags[0usize].*;
+    for i in 1usize..n {
+        let t = tags[i].*;
+        if t < min_t {
+            min_t = t;
+        }
+        if t > max_t {
+            max_t = t;
+        }
+    }
+    let span_u64 = max_t.as(u64) - min_t.as(u64);
+    let is_dense = span_u64 <= SWITCH_DENSE_MAX_SPAN and span_u64 <= (2usize * n).as(u64);
+    if is_dense {
+        let has_holes = span_u64 + 1u64 != n.as(u64);
+        if all_cases_pure_const and (def_is_exhaustive or def_is_pure_const or not has_holes) {
+            return .dense_lut { min_tag: min_t, span: span_u64.as(u32) }
+        }
+        return .dense_jump_table { min_tag: min_t, span: span_u64.as(u32) }
+    }
+
+    if n >= SWITCH_PHF_MIN {
+        if try_solve_switch_phf<.A = A, .alloc = alloc>(tags)! is params? do {
+            if all_cases_pure_const {
+                return .phf_lut { params: params }
+            }
+            return .phf_jump_table { params: params }
+        }
+    }
+
+    .bst
+}
+
+{- Append a contiguous `u64` constant LUT into `func.imm64_pool`, returning its start index. -}
+pub fn try_push_u64_lut_pool(func: *MachFunc<.A = A, .allocator = alloc>, vals: Slice<u64>) -> !AllocErr u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, A.as(Allocator).alloc_state_view(alloc))
+            and read(vals, .heap)
+            and write(.heap)
+            and kill(func.imm64_pool.buffer(), .heap)
+            and system(),
+{
+    let start = func.imm64_pool.len().as(u32);
+    for i in 0usize..vals.len() {
+        func.imm64_pool.try_push(vals[i].*)!;
+    }
+    start
+}
+
+{-
+    Pack a `u32` PHF verification key table 2-per-`u64` (little-endian: even index
+    in bits 0..32, odd index in bits 32..64) into `func.imm64_pool`.
+-}
+pub fn try_pack_u32_key_pool(func: *MachFunc<.A = A, .allocator = alloc>, keys: Slice<u32>) -> !AllocErr u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, A.as(Allocator).alloc_state_view(alloc))
+            and read(keys, .heap)
+            and write(.heap)
+            and kill(func.imm64_pool.buffer(), .heap)
+            and system(),
+{
+    let start = func.imm64_pool.len().as(u32);
+    var i = 0usize;
+    while i < keys.len() {
+        let lo = keys[i].*.as(u64);
+        let hi = if i + 1usize < keys.len() { keys[i + 1usize].*.as(u64) } else { 0u64 }
+        let packed = builtin.math.bit_or(lo, hi.wrapping_shl(32u32));
+        func.imm64_pool.try_push(packed)!;
+        i += 2usize;
+    }
+    start
+}

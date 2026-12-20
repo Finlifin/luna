@@ -10,7 +10,13 @@
     - Canonical `.flprod` `CguProduct` sealing (`IpraFnSummary`, `SectionToc`, `CompactReloc`).
     Per-opcode encoding lives in `emit_mach_inst.fl`.
 -}
-use emit_mach_inst.{map_enc, try_emit_mach_inst, try_emit_phys_move}
+use emit_mach_inst.{
+    PendingInlineTable,
+    map_enc,
+    try_emit_mach_inst,
+    try_emit_pending_inline_tables,
+    try_emit_phys_move,
+}
 use encode.CodeBuffer;
 use errors.X86CodegenErr;
 use fixup.LabelId;
@@ -556,6 +562,7 @@ fn try_emit_block_body(
     has_frame: bool,
     emit_vzeroupper: bool,
     use_vex: bool,
+    pending_tables: *Vec<PendingInlineTable, .A = A, .allocator = alloc>,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] void
 where
@@ -599,6 +606,7 @@ where
                 has_frame,
                 emit_vzeroupper,
                 use_vex,
+                pending_tables,
                 code,
             )!;
         }
@@ -842,6 +850,7 @@ where
         ipra_mach.vec_clobber_mask != 0u32 and (func.call_conv.* == .sysv64 or func.call_conv.* == .c_abi);
     var bb_layout = Vec<BbLayoutEntry, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
     var bb_edges = Vec<BbEdgeSummary, .A = A, .allocator = alloc>.new();
+    var pending_tables = Vec<PendingInlineTable, .A = A, .allocator = alloc>.new();
     var sec_align_log2: u8 = 4u8;
     var sec_align_bytes: u32 = 16u32;
 
@@ -877,6 +886,7 @@ where
             has_frame,
             emit_vzeroupper,
             config.features.avx2,
+            pending_tables.ref,
             code.ref,
         )!;
         let bb_end = code.cur_offset_u32()! {
@@ -914,6 +924,8 @@ where
                 )!;
         }
     }
+
+    try_emit_pending_inline_tables(func, bb_labels.as_slice(), pending_tables.as_slice(), code.ref)!;
 
     code.resolve_fixups()! {
         e => return error X86CodegenErr.EncodeFailure(e),

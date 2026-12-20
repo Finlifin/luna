@@ -244,6 +244,9 @@ pub enum X86MachOp {
     vpxor_zero_x = 214,
     vpcmpeqd_ones_y = 215,
     test_rr32 = 216,
+    jmp_tbl = 217,
+    lut_load64 = 218,
+    phf_tag_load32 = 219,
 }
 
 derive Clone, Copy, Eq, Debug for X86MachOp;
@@ -472,6 +475,9 @@ impl X86MachOp {
             .vpxor_zero_x => "x86.vpxor_zero_x",
             .vpcmpeqd_ones_y => "x86.vpcmpeqd_ones_y",
             .test_rr32 => "x86.test_rr32",
+            .jmp_tbl => "x86.jmp_tbl",
+            .lut_load64 => "x86.lut_load64",
+            .phf_tag_load32 => "x86.phf_tag_load32",
         }
     }
 }
@@ -559,10 +565,14 @@ where
         region_extra_owner: Vec<usize, .A = A, .allocator = alloc>.new(),
         region_extra_idx: Vec<usize, .A = A, .allocator = alloc>.new(),
         region_extra_vreg: Vec<VReg, .A = A, .allocator = alloc>.new(),
+        arg_is_local_stack_addr: Vec<bool, .A = A, .allocator = alloc>.new(),
+        node_is_local_stack_addr: Vec<bool, .A = A, .allocator = alloc>.new(),
+        has_escaped_local_stack: false,
+        handle_scope_depth: 0u32,
     }
 
     st.try_preanalyze_isel_flow(graph)!;
-    let (_, _, root_spl) = st.try_lower_region_to_mach(graph, root_rid, 0u16, false)!;
+    let (_, _, root_spl) = st.try_lower_region_to_mach(graph, root_rid, 0u16, false, .in_tail_pos = true)!;
     st.func.spl_root = root_spl;
     st.func
 }

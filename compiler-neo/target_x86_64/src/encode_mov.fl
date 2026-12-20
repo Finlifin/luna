@@ -4,7 +4,7 @@
 -}
 use encode.CodeBuffer;
 use errors.X86EncodeErr;
-use fixup.RelocKind;
+use fixup.{FixupKind, LabelId, RelocKind}
 use isa.{ModRmByte, encode_mem_operand}
 use luna_base.deliver_domain_alloc;
 use regs.{CondCode, Gpr64, MemAddr}
@@ -398,6 +398,49 @@ where
         deliver_domain_alloc<alloc>(X86EncodeErr, self.try_lea_rip_sym(dst, symbol_idx, addend))
     }
 
+    {- RIP-relative `lea dst, [rip + label]` (7 bytes, intra-function `FixupKind.rel32`, zero external relocs). -}
+    pub fn try_lea_rip_label(*self, dst: Gpr64, label: LabelId) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.fixups_labels_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        self.try_emit_rex_opt(1, dst.hi1(), 0, 0, true)!;
+        self.try_emit_u8(0x8Du8)!;
+        self.try_emit_u8(ModRmByte.mem(0b00, dst.low3(), 0b101).to_u8())!;
+        let patch_off = self.cur_offset_u32()!;
+        self.try_emit_i32(0i32)!;
+        let next_ip = self.cur_offset_u32()!;
+        self.fixups.try_add_fixup(label, patch_off, next_ip, FixupKind.rel32)!;
+    }
+
+    pub fn lea_rip_label(*self, dst: Gpr64, label: LabelId) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.buffer(),
+                    self.fixups_labels_view(),
+                    self.fixups_fixups_view(),
+                    self.fixups_relocs_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_lea_rip_label(dst, label))
+    }
+
     pub fn try_movsxd_rr(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
     where
         outcomes
@@ -424,6 +467,18 @@ where
         deliver_alloc<alloc>(self.try_movsxd_rr(dst, src))
     }
 
+    pub fn try_movsxd_rm(*self, dst: Gpr64, src: MemAddr) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_rm_op(true, 0x63u8, dst, src)
+    }
+
     pub fn movsxd_rm(*self, dst: Gpr64, src: MemAddr) -> !DecideAllocErr(alloc) !X86EncodeErr void
     where
         outcomes
@@ -433,7 +488,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_rm_op(true, 0x63u8, dst, src))
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_movsxd_rm(dst, src))
     }
 
     pub fn try_movzx_r64_m8(*self, dst: Gpr64, src: MemAddr) -> ![AllocErr, X86EncodeErr] void

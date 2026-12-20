@@ -15,6 +15,21 @@ use regs.{CondCode, Gpr64, MemAddr, Scale, XmmReg, YmmReg}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
+pub enum InlineTableKind {
+    jump_table { inst_id: MachInstId, table_len: u32 },
+    const_lut64 { pool_start: u32, table_len: u32 },
+    key_table32 { pool_start: u32, table_len: u32 },
+}
+
+derive Clone, Copy, Eq, Debug for InlineTableKind;
+
+pub struct PendingInlineTable {
+    pub label: LabelId,
+    pub kind: InlineTableKind,
+}
+
+derive Clone, Copy, Eq, Debug for PendingInlineTable;
+
 pure fn preg_to_gpr(p: PReg) -> ?Gpr64 {
     p match {
         .gpr { hw } => Gpr64.from_u8(hw.as(u8)),
@@ -175,7 +190,7 @@ where
     return error X86CodegenErr.InvalidMachOperand;
 }
 
-fn try_emit_epilogue_seq(
+fn try_emit_epilogue_teardown(
     code: *CodeBuffer<.A = A, .allocator = alloc>,
     saved_regs: Slice<Gpr64>,
     has_frame: bool,
@@ -206,6 +221,20 @@ where
     if has_frame {
         code.try_pop_r(Gpr64.rbp)!;
     }
+}
+
+fn try_emit_epilogue_seq(
+    code: *CodeBuffer<.A = A, .allocator = alloc>,
+    saved_regs: Slice<Gpr64>,
+    has_frame: bool,
+    emit_vzeroupper: bool,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    try_emit_epilogue_teardown(code, saved_regs, has_frame, emit_vzeroupper)!;
     code.try_ret()
 }
 
@@ -1332,6 +1361,7 @@ fn try_emit_mach_inst(
     has_frame: bool,
     emit_vzeroupper: bool,
     use_vex: bool,
+    pending_tables: *Vec<PendingInlineTable, .A = A, .allocator = alloc>,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] void
 where
@@ -1358,8 +1388,79 @@ where
             }
             map_enc(code.try_jmp_label(bb_labels[target_bb.index()].*))!;
         },
-        .jmp_sym => map_enc(code.try_jmp_sym(ops[0usize].*.payload))!,
-        .jmp_r => code.try_jmp_r(resolve_operand_gpr(func, ops[0usize].*)!)!,
+        .jmp_sym => {
+            try_emit_epilogue_teardown(code, saved_regs, has_frame, emit_vzeroupper)!;
+            map_enc(code.try_jmp_sym(ops[0usize].*.payload))!;
+        },
+        .jmp_r => {
+            let target_gpr = resolve_operand_gpr(func, ops[0usize].*)!;
+            let jump_reg = if target_gpr != Gpr64.r11 and (has_frame or saved_regs.len() > 0usize) {
+                -- Stage callee target into scratch `r11` BEFORE epilogue restores callee-saved regs & `rbp`.
+                code.try_mov_rr64(Gpr64.r11, target_gpr)!;
+                Gpr64.r11
+            } else {
+                target_gpr
+            }
+            try_emit_epilogue_teardown(code, saved_regs, has_frame, emit_vzeroupper)!;
+            code.try_jmp_r(jump_reg)!;
+        },
+        .jmp_tbl => {
+            let slot = resolve_operand_gpr(func, ops[0usize].*)!;
+            let table_len = if ops.len() > 3usize { ops[3usize].*.payload } else { 0u32 }
+            if ops.len() < 4usize + table_len.as(usize) {
+                return error X86CodegenErr.InvalidMachOperand;
+            }
+            let jt_lbl = map_enc(code.try_alloc_label())!;
+            let (
+                r_tbl,
+                r_off,
+            ) = if slot == Gpr64.r10 { (Gpr64.r11, Gpr64.r10) } else { (Gpr64.r10, Gpr64.r11) }
+            map_enc(code.try_lea_rip_label(r_tbl, jt_lbl))!;
+            map_enc(code.try_movsxd_rm(r_off, MemAddr.indexed(r_tbl, slot, Scale.x4, 0i32)))!;
+            code.try_add_rr64(r_off, r_tbl)!;
+            code.try_jmp_r(r_off)!;
+            pending_tables
+                .try_push(
+                    PendingInlineTable {
+                        label: jt_lbl,
+                        kind: .jump_table { inst_id: inst_id, table_len: table_len },
+                    },
+                )!;
+        },
+        .lut_load64 => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let slot = resolve_operand_gpr(func, ops[1usize].*)!;
+            let pool_start = ops[2usize].*.payload;
+            let table_len = ops[3usize].*.payload;
+            let lut_lbl = map_enc(code.try_alloc_label())!;
+            let r_tbl = if slot == Gpr64.r10 { Gpr64.r11 } else { Gpr64.r10 }
+            map_enc(code.try_lea_rip_label(r_tbl, lut_lbl))!;
+            map_enc(code.try_mov_rm64(dst, MemAddr.indexed(r_tbl, slot, Scale.x8, 0i32)))!;
+            pending_tables
+                .try_push(
+                    PendingInlineTable {
+                        label: lut_lbl,
+                        kind: .const_lut64 { pool_start: pool_start, table_len: table_len },
+                    },
+                )!;
+        },
+        .phf_tag_load32 => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let slot = resolve_operand_gpr(func, ops[1usize].*)!;
+            let pool_start = ops[2usize].*.payload;
+            let table_len = ops[3usize].*.payload;
+            let key_lbl = map_enc(code.try_alloc_label())!;
+            let r_tbl = if slot == Gpr64.r10 { Gpr64.r11 } else { Gpr64.r10 }
+            map_enc(code.try_lea_rip_label(r_tbl, key_lbl))!;
+            map_enc(code.try_mov_rm32(dst, MemAddr.indexed(r_tbl, slot, Scale.x4, 0i32)))!;
+            pending_tables
+                .try_push(
+                    PendingInlineTable {
+                        label: key_lbl,
+                        kind: .key_table32 { pool_start: pool_start, table_len: table_len },
+                    },
+                )!;
+        },
         .jcc_nz or .jcc_z => {
             let target_bb? = ops[0usize].*.as_block() else {
                 return error X86CodegenErr.InvalidMachOperand;
@@ -1390,5 +1491,75 @@ where
         .ret => try_emit_epilogue_seq(code, saved_regs, has_frame, emit_vzeroupper)!,
         .ud2 => code.try_ud2()!,
         _ => return error X86CodegenErr.UnsupportedMachOpcode,
+    }
+}
+
+fn try_emit_pending_inline_tables(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    bb_labels: Slice<LabelId>,
+    pending_tables: Slice<PendingInlineTable>,
+    code: *CodeBuffer<.A = A, .allocator = alloc>,
+) -> ![AllocErr, X86CodegenErr] void
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    for ti in 0usize..pending_tables.len() {
+        let tbl = pending_tables[ti].*;
+        tbl.kind match {
+            .jump_table { inst_id, table_len } => {
+                code.try_align_to(4usize)!;
+                code.bind_label(tbl.label)! {
+                    e => return error X86CodegenErr.EncodeFailure(e),
+                }
+                let base_off = code.cur_offset_u32()! {
+                    e => return error X86CodegenErr.EncodeFailure(e),
+                }
+                let ops = func.inst_operands(inst_id);
+                let n = table_len.as(usize);
+                if ops.len() < 4usize + n {
+                    return error X86CodegenErr.InvalidMachOperand;
+                }
+                for ei in 0usize..n {
+                    let tbb? = ops[4usize + ei].*.as_block() else {
+                        return error X86CodegenErr.InvalidMachOperand;
+                    }
+                    map_enc(code.try_emit_label_rel32_from(bb_labels[tbb.index()].*, base_off))!;
+                }
+            },
+            .key_table32 { pool_start, table_len } => {
+                code.try_align_to(4usize)!;
+                code.bind_label(tbl.label)! {
+                    e => return error X86CodegenErr.EncodeFailure(e),
+                }
+                let start = pool_start.as(usize);
+                let n = table_len.as(usize);
+                for ei in 0usize..n {
+                    let word = func.imm64_pool.get(start + ei / 2usize).unwrap_or(0u64);
+                    let key_i32 = if ei % 2usize == 0usize {
+                        word'bitvec[0..32].as(i32)
+                    } else {
+                        word.wrapping_shr(32u32)'bitvec[0..32].as(i32)
+                    }
+                    code.try_emit_i32(key_i32)!;
+                }
+            },
+            .const_lut64 { pool_start, table_len } => {
+                code.try_align_to(8usize)!;
+                code.bind_label(tbl.label)! {
+                    e => return error X86CodegenErr.EncodeFailure(e),
+                }
+                let start = pool_start.as(usize);
+                let n = table_len.as(usize);
+                for ei in 0usize..n {
+                    let val = func.imm64_pool.get(start + ei).unwrap_or(0u64);
+                    code.try_emit_u64(val)!;
+                }
+            },
+        }
     }
 }

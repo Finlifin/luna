@@ -14,7 +14,16 @@ use abi.AbiRegSpec;
 use errors.X86CodegenErr;
 use isa.IsaFeatureMask;
 use isel.X86MachOp;
-use luna_flow_ir.{FlowCmpKind, FlowGraph, FlowNodeId, FlowRegionId, FlowValId}
+use luna_flow_ir.{
+    FLOW_RET_ABI_SCALAR,
+    FLOW_RET_ABI_SRET,
+    FlowCmpKind,
+    FlowGraph,
+    FlowNodeId,
+    FlowRegionId,
+    FlowRegionRow,
+    FlowValId,
+}
 use luna_mach_ir.{
     MachBlockId,
     MachFunc,
@@ -253,6 +262,13 @@ where
     region_extra_owner: Vec<usize, .A = A, .allocator = alloc>,
     region_extra_idx: Vec<usize, .A = A, .allocator = alloc>,
     region_extra_vreg: Vec<VReg, .A = A, .allocator = alloc>,
+
+    -- Whole-function local-stack-address taint & escape tracking + active `handle_scope` nesting depth
+    -- for sound sibling tail-call gating.
+    arg_is_local_stack_addr: Vec<bool, .A = A, .allocator = alloc>,
+    node_is_local_stack_addr: Vec<bool, .A = A, .allocator = alloc>,
+    has_escaped_local_stack: bool,
+    handle_scope_depth: u32,
 
     impl use isel_preanalyze.preanalyze;
     impl use isel_arith.arith;
@@ -818,6 +834,65 @@ where
         dst
     }
 
+    {- Determine if node `nid` at index `ni` in `row` is strictly in tail-return position, returning its expected return ABI. -}
+    fn node_tail_return_abi(
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        row: FlowRegionRow,
+        ni: usize,
+        nid: FlowNodeId,
+        in_tail_pos: bool,
+    ) -> ?u32
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        return null while row.kind == .handle;
+
+        -- Walk ALL enclosing ancestor regions: never permit sibling tail calls inside any `.handle` scope.
+        var anc_opt = row.parent;
+        for _depth in 0usize..64usize {
+            let anc_id? = anc_opt else { break; }
+            let anc_row? = graph.region_row(anc_id) else { return null; }
+            return null while anc_row.kind == .handle;
+            anc_opt = anc_row.parent;
+        }
+        return null while anc_opt.is_some();
+
+        let out_fv? = FlowValId.out_at(nid.raw_u32()) else { return null; }
+        var next_live: ?FlowNodeId = null;
+        for k in (ni + 1usize)..row.nodes.len_usize() {
+            let rk? = graph.extra_word(row.nodes.start_usize() + k) else { continue; }
+            let nk? = FlowNodeId.new(rk) else { continue; }
+            let hk? = graph.hot_row(nk) else { continue; }
+            continue while hk.flags.is_dead;
+            if next_live.is_some() {
+                return null;
+            }
+            next_live = nk;
+        }
+        if next_live is exit_nid? do {
+            let eh? = graph.hot_row(exit_nid) else { return null; }
+            return null while eh.op != .early_exit;
+            let epkt? = graph.decode_packet(exit_nid) else { return null; }
+            return null while epkt.val_in.len_usize() != 1usize;
+            let rv? = graph.packet_val_in(epkt, 0usize) else { return null; }
+            return null while rv != out_fv;
+            let exit_ret_abi = graph.packet_aux(epkt, 0usize).unwrap_or(FLOW_RET_ABI_SCALAR);
+            return null while exit_ret_abi == FLOW_RET_ABI_SRET;
+            return exit_ret_abi;
+        }
+        return null while not in_tail_pos or row.kind == .theta;
+        let n_res = row.results.len_usize();
+        return null while n_res > 1usize;
+        if n_res == 1usize {
+            let rw? = graph.extra_word(row.results.start_usize()) else { return null; }
+            let rfv? = FlowValId.new(rw) else { return null; }
+            return null while rfv != out_fv;
+        }
+        FLOW_RET_ABI_SCALAR
+    }
+
     {- Flat region dispatcher: binds entry args and delegates each FlowOpKind to its submodule. -}
     fn try_lower_region_to_mach(
         *self,
@@ -825,6 +900,7 @@ where
         region_id: FlowRegionId,
         loop_depth: u16,
         is_cold: bool,
+        .in_tail_pos: bool = false,
     ) -> ![AllocErr, X86CodegenErr] Tuple<MachBlockId, MachBlockId, SplNodeId>
     where
         FA: Type,
@@ -972,9 +1048,22 @@ where
                 or .eff_request
                 or .eff_resume
                 or .eff_stack_pool
-                or .intrinsic_call => self.try_lower_apply_direct(graph, bb.insts.ref, nid, hot, out_slot)!,
-                .apply_indirect
-                or .apply_dyn => self.try_lower_apply_indirect(graph, bb.insts.ref, nid, out_slot)!,
+                or .intrinsic_call => {
+                    let tail_abi = if hot.op == .apply_direct {
+                        Self.node_tail_return_abi(graph, row, ni, nid, in_tail_pos)
+                    } else {
+                        null
+                    }
+                    self.try_lower_apply_direct(graph, bb.ref, nid, hot, out_slot, tail_abi)!;
+                },
+                .apply_indirect or .apply_dyn => {
+                    let tail_abi = if hot.op == .apply_indirect {
+                        Self.node_tail_return_abi(graph, row, ni, nid, in_tail_pos)
+                    } else {
+                        null
+                    }
+                    self.try_lower_apply_indirect(graph, bb.ref, nid, hot, out_slot, tail_abi)!;
+                },
                 .err_wrap => self.try_lower_err_wrap(graph, bb.insts.ref, nid, hot, out_slot)!,
                 .err_elim => {
                     self.try_lower_err_elim(graph, bb.ref, nid, hot, out_slot)!;
@@ -988,15 +1077,30 @@ where
                 .atomic_op => self.try_lower_atomic_op(graph, bb.insts.ref, nid, out_slot)!,
                 .cpu_hint => self.try_lower_cpu_hint(graph, bb.insts.ref, nid)!,
                 .seq_node or .handle_scope => {
-                    self.try_lower_seq_node(graph, bb.ref, nid)!;
+                    let is_handle = hot.op == .handle_scope;
+                    let child_tail =
+                        not is_handle
+                            and Self.node_tail_return_abi(graph, row, ni, nid, in_tail_pos)
+                                == FLOW_RET_ABI_SCALAR;
+                    if is_handle {
+                        self.handle_scope_depth.* += 1u32;
+                    }
+                    self.try_lower_seq_node(graph, bb.ref, nid, .in_tail_pos = child_tail)!;
+                    if is_handle {
+                        self.handle_scope_depth.* -= 1u32;
+                    }
                     self.clear_block_ext32_cache();
                 },
                 .gamma_branch => {
-                    self.try_lower_gamma_branch(graph, bb.ref, nid, out_slot)!;
+                    let arm_tail =
+                        Self.node_tail_return_abi(graph, row, ni, nid, in_tail_pos) == FLOW_RET_ABI_SCALAR;
+                    self.try_lower_gamma_branch(graph, bb.ref, nid, out_slot, .in_tail_pos = arm_tail)!;
                     self.clear_block_ext32_cache();
                 },
                 .gamma_switch => {
-                    self.try_lower_gamma_switch(graph, bb.ref, nid, out_slot)!;
+                    let arm_tail =
+                        Self.node_tail_return_abi(graph, row, ni, nid, in_tail_pos) == FLOW_RET_ABI_SCALAR;
+                    self.try_lower_gamma_switch(graph, bb.ref, nid, out_slot, .in_tail_pos = arm_tail)!;
                     self.clear_block_ext32_cache();
                 },
                 .theta_loop => {
@@ -1007,6 +1111,7 @@ where
                 .runtime_trap => self.try_lower_runtime_trap(bb.ref)!,
                 _ => return error X86CodegenErr.UnsupportedFlowOp,
             }
+            break while bb.has_terminator;
         }
 
         if not bb.has_terminator and row.parent.is_none() {

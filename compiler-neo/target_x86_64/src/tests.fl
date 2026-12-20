@@ -81,6 +81,7 @@ use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
 use regs.{CondCode, Gpr64, KMaskReg, MemAddr, Scale, XmmReg, YmmReg, ZmmReg}
 use std.mem.ArenaAllocator;
 use std.prelude.*;
+use switch_phf.{SwitchDispatchKind, try_plan_gamma_switch, try_solve_switch_phf}
 use tpde.{TpdeConfig, TpdePartSlot, TpdeValueSlot, compile_flow_tpde}
 
 fn assert_bytes_eq(actual: Slice<u8>, expected: Slice<u8>) {
@@ -9802,4 +9803,1340 @@ test wave9_vector_theta_loop_accumulator_zero_copy_coalescing_e2e {
         _ => std.panic.panic("wave9 vec theta Track 1 TPDE failed"),
     }
     std.panic.assert(out1.code_bytes >= 32usize);
+}
+
+test switch_phf_solver_and_lea_rip_label_movsxd_sdm_encodings {
+    -- 1. Intel SDM byte-exact verification of PC-relative jump-table dispatch sequence:
+    -- `lea r10, [rip + lbl]; movsxd r11, dword ptr [r10 + rax*4]; add r11, r10; jmp r11; lbl: .long (0 - 17)`.
+    var buf = CodeBuffer.new();
+    let start_lbl = buf.alloc_label()! {
+        _ => std.panic.panic("alloc start_lbl failed"),
+    }
+    let tbl_lbl = buf.alloc_label()! {
+        _ => std.panic.panic("alloc tbl_lbl failed"),
+    }
+    buf.bind_label(start_lbl)! {
+        _ => std.panic.panic("bind start_lbl failed"),
+    }
+    buf.lea_rip_label(Gpr64.r10, tbl_lbl)! {
+        _ => std.panic.panic("lea_rip_label failed"),
+    }
+    buf.movsxd_rm(Gpr64.r11, MemAddr.indexed(Gpr64.r10, Gpr64.rax, Scale.x4, 0i32))! {
+        _ => std.panic.panic("movsxd_rm failed"),
+    }
+    buf.add_rr64(Gpr64.r11, Gpr64.r10);
+    buf.jmp_r(Gpr64.r11);
+    buf.bind_label(tbl_lbl)! {
+        _ => std.panic.panic("bind tbl_lbl failed"),
+    }
+    let tbl_base = buf.cur_offset_u32()! {
+        _ => std.panic.panic("cur_offset_u32 failed"),
+    }
+    std.panic.assert_eq(tbl_base, 17u32);
+    buf.try_emit_label_rel32_from(start_lbl, tbl_base)! {
+        _ => std.panic.panic("try_emit_label_rel32_from failed"),
+    }
+    buf.resolve_fixups()! {
+        _ => std.panic.panic("resolve_fixups failed"),
+    }
+    std.panic.assert_eq(buf.relocs().len(), 0usize);
+    assert_bytes_eq(
+        buf.as_bytes(),
+        [
+            0x4Cu8,
+            0x8Du8,
+            0x15u8,
+            0x0Au8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x4Du8,
+            0x63u8,
+            0x1Cu8,
+            0x82u8,
+            0x4Du8,
+            0x01u8,
+            0xD3u8,
+            0x41u8,
+            0xFFu8,
+            0xE3u8,
+            0xEFu8,
+            0xFFu8,
+            0xFFu8,
+            0xFFu8,
+        ]
+            .as_slice(),
+    );
+
+    -- 2. Multiply-Shift PHF solver correctness on sparse 6, 8, and 16 tags + duplicate rejection.
+    let sparse8 = [100u32, 777u32, 1024u32, 4099u32, 65537u32, 131072u32, 999999u32, 12345678u32];
+    let phf8 =
+        try_solve_switch_phf(sparse8.as_slice())! {
+            _ => std.panic.panic("phf8 alloc failed"),
+        }
+            .unwrap();
+    std.panic.assert(phf8.seed <= 0x7FFF_FFFFu32);
+    std.panic.assert(phf8.table_size == 8u16 or phf8.table_size == 16u16);
+    std.panic.assert_eq(phf8.mask, phf8.table_size - 1u16);
+    for i in 0usize..8usize {
+        let si = phf8.slot_of(sparse8[i].*);
+        std.panic.assert(si < phf8.table_size.as(usize));
+        for j in (i + 1usize)..8usize {
+            std.panic.assert(si != phf8.slot_of(sparse8[j].*));
+        }
+    }
+
+    let sparse16 =
+        [
+            3u32,
+            19u32,
+            401u32,
+            1021u32,
+            4093u32,
+            8191u32,
+            32771u32,
+            65521u32,
+            131071u32,
+            262147u32,
+            524287u32,
+            1048583u32,
+            8388617u32,
+            16777213u32,
+            100000007u32,
+            0x7FFF_FFF1u32,
+        ];
+    let phf16 =
+        try_solve_switch_phf(sparse16.as_slice())! {
+            _ => std.panic.panic("phf16 alloc failed"),
+        }
+            .unwrap();
+    std.panic.assert(phf16.table_size == 16u16 or phf16.table_size == 32u16);
+    for i in 0usize..16usize {
+        let si = phf16.slot_of(sparse16[i].*);
+        std.panic.assert(si < phf16.table_size.as(usize));
+        for j in (i + 1usize)..16usize {
+            std.panic.assert(si != phf16.slot_of(sparse16[j].*));
+        }
+    }
+
+    -- Duplicate tags must be rejected by `try_solve_switch_phf`.
+    let dup6 = [10u32, 20u32, 30u32, 40u32, 50u32, 20u32];
+    let phf_dup = try_solve_switch_phf(dup6.as_slice())! {
+        _ => std.panic.panic("phf_dup alloc failed"),
+    }
+    std.panic.assert(phf_dup.is_none());
+
+    -- 3. 4-tier dispatch classifier checks.
+    let small4 = [1u32, 2u32, 3u32, 4u32];
+    let p_lin = try_plan_gamma_switch(small4.as_slice(), true, false, true)! {
+        _ => std.panic.panic("plan linear failed"),
+    }
+    std.panic.assert(p_lin matches SwitchDispatchKind.linear);
+
+    let dense6 = [10u32, 11u32, 12u32, 13u32, 14u32, 15u32];
+    let p_dlut = try_plan_gamma_switch(dense6.as_slice(), true, false, true)! {
+        _ => std.panic.panic("plan dense_lut failed"),
+    }
+    std.panic.assert(p_dlut matches SwitchDispatchKind.dense_lut { min_tag: 10u32, span: 5u32 });
+
+    let p_djt = try_plan_gamma_switch(dense6.as_slice(), false, false, false)! {
+        _ => std.panic.panic("plan dense_jt failed"),
+    }
+    std.panic.assert(p_djt matches SwitchDispatchKind.dense_jump_table { min_tag: 10u32, span: 5u32 });
+
+    let p_plut = try_plan_gamma_switch(sparse8.as_slice(), true, false, true)! {
+        _ => std.panic.panic("plan phf_lut failed"),
+    }
+    std.panic.assert(p_plut matches SwitchDispatchKind.phf_lut { params: _ });
+
+    let p_pjt = try_plan_gamma_switch(sparse8.as_slice(), false, true, false)! {
+        _ => std.panic.panic("plan phf_jt failed"),
+    }
+    std.panic.assert(p_pjt matches SwitchDispatchKind.phf_jump_table { params: _ });
+
+    let sparse5 = [500u32, 10u32, 999u32, 100u32, 250u32];
+    let p_bst = try_plan_gamma_switch(sparse5.as_slice(), false, false, false)! {
+        _ => std.panic.panic("plan bst failed"),
+    }
+    std.panic.assert(p_bst matches SwitchDispatchKind.bst);
+}
+
+fn build_switch_test_graph(tags: Slice<u32>, pure_const_arms: bool, with_default: bool) -> FlowGraph {
+    var pool = SemanticPool.new();
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let key = make_test_cgu_key();
+    var g = FlowGraph.new(key.physical, SymId.empty);
+    let p_tag = g.alloc_region_arg_val().unwrap();
+    let p_x = g.alloc_region_arg_val().unwrap();
+    let root_rid =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: PurityTier.p5,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([p_tag.raw_u32(), p_x.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root_rid;
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+
+    var sw_aux = Vec<u32>.new();
+    sw_aux.push(tags.len().as(u32));
+    if with_default {
+        let def_rid =
+            g
+                .append_region(
+                    FlowRegionRow {
+                        kind: .gamma,
+                        purity_bound: PurityTier.p5,
+                        owner_node: null,
+                        parent: root_rid,
+                        args: ExtraSlice.EMPTY,
+                        results: ExtraSlice.EMPTY,
+                        state_in: ExtraSlice.EMPTY,
+                        state_out: ExtraSlice.EMPTY,
+                        nodes: ExtraSlice.EMPTY,
+                    },
+                );
+        let n_dc =
+            g
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .const_int,
+                        flags: FlowNodeFlags.PURE_INLINE,
+                        region: def_rid,
+                        result_ty: ty_u64,
+                        data: 999u64,
+                    },
+                    cold,
+                    RuntimeEnvId.empty,
+                );
+        let v_dc = FlowValId.out_at(n_dc.raw_u32()).unwrap();
+        var drow = g.region_row(def_rid).unwrap();
+        if pure_const_arms {
+            drow.nodes = g.push_extra_words([n_dc.raw_u32()].as_slice());
+            drow.results = g.push_extra_words([v_dc.raw_u32()].as_slice());
+        } else {
+            let n_da =
+                g
+                    .append_node(
+                        FlowNodeHotRow {
+                            op: .int_binary,
+                            flags: FlowNodeFlags.PURE_PACKET,
+                            region: def_rid,
+                            result_ty: ty_u64,
+                            data: g
+                                .encode_packet(
+                                    [p_x, v_dc].as_slice(),
+                                    Slice<StateChainId>.empty(),
+                                    [ty_u64].as_slice(),
+                                    Slice<StateChainId>.empty(),
+                                    [FlowIntBinOp.int_add.code()].as_slice(),
+                                ),
+                        },
+                        cold,
+                        RuntimeEnvId.empty,
+                    );
+            let v_da = FlowValId.out_at(n_da.raw_u32()).unwrap();
+            drow.nodes = g.push_extra_words([n_dc.raw_u32(), n_da.raw_u32()].as_slice());
+            drow.results = g.push_extra_words([v_da.raw_u32()].as_slice());
+        }
+        g.try_update_region_row(def_rid, drow)! {
+            _ => std.panic.panic("update switch test def_rid failed"),
+        }
+        sw_aux.push(def_rid.raw_u32());
+    } else {
+        sw_aux.push(0u32);
+    }
+
+    for ci in 0usize..tags.len() {
+        let arm_rid =
+            g
+                .append_region(
+                    FlowRegionRow {
+                        kind: .gamma,
+                        purity_bound: PurityTier.p5,
+                        owner_node: null,
+                        parent: root_rid,
+                        args: ExtraSlice.EMPTY,
+                        results: ExtraSlice.EMPTY,
+                        state_in: ExtraSlice.EMPTY,
+                        state_out: ExtraSlice.EMPTY,
+                        nodes: ExtraSlice.EMPTY,
+                    },
+                );
+        let n_ac =
+            g
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .const_int,
+                        flags: FlowNodeFlags.PURE_INLINE,
+                        region: arm_rid,
+                        result_ty: ty_u64,
+                        data: (ci.as(u64) + 1u64) * 111u64,
+                    },
+                    cold,
+                    RuntimeEnvId.empty,
+                );
+        let v_ac = FlowValId.out_at(n_ac.raw_u32()).unwrap();
+        var arow = g.region_row(arm_rid).unwrap();
+        if pure_const_arms {
+            arow.nodes = g.push_extra_words([n_ac.raw_u32()].as_slice());
+            arow.results = g.push_extra_words([v_ac.raw_u32()].as_slice());
+        } else {
+            let n_aa =
+                g
+                    .append_node(
+                        FlowNodeHotRow {
+                            op: .int_binary,
+                            flags: FlowNodeFlags.PURE_PACKET,
+                            region: arm_rid,
+                            result_ty: ty_u64,
+                            data: g
+                                .encode_packet(
+                                    [p_x, v_ac].as_slice(),
+                                    Slice<StateChainId>.empty(),
+                                    [ty_u64].as_slice(),
+                                    Slice<StateChainId>.empty(),
+                                    [FlowIntBinOp.int_add.code()].as_slice(),
+                                ),
+                        },
+                        cold,
+                        RuntimeEnvId.empty,
+                    );
+            let v_aa = FlowValId.out_at(n_aa.raw_u32()).unwrap();
+            arow.nodes = g.push_extra_words([n_ac.raw_u32(), n_aa.raw_u32()].as_slice());
+            arow.results = g.push_extra_words([v_aa.raw_u32()].as_slice());
+        }
+        g.try_update_region_row(arm_rid, arow)! {
+            _ => std.panic.panic("update switch test arm_rid failed"),
+        }
+        sw_aux.push(tags[ci].*);
+        sw_aux.push(arm_rid.raw_u32());
+    }
+
+    let n_sw =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .gamma_switch,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [p_tag].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_u64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            sw_aux.as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_sw = FlowValId.out_at(n_sw.raw_u32()).unwrap();
+    let n_ret =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [v_sw].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            Slice<TypeId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            Slice<u32>.empty(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var rrow = g.region_row(root_rid).unwrap();
+    rrow.nodes = g.push_extra_words([n_sw.raw_u32(), n_ret.raw_u32()].as_slice());
+    g.try_update_region_row(root_rid, rrow)! {
+        _ => std.panic.panic("update switch test root failed"),
+    }
+    g
+}
+
+test wave10_switch_dense_jt_sparse_phf_and_branchless_lut_e2e {
+    let key = make_test_cgu_key();
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let dense6 = [10u32, 11u32, 12u32, 13u32, 14u32, 15u32];
+    let sparse8 = [100u32, 777u32, 1024u32, 4099u32, 65537u32, 131072u32, 999999u32, 12345678u32];
+
+    -- A. Dense 6-case non-const switch -> Tier 3A `jmp_tbl` (0 external relocs, PIC inline table).
+    var g_djt = build_switch_test_graph(dense6.as_slice(), false, true);
+    var mf_djt = lower_flow_to_mach_x86(g_djt.ref, IselConfig { certified_max_frame: 256u32 })! {
+        _ => std.panic.panic("dense jt ISel failed"),
+    }
+    var cnt_jt = 0usize;
+    var cnt_lut = 0usize;
+    var cnt_key = 0usize;
+    for ii in 0usize..mf_djt.inst_count() {
+        let row = mf_djt.inst_row(MachInstId.from_index(ii).unwrap()).unwrap();
+        if row.opcode == X86MachOp.jmp_tbl.code() {
+            cnt_jt += 1usize;
+        }
+        if row.opcode == X86MachOp.lut_load64.code() {
+            cnt_lut += 1usize;
+        }
+        if row.opcode == X86MachOp.phf_tag_load32.code() {
+            cnt_key += 1usize;
+        }
+    }
+    std.panic.assert_eq(cnt_jt, 1usize);
+    std.panic.assert_eq(cnt_lut, 0usize);
+    std.panic.assert_eq(cnt_key, 0usize);
+    let _ = allocate_chordal(mf_djt.ref, target)! {
+        _ => std.panic.panic("dense jt RA failed"),
+    }
+    verify_allocation(mf_djt.ref, target)! {
+        _ => std.panic.panic("dense jt verifier failed"),
+    }
+    let out_djt = emit_mach_func_x86(
+        mf_djt.ref,
+        EmitMachConfig { key: key, hydrate_group: HydrateGroupId.primary, target: target },
+    )! {
+        _ => std.panic.panic("dense jt emit failed"),
+    }
+    std.panic.assert(out_djt.code_bytes >= 48usize);
+    if out_djt.product.payload.ref is .native_sections { sections: _, relocs, debug_bytes: _ } do {
+        std.panic.assert_eq(relocs.len(), 0usize);
+    } else {
+        std.panic.panic("expected native_sections");
+    }
+
+    -- B. Sparse 8-case non-const switch (with default) -> Tier 3B `phf_tag_load32` + `jmp_tbl` (0 relocs).
+    var g_pjt = build_switch_test_graph(sparse8.as_slice(), false, true);
+    var mf_pjt = lower_flow_to_mach_x86(g_pjt.ref, IselConfig { certified_max_frame: 256u32 })! {
+        _ => std.panic.panic("phf jt ISel failed"),
+    }
+    cnt_jt = 0usize;
+    cnt_key = 0usize;
+    for ii in 0usize..mf_pjt.inst_count() {
+        let row = mf_pjt.inst_row(MachInstId.from_index(ii).unwrap()).unwrap();
+        if row.opcode == X86MachOp.jmp_tbl.code() {
+            cnt_jt += 1usize;
+        }
+        if row.opcode == X86MachOp.phf_tag_load32.code() {
+            cnt_key += 1usize;
+        }
+    }
+    std.panic.assert_eq(cnt_jt, 1usize);
+    std.panic.assert_eq(cnt_key, 1usize);
+    let _ = allocate_chordal(mf_pjt.ref, target)! {
+        _ => std.panic.panic("phf jt RA failed"),
+    }
+    verify_allocation(mf_pjt.ref, target)! {
+        _ => std.panic.panic("phf jt verifier failed"),
+    }
+    let out_pjt = emit_mach_func_x86(
+        mf_pjt.ref,
+        EmitMachConfig { key: key, hydrate_group: HydrateGroupId.primary, target: target },
+    )! {
+        _ => std.panic.panic("phf jt emit failed"),
+    }
+    std.panic.assert(out_pjt.code_bytes >= 64usize);
+    if out_pjt.product.payload.ref is .native_sections { sections: _, relocs, debug_bytes: _ } do {
+        std.panic.assert_eq(relocs.len(), 0usize);
+    } else {
+        std.panic.panic("expected native_sections");
+    }
+
+    -- C. Sparse 8-case EXHAUSTIVE non-const switch (`default_rid == 0`) -> tag-verify elided!
+    var g_ex = build_switch_test_graph(sparse8.as_slice(), false, false);
+    var mf_ex = lower_flow_to_mach_x86(g_ex.ref, IselConfig { certified_max_frame: 256u32 })! {
+        _ => std.panic.panic("exhaustive phf jt ISel failed"),
+    }
+    cnt_jt = 0usize;
+    cnt_key = 0usize;
+    for ii in 0usize..mf_ex.inst_count() {
+        let row = mf_ex.inst_row(MachInstId.from_index(ii).unwrap()).unwrap();
+        if row.opcode == X86MachOp.jmp_tbl.code() {
+            cnt_jt += 1usize;
+        }
+        if row.opcode == X86MachOp.phf_tag_load32.code() {
+            cnt_key += 1usize;
+        }
+    }
+    std.panic.assert_eq(cnt_jt, 1usize);
+    std.panic.assert_eq(cnt_key, 0usize);
+    let _ = allocate_chordal(mf_ex.ref, target)! {
+        _ => std.panic.panic("exhaustive phf jt RA failed"),
+    }
+    verify_allocation(mf_ex.ref, target)! {
+        _ => std.panic.panic("exhaustive phf jt verifier failed"),
+    }
+    let out_ex = emit_mach_func_x86(
+        mf_ex.ref,
+        EmitMachConfig { key: key, hydrate_group: HydrateGroupId.primary, target: target },
+    )! {
+        _ => std.panic.panic("exhaustive phf jt emit failed"),
+    }
+    std.panic.assert(out_ex.code_bytes >= 48usize);
+
+    -- D. Sparse 8-case Pure Constant LUT with const default -> 100% branchless single-block `lut_load64` + `cmovcc`!
+    var g_plut = build_switch_test_graph(sparse8.as_slice(), true, true);
+    var mf_plut = lower_flow_to_mach_x86(g_plut.ref, IselConfig { certified_max_frame: 256u32 })! {
+        _ => std.panic.panic("phf lut ISel failed"),
+    }
+    std.panic.assert_eq(mf_plut.block_count(), 1usize);
+    cnt_jt = 0usize;
+    cnt_lut = 0usize;
+    cnt_key = 0usize;
+    var cnt_cmov = 0usize;
+    for ii in 0usize..mf_plut.inst_count() {
+        let row = mf_plut.inst_row(MachInstId.from_index(ii).unwrap()).unwrap();
+        if row.opcode == X86MachOp.jmp_tbl.code() {
+            cnt_jt += 1usize;
+        }
+        if row.opcode == X86MachOp.lut_load64.code() {
+            cnt_lut += 1usize;
+        }
+        if row.opcode == X86MachOp.phf_tag_load32.code() {
+            cnt_key += 1usize;
+        }
+        if row.opcode == X86MachOp.cmovcc_rr64.code() {
+            cnt_cmov += 1usize;
+        }
+    }
+    std.panic.assert_eq(cnt_jt, 0usize);
+    std.panic.assert_eq(cnt_lut, 1usize);
+    std.panic.assert_eq(cnt_key, 1usize);
+    std.panic.assert_eq(cnt_cmov, 1usize);
+    let _ = allocate_chordal(mf_plut.ref, target)! {
+        _ => std.panic.panic("phf lut RA failed"),
+    }
+    verify_allocation(mf_plut.ref, target)! {
+        _ => std.panic.panic("phf lut verifier failed"),
+    }
+    let out_plut = emit_mach_func_x86(
+        mf_plut.ref,
+        EmitMachConfig { key: key, hydrate_group: HydrateGroupId.primary, target: target },
+    )! {
+        _ => std.panic.panic("phf lut emit failed"),
+    }
+    std.panic.assert(out_plut.code_bytes >= 64usize);
+    if out_plut.product.payload.ref is .native_sections { sections: _, relocs, debug_bytes: _ } do {
+        std.panic.assert_eq(relocs.len(), 0usize);
+    } else {
+        std.panic.panic("expected native_sections");
+    }
+
+    -- E. Dense 6-case Pure Constant LUT with const default -> 100% branchless single-block `lut_load64` + `cmova`!
+    var g_dlut = build_switch_test_graph(dense6.as_slice(), true, true);
+    var mf_dlut = lower_flow_to_mach_x86(g_dlut.ref, IselConfig { certified_max_frame: 256u32 })! {
+        _ => std.panic.panic("dense lut ISel failed"),
+    }
+    std.panic.assert_eq(mf_dlut.block_count(), 1usize);
+    cnt_lut = 0usize;
+    cnt_cmov = 0usize;
+    for ii in 0usize..mf_dlut.inst_count() {
+        let row = mf_dlut.inst_row(MachInstId.from_index(ii).unwrap()).unwrap();
+        if row.opcode == X86MachOp.lut_load64.code() {
+            cnt_lut += 1usize;
+        }
+        if row.opcode == X86MachOp.cmovcc_rr64.code() {
+            cnt_cmov += 1usize;
+        }
+    }
+    std.panic.assert_eq(cnt_lut, 1usize);
+    std.panic.assert_eq(cnt_cmov, 1usize);
+    let _ = allocate_chordal(mf_dlut.ref, target)! {
+        _ => std.panic.panic("dense lut RA failed"),
+    }
+    verify_allocation(mf_dlut.ref, target)! {
+        _ => std.panic.panic("dense lut verifier failed"),
+    }
+    let out_dlut = emit_mach_func_x86(
+        mf_dlut.ref,
+        EmitMachConfig { key: key, hydrate_group: HydrateGroupId.primary, target: target },
+    )! {
+        _ => std.panic.panic("dense lut emit failed"),
+    }
+    std.panic.assert(out_dlut.code_bytes >= 64usize);
+}
+
+test wave10_sibling_tail_call_direct_indirect_and_negative_safety_e2e {
+    var pool = SemanticPool.new();
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let key = make_test_cgu_key();
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    let st = [StateChainId.root_io];
+    var tail_flags = FlowNodeFlags.STATEFUL_PACKET;
+    tail_flags._reserved = 1u4;
+
+    -- A. Direct sibling tail call (`apply_direct` with bit 0 of `_reserved` set, 3 args -> `jmp_sym`, 0 `call_sym`, 0 `ret`).
+    var g_dir = FlowGraph.new(key.physical, SymId.empty);
+    let d_a0 = g_dir.alloc_region_arg_val().unwrap();
+    let d_a1 = g_dir.alloc_region_arg_val().unwrap();
+    let d_a2 = g_dir.alloc_region_arg_val().unwrap();
+    let d_root =
+        g_dir
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: PurityTier.p1,
+                    owner_node: null,
+                    parent: null,
+                    args: g_dir
+                        .push_extra_words([d_a0.raw_u32(), d_a1.raw_u32(), d_a2.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g_dir.root_region = d_root;
+    let n_tc =
+        g_dir
+            .append_node(
+                FlowNodeHotRow {
+                    op: .apply_direct,
+                    flags: tail_flags,
+                    region: d_root,
+                    result_ty: ty_u64,
+                    data: g_dir
+                        .encode_packet(
+                            [d_a2, d_a0, d_a1].as_slice(),
+                            st.as_slice(),
+                            [ty_u64].as_slice(),
+                            st.as_slice(),
+                            [7u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_tc = FlowValId.out_at(n_tc.raw_u32()).unwrap();
+    let n_dret =
+        g_dir
+            .append_node(
+                FlowNodeHotRow {
+                    op: .early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: d_root,
+                    result_ty: ty_u64,
+                    data: g_dir
+                        .encode_packet(
+                            [v_tc].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            Slice<TypeId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            Slice<u32>.empty(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var d_rrow = g_dir.region_row(d_root).unwrap();
+    d_rrow.nodes = g_dir.push_extra_words([n_tc.raw_u32(), n_dret.raw_u32()].as_slice());
+    g_dir.try_update_region_row(d_root, d_rrow)! {
+        _ => std.panic.panic("update direct tail root failed"),
+    }
+    var mf_dir = lower_flow_to_mach_x86(g_dir.ref, IselConfig { certified_max_frame: 128u32 })! {
+        _ => std.panic.panic("direct tail ISel failed"),
+    }
+    var cnt_jmp_sym = 0usize;
+    var cnt_call_sym = 0usize;
+    var cnt_ret = 0usize;
+    for ii in 0usize..mf_dir.inst_count() {
+        let row = mf_dir.inst_row(MachInstId.from_index(ii).unwrap()).unwrap();
+        if row.opcode == X86MachOp.jmp_sym.code() {
+            cnt_jmp_sym += 1usize;
+        }
+        if row.opcode == X86MachOp.call_sym.code() {
+            cnt_call_sym += 1usize;
+        }
+        if row.opcode == X86MachOp.ret.code() {
+            cnt_ret += 1usize;
+        }
+    }
+    std.panic.assert_eq(cnt_jmp_sym, 1usize);
+    std.panic.assert_eq(cnt_call_sym, 0usize);
+    std.panic.assert_eq(cnt_ret, 0usize);
+    let _ = allocate_chordal(mf_dir.ref, target)! {
+        _ => std.panic.panic("direct tail RA failed"),
+    }
+    verify_allocation(mf_dir.ref, target)! {
+        _ => std.panic.panic("direct tail verifier failed"),
+    }
+    let out_dir = emit_mach_func_x86(
+        mf_dir.ref,
+        EmitMachConfig { key: key, hydrate_group: HydrateGroupId.primary, target: target },
+    )! {
+        _ => std.panic.panic("direct tail emit failed"),
+    }
+    if out_dir.product.payload.ref is .native_sections { sections, relocs, debug_bytes: _ } do {
+        std.panic.assert_eq(relocs.len(), 1usize);
+        let code_sec = sections.get_ref(0usize).unwrap();
+        let n = code_sec.bytes.len();
+
+        -- Must end with 5-byte `E9 00 00 00 00` (`jmp rel32` + `R_X86_64_PLT32`), ZERO `C3` (`ret`)!
+        std.panic.assert(n >= 5usize);
+        std.panic.assert_eq(code_sec.bytes.get(n - 5usize).unwrap(), 0xE9u8);
+    } else {
+        std.panic.panic("expected native_sections");
+    }
+
+    -- B. Indirect sibling tail call with active frame & callee-saved `fn_ptr` (preceding call forces frame!).
+    -- Must stage `fn_ptr` into `r11` BEFORE epilogue teardown and end with `41 FF E3` (`jmp r11`)!
+    var g_ind = FlowGraph.new(key.physical, SymId.empty);
+    let i_fn = g_ind.alloc_region_arg_val().unwrap();
+    let i_x = g_ind.alloc_region_arg_val().unwrap();
+    let i_root =
+        g_ind
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: PurityTier.p1,
+                    owner_node: null,
+                    parent: null,
+                    args: g_ind.push_extra_words([i_fn.raw_u32(), i_x.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g_ind.root_region = i_root;
+    let n_pre =
+        g_ind
+            .append_node(
+                FlowNodeHotRow {
+                    op: .apply_direct,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: i_root,
+                    result_ty: ty_u64,
+                    data: g_ind
+                        .encode_packet(
+                            [i_x].as_slice(),
+                            st.as_slice(),
+                            [ty_u64].as_slice(),
+                            st.as_slice(),
+                            [3u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_pre = FlowValId.out_at(n_pre.raw_u32()).unwrap();
+    let n_itc =
+        g_ind
+            .append_node(
+                FlowNodeHotRow {
+                    op: .apply_indirect,
+                    flags: tail_flags,
+                    region: i_root,
+                    result_ty: ty_u64,
+                    data: g_ind
+                        .encode_packet(
+                            [i_fn, v_pre, i_x].as_slice(),
+                            st.as_slice(),
+                            [ty_u64].as_slice(),
+                            st.as_slice(),
+                            Slice<u32>.empty(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_itc = FlowValId.out_at(n_itc.raw_u32()).unwrap();
+    let n_iret =
+        g_ind
+            .append_node(
+                FlowNodeHotRow {
+                    op: .early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: i_root,
+                    result_ty: ty_u64,
+                    data: g_ind
+                        .encode_packet(
+                            [v_itc].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            Slice<TypeId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            Slice<u32>.empty(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var i_rrow = g_ind.region_row(i_root).unwrap();
+    i_rrow.nodes = g_ind.push_extra_words([n_pre.raw_u32(), n_itc.raw_u32(), n_iret.raw_u32()].as_slice());
+    g_ind.try_update_region_row(i_root, i_rrow)! {
+        _ => std.panic.panic("update indirect tail root failed"),
+    }
+    var mf_ind = lower_flow_to_mach_x86(g_ind.ref, IselConfig { certified_max_frame: 256u32 })! {
+        _ => std.panic.panic("indirect tail ISel failed"),
+    }
+    var cnt_jmp_r = 0usize;
+    var cnt_call_r = 0usize;
+    cnt_ret = 0usize;
+    for ii in 0usize..mf_ind.inst_count() {
+        let row = mf_ind.inst_row(MachInstId.from_index(ii).unwrap()).unwrap();
+        if row.opcode == X86MachOp.jmp_r.code() {
+            cnt_jmp_r += 1usize;
+        }
+        if row.opcode == X86MachOp.call_r.code() {
+            cnt_call_r += 1usize;
+        }
+        if row.opcode == X86MachOp.ret.code() {
+            cnt_ret += 1usize;
+        }
+    }
+    std.panic.assert_eq(cnt_jmp_r, 1usize);
+    std.panic.assert_eq(cnt_call_r, 0usize);
+    std.panic.assert_eq(cnt_ret, 0usize);
+    let _ = allocate_chordal(mf_ind.ref, target)! {
+        _ => std.panic.panic("indirect tail RA failed"),
+    }
+    verify_allocation(mf_ind.ref, target)! {
+        _ => std.panic.panic("indirect tail verifier failed"),
+    }
+    let out_ind = emit_mach_func_x86(
+        mf_ind.ref,
+        EmitMachConfig { key: key, hydrate_group: HydrateGroupId.primary, target: target },
+    )! {
+        _ => std.panic.panic("indirect tail emit failed"),
+    }
+    if out_ind.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        let code_sec = sections.get_ref(0usize).unwrap();
+        let n = code_sec.bytes.len();
+
+        -- Must end with `pop rbp` (`5D`) + `jmp r11` (`41 FF E3`) after staging callee target into `r11`!
+        std.panic.assert(n >= 4usize);
+        std.panic.assert_eq(code_sec.bytes.get(n - 4usize).unwrap(), 0x5Du8);
+        std.panic.assert_eq(code_sec.bytes.get(n - 3usize).unwrap(), 0x41u8);
+        std.panic.assert_eq(code_sec.bytes.get(n - 2usize).unwrap(), 0xFFu8);
+        std.panic.assert_eq(code_sec.bytes.get(n - 1usize).unwrap(), 0xE3u8);
+    } else {
+        std.panic.panic("expected native_sections");
+    }
+
+    -- C1. Negative safety control: 7-argument tail-flagged call (stack args!) MUST NOT tail-call.
+    var g_neg7 = FlowGraph.new(key.physical, SymId.empty);
+    let n7_a = g_neg7.alloc_region_arg_val().unwrap();
+    let n7_root =
+        g_neg7
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: PurityTier.p1,
+                    owner_node: null,
+                    parent: null,
+                    args: g_neg7.push_extra_words([n7_a.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g_neg7.root_region = n7_root;
+    let n7_call =
+        g_neg7
+            .append_node(
+                FlowNodeHotRow {
+                    op: .apply_direct,
+                    flags: tail_flags,
+                    region: n7_root,
+                    result_ty: ty_u64,
+                    data: g_neg7
+                        .encode_packet(
+                            [n7_a, n7_a, n7_a, n7_a, n7_a, n7_a, n7_a].as_slice(),
+                            st.as_slice(),
+                            [ty_u64].as_slice(),
+                            st.as_slice(),
+                            [9u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v7_call = FlowValId.out_at(n7_call.raw_u32()).unwrap();
+    let n7_ret =
+        g_neg7
+            .append_node(
+                FlowNodeHotRow {
+                    op: .early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: n7_root,
+                    result_ty: ty_u64,
+                    data: g_neg7
+                        .encode_packet(
+                            [v7_call].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            Slice<TypeId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            Slice<u32>.empty(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var n7_row = g_neg7.region_row(n7_root).unwrap();
+    n7_row.nodes = g_neg7.push_extra_words([n7_call.raw_u32(), n7_ret.raw_u32()].as_slice());
+    g_neg7.try_update_region_row(n7_root, n7_row)! {
+        _ => std.panic.panic("update neg7 root failed"),
+    }
+    var mf_neg7 = lower_flow_to_mach_x86(g_neg7.ref, IselConfig { certified_max_frame: 256u32 })! {
+        _ => std.panic.panic("neg7 ISel failed"),
+    }
+    cnt_jmp_sym = 0usize;
+    cnt_call_sym = 0usize;
+    cnt_ret = 0usize;
+    for ii in 0usize..mf_neg7.inst_count() {
+        let row = mf_neg7.inst_row(MachInstId.from_index(ii).unwrap()).unwrap();
+        if row.opcode == X86MachOp.jmp_sym.code() {
+            cnt_jmp_sym += 1usize;
+        }
+        if row.opcode == X86MachOp.call_sym.code() {
+            cnt_call_sym += 1usize;
+        }
+        if row.opcode == X86MachOp.ret.code() {
+            cnt_ret += 1usize;
+        }
+    }
+    std.panic.assert_eq(cnt_jmp_sym, 0usize);
+    std.panic.assert_eq(cnt_call_sym, 1usize);
+    std.panic.assert_eq(cnt_ret, 1usize);
+
+    -- C2. Negative safety control: local `stack_slot` escaping into tail-flagged call MUST NOT tail-call.
+    var g_neg_stk = FlowGraph.new(key.physical, SymId.empty);
+    let ns_root =
+        g_neg_stk
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: PurityTier.p1,
+                    owner_node: null,
+                    parent: null,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g_neg_stk.root_region = ns_root;
+    let ns_slot =
+        g_neg_stk
+            .append_node(
+                FlowNodeHotRow {
+                    op: .stack_slot,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: ns_root,
+                    result_ty: ty_u64,
+                    data: 16u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let vs_slot = FlowValId.out_at(ns_slot.raw_u32()).unwrap();
+    let ns_call =
+        g_neg_stk
+            .append_node(
+                FlowNodeHotRow {
+                    op: .apply_direct,
+                    flags: tail_flags,
+                    region: ns_root,
+                    result_ty: ty_u64,
+                    data: g_neg_stk
+                        .encode_packet(
+                            [vs_slot].as_slice(),
+                            st.as_slice(),
+                            [ty_u64].as_slice(),
+                            st.as_slice(),
+                            [11u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let vs_call = FlowValId.out_at(ns_call.raw_u32()).unwrap();
+    let ns_ret =
+        g_neg_stk
+            .append_node(
+                FlowNodeHotRow {
+                    op: .early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: ns_root,
+                    result_ty: ty_u64,
+                    data: g_neg_stk
+                        .encode_packet(
+                            [vs_call].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            Slice<TypeId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            Slice<u32>.empty(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var ns_row = g_neg_stk.region_row(ns_root).unwrap();
+    ns_row.nodes =
+        g_neg_stk.push_extra_words([ns_slot.raw_u32(), ns_call.raw_u32(), ns_ret.raw_u32()].as_slice());
+    g_neg_stk.try_update_region_row(ns_root, ns_row)! {
+        _ => std.panic.panic("update neg_stk root failed"),
+    }
+    var mf_neg_stk = lower_flow_to_mach_x86(g_neg_stk.ref, IselConfig { certified_max_frame: 256u32 })! {
+        _ => std.panic.panic("neg_stk ISel failed"),
+    }
+    cnt_jmp_sym = 0usize;
+    cnt_call_sym = 0usize;
+    for ii in 0usize..mf_neg_stk.inst_count() {
+        let row = mf_neg_stk.inst_row(MachInstId.from_index(ii).unwrap()).unwrap();
+        if row.opcode == X86MachOp.jmp_sym.code() {
+            cnt_jmp_sym += 1usize;
+        }
+        if row.opcode == X86MachOp.call_sym.code() {
+            cnt_call_sym += 1usize;
+        }
+    }
+    std.panic.assert_eq(cnt_jmp_sym, 0usize);
+    std.panic.assert_eq(cnt_call_sym, 1usize);
+
+    -- C3. Negative safety control (`#814` §1): indirect escape via `mem_store(out_ptr, stack_slot)`
+    -- followed by tail-flagged `apply_direct(callee, out_ptr)` MUST NOT tail-call!
+    var g_neg_mem = FlowGraph.new(key.physical, SymId.empty);
+    let nm_out = g_neg_mem.alloc_region_arg_val().unwrap();
+    let nm_root =
+        g_neg_mem
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: PurityTier.p1,
+                    owner_node: null,
+                    parent: null,
+                    args: g_neg_mem.push_extra_words([nm_out.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g_neg_mem.root_region = nm_root;
+    let nm_slot =
+        g_neg_mem
+            .append_node(
+                FlowNodeHotRow {
+                    op: .stack_slot,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: nm_root,
+                    result_ty: ty_u64,
+                    data: 16u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let vm_slot = FlowValId.out_at(nm_slot.raw_u32()).unwrap();
+    let nm_st =
+        g_neg_mem
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_store,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: nm_root,
+                    result_ty: ty_u64,
+                    data: g_neg_mem
+                        .encode_packet(
+                            [nm_out, vm_slot].as_slice(),
+                            st.as_slice(),
+                            Slice<TypeId>.empty(),
+                            st.as_slice(),
+                            [0u32, 8u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let nm_call =
+        g_neg_mem
+            .append_node(
+                FlowNodeHotRow {
+                    op: .apply_direct,
+                    flags: tail_flags,
+                    region: nm_root,
+                    result_ty: ty_u64,
+                    data: g_neg_mem
+                        .encode_packet(
+                            [nm_out].as_slice(),
+                            st.as_slice(),
+                            [ty_u64].as_slice(),
+                            st.as_slice(),
+                            [13u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let vm_call = FlowValId.out_at(nm_call.raw_u32()).unwrap();
+    let nm_ret =
+        g_neg_mem
+            .append_node(
+                FlowNodeHotRow {
+                    op: .early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: nm_root,
+                    result_ty: ty_u64,
+                    data: g_neg_mem
+                        .encode_packet(
+                            [vm_call].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            Slice<TypeId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            Slice<u32>.empty(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var nm_row = g_neg_mem.region_row(nm_root).unwrap();
+    nm_row.nodes =
+        g_neg_mem
+            .push_extra_words(
+                [nm_slot.raw_u32(), nm_st.raw_u32(), nm_call.raw_u32(), nm_ret.raw_u32()].as_slice(),
+            );
+    g_neg_mem.try_update_region_row(nm_root, nm_row)! {
+        _ => std.panic.panic("update neg_mem root failed"),
+    }
+    var mf_neg_mem = lower_flow_to_mach_x86(g_neg_mem.ref, IselConfig { certified_max_frame: 256u32 })! {
+        _ => std.panic.panic("neg_mem ISel failed"),
+    }
+    cnt_jmp_sym = 0usize;
+    cnt_call_sym = 0usize;
+    for ii in 0usize..mf_neg_mem.inst_count() {
+        let row = mf_neg_mem.inst_row(MachInstId.from_index(ii).unwrap()).unwrap();
+        if row.opcode == X86MachOp.jmp_sym.code() {
+            cnt_jmp_sym += 1usize;
+        }
+        if row.opcode == X86MachOp.call_sym.code() {
+            cnt_call_sym += 1usize;
+        }
+    }
+    std.panic.assert_eq(cnt_jmp_sym, 0usize);
+    std.panic.assert_eq(cnt_call_sym, 1usize);
+
+    -- C4. Negative safety control (`#814` §2): nested `gamma_branch` inside `handle_scope`
+    -- with tail-flagged `apply_direct` + `early_exit` MUST NOT bypass `.handle` ancestor guard!
+    var g_neg_hdl = FlowGraph.new(key.physical, SymId.empty);
+    let nh_c = g_neg_hdl.alloc_region_arg_val().unwrap();
+    let nh_root =
+        g_neg_hdl
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: PurityTier.p1,
+                    owner_node: null,
+                    parent: null,
+                    args: g_neg_hdl.push_extra_words([nh_c.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g_neg_hdl.root_region = nh_root;
+    let nh_body =
+        g_neg_hdl
+            .append_region(
+                FlowRegionRow {
+                    kind: .handle,
+                    purity_bound: PurityTier.p1,
+                    owner_node: null,
+                    parent: nh_root,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    let nh_then =
+        g_neg_hdl
+            .append_region(
+                FlowRegionRow {
+                    kind: .gamma,
+                    purity_bound: PurityTier.p1,
+                    owner_node: null,
+                    parent: nh_body,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    let nh_call =
+        g_neg_hdl
+            .append_node(
+                FlowNodeHotRow {
+                    op: .apply_direct,
+                    flags: tail_flags,
+                    region: nh_then,
+                    result_ty: ty_u64,
+                    data: g_neg_hdl
+                        .encode_packet(
+                            [nh_c].as_slice(),
+                            st.as_slice(),
+                            [ty_u64].as_slice(),
+                            st.as_slice(),
+                            [15u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let vh_call = FlowValId.out_at(nh_call.raw_u32()).unwrap();
+    let nh_tret =
+        g_neg_hdl
+            .append_node(
+                FlowNodeHotRow {
+                    op: .early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: nh_then,
+                    result_ty: ty_u64,
+                    data: g_neg_hdl
+                        .encode_packet(
+                            [vh_call].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            Slice<TypeId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            Slice<u32>.empty(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var nh_trow = g_neg_hdl.region_row(nh_then).unwrap();
+    nh_trow.nodes = g_neg_hdl.push_extra_words([nh_call.raw_u32(), nh_tret.raw_u32()].as_slice());
+    nh_trow.results = g_neg_hdl.push_extra_words([vh_call.raw_u32()].as_slice());
+    g_neg_hdl.try_update_region_row(nh_then, nh_trow)! {
+        _ => std.panic.panic("update neg_hdl then failed"),
+    }
+    let nh_else =
+        g_neg_hdl
+            .append_region(
+                FlowRegionRow {
+                    kind: .gamma,
+                    purity_bound: PurityTier.p5,
+                    owner_node: null,
+                    parent: nh_body,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    let nh_ec =
+        g_neg_hdl
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: nh_else,
+                    result_ty: ty_u64,
+                    data: 0u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let vh_ec = FlowValId.out_at(nh_ec.raw_u32()).unwrap();
+    var nh_erow = g_neg_hdl.region_row(nh_else).unwrap();
+    nh_erow.nodes = g_neg_hdl.push_extra_words([nh_ec.raw_u32()].as_slice());
+    nh_erow.results = g_neg_hdl.push_extra_words([vh_ec.raw_u32()].as_slice());
+    g_neg_hdl.try_update_region_row(nh_else, nh_erow)! {
+        _ => std.panic.panic("update neg_hdl else failed"),
+    }
+    let nh_gam =
+        g_neg_hdl
+            .append_node(
+                FlowNodeHotRow {
+                    op: .gamma_branch,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: nh_body,
+                    result_ty: ty_u64,
+                    data: g_neg_hdl
+                        .encode_packet(
+                            [nh_c].as_slice(),
+                            st.as_slice(),
+                            [ty_u64].as_slice(),
+                            st.as_slice(),
+                            [nh_then.raw_u32(), nh_else.raw_u32()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var nh_brow = g_neg_hdl.region_row(nh_body).unwrap();
+    nh_brow.nodes = g_neg_hdl.push_extra_words([nh_gam.raw_u32()].as_slice());
+    g_neg_hdl.try_update_region_row(nh_body, nh_brow)! {
+        _ => std.panic.panic("update neg_hdl body failed"),
+    }
+    let nh_scope =
+        g_neg_hdl
+            .append_node(
+                FlowNodeHotRow {
+                    op: .handle_scope,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: nh_root,
+                    result_ty: ty_u64,
+                    data: g_neg_hdl
+                        .encode_packet(
+                            Slice<FlowValId>.empty(),
+                            st.as_slice(),
+                            Slice<TypeId>.empty(),
+                            st.as_slice(),
+                            [nh_body.raw_u32()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var nh_rrow = g_neg_hdl.region_row(nh_root).unwrap();
+    nh_rrow.nodes = g_neg_hdl.push_extra_words([nh_scope.raw_u32()].as_slice());
+    g_neg_hdl.try_update_region_row(nh_root, nh_rrow)! {
+        _ => std.panic.panic("update neg_hdl root failed"),
+    }
+    var mf_neg_hdl = lower_flow_to_mach_x86(g_neg_hdl.ref, IselConfig { certified_max_frame: 256u32 })! {
+        _ => std.panic.panic("neg_hdl ISel failed"),
+    }
+    cnt_jmp_sym = 0usize;
+    cnt_call_sym = 0usize;
+    for ii in 0usize..mf_neg_hdl.inst_count() {
+        let row = mf_neg_hdl.inst_row(MachInstId.from_index(ii).unwrap()).unwrap();
+        if row.opcode == X86MachOp.jmp_sym.code() {
+            cnt_jmp_sym += 1usize;
+        }
+        if row.opcode == X86MachOp.call_sym.code() {
+            cnt_call_sym += 1usize;
+        }
+    }
+    std.panic.assert_eq(cnt_jmp_sym, 0usize);
+    std.panic.assert_eq(cnt_call_sym, 1usize);
 }
