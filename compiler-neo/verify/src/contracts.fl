@@ -251,8 +251,14 @@ fn views(
         ) => abstract_view(pool.ok_or(VerifyErr.CfgMalformed)!, body, id, out, depth, bindings, symbolic)!,
         .call(.simple { ... }) or .call(.general { ... }) or .call(.planned { ... })
             if symbolic.is_none() => {
-            return error VerifyErr.CfgMalformed while body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core
-                != TermId.ty_memory_view;
+            let out_ty = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core;
+            let out_is_pointer = if pool is store? do {
+                store.tag_of(out_ty) == luna_pool.RawTermTag.pointer
+            } else {
+                false
+            }
+            return error VerifyErr.CfgMalformed while out_ty != TermId.ty_memory_view
+                and not out_is_pointer;
             let call = (calls.Call.read(body, id)!).ok_or(VerifyErr.CfgMalformed)!;
             return error VerifyErr.CfgMalformed while call.count() == 0usize;
             var matched = false;
@@ -276,6 +282,20 @@ fn views(
             }
             return error VerifyErr.CfgMalformed while not matched;
         },
+        .control_flow(
+            .scope { op: .unsafe_scope, child },
+        ) =>
+            views(
+                pool,
+                body,
+                child,
+                out,
+                depth + 1u32,
+                .bindings = bindings,
+                .slot = slot,
+                .symbolic = symbolic,
+                .connecting = connecting,
+            )!,
         .control_flow(.block { statements, result: operand?, ... }) => {
             -- Only a complete spec body can introduce an accumulator.
             -- Never ignore a mutation inside a nested operand.
@@ -971,4 +991,22 @@ test opaque_inherent_memory_view_spec_call_resolves_pointer_arguments {
     let cert = append_view_decision(pool.ref, body.ref, call, view_words.ref).unwrap();
     std.panic.assert(cert.is_none());
     std.panic.assert(view_words.is_empty());
+}
+
+test unsafe_pointer_projection_call_in_trait_effect_resolves_receiver {
+    var pool = luna_pool.SemanticPool<>.new();
+    let owner = DeclId.new(3u32).unwrap();
+    let as_ptr = DeclId.new(9u32).unwrap();
+    var b = BodyIrBuilder<>.new(owner);
+    let ptr_ty = TypeRef.pure_core(TermId.ty_ptr_u8);
+    let recv = b.push_local(memory_tests.param(ptr_ty)).unwrap();
+    let recv_expr = b.local_read(recv).unwrap();
+    let callee = b.push_expr(RawOp.function, as_ptr.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_unit));
+    let args = [recv_expr];
+    let proj = b.call(callee, args.as_slice(), ptr_ty).unwrap();
+    let unsafe_expr = b.push_expr(RawOp.unsafe_scope, proj.raw_u32().as(u64), ptr_ty);
+    let body = b.finish(unsafe_expr).unwrap();
+
+    let resolved = formal_path(pool.ref, body.ref, unsafe_expr, Slice<Binding>.empty()).unwrap();
+    std.panic.assert_eq(resolved, Place { root: .param, ordinal: 0u32 });
 }

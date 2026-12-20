@@ -191,7 +191,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             15u32 or 20u32 or 26u32 or 27u32 => scalar(2u64, 2u32),
             17u32 or 22u32 or 29u32 => scalar(8u64, 8u32),
             18u32 or 23u32 => scalar(16u64, 16u32),
-            24u32 or 25u32 => scalar(word.as(u64), word),
+            11u32 or 24u32 or 25u32 => scalar(word.as(u64), word),
             _ => error LayoutErr.UnsizedType,
         }
     }
@@ -565,4 +565,20 @@ test fixed_vector_layout_uses_only_registered_declarations_and_rejects_open_widt
     let n = pool.try_bound(0u32, 0u32, 1u32).unwrap();
     let open = pool.application(.normal_form_type, head, [TermId.ty_u8, n].as_slice());
     std.panic.assert(world.layout_of(open) matches error LayoutErr.UnsupportedIncompleteType);
+}
+
+test continuation_primitive_has_word_layout {
+    var pool = SemanticPool<>.new();
+    var world = PoolLayoutWorld<>.new(pool.ref, .pointer_bytes = 8u32);
+    let shape = world.layout_of(TermId.ty_continuation).unwrap();
+    std.panic.assert_eq(shape.size, 8u64);
+    std.panic.assert_eq(shape.align, 8u32);
+    let pair_decl = DeclId.new(21u32).unwrap();
+    world.register(pair_decl, .structure, [TermId.ty_u32, TermId.ty_continuation].as_slice());
+    let pair = pool.alloc_term(RawTermTag.nominal_nullary, pair_decl.raw_u32());
+    let head = DeclId.new(20u32).unwrap();
+    world.register(head, .enumeration, [TermId.ty_u32, pair].as_slice());
+    let enum_ty = pool.alloc_term(RawTermTag.nominal_nullary, head.raw_u32());
+    let enum_shape = world.layout_of(enum_ty).unwrap();
+    std.panic.assert(enum_shape.size >= 16u64 and enum_shape.align == 8u32);
 }

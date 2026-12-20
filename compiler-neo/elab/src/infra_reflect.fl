@@ -378,16 +378,33 @@ fn slot_layout(fc: *Fcu<>, world: *PoolLayoutWorld<>, t: TermId) -> ?TypeLayout 
     }
 }
 
-fn frame_bytes(fc: *Fcu<>, body: *BodyIr<>) -> ?u64 {
+fn frame_bytes(fc: *Fcu<>, body: *BodyIr<>, subst: Slice<TypeRef>) -> ?u64 {
     let word = fc.target.*.pointer_bytes().as(u32);
-    var world = populated_layout_world(fc)?;
     let locals = body.locals_slice();
-    var total = 0u64;
-    var max_align = word;
+    var raw_slots = Vec<TypeRef>.new();
     for i in 0usize..locals.len() {
         let slot = locals[i].*;
         continue while slot.is_comptime;
-        let item = slot_layout(fc, world.ref, slot.ty.core)?;
+        raw_slots.push(slot.ty);
+    }
+    var slots = Vec<TermId>.new();
+    for i in 0usize..raw_slots.len() {
+        let raw = raw_slots[i].*;
+        let concrete = if subst.is_empty() {
+            raw.core
+        } else {
+            let inst = fc.pool.try_instantiate(raw, subst)! {
+                _ => return null,
+            }
+            inst.core
+        }
+        slots.push(concrete);
+    }
+    var world = populated_layout_world(fc)?;
+    var total = 0u64;
+    var max_align = word;
+    for i in 0usize..slots.len() {
+        let item = slot_layout(fc, world.ref, slots[i].*)?;
         total = align_up(total, item.align)?.checked_add(item.size)?;
         max_align = max_align.max(item.align);
     }
@@ -396,7 +413,11 @@ fn frame_bytes(fc: *Fcu<>, body: *BodyIr<>) -> ?u64 {
 
 fn resolve_witness_callee(fc: *Fcu<>, body: *BodyIr<>, impl_decl: DeclId, head: ExprId) -> ?DeclId {
     let view = BodyExprView<.body = body> { id: head }
-    let .call(.method { member, ... }) = view else { return null; }
+    let member = view match {
+        .call(.method { member: m, ... }) => m,
+        .constant(.function(m)) or .call(.function { decl: m, ... }) => m,
+        _ => return null,
+    }
     if fc.decls.source(member) is src? do {
         return member while src.trait_impl == impl_decl;
     }
@@ -418,16 +439,86 @@ fn resolve_witness_callee(fc: *Fcu<>, body: *BodyIr<>, impl_decl: DeclId, head: 
     member
 }
 
+fn bounded_scalar_intrinsic(op: IntrinsicOperation) -> bool {
+    op match {
+        .wrapping_add
+        or .wrapping_sub
+        or .wrapping_mul
+        or .wrapping_shl
+        or .wrapping_shr
+        or .bit_and
+        or .bit_or
+        or .bit_xor
+        or .bit_left
+        or .bit_right
+        or .bit_signed_right
+        or .count_ones
+        or .leading_zeros
+        or .trailing_zeros
+        or .reverse_bits
+        or .swap_bytes
+        or .scalar_fshl
+        or .scalar_fshr
+        or .scalar_add_sat
+        or .scalar_sub_sat
+        or .scalar_min
+        or .scalar_max
+        or .scalar_abs
+        or .scalar_add_overflow
+        or .scalar_sub_overflow
+        or .scalar_mul_overflow
+        or .scalar_mul_high
+        or .float_abs
+        or .float_min
+        or .float_max
+        or .float_copysign
+        or .scalar_isnan
+        or .scalar_isinf
+        or .scalar_isfinite
+        or .scalar_isnormal
+        or .scalar_issubnormal
+        or .scalar_signbit => true,
+        _ => false,
+    }
+}
+
+fn instantiate_instance_args(
+    fc: *Fcu<>,
+    body: *BodyIr<>,
+    args: luna_body_ir.InstanceArgs,
+    outer_subst: Slice<TypeRef>,
+) -> ?Vec<TypeRef> {
+    var raw_args = Vec<TypeRef>.new();
+    let extra = body.extra_slice();
+    for i in 0usize..args.len() {
+        raw_args.push(args.get(extra, i)?);
+    }
+    var out = Vec<TypeRef>.new();
+    for i in 0usize..raw_args.len() {
+        let raw = raw_args[i].*;
+        let concrete = if outer_subst.is_empty() {
+            raw
+        } else {
+            fc.pool.try_instantiate(raw, outer_subst)! {
+                _ => return null,
+            }
+        }
+        out.push(concrete);
+    }
+    out
+}
+
 fn inspect_body_stack(
     pt: *PerThread<fc>,
     input: ?UnitInput,
     body: *BodyIr<>,
+    subst: Slice<TypeRef>,
     visiting: *Vec<DeclId>,
     memo: *HashMap<DeclId, StackBoundResult>,
     depth: u32,
 ) -> StackBoundResult where quote fc: *Fcu {
     return .unbounded while body.flags.*.has_async_effect;
-    let own? = frame_bytes(fc, body) else { return .unbounded; }
+    let own? = frame_bytes(fc, body, subst) else { return .unbounded; }
     var max_callee = 0u64;
     for i in 0usize..body.expr_count() {
         let id = ExprId.new(i.as(u32)).unwrap();
@@ -436,18 +527,28 @@ fn inspect_body_stack(
             .call(.dyn_call { ... }) => return .unbounded,
             .call(.simple { callee, ... }) or .call(.general { callee, ... }) => {
                 let target = BodyExprView<.body = body> { id: callee }
+                var child_subst = Vec<TypeRef>.new();
                 let direct = target match {
-                    .constant(.function(d)) or .call(.function { decl: d, ... }) => d,
+                    .constant(.function(d)) => d,
+                    .call(.function { decl: d, arguments }) => {
+                        let inst? = instantiate_instance_args(fc, body, arguments, subst) else {
+                            return .unbounded;
+                        }
+                        child_subst = inst;
+                        d
+                    },
                     _ => return .unbounded,
                 }
-                let sub = stack_bound_of(pt, input, direct, visiting, memo, depth + 1u32);
+                let sub =
+                    stack_bound_of(pt, input, direct, child_subst.as_slice(), visiting, memo, depth + 1u32);
                 sub match {
                     .bounded(bytes) => max_callee = max_callee.max(bytes),
                     other => return other,
                 }
             },
             .call(.planned { decl, ... }) => {
-                let sub = stack_bound_of(pt, input, decl, visiting, memo, depth + 1u32);
+                let sub =
+                    stack_bound_of(pt, input, decl, Slice<TypeRef>.empty(), visiting, memo, depth + 1u32);
                 sub match {
                     .bounded(bytes) => max_callee = max_callee.max(bytes),
                     other => return other,
@@ -465,7 +566,24 @@ fn inspect_body_stack(
                     return .unbounded;
                 }
                 let target? = resolve_witness_callee(fc, body, impl_decl, head) else { return .unbounded; }
-                let sub = stack_bound_of(pt, input, target, visiting, memo, depth + 1u32);
+                let impl_args = luna_body_ir.InstanceArgs {
+                    types: record.impl_subst,
+                    runtime: record.subject.env,
+                }
+                let mut_subst? = instantiate_instance_args(fc, body, impl_args, subst) else {
+                    return .unbounded;
+                }
+                var child_subst = mut_subst;
+                let head_view = BodyExprView<.body = body> { id: head }
+                if head_view is .call(.method { method_arguments: ma?, ... }) do {
+                    let method_args = luna_body_ir.InstanceArgs { types: ma, runtime: record.subject.env }
+                    let extra_subst? = instantiate_instance_args(fc, body, method_args, subst) else {
+                        return .unbounded;
+                    }
+                    child_subst.extend_from_slice(extra_subst.as_slice());
+                }
+                let sub =
+                    stack_bound_of(pt, input, target, child_subst.as_slice(), visiting, memo, depth + 1u32);
                 sub match {
                     .bounded(bytes) => max_callee = max_callee.max(bytes),
                     other => return other,
@@ -474,12 +592,11 @@ fn inspect_body_stack(
             .call(.intrinsic { checked_op, variant, inputs, ... }) => {
                 let raw? = checked_op else { return .unbounded; }
                 let op? = IntrinsicOperation.from_code(raw) else { return .unbounded; }
-                if variant != 0u32 or op.arity() != inputs.len_usize() {
-                    return .unbounded;
-                }
+                return .unbounded while op.arity() != inputs.len_usize();
+                let direct_builtin = op.family() == "builtin" and variant == 0u32;
                 let ok =
-                    op.family() == "builtin"
-                        or op.family() == "Scalar"
+                    direct_builtin
+                        or bounded_scalar_intrinsic(op)
                         or op.register_operation()
                         or op == IntrinsicOperation.mem_representation_byte;
                 return .unbounded while not ok;
@@ -514,6 +631,7 @@ fn stack_bound_of(
     pt: *PerThread<fc>,
     input: ?UnitInput,
     decl: DeclId,
+    subst: Slice<TypeRef>,
     visiting: *Vec<DeclId>,
     memo: *HashMap<DeclId, StackBoundResult>,
     depth: u32,
@@ -522,8 +640,10 @@ fn stack_bound_of(
     for i in 0usize..visiting.len() {
         return .unbounded while visiting[i].* == decl;
     }
-    if memo.get(decl) is cached? do {
-        return cached;
+    if subst.is_empty() {
+        if memo.get(decl) is cached? do {
+            return cached;
+        }
     }
     if fc.decls.source(decl) is src? do {
         pt.observe(Observation.new(.src_header_hash, decl.raw_u32().as(u64), src.owner.header_hash));
@@ -534,7 +654,7 @@ fn stack_bound_of(
     var resolved = false;
     if fc.decls.body(decl) is published? do {
         resolved = true;
-        outcome = inspect_body_stack(pt, input, published.view(), visiting, memo, depth);
+        outcome = inspect_body_stack(pt, input, published.view(), subst, visiting, memo, depth);
     } else if input is src? do {
         if src.for_decl(decl) is file? do {
             if file.owner(decl) is owner? do {
@@ -544,7 +664,7 @@ fn stack_bound_of(
                         luna_base.emit_diag(_) => {},
                     }
                     outcome = local match {
-                        body! => inspect_body_stack(pt, input, body.ref, visiting, memo, depth),
+                        body! => inspect_body_stack(pt, input, body.ref, subst, visiting, memo, depth),
                         error _ => .unavailable,
                     }
                 }
@@ -562,7 +682,7 @@ fn stack_bound_of(
         }
     }
     let _ = visiting.pop();
-    if outcome != .unavailable {
+    if subst.is_empty() and outcome != .unavailable {
         let _ = memo.insert(decl, outcome);
     }
     outcome
@@ -597,7 +717,7 @@ fn bounded_stack_bytes(
     let entry? = target else { return failed(); }
     var visiting = Vec<DeclId>.new();
     var memo = HashMap<DeclId, StackBoundResult>.new();
-    let result = stack_bound_of(pt, input, entry, visiting.ref, memo.ref, 0u32);
+    let result = stack_bound_of(pt, input, entry, Slice<TypeRef>.empty(), visiting.ref, memo.ref, 0u32);
     result match {
         .unavailable => failed(),
         .unbounded => HostObserveReply.ready(ComptimeVal.null_of(TermId.ty_opt_usize)),
@@ -822,8 +942,10 @@ test bounded_stack_bytes_certifies_bounded_and_rejects_recursive_functions {
         "const raw_bound: pure comptime fn(comptime F: Type, F) -> ?usize = .bounded_stack_bytes'builtin; "
         "pure comptime fn bound_of(entry: F) -> ?usize where F: Type { raw_bound(F, entry) } "
         "effect yield_val(x: u32, catch k: Continuation) -> u32; "
-        "fn leaf(a: u32, b: u32) -> u32 { a + b } "
-        "fn coro(id: u32) -> #[yield_val] u32 { let y = yield_val(id)#; id + y } "
+        "enum CoroState { done(u32), suspended(u32, Continuation), } "
+        "fn id_wrap(x: T) -> T where T: Type { x } "
+        "fn leaf(a: u32, b: u32) -> u32 { id_wrap(a) + b } "
+        "fn coro(id: u32) -> #[yield_val] CoroState { let y = yield_val(id)#; CoroState.done(id_wrap(id) + y) } "
         "fn rec(n: u32) -> u32 { if n == 0u32 { 0u32 } else { rec(n - 1u32) } } "
         "const leaf_bound: ?usize = bound_of(leaf); "
         "const coro_bound: ?usize = bound_of(coro); "
