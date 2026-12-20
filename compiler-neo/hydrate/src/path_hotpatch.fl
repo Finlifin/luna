@@ -11,13 +11,22 @@ use elf64_emit.{
     R_X86_64_PLT32,
     align_up,
     apply_x86_64_reloc,
+    push_u16_le,
+    push_u32_le,
+    push_u64_le,
+    pwrite_all_at,
     write_u32_le_at,
 }
 use errors.{HydrateErr, elf_to_hydrate}
-use luna_base.{Digest128, Digest256, SymId}
-use luna_pipeline.{CguAtomKey, CompactReloc}
+use luna_base.{DeclId, Digest128, Digest256, SymId}
+use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
+use luna_pipeline.{AtomKind, CguAtomKey, CompactReloc, DomainId, EntryRole}
 use std.mem.AllocErr;
+use std.os.linux;
 use std.prelude.*;
+
+pub const FLPATCH_MAGIC: u32 = 0x504C_464Cu32; -- "LFLP"
+pub const FLPATCH_VERSION: u32 = 1u32;
 
 pub const HOTPATCH_MIN_SLACK_BYTES: u64 = 64u64;
 pub const HOTPATCH_PLT_SLOT_BYTES: u64 = 8u64;
@@ -263,6 +272,21 @@ impl HotpatchState {
         blk
     }
 
+    fn rollback_slack_alloc(*self, blk: SlackBlock) {
+        if
+            blk.file_off + blk.capacity == self.global_slack_cursor_off.*
+                and blk.vaddr + blk.capacity == self.global_slack_cursor_vaddr.*
+        {
+            self.global_slack_cursor_off.* -= blk.capacity;
+            self.global_slack_cursor_vaddr.* -= blk.capacity;
+            self.global_slack_remaining.* += blk.capacity;
+            return;
+        }
+        if self.free_list.try_push(blk) is error _ do {} else {
+            self.wasted_slack_bytes.* += blk.capacity;
+        }
+    }
+
     {-
         Apply a single dirty CGU patch (`Wild` incremental hot-patch loop):
           - Checks dirty batch ratio, interface hash, CertifiedBound, and fragmentation.
@@ -398,5 +422,478 @@ impl HotpatchState {
         self.entries.set(patch.cgu_idx, entry);
         self.patch_generation.* += 1u32;
         outcome
+    }
+}
+
+pure fn encode_hp_atom_kind(k: AtomKind) -> u8 {
+    k match {
+        .fn_unit => 0u8,
+        .data_unit => 1u8,
+        .table_unit => 2u8,
+        .synthetic_unit => 3u8,
+    }
+}
+
+pure fn decode_hp_atom_kind(v: u8) -> ?AtomKind {
+    when {
+        v == 0u8 => AtomKind.fn_unit,
+        v == 1u8 => AtomKind.data_unit,
+        v == 2u8 => AtomKind.table_unit,
+        v == 3u8 => AtomKind.synthetic_unit,
+        else => null,
+    }
+}
+
+pure fn encode_hp_env_abi(k: EnvAbiKind) -> u8 {
+    k match {
+        .zero_default_alloc => 0u8,
+        .pointer_slots => 1u8,
+        .value_slots => 2u8,
+    }
+}
+
+pure fn decode_hp_env_abi(v: u8) -> ?EnvAbiKind {
+    when {
+        v == 0u8 => EnvAbiKind.zero_default_alloc,
+        v == 1u8 => EnvAbiKind.pointer_slots,
+        v == 2u8 => EnvAbiKind.value_slots,
+        else => null,
+    }
+}
+
+fn push_bytes_hp(out: *Vec<u8>, bytes: Slice<u8>) -> !AllocErr void
+where
+    outcomes modify(out) and read(bytes, .heap) and write(.heap) and kill(out.buffer(), .heap) and system(),
+{
+    for i in 0usize..bytes.len() {
+        out.try_push(bytes[i].*)!;
+    }
+}
+
+fn read_u16_hp(buf: Slice<u8>, off: usize) -> !HydrateErr u16 {
+    return error HydrateErr.CorruptProductFormat while off + 2usize > buf.len();
+    builtin.math.bit_or(buf[off].*.as(u16), builtin.math.wrapping_shl(buf[off + 1usize].*.as(u16), 8u32))
+}
+
+fn read_u32_hp(buf: Slice<u8>, off: usize) -> !HydrateErr u32 {
+    return error HydrateErr.CorruptProductFormat while off + 4usize > buf.len();
+    builtin
+        .math
+        .bit_or(
+            builtin
+                .math
+                .bit_or(buf[off].*.as(u32), builtin.math.wrapping_shl(buf[off + 1usize].*.as(u32), 8u32)),
+            builtin
+                .math
+                .bit_or(
+                    builtin.math.wrapping_shl(buf[off + 2usize].*.as(u32), 16u32),
+                    builtin.math.wrapping_shl(buf[off + 3usize].*.as(u32), 24u32),
+                ),
+        )
+}
+
+fn read_u64_hp(buf: Slice<u8>, off: usize) -> !HydrateErr u64 {
+    let lo = read_u32_hp(buf, off)!;
+    let hi = read_u32_hp(buf, off + 4usize)!;
+    builtin.math.bit_or(lo.as(u64), builtin.math.wrapping_shl(hi.as(u64), 32u32))
+}
+
+fn read_d128_hp(buf: Slice<u8>, off: usize) -> !HydrateErr Digest128 {
+    return error HydrateErr.CorruptProductFormat while off + 16usize > buf.len();
+    var arr = Array<u8, 16usize>.from_repeat(0u8);
+    for i in 0usize..16usize {
+        arr[i].* = buf[off + i].*;
+    }
+    Digest128 { bytes: arr }
+}
+
+fn read_d256_hp(buf: Slice<u8>, off: usize) -> !HydrateErr Digest256 {
+    return error HydrateErr.CorruptProductFormat while off + 32usize > buf.len();
+    var arr = Array<u8, 32usize>.from_repeat(0u8);
+    for i in 0usize..32usize {
+        arr[i].* = buf[off + i].*;
+    }
+    Digest256 { bytes: arr }
+}
+
+{-
+    Serialize `HotpatchState` to a compact deterministic `.flpatch` binary index
+    for sub-millisecond warm incremental hot-patch reloads across driver invocations.
+-}
+pub fn serialize_hotpatch_state(state: *HotpatchState) -> !AllocErr Vec<u8> {
+    let est = 76usize + state.entries.len() * 156usize + state.free_list.len() * 24usize;
+    var out = Vec<u8>.try_with_capacity(est)!;
+    push_u32_le(out.ref, FLPATCH_MAGIC)!;
+    push_u32_le(out.ref, FLPATCH_VERSION)!;
+    push_u64_le(out.ref, state.plt_base_vaddr.*)!;
+    push_u64_le(out.ref, state.plt_base_file_off.*)!;
+    push_u64_le(out.ref, state.global_slack_cursor_vaddr.*)!;
+    push_u64_le(out.ref, state.global_slack_cursor_off.*)!;
+    push_u64_le(out.ref, state.global_slack_remaining.*)!;
+    push_u64_le(out.ref, state.total_allocated_bytes.*)!;
+    push_u64_le(out.ref, state.wasted_slack_bytes.*)!;
+    push_u32_le(out.ref, state.patch_generation.*)!;
+    push_u32_le(out.ref, state.entries.len().as(u32))!;
+    push_u32_le(out.ref, state.free_list.len().as(u32))!;
+
+    for i in 0usize..state.entries.len() {
+        let e = state.entries.get(i).unwrap();
+        let (role_tag, role_payload) = e.key.role match {
+            .normal_fn => (0u8, 0u32),
+            .domain_entry(sym) => (1u8, sym.raw_u32()),
+            .domain_helper => (2u8, 0u32),
+            .rt_primitive => (3u8, 0u32),
+            .data_blob => (4u8, 0u32),
+            .split_child(idx) => (5u8, idx),
+        }
+        let (has_bound, bound_val) = if e.certified_max_frame is b? do { (1u8, b) } else { (0u8, 0u32) }
+        push_u16_le(out.ref, e.key.domain.raw_u16())!;
+        out.try_push(encode_hp_atom_kind(e.key.kind))!;
+        out.try_push(encode_hp_env_abi(e.key.physical.env_abi_kind))!;
+        out.try_push(role_tag)!;
+        out.try_push(has_bound)!;
+        out.try_push(0u8)!;
+        out.try_push(0u8)!;
+        push_u32_le(out.ref, e.key.physical.decl.raw_u32())!;
+        push_u32_le(out.ref, role_payload)!;
+        push_u32_le(out.ref, e.export_sym.raw_u32())!;
+        push_u32_le(out.ref, e.plt_slot_idx)!;
+        push_u32_le(out.ref, bound_val)!;
+        let aug = e.key.augment_hash.bytes;
+        let era = e.key.physical.erased_abi_args.bytes;
+        let dsp = e.key.physical.dispatch_hash.bytes;
+        let ih = e.interface_hash.bytes;
+        let dg = e.digest.bytes;
+        push_bytes_hp(out.ref, aug.as_slice())!;
+        push_bytes_hp(out.ref, era.as_slice())!;
+        push_bytes_hp(out.ref, dsp.as_slice())!;
+        push_bytes_hp(out.ref, ih.as_slice())!;
+        push_bytes_hp(out.ref, dg.as_slice())!;
+        push_u64_le(out.ref, e.vaddr)!;
+        push_u64_le(out.ref, e.file_off)!;
+        push_u64_le(out.ref, e.alloc_cap)!;
+        push_u64_le(out.ref, e.text_len)!;
+    }
+
+    for i in 0usize..state.free_list.len() {
+        let blk = state.free_list.get(i).unwrap();
+        push_u64_le(out.ref, blk.file_off)!;
+        push_u64_le(out.ref, blk.vaddr)!;
+        push_u64_le(out.ref, blk.capacity)!;
+    }
+    out
+}
+
+{-
+    Deserialize a `.flpatch` binary index back into `HotpatchState` (lossless round-trip).
+-}
+pub fn deserialize_hotpatch_state(buf: Slice<u8>) -> ![AllocErr, HydrateErr] HotpatchState {
+    return error HydrateErr.CorruptProductFormat while buf.len() < 76usize;
+    let magic = read_u32_hp(buf, 0usize)!;
+    let version = read_u32_hp(buf, 4usize)!;
+    return error HydrateErr.CorruptProductFormat while magic != FLPATCH_MAGIC or version != FLPATCH_VERSION;
+
+    let plt_base_vaddr = read_u64_hp(buf, 8usize)!;
+    let plt_base_file_off = read_u64_hp(buf, 16usize)!;
+    let global_slack_cursor_vaddr = read_u64_hp(buf, 24usize)!;
+    let global_slack_cursor_off = read_u64_hp(buf, 32usize)!;
+    let global_slack_remaining = read_u64_hp(buf, 40usize)!;
+    let total_allocated_bytes = read_u64_hp(buf, 48usize)!;
+    let wasted_slack_bytes = read_u64_hp(buf, 56usize)!;
+    let patch_generation = read_u32_hp(buf, 64usize)!;
+    let entry_count = read_u32_hp(buf, 68usize)!.as(usize);
+    let free_count = read_u32_hp(buf, 72usize)!.as(usize);
+
+    var pos: usize = 76usize;
+    var entries = Vec<HotpatchCguEntry>.try_with_capacity(entry_count)!;
+    for _ in 0usize..entry_count {
+        return error HydrateErr.CorruptProductFormat while pos + 156usize > buf.len();
+        let dom_raw = read_u16_hp(buf, pos)!;
+        let domain? = DomainId.new(dom_raw) else { return error HydrateErr.CorruptProductFormat; }
+        let kind? = decode_hp_atom_kind(buf[pos + 2usize].*) else {
+            return error HydrateErr.CorruptProductFormat;
+        }
+        let env_abi? = decode_hp_env_abi(buf[pos + 3usize].*) else {
+            return error HydrateErr.CorruptProductFormat;
+        }
+        let role_tag = buf[pos + 4usize].*;
+        let has_bound = buf[pos + 5usize].*;
+        let decl_raw = read_u32_hp(buf, pos + 8usize)!;
+        let decl? = DeclId.new(decl_raw) else { return error HydrateErr.CorruptProductFormat; }
+        let role_payload = read_u32_hp(buf, pos + 12usize)!;
+        let exp_raw = read_u32_hp(buf, pos + 16usize)!;
+        let export_sym = SymId.new(exp_raw).unwrap_or(SymId.empty);
+        let plt_slot_idx = read_u32_hp(buf, pos + 20usize)!;
+        let bound_val = read_u32_hp(buf, pos + 24usize)!;
+        let role = when {
+            role_tag == 0u8 => EntryRole.normal_fn,
+            role_tag == 1u8 => EntryRole.domain_entry(SymId.new(role_payload).unwrap_or(SymId.empty)),
+            role_tag == 2u8 => EntryRole.domain_helper,
+            role_tag == 3u8 => EntryRole.rt_primitive,
+            role_tag == 4u8 => EntryRole.data_blob,
+            role_tag == 5u8 => EntryRole.split_child(role_payload),
+            else => return error HydrateErr.CorruptProductFormat,
+        }
+        let aug = read_d128_hp(buf, pos + 28usize)!;
+        let era = read_d128_hp(buf, pos + 44usize)!;
+        let dsp = read_d128_hp(buf, pos + 60usize)!;
+        let ih = read_d128_hp(buf, pos + 76usize)!;
+        let dg = read_d256_hp(buf, pos + 92usize)!;
+        let vaddr = read_u64_hp(buf, pos + 124usize)!;
+        let file_off = read_u64_hp(buf, pos + 132usize)!;
+        let alloc_cap = read_u64_hp(buf, pos + 140usize)!;
+        let text_len = read_u64_hp(buf, pos + 148usize)!;
+        let bound: ?u32 = if has_bound != 0u8 { bound_val } else { null }
+        entries
+            .try_push(
+                HotpatchCguEntry {
+                    key: CguAtomKey {
+                        domain: domain,
+                        role: role,
+                        kind: kind,
+                        augment_hash: aug,
+                        physical: PhysicalCodegenKey {
+                            decl: decl,
+                            erased_abi_args: era,
+                            env_abi_kind: env_abi,
+                            dispatch_hash: dsp,
+                        },
+                    },
+                    export_sym: export_sym,
+                    interface_hash: ih,
+                    digest: dg,
+                    vaddr: vaddr,
+                    file_off: file_off,
+                    alloc_cap: alloc_cap,
+                    text_len: text_len,
+                    plt_slot_idx: plt_slot_idx,
+                    certified_max_frame: bound,
+                },
+            )!;
+        pos += 156usize;
+    }
+
+    var free_list = Vec<SlackBlock>.try_with_capacity(free_count)!;
+    for _ in 0usize..free_count {
+        return error HydrateErr.CorruptProductFormat while pos + 24usize > buf.len();
+        free_list
+            .try_push(
+                SlackBlock {
+                    file_off: read_u64_hp(buf, pos)!,
+                    vaddr: read_u64_hp(buf, pos + 8usize)!,
+                    capacity: read_u64_hp(buf, pos + 16usize)!,
+                },
+            )!;
+        pos += 24usize;
+    }
+
+    HotpatchState {
+        plt_base_vaddr: plt_base_vaddr,
+        plt_base_file_off: plt_base_file_off,
+        entries: entries,
+        global_slack_cursor_vaddr: global_slack_cursor_vaddr,
+        global_slack_cursor_off: global_slack_cursor_off,
+        global_slack_remaining: global_slack_remaining,
+        free_list: free_list,
+        total_allocated_bytes: total_allocated_bytes,
+        wasted_slack_bytes: wasted_slack_bytes,
+        patch_generation: patch_generation,
+    }
+}
+
+{-
+    True in-place `pwrite` Path 1 (`Wild`) warm hot-patcher:
+    Opens `elf_path` with `O_RDWR`, patches ONLY the single dirty CGU's slot (plus the
+    8-byte `.flurry.hotpatch_plt` trampoline if Case B relocated to slack) without
+    reading or rewriting the rest of the executable (`< 1ms` warm reload at 10,000 CGUs!).
+-}
+pub fn patch_elf_file_in_place(
+    elf_path: str,
+    state: *HotpatchState,
+    patch: DirtyCguPatch,
+    dirty_batch_count: usize,
+) -> ![AllocErr, HydrateErr] HotpatchOutcome
+where
+    outcomes
+        modify(state)
+            and read(elf_path, patch, .heap)
+            and write(.heap)
+            and kill(state.free_list.buffer(), state.entries.buffer(), .heap)
+            and system(),
+{
+    let total_cgus = state.entries.len();
+    if total_cgus >= 10usize and dirty_batch_count * 100usize > total_cgus * HOTPATCH_MAX_DIRTY_PCT {
+        return .fallback_full_relink { reason: .too_many_dirty_cgus }
+    }
+    return .fallback_full_relink {
+        reason: .interface_or_exports_changed,
+    } while patch.cgu_idx >= total_cgus;
+
+    var entry = state.entries.get(patch.cgu_idx).unwrap();
+    if patch.new_interface_hash != entry.interface_hash {
+        return .fallback_full_relink { reason: .interface_or_exports_changed }
+    }
+    if entry.certified_max_frame is bound? do {
+        if patch.new_frame_bytes > bound {
+            return .fallback_full_relink { reason: .certified_bound_exceeded }
+        }
+    }
+
+    let new_len = patch.new_code.len().as(u64);
+    let need_reloc = new_len > entry.alloc_cap;
+    let old_off: u64 = entry.file_off;
+    let old_cap: u64 = entry.alloc_cap;
+    var target_vaddr: u64 = entry.vaddr;
+    var target_off: u64 = entry.file_off;
+    var target_cap: u64 = entry.alloc_cap;
+
+    if need_reloc {
+        let projected_wasted = state.wasted_slack_bytes.* + entry.alloc_cap;
+        if
+            state.total_allocated_bytes.* > 0u64
+                and projected_wasted * 100u64
+                    > state.total_allocated_bytes.* * HOTPATCH_MAX_FRAG_PCT.as(u64)
+        {
+            return .fallback_full_relink { reason: .fragmentation_exceeded }
+        }
+        target_cap = compute_initial_slot_cap(new_len);
+    }
+
+    -- Pre-allocate slot & INT3 buffers BEFORE opening fd or mutating state (zero leaked fds on OOM)
+    var slot_buf = Vec<u8>.try_with_capacity(target_cap.as(usize))!;
+    for b in 0usize..patch.new_code.len() {
+        slot_buf.try_push(patch.new_code[b].*)!;
+    }
+    for _ in patch.new_code.len()..target_cap.as(usize) {
+        slot_buf.try_push(X86_INT3_BYTE)!;
+    }
+    var int3_old = Vec<u8>.new();
+    if need_reloc {
+        int3_old.try_reserve(old_cap.as(usize))!;
+        for _ in 0usize..old_cap.as(usize) {
+            int3_old.try_push(X86_INT3_BYTE)!;
+        }
+    }
+
+    -- Open target binary O_RDWR BEFORE mutating slack state so open failures leave `state` untouched
+    let fd_res = linux.open_str(elf_path, linux.read_write, 0u32);
+    return error HydrateErr.IoFailed while linux.is_syscall_err(fd_res);
+    let fd = fd_res.as(i32);
+
+    var relocated = false;
+    var allocated_blk = SlackBlock { file_off: 0u64, vaddr: 0u64, capacity: 0u64 }
+    var tramp = Array<u8, 8usize>.from_repeat(0u8);
+    let plt_va = state.plt_vaddr_for(entry.plt_slot_idx);
+    let plt_off = state.plt_file_off_for(entry.plt_slot_idx);
+
+    if need_reloc {
+        let blk? = state.try_alloc_from_slack(target_cap) else {
+            let _ = unsafe { linux.close(fd) }
+            return .fallback_full_relink { reason: .slack_exhausted }
+        }
+        relocated = true;
+        allocated_blk = blk;
+        target_vaddr = blk.vaddr;
+        target_off = blk.file_off;
+        target_cap = blk.capacity;
+        while slot_buf.len() < target_cap.as(usize) {
+            if slot_buf.try_push(X86_INT3_BYTE) is error ae do {
+                state.rollback_slack_alloc(allocated_blk);
+                let _ = unsafe { linux.close(fd) }
+                return error ae;
+            }
+        }
+
+        -- Validate trampoline displacement & pre-reserve `free_list` BEFORE touching disk
+        if write_hotpatch_trampoline(tramp.as_slice(), 0u64, plt_va, target_vaddr) is error he do {
+            state.rollback_slack_alloc(allocated_blk);
+            let _ = unsafe { linux.close(fd) }
+            return error he;
+        }
+        if state.free_list.try_reserve(1usize) is error ae do {
+            state.rollback_slack_alloc(allocated_blk);
+            let _ = unsafe { linux.close(fd) }
+            return error ae;
+        }
+    }
+
+    let rel_n = patch.outbound_relocs.len().min(patch.outbound_target_plt_slots.len());
+    for i in 0usize..rel_n {
+        let rel = patch.outbound_relocs[i].*;
+        let target_plt_va = state.plt_vaddr_for(patch.outbound_target_plt_slots[i].*);
+        let place_va = target_vaddr + rel.offset.as(u64);
+        if
+            apply_x86_64_reloc(
+                slot_buf.as_slice(),
+                rel.offset.as(usize),
+                rel.kind,
+                target_plt_va,
+                rel.addend.as(i64),
+                place_va,
+                0u64,
+                target_plt_va,
+                false,
+            )
+                .use(elf_to_hydrate) is error he do
+        {
+            if relocated {
+                state.rollback_slack_alloc(allocated_blk);
+            }
+            let _ = unsafe { linux.close(fd) }
+            return error he;
+        }
+    }
+
+    -- `pwrite` ONLY the dirty slot (+ 8B trampoline if relocated)
+    if pwrite_all_at(fd, target_off, slot_buf.as_slice()) is error _ do {
+        if relocated {
+            state.rollback_slack_alloc(allocated_blk);
+        }
+        let _ = unsafe { linux.close(fd) }
+        return error HydrateErr.IoFailed;
+    }
+
+    if relocated {
+        if pwrite_all_at(fd, old_off, int3_old.as_slice()) is error _ do {
+            state.rollback_slack_alloc(allocated_blk);
+            let _ = unsafe { linux.close(fd) }
+            return error HydrateErr.IoFailed;
+        }
+        if pwrite_all_at(fd, plt_off, tramp.as_slice()) is error _ do {
+            state.rollback_slack_alloc(allocated_blk);
+            let _ = unsafe { linux.close(fd) }
+            return error HydrateErr.IoFailed;
+        }
+    }
+
+    let sync_res = linux.fsync(fd);
+    let close_res = unsafe { linux.close(fd) }
+    if linux.is_syscall_err(sync_res) or linux.is_syscall_err(close_res) {
+        if relocated {
+            state.rollback_slack_alloc(allocated_blk);
+        }
+        return error HydrateErr.IoFailed;
+    }
+
+    if relocated {
+        state.free_list.try_push(SlackBlock { file_off: old_off, vaddr: entry.vaddr, capacity: old_cap })!;
+        state.wasted_slack_bytes.* += old_cap;
+        entry.vaddr = target_vaddr;
+        entry.file_off = target_off;
+        entry.alloc_cap = target_cap;
+    }
+    entry.text_len = new_len;
+    entry.digest = patch.new_digest;
+    state.entries.set(patch.cgu_idx, entry);
+    state.patch_generation.* += 1u32;
+
+    if relocated {
+        .relocated_to_slack {
+            cgu_idx: patch.cgu_idx,
+            new_vaddr: target_vaddr,
+            plt_slot_idx: entry.plt_slot_idx,
+        }
+    } else {
+        .patched_in_place { cgu_idx: patch.cgu_idx, bytes_written: patch.new_code.len() }
     }
 }

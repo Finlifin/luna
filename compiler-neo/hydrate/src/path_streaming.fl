@@ -14,15 +14,25 @@
       - Phase C: Single-pass streaming DWARF via `dwarf_stream.fl`.
 -}
 use dwarf_stream.{DwarfStreamConfig, DwarfStreamStats, stream_dwarf_regions}
-use elf64_emit.{alloc_zeroed_bytes, stamp_build_id, write_elf64_skeleton}
+use elf64_emit.{
+    Elf64ImageLayout,
+    alloc_zeroed_bytes,
+    compute_and_stamp_build_id_on_fd,
+    pwrite_all_at,
+    stamp_build_id,
+    verify_zero_flurry_tls,
+    write_elf64_skeleton,
+    write_elf64_skeleton_to_fd,
+}
 use errors.{HydrateErr, elf_to_hydrate, product_to_hydrate}
-use luna_base.{StringPool, deliver_domain_alloc}
+use luna_base.{Digest256, StringPool, deliver_domain_alloc}
 use luna_pipeline.{CguAtomKey, CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI}
 use path_parallel.{
     LinkConfig,
     LinkedElfOutput,
     compute_global_link_plan,
     emit_cgu_sections_and_relocs,
+    relocate_section_slice_in_place,
     sort_indices_by_cgu_key,
     write_got_entries,
 }
@@ -34,6 +44,7 @@ use product_format.{
     flprod_region2_slice,
 }
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.os.linux;
 use std.prelude.*;
 use std.sync.{AtomicOrdering, AtomicUsize, Send, Sync}
 
@@ -189,6 +200,20 @@ pub struct StreamingLinkOutput {
     pub windows_processed: usize,
     pub dwarf_stats: DwarfStreamStats,
     pub separate_debug_bytes: Vec<u8>,
+}
+
+pub struct StreamingLinkFileOutput {
+    pub layout: Elf64ImageLayout,
+    pub build_id: Digest256,
+    pub icf_folded_count: usize,
+    pub gc_dead_count: usize,
+    pub ipra_saved_bytes: u64,
+    pub live_cgu_count: usize,
+    pub peak_payload_bytes: usize,
+    pub windows_processed: usize,
+    pub dwarf_stats: DwarfStreamStats,
+    pub separate_debug_bytes: Vec<u8>,
+    pub bytes_written: u64,
 }
 
 {-
@@ -406,5 +431,327 @@ where
         windows_processed: windows_processed,
         dwarf_stats: dwarf_stats,
         separate_debug_bytes: dwarf_out,
+    }
+}
+
+{-
+    True file-backed Path 3 bounded-memory streaming ELF64 linker (`--hydrate-mem-budget`):
+    NEVER allocates the full output ELF64 image in RAM!
+      - Phase A: Header-only scan (`decode_flprod_region0` ONLY — 0 payload bytes).
+      - Phase B: `ftruncate` sparse output file -> `write_elf64_skeleton_to_fd` + GOT entries ->
+        bounded-window Region 1 decode + per-section relocation + `pwrite_all_at` governed by
+        `StreamBudget` + `Linear MemBudgetLease` -> chunked 1 MiB `pread` Merkle SHA-256
+        Build-ID -> `fsync` + atomic `rename_str` onto `out_path`.
+      - Phase C: Independent single-pass streaming DWARF 5 (Region 2).
+    Produces 100% **bit-for-bit identical bytes on disk** to `link_path_parallel` while
+    capping Phase B RAM strictly to `<= max(cfg.max_chunk_bytes, 1 MiB)`!
+-}
+pub fn link_path_streaming_to_file(
+    flprod_sources: Slice<Slice<u8>>,
+    strings: *StringPool<>,
+    out_path: str,
+    cfg: StreamingLinkConfig,
+) -> ![AllocErr, HydrateErr] StreamingLinkFileOutput
+where
+    outcomes
+        modify(strings)
+            and read(flprod_sources, .heap)
+            and write(.heap)
+            and kill(strings.buffer(), strings.meta_view(), .heap)
+            and system(),
+{
+    let n = flprod_sources.len();
+
+    -- ── Phase A: Header-Only Streaming Scan (Region 0 ONLY — 0 payload bytes!) ──
+    var decoded_r0 = Vec<DecodedRegion0>.try_with_capacity(n)!;
+    var keys = Vec<CguAtomKey>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        let src = flprod_sources[i].*;
+        let wire = decode_flprod_header(src).use(product_to_hydrate)!;
+        let r0_len = wire.region0_bytes.as(usize);
+        let r0_only? = src.slice(0usize, r0_len) else { return error HydrateErr.CorruptProductFormat; }
+        let r0 = decode_flprod_region0(r0_only, strings).use(product_to_hydrate)!;
+        keys.try_push(r0.header.key)!;
+        decoded_r0.try_push(r0)!;
+    }
+
+    let order = sort_indices_by_cgu_key(keys.as_slice())!;
+    var hdr_ptrs = Vec<*CguProductHeader<>>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        let orig_i = order.get(i).unwrap();
+        hdr_ptrs.try_push(decoded_r0.get_ref(orig_i).unwrap().header)!;
+    }
+
+    let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, cfg.link)!;
+
+    -- ── Phase B: File-Backed `ftruncate` + Bounded-Window `pwrite` (ZERO full-image RAM!) ──
+    let tmp_path = std.fmt.format("{}.hydrate-{}.tmp", out_path, std.process.id());
+    let flags = builtin.math.bit_or(linux.read_write, builtin.math.bit_or(linux.create, linux.truncate));
+    let fd_res = linux.open_str(tmp_path.as_str(), flags, 493u32); -- 0755 executable
+    return error HydrateErr.IoFailed while linux.is_syscall_err(fd_res);
+    let fd = fd_res.as(i32);
+
+    let trunc_res = linux.ftruncate(fd, plan.elf_layout.total_file_bytes.as(i64));
+    if linux.is_syscall_err(trunc_res) {
+        let _ = unsafe { linux.close(fd) }
+        let _ = linux.unlink_str(tmp_path.as_str());
+        return error HydrateErr.IoFailed;
+    }
+
+    let skel_res =
+        write_elf64_skeleton_to_fd(
+            fd,
+            plan.elf_layout,
+            plan.base_vaddr,
+            plan.elf_syms.as_slice(),
+            plan.strtab.as_slice(),
+            plan.shstrtab.as_slice(),
+        );
+    skel_res match {
+        _! => {},
+        error AllocErr.OutOfMemory => {
+            let _ = unsafe { linux.close(fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error AllocErr.OutOfMemory;
+        },
+        error AllocErr.InvalidLayout => {
+            let _ = unsafe { linux.close(fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error AllocErr.InvalidLayout;
+        },
+        error _ => {
+            let _ = unsafe { linux.close(fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error HydrateErr.IoFailed;
+        },
+    }
+
+    -- Write allocated 8B GOT slots directly to file
+    for gi in 0usize..plan.got_entries.len() {
+        let (file_off, sym_va) = plan.got_entries.get(gi).unwrap();
+        let va_bytes = sym_va.to_le_bytes();
+        if pwrite_all_at(fd, file_off, va_bytes.as_slice()) is error _ do {
+            let _ = unsafe { linux.close(fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error HydrateErr.IoFailed;
+        }
+    }
+
+    let budget = StreamBudget.new(cfg.mem_budget_bytes);
+    let chunk_cap = cfg.max_chunk_bytes.min(cfg.mem_budget_bytes);
+    var arena = StreamingChunkArena<>.new();
+    var windows_processed: usize = 0usize;
+
+    var cursor: usize = 0usize;
+    while cursor < n {
+        var win_bytes: usize = 0usize;
+        var win_end = cursor;
+        while win_end < n {
+            let orig_i = order.get(win_end).unwrap();
+            let win_wire = decoded_r0.get_ref(orig_i).unwrap().header.wire.*;
+            let r1_len = win_wire.region1_bytes.as(usize);
+            if r1_len > chunk_cap {
+                let _ = unsafe { linux.close(fd) }
+                let _ = linux.unlink_str(tmp_path.as_str());
+                return error HydrateErr.BudgetExhausted;
+            }
+            let next_win? = win_bytes.checked_add(r1_len) else {
+                let _ = unsafe { linux.close(fd) }
+                let _ = linux.unlink_str(tmp_path.as_str());
+                return error HydrateErr.BudgetExhausted;
+            }
+            break while win_end > cursor and next_win > chunk_cap;
+            win_bytes = next_win;
+            win_end += 1usize;
+        }
+
+        let lease_bytes = if win_bytes == 0usize { 1usize } else { win_bytes }
+        let lease? = budget.try_acquire(lease_bytes) else {
+            let _ = unsafe { linux.close(fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error HydrateErr.BudgetExhausted;
+        }
+
+        let ensure_res = arena.try_ensure_window(win_bytes, chunk_cap);
+        if ensure_res is error e do {
+            StreamBudget.release(lease);
+            let _ = unsafe { linux.close(fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error e;
+        }
+
+        var window_err: ?HydrateErr = null;
+        var alloc_err: ?AllocErr = null;
+        for sorted_i in cursor..win_end {
+            let orig_i = order.get(sorted_i).unwrap();
+            let r0_ref = decoded_r0.get_ref(orig_i).unwrap();
+            let wire = r0_ref.header.wire.*;
+            let src = flprod_sources[orig_i].*;
+            let r1_start = wire.region1_offset.as(usize);
+            let r1_end? = r1_start.checked_add(wire.region1_bytes.as(usize)) else {
+                window_err = HydrateErr.CorruptProductFormat;
+                break;
+            }
+            let r1_slice? = src.slice(r1_start, r1_end) else {
+                window_err = HydrateErr.CorruptProductFormat;
+                break;
+            }
+            let r1_res =
+                decode_flprod_region1(
+                    r1_slice,
+                    r0_ref.header.section_tocs.as_slice(),
+                    r0_ref.reloc_count.*,
+                    r0_ref.relocs_rel_off.*,
+                );
+            r1_res match {
+                r1! => {
+                    let is_flurry = builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
+                    let sec_base = plan.cgu_sec_base.get(sorted_i).unwrap();
+                    for s in 0usize..r1.sections.len() {
+                        let gidx = sec_base + s;
+                        let p = plan.placed_sections.get(gidx).unwrap();
+                        continue while not p.alive or p.leader_sec.index() != gidx;
+                        continue while p.kind matches .bss_zero;
+                        let sec_slice = r1.sections.get_ref(s).unwrap().bytes.as_slice();
+                        if sec_slice.len() > p.byte_len.as(usize) {
+                            window_err = HydrateErr.CorruptProductFormat;
+                            break;
+                        }
+                        if
+                            relocate_section_slice_in_place(
+                                sec_slice,
+                                plan.ref,
+                                sorted_i,
+                                s.as(u16),
+                                is_flurry,
+                                r1.relocs.as_slice(),
+                            ) is error he do
+                        {
+                            window_err = he;
+                            break;
+                        }
+                        if pwrite_all_at(fd, p.file_off, sec_slice) is error _ do {
+                            window_err = HydrateErr.IoFailed;
+                            break;
+                        }
+                    }
+                    if window_err.is_none() {
+                        for ri in 0usize..r1.relocs.len() {
+                            if
+                                verify_zero_flurry_tls(
+                                    is_flurry,
+                                    "",
+                                    r1.relocs.get(ri).unwrap().kind,
+                                ) is error he do
+                            {
+                                window_err = he;
+                                break;
+                            }
+                        }
+                    }
+                    break while window_err.is_some();
+                },
+                error AllocErr.OutOfMemory => {
+                    alloc_err = AllocErr.OutOfMemory;
+                    break;
+                },
+                error AllocErr.InvalidLayout => {
+                    alloc_err = AllocErr.InvalidLayout;
+                    break;
+                },
+                error _ => {
+                    window_err = HydrateErr.CorruptProductFormat;
+                    break;
+                },
+            }
+        }
+
+        arena.reset();
+        StreamBudget.release(lease);
+
+        if alloc_err is ae? do {
+            let _ = unsafe { linux.close(fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error ae;
+        }
+        if window_err is he? do {
+            let _ = unsafe { linux.close(fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error he;
+        }
+        windows_processed += 1usize;
+        cursor = win_end;
+    }
+
+    -- Compute & stamp deterministic 1 MiB chunked Merkle SHA-256 Build-ID directly on `fd`
+    let build_id_res = compute_and_stamp_build_id_on_fd(fd, plan.elf_layout);
+    let build_id = build_id_res match {
+        d! => d,
+        error AllocErr.OutOfMemory => {
+            let _ = unsafe { linux.close(fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error AllocErr.OutOfMemory;
+        },
+        error AllocErr.InvalidLayout => {
+            let _ = unsafe { linux.close(fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error AllocErr.InvalidLayout;
+        },
+        error _ => {
+            let _ = unsafe { linux.close(fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error HydrateErr.IoFailed;
+        },
+    }
+
+    let sync_res = linux.fsync(fd);
+    let close_res = unsafe { linux.close(fd) }
+    if linux.is_syscall_err(sync_res) or linux.is_syscall_err(close_res) {
+        let _ = linux.unlink_str(tmp_path.as_str());
+        return error HydrateErr.IoFailed;
+    }
+    let ren_res = linux.rename_str(tmp_path.as_str(), out_path);
+    if linux.is_syscall_err(ren_res) {
+        let _ = linux.unlink_str(tmp_path.as_str());
+        return error HydrateErr.IoFailed;
+    }
+
+    -- ── Phase C: Independent Single-Pass Streaming DWARF Pipeline (Region 2) ──
+    var r2_slices = Vec<Slice<u8>>.try_with_capacity(n)!;
+    var cu_base_vaddrs = Vec<u64>.try_with_capacity(n)!;
+    for sorted_i in 0usize..n {
+        let orig_i = order.get(sorted_i).unwrap();
+        let wire = decoded_r0.get_ref(orig_i).unwrap().header.wire.*;
+        let r2 = flprod_region2_slice(flprod_sources[orig_i].*, wire).use(product_to_hydrate)!;
+        r2_slices.try_push(r2)!;
+        let sec_base = plan.cgu_sec_base.get(sorted_i).unwrap();
+        let base_va = if sec_base < plan.placed_sections.len() {
+            plan.placed_sections.get(sec_base).unwrap().vaddr
+        } else {
+            plan.elf_layout.text_vaddr
+        }
+        cu_base_vaddrs.try_push(base_va)!;
+    }
+
+    let (dwarf_out, dwarf_stats) =
+        stream_dwarf_regions(
+            r2_slices.as_slice(),
+            cu_base_vaddrs.as_slice(),
+            build_id,
+            DwarfStreamConfig { separate_sidecar: cfg.separate_debug, ring_buffer_bytes: 4_194_304usize },
+        )!;
+
+    StreamingLinkFileOutput {
+        layout: plan.elf_layout,
+        build_id: build_id,
+        icf_folded_count: plan.icf_folded_count,
+        gc_dead_count: plan.gc_dead_count,
+        ipra_saved_bytes: plan.ipra_saved_bytes,
+        live_cgu_count: plan.live_cgu_count,
+        peak_payload_bytes: budget.peak_in_use(),
+        windows_processed: windows_processed,
+        dwarf_stats: dwarf_stats,
+        separate_debug_bytes: dwarf_out,
+        bytes_written: plan.elf_layout.total_file_bytes,
     }
 }

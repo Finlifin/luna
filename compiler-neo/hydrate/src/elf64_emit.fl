@@ -944,3 +944,334 @@ pub fn atomic_publish_file(
         return error ElfErr.IoFailed;
     }
 }
+
+{-
+    Positioned EINTR-safe full write at `file_off` on an open Linux file descriptor.
+-}
+pub fn pwrite_all_at(fd: i32, file_off: u64, data: Slice<u8>) -> !ElfErr void {
+    return while data.is_empty();
+    let sk = linux.lseek(fd, file_off.as(i64), linux.SEEK_SET);
+    return error ElfErr.IoFailed while linux.is_syscall_err(sk);
+    var written: usize = 0usize;
+    let base_addr = unsafe { data.ptr().addr() }
+    while written < data.len() {
+        let rem = (data.len() - written).as(u64);
+        let n = unsafe { linux.write_raw(fd, builtin.math.wrapping_add(base_addr, written), rem) }
+        continue while n == -4i64; -- EINTR
+        return error ElfErr.IoFailed while n <= 0i64;
+        written += n.as(usize);
+    }
+}
+
+{-
+    Positioned EINTR-safe exact read at `file_off` into `buf` on an open Linux file descriptor.
+-}
+pub fn pread_exact_at(fd: i32, file_off: u64, buf: Slice<u8>) -> !ElfErr void {
+    return while buf.is_empty();
+    let sk = linux.lseek(fd, file_off.as(i64), linux.SEEK_SET);
+    return error ElfErr.IoFailed while linux.is_syscall_err(sk);
+    var got: usize = 0usize;
+    let base_addr = unsafe { buf.ptr().addr() }
+    while got < buf.len() {
+        let rem = (buf.len() - got).as(u64);
+        let n = unsafe { linux.read_raw(fd, builtin.math.wrapping_add(base_addr, got), rem) }
+        continue while n == -4i64; -- EINTR
+        return error ElfErr.IoFailed while n <= 0i64;
+        got += n.as(usize);
+    }
+}
+
+{-
+    Stream ONLY the ELF64 header, PHDRs, Build-ID note header, `.symtab`, `.strtab`,
+    `.shstrtab`, and `Shdr[]` directly to `fd` at their exact offsets — NEVER allocating
+    the full output ELF image in RAM! Produces 100% bit-for-bit identical bytes to
+    `write_elf64_skeleton`.
+-}
+pub fn write_elf64_skeleton_to_fd(
+    fd: i32,
+    layout: Elf64ImageLayout,
+    base_vaddr: u64,
+    syms: Slice<Elf64SymEntry>,
+    strtab: Slice<u8>,
+    shstrtab: Slice<u8>,
+) -> ![AllocErr, ElfErr] void {
+    let note_off = layout.build_id_file_off - 16u64;
+    let hdr_bytes_len = (note_off + 48u64).as(usize);
+    var hdr_buf = alloc_zeroed_bytes(hdr_bytes_len)!;
+    let hdr = hdr_buf.as_slice();
+
+    -- 1. ELF64 Header (64B)
+    hdr[0usize].* = 0x7Fu8;
+    hdr[1usize].* = 0x45u8;
+    hdr[2usize].* = 0x4Cu8;
+    hdr[3usize].* = 0x46u8;
+    hdr[4usize].* = ELF_CLASS_64;
+    hdr[5usize].* = ELF_DATA_2LSB;
+    hdr[6usize].* = EV_CURRENT;
+    hdr[7usize].* = 0u8;
+    write_u16_le_at(hdr, 16usize, if layout.is_pie { ET_DYN } else { ET_EXEC })!;
+    write_u16_le_at(hdr, 18usize, EM_X86_64)!;
+    write_u32_le_at(hdr, 20usize, 1u32)!;
+    write_u64_le_at(hdr, 24usize, layout.entry_vaddr)!;
+    write_u64_le_at(hdr, 32usize, EHDR_SIZE.as(u64))!;
+    write_u64_le_at(hdr, 40usize, layout.shdr_file_off)!;
+    write_u32_le_at(hdr, 48usize, 0u32)!;
+    write_u16_le_at(hdr, 52usize, EHDR_SIZE)!;
+    write_u16_le_at(hdr, 54usize, PHDR_SIZE)!;
+    write_u16_le_at(hdr, 56usize, layout.phdr_count)!;
+    write_u16_le_at(hdr, 58usize, SHDR_SIZE)!;
+    write_u16_le_at(hdr, 60usize, layout.shdr_count)!;
+    write_u16_le_at(hdr, 62usize, layout.shstrndx)!;
+
+    -- 2. Program Headers (5 entries @ offset 64)
+    let ro_filesz = layout.rodata_file_off + layout.rodata_size;
+    let rx_filesz = if layout.text_size == 0u64 { 1u64 } else { layout.text_size }
+    let rw_filesz = layout.data_size;
+    let rw_memsz = layout.bss_vaddr - layout.data_vaddr + layout.bss_size;
+
+    write_phdr_at(hdr, 64usize, PT_LOAD, PF_R, 0u64, base_vaddr, ro_filesz, ro_filesz, ELF_PAGE_SIZE)!;
+    write_phdr_at(
+        hdr,
+        64usize + 56usize,
+        PT_LOAD,
+        builtin.math.bit_or(PF_R, PF_X),
+        layout.text_file_off,
+        layout.text_vaddr,
+        rx_filesz,
+        rx_filesz,
+        ELF_PAGE_SIZE,
+    )!;
+    write_phdr_at(
+        hdr,
+        64usize + 112usize,
+        PT_LOAD,
+        builtin.math.bit_or(PF_R, PF_W),
+        layout.data_file_off,
+        layout.data_vaddr,
+        rw_filesz,
+        if rw_memsz == 0u64 { 1u64 } else { rw_memsz },
+        ELF_PAGE_SIZE,
+    )!;
+    write_phdr_at(
+        hdr,
+        64usize + 168usize,
+        PT_NOTE,
+        PF_R,
+        note_off,
+        base_vaddr + note_off,
+        48u64,
+        48u64,
+        4u64,
+    )!;
+    write_phdr_at(
+        hdr,
+        64usize + 224usize,
+        PT_GNU_STACK,
+        builtin.math.bit_or(PF_R, PF_W),
+        0u64,
+        0u64,
+        0u64,
+        0u64,
+        16u64,
+    )!;
+
+    -- 3. Build-ID Note header
+    let n = note_off.as(usize);
+    write_u32_le_at(hdr, n, 4u32)!;
+    write_u32_le_at(hdr, n + 4usize, 32u32)!;
+    write_u32_le_at(hdr, n + 8usize, 3u32)!;
+    hdr[n + 12usize].* = 71u8;
+    hdr[n + 13usize].* = 78u8;
+    hdr[n + 14usize].* = 85u8;
+    hdr[n + 15usize].* = 0u8;
+    pwrite_all_at(fd, 0u64, hdr)!;
+
+    -- 4. `.symtab`
+    let sym_bytes_len = syms.len() * 24usize;
+    if sym_bytes_len > 0usize {
+        var sym_buf = alloc_zeroed_bytes(sym_bytes_len)!;
+        let sb = sym_buf.as_slice();
+        var pos: usize = 0usize;
+        for i in 0usize..syms.len() {
+            let s = syms[i].*;
+            write_u32_le_at(sb, pos, s.name_off)!;
+            sb[pos + 4usize].* = s.info;
+            sb[pos + 5usize].* = s.other;
+            write_u16_le_at(sb, pos + 6usize, s.shndx)!;
+            write_u64_le_at(sb, pos + 8usize, s.value)!;
+            write_u64_le_at(sb, pos + 16usize, s.size)!;
+            pos += 24usize;
+        }
+        pwrite_all_at(fd, layout.symtab_file_off, sb)!;
+    }
+
+    -- 5. `.strtab` & `.shstrtab`
+    pwrite_all_at(fd, layout.strtab_file_off, strtab)!;
+    pwrite_all_at(fd, layout.shstrtab_file_off, shstrtab)!;
+
+    -- 6. Section Header Table (9 * 64 = 576B)
+    var sh_buf = alloc_zeroed_bytes(9usize * 64usize)!;
+    let sh = sh_buf.as_slice();
+    write_shdr_at(sh, 0usize, 0u32, SHT_NULL, 0u64, 0u64, 0u64, 0u64, 0u32, 0u32, 0u64, 0u64)!;
+    write_shdr_at(
+        sh,
+        64usize,
+        1u32,
+        SHT_NOTE,
+        SHF_ALLOC,
+        base_vaddr + note_off,
+        note_off,
+        48u64,
+        0u32,
+        0u32,
+        4u64,
+        0u64,
+    )!;
+    write_shdr_at(
+        sh,
+        128usize,
+        20u32,
+        SHT_PROGBITS,
+        SHF_ALLOC,
+        layout.rodata_vaddr,
+        layout.rodata_file_off,
+        layout.rodata_size,
+        0u32,
+        0u32,
+        64u64,
+        0u64,
+    )!;
+    write_shdr_at(
+        sh,
+        192usize,
+        28u32,
+        SHT_PROGBITS,
+        builtin.math.bit_or(SHF_ALLOC, SHF_EXECINSTR),
+        layout.text_vaddr,
+        layout.text_file_off,
+        layout.text_size,
+        0u32,
+        0u32,
+        64u64,
+        0u64,
+    )!;
+    write_shdr_at(
+        sh,
+        256usize,
+        34u32,
+        SHT_PROGBITS,
+        builtin.math.bit_or(SHF_ALLOC, SHF_WRITE),
+        layout.data_vaddr,
+        layout.data_file_off,
+        layout.data_size,
+        0u32,
+        0u32,
+        64u64,
+        0u64,
+    )!;
+    write_shdr_at(
+        sh,
+        320usize,
+        40u32,
+        SHT_NOBITS,
+        builtin.math.bit_or(SHF_ALLOC, SHF_WRITE),
+        layout.bss_vaddr,
+        layout.data_file_off + layout.data_size,
+        layout.bss_size,
+        0u32,
+        0u32,
+        64u64,
+        0u64,
+    )!;
+    write_shdr_at(
+        sh,
+        384usize,
+        45u32,
+        SHT_SYMTAB,
+        0u64,
+        0u64,
+        layout.symtab_file_off,
+        layout.symtab_size,
+        7u32,
+        1u32,
+        8u64,
+        24u64,
+    )!;
+    write_shdr_at(
+        sh,
+        448usize,
+        53u32,
+        SHT_STRTAB,
+        0u64,
+        0u64,
+        layout.strtab_file_off,
+        layout.strtab_size,
+        0u32,
+        0u32,
+        1u64,
+        0u64,
+    )!;
+    write_shdr_at(
+        sh,
+        512usize,
+        61u32,
+        SHT_STRTAB,
+        0u64,
+        0u64,
+        layout.shstrtab_file_off,
+        layout.shstrtab_size,
+        0u32,
+        0u32,
+        1u64,
+        0u64,
+    )!;
+    pwrite_all_at(fd, layout.shdr_file_off, sh)!;
+}
+
+{-
+    Compute the deterministic 1 MiB chunked Merkle SHA-256 `NT_GNU_BUILD_ID` directly
+    over an open output ELF file descriptor (using at most 1 MiB of RAM!) and stamp the
+    32-byte digest at `layout.build_id_file_off`. Guaranteed bit-for-bit identical to
+    `stamp_build_id`.
+-}
+pub fn compute_and_stamp_build_id_on_fd(
+    fd: i32,
+    layout: Elf64ImageLayout,
+) -> ![AllocErr, ElfErr] Digest256 {
+    let total = layout.total_file_bytes.as(usize);
+    let slot_off = layout.build_id_file_off.as(usize);
+    let slot_end = slot_off + 32usize;
+    let buf_cap = total.min(BUILD_ID_CHUNK_BYTES);
+    var chunk_vec = alloc_zeroed_bytes(buf_cap)!;
+    let chunk_full = chunk_vec.as_slice();
+
+    var root = Sha256Hasher.new();
+    root.write_str("luna.hydrate.build-id.v1");
+    var pos: usize = 0usize;
+    while pos < total {
+        let chunk_len = (total - pos).min(BUILD_ID_CHUNK_BYTES);
+        let chunk = chunk_full.slice(0usize, chunk_len).unwrap();
+        pread_exact_at(fd, pos.as(u64), chunk)!;
+
+        -- Zero overlapping Build-ID slot bytes in memory before hashing this 1 MiB leaf
+        let end = pos + chunk_len;
+        if end > slot_off and pos < slot_end {
+            let z_lo = pos.max(slot_off) - pos;
+            let z_hi = end.min(slot_end) - pos;
+            for z in z_lo..z_hi {
+                chunk[z].* = 0u8;
+            }
+        }
+        var leaf = Sha256Hasher.new();
+        leaf.write_bytes(chunk);
+        let leaf_digest = leaf.finish_256();
+        let leaf_bytes = leaf_digest.bytes;
+        root.write_bytes(leaf_bytes.as_slice());
+        pos = end;
+    }
+
+    let digest = root.finish_256();
+    let d_arr = digest.bytes;
+    pwrite_all_at(fd, layout.build_id_file_off, d_arr.as_slice())!;
+    digest
+}

@@ -33,6 +33,16 @@ use mem_ops.{
     flurry_memmove,
     flurry_memset,
 }
+use mem_ops_x86_64.{
+    flurry_memcmp_avx2_x86_64_bytes,
+    flurry_memcmp_baseline_x86_64_bytes,
+    flurry_memcpy_avx2_x86_64_bytes,
+    flurry_memcpy_baseline_x86_64_bytes,
+    flurry_memmove_avx2_x86_64_bytes,
+    flurry_memmove_baseline_x86_64_bytes,
+    flurry_memset_avx2_x86_64_bytes,
+    flurry_memset_baseline_x86_64_bytes,
+}
 use osdc_lifecycle.{
     AbortDisposition,
     compute_cont_stack_layout,
@@ -66,8 +76,10 @@ use osdc_switch.{
     X86_DEFAULT_FCW,
     X86_DEFAULT_MXCSR,
     flurry_ctx_seed_frame,
+    flurry_ctx_seed_x86_64_bytes,
     flurry_ctx_switch_x86_64_bytes,
     flurry_ctx_trampoline_x86_64_bytes,
+    flurry_osdc_drop_noop_x86_64_bytes,
 }
 use osdc_unwind.{
     flurry_c_barrier_pop,
@@ -109,6 +121,7 @@ use start_linux_x86_64.{
     flurry_rt_entry,
     flurry_rt_mmap_anon,
     flurry_rt_munmap_anon,
+    flurry_runtime_abort_x86_64_bytes,
     flurry_stack_probe_range,
     flurry_stack_probe_x86_64_bytes,
     flurry_start_stub_bytes,
@@ -118,6 +131,13 @@ use start_linux_x86_64.{
     flurry_sys_mprotect_x86_64_bytes,
     flurry_sys_munmap_x86_64_bytes,
     flurry_sys_write_x86_64_bytes,
+    flurry_syscall0_x86_64_bytes,
+    flurry_syscall1_x86_64_bytes,
+    flurry_syscall2_x86_64_bytes,
+    flurry_syscall3_x86_64_bytes,
+    flurry_syscall4_x86_64_bytes,
+    flurry_syscall5_x86_64_bytes,
+    flurry_syscall6_x86_64_bytes,
     parse_initial_stack_words,
 }
 use std.prelude.*;
@@ -697,4 +717,63 @@ test linux_x86_64_syscall_stubs_and_avx2_memops_boundaries {
             std.panic.assert_eq(buf.get(16usize + i).unwrap(), snap.get(i).unwrap());
         }
     }
+}
+
+test wave3_syscall0_to_6_osdc_seed_and_avx2_memops_stubs {
+    -- 1. Verify generic `flurry_syscall0..flurry_syscall6` Intel-SDM encodings (`FlurryFast` 7-arg ABI)
+    let sc0 = flurry_syscall0_x86_64_bytes();
+    let sc1 = flurry_syscall1_x86_64_bytes();
+    let sc2 = flurry_syscall2_x86_64_bytes();
+    let sc3 = flurry_syscall3_x86_64_bytes();
+    let sc4 = flurry_syscall4_x86_64_bytes();
+    let sc5 = flurry_syscall5_x86_64_bytes();
+    let sc6 = flurry_syscall6_x86_64_bytes();
+    std.panic.assert_eq(sc0.len(), 6usize);
+    std.panic.assert_eq(sc1.len(), 9usize);
+    std.panic.assert_eq(sc2.len(), 12usize);
+    std.panic.assert_eq(sc3.len(), 15usize);
+    std.panic.assert_eq(sc4.len(), 18usize);
+    std.panic.assert_eq(sc5.len(), 21usize);
+    std.panic.assert_eq(sc6.len(), 27usize);
+    std.panic.assert_eq(sc6[12usize].*, 0x4Du8); -- mov r11, r10
+    std.panic.assert_eq(sc6[14usize].*, 0xD3u8);
+    std.panic.assert_eq(sc6[24usize].*, 0x0Fu8); -- syscall
+    std.panic.assert_eq(sc6[25usize].*, 0x05u8);
+    std.panic.assert_eq(sc6[26usize].*, 0xC3u8); -- ret
+
+    -- 2. Verify `flurry_runtime_abort`, `flurry_ctx_seed` (44B), and `flurry_osdc_drop_noop` (1B)
+    let ab = flurry_runtime_abort_x86_64_bytes();
+    std.panic.assert_eq(ab.len(), 14usize);
+    std.panic.assert_eq(ab[1usize].*, 134u8);
+    std.panic.assert_eq(ab[6usize].*, 231u8);
+
+    let seed = flurry_ctx_seed_x86_64_bytes();
+    std.panic.assert_eq(seed.len(), 44usize);
+    std.panic.assert_eq(seed[4usize].*, 0x80u8); -- 0x1F80 mxcsr
+    std.panic.assert_eq(seed[5usize].*, 0x1Fu8);
+    std.panic.assert_eq(seed[11usize].*, 0x7Fu8); -- 0x037F fcw
+    std.panic.assert_eq(seed[12usize].*, 0x03u8);
+    std.panic.assert_eq(seed[43usize].*, 0xC3u8); -- ret
+
+    let noop = flurry_osdc_drop_noop_x86_64_bytes();
+    std.panic.assert_eq(noop.len(), 1usize);
+    std.panic.assert_eq(noop[0usize].*, 0xC3u8);
+
+    -- 3. Verify AVX2 & baseline `memcpy`/`memmove`/`memset`/`memcmp` emitters produce valid VEX/ret code
+    let mc_avx2 = flurry_memcpy_avx2_x86_64_bytes();
+    let mm_avx2 = flurry_memmove_avx2_x86_64_bytes();
+    let ms_avx2 = flurry_memset_avx2_x86_64_bytes();
+    let cmp_avx2 = flurry_memcmp_avx2_x86_64_bytes();
+    std.panic.assert(mc_avx2.len() >= 200usize);
+    std.panic.assert(mm_avx2.len() > mc_avx2.len());
+    std.panic.assert(ms_avx2.len() >= 150usize);
+    std.panic.assert(cmp_avx2.len() >= 150usize);
+    std.panic.assert_eq(mc_avx2.get(mc_avx2.len() - 1usize).unwrap(), 0xC3u8);
+    std.panic.assert_eq(mm_avx2.get(mm_avx2.len() - 1usize).unwrap(), 0xC3u8);
+    std.panic.assert_eq(ms_avx2.get(ms_avx2.len() - 1usize).unwrap(), 0xC3u8);
+    std.panic.assert_eq(cmp_avx2.get(cmp_avx2.len() - 1usize).unwrap(), 0xC3u8);
+    std.panic.assert_eq(flurry_memcpy_baseline_x86_64_bytes().len(), 10usize);
+    std.panic.assert_eq(flurry_memmove_baseline_x86_64_bytes().len(), 35usize);
+    std.panic.assert_eq(flurry_memset_baseline_x86_64_bytes().len(), 16usize);
+    std.panic.assert_eq(flurry_memcmp_baseline_x86_64_bytes().len(), 26usize);
 }

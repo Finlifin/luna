@@ -189,10 +189,20 @@ pub fn compute_tarjan_scc(graph: *CallGraphCsr) -> !AllocErr SccDecomposition {
     SccDecomposition { scc_offsets: scc_offsets, scc_members: scc_members, node_to_scc: node_to_scc }
 }
 
+pub struct AppliedIpraPatch {
+    pub cgu_idx: usize,
+    pub section_idx: u16,
+    pub offset: u32,
+    pub byte_len: u16,
+}
+
+derive Clone, Copy, Eq, Debug for AppliedIpraPatch;
+
 pub struct IpraResult {
     pub summaries: Vec<IpraFnSummary>,
     pub scc_count: usize,
     pub total_frame_bytes_saved: u64,
+    pub applied_patches: Vec<AppliedIpraPatch>,
 }
 
 {-
@@ -270,9 +280,15 @@ pub fn run_bottom_up_ipra(
 
     -- Apply monotonic prologue shrink patch points for FlurryFast callers
     var saved_total: u64 = 0u64;
+    var applied_patches = Vec<AppliedIpraPatch>.new();
     let pp_len = patch_points.len().min(patch_fn_owners.len());
     for i in 0usize..pp_len {
         let pp = patch_points[i].*;
+
+        -- Only approve balanced/self-contained caller-side patch points (`patch_kind == 0`).
+        -- Unpaired prologue `push` descriptors (`patch_kind == 1`) MUST NOT be NOP-elided
+        -- independently of their matching epilogue `pop`, or RSP / callee-saved regs corrupt.
+        continue while pp.patch_kind != 0u8;
         let f = patch_fn_owners[i].*.as(usize);
         continue while f >= n;
         var cur = out.get(f).unwrap();
@@ -309,9 +325,25 @@ pub fn run_bottom_up_ipra(
                 saved_total += delta.as(u64);
                 return error HydrateErr.CertifiedBoundExceeded while not cur.satisfies_bound();
                 out.set(f, cur);
+                if pp.byte_len > 0u16 {
+                    applied_patches
+                        .try_push(
+                            AppliedIpraPatch {
+                                cgu_idx: f,
+                                section_idx: pp.section_idx,
+                                offset: pp.offset,
+                                byte_len: pp.byte_len,
+                            },
+                        )!;
+                }
             }
         }
     }
 
-    IpraResult { summaries: out, scc_count: scc_count, total_frame_bytes_saved: saved_total }
+    IpraResult {
+        summaries: out,
+        scc_count: scc_count,
+        total_frame_bytes_saved: saved_total,
+        applied_patches: applied_patches,
+    }
 }
