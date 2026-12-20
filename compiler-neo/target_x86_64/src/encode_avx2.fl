@@ -281,6 +281,55 @@ where
         self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src2.low3()).to_u8())!;
     }
 
+    fn try_avx2_yyy_w1(
+        *self,
+        map: VexMap,
+        opcode: u8,
+        dst: YmmReg,
+        src1: YmmReg,
+        src2: YmmReg,
+    ) -> !AllocErr void {
+        self.try_emit_vex(map, VexPp.p66, VecLen.l256, 1, dst.bit3(), 0, src2.bit3(), src1.low4())!;
+        self.try_emit_u8(opcode)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src2.low3()).to_u8())!;
+    }
+
+    fn try_avx2_broadcast_yx(*self, opcode: u8, dst: YmmReg, src: XmmReg) -> !AllocErr void {
+        self.try_emit_vex(VexMap.map_0f38, VexPp.p66, VecLen.l256, 0, dst.bit3(), 0, src.bit3(), 0)!;
+        self.try_emit_u8(opcode)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+    }
+
+    fn try_avx2_shift_yyi(
+        *self,
+        opcode: u8,
+        reg_ext: BitVec<3>,
+        dst: YmmReg,
+        src: YmmReg,
+        imm8: u8,
+    ) -> !AllocErr void {
+        self.try_emit_vex(VexMap.map_0f, VexPp.p66, VecLen.l256, 0, 0, 0, src.bit3(), dst.low4())!;
+        self.try_emit_u8(opcode)!;
+        self.try_emit_u8(ModRmByte.reg_reg(reg_ext, src.low3()).to_u8())!;
+        self.try_emit_u8(imm8)!;
+    }
+
+    fn try_avx2_yyx(*self, opcode: u8, dst: YmmReg, src1: YmmReg, count_xmm: XmmReg) -> !AllocErr void {
+        self
+            .try_emit_vex(
+                VexMap.map_0f,
+                VexPp.p66,
+                VecLen.l256,
+                0,
+                dst.bit3(),
+                0,
+                count_xmm.bit3(),
+                src1.low4(),
+            )!;
+        self.try_emit_u8(opcode)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), count_xmm.low3()).to_u8())!;
+    }
+
     fn try_avx2_ym(
         *self,
         pp: VexPp,
@@ -950,6 +999,691 @@ where
                 and system(),
     {
         deliver_alloc<alloc>(self.try_vzeroupper())
+    }
+
+    -- =========================================================================
+    -- AVX2 Multi-Lane Broadcasts, ALU, Mul, Min/Max, Shifts, Unpack & Permute
+    -- =========================================================================
+    pub fn try_vpbroadcastw_yx(*self, dst: YmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_broadcast_yx(0x79u8, dst, src)
+    }
+
+    pub fn try_vpbroadcastd_yx(*self, dst: YmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_broadcast_yx(0x58u8, dst, src)
+    }
+
+    pub fn try_vpbroadcastq_yx(*self, dst: YmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_broadcast_yx(0x59u8, dst, src)
+    }
+
+    pub fn try_vpaddw_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0xFDu8, dst, src1, src2)
+    }
+
+    pub fn try_vpaddd_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0xFEu8, dst, src1, src2)
+    }
+
+    pub fn try_vpaddq_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0xD4u8, dst, src1, src2)
+    }
+
+    pub fn try_vpsubw_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0xF9u8, dst, src1, src2)
+    }
+
+    pub fn try_vpsubd_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0xFAu8, dst, src1, src2)
+    }
+
+    pub fn try_vpsubq_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0xFBu8, dst, src1, src2)
+    }
+
+    pub fn try_vpmulld_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f38, 0x40u8, dst, src1, src2)
+    }
+
+    pub fn try_vpmuludq_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0xF4u8, dst, src1, src2)
+    }
+
+    pub fn try_vpcmpeqw_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0x75u8, dst, src1, src2)
+    }
+
+    pub fn try_vpcmpeqd_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0x76u8, dst, src1, src2)
+    }
+
+    pub fn try_vpcmpeqq_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f38, 0x29u8, dst, src1, src2)
+    }
+
+    pub fn try_vpcmpgtw_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0x65u8, dst, src1, src2)
+    }
+
+    pub fn try_vpcmpgtd_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0x66u8, dst, src1, src2)
+    }
+
+    pub fn try_vpcmpgtq_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f38, 0x37u8, dst, src1, src2)
+    }
+
+    pub fn try_vpminsb_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f38, 0x38u8, dst, src1, src2)
+    }
+
+    pub fn try_vpmaxsb_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f38, 0x3Cu8, dst, src1, src2)
+    }
+
+    pub fn try_vpminsw_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0xEAu8, dst, src1, src2)
+    }
+
+    pub fn try_vpmaxsw_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0xEEu8, dst, src1, src2)
+    }
+
+    pub fn try_vpminuw_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f38, 0x3Au8, dst, src1, src2)
+    }
+
+    pub fn try_vpmaxuw_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f38, 0x3Eu8, dst, src1, src2)
+    }
+
+    pub fn try_vpminsd_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f38, 0x39u8, dst, src1, src2)
+    }
+
+    pub fn try_vpmaxsd_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f38, 0x3Du8, dst, src1, src2)
+    }
+
+    pub fn try_vpminud_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f38, 0x3Bu8, dst, src1, src2)
+    }
+
+    pub fn try_vpmaxud_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f38, 0x3Fu8, dst, src1, src2)
+    }
+
+    pub fn try_vpslld_yyi(*self, dst: YmmReg, src: YmmReg, imm8: u8) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_shift_yyi(0x72u8, 6, dst, src, imm8)
+    }
+
+    pub fn try_vpsrad_yyi(*self, dst: YmmReg, src: YmmReg, imm8: u8) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_shift_yyi(0x72u8, 4, dst, src, imm8)
+    }
+
+    pub fn try_vpsllq_yyi(*self, dst: YmmReg, src: YmmReg, imm8: u8) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_shift_yyi(0x73u8, 6, dst, src, imm8)
+    }
+
+    pub fn try_vpsrlq_yyi(*self, dst: YmmReg, src: YmmReg, imm8: u8) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_shift_yyi(0x73u8, 2, dst, src, imm8)
+    }
+
+    pub fn try_vpslld_yyx(*self, dst: YmmReg, src1: YmmReg, count_xmm: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyx(0xF2u8, dst, src1, count_xmm)
+    }
+
+    pub fn try_vpsrld_yyx(*self, dst: YmmReg, src1: YmmReg, count_xmm: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyx(0xD2u8, dst, src1, count_xmm)
+    }
+
+    pub fn try_vpsrad_yyx(*self, dst: YmmReg, src1: YmmReg, count_xmm: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyx(0xE2u8, dst, src1, count_xmm)
+    }
+
+    pub fn try_vpsllq_yyx(*self, dst: YmmReg, src1: YmmReg, count_xmm: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyx(0xF3u8, dst, src1, count_xmm)
+    }
+
+    pub fn try_vpsrlq_yyx(*self, dst: YmmReg, src1: YmmReg, count_xmm: XmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyx(0xD3u8, dst, src1, count_xmm)
+    }
+
+    pub fn try_vpsllvd_yyy(*self, dst: YmmReg, src1: YmmReg, counts: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f38, 0x47u8, dst, src1, counts)
+    }
+
+    pub fn try_vpsllvq_yyy(*self, dst: YmmReg, src1: YmmReg, counts: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy_w1(VexMap.map_0f38, 0x47u8, dst, src1, counts)
+    }
+
+    pub fn try_vpsrlvd_yyy(*self, dst: YmmReg, src1: YmmReg, counts: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f38, 0x45u8, dst, src1, counts)
+    }
+
+    pub fn try_vpsrlvq_yyy(*self, dst: YmmReg, src1: YmmReg, counts: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy_w1(VexMap.map_0f38, 0x45u8, dst, src1, counts)
+    }
+
+    pub fn try_vpsravd_yyy(*self, dst: YmmReg, src1: YmmReg, counts: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f38, 0x46u8, dst, src1, counts)
+    }
+
+    pub fn try_vpunpcklbw_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0x60u8, dst, src1, src2)
+    }
+
+    pub fn try_vpunpckhbw_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0x68u8, dst, src1, src2)
+    }
+
+    pub fn try_vpunpcklwd_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0x61u8, dst, src1, src2)
+    }
+
+    pub fn try_vpunpckhwd_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0x69u8, dst, src1, src2)
+    }
+
+    pub fn try_vpunpckldq_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0x62u8, dst, src1, src2)
+    }
+
+    pub fn try_vpunpckhdq_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0x6Au8, dst, src1, src2)
+    }
+
+    pub fn try_vpunpcklqdq_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0x6Cu8, dst, src1, src2)
+    }
+
+    pub fn try_vpunpckhqdq_yyy(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_avx2_yyy(VexMap.map_0f, 0x6Du8, dst, src1, src2)
+    }
+
+    -- Intel SDM: `VEX.256.66.0F3A.W0 46 /r ib` (`VPERM2I128 ymm1, ymm2, ymm3, imm8`).
+    pub fn try_vperm2i128_yyyi(*self, dst: YmmReg, src1: YmmReg, src2: YmmReg, imm8: u8) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self
+            .try_emit_vex(
+                VexMap.map_0f3a,
+                VexPp.p66,
+                VecLen.l256,
+                0,
+                dst.bit3(),
+                0,
+                src2.bit3(),
+                src1.low4(),
+            )!;
+        self.try_emit_u8(0x46u8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src2.low3()).to_u8())!;
+        self.try_emit_u8(imm8)!;
+    }
+
+    -- Intel SDM: `VEX.256.66.0F.WIG 70 /r ib` (`VPSHUFD ymm1, ymm2, imm8`).
+    pub fn try_vpshufd_yyi(*self, dst: YmmReg, src: YmmReg, imm8: u8) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_vex(VexMap.map_0f, VexPp.p66, VecLen.l256, 0, dst.bit3(), 0, src.bit3(), 0)!;
+        self.try_emit_u8(0x70u8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+        self.try_emit_u8(imm8)!;
+    }
+
+    -- Intel SDM: `VEX.128.66.0F3A.W1 22 /r ib` (`VPINSRQ xmm1, xmm2, r64, imm8`).
+    pub fn try_vpinsrq_xxri(*self, dst: XmmReg, src1: XmmReg, gpr: Gpr64, imm8: u8) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self
+            .try_emit_vex(
+                VexMap.map_0f3a,
+                VexPp.p66,
+                VecLen.l128,
+                1,
+                dst.bit3(),
+                0,
+                gpr.hi1(),
+                src1.low4(),
+            )!;
+        self.try_emit_u8(0x22u8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), gpr.low3()).to_u8())!;
+        self.try_emit_u8(imm8)!;
+    }
+
+    -- Intel SDM: `VEX.256.66.0F3A.W0 38 /r ib` (`VINSERTI128 ymm1, ymm2, xmm3, imm8`).
+    pub fn try_vinserti128_yyxi(*self, dst: YmmReg, src1: YmmReg, src2: XmmReg, imm8: u8) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self
+            .try_emit_vex(
+                VexMap.map_0f3a,
+                VexPp.p66,
+                VecLen.l256,
+                0,
+                dst.bit3(),
+                0,
+                src2.bit3(),
+                src1.low4(),
+            )!;
+        self.try_emit_u8(0x38u8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src2.low3()).to_u8())!;
+        self.try_emit_u8(imm8)!;
     }
 
     -- =========================================================================

@@ -513,6 +513,26 @@ pub enum SimdSubOp {
     reduce_add,
     reduce_xor,
     select_bitmask,
+    mul,
+    mul_u32_to_u64,
+    shl_imm,
+    shr_u_imm,
+    sar_s_imm,
+    shl_vec,
+    shr_u_vec,
+    sar_s_vec,
+    rotr_imm,
+    min_s,
+    max_s,
+    reduce_min_s,
+    reduce_max_s,
+    reduce_min_u,
+    reduce_max_u,
+    interleave_lo,
+    interleave_hi,
+    shl_scalar,
+    shr_u_scalar,
+    sar_s_scalar,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for SimdSubOp;
@@ -555,6 +575,26 @@ impl SimdSubOp {
             .reduce_add => 28u32,
             .reduce_xor => 29u32,
             .select_bitmask => 30u32,
+            .mul => 31u32,
+            .mul_u32_to_u64 => 32u32,
+            .shl_imm => 33u32,
+            .shr_u_imm => 34u32,
+            .sar_s_imm => 35u32,
+            .shl_vec => 36u32,
+            .shr_u_vec => 37u32,
+            .sar_s_vec => 38u32,
+            .rotr_imm => 39u32,
+            .min_s => 40u32,
+            .max_s => 41u32,
+            .reduce_min_s => 42u32,
+            .reduce_max_s => 43u32,
+            .reduce_min_u => 44u32,
+            .reduce_max_u => 45u32,
+            .interleave_lo => 46u32,
+            .interleave_hi => 47u32,
+            .shl_scalar => 48u32,
+            .shr_u_scalar => 49u32,
+            .sar_s_scalar => 50u32,
         }
     }
 
@@ -591,6 +631,26 @@ impl SimdSubOp {
             28u32 => .reduce_add,
             29u32 => .reduce_xor,
             30u32 => .select_bitmask,
+            31u32 => .mul,
+            32u32 => .mul_u32_to_u64,
+            33u32 => .shl_imm,
+            34u32 => .shr_u_imm,
+            35u32 => .sar_s_imm,
+            36u32 => .shl_vec,
+            37u32 => .shr_u_vec,
+            38u32 => .sar_s_vec,
+            39u32 => .rotr_imm,
+            40u32 => .min_s,
+            41u32 => .max_s,
+            42u32 => .reduce_min_s,
+            43u32 => .reduce_max_s,
+            44u32 => .reduce_min_u,
+            45u32 => .reduce_max_u,
+            46u32 => .interleave_lo,
+            47u32 => .interleave_hi,
+            48u32 => .shl_scalar,
+            49u32 => .shr_u_scalar,
+            50u32 => .sar_s_scalar,
             _ => null,
         }
     }
@@ -610,7 +670,11 @@ impl SimdSubOp {
             or .cmpgt_s_mask
             or .cmpge_s_mask
             or .reduce_add
-            or .reduce_xor => true,
+            or .reduce_xor
+            or .reduce_min_s
+            or .reduce_max_s
+            or .reduce_min_u
+            or .reduce_max_u => true,
             _ => false,
         }
     }

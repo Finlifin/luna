@@ -931,49 +931,167 @@ where
             }
             true
         },
-        .vpbroadcastb_yr => {
+        .vpbroadcastb_yr or .vpbroadcastw_yr or .vpbroadcastd_yr or .vpbroadcastq_yr => {
             let dst = resolve_operand_ymm(func, ops[0usize].*)!;
             code.try_vmovq_xr(dst.as_xmm(), resolve_operand_gpr(func, ops[1usize].*)!)!;
-            code.try_vpbroadcastb_yx(dst, dst.as_xmm())!;
+            op match {
+                .vpbroadcastw_yr => code.try_vpbroadcastw_yx(dst, dst.as_xmm())!,
+                .vpbroadcastd_yr => code.try_vpbroadcastd_yx(dst, dst.as_xmm())!,
+                .vpbroadcastq_yr => code.try_vpbroadcastq_yx(dst, dst.as_xmm())!,
+                _ => code.try_vpbroadcastb_yx(dst, dst.as_xmm())!,
+            }
+            true
+        },
+        .vmovq_yr => {
+            let dst = resolve_operand_ymm(func, ops[0usize].*)!;
+            code.try_vmovq_xr(dst.as_xmm(), resolve_operand_gpr(func, ops[1usize].*)!)!;
+            true
+        },
+        .vmov_imm128_dup_yrr => {
+            let dst = resolve_operand_ymm(func, ops[0usize].*)!;
+            let lo = resolve_operand_gpr(func, ops[1usize].*)!;
+            let hi = resolve_operand_gpr(func, ops[2usize].*)!;
+            code.try_vmovq_xr(dst.as_xmm(), lo)!;
+            code.try_vpinsrq_xxri(dst.as_xmm(), dst.as_xmm(), hi, 1u8)!;
+            code.try_vinserti128_yyxi(dst, dst, dst.as_xmm(), 1u8)!;
             true
         },
         .vpcmpeqb_yyy
+        or .vpcmpeqw_yyy
+        or .vpcmpeqd_yyy
+        or .vpcmpeqq_yyy
         or .vpcmpgtb_yyy
+        or .vpcmpgtw_yyy
+        or .vpcmpgtd_yyy
+        or .vpcmpgtq_yyy
         or .vpmaxub_yyy
         or .vpminub_yyy
+        or .vpminsb_yyy
+        or .vpmaxsb_yyy
+        or .vpminsw_yyy
+        or .vpmaxsw_yyy
+        or .vpminuw_yyy
+        or .vpmaxuw_yyy
+        or .vpminsd_yyy
+        or .vpmaxsd_yyy
+        or .vpminud_yyy
+        or .vpmaxud_yyy
         or .vpshufb_yyy
         or .vpand_yyy
         or .vpandn_yyy
         or .vpor_yyy
         or .vpxor_yyy
         or .vpaddb_yyy
-        or .vpsubb_yyy => {
+        or .vpaddw_yyy
+        or .vpaddd_yyy
+        or .vpaddq_yyy
+        or .vpsubb_yyy
+        or .vpsubw_yyy
+        or .vpsubd_yyy
+        or .vpsubq_yyy
+        or .vpmulld_yyy
+        or .vpmuludq_yyy
+        or .vpsllvd_yyy
+        or .vpsllvq_yyy
+        or .vpsrlvd_yyy
+        or .vpsrlvq_yyy
+        or .vpsravd_yyy
+        or .vpunpcklbw_yyy
+        or .vpunpckhbw_yyy
+        or .vpunpcklwd_yyy
+        or .vpunpckhwd_yyy
+        or .vpunpckldq_yyy
+        or .vpunpckhdq_yyy
+        or .vpunpcklqdq_yyy
+        or .vpunpckhqdq_yyy => {
             let dst = resolve_operand_ymm(func, ops[0usize].*)!;
             let s1 = resolve_operand_ymm(func, ops[1usize].*)!;
             let s2 = resolve_operand_ymm(func, ops[2usize].*)!;
             op match {
                 .vpcmpeqb_yyy => code.try_vpcmpeqb_yyy(dst, s1, s2)!,
+                .vpcmpeqw_yyy => code.try_vpcmpeqw_yyy(dst, s1, s2)!,
+                .vpcmpeqd_yyy => code.try_vpcmpeqd_yyy(dst, s1, s2)!,
+                .vpcmpeqq_yyy => code.try_vpcmpeqq_yyy(dst, s1, s2)!,
                 .vpcmpgtb_yyy => code.try_vpcmpgtb_yyy(dst, s1, s2)!,
+                .vpcmpgtw_yyy => code.try_vpcmpgtw_yyy(dst, s1, s2)!,
+                .vpcmpgtd_yyy => code.try_vpcmpgtd_yyy(dst, s1, s2)!,
+                .vpcmpgtq_yyy => code.try_vpcmpgtq_yyy(dst, s1, s2)!,
                 .vpmaxub_yyy => code.try_vpmaxub_yyy(dst, s1, s2)!,
                 .vpminub_yyy => code.try_vpminub_yyy(dst, s1, s2)!,
+                .vpminsb_yyy => code.try_vpminsb_yyy(dst, s1, s2)!,
+                .vpmaxsb_yyy => code.try_vpmaxsb_yyy(dst, s1, s2)!,
+                .vpminsw_yyy => code.try_vpminsw_yyy(dst, s1, s2)!,
+                .vpmaxsw_yyy => code.try_vpmaxsw_yyy(dst, s1, s2)!,
+                .vpminuw_yyy => code.try_vpminuw_yyy(dst, s1, s2)!,
+                .vpmaxuw_yyy => code.try_vpmaxuw_yyy(dst, s1, s2)!,
+                .vpminsd_yyy => code.try_vpminsd_yyy(dst, s1, s2)!,
+                .vpmaxsd_yyy => code.try_vpmaxsd_yyy(dst, s1, s2)!,
+                .vpminud_yyy => code.try_vpminud_yyy(dst, s1, s2)!,
+                .vpmaxud_yyy => code.try_vpmaxud_yyy(dst, s1, s2)!,
                 .vpshufb_yyy => code.try_vpshufb_yyy(dst, s1, s2)!,
                 .vpand_yyy => code.try_vpand_yyy(dst, s1, s2)!,
                 .vpandn_yyy => code.try_vpandn_yyy(dst, s1, s2)!,
                 .vpor_yyy => code.try_vpor_yyy(dst, s1, s2)!,
                 .vpxor_yyy => code.try_vpxor_yyy(dst, s1, s2)!,
                 .vpaddb_yyy => code.try_vpaddb_yyy(dst, s1, s2)!,
-                _ => code.try_vpsubb_yyy(dst, s1, s2)!,
+                .vpaddw_yyy => code.try_vpaddw_yyy(dst, s1, s2)!,
+                .vpaddd_yyy => code.try_vpaddd_yyy(dst, s1, s2)!,
+                .vpaddq_yyy => code.try_vpaddq_yyy(dst, s1, s2)!,
+                .vpsubb_yyy => code.try_vpsubb_yyy(dst, s1, s2)!,
+                .vpsubw_yyy => code.try_vpsubw_yyy(dst, s1, s2)!,
+                .vpsubd_yyy => code.try_vpsubd_yyy(dst, s1, s2)!,
+                .vpsubq_yyy => code.try_vpsubq_yyy(dst, s1, s2)!,
+                .vpmulld_yyy => code.try_vpmulld_yyy(dst, s1, s2)!,
+                .vpmuludq_yyy => code.try_vpmuludq_yyy(dst, s1, s2)!,
+                .vpsllvd_yyy => code.try_vpsllvd_yyy(dst, s1, s2)!,
+                .vpsllvq_yyy => code.try_vpsllvq_yyy(dst, s1, s2)!,
+                .vpsrlvd_yyy => code.try_vpsrlvd_yyy(dst, s1, s2)!,
+                .vpsrlvq_yyy => code.try_vpsrlvq_yyy(dst, s1, s2)!,
+                .vpsravd_yyy => code.try_vpsravd_yyy(dst, s1, s2)!,
+                .vpunpcklbw_yyy => code.try_vpunpcklbw_yyy(dst, s1, s2)!,
+                .vpunpckhbw_yyy => code.try_vpunpckhbw_yyy(dst, s1, s2)!,
+                .vpunpcklwd_yyy => code.try_vpunpcklwd_yyy(dst, s1, s2)!,
+                .vpunpckhwd_yyy => code.try_vpunpckhwd_yyy(dst, s1, s2)!,
+                .vpunpckldq_yyy => code.try_vpunpckldq_yyy(dst, s1, s2)!,
+                .vpunpckhdq_yyy => code.try_vpunpckhdq_yyy(dst, s1, s2)!,
+                .vpunpcklqdq_yyy => code.try_vpunpcklqdq_yyy(dst, s1, s2)!,
+                _ => code.try_vpunpckhqdq_yyy(dst, s1, s2)!,
             }
             true
         },
-        .vpsrld_yyi => {
+        .vpslld_yyx or .vpsrld_yyx or .vpsrad_yyx or .vpsllq_yyx or .vpsrlq_yyx => {
+            let dst = resolve_operand_ymm(func, ops[0usize].*)!;
+            let s1 = resolve_operand_ymm(func, ops[1usize].*)!;
+            let cnt = resolve_operand_ymm(func, ops[2usize].*)!.as_xmm();
+            op match {
+                .vpslld_yyx => code.try_vpslld_yyx(dst, s1, cnt)!,
+                .vpsrld_yyx => code.try_vpsrld_yyx(dst, s1, cnt)!,
+                .vpsrad_yyx => code.try_vpsrad_yyx(dst, s1, cnt)!,
+                .vpsllq_yyx => code.try_vpsllq_yyx(dst, s1, cnt)!,
+                _ => code.try_vpsrlq_yyx(dst, s1, cnt)!,
+            }
+            true
+        },
+        .vpsrld_yyi or .vpslld_yyi or .vpsrad_yyi or .vpsllq_yyi or .vpsrlq_yyi or .vpshufd_yyi => {
+            let dst = resolve_operand_ymm(func, ops[0usize].*)!;
+            let src = resolve_operand_ymm(func, ops[1usize].*)!;
             let imm8 = if ops.len() > 2usize { ops[2usize].*.payload.as(u8) } else { 0u8 }
-            code
-                .try_vpsrld_yyi(
-                    resolve_operand_ymm(func, ops[0usize].*)!,
-                    resolve_operand_ymm(func, ops[1usize].*)!,
-                    imm8,
-                )!;
+            op match {
+                .vpslld_yyi => code.try_vpslld_yyi(dst, src, imm8)!,
+                .vpsrad_yyi => code.try_vpsrad_yyi(dst, src, imm8)!,
+                .vpsllq_yyi => code.try_vpsllq_yyi(dst, src, imm8)!,
+                .vpsrlq_yyi => code.try_vpsrlq_yyi(dst, src, imm8)!,
+                .vpshufd_yyi => code.try_vpshufd_yyi(dst, src, imm8)!,
+                _ => code.try_vpsrld_yyi(dst, src, imm8)!,
+            }
+            true
+        },
+        .vperm2i128_yyyi => {
+            let dst = resolve_operand_ymm(func, ops[0usize].*)!;
+            let s1 = resolve_operand_ymm(func, ops[1usize].*)!;
+            let s2 = resolve_operand_ymm(func, ops[2usize].*)!;
+            let imm8 = if ops.len() > 3usize { ops[3usize].*.payload.as(u8) } else { 0u8 }
+            code.try_vperm2i128_yyyi(dst, s1, s2, imm8)!;
             true
         },
         .vpblendvb_yyyy => {
@@ -1035,37 +1153,108 @@ where
             true
         },
         .simd_reduce_mem => {
-            -- `ops = [fixed_def(rax), fixed_use(rsi), imm(is_xor), imm(lane_bytes), imm(lanes), clobber(rcx), clobber(rdx)]`.
-            let is_xor = ops[2usize].*.payload != 0u32;
+            -- `ops = [fixed_def(rax), fixed_use(rsi), imm(mode), imm(lane_bytes), imm(lanes), clobber(rcx), clobber(rdx)]`.
+            -- `mode`: `0=add, 1=xor, 2=min_s, 3=max_s, 4=min_u, 5=max_u`.
+            let mode = ops[2usize].*.payload;
             let lb = ops[3usize].*.payload;
             let lanes = ops[4usize].*.payload;
+            let is_signed = mode == 2u32 or mode == 3u32;
             let sc = Scale.from_factor(lb.as(u8)).unwrap_or(Scale.x1);
-            code.try_xor_rr32(Gpr64.rax, Gpr64.rax)!;
-            code.try_xor_rr32(Gpr64.rcx, Gpr64.rcx)!;
+            let done_lbl = map_enc(code.try_alloc_label())!;
+            if mode >= 2u32 {
+                let z_addr = MemAddr.base(Gpr64.rsi);
+                lb match {
+                    1u32 => {
+                        if is_signed {
+                            map_enc(code.try_movsx_r64_m8(Gpr64.rax, z_addr))!;
+                        } else {
+                            map_enc(code.try_movzx_r64_m8(Gpr64.rax, z_addr))!;
+                        }
+                    },
+                    2u32 => {
+                        map_enc(code.try_movzx_r64_m16(Gpr64.rax, z_addr))!;
+                        if is_signed {
+                            code.try_shl_ri8(Gpr64.rax, 48u8)!;
+                            code.try_sar_ri8(Gpr64.rax, 48u8)!;
+                        }
+                    },
+                    4u32 => {
+                        map_enc(code.try_mov_rm32(Gpr64.rax, z_addr))!;
+                        if is_signed {
+                            code.try_movsxd_rr(Gpr64.rax, Gpr64.rax)!;
+                        }
+                    },
+                    _ => map_enc(code.try_mov_rm64(Gpr64.rax, z_addr))!,
+                }
+                if lanes <= 1u32 {
+                    map_enc(code.try_jmp_label(done_lbl))!;
+                }
+                code.try_mov_ri32(Gpr64.rcx, 1u32)!;
+            } else {
+                code.try_xor_rr32(Gpr64.rax, Gpr64.rax)!;
+                code.try_xor_rr32(Gpr64.rcx, Gpr64.rcx)!;
+            }
             let loop_lbl = map_enc(code.try_alloc_label())!;
             code.bind_label(loop_lbl)! {
                 e => return error X86CodegenErr.EncodeFailure(e),
             }
             let elem_a = MemAddr.indexed(Gpr64.rsi, Gpr64.rcx, sc, 0i32);
             lb match {
-                1u32 => map_enc(code.try_movzx_r64_m8(Gpr64.rdx, elem_a))!,
-                2u32 => map_enc(code.try_movzx_r64_m16(Gpr64.rdx, elem_a))!,
-                4u32 => map_enc(code.try_mov_rm32(Gpr64.rdx, elem_a))!,
+                1u32 => {
+                    if is_signed {
+                        map_enc(code.try_movsx_r64_m8(Gpr64.rdx, elem_a))!;
+                    } else {
+                        map_enc(code.try_movzx_r64_m8(Gpr64.rdx, elem_a))!;
+                    }
+                },
+                2u32 => {
+                    map_enc(code.try_movzx_r64_m16(Gpr64.rdx, elem_a))!;
+                    if is_signed {
+                        code.try_shl_ri8(Gpr64.rdx, 48u8)!;
+                        code.try_sar_ri8(Gpr64.rdx, 48u8)!;
+                    }
+                },
+                4u32 => {
+                    map_enc(code.try_mov_rm32(Gpr64.rdx, elem_a))!;
+                    if is_signed {
+                        code.try_movsxd_rr(Gpr64.rdx, Gpr64.rdx)!;
+                    }
+                },
                 _ => map_enc(code.try_mov_rm64(Gpr64.rdx, elem_a))!,
             }
-            if is_xor {
-                code.try_xor_rr64(Gpr64.rax, Gpr64.rdx)!;
-            } else {
-                code.try_add_rr64(Gpr64.rax, Gpr64.rdx)!;
+            mode match {
+                0u32 => code.try_add_rr64(Gpr64.rax, Gpr64.rdx)!,
+                1u32 => code.try_xor_rr64(Gpr64.rax, Gpr64.rdx)!,
+                2u32 => {
+                    code.try_cmp_rr64(Gpr64.rdx, Gpr64.rax)!;
+                    code.try_cmovcc_rr64(CondCode.l, Gpr64.rax, Gpr64.rdx)!;
+                },
+                3u32 => {
+                    code.try_cmp_rr64(Gpr64.rdx, Gpr64.rax)!;
+                    code.try_cmovcc_rr64(CondCode.g, Gpr64.rax, Gpr64.rdx)!;
+                },
+                4u32 => {
+                    code.try_cmp_rr64(Gpr64.rdx, Gpr64.rax)!;
+                    code.try_cmovcc_rr64(CondCode.b, Gpr64.rax, Gpr64.rdx)!;
+                },
+                _ => {
+                    code.try_cmp_rr64(Gpr64.rdx, Gpr64.rax)!;
+                    code.try_cmovcc_rr64(CondCode.a, Gpr64.rax, Gpr64.rdx)!;
+                },
             }
             code.try_add_ri32(Gpr64.rcx, 1i32)!;
             code.try_cmp_ri32(Gpr64.rcx, lanes.as(i32))!;
             map_enc(code.try_jcc_label(CondCode.b, loop_lbl))!;
-            lb match {
-                1u32 => code.try_movzx_r64_r8(Gpr64.rax, Gpr64.rax)!,
-                2u32 => code.try_movzx_r64_r16(Gpr64.rax, Gpr64.rax)!,
-                4u32 => code.try_mov_rr32(Gpr64.rax, Gpr64.rax)!,
-                _ => {},
+            code.bind_label(done_lbl)! {
+                e => return error X86CodegenErr.EncodeFailure(e),
+            }
+            if not is_signed {
+                lb match {
+                    1u32 => code.try_movzx_r64_r8(Gpr64.rax, Gpr64.rax)!,
+                    2u32 => code.try_movzx_r64_r16(Gpr64.rax, Gpr64.rax)!,
+                    4u32 => code.try_mov_rr32(Gpr64.rax, Gpr64.rax)!,
+                    _ => {},
+                }
             }
             true
         },
