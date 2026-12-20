@@ -170,13 +170,17 @@ fn members(fc: *Fcu<>, t: TermId, names: bool, input: ?UnitInput) -> ?Vec<Compti
 
         if file.owner(d)?.item_tag == .enum_def {
             var variants = Vec<luna_hir.HirNodeId>.new();
-            infra_headers.leaves(file, id, variants.ref, 0u32)! {
+            var paths = infra_headers.VariantPaths { strings: fc.strings }
+            infra_headers.leaves(file, id, variants.ref, 0u32, .paths = paths.ref)! {
                 _ => return null,
             }
 
-            return null while variants.len() != count;
+            return null while variants.len() != count or paths.names.len() != count;
             for i in 0usize..count {
-                let name = file.hir.node(variants.get(i)?)?.name?;
+                let full_name = paths.names.get_ref(i)?;
+                let name = fc.strings.intern(full_name.as_str())! {
+                    _ => return null,
+                }
                 fields
                     .push(ComptimeVal.from_term_id(pool.alloc_term(RawTermTag.val_symbol, name.raw_u32())));
             }
@@ -1028,4 +1032,53 @@ test bounded_stack_bytes_certifies_bounded_and_rejects_recursive_functions {
     }
     let rec_term = rec_val.unwrap();
     std.panic.assert_eq(pool.tag_of(rec_term), RawTermTag.val_opt_none);
+}
+
+test multilevel_enum_reflection_and_header_names_use_full_dotted_paths {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let source =
+        "const sym: comptime fn(str) -> Symbol = .str_to_symbol'builtin; "
+        "enum Tree { top, a.{ b.{ c(u32), d, s { x: u8, }, }, leaf, }, } "
+        "comptime fn check_names() -> bool { "
+        "    Type.predicates.has_field(Tree, sym(\"top\")) "
+        "        and Type.predicates.has_field(Tree, sym(\"a.b.c\")) "
+        "        and Type.predicates.has_field(Tree, sym(\"a.b.d\")) "
+        "        and Type.predicates.has_field(Tree, sym(\"a.b.s\")) "
+        "        and Type.predicates.has_field(Tree, sym(\"a.leaf\")) "
+        "        and not Type.predicates.has_field(Tree, sym(\"c\")) "
+        "} "
+        "const ok: bool = check_names();";
+    let file = expr_tests.frontend(source, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    var pt = PerThread<fc.ref>.new(0u8);
+    infra_tests.register(input, pt.ref);
+
+    -- Published FCU field_names and reflection `members(names = true)` both store full dotted paths.
+    let tree_decl = infra_tests.find(fc.ref, input, "Tree");
+    let tree_ty = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, tree_decl.raw_u32());
+    let expected = ["top", "a.b.c", "a.b.d", "a.b.s", "a.leaf"];
+    std.panic.assert_eq(fc.ref.field_count(tree_decl), expected.len());
+    let reflected = members(fc.ref, tree_ty, true, input).unwrap();
+    std.panic.assert_eq(reflected.len(), expected.len());
+    for i in 0usize..expected.len() {
+        let (sym, _) = fc.ref.decls.named_field(tree_decl, i).unwrap();
+        std.panic.assert_eq(fc.ref.strings.get(sym).unwrap(), expected[i].*);
+        let ref_term = reflected.get(i).unwrap().as_term_id().unwrap();
+        let ref_sym = luna_base.SymId.new(fc.ref.pool.data_of(ref_term)).unwrap();
+        std.panic.assert_eq(fc.ref.strings.get(ref_sym).unwrap(), expected[i].*);
+    }
+
+    -- Comptime `.type_has_field'builtin` queries match dotted paths and reject bare leaf names.
+    let checker = infra_tests.find(fc.ref, input, "check_names");
+    let body = freeze.elaborate_and_publish_body(pt.ref, input, checker)# {
+        luna_base.emit_diag(d) => std.panic.panic("check_names {} {}", d.code.number, d.message.as_str()),
+    }
+    body.unwrap();
+    let ok_decl = infra_tests.find(fc.ref, input, "ok");
+    let val = infra_eval.elaborate_const_val(pt.ref, input, ok_decl)# {
+        luna_base.emit_diag(d) => std.panic.panic("ok {} {}", d.code.number, d.message.as_str()),
+    }
+    std.panic.assert_eq(val.unwrap(), TermId.val_true);
 }

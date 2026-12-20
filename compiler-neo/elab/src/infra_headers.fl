@@ -330,7 +330,9 @@ fn fields(binder: *Binder, layout: ?NominalKind, encoding: ?luna_pool.EnumRepr) 
 
     if kind == .enumeration {
         var variants = Vec<HirNodeId>.new();
-        leaves(binder.input.*, item, variants.ref, 0u32)!;
+        var paths = VariantPaths { strings: binder.fc.*.strings }
+        leaves(binder.input.*, item, variants.ref, 0u32, .paths = paths.ref)!;
+        return error ElabErr.InvalidDeclaration while paths.names.len() != variants.len();
         let enum_base = if encoding is repr? do { repr.base } else { null }
 
         for i in 0usize..variants.len() {
@@ -345,7 +347,11 @@ fn fields(binder: *Binder, layout: ?NominalKind, encoding: ?luna_pool.EnumRepr) 
                 .leaf = leaf,
                 .width = width,
             )!;
-            names.push(h.node(variant).unwrap().name.unwrap_or(luna_base.SymId.empty));
+            let full_name = paths.names.get_ref(i).ok_or(ElabErr.InvalidDeclaration)!;
+            let sym = binder.fc.*.strings.intern(full_name.as_str())! {
+                _ => return error ElabErr.BudgetExhausted,
+            }
+            names.push(sym);
         }
     }
 
