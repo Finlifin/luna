@@ -345,25 +345,23 @@ where
 
                 let tag = pool.tag_of(raw);
                 let axis = code % 0x80000000u32;
-                if
-                    raw == subject
-                        and not value.has_runtime_env()
-                        and (tag matches .bound or .bound_large or .rigid_type)
-                        and type_predicates.type_qualifier(tag, axis).is_some()
-                {
-                    self.open_qualifier.* = ImplRequirement.test_type(raw, axis);
+                let open_term = overlay.abstract_head(tag) or tag == luna_pool.RawTermTag.comptime_call;
+                let known_axis = if axis < 16u32 {
+                    type_predicates.type_qualifier(tag, axis).is_some()
+                } else {
+                    axis < 32u32
                 }
-                if overlay.abstract_head(tag) {
+                if open_term {
                     return while self.ptc.*.proven_type_pred(pool, raw, code);
                     return error TrialErr.Rejected while self
                         .ptc
                         .*
                         .proven_type_pred(pool, raw, code +% 0x80000000u32);
+                    if known_axis {
+                        self.open_qualifier.* = ImplRequirement.test_type(raw, axis);
+                    }
+                    return error TrialErr.Failed(.unresolved_requirement(.unprovable));
                 }
-                return error TrialErr
-                    .Failed(
-                        .unresolved_requirement(.unprovable),
-                    ) while overlay.abstract_head(tag) or tag == luna_pool.RawTermTag.comptime_call;
                 let verdict = if axis < 16u32 {
                     type_predicates.type_qualifier(tag, axis)
                 } else {

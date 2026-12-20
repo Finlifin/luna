@@ -275,7 +275,10 @@ where
             at += width;
             continue while width != 1usize;
             let .test_type(subject, axis) = item else { continue; }
-            let implied = axis == code or (code == 19u32 and (axis == 20u32 or axis == 21u32));
+            let implied =
+                axis == code
+                    or (code == 19u32 and (axis == 20u32 or axis == 21u32))
+                    or (axis == 0x80000013u32 and (code == 0x80000014u32 or code == 0x80000015u32));
             continue while not implied;
             return true while subject == term
                 or self.prove_in(.ty_eq(subject, term), pool, 4096u32).outcome matches .proved(_);

@@ -96,7 +96,41 @@ where
     PA :- Allocator,
     quote pa: lift *PA,
 {
-    fn evidence(*self, subject: TypeRef, key: ResourceKind, .caller: ?*bool = null) -> !ResourceErr bool {
+    fn evidence(*self, subject: TypeRef, key: ResourceKind, .caller: ?*bool = null) -> !ResourceErr bool =
+        self.evidence_at(subject, key, 0u32, .caller = caller);
+
+    fn evidence_under_guard(
+        *self,
+        subject: TypeRef,
+        key: ResourceKind,
+        depth: u32,
+        guard: ImplRequirement,
+        reason: ResourceErr,
+    ) -> !ResourceErr bool {
+        let ptc = self.search.ptc.*;
+        let mark = ptc.checkpoint();
+        let accepted = ptc.assume_guard(self.search.unit.*.pool, [guard].as_slice())! {
+            _ => {
+                ptc.rollback(mark);
+                return error reason;
+            },
+        }
+        if not accepted {
+            ptc.rollback(mark);
+            return error reason;
+        }
+        let result = self.evidence_at(subject, key, depth);
+        ptc.rollback(mark);
+        result
+    }
+
+    fn evidence_at(
+        *self,
+        subject: TypeRef,
+        key: ResourceKind,
+        depth: u32,
+        .caller: ?*bool = null,
+    ) -> !ResourceErr bool {
         let id? = self.search.world.*.lookup(.resource(key)) else {
             -- In standalone mode the builtin package is absent. Supply only
             -- its primitive descriptor contracts. No aggregate derives Copy
@@ -147,6 +181,20 @@ where
                     and (key matches .clone)
                     and copyable_scalar(self.search.unit.*.pool, subject.core),
             .budget_exceeded => error ResourceErr.BudgetExceeded,
+            -- A capability guarded by an open unary type predicate holds
+            -- universally iff it holds under both polarities. Splitting per
+            -- capability query stays linear in the number of type parameters
+            -- and never weakens Drop/Linear soundness.
+            .unresolved_requirement(.unprovable) if key matches .copy or .clone or .send or .sync => {
+                let reason = ResourceErr.Unresolved(subject, key, result.outcome);
+                let gate? = self.search.open_qualifier.* else { return error reason; }
+                let .test_type(t, axis) = gate else { return error reason; }
+                return error ResourceErr.BudgetExceeded while depth >= 32u32;
+                let opposite = ImplRequirement.test_type(t, axis + 0x80000000u32);
+                let yes = self.evidence_under_guard(subject, key, depth + 1u32, gate, reason)!;
+                let no = self.evidence_under_guard(subject, key, depth + 1u32, opposite, reason)!;
+                yes and no
+            },
             _ => error ResourceErr.Unresolved(subject, key, result.outcome),
         }
     }
