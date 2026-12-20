@@ -100,6 +100,16 @@ pub use ops.{
     unpack_agg_field_bit_off,
     unpack_agg_field_bit_width,
 }
+pub use slp.{
+    DEFAULT_SLP_MAX_TREE_DEPTH,
+    DEFAULT_SLP_WIDTH_BYTES,
+    SlpConfig,
+    SlpReport,
+    slp_vectorize_graph,
+    slp_vectorize_region,
+    try_slp_vectorize_graph,
+    try_slp_vectorize_region,
+}
 pub use spl_liveness.{
     AtomGenDef,
     LivenessResult,
@@ -123,6 +133,32 @@ pub use spl_liveness.{
     try_run_spl_liveness,
 }
 pub use tx.{FlowMark, FlowTx}
+pub use unroll.{
+    CountedThetaInfo,
+    DEFAULT_UNROLL_EST_BYTES_PER_COPY,
+    DEFAULT_UNROLL_FACTOR,
+    DEFAULT_UNROLL_MAX_BODY_NODES,
+    DEFAULT_UNROLL_MAX_UNROLLED_NODES,
+    UnrollConfig,
+    UnrollReport,
+    analyze_counted_theta,
+    try_unroll_counted_loops,
+    try_unroll_counted_theta,
+    unroll_counted_loops,
+    unroll_counted_theta,
+}
+pub use vectorize.{
+    DEFAULT_VECTOR_WIDTH_BYTES,
+    DEFAULT_VEC_MAX_BODY_NODES,
+    VectorizeConfig,
+    VectorizeReport,
+    auto_vectorize_loops,
+    auto_vectorize_scan_loops,
+    try_auto_vectorize_loops,
+    try_auto_vectorize_scan_loops,
+    try_vectorize_loop,
+    vectorize_loop,
+}
 pub use views.{
     ConstNodePayload,
     DialectNodePayload,

@@ -1,0 +1,1570 @@
+{-
+    `luna_flow_ir.slp` — 自底向上直线 SLP（Superword-Level Parallelism）自动向量化打包器。
+
+    核心不变量（对齐 Proposal 0013 `max-opt` 与 `#682` `[simd-subop-contract]`）：
+    - 在单个平坦 `FlowRegionId` 内扫描基址相同、字节偏移连续的 4/8/16/32 路独立标量 `mem_store`
+      种子（覆盖 `4x u64/i64 = 32B`、`8x u32/i32 = 32B`、`4x u32/i32 = 16B`、`8x u16 = 16B`、
+      `16x u8 = 16B`、`32x u8 = 32B`）；
+    - 自底向上递归构建同构 SLP 树：自动识别连续 `mem_load` 打包（`simd_mem.loadu`）、同构纯
+      `int_binary` / `int_unary(bit_not)` 打包（`simd_op`，支持交换律操作数对齐）与全路一致的
+      广播节点（`simd_op.splat`）；
+    - **严格 HO-DOSL 无别名与单用途守卫**：跨度区间 `[min_pos ..= max_pos]` 内所有非本树带状态节点
+      必须经 HO-DOSL `StateChainKind.mem_disjoint(k)` 严格分离（或为纯只读），且被吸收的标量节点
+      在外部零额外消费者，绝不破坏内存顺序或遗留悬空引用；
+    - 全程包裹 `Linear FlowTx` 事务并通过 `verify_flow_graph` 验真，失败零污染回滚。
+-}
+use errors.FlowErr;
+use graph.{FlowGraph, FlowNodeHotRow}
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use lower_iir.verify_flow_graph;
+use luna_base.deliver_domain_alloc;
+use luna_pool.TypeId;
+use ops.{FlowIntBinOp, FlowOpKind, OverflowMode, SimdMemMode, SimdSubOp, StateChainKind, purity_rank}
+use std.mem.{AllocErr, Allocator, DecideAllocErr}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+use unroll.{flow_const_int_of, try_collect_region_node_ids, try_emit_const_int}
+use vectorize.{try_emit_ptr_elem, try_emit_simd_mem, try_emit_simd_op}
+
+pub const DEFAULT_SLP_MAX_TREE_DEPTH: u32 = 8u32;
+pub const DEFAULT_SLP_WIDTH_BYTES: u32 = 32u32;
+
+-- 对齐 `#682` 扩展 `SimdSubOp` 编号
+const SIMD_SUB_MUL: u32 = 31u32;
+const SIMD_SUB_SHL_IMM: u32 = 33u32;
+const SIMD_SUB_SHR_U_IMM: u32 = 34u32;
+const SIMD_SUB_SAR_S_IMM: u32 = 35u32;
+const SIMD_SUB_SHL_VEC: u32 = 36u32;
+const SIMD_SUB_SHR_U_VEC: u32 = 37u32;
+const SIMD_SUB_SAR_S_VEC: u32 = 38u32;
+const SIMD_SUB_ROTR_IMM: u32 = 39u32;
+
+pub struct SlpConfig {
+    pub max_tree_depth: u32,
+    pub prefer_width_bytes: u32,
+}
+
+derive Clone, Copy, Eq, Debug for SlpConfig;
+
+unsafe impl Send for SlpConfig {}
+
+unsafe impl Sync for SlpConfig {}
+
+impl SlpConfig {
+    pub const DEFAULT: Self = Self {
+        max_tree_depth: DEFAULT_SLP_MAX_TREE_DEPTH,
+        prefer_width_bytes: DEFAULT_SLP_WIDTH_BYTES,
+    }
+}
+
+pub struct SlpReport {
+    pub regions_scanned: u32,
+    pub bundles_emitted: u32,
+    pub scalar_stores_bundled: u32,
+    pub scalar_loads_bundled: u32,
+    pub scalar_alu_bundled: u32,
+    pub skipped_aliasing: u32,
+    pub skipped_non_isomorphic: u32,
+}
+
+derive Clone, Copy, Eq, Debug for SlpReport;
+
+unsafe impl Send for SlpReport {}
+
+unsafe impl Sync for SlpReport {}
+
+impl SlpReport {
+    pub const EMPTY: Self = Self {
+        regions_scanned: 0u32,
+        bundles_emitted: 0u32,
+        scalar_stores_bundled: 0u32,
+        scalar_loads_bundled: 0u32,
+        scalar_alu_bundled: 0u32,
+        skipped_aliasing: 0u32,
+        skipped_non_isomorphic: 0u32,
+    }
+}
+
+struct ConstOffsetAddr {
+    base_val: FlowValId,
+    elem_bytes: u32,
+    byte_off: i64,
+}
+
+derive Clone, Copy, Eq, Debug for ConstOffsetAddr;
+
+struct StoreCand {
+    nid: FlowNodeId,
+    pos: usize,
+    addr: ConstOffsetAddr,
+    val: FlowValId,
+    state_chain: ?StateChainId,
+    ty: TypeId,
+}
+
+derive Clone, Copy, Eq, Debug for StoreCand;
+
+enum SlpNodeKind {
+    splat { scalar_val: FlowValId, const_imm: ?u64 },
+    load_bundle { base_val: FlowValId, byte_off: i64, elem_bytes: u32, state_chain: ?StateChainId },
+    alu_bundle { simd_sub: u32, imm: u32, is_unary_imm: bool, lhs_idx: usize, rhs_idx: ?usize },
+    not_bundle { src_idx: usize },
+}
+
+derive Clone, Copy, Eq, Debug for SlpNodeKind;
+
+struct SlpLoadBundleMeta {
+    base_val: FlowValId,
+    byte_off: i64,
+    state_chain: ?StateChainId,
+    max_pos: usize,
+    all_before_same_lane_store: bool,
+}
+
+derive Clone, Copy, Eq, Debug for SlpLoadBundleMeta;
+
+-- 解析常量偏移基址：`base + extra_disp`、`ptr_field(base, off)`、`ptr_elem(base, const_idx, scale, disp)`、`int_add(base, const_off)`
+fn resolve_const_offset_addr(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    ptr_val: FlowValId,
+    extra_disp: i32,
+    elem_bytes: u32,
+) -> ?ConstOffsetAddr
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if ptr_val.is_region_arg() {
+        return ConstOffsetAddr { base_val: ptr_val, elem_bytes: elem_bytes, byte_off: extra_disp.as(i64) }
+    }
+    let nid? = FlowNodeId.from_index(ptr_val.slot_index()) else {
+        return ConstOffsetAddr { base_val: ptr_val, elem_bytes: elem_bytes, byte_off: extra_disp.as(i64) }
+    }
+    let hot? = graph.hot_row(nid) else {
+        return ConstOffsetAddr { base_val: ptr_val, elem_bytes: elem_bytes, byte_off: extra_disp.as(i64) }
+    }
+    if hot.flags.is_dead or not hot.flags.is_packet or hot.region.raw_u32() != region.raw_u32() {
+        return ConstOffsetAddr { base_val: ptr_val, elem_bytes: elem_bytes, byte_off: extra_disp.as(i64) }
+    }
+    let pkt? = graph.decode_packet(nid) else {
+        return ConstOffsetAddr { base_val: ptr_val, elem_bytes: elem_bytes, byte_off: extra_disp.as(i64) }
+    }
+
+    hot.op match {
+        .ptr_field => {
+            if pkt.val_in.len_usize() >= 1usize {
+                let inner_v = graph.packet_val_in(pkt, 0usize)?;
+                let f_off = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32).as(i64);
+                let inner = resolve_const_offset_addr(graph, region, inner_v, 0i32, elem_bytes)?;
+                let sum = inner.byte_off.checked_add(f_off)?.checked_add(extra_disp.as(i64))?;
+                return ConstOffsetAddr { base_val: inner.base_val, elem_bytes: elem_bytes, byte_off: sum }
+            }
+            ConstOffsetAddr { base_val: ptr_val, elem_bytes: elem_bytes, byte_off: extra_disp.as(i64) }
+        },
+        .ptr_elem => {
+            if pkt.val_in.len_usize() == 2usize {
+                let base_v = graph.packet_val_in(pkt, 0usize)?;
+                let idx_v = graph.packet_val_in(pkt, 1usize)?;
+                if flow_const_int_of(graph, idx_v) is idx_c? do {
+                    let scale = graph.packet_aux(pkt, 0usize).unwrap_or(elem_bytes).as(i64);
+                    let p_disp = graph.packet_aux(pkt, 1usize).unwrap_or(0u32)'bitvec.as(i32).as(i64);
+                    let scaled = idx_c'bitvec.as(i64).checked_mul(scale)?;
+                    let total = scaled.checked_add(p_disp)?.checked_add(extra_disp.as(i64))?;
+                    return ConstOffsetAddr { base_val: base_v, elem_bytes: elem_bytes, byte_off: total }
+                }
+            }
+            ConstOffsetAddr { base_val: ptr_val, elem_bytes: elem_bytes, byte_off: extra_disp.as(i64) }
+        },
+        .int_binary => {
+            if
+                pkt.val_in.len_usize() == 2usize
+                    and graph.packet_aux(pkt, 0usize) == FlowIntBinOp.int_add.code()
+            {
+                let lhs = graph.packet_val_in(pkt, 0usize)?;
+                let rhs = graph.packet_val_in(pkt, 1usize)?;
+                if flow_const_int_of(graph, rhs) is off? do {
+                    let inner = resolve_const_offset_addr(graph, region, lhs, 0i32, elem_bytes)?;
+                    let sum =
+                        inner.byte_off.checked_add(off'bitvec.as(i64))?.checked_add(extra_disp.as(i64))?;
+                    return ConstOffsetAddr {
+                        base_val: inner.base_val,
+                        elem_bytes: elem_bytes,
+                        byte_off: sum,
+                    }
+                }
+                if flow_const_int_of(graph, lhs) is off? do {
+                    let inner = resolve_const_offset_addr(graph, region, rhs, 0i32, elem_bytes)?;
+                    let sum =
+                        inner.byte_off.checked_add(off'bitvec.as(i64))?.checked_add(extra_disp.as(i64))?;
+                    return ConstOffsetAddr {
+                        base_val: inner.base_val,
+                        elem_bytes: elem_bytes,
+                        byte_off: sum,
+                    }
+                }
+            }
+            ConstOffsetAddr { base_val: ptr_val, elem_bytes: elem_bytes, byte_off: extra_disp.as(i64) }
+        },
+        _ => ConstOffsetAddr { base_val: ptr_val, elem_bytes: elem_bytes, byte_off: extra_disp.as(i64) },
+    }
+}
+
+-- 提取单一状态链并校验 `state_out` 与 `state_in` 一致（store 强制 `state_in == state_out` 单链，杜绝丢弃/改写不同状态链）
+fn single_state_chain_of(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nid: FlowNodeId,
+    require_matching_store_out: bool,
+) -> Tuple<bool, ?StateChainId>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let pkt? = graph.decode_packet(nid) else { return (false, null); }
+    let n_in = pkt.state_in.len_usize();
+    let n_out = pkt.state_out.len_usize();
+    if require_matching_store_out {
+        return (false, null) while n_in != 1usize or n_out != 1usize;
+        let si? = graph.packet_state_in(pkt, 0usize) else { return (false, null); }
+        let so? = graph.packet_state_out(pkt, 0usize) else { return (false, null); }
+        return (false, null) while si.raw_u32() != so.raw_u32();
+        return (true, si);
+    }
+    if n_in == 0usize {
+        return (false, null) while n_out != 0usize;
+        return (true, null);
+    }
+    if n_in == 1usize {
+        let si? = graph.packet_state_in(pkt, 0usize) else { return (false, null); }
+        if n_out == 0usize {
+            return (true, si);
+        }
+        if n_out == 1usize {
+            let so? = graph.packet_state_out(pkt, 0usize) else { return (false, null); }
+            return (false, null) while si.raw_u32() != so.raw_u32();
+            return (true, si);
+        }
+    }
+    (false, null)
+}
+
+fn opt_chain_eq(a: ?StateChainId, b: ?StateChainId) -> bool {
+    (a, b) match {
+        (null, null) => true,
+        (ca?, cb?) => ca.raw_u32() == cb.raw_u32(),
+        _ => false,
+    }
+}
+
+fn chains_disjoint(graph: *FlowGraph<.A = A, .allocator = alloc>, a: StateChainId, b: StateChainId) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let ka? = graph.state_chain_kind(a) else { return false; }
+    let kb? = graph.state_chain_kind(b) else { return false; }
+    (ka, kb) match {
+        (.mem_disjoint(ga), .mem_disjoint(gb)) => ga != gb,
+        _ => false,
+    }
+}
+
+fn contains_nid(nodes: Slice<FlowNodeId>, nid: FlowNodeId) -> bool {
+    let raw = nid.raw_u32();
+    for i in 0usize..nodes.len() {
+        return true while nodes[i].*.raw_u32() == raw;
+    }
+    false
+}
+
+-- 检查节点 `target_nid` 在整个 `graph` 中是否仅被 `allowed_users` 内的节点消费（且不是区域结果口）
+fn node_only_used_inside_set(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    target_nid: FlowNodeId,
+    allowed_users: Slice<FlowNodeId>,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let target_val? = FlowValId.out_at(target_nid.raw_u32()) else { return false; }
+    let traw = target_val.raw_u32();
+
+    -- 绝不可消除仍在任意区域结果口被引用的节点
+    for r in 0usize..graph.region_count() {
+        let rid? = FlowRegionId.from_index(r) else { continue; }
+        let rrow? = graph.region_row(rid) else { continue; }
+        for rk in 0usize..rrow.results.len_usize() {
+            return false while graph.extra_word(rrow.results.start_usize() + rk) == traw;
+        }
+    }
+
+    for i in 0usize..graph.node_count() {
+        let nid? = FlowNodeId.from_index(i) else { continue; }
+        continue while contains_nid(allowed_users, nid);
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead or not hot.flags.is_packet;
+        let pkt? = graph.decode_packet(nid) else { continue; }
+        for vi in 0usize..pkt.val_in.len_usize() {
+            if graph.packet_val_in(pkt, vi) is fv? do {
+                return false while fv.raw_u32() == traw;
+            }
+        }
+    }
+    true
+}
+
+-- 查找节点在当前区域有序节点数组 `reg_nodes` 中的索引
+fn find_node_pos(reg_nodes: Slice<FlowNodeId>, nid: FlowNodeId) -> ?usize {
+    let raw = nid.raw_u32();
+    for i in 0usize..reg_nodes.len() {
+        return i while reg_nodes[i].*.raw_u32() == raw;
+    }
+    null
+}
+
+-- 将 SLP 标量二元操作映射到 `SimdSubOp` 编码（校验 `SimdSubOp.decode` 可用）
+fn map_slp_binop(bin_op: FlowIntBinOp, lane_bits: u32, rhs_const_opt: ?u64) -> ?Tuple<u32, u32, bool> {
+    let res: ?Tuple<u32, u32, bool> = bin_op match {
+        .int_add => (SimdSubOp.add.code(), 0u32, false),
+        .int_sub => (SimdSubOp.sub.code(), 0u32, false),
+        .int_mul =>
+            if lane_bits == 32u32 or lane_bits == 64u32 { (SIMD_SUB_MUL, 0u32, false) } else { null },
+        .bit_and => (SimdSubOp.bit_and.code(), 0u32, false),
+        .bit_or => (SimdSubOp.bit_or.code(), 0u32, false),
+        .bit_xor => (SimdSubOp.bit_xor.code(), 0u32, false),
+        .bit_andn => (SimdSubOp.bit_andnot.code(), 0u32, false),
+        .bit_shl => {
+            if lane_bits != 32u32 and lane_bits != 64u32 {
+                null
+            } else if rhs_const_opt is k? do {
+                (SIMD_SUB_SHL_IMM, k.as(u32), true)
+            } else {
+                (SIMD_SUB_SHL_VEC, 0u32, false)
+            }
+        },
+        .bit_shr => {
+            if lane_bits == 8u32 {
+                if rhs_const_opt == 4u64 { (SimdSubOp.srl_nibble.code(), 0u32, true) } else { null }
+            } else if lane_bits == 32u32 or lane_bits == 64u32 {
+                if rhs_const_opt is k? do {
+                    (SIMD_SUB_SHR_U_IMM, k.as(u32), true)
+                } else {
+                    (SIMD_SUB_SHR_U_VEC, 0u32, false)
+                }
+            } else {
+                null
+            }
+        },
+        .bit_sar => {
+            if lane_bits != 32u32 {
+                null
+            } else if rhs_const_opt is k? do {
+                (SIMD_SUB_SAR_S_IMM, k.as(u32), true)
+            } else {
+                (SIMD_SUB_SAR_S_VEC, 0u32, false)
+            }
+        },
+        .bit_rotr => {
+            if lane_bits != 32u32 and lane_bits != 64u32 {
+                null
+            } else if rhs_const_opt is k? do {
+                (SIMD_SUB_ROTR_IMM, k.as(u32), true)
+            } else {
+                null
+            }
+        },
+        _ => null,
+    }
+    let (code, imm, is_unary) = res?;
+    return null while SimdSubOp.decode(code).is_none();
+    (code, imm, is_unary)
+}
+
+pure fn binop_is_commutative(op: FlowIntBinOp) -> bool {
+    op match {
+        .int_add or .int_mul or .bit_and or .bit_or or .bit_xor => true,
+        _ => false,
+    }
+}
+
+-- 检查 `vals` 是否全部指向同一 `FlowValId` 或全部是等值 `const_int`
+fn match_all_splat(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    vals: Slice<FlowValId>,
+) -> ?Tuple<FlowValId, ?u64>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return null while vals.is_empty();
+    let v0 = vals[0usize].*;
+    var all_same_id = true;
+    for i in 1usize..vals.len() {
+        if vals[i].*.raw_u32() != v0.raw_u32() {
+            all_same_id = false;
+            break;
+        }
+    }
+    if all_same_id {
+        return (v0, flow_const_int_of(graph, v0));
+    }
+    let c0? = flow_const_int_of(graph, v0) else { return null; }
+    for i in 1usize..vals.len() {
+        return null while flow_const_int_of(graph, vals[i].*) != c0;
+    }
+    (v0, c0)
+}
+
+struct SlpTreeNode {
+    kind: SlpNodeKind,
+    ty: TypeId,
+}
+
+derive Clone, Copy, Eq, Debug for SlpTreeNode;
+
+-- 校验 `vals[0..lanes]` 为互异且位于 `region` 内的连续 `mem_load`
+fn match_contiguous_loads(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    reg_nodes: Slice<FlowNodeId>,
+    vals: Slice<FlowValId>,
+    elem_bytes: u32,
+    seed_store_pos: Slice<usize>,
+    out_nids: *Vec<FlowNodeId, .A = A, .allocator = alloc>,
+) -> !AllocErr ?Tuple<SlpLoadBundleMeta, usize, TypeId>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n = vals.len();
+    return null while n < 2usize or n != seed_store_pos.len();
+
+    var base_opt: ?FlowValId = null;
+    var off0: i64 = 0i64;
+    var chain0: ?StateChainId = null;
+    var min_pos = reg_nodes.len();
+    var max_pos: usize = 0usize;
+    var all_before_lane_store = true;
+    var ty0: ?TypeId = null;
+    var seen = Vec<FlowNodeId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+
+    for i in 0usize..n {
+        let fv = vals[i].*;
+        return null while fv.is_region_arg();
+        let nid? = FlowNodeId.from_index(fv.slot_index()) else { return null; }
+        return null while contains_nid(seen.as_slice(), nid);
+        let pos? = find_node_pos(reg_nodes, nid) else { return null; }
+        let hot? = graph.hot_row(nid) else { return null; }
+        return null while hot.flags.is_dead
+            or hot.flags.is_volatile
+            or not hot.flags.is_packet
+            or hot.op.code() != FlowOpKind.mem_load.code()
+            or hot.region.raw_u32() != region.raw_u32();
+        let pkt? = graph.decode_packet(nid) else { return null; }
+        let width_h = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+        return null while width_h != elem_bytes;
+        let extra_disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
+        let ptr_v? = graph.packet_val_in(pkt, 0usize) else { return null; }
+        let addr? = resolve_const_offset_addr(graph, region, ptr_v, extra_disp, elem_bytes) else {
+            return null;
+        }
+        let (ok_st, ch) = single_state_chain_of(graph, nid, false);
+        return null while not ok_st;
+
+        if i == 0usize {
+            base_opt = addr.base_val;
+            off0 = addr.byte_off;
+            chain0 = ch;
+            ty0 = hot.result_ty;
+        } else {
+            let b0 = base_opt.unwrap();
+            return null while addr.base_val.raw_u32() != b0.raw_u32();
+            return null while addr.byte_off != off0 + (i.as(i64) * elem_bytes.as(i64));
+            return null while not opt_chain_eq(chain0, ch);
+        }
+        if pos < min_pos {
+            min_pos = pos;
+        }
+        if pos > max_pos {
+            max_pos = pos;
+        }
+        if pos >= seed_store_pos[i].* {
+            all_before_lane_store = false;
+        }
+        seen.try_push(nid)!;
+    }
+
+    for i in 0usize..seen.len() {
+        out_nids.try_push(seen[i].*)!;
+    }
+    (
+        SlpLoadBundleMeta {
+            base_val: base_opt.unwrap(),
+            byte_off: off0,
+            state_chain: chain0,
+            max_pos: max_pos,
+            all_before_same_lane_store: all_before_lane_store,
+        },
+        min_pos,
+        ty0.unwrap(),
+    )
+}
+
+-- 自底向上递归构建同构 SLP 树；成功返回 `(根节点下标, 子树最小节点位置)`
+fn try_build_slp_subtree(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    reg_nodes: Slice<FlowNodeId>,
+    vals: Slice<FlowValId>,
+    elem_bytes: u32,
+    seed_store_pos: Slice<usize>,
+    depth: u32,
+    max_depth: u32,
+    cur_min_pos: usize,
+    tree: *Vec<SlpTreeNode, .A = A, .allocator = alloc>,
+    absorbed_loads: *Vec<FlowNodeId, .A = A, .allocator = alloc>,
+    absorbed_alu: *Vec<FlowNodeId, .A = A, .allocator = alloc>,
+    load_metas: *Vec<SlpLoadBundleMeta, .A = A, .allocator = alloc>,
+) -> !AllocErr ?Tuple<usize, usize>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return null while depth > max_depth or vals.len() < 2usize;
+    let lane_bits = elem_bytes * 8u32;
+
+    -- 1. 全路等值广播 `splat`
+    if match_all_splat(graph, vals) is (sv, cimm)? do {
+        let ty = if not sv.is_region_arg() {
+            FlowNodeId.from_index(sv.slot_index()).and_then(|n| graph.result_ty_of(n))
+        } else {
+            null
+        }
+        let fallback_ty = if not reg_nodes.is_empty() {
+            graph.result_ty_of(reg_nodes[0usize].*).unwrap()
+        } else {
+            return null;
+        }
+        let idx = tree.len();
+        tree
+            .try_push(
+                SlpTreeNode {
+                    kind: SlpNodeKind.splat { scalar_val: sv, const_imm: cimm },
+                    ty: ty.unwrap_or(fallback_ty),
+                },
+            )!;
+        return (idx, cur_min_pos);
+    }
+
+    -- 2. 连续 `mem_load` 打包
+    var ld_nids = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+    if
+        match_contiguous_loads(
+            graph,
+            region,
+            reg_nodes,
+            vals,
+            elem_bytes,
+            seed_store_pos,
+            ld_nids.ref,
+        )! is (meta, ld_min_pos, ld_ty)? do
+    {
+        for i in 0usize..ld_nids.len() {
+            return null while contains_nid(absorbed_loads.as_slice(), ld_nids[i].*);
+        }
+        for i in 0usize..ld_nids.len() {
+            absorbed_loads.try_push(ld_nids[i].*)!;
+        }
+        let next_min = if ld_min_pos < cur_min_pos { ld_min_pos } else { cur_min_pos }
+        load_metas.try_push(meta)!;
+        let idx = tree.len();
+        tree
+            .try_push(
+                SlpTreeNode {
+                    kind: SlpNodeKind.load_bundle {
+                        base_val: meta.base_val,
+                        byte_off: meta.byte_off,
+                        elem_bytes: elem_bytes,
+                        state_chain: meta.state_chain,
+                    },
+                    ty: ld_ty,
+                },
+            )!;
+        return (idx, next_min);
+    }
+
+    -- 3. 同构纯 `int_unary(bit_not)` 打包
+    let n = vals.len();
+    var all_not = true;
+    var not_nids = Vec<FlowNodeId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var not_srcs = Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var not_ty: ?TypeId = null;
+    for i in 0usize..n {
+        let fv = vals[i].*;
+        if fv.is_region_arg() {
+            all_not = false;
+            break;
+        }
+        let nid? = FlowNodeId.from_index(fv.slot_index()) else {
+            all_not = false;
+            break;
+        }
+        if contains_nid(not_nids.as_slice(), nid) or contains_nid(absorbed_alu.as_slice(), nid) {
+            all_not = false;
+            break;
+        }
+        if find_node_pos(reg_nodes, nid).is_none() {
+            all_not = false;
+            break;
+        }
+        let hot? = graph.hot_row(nid) else {
+            all_not = false;
+            break;
+        }
+        if
+            hot.flags.is_dead
+                or hot.flags.has_state_edge
+                or not hot.flags.no_trap
+                or purity_rank(hot.flags.purity()) < 4u8
+                or not hot.flags.is_packet
+                or hot.op.code() != FlowOpKind.int_unary.code()
+                or hot.region.raw_u32() != region.raw_u32()
+        {
+            all_not = false;
+            break;
+        }
+        let pkt? = graph.decode_packet(nid) else {
+            all_not = false;
+            break;
+        }
+        if graph.packet_aux(pkt, 0usize).unwrap_or(0u32) != 1u32 {
+            all_not = false;
+            break;
+        }
+        let sv? = graph.packet_val_in(pkt, 0usize) else {
+            all_not = false;
+            break;
+        }
+        not_nids.try_push(nid)!;
+        not_srcs.try_push(sv)!;
+        not_ty = hot.result_ty;
+    }
+    if all_not {
+        let saved_tree = tree.len();
+        let saved_ld = absorbed_loads.len();
+        let saved_alu = absorbed_alu.len();
+        let saved_ch = load_metas.len();
+        for i in 0usize..not_nids.len() {
+            absorbed_alu.try_push(not_nids[i].*)!;
+        }
+        if
+            try_build_slp_subtree(
+                graph,
+                region,
+                reg_nodes,
+                not_srcs.as_slice(),
+                elem_bytes,
+                seed_store_pos,
+                depth + 1u32,
+                max_depth,
+                cur_min_pos,
+                tree,
+                absorbed_loads,
+                absorbed_alu,
+                load_metas,
+            )! is (child_idx, child_min)? do
+        {
+            let idx = tree.len();
+            tree
+                .try_push(
+                    SlpTreeNode {
+                        kind: SlpNodeKind.not_bundle { src_idx: child_idx },
+                        ty: not_ty.unwrap(),
+                    },
+                )!;
+            return (idx, child_min);
+        }
+        tree.truncate(saved_tree);
+        absorbed_loads.truncate(saved_ld);
+        absorbed_alu.truncate(saved_alu);
+        load_metas.truncate(saved_ch);
+    }
+
+    -- 4. 同构纯 `int_binary` 打包（支持交换律操作数重排以对齐连续 load / splat）
+    var alu_nids = Vec<FlowNodeId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var lhs_vec = Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var rhs_vec = Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var op0_opt: ?FlowIntBinOp = null;
+    var alu_ty: ?TypeId = null;
+
+    for i in 0usize..n {
+        let fv = vals[i].*;
+        return null while fv.is_region_arg();
+        let nid? = FlowNodeId.from_index(fv.slot_index()) else { return null; }
+        return null while contains_nid(alu_nids.as_slice(), nid)
+            or contains_nid(absorbed_alu.as_slice(), nid);
+        return null while find_node_pos(reg_nodes, nid).is_none();
+        let hot? = graph.hot_row(nid) else { return null; }
+        return null while hot.flags.is_dead
+            or hot.flags.has_state_edge
+            or not hot.flags.no_trap
+            or purity_rank(hot.flags.purity()) < 4u8
+            or not hot.flags.is_packet
+            or hot.op.code() != FlowOpKind.int_binary.code()
+            or hot.region.raw_u32() != region.raw_u32();
+        let pkt? = graph.decode_packet(nid) else { return null; }
+        return null while pkt.val_in.len_usize() != 2usize;
+        let sub_raw? = graph.packet_aux(pkt, 0usize) else { return null; }
+        let bop? = FlowIntBinOp.from_code(sub_raw) else { return null; }
+        return null while bop.may_trap();
+        if pkt.aux.len_usize() >= 2usize {
+            let ov = graph.packet_aux(pkt, 1usize).unwrap_or(OverflowMode.wrapping.code());
+            return null while ov == OverflowMode.checked_trap.code()
+                or ov == OverflowMode.saturating.code();
+        }
+        if op0_opt is prev_op? do {
+            return null while prev_op.code() != bop.code();
+        } else {
+            op0_opt = bop;
+            alu_ty = hot.result_ty;
+        }
+        let lv? = graph.packet_val_in(pkt, 0usize) else { return null; }
+        let rv? = graph.packet_val_in(pkt, 1usize) else { return null; }
+        alu_nids.try_push(nid)!;
+        lhs_vec.try_push(lv)!;
+        rhs_vec.try_push(rv)!;
+    }
+
+    let bop? = op0_opt else { return null; }
+
+    -- 检测全路等常量右操作数（支持移位/旋转立即数编码）
+    let rhs_const: ?u64 = if match_all_splat(graph, rhs_vec.as_slice()) is (_, cimm)? do {
+        cimm
+    } else {
+        null
+    }
+    let (simd_sub, imm, is_unary_imm)? = map_slp_binop(bop, lane_bits, rhs_const) else { return null; }
+
+    let saved_tree = tree.len();
+    let saved_ld = absorbed_loads.len();
+    let saved_alu = absorbed_alu.len();
+    let saved_ch = load_metas.len();
+
+    for i in 0usize..alu_nids.len() {
+        absorbed_alu.try_push(alu_nids[i].*)!;
+    }
+
+    -- 尝试直连 `(lhs_vec, rhs_vec)`
+    let lhs_idx_opt =
+        try_build_slp_subtree(
+            graph,
+            region,
+            reg_nodes,
+            lhs_vec.as_slice(),
+            elem_bytes,
+            seed_store_pos,
+            depth + 1u32,
+            max_depth,
+            cur_min_pos,
+            tree,
+            absorbed_loads,
+            absorbed_alu,
+            load_metas,
+        )!;
+    if lhs_idx_opt is (l_idx, l_min)? do {
+        if is_unary_imm {
+            let idx = tree.len();
+            tree
+                .try_push(
+                    SlpTreeNode {
+                        kind: SlpNodeKind.alu_bundle {
+                            simd_sub: simd_sub,
+                            imm: imm,
+                            is_unary_imm: true,
+                            lhs_idx: l_idx,
+                            rhs_idx: null,
+                        },
+                        ty: alu_ty.unwrap(),
+                    },
+                )!;
+            return (idx, l_min);
+        }
+        let rhs_idx_opt =
+            try_build_slp_subtree(
+                graph,
+                region,
+                reg_nodes,
+                rhs_vec.as_slice(),
+                elem_bytes,
+                seed_store_pos,
+                depth + 1u32,
+                max_depth,
+                l_min,
+                tree,
+                absorbed_loads,
+                absorbed_alu,
+                load_metas,
+            )!;
+        if rhs_idx_opt is (r_idx, r_min)? do {
+            let idx = tree.len();
+            tree
+                .try_push(
+                    SlpTreeNode {
+                        kind: SlpNodeKind.alu_bundle {
+                            simd_sub: simd_sub,
+                            imm: imm,
+                            is_unary_imm: false,
+                            lhs_idx: l_idx,
+                            rhs_idx: r_idx,
+                        },
+                        ty: alu_ty.unwrap(),
+                    },
+                )!;
+            return (idx, r_min);
+        }
+    }
+
+    -- 若操作满足交换律且直连未命中，回滚并尝试按单边常数交换对齐（如 `c + a[i]` 与 `a[i] + c` 混写）
+    tree.truncate(saved_tree);
+    absorbed_loads.truncate(saved_ld);
+    absorbed_alu.truncate(saved_alu);
+    load_metas.truncate(saved_ch);
+
+    if binop_is_commutative(bop) {
+        var swapped_any = false;
+        for i in 0usize..n {
+            let lv = lhs_vec[i].*;
+            let rv = rhs_vec[i].*;
+            if flow_const_int_of(graph, lv).is_some() and flow_const_int_of(graph, rv).is_none() {
+                lhs_vec.set(i, rv);
+                rhs_vec.set(i, lv);
+                swapped_any = true;
+            }
+        }
+        if swapped_any {
+            for i in 0usize..alu_nids.len() {
+                absorbed_alu.try_push(alu_nids[i].*)!;
+            }
+            if
+                try_build_slp_subtree(
+                    graph,
+                    region,
+                    reg_nodes,
+                    lhs_vec.as_slice(),
+                    elem_bytes,
+                    seed_store_pos,
+                    depth + 1u32,
+                    max_depth,
+                    cur_min_pos,
+                    tree,
+                    absorbed_loads,
+                    absorbed_alu,
+                    load_metas,
+                )! is (l_idx, l_min)? do
+            {
+                if
+                    try_build_slp_subtree(
+                        graph,
+                        region,
+                        reg_nodes,
+                        rhs_vec.as_slice(),
+                        elem_bytes,
+                        seed_store_pos,
+                        depth + 1u32,
+                        max_depth,
+                        l_min,
+                        tree,
+                        absorbed_loads,
+                        absorbed_alu,
+                        load_metas,
+                    )! is (r_idx, r_min)? do
+                {
+                    let idx = tree.len();
+                    tree
+                        .try_push(
+                            SlpTreeNode {
+                                kind: SlpNodeKind.alu_bundle {
+                                    simd_sub: simd_sub,
+                                    imm: imm,
+                                    is_unary_imm: false,
+                                    lhs_idx: l_idx,
+                                    rhs_idx: r_idx,
+                                },
+                                ty: alu_ty.unwrap(),
+                            },
+                        )!;
+                    return (idx, r_min);
+                }
+            }
+            tree.truncate(saved_tree);
+            absorbed_loads.truncate(saved_ld);
+            absorbed_alu.truncate(saved_alu);
+            load_metas.truncate(saved_ch);
+        }
+    }
+
+    null
+}
+
+-- 校验本 SLP 树内部 load 束与种子 store 束无跨通道交错写后读冲突（拒绝 `a[1..5] = a[0..4] + 1`！）
+fn slp_internal_load_store_safe(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    store_addr: ConstOffsetAddr,
+    store_chain: ?StateChainId,
+    min_store_pos: usize,
+    width_bytes: u32,
+    load_metas: Slice<SlpLoadBundleMeta>,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let w64 = width_bytes.as(i64);
+    for li in 0usize..load_metas.len() {
+        let lm = load_metas[li].*;
+
+        -- 1. 只读脱链 load 或 HO-DOSL 严格分离状态链：绝无别名
+        let lch? = lm.state_chain else { continue; }
+        if store_chain is sch? do {
+            continue while chains_disjoint(graph, sch, lch);
+        }
+
+        -- 2. 所有 load 均在首条 store 之前执行：无写后读冲突
+        continue while lm.max_pos < min_store_pos;
+
+        -- 3. 同基址且区间严格不重叠，或精确同偏移且逐通道读先于写（`a[i] = f(a[i])`）
+        if lm.base_val.raw_u32() == store_addr.base_val.raw_u32() {
+            let disjoint_range =
+                lm.byte_off + w64 <= store_addr.byte_off or store_addr.byte_off + w64 <= lm.byte_off;
+            continue while disjoint_range;
+            if lm.byte_off == store_addr.byte_off and lm.all_before_same_lane_store {
+                continue;
+            }
+        }
+        return false;
+    }
+    true
+}
+
+-- 检查区间 `[span_min ..= span_max]` 内所有非 SLP 树节点是否与本批读写 HO-DOSL 严格分离
+fn slp_span_is_ho_dosl_safe(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    reg_nodes: Slice<FlowNodeId>,
+    span_min: usize,
+    span_max: usize,
+    all_tree_nids: Slice<FlowNodeId>,
+    store_chain: ?StateChainId,
+    load_metas: Slice<SlpLoadBundleMeta>,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    for pos in span_min..=span_max {
+        let nid = reg_nodes[pos].*;
+        continue while contains_nid(all_tree_nids, nid);
+        let hot? = graph.hot_row(nid) else { return false; }
+        continue while hot.flags.is_dead;
+        return false while hot.flags.is_volatile;
+        continue while not hot.flags.has_state_edge;
+
+        -- 不透明调用/效应/控制流/原子/陷阱一律保守拒绝跨越
+        let is_mem_rw =
+            hot.op.code() == FlowOpKind.mem_load.code()
+                or hot.op.code() == FlowOpKind.mem_store.code()
+                or hot.op.code() == FlowOpKind.simd_mem.code();
+        return false while not is_mem_rw;
+
+        -- 严格 default-deny：检查中间带状态节点全部 `state_in` 与 `state_out` 链（无显式链则保守拒绝！）
+        let mid_pkt? = graph.decode_packet(nid) else { return false; }
+        let n_mid_in = mid_pkt.state_in.len_usize();
+        let n_mid_out = mid_pkt.state_out.len_usize();
+        return false while n_mid_in == 0usize and n_mid_out == 0usize;
+
+        let sch? = store_chain else { return false; }
+        let mid_is_write =
+            hot.op.code() == FlowOpKind.mem_store.code()
+                or (hot.op.code() == FlowOpKind.simd_mem.code()
+                    and graph
+                        .packet_aux(mid_pkt, 0usize)
+                        .and_then(|m| SimdMemMode.decode(m))
+                        .map(|m| m.is_store())
+                        .unwrap_or(true));
+
+        for si in 0usize..n_mid_in {
+            let mch? = graph.packet_state_in(mid_pkt, si) else { return false; }
+            return false while not chains_disjoint(graph, sch, mch);
+            if mid_is_write {
+                for li in 0usize..load_metas.len() {
+                    if load_metas[li].*.state_chain is lch? do {
+                        return false while not chains_disjoint(graph, lch, mch);
+                    }
+                }
+            }
+        }
+        for so in 0usize..n_mid_out {
+            let mch? = graph.packet_state_out(mid_pkt, so) else { return false; }
+            return false while not chains_disjoint(graph, sch, mch);
+            if mid_is_write {
+                for li in 0usize..load_metas.len() {
+                    if load_metas[li].*.state_chain is lch? do {
+                        return false while not chains_disjoint(graph, lch, mch);
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+-- 为 `base_val + byte_off` 发射地址计算（偏移为 0 时直接复用 `base_val`）
+fn try_emit_base_plus_off(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    ptr_ty: TypeId,
+    base_val: FlowValId,
+    byte_off: i64,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+) -> ![AllocErr, FlowErr] FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return base_val while byte_off == 0i64;
+    if byte_off >= -2147483648i64 and byte_off <= 2147483647i64 {
+        let zero_c = try_emit_const_int(graph, region, ptr_ty, 0u64, out_nodes)!;
+        return try_emit_ptr_elem(
+            graph,
+            region,
+            ptr_ty,
+            base_val,
+            zero_c,
+            1u32,
+            byte_off.as(i32),
+            out_nodes,
+        );
+    }
+    return error FlowErr.MalformedPacket;
+}
+
+-- 在给定区域内运行一轮自底向上 SLP 扫描与打包（每次成功提交一束并继续尝试下一束）
+fn try_slp_region_body(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    cfg: SlpConfig,
+    report: *SlpReport,
+) -> ![AllocErr, FlowErr] bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let reg_nodes = try_collect_region_node_ids(graph, region)!;
+    return false while reg_nodes.len() < 4usize;
+
+    -- 1. 收集所有具备常量基址偏移的非 volatile 标量 `mem_store`
+    var stores = Vec<StoreCand, .A = A, .allocator = alloc>.new();
+    for pos in 0usize..reg_nodes.len() {
+        let nid = reg_nodes[pos].*;
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead
+            or hot.flags.is_volatile
+            or not hot.flags.is_packet
+            or hot.op.code() != FlowOpKind.mem_store.code();
+        let pkt? = graph.decode_packet(nid) else { continue; }
+        continue while pkt.val_in.len_usize() < 2usize;
+        let ptr_v? = graph.packet_val_in(pkt, 0usize) else { continue; }
+        let val_v? = graph.packet_val_in(pkt, 1usize) else { continue; }
+        let extra_disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
+        let width_h = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+        continue while width_h != 1u32 and width_h != 2u32 and width_h != 4u32 and width_h != 8u32;
+        let addr? = resolve_const_offset_addr(graph, region, ptr_v, extra_disp, width_h) else { continue; }
+        let (ok_st, ch) = single_state_chain_of(graph, nid, true);
+        continue while not ok_st;
+        stores
+            .try_push(
+                StoreCand {
+                    nid: nid,
+                    pos: pos,
+                    addr: addr,
+                    val: val_v,
+                    state_chain: ch,
+                    ty: hot.result_ty,
+                },
+            )!;
+    }
+    return false while stores.len() < 2usize;
+
+    -- 2. 按优先级尝试 32B / 16B 连续 store 种子窗口
+    let widths = if cfg.prefer_width_bytes <= 16u32 { [16u32, 32u32] } else { [32u32, 16u32] }
+
+    for wi in 0usize..2usize {
+        let target_w = widths[wi].*;
+        for si in 0usize..stores.len() {
+            let s0 = stores[si].*;
+            let eb = s0.addr.elem_bytes;
+            let lanes = (target_w / eb).as(usize);
+            continue while lanes < 2usize or lanes > 32usize;
+
+            -- 查找以 `s0` 为起始偏移 `off0` 的连续 `lanes` 条 store（按偏移 `off0 + j * eb` 精确匹配）
+            var seed_stores = Vec<StoreCand, .A = A, .allocator = alloc>.try_with_capacity(lanes)!;
+            seed_stores.try_push(s0)!;
+            var matched_all = true;
+            for j in 1usize..lanes {
+                let want_off = s0.addr.byte_off + (j.as(i64) * eb.as(i64));
+                var found_cand: ?StoreCand = null;
+                for sj in 0usize..stores.len() {
+                    let cand = stores[sj].*;
+                    continue while cand.addr.base_val.raw_u32() != s0.addr.base_val.raw_u32()
+                        or cand.addr.elem_bytes != eb
+                        or cand.addr.byte_off != want_off
+                        or not opt_chain_eq(cand.state_chain, s0.state_chain);
+                    found_cand = cand;
+                    break;
+                }
+                if found_cand is fc? do {
+                    seed_stores.try_push(fc)!;
+                } else {
+                    matched_all = false;
+                    break;
+                }
+            }
+            continue while not matched_all;
+
+            -- 收集种子值、位置与起止跨度位置
+            var seed_vals = Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(lanes)!;
+            var seed_store_pos = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(lanes)!;
+            var store_nids = Vec<FlowNodeId, .A = A, .allocator = alloc>.try_with_capacity(lanes)!;
+            var min_pos = seed_stores[0usize].*.pos;
+            var max_pos = seed_stores[0usize].*.pos;
+            for j in 0usize..lanes {
+                let sc = seed_stores[j].*;
+                seed_vals.try_push(sc.val)!;
+                seed_store_pos.try_push(sc.pos)!;
+                store_nids.try_push(sc.nid)!;
+                if sc.pos < min_pos {
+                    min_pos = sc.pos;
+                }
+                if sc.pos > max_pos {
+                    max_pos = sc.pos;
+                }
+            }
+
+            -- 3. 自底向上构建同构 SLP 树
+            var tree = Vec<SlpTreeNode, .A = A, .allocator = alloc>.new();
+            var absorbed_loads = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+            var absorbed_alu = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+            var load_metas = Vec<SlpLoadBundleMeta, .A = A, .allocator = alloc>.new();
+            let root_res_opt =
+                try_build_slp_subtree(
+                    graph,
+                    region,
+                    reg_nodes.as_slice(),
+                    seed_vals.as_slice(),
+                    eb,
+                    seed_store_pos.as_slice(),
+                    0u32,
+                    cfg.max_tree_depth,
+                    min_pos,
+                    tree.ref,
+                    absorbed_loads.ref,
+                    absorbed_alu.ref,
+                    load_metas.ref,
+                )!;
+            let (root_idx, span_min)? = root_res_opt else {
+                report.skipped_non_isomorphic.* += 1u32;
+                continue;
+            }
+
+            -- 汇总所有被本 SLP 树吸收的标量节点并检查无外部消费者
+            var all_tree_nids =
+                Vec<FlowNodeId, .A = A, .allocator = alloc>
+                    .try_with_capacity(store_nids.len() + absorbed_loads.len() + absorbed_alu.len())!;
+            for j in 0usize..store_nids.len() {
+                all_tree_nids.try_push(store_nids[j].*)!;
+            }
+            for j in 0usize..absorbed_loads.len() {
+                all_tree_nids.try_push(absorbed_loads[j].*)!;
+            }
+            for j in 0usize..absorbed_alu.len() {
+                all_tree_nids.try_push(absorbed_alu[j].*)!;
+            }
+
+            var has_ext_use = false;
+            for j in 0usize..absorbed_loads.len() {
+                if not node_only_used_inside_set(graph, absorbed_loads[j].*, all_tree_nids.as_slice()) {
+                    has_ext_use = true;
+                    break;
+                }
+            }
+            if not has_ext_use {
+                for j in 0usize..absorbed_alu.len() {
+                    if not node_only_used_inside_set(graph, absorbed_alu[j].*, all_tree_nids.as_slice()) {
+                        has_ext_use = true;
+                        break;
+                    }
+                }
+            }
+            if has_ext_use {
+                report.skipped_non_isomorphic.* += 1u32;
+                continue;
+            }
+
+            -- 4. 校验内部 load/store 无交错写后读冲突 + 跨度区间 `[span_min ..= max_pos]` 无外部 HO-DOSL 别名冲突
+            if
+                not slp_internal_load_store_safe(
+                    graph,
+                    s0.addr,
+                    s0.state_chain,
+                    min_pos,
+                    target_w,
+                    load_metas.as_slice(),
+                )
+                    or not slp_span_is_ho_dosl_safe(
+                        graph,
+                        reg_nodes.as_slice(),
+                        span_min,
+                        max_pos,
+                        all_tree_nids.as_slice(),
+                        s0.state_chain,
+                        load_metas.as_slice(),
+                    )
+            {
+                report.skipped_aliasing.* += 1u32;
+                continue;
+            }
+
+            -- 5. 按后序发射 SIMD 节点并原子替换所有被吸收的标量节点
+            let lane_bits = eb * 8u32;
+            let lanes_u32 = lanes.as(u32);
+            var emitted_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+            var tree_vals = Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(tree.len())!;
+
+            for ti in 0usize..tree.len() {
+                let tn = tree[ti].*;
+                let tv = tn.kind match {
+                    .splat { scalar_val, const_imm } => {
+                        let _ = const_imm;
+                        try_emit_simd_op(
+                            graph,
+                            region,
+                            tn.ty,
+                            SimdSubOp.splat.code(),
+                            lane_bits,
+                            lanes_u32,
+                            0u32,
+                            [scalar_val].as_slice(),
+                            emitted_nodes.ref,
+                        )!
+                    },
+                    .load_bundle { base_val, byte_off, elem_bytes, state_chain } => {
+                        let _ = elem_bytes;
+                        let ptr_v =
+                            try_emit_base_plus_off(
+                                graph,
+                                region,
+                                tn.ty,
+                                base_val,
+                                byte_off,
+                                emitted_nodes.ref,
+                            )!;
+                        var lsin = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+                        if state_chain is lch? do {
+                            lsin.try_push(lch)!;
+                        }
+                        try_emit_simd_mem(
+                            graph,
+                            region,
+                            tn.ty,
+                            SimdMemMode.loadu,
+                            target_w,
+                            0i32,
+                            [ptr_v].as_slice(),
+                            lsin.as_slice(),
+                            Slice<StateChainId>.empty(),
+                            emitted_nodes.ref,
+                        )!
+                    },
+                    .not_bundle { src_idx } => {
+                        let sv = tree_vals[src_idx].*;
+                        try_emit_simd_op(
+                            graph,
+                            region,
+                            tn.ty,
+                            SimdSubOp.bit_not.code(),
+                            lane_bits,
+                            lanes_u32,
+                            0u32,
+                            [sv].as_slice(),
+                            emitted_nodes.ref,
+                        )!
+                    },
+                    .alu_bundle { simd_sub, imm, is_unary_imm, lhs_idx, rhs_idx } => {
+                        let lv = tree_vals[lhs_idx].*;
+                        if is_unary_imm {
+                            try_emit_simd_op(
+                                graph,
+                                region,
+                                tn.ty,
+                                simd_sub,
+                                lane_bits,
+                                lanes_u32,
+                                imm,
+                                [lv].as_slice(),
+                                emitted_nodes.ref,
+                            )!
+                        } else {
+                            let rv = tree_vals[rhs_idx.unwrap()].*;
+                            try_emit_simd_op(
+                                graph,
+                                region,
+                                tn.ty,
+                                simd_sub,
+                                lane_bits,
+                                lanes_u32,
+                                0u32,
+                                [lv, rv].as_slice(),
+                                emitted_nodes.ref,
+                            )!
+                        }
+                    },
+                }
+                tree_vals.try_push(tv)!;
+            }
+
+            let root_vec = tree_vals[root_idx].*;
+            let dst_ptr =
+                try_emit_base_plus_off(
+                    graph,
+                    region,
+                    s0.ty,
+                    s0.addr.base_val,
+                    s0.addr.byte_off,
+                    emitted_nodes.ref,
+                )!;
+            var s_st = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+            if s0.state_chain is sch? do {
+                s_st.try_push(sch)!;
+            }
+            let _ =
+                try_emit_simd_mem(
+                    graph,
+                    region,
+                    s0.ty,
+                    SimdMemMode.storeu,
+                    target_w,
+                    0i32,
+                    [dst_ptr, root_vec].as_slice(),
+                    s_st.as_slice(),
+                    s_st.as_slice(),
+                    emitted_nodes.ref,
+                )!;
+
+            -- 6. 标记全部被吸收标量节点为 `is_dead` 并重构 `region.nodes`（在 `max_pos` 处插入向量束）
+            for j in 0usize..all_tree_nids.len() {
+                let dead_nid = all_tree_nids[j].*;
+                if graph.hot_row(dead_nid) is dhot? do {
+                    var updated_d = dhot;
+                    updated_d.flags = dhot.flags.with_dead(true);
+                    graph.try_update_hot_row(dead_nid, updated_d)!;
+                }
+            }
+
+            let anchor_raw = reg_nodes[max_pos].*.raw_u32();
+            var next_reg_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+            for pos in 0usize..reg_nodes.len() {
+                let rn = reg_nodes[pos].*;
+                if rn.raw_u32() == anchor_raw {
+                    for ei in 0usize..emitted_nodes.len() {
+                        next_reg_nodes.try_push(emitted_nodes[ei].*)!;
+                    }
+                    continue;
+                }
+                continue while contains_nid(all_tree_nids.as_slice(), rn);
+                next_reg_nodes.try_push(rn.raw_u32())!;
+            }
+            var rrow = graph.region_row(region).ok_or(FlowErr.InvalidRegionId)!;
+            rrow.nodes = graph.try_push_extra_words(next_reg_nodes.as_slice())!;
+            graph.try_update_region_row(region, rrow)!;
+
+            report.bundles_emitted.* += 1u32;
+            report.scalar_stores_bundled.* += store_nids.len().as(u32);
+            report.scalar_loads_bundled.* += absorbed_loads.len().as(u32);
+            report.scalar_alu_bundled.* += absorbed_alu.len().as(u32);
+            return true;
+        }
+    }
+
+    false
+}
+
+-- 在 Linear FlowTx 事务内对单个指定 `region` 执行反复自底向上 SLP 打包直至不动点
+pub fn try_slp_vectorize_region(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    .config: SlpConfig = SlpConfig.DEFAULT,
+) -> ![AllocErr, FlowErr] SlpReport
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.region_view(),
+                graph.extra_view(),
+                graph.state_view(),
+                graph.undo_view(),
+                graph.env_view(),
+                .heap,
+            )
+            and system(),
+{
+    var report = SlpReport.EMPTY;
+    report.regions_scanned = 1u32;
+
+    var rounds: u32 = 0u32;
+    while rounds < 32u32 {
+        rounds += 1u32;
+        let tx = graph.begin_tx();
+        let res = try_slp_region_body(graph, region, config, report.ref);
+        let did_any = res match {
+            changed! => {
+                if not changed {
+                    tx.rollback(graph);
+                    false
+                } else {
+                    let vres = verify_flow_graph(graph);
+                    vres match {
+                        _! => {
+                            tx.commit(graph);
+                            true
+                        },
+                        error e => {
+                            tx.rollback(graph);
+                            return error e;
+                        },
+                    }
+                }
+            },
+            error e => {
+                tx.rollback(graph);
+                return error e;
+            },
+        }
+        break while not did_any;
+    }
+
+    report
+}
+
+pub fn slp_vectorize_region(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    .config: SlpConfig = SlpConfig.DEFAULT,
+) -> !DecideAllocErr(alloc) !FlowErr SlpReport
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.region_view(),
+                graph.extra_view(),
+                graph.state_view(),
+                graph.undo_view(),
+                graph.env_view(),
+                .heap,
+            )
+            and system(),
+{
+    deliver_domain_alloc<alloc>(FlowErr, try_slp_vectorize_region(graph, region, .config = config))
+}
+
+-- 整图扫描：对 `FlowGraph` 中所有区域执行自底向上 SLP 直线向量化
+pub fn try_slp_vectorize_graph(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    .config: SlpConfig = SlpConfig.DEFAULT,
+) -> ![AllocErr, FlowErr] SlpReport
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.region_view(),
+                graph.extra_view(),
+                graph.state_view(),
+                graph.undo_view(),
+                graph.env_view(),
+                .heap,
+            )
+            and system(),
+{
+    var total = SlpReport.EMPTY;
+    let init_regs = graph.region_count();
+    for r in 0usize..init_regs {
+        let rid = FlowRegionId.from_index(r).ok_or(FlowErr.InvalidRegionId)!;
+        let sub = try_slp_vectorize_region(graph, rid, .config = config)!;
+        total.regions_scanned += sub.regions_scanned;
+        total.bundles_emitted += sub.bundles_emitted;
+        total.scalar_stores_bundled += sub.scalar_stores_bundled;
+        total.scalar_loads_bundled += sub.scalar_loads_bundled;
+        total.scalar_alu_bundled += sub.scalar_alu_bundled;
+        total.skipped_aliasing += sub.skipped_aliasing;
+        total.skipped_non_isomorphic += sub.skipped_non_isomorphic;
+    }
+    total
+}
+
+pub fn slp_vectorize_graph(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    .config: SlpConfig = SlpConfig.DEFAULT,
+) -> !DecideAllocErr(alloc) !FlowErr SlpReport
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.region_view(),
+                graph.extra_view(),
+                graph.state_view(),
+                graph.undo_view(),
+                graph.env_view(),
+                .heap,
+            )
+            and system(),
+{
+    deliver_domain_alloc<alloc>(FlowErr, try_slp_vectorize_graph(graph, .config = config))
+}
