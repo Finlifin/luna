@@ -4,6 +4,13 @@
     显式公开导出入口（严禁 `pub use m.*;`）。
 -}
 pub use cursor.{CursorForwardMap, FlowCursor}
+pub use dce.{
+    DEFAULT_DCE_MAX_ROUNDS,
+    DceConfig,
+    DceReport,
+    eliminate_dead_flow_nodes,
+    try_eliminate_dead_flow_nodes,
+}
 pub use dialect.{DialectOpSpec, DialectRegistry, FlowDialect}
 pub use display.{FlowDisplay, dump_flow_graph, write_flow_graph_sexpr, write_sexpr_str}
 pub use errors.{CursorErr, FlowErr, SplErr}
@@ -99,6 +106,13 @@ pub use ops.{
     purity_to_u3,
     unpack_agg_field_bit_off,
     unpack_agg_field_bit_width,
+}
+pub use pre.{
+    DEFAULT_PRE_MAX_CANDIDATES,
+    PreConfig,
+    PreReport,
+    eliminate_partial_redundancies_with_lospre,
+    try_eliminate_partial_redundancies_with_lospre,
 }
 pub use slp.{
     DEFAULT_SLP_MAX_TREE_DEPTH,

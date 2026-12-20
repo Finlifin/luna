@@ -1,0 +1,1888 @@
+{-
+    `luna_flow_ir.pre` — 基于 SPL-PCSP `lospre.fl` 精确 DP 的结构化部分冗余消除（LOSPRE-driven PRE）。
+
+    核心不变量（对齐 `midend-spl-pcsp-lospre.md` 与 `AGENTS.md` §1/§5）：
+    - 直接复用 `spl_skeleton.try_project_flow_to_spl_with_defs`、`spl_liveness.try_run_spl_liveness`
+      与 `lospre.{try_solve_lospre_candidate, apply_pressure_delta}` 在真实 `SplSkeleton` 与
+      真实分寄存器类 `PressurePoint` 上求解 Krause LOSPRE 最优生命集 $L^*$；
+    - 覆盖两类超越基础 LICM 的结构化冗余：
+      1. **`gamma_branch` 跨分支/分支后部分与完全冗余**：
+         - **全冗余 / 分支前外提（`vertex_live[par_s] == true`）**：当纯表达式 `E` 在双臂均出现、
+           或在一臂与分支后汇合处重复出现且 LOSPRE 判定分支前求值更优时，在父区域 `gamma_nid` 之前
+           物化单一副本并重映射全部冗余使用；
+         - **真部分冗余补插 + 汇合导出（`not vertex_live[par_s]` 且 `vertex_live[par_t] == true`）**：
+           当 `E` 仅在一臂出现且在 `gamma` 后再次计算、而分支入口高压或另一臂较冷使 LOSPRE 选择
+           仅在缺失臂补插并通过 `gamma` 新增输出（`region_out`）汇合时，在缺失臂补插 `E`、扩展
+           `gamma` 输出端口并消除分支后重复计算；
+      2. **`theta_loop` 循环部分冗余**：
+         - 在真实循环头寄存器压力下，由 `try_solve_lospre_candidate` 决策是否将循环体内纯表达式
+           提升至循环入口（并顺带消除循环后同构重复计算）；
+    - **严格寄存器压力门禁**：高压力接近/达到 `budget - pressure_margin` 时，LOSPRE 生命期非线性惩罚
+      （`Q8_WARN_COEFF` / `Q8_SPILL_COST`）与硬预算守卫严格拒绝外提/补插，防止诱发 spill 风暴；
+      每接受一个候选后即时调用 `apply_pressure_delta` 增量更新压力图，避免多候选叠加越界；
+    - 全程包裹 `Linear FlowTx` 事务并校验 `verify_flow_graph`，失败零污染回滚。
+-}
+use errors.FlowErr;
+use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow}
+use ids.{FlowNodeId, FlowRegionId, FlowValId, SplNodeId, StateChainId}
+use lospre.{
+    LospreCandidate,
+    LospreConfig,
+    LospreDpScratch,
+    VertexCandFlags,
+    apply_pressure_delta,
+    try_solve_lospre_candidate,
+}
+use luna_base.{ItemRelSpan, deliver_domain_alloc}
+use luna_pool.{RuntimeEnvId, TypeId}
+use nesting.{NestingTree, try_build_nesting_tree}
+use ops.{FlowCmpKind, FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, SimdSubOp, purity_rank}
+use spl_liveness.{
+    PressurePoint,
+    RegClass,
+    SplNodeKind,
+    SplSkeleton,
+    try_project_flow_to_spl_with_defs,
+    try_run_spl_liveness,
+}
+use std.mem.{AllocErr, Allocator, DecideAllocErr}
+use std.prelude.*;
+use std.sync.{Send, Sync}
+use unroll.try_encode_packet_raw_tys;
+use verify.verify_flow_graph;
+
+pub const DEFAULT_PRE_MAX_CANDIDATES: u32 = 32u32;
+
+pub struct PreConfig {
+    pub lospre: LospreConfig,
+    pub max_candidates: u32,
+    pub enable_gamma_pre: bool,
+    pub enable_theta_pre: bool,
+    pub extra_gpr_pressure: u16,
+    pub extra_vec_pressure: u16,
+}
+
+derive Clone, Copy, Eq, Debug for PreConfig;
+
+unsafe impl Send for PreConfig {}
+
+unsafe impl Sync for PreConfig {}
+
+impl PreConfig {
+    pub const DEFAULT: Self = Self {
+        lospre: LospreConfig.X86_64_DEFAULT,
+        max_candidates: DEFAULT_PRE_MAX_CANDIDATES,
+        enable_gamma_pre: true,
+        enable_theta_pre: true,
+        extra_gpr_pressure: 0u16,
+        extra_vec_pressure: 0u16,
+    }
+}
+
+pub struct PreReport {
+    pub candidates_analyzed: u32,
+    pub expressions_eliminated: u32,
+    pub insertions_emitted: u32,
+    pub pre_gamma_hoists: u32,
+    pub arm_merges_emitted: u32,
+    pub theta_hoists: u32,
+    pub skipped_high_pressure: u32,
+    pub skipped_not_profitable: u32,
+    pub skipped_unsafe: u32,
+}
+
+derive Clone, Copy, Eq, Debug for PreReport;
+
+unsafe impl Send for PreReport {}
+
+unsafe impl Sync for PreReport {}
+
+impl PreReport {
+    pub const EMPTY: Self = Self {
+        candidates_analyzed: 0u32,
+        expressions_eliminated: 0u32,
+        insertions_emitted: 0u32,
+        pre_gamma_hoists: 0u32,
+        arm_merges_emitted: 0u32,
+        theta_hoists: 0u32,
+        skipped_high_pressure: 0u32,
+        skipped_not_profitable: 0u32,
+        skipped_unsafe: 0u32,
+    }
+
+    pub pure fn total_transformed(self) -> u32 {
+        self.pre_gamma_hoists + self.arm_merges_emitted + self.theta_hoists
+    }
+}
+
+struct ExprKey {
+    op_code: u8,
+    result_ty: TypeId,
+    n_in: u8,
+    in0: u32,
+    in1: u32,
+    in2: u32,
+    n_aux: u8,
+    aux0: u32,
+    aux1: u32,
+    aux2: u32,
+    aux3: u32,
+}
+
+derive Clone, Copy, Eq, Debug for ExprKey;
+
+struct ExprOccurrence {
+    nid: FlowNodeId,
+    key: ExprKey,
+    pos: usize,
+}
+
+derive Clone, Copy, Eq, Debug for ExprOccurrence;
+
+struct ValRemapPair {
+    old_val: FlowValId,
+    new_val: FlowValId,
+}
+
+derive Clone, Copy, Eq, Debug for ValRemapPair;
+
+pure fn bin_op_is_commutative(op: FlowIntBinOp) -> bool {
+    op match {
+        .int_add
+        or .int_mul
+        or .bit_and
+        or .bit_or
+        or .bit_xor
+        or .int_mulhi_u
+        or .int_mulhi_s
+        or .int_mulhi_u32
+        or .int_mulhi_s32 => true,
+        _ => false,
+    }
+}
+
+pure fn expr_eval_cost_q8(op: FlowOpKind, aux0: u32) -> u64 {
+    op match {
+        .int_binary => {
+            if FlowIntBinOp.from_code(aux0) is bin_op? do {
+                bin_op match {
+                    .int_mul
+                    or .int_mulhi_u
+                    or .int_mulhi_s
+                    or .int_mulhi_u32
+                    or .int_mulhi_s32
+                    or .bit_pext
+                    or .bit_pdep => 1024u64,
+                    _ => 512u64,
+                }
+            } else {
+                512u64
+            }
+        },
+        .simd_op or .float_binary => 1024u64,
+        _ => 512u64,
+    }
+}
+
+pure fn expr_reg_class(op: FlowOpKind, aux0: u32) -> RegClass {
+    op match {
+        .simd_op => {
+            if SimdSubOp.decode(aux0) is sub? do {
+                if sub.result_is_gpr() { RegClass.gpr } else { RegClass.vec }
+            } else {
+                RegClass.vec
+            }
+        },
+        _ => RegClass.gpr,
+    }
+}
+
+-- 提取纯无状态、无陷阱可推测表达式规范键（含交换律归一化）
+fn extract_pure_expr_key(graph: *FlowGraph<.A = A, .allocator = alloc>, nid: FlowNodeId) -> ?ExprKey
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let hot = graph.hot_row(nid)?;
+    return null while hot.flags.is_dead
+        or not hot.flags.is_packet
+        or hot.flags.is_volatile
+        or hot.flags.has_state_edge
+        or not hot.flags.no_trap
+        or purity_rank(hot.flags.purity()) < 4u8;
+
+    let pkt = graph.decode_packet(nid)?;
+    let n_in = pkt.val_in.len_usize();
+    let n_aux = pkt.aux.len_usize();
+    return null while pkt.state_in.len_usize() != 0usize
+        or pkt.state_out.len_usize() != 0usize
+        or pkt.val_out_tys.len_usize() > 1usize
+        or n_in == 0usize
+        or n_in > 3usize
+        or n_aux > 4usize;
+
+    var in0 = if n_in >= 1usize { graph.packet_val_in(pkt, 0usize)?.raw_u32() } else { 0u32 }
+    var in1 = if n_in >= 2usize { graph.packet_val_in(pkt, 1usize)?.raw_u32() } else { 0u32 }
+    let in2 = if n_in >= 3usize { graph.packet_val_in(pkt, 2usize)?.raw_u32() } else { 0u32 }
+    var aux0 = if n_aux >= 1usize { graph.packet_aux(pkt, 0usize)? } else { 0u32 }
+    let aux1 = if n_aux >= 2usize { graph.packet_aux(pkt, 1usize)? } else { 0u32 }
+    let aux2 = if n_aux >= 3usize { graph.packet_aux(pkt, 2usize)? } else { 0u32 }
+    let aux3 = if n_aux >= 4usize { graph.packet_aux(pkt, 3usize)? } else { 0u32 }
+
+    hot.op match {
+        .int_binary => {
+            return null while n_aux < 1usize;
+            if FlowIntBinOp.from_code(aux0) is bin_op? do {
+                return null while bin_op.may_trap();
+                if n_aux >= 2usize and aux1 == OverflowMode.checked_trap.code() {
+                    return null;
+                }
+                if n_in == 2usize and bin_op_is_commutative(bin_op) and in0 > in1 {
+                    let tmp = in0;
+                    in0 = in1;
+                    in1 = tmp;
+                }
+            } else {
+                return null;
+            }
+        },
+        .scalar_cmp => {
+            return null while n_in != 2usize or n_aux < 1usize;
+            let cmp_k = FlowCmpKind.from_code(aux0)?;
+            if in0 > in1 {
+                let tmp = in0;
+                in0 = in1;
+                in1 = tmp;
+                aux0 = cmp_k.swap_operands().code();
+            }
+        },
+        .int_unary
+        or .float_unary
+        or .float_binary
+        or .bool_logic
+        or .scalar_conv
+        or .bit_eq
+        or .bit_index
+        or .bit_concat
+        or .bit_slice
+        or .bit_window
+        or .bit_update
+        or .ptr_field
+        or .ptr_elem
+        or .simd_op => {},
+        _ => return null,
+    }
+
+    ExprKey {
+        op_code: hot.op.code(),
+        result_ty: hot.result_ty,
+        n_in: n_in.as(u8),
+        in0: in0,
+        in1: in1,
+        in2: in2,
+        n_aux: n_aux.as(u8),
+        aux0: aux0,
+        aux1: aux1,
+        aux2: aux2,
+        aux3: aux3,
+    }
+}
+
+fn find_node_pos_in_region(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    target_nid: FlowNodeId,
+) -> ?usize
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let rrow = graph.region_row(rid)?;
+    let want = target_nid.raw_u32();
+    for k in 0usize..rrow.nodes.len_usize() {
+        if graph.extra_word(rrow.nodes.start_usize() + k) == want {
+            return k;
+        }
+    }
+    null
+}
+
+-- 校验 `key` 的所有输入操作数均严格支配 `target_rid` 中的 `target_pos` 之前
+fn operands_dominate_point(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nesting: *NestingTree<.A = A, .allocator = alloc>,
+    target_rid: FlowRegionId,
+    target_pos: usize,
+    key: ExprKey,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let target_nest? = nesting.nest_for_region(target_rid) else { return false; }
+    let raw_ins = [key.in0, key.in1, key.in2];
+    for i in 0usize..key.n_in.as(usize) {
+        let fv? = FlowValId.new(raw_ins[i].*) else { return false; }
+        var def_nest_opt = nesting.def_scope_of(fv);
+        if def_nest_opt is null do {
+            if fv.is_node_out() {
+                -- 兼容本 pass 新插入节点（尚未编入初始 NestingTree）
+                if FlowNodeId.from_index(fv.slot_index()) is def_nid? do {
+                    if graph.region_of(def_nid) is def_rid? do {
+                        def_nest_opt = nesting.nest_for_region(def_rid);
+                    }
+                }
+            }
+        }
+        let def_nest? = def_nest_opt else { return false; }
+        return false while not nesting.is_ancestor(def_nest, target_nest);
+        if def_nest.raw_u32() == target_nest.raw_u32() and fv.is_node_out() {
+            let def_nid? = FlowNodeId.from_index(fv.slot_index()) else { return false; }
+            let def_pos? = find_node_pos_in_region(graph, target_rid, def_nid) else { return false; }
+            return false while def_pos >= target_pos;
+        }
+    }
+    true
+}
+
+fn contains_key(keys: Slice<ExprKey>, k: ExprKey) -> bool {
+    for i in 0usize..keys.len() {
+        return true while keys[i].* == k;
+    }
+    false
+}
+
+fn collect_region_pure_exprs(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    min_pos: usize,
+    out: *Vec<ExprOccurrence, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let rrow? = graph.region_row(rid) else { return; }
+    let n = rrow.nodes.len_usize();
+    return while min_pos >= n;
+    for k in min_pos..n {
+        let nw? = graph.extra_word(rrow.nodes.start_usize() + k) else { continue; }
+        let nid? = FlowNodeId.new(nw) else { continue; }
+        if extract_pure_expr_key(graph, nid) is key? do {
+            out.try_push(ExprOccurrence { nid: nid, key: key, pos: k })!;
+        }
+    }
+}
+
+fn arm_has_early_exit(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    depth: usize,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return true while depth > graph.region_count();
+    let rrow? = graph.region_row(rid) else { return true; }
+    for k in 0usize..rrow.nodes.len_usize() {
+        let nw? = graph.extra_word(rrow.nodes.start_usize() + k) else { continue; }
+        let nid? = FlowNodeId.new(nw) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+        return true while hot.op.code() == FlowOpKind.early_exit.code()
+            or hot.op.code() == FlowOpKind.runtime_trap.code();
+        if hot.op.is_structural() and hot.flags.is_packet {
+            if graph.decode_packet(nid) is pkt? do {
+                hot.op match {
+                    .gamma_branch => {
+                        if graph.packet_aux(pkt, 0usize).and_then(|r: u32| FlowRegionId.new(r)) is tr? do {
+                            return true while arm_has_early_exit(graph, tr, depth + 1usize);
+                        }
+                        if graph.packet_aux(pkt, 1usize).and_then(|r: u32| FlowRegionId.new(r)) is er? do {
+                            return true while arm_has_early_exit(graph, er, depth + 1usize);
+                        }
+                    },
+                    .theta_loop or .seq_node or .handle_scope => {
+                        if graph.packet_aux(pkt, 0usize).and_then(|r: u32| FlowRegionId.new(r)) is cr? do {
+                            return true while arm_has_early_exit(graph, cr, depth + 1usize);
+                        }
+                    },
+                    _ => return true,
+                }
+            }
+        }
+    }
+    false
+}
+
+fn find_spl_node_for_anchor(
+    skel: *SplSkeleton<.A = A, .allocator = alloc>,
+    kind: SplNodeKind,
+    anchor_nid: FlowNodeId,
+) -> ?SplNodeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let want_kind = kind.code();
+    let want_raw = anchor_nid.raw_u32();
+    for i in 0usize..skel.node_count() {
+        let sid = SplNodeId.from_index(i)?;
+        let hot = skel.hot_row(sid)?;
+        if hot.kind.code() == want_kind {
+            if hot.flow_anchor is anc? do {
+                if anc.raw_u32() == want_raw {
+                    return sid;
+                }
+            }
+        }
+    }
+    null
+}
+
+fn mark_vertex_allowed(v_flags: *Vec<VertexCandFlags, .A = A, .allocator = alloc>, v: u32)
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let idx = v.as(usize);
+    return while idx >= v_flags.len();
+    var vf = v_flags[idx].*;
+    vf.allowed_live = true;
+    v_flags.set(idx, vf);
+}
+
+fn mark_vertex_used(v_flags: *Vec<VertexCandFlags, .A = A, .allocator = alloc>, v: u32)
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let idx = v.as(usize);
+    return while idx >= v_flags.len();
+    var vf = v_flags[idx].*;
+    vf.used = true;
+    v_flags.set(idx, vf);
+}
+
+fn mark_spl_subtree_allowed_live(
+    skel: *SplSkeleton<.A = A, .allocator = alloc>,
+    sub_root: SplNodeId,
+    v_flags: *Vec<VertexCandFlags, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var stack = Vec<SplNodeId, .A = A, .allocator = alloc>.new();
+    stack.try_push(sub_root)!;
+    while not stack.is_empty() {
+        let sid = stack.pop().unwrap();
+        let hot? = skel.hot_row(sid) else { continue; }
+        let bnd? = skel.bounds_row(sid) else { continue; }
+        mark_vertex_allowed(v_flags, bnd.v_s);
+        mark_vertex_allowed(v_flags, bnd.v_t);
+        mark_vertex_allowed(v_flags, bnd.v_b);
+        mark_vertex_allowed(v_flags, bnd.v_c);
+        mark_vertex_allowed(v_flags, bnd.v_mid);
+        if hot.lhs is l? do {
+            stack.try_push(l)!;
+        }
+        if hot.rhs is r? do {
+            stack.try_push(r)!;
+        }
+    }
+}
+
+const VFLAGS_DISALLOWED: VertexCandFlags = VertexCandFlags {
+    used: false,
+    invalidated: false,
+    allowed_live: false,
+    anticipable: false,
+    _pad: 0u4,
+}
+
+fn mark_post_chain_allowed_live(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    skel: *SplSkeleton<.A = A, .allocator = alloc>,
+    parent_rid: FlowRegionId,
+    after_pos: usize,
+    anchor_exit_v: u32,
+    last_post_pos: usize,
+    v_flags: *Vec<VertexCandFlags, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let prow? = graph.region_row(parent_rid) else { return; }
+    let limit = if last_post_pos + 1usize < prow.nodes.len_usize() {
+        last_post_pos + 1usize
+    } else {
+        prow.nodes.len_usize()
+    }
+    return while after_pos >= limit;
+
+    for pos in after_pos..limit {
+        let nw? = graph.extra_word(prow.nodes.start_usize() + pos) else { continue; }
+        let nid? = FlowNodeId.new(nw) else { continue; }
+
+        -- 标记该节点对应的全部 SPL 节点（含 structural 后的 post-def atom）的顶点
+        for si in 0usize..skel.node_count() {
+            let sid? = SplNodeId.from_index(si) else { continue; }
+            let shot? = skel.hot_row(sid) else { continue; }
+            let anc? = shot.flow_anchor else { continue; }
+            continue while anc.raw_u32() != nid.raw_u32();
+            if pos == after_pos {
+                -- 仅允许 anchor 出口后紧随的 post-def atom（排除 theta_loop 入口前的 pre-atom）
+                if shot.kind.code() == SplNodeKind.atom_eps.code() {
+                    let bnd? = skel.bounds_row(sid) else { continue; }
+                    continue while bnd.v_s != anchor_exit_v;
+                    mark_vertex_allowed(v_flags, bnd.v_s);
+                    mark_vertex_allowed(v_flags, bnd.v_t);
+                }
+            } else if pos < last_post_pos {
+                mark_spl_subtree_allowed_live(skel, sid, v_flags)!;
+            } else {
+                -- 最后一次 post 使用点：入口 v_s 允许活跃以直接复用，出口 v_t 不强求继续跨过
+                let bnd? = skel.bounds_row(sid) else { continue; }
+                mark_vertex_allowed(v_flags, bnd.v_s);
+            }
+        }
+    }
+}
+
+fn pressure_of(p: PressurePoint, cls: RegClass) -> u16 {
+    cls match {
+        .gpr => p.gpr_live,
+        .vec => p.vec_live,
+        .ignored_zst_or_state => 0u16,
+    }
+}
+
+fn budget_of(cfg: LospreConfig, cls: RegClass) -> u16 {
+    cls match {
+        .gpr => cfg.gpr_budget,
+        .vec => cfg.vec_budget,
+        .ignored_zst_or_state => 65535u16,
+    }
+}
+
+fn solution_exceeds_hard_pressure_budget(
+    vertex_live: Slice<bool>,
+    pressure: Slice<PressurePoint>,
+    cls: RegClass,
+    cfg: LospreConfig,
+) -> bool {
+    let budget = budget_of(cfg, cls);
+    let warn_limit = if budget > cfg.pressure_margin { budget - cfg.pressure_margin } else { 0u16 }
+    let n = if vertex_live.len() < pressure.len() { vertex_live.len() } else { pressure.len() }
+    for v in 0usize..n {
+        continue while not vertex_live[v].*;
+        return true while pressure_of(pressure[v].*, cls) >= warn_limit;
+    }
+    false
+}
+
+const SYNTHETIC_COLD: FlowNodeColdRow = FlowNodeColdRow {
+    span: ItemRelSpan.SYNTHETIC,
+    origin_inst: null,
+    dialect_op: null,
+    proof_tag: 0u32,
+}
+
+fn try_materialize_expr_clone(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    template_nid: FlowNodeId,
+    target_rid: FlowRegionId,
+) -> ![AllocErr, FlowErr] FlowNodeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let hot = graph.hot_row(template_nid).ok_or(FlowErr.InvalidNodeId)!;
+    let cold = graph.cold_row(template_nid).unwrap_or(SYNTHETIC_COLD);
+    let env = graph.env_of(template_nid).unwrap_or(RuntimeEnvId.empty);
+    let pkt = graph.decode_packet(template_nid).ok_or(FlowErr.MalformedPacket)!;
+
+    var vin = Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(pkt.val_in.len_usize())!;
+    for i in 0usize..pkt.val_in.len_usize() {
+        vin.try_push(graph.packet_val_in(pkt, i).ok_or(FlowErr.MalformedPacket)!)!;
+    }
+    var out_tys = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(pkt.val_out_tys.len_usize())!;
+    for i in 0usize..pkt.val_out_tys.len_usize() {
+        out_tys
+            .try_push(graph.extra_word(pkt.val_out_tys.start_usize() + i).ok_or(FlowErr.MalformedPacket)!)!;
+    }
+    var aux = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(pkt.aux.len_usize())!;
+    for i in 0usize..pkt.aux.len_usize() {
+        aux.try_push(graph.packet_aux(pkt, i).ok_or(FlowErr.MalformedPacket)!)!;
+    }
+
+    let data =
+        try_encode_packet_raw_tys(
+            graph,
+            vin.as_slice(),
+            Slice<StateChainId>.empty(),
+            out_tys.as_slice(),
+            Slice<StateChainId>.empty(),
+            aux.as_slice(),
+        )!;
+    var cloned_hot = hot;
+    cloned_hot.region = target_rid;
+    cloned_hot.flags.is_dead = false;
+    cloned_hot.data = data;
+    graph.try_append_node(cloned_hot, cold, env)!
+}
+
+fn try_insert_node_relative_to(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    new_nid: FlowNodeId,
+    anchor_nid: ?FlowNodeId,
+    insert_after: bool,
+) -> ![AllocErr, FlowErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let rrow = graph.region_row(rid).ok_or(FlowErr.InvalidRegionId)!;
+    var next_nodes =
+        Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(rrow.nodes.len_usize() + 1usize)!;
+    var inserted = false;
+
+    for k in 0usize..rrow.nodes.len_usize() {
+        let w = graph.extra_word(rrow.nodes.start_usize() + k).ok_or(FlowErr.MalformedPacket)!;
+        if anchor_nid is anc? do {
+            if not inserted and w == anc.raw_u32() {
+                if insert_after {
+                    next_nodes.try_push(w)!;
+                    next_nodes.try_push(new_nid.raw_u32())!;
+                } else {
+                    next_nodes.try_push(new_nid.raw_u32())!;
+                    next_nodes.try_push(w)!;
+                }
+                inserted = true;
+                continue;
+            }
+        }
+        next_nodes.try_push(w)!;
+    }
+    if not inserted {
+        next_nodes.try_push(new_nid.raw_u32())!;
+    }
+
+    let nslice = graph.try_push_extra_words(next_nodes.as_slice())!;
+    var next_row = rrow;
+    next_row.nodes = nslice;
+    graph.try_update_region_row(rid, next_row)!;
+}
+
+fn lookup_remap(remaps: Slice<ValRemapPair>, val: FlowValId) -> FlowValId {
+    for i in 0usize..remaps.len() {
+        let p = remaps[i].*;
+        if p.old_val.raw_u32() == val.raw_u32() {
+            return p.new_val;
+        }
+    }
+    val
+}
+
+fn try_apply_val_remaps(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    remaps: Slice<ValRemapPair>,
+) -> ![AllocErr, FlowErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return while remaps.len() == 0usize;
+
+    for i in 0usize..graph.node_count() {
+        let nid = FlowNodeId.from_index(i).ok_or(AllocErr.InvalidLayout)!;
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead or not hot.flags.is_packet;
+        let pkt? = graph.decode_packet(nid) else { continue; }
+        continue while pkt.val_in.len_usize() == 0usize;
+
+        var changed = false;
+        var next_vin =
+            Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(pkt.val_in.len_usize())!;
+        for k in 0usize..pkt.val_in.len_usize() {
+            let fv = graph.packet_val_in(pkt, k).ok_or(FlowErr.MalformedPacket)!;
+            let mapped = lookup_remap(remaps, fv);
+            if mapped.raw_u32() != fv.raw_u32() {
+                changed = true;
+            }
+            next_vin.try_push(mapped)!;
+        }
+        continue while not changed;
+
+        var st_in =
+            Vec<StateChainId, .A = A, .allocator = alloc>.try_with_capacity(pkt.state_in.len_usize())!;
+        for k in 0usize..pkt.state_in.len_usize() {
+            st_in.try_push(graph.packet_state_in(pkt, k).ok_or(FlowErr.InvalidStateChain)!)!;
+        }
+        var out_tys = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(pkt.val_out_tys.len_usize())!;
+        for k in 0usize..pkt.val_out_tys.len_usize() {
+            out_tys
+                .try_push(
+                    graph.extra_word(pkt.val_out_tys.start_usize() + k).ok_or(FlowErr.MalformedPacket)!,
+                )!;
+        }
+        var st_out =
+            Vec<StateChainId, .A = A, .allocator = alloc>.try_with_capacity(pkt.state_out.len_usize())!;
+        for k in 0usize..pkt.state_out.len_usize() {
+            st_out.try_push(graph.packet_state_out(pkt, k).ok_or(FlowErr.InvalidStateChain)!)!;
+        }
+        var aux = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(pkt.aux.len_usize())!;
+        for k in 0usize..pkt.aux.len_usize() {
+            aux.try_push(graph.packet_aux(pkt, k).ok_or(FlowErr.MalformedPacket)!)!;
+        }
+
+        let next_data =
+            try_encode_packet_raw_tys(
+                graph,
+                next_vin.as_slice(),
+                st_in.as_slice(),
+                out_tys.as_slice(),
+                st_out.as_slice(),
+                aux.as_slice(),
+            )!;
+        var next_hot = hot;
+        next_hot.data = next_data;
+        graph.try_update_hot_row(nid, next_hot)!;
+    }
+
+    for r in 0usize..graph.region_count() {
+        let rid = FlowRegionId.from_index(r).ok_or(AllocErr.InvalidLayout)!;
+        let rrow? = graph.region_row(rid) else { continue; }
+        continue while rrow.results.len_usize() == 0usize;
+
+        var changed = false;
+        var next_res = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(rrow.results.len_usize())!;
+        for k in 0usize..rrow.results.len_usize() {
+            let rw = graph.extra_word(rrow.results.start_usize() + k).ok_or(FlowErr.MalformedPacket)!;
+            if FlowValId.new(rw) is fv? do {
+                let mapped = lookup_remap(remaps, fv);
+                if mapped.raw_u32() != fv.raw_u32() {
+                    changed = true;
+                }
+                next_res.try_push(mapped.raw_u32())!;
+            } else {
+                next_res.try_push(rw)!;
+            }
+        }
+        continue while not changed;
+
+        let res_slice = graph.try_push_extra_words(next_res.as_slice())!;
+        var updated_row = rrow;
+        updated_row.results = res_slice;
+        graph.try_update_region_row(rid, updated_row)!;
+    }
+}
+
+fn try_mark_node_dead(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nid: FlowNodeId,
+) -> ![AllocErr, FlowErr] bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let hot? = graph.hot_row(nid) else { return false; }
+    return false while hot.flags.is_dead;
+    var next_hot = hot;
+    next_hot.flags.is_dead = true;
+    graph.try_update_hot_row(nid, next_hot)!;
+    true
+}
+
+fn try_append_region_result(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    new_val: FlowValId,
+) -> ![AllocErr, FlowErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let rrow = graph.region_row(rid).ok_or(FlowErr.InvalidRegionId)!;
+    var next_res =
+        Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(rrow.results.len_usize() + 1usize)!;
+    for k in 0usize..rrow.results.len_usize() {
+        next_res
+            .try_push(graph.extra_word(rrow.results.start_usize() + k).ok_or(FlowErr.MalformedPacket)!)!;
+    }
+    next_res.try_push(new_val.raw_u32())!;
+    let res_slice = graph.try_push_extra_words(next_res.as_slice())!;
+    var next_row = rrow;
+    next_row.results = res_slice;
+    graph.try_update_region_row(rid, next_row)!;
+}
+
+-- 扩展 `gamma_branch` 输出端口（追加 1 个输出类型）并在必要时于 `parent_rid` 中发射 `region_out`
+fn try_extend_gamma_with_merged_output(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    parent_rid: FlowRegionId,
+    gamma_nid: FlowNodeId,
+    then_rid: FlowRegionId,
+    else_rid: FlowRegionId,
+    then_val: FlowValId,
+    else_val: FlowValId,
+    out_ty: TypeId,
+) -> ![AllocErr, FlowErr] FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let ghot = graph.hot_row(gamma_nid).ok_or(FlowErr.InvalidNodeId)!;
+    let gpkt = graph.decode_packet(gamma_nid).ok_or(FlowErr.MalformedPacket)!;
+    let old_out_len = gpkt.val_out_tys.len_usize();
+
+    try_append_region_result(graph, then_rid, then_val)!;
+    try_append_region_result(graph, else_rid, else_val)!;
+
+    var vin = Vec<FlowValId, .A = A, .allocator = alloc>.try_with_capacity(gpkt.val_in.len_usize())!;
+    for i in 0usize..gpkt.val_in.len_usize() {
+        vin.try_push(graph.packet_val_in(gpkt, i).ok_or(FlowErr.MalformedPacket)!)!;
+    }
+    var st_in = Vec<StateChainId, .A = A, .allocator = alloc>.try_with_capacity(gpkt.state_in.len_usize())!;
+    for i in 0usize..gpkt.state_in.len_usize() {
+        st_in.try_push(graph.packet_state_in(gpkt, i).ok_or(FlowErr.InvalidStateChain)!)!;
+    }
+    var out_tys = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(old_out_len + 1usize)!;
+    for i in 0usize..old_out_len {
+        out_tys
+            .try_push(
+                graph.extra_word(gpkt.val_out_tys.start_usize() + i).ok_or(FlowErr.MalformedPacket)!,
+            )!;
+    }
+    out_tys.try_push(out_ty.term().raw_u32())!;
+    var st_out =
+        Vec<StateChainId, .A = A, .allocator = alloc>.try_with_capacity(gpkt.state_out.len_usize())!;
+    for i in 0usize..gpkt.state_out.len_usize() {
+        st_out.try_push(graph.packet_state_out(gpkt, i).ok_or(FlowErr.InvalidStateChain)!)!;
+    }
+    var aux = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(gpkt.aux.len_usize())!;
+    for i in 0usize..gpkt.aux.len_usize() {
+        aux.try_push(graph.packet_aux(gpkt, i).ok_or(FlowErr.MalformedPacket)!)!;
+    }
+
+    let next_data =
+        try_encode_packet_raw_tys(
+            graph,
+            vin.as_slice(),
+            st_in.as_slice(),
+            out_tys.as_slice(),
+            st_out.as_slice(),
+            aux.as_slice(),
+        )!;
+    var next_ghot = ghot;
+    next_ghot.data = next_data;
+    if old_out_len == 0usize {
+        next_ghot.result_ty = out_ty;
+    }
+    graph.try_update_hot_row(gamma_nid, next_ghot)!;
+
+    let gamma_out = FlowValId.out_at(gamma_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+    if old_out_len == 0usize {
+        return gamma_out;
+    }
+
+    -- 已有 >= 1 个主输出：在 gamma_nid 紧后方发射标准 `region_out(gamma_out, old_out_len)`
+    let ro_vin = [gamma_out];
+    let ro_tys = [out_ty];
+    let ro_aux = [old_out_len.as(u32)];
+    let ro_data =
+        graph
+            .try_encode_packet(
+                ro_vin.as_slice(),
+                Slice<StateChainId>.empty(),
+                ro_tys.as_slice(),
+                Slice<StateChainId>.empty(),
+                ro_aux.as_slice(),
+            )!;
+    let ro_nid =
+        graph
+            .try_append_node(
+                FlowNodeHotRow {
+                    op: .region_out,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: parent_rid,
+                    result_ty: out_ty,
+                    data: ro_data,
+                },
+                SYNTHETIC_COLD,
+                RuntimeEnvId.empty,
+            )!;
+    try_insert_node_relative_to(graph, parent_rid, ro_nid, gamma_nid, true)!;
+    FlowValId.out_at(ro_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!
+}
+
+fn try_run_gamma_pre(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nesting: *NestingTree<.A = A, .allocator = alloc>,
+    skel: *SplSkeleton<.A = A, .allocator = alloc>,
+    root_entry_v: u32,
+    v_freq: Slice<u32>,
+    pressure: *Vec<PressurePoint, .A = A, .allocator = alloc>,
+    scratch: *LospreDpScratch<.A = A, .allocator = alloc>,
+    cfg: PreConfig,
+    report: *PreReport,
+) -> ![AllocErr, FlowErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let vcount = skel.vertex_count.*.as(usize);
+
+    for r in 0usize..graph.region_count() {
+        return while report.candidates_analyzed.* >= cfg.max_candidates;
+        let parent_rid = FlowRegionId.from_index(r).ok_or(AllocErr.InvalidLayout)!;
+        let prow0? = graph.region_row(parent_rid) else { continue; }
+        continue while prow0.nodes.len_usize() == 0usize;
+
+        var gamma_list = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+        for k in 0usize..prow0.nodes.len_usize() {
+            let nw? = graph.extra_word(prow0.nodes.start_usize() + k) else { continue; }
+            let nid? = FlowNodeId.new(nw) else { continue; }
+            let hot? = graph.hot_row(nid) else { continue; }
+            if
+                not hot.flags.is_dead
+                    and hot.flags.is_packet
+                    and hot.op.code() == FlowOpKind.gamma_branch.code()
+            {
+                gamma_list.try_push(nid)!;
+            }
+        }
+
+        for gi in 0usize..gamma_list.len() {
+            break while report.candidates_analyzed.* >= cfg.max_candidates;
+            let gamma_nid = gamma_list[gi].*;
+            let ghot? = graph.hot_row(gamma_nid) else { continue; }
+            continue while ghot.flags.is_dead or not ghot.flags.is_packet;
+            let gpkt? = graph.decode_packet(gamma_nid) else { continue; }
+            let then_rid? = graph.packet_aux(gpkt, 0usize).and_then(|w: u32| FlowRegionId.new(w)) else {
+                continue;
+            }
+            let else_rid? = graph.packet_aux(gpkt, 1usize).and_then(|w: u32| FlowRegionId.new(w)) else {
+                continue;
+            }
+            continue while then_rid.raw_u32() == else_rid.raw_u32();
+            let par_spl? = find_spl_node_for_anchor(skel, .parallel, gamma_nid) else { continue; }
+            let par_bnd? = skel.bounds_row(par_spl) else { continue; }
+
+            let gamma_pos0? = find_node_pos_in_region(graph, parent_rid, gamma_nid) else { continue; }
+
+            -- 收集 then 臂、else 臂与 gamma 之后父区域的纯表达式候选
+            var then_occs = Vec<ExprOccurrence, .A = A, .allocator = alloc>.new();
+            var else_occs = Vec<ExprOccurrence, .A = A, .allocator = alloc>.new();
+            var post_occs = Vec<ExprOccurrence, .A = A, .allocator = alloc>.new();
+            collect_region_pure_exprs(graph, then_rid, 0usize, then_occs.ref)!;
+            collect_region_pure_exprs(graph, else_rid, 0usize, else_occs.ref)!;
+            collect_region_pure_exprs(graph, parent_rid, gamma_pos0 + 1usize, post_occs.ref)!;
+
+            var cand_keys = Vec<ExprKey, .A = A, .allocator = alloc>.new();
+            for i in 0usize..then_occs.len() {
+                let k = then_occs[i].*.key;
+                continue while contains_key(cand_keys.as_slice(), k);
+                var in_else = false;
+                for j in 0usize..else_occs.len() {
+                    if else_occs[j].*.key == k {
+                        in_else = true;
+                        break;
+                    }
+                }
+                var in_post = false;
+                for j in 0usize..post_occs.len() {
+                    if post_occs[j].*.key == k {
+                        in_post = true;
+                        break;
+                    }
+                }
+                if in_else or in_post {
+                    cand_keys.try_push(k)!;
+                }
+            }
+            for i in 0usize..else_occs.len() {
+                let k = else_occs[i].*.key;
+                continue while contains_key(cand_keys.as_slice(), k);
+                var in_post = false;
+                for j in 0usize..post_occs.len() {
+                    if post_occs[j].*.key == k {
+                        in_post = true;
+                        break;
+                    }
+                }
+                if in_post {
+                    cand_keys.try_push(k)!;
+                }
+            }
+
+            for ci in 0usize..cand_keys.len() {
+                break while report.candidates_analyzed.* >= cfg.max_candidates;
+                let cur_gamma_pos? = find_node_pos_in_region(graph, parent_rid, gamma_nid) else { break; }
+                let key = cand_keys[ci].*;
+
+                -- 实时重新扫描该 key 的存活出现（前序候选可能已修改/重映射节点）
+                var cur_then = Vec<ExprOccurrence, .A = A, .allocator = alloc>.new();
+                var cur_else = Vec<ExprOccurrence, .A = A, .allocator = alloc>.new();
+                var cur_post = Vec<ExprOccurrence, .A = A, .allocator = alloc>.new();
+                collect_region_pure_exprs(graph, then_rid, 0usize, cur_then.ref)!;
+                collect_region_pure_exprs(graph, else_rid, 0usize, cur_else.ref)!;
+                collect_region_pure_exprs(graph, parent_rid, cur_gamma_pos + 1usize, cur_post.ref)!;
+
+                var t_nodes = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+                var e_nodes = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+                var p_nodes = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+                var last_post_pos: usize = cur_gamma_pos;
+                for i in 0usize..cur_then.len() {
+                    if cur_then[i].*.key == key {
+                        t_nodes.try_push(cur_then[i].*.nid)!;
+                    }
+                }
+                for i in 0usize..cur_else.len() {
+                    if cur_else[i].*.key == key {
+                        e_nodes.try_push(cur_else[i].*.nid)!;
+                    }
+                }
+                for i in 0usize..cur_post.len() {
+                    if cur_post[i].*.key == key {
+                        p_nodes.try_push(cur_post[i].*.nid)!;
+                        if cur_post[i].*.pos > last_post_pos {
+                            last_post_pos = cur_post[i].*.pos;
+                        }
+                    }
+                }
+
+                let has_then = not t_nodes.is_empty();
+                let has_else = not e_nodes.is_empty();
+                let has_post = not p_nodes.is_empty();
+                let regions_hit =
+                    (if has_then { 1u32 } else { 0u32 })
+                        + (if has_else { 1u32 } else { 0u32 })
+                        + (if has_post { 1u32 } else { 0u32 });
+                continue while regions_hit < 2u32;
+
+                if not operands_dominate_point(graph, nesting, parent_rid, cur_gamma_pos, key) {
+                    report.skipped_unsafe.* += 1u32;
+                    continue;
+                }
+
+                let op_kind? = FlowOpKind.decode(key.op_code) else { continue; }
+                let eval_cost = expr_eval_cost_q8(op_kind, key.aux0);
+                let reg_class = expr_reg_class(op_kind, key.aux0);
+
+                report.candidates_analyzed.* += 1u32;
+
+                -- 构建本候选的 `v_flags`（默认全禁保活，仅候选子树与 post 链显式放开）并计算基线代价
+                var v_flags = Vec<VertexCandFlags, .A = A, .allocator = alloc>.try_with_capacity(vcount)!;
+                for _ in 0usize..vcount {
+                    v_flags.try_push(VFLAGS_DISALLOWED)!;
+                }
+                mark_spl_subtree_allowed_live(skel, par_spl, v_flags.ref)!;
+                if has_post {
+                    mark_post_chain_allowed_live(
+                        graph,
+                        skel,
+                        parent_rid,
+                        cur_gamma_pos,
+                        par_bnd.v_t,
+                        last_post_pos,
+                        v_flags.ref,
+                    )!;
+                }
+
+                -- 函数入口顶点严禁为活，杜绝零代价凭空生成
+                if root_entry_v.as(usize) < v_flags.len() {
+                    var rf = v_flags[root_entry_v.as(usize)].*;
+                    rf.allowed_live = false;
+                    v_flags.set(root_entry_v.as(usize), rf);
+                }
+
+                var baseline_cost: u64 = 0u64;
+                for i in 0usize..t_nodes.len() {
+                    if find_spl_node_for_anchor(skel, .atom_eps, t_nodes[i].*) is aspl? do {
+                        if skel.bounds_row(aspl) is abnd? do {
+                            mark_vertex_used(v_flags.ref, abnd.v_t);
+                        }
+                        if skel.hot_row(aspl) is ahot? do {
+                            baseline_cost += ahot.freq_q8.as(u64) * eval_cost / 256u64;
+                        }
+                    }
+                }
+                for i in 0usize..e_nodes.len() {
+                    if find_spl_node_for_anchor(skel, .atom_eps, e_nodes[i].*) is aspl? do {
+                        if skel.bounds_row(aspl) is abnd? do {
+                            mark_vertex_used(v_flags.ref, abnd.v_t);
+                        }
+                        if skel.hot_row(aspl) is ahot? do {
+                            baseline_cost += ahot.freq_q8.as(u64) * eval_cost / 256u64;
+                        }
+                    }
+                }
+                for i in 0usize..p_nodes.len() {
+                    if find_spl_node_for_anchor(skel, .atom_eps, p_nodes[i].*) is aspl? do {
+                        if skel.bounds_row(aspl) is abnd? do {
+                            mark_vertex_used(v_flags.ref, abnd.v_t);
+                        }
+                        if skel.hot_row(aspl) is ahot? do {
+                            baseline_cost += ahot.freq_q8.as(u64) * eval_cost / 256u64;
+                        }
+                    }
+                }
+
+                let cand = LospreCandidate {
+                    expr_id: report.candidates_analyzed.*,
+                    reg_class: reg_class,
+                    eval_cost_q8: eval_cost,
+                    is_speculatable: true,
+                }
+                let sol = try_solve_lospre_candidate(
+                    skel,
+                    v_flags.as_slice(),
+                    v_freq,
+                    pressure.as_slice(),
+                    cand,
+                    cfg.lospre,
+                    scratch,
+                )! {
+                    AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+                    AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+                    _ => {
+                        report.skipped_unsafe.* += 1u32;
+                        continue;
+                    },
+                }
+
+                let live_entry = sol.vertex_live.get(par_bnd.v_s.as(usize)).unwrap_or(false);
+                let live_exit = sol.vertex_live.get(par_bnd.v_t.as(usize)).unwrap_or(false);
+                let budget = budget_of(cfg.lospre, reg_class);
+                let warn_limit = if budget > cfg.lospre.pressure_margin {
+                    budget - cfg.lospre.pressure_margin
+                } else {
+                    0u16
+                }
+                let entry_p =
+                    pressure_of(
+                        pressure
+                            .get(par_bnd.v_s.as(usize))
+                            .unwrap_or(PressurePoint { gpr_live: 0u16, vec_live: 0u16 }),
+                        reg_class,
+                    );
+                let exit_p =
+                    pressure_of(
+                        pressure
+                            .get(par_bnd.v_t.as(usize))
+                            .unwrap_or(PressurePoint { gpr_live: 0u16, vec_live: 0u16 }),
+                        reg_class,
+                    );
+
+                if
+                    solution_exceeds_hard_pressure_budget(
+                        sol.vertex_live.as_slice(),
+                        pressure.as_slice(),
+                        reg_class,
+                        cfg.lospre,
+                    )
+                {
+                    report.skipped_high_pressure.* += 1u32;
+                    continue;
+                }
+
+                if (not live_entry and not live_exit) or sol.optimal_cost >= baseline_cost {
+                    if entry_p >= warn_limit or exit_p >= warn_limit {
+                        report.skipped_high_pressure.* += 1u32;
+                    } else {
+                        report.skipped_not_profitable.* += 1u32;
+                    }
+                    continue;
+                }
+
+                -- 路径 1：分支前外提（`live_entry == true`）
+                if live_entry {
+                    let template_nid = if has_then {
+                        t_nodes[0usize].*
+                    } else if has_else {
+                        e_nodes[0usize].*
+                    } else {
+                        p_nodes[0usize].*
+                    }
+                    let hoisted_nid = try_materialize_expr_clone(graph, template_nid, parent_rid)!;
+                    try_insert_node_relative_to(graph, parent_rid, hoisted_nid, gamma_nid, false)!;
+                    let hoisted_val =
+                        FlowValId.out_at(hoisted_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+
+                    var remaps = Vec<ValRemapPair, .A = A, .allocator = alloc>.new();
+                    var elim_cnt: u32 = 0u32;
+                    for i in 0usize..t_nodes.len() {
+                        let old_v = FlowValId.out_at(t_nodes[i].*.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+                        remaps.try_push(ValRemapPair { old_val: old_v, new_val: hoisted_val })!;
+                        let marked = try_mark_node_dead(graph, t_nodes[i].*)!;
+                        if marked {
+                            elim_cnt += 1u32;
+                        }
+                    }
+                    for i in 0usize..e_nodes.len() {
+                        let old_v = FlowValId.out_at(e_nodes[i].*.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+                        remaps.try_push(ValRemapPair { old_val: old_v, new_val: hoisted_val })!;
+                        let marked = try_mark_node_dead(graph, e_nodes[i].*)!;
+                        if marked {
+                            elim_cnt += 1u32;
+                        }
+                    }
+                    if live_exit {
+                        for i in 0usize..p_nodes.len() {
+                            let old_v =
+                                FlowValId.out_at(p_nodes[i].*.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+                            remaps.try_push(ValRemapPair { old_val: old_v, new_val: hoisted_val })!;
+                            let marked = try_mark_node_dead(graph, p_nodes[i].*)!;
+                            if marked {
+                                elim_cnt += 1u32;
+                            }
+                        }
+                    }
+
+                    try_apply_val_remaps(graph, remaps.as_slice())!;
+                    apply_pressure_delta(pressure, sol.ref, reg_class);
+                    report.pre_gamma_hoists.* += 1u32;
+                    report.insertions_emitted.* += 1u32;
+                    report.expressions_eliminated.* += elim_cnt;
+                    continue;
+                }
+
+                -- 路径 2：真部分冗余补插 + `gamma` 输出汇合（`not live_entry and live_exit`）
+                if live_exit and has_post and (has_then != has_else) {
+                    let trow? = graph.region_row(then_rid) else { continue; }
+                    let erow? = graph.region_row(else_rid) else { continue; }
+                    let cur_gpkt? = graph.decode_packet(gamma_nid) else { continue; }
+                    if
+                        trow.results.len_usize() != erow.results.len_usize()
+                            or trow.results.len_usize() != cur_gpkt.val_out_tys.len_usize()
+                            or arm_has_early_exit(graph, then_rid, 0usize)
+                            or arm_has_early_exit(graph, else_rid, 0usize)
+                    {
+                        report.skipped_unsafe.* += 1u32;
+                        continue;
+                    }
+
+                    let (then_val, else_val, template_nid) = if has_then {
+                        let t0 = t_nodes[0usize].*;
+                        let ins = try_materialize_expr_clone(graph, t0, else_rid)!;
+                        try_insert_node_relative_to(graph, else_rid, ins, null, true)!;
+                        (
+                            FlowValId.out_at(t0.raw_u32()).ok_or(AllocErr.InvalidLayout)!,
+                            FlowValId.out_at(ins.raw_u32()).ok_or(AllocErr.InvalidLayout)!,
+                            t0,
+                        )
+                    } else {
+                        let e0 = e_nodes[0usize].*;
+                        let ins = try_materialize_expr_clone(graph, e0, then_rid)!;
+                        try_insert_node_relative_to(graph, then_rid, ins, null, true)!;
+                        (
+                            FlowValId.out_at(ins.raw_u32()).ok_or(AllocErr.InvalidLayout)!,
+                            FlowValId.out_at(e0.raw_u32()).ok_or(AllocErr.InvalidLayout)!,
+                            e0,
+                        )
+                    }
+                    let _ = template_nid;
+                    let merged_val =
+                        try_extend_gamma_with_merged_output(
+                            graph,
+                            parent_rid,
+                            gamma_nid,
+                            then_rid,
+                            else_rid,
+                            then_val,
+                            else_val,
+                            key.result_ty,
+                        )!;
+
+                    var remaps = Vec<ValRemapPair, .A = A, .allocator = alloc>.new();
+                    var elim_cnt: u32 = 0u32;
+                    if has_then {
+                        for i in 1usize..t_nodes.len() {
+                            let old_v =
+                                FlowValId.out_at(t_nodes[i].*.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+                            remaps.try_push(ValRemapPair { old_val: old_v, new_val: then_val })!;
+                            let marked = try_mark_node_dead(graph, t_nodes[i].*)!;
+                            if marked {
+                                elim_cnt += 1u32;
+                            }
+                        }
+                    } else {
+                        for i in 1usize..e_nodes.len() {
+                            let old_v =
+                                FlowValId.out_at(e_nodes[i].*.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+                            remaps.try_push(ValRemapPair { old_val: old_v, new_val: else_val })!;
+                            let marked = try_mark_node_dead(graph, e_nodes[i].*)!;
+                            if marked {
+                                elim_cnt += 1u32;
+                            }
+                        }
+                    }
+                    for i in 0usize..p_nodes.len() {
+                        let old_v = FlowValId.out_at(p_nodes[i].*.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+                        remaps.try_push(ValRemapPair { old_val: old_v, new_val: merged_val })!;
+                        let marked = try_mark_node_dead(graph, p_nodes[i].*)!;
+                        if marked {
+                            elim_cnt += 1u32;
+                        }
+                    }
+                    try_apply_val_remaps(graph, remaps.as_slice())!;
+                    apply_pressure_delta(pressure, sol.ref, reg_class);
+                    report.arm_merges_emitted.* += 1u32;
+                    report.insertions_emitted.* += 1u32;
+                    report.expressions_eliminated.* += elim_cnt;
+                }
+            }
+        }
+    }
+}
+
+fn try_run_theta_pre(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nesting: *NestingTree<.A = A, .allocator = alloc>,
+    skel: *SplSkeleton<.A = A, .allocator = alloc>,
+    root_entry_v: u32,
+    v_freq: Slice<u32>,
+    pressure: *Vec<PressurePoint, .A = A, .allocator = alloc>,
+    scratch: *LospreDpScratch<.A = A, .allocator = alloc>,
+    cfg: PreConfig,
+    report: *PreReport,
+) -> ![AllocErr, FlowErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let vcount = skel.vertex_count.*.as(usize);
+
+    for r in 0usize..graph.region_count() {
+        return while report.candidates_analyzed.* >= cfg.max_candidates;
+        let parent_rid = FlowRegionId.from_index(r).ok_or(AllocErr.InvalidLayout)!;
+        let prow0? = graph.region_row(parent_rid) else { continue; }
+        continue while prow0.nodes.len_usize() == 0usize;
+
+        var theta_list = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+        for k in 0usize..prow0.nodes.len_usize() {
+            let nw? = graph.extra_word(prow0.nodes.start_usize() + k) else { continue; }
+            let nid? = FlowNodeId.new(nw) else { continue; }
+            let hot? = graph.hot_row(nid) else { continue; }
+            if
+                not hot.flags.is_dead
+                    and hot.flags.is_packet
+                    and hot.op.code() == FlowOpKind.theta_loop.code()
+            {
+                theta_list.try_push(nid)!;
+            }
+        }
+
+        for ti in 0usize..theta_list.len() {
+            break while report.candidates_analyzed.* >= cfg.max_candidates;
+            let theta_nid = theta_list[ti].*;
+            let thot? = graph.hot_row(theta_nid) else { continue; }
+            continue while thot.flags.is_dead or not thot.flags.is_packet;
+            let tpkt? = graph.decode_packet(theta_nid) else { continue; }
+            let body_rid? = graph.packet_aux(tpkt, 0usize).and_then(|w: u32| FlowRegionId.new(w)) else {
+                continue;
+            }
+            let loop_spl? = find_spl_node_for_anchor(skel, .loop_theta, theta_nid) else { continue; }
+            let loop_hot? = skel.hot_row(loop_spl) else { continue; }
+            let body_spl? = loop_hot.lhs else { continue; }
+            let loop_bnd? = skel.bounds_row(loop_spl) else { continue; }
+            let body_bnd? = skel.bounds_row(body_spl) else { continue; }
+
+            var body_occs0 = Vec<ExprOccurrence, .A = A, .allocator = alloc>.new();
+            collect_region_pure_exprs(graph, body_rid, 0usize, body_occs0.ref)!;
+
+            var cand_keys = Vec<ExprKey, .A = A, .allocator = alloc>.new();
+            for i in 0usize..body_occs0.len() {
+                let k = body_occs0[i].*.key;
+                if not contains_key(cand_keys.as_slice(), k) {
+                    cand_keys.try_push(k)!;
+                }
+            }
+
+            for ci in 0usize..cand_keys.len() {
+                break while report.candidates_analyzed.* >= cfg.max_candidates;
+                let cur_theta_pos? = find_node_pos_in_region(graph, parent_rid, theta_nid) else { break; }
+                let key = cand_keys[ci].*;
+
+                var cur_body = Vec<ExprOccurrence, .A = A, .allocator = alloc>.new();
+                var cur_post = Vec<ExprOccurrence, .A = A, .allocator = alloc>.new();
+                collect_region_pure_exprs(graph, body_rid, 0usize, cur_body.ref)!;
+                collect_region_pure_exprs(graph, parent_rid, cur_theta_pos + 1usize, cur_post.ref)!;
+
+                var b_nodes = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+                var p_nodes = Vec<FlowNodeId, .A = A, .allocator = alloc>.new();
+                var last_post_pos: usize = cur_theta_pos;
+                for i in 0usize..cur_body.len() {
+                    if cur_body[i].*.key == key {
+                        b_nodes.try_push(cur_body[i].*.nid)!;
+                    }
+                }
+                for i in 0usize..cur_post.len() {
+                    if cur_post[i].*.key == key {
+                        p_nodes.try_push(cur_post[i].*.nid)!;
+                        if cur_post[i].*.pos > last_post_pos {
+                            last_post_pos = cur_post[i].*.pos;
+                        }
+                    }
+                }
+                continue while b_nodes.is_empty();
+
+                if not operands_dominate_point(graph, nesting, parent_rid, cur_theta_pos, key) {
+                    report.skipped_unsafe.* += 1u32;
+                    continue;
+                }
+
+                let op_kind? = FlowOpKind.decode(key.op_code) else { continue; }
+                let eval_cost = expr_eval_cost_q8(op_kind, key.aux0);
+                let reg_class = expr_reg_class(op_kind, key.aux0);
+
+                report.candidates_analyzed.* += 1u32;
+
+                var v_flags = Vec<VertexCandFlags, .A = A, .allocator = alloc>.try_with_capacity(vcount)!;
+                for _ in 0usize..vcount {
+                    v_flags.try_push(VFLAGS_DISALLOWED)!;
+                }
+                mark_spl_subtree_allowed_live(skel, loop_spl, v_flags.ref)!;
+                if not p_nodes.is_empty() {
+                    mark_post_chain_allowed_live(
+                        graph,
+                        skel,
+                        parent_rid,
+                        cur_theta_pos,
+                        loop_bnd.v_t,
+                        last_post_pos,
+                        v_flags.ref,
+                    )!;
+                }
+                if root_entry_v.as(usize) < v_flags.len() {
+                    var rf = v_flags[root_entry_v.as(usize)].*;
+                    rf.allowed_live = false;
+                    v_flags.set(root_entry_v.as(usize), rf);
+                }
+
+                var baseline_cost: u64 = 0u64;
+                for i in 0usize..b_nodes.len() {
+                    if find_spl_node_for_anchor(skel, .atom_eps, b_nodes[i].*) is aspl? do {
+                        if skel.bounds_row(aspl) is abnd? do {
+                            mark_vertex_used(v_flags.ref, abnd.v_t);
+                        }
+                        if skel.hot_row(aspl) is ahot? do {
+                            baseline_cost += ahot.freq_q8.as(u64) * eval_cost / 256u64;
+                        }
+                    }
+                }
+                for i in 0usize..p_nodes.len() {
+                    if find_spl_node_for_anchor(skel, .atom_eps, p_nodes[i].*) is aspl? do {
+                        if skel.bounds_row(aspl) is abnd? do {
+                            mark_vertex_used(v_flags.ref, abnd.v_t);
+                        }
+                        if skel.hot_row(aspl) is ahot? do {
+                            baseline_cost += ahot.freq_q8.as(u64) * eval_cost / 256u64;
+                        }
+                    }
+                }
+
+                let cand = LospreCandidate {
+                    expr_id: report.candidates_analyzed.*,
+                    reg_class: reg_class,
+                    eval_cost_q8: eval_cost,
+                    is_speculatable: true,
+                }
+                let sol = try_solve_lospre_candidate(
+                    skel,
+                    v_flags.as_slice(),
+                    v_freq,
+                    pressure.as_slice(),
+                    cand,
+                    cfg.lospre,
+                    scratch,
+                )! {
+                    AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+                    AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+                    _ => {
+                        report.skipped_unsafe.* += 1u32;
+                        continue;
+                    },
+                }
+
+                let live_loop_s = sol.vertex_live.get(loop_bnd.v_s.as(usize)).unwrap_or(false);
+                let live_body_s = sol.vertex_live.get(body_bnd.v_s.as(usize)).unwrap_or(false);
+                let live_loop_t = sol.vertex_live.get(loop_bnd.v_t.as(usize)).unwrap_or(false);
+                let budget = budget_of(cfg.lospre, reg_class);
+                let warn_limit = if budget > cfg.lospre.pressure_margin {
+                    budget - cfg.lospre.pressure_margin
+                } else {
+                    0u16
+                }
+                let hdr_p =
+                    pressure_of(
+                        pressure
+                            .get(body_bnd.v_s.as(usize))
+                            .unwrap_or(PressurePoint { gpr_live: 0u16, vec_live: 0u16 }),
+                        reg_class,
+                    );
+
+                if
+                    solution_exceeds_hard_pressure_budget(
+                        sol.vertex_live.as_slice(),
+                        pressure.as_slice(),
+                        reg_class,
+                        cfg.lospre,
+                    )
+                {
+                    report.skipped_high_pressure.* += 1u32;
+                    continue;
+                }
+
+                if not live_loop_s or not live_body_s or sol.optimal_cost >= baseline_cost {
+                    if hdr_p >= warn_limit {
+                        report.skipped_high_pressure.* += 1u32;
+                    } else {
+                        report.skipped_not_profitable.* += 1u32;
+                    }
+                    continue;
+                }
+
+                let hoisted_nid = try_materialize_expr_clone(graph, b_nodes[0usize].*, parent_rid)!;
+                try_insert_node_relative_to(graph, parent_rid, hoisted_nid, theta_nid, false)!;
+                let hoisted_val = FlowValId.out_at(hoisted_nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+
+                var remaps = Vec<ValRemapPair, .A = A, .allocator = alloc>.new();
+                var elim_cnt: u32 = 0u32;
+                for i in 0usize..b_nodes.len() {
+                    let old_v = FlowValId.out_at(b_nodes[i].*.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+                    remaps.try_push(ValRemapPair { old_val: old_v, new_val: hoisted_val })!;
+                    let marked = try_mark_node_dead(graph, b_nodes[i].*)!;
+                    if marked {
+                        elim_cnt += 1u32;
+                    }
+                }
+                if live_loop_t {
+                    for i in 0usize..p_nodes.len() {
+                        let old_v = FlowValId.out_at(p_nodes[i].*.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+                        remaps.try_push(ValRemapPair { old_val: old_v, new_val: hoisted_val })!;
+                        let marked = try_mark_node_dead(graph, p_nodes[i].*)!;
+                        if marked {
+                            elim_cnt += 1u32;
+                        }
+                    }
+                }
+                try_apply_val_remaps(graph, remaps.as_slice())!;
+                apply_pressure_delta(pressure, sol.ref, reg_class);
+                report.theta_hoists.* += 1u32;
+                report.insertions_emitted.* += 1u32;
+                report.expressions_eliminated.* += elim_cnt;
+            }
+        }
+    }
+}
+
+fn try_run_pre_phase(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    cfg: PreConfig,
+    is_gamma_phase: bool,
+    report: *PreReport,
+) -> ![AllocErr, FlowErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let nesting = try_build_nesting_tree(graph)!;
+    var proj = try_project_flow_to_spl_with_defs(graph)! {
+        AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+        AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+        _ => return,
+    }
+
+    let liveness = try_run_spl_liveness(
+        proj.skel.ref,
+        proj.gen_def.as_slice(),
+        proj.var_classes.as_slice(),
+    )! {
+        AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+        AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+        _ => return,
+    }
+
+    let old_root? = proj.skel.root else { return; }
+    let old_root_s = if proj.skel.bounds_row(old_root) is b? do { b.v_s } else { 0u32 }
+    let base_entry_p =
+        liveness
+            .pressure
+            .get(old_root_s.as(usize))
+            .unwrap_or(PressurePoint { gpr_live: 0u16, vec_live: 0u16 });
+
+    -- 前置合成入口边 (new_root_s -> old_root_s)，保证 0 参数函数的首节点也具真实入边
+    let entry_atom = proj.skel.try_push_atom(.atom_eps, 0u16, false, null)!;
+    let new_root = proj.skel.try_push_series(entry_atom, old_root, 0u16)! {
+        AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+        AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+        _ => return,
+    }
+    let root_entry_v = if proj.skel.bounds_row(new_root) is b? do { b.v_s } else { 0u32 }
+
+    let vcount = proj.skel.vertex_count.as(usize);
+    var pressure = Vec<PressurePoint, .A = A, .allocator = alloc>.try_with_capacity(vcount)!;
+    for v in 0usize..vcount {
+        let p0 = if v < liveness.pressure.len() { liveness.pressure[v].* } else { base_entry_p }
+        pressure
+            .try_push(
+                PressurePoint {
+                    gpr_live: p0.gpr_live.saturating_add(cfg.extra_gpr_pressure),
+                    vec_live: p0.vec_live.saturating_add(cfg.extra_vec_pressure),
+                },
+            )!;
+    }
+
+    var v_freq = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(vcount)!;
+    for _ in 0usize..vcount {
+        v_freq.try_push(256u32)!;
+    }
+    for si in 0usize..proj.skel.node_count() {
+        let sid? = SplNodeId.from_index(si) else { continue; }
+        let shot? = proj.skel.hot_row(sid) else { continue; }
+        let sbnd? = proj.skel.bounds_row(sid) else { continue; }
+        let fq = shot.freq_q8;
+        let verts = [sbnd.v_s, sbnd.v_t, sbnd.v_b, sbnd.v_c, sbnd.v_mid];
+        for vi in 0usize..5usize {
+            let idx = verts[vi].*.as(usize);
+            if idx < v_freq.len() and fq > v_freq[idx].* {
+                v_freq.set(idx, fq);
+            }
+        }
+    }
+
+    var scratch = LospreDpScratch<.A = A, .allocator = alloc>.new();
+    if is_gamma_phase {
+        try_run_gamma_pre(
+            graph,
+            nesting.ref,
+            proj.skel.ref,
+            root_entry_v,
+            v_freq.as_slice(),
+            pressure.ref,
+            scratch.ref,
+            cfg,
+            report,
+        )!;
+    } else {
+        try_run_theta_pre(
+            graph,
+            nesting.ref,
+            proj.skel.ref,
+            root_entry_v,
+            v_freq.as_slice(),
+            pressure.ref,
+            scratch.ref,
+            cfg,
+            report,
+        )!;
+    }
+}
+
+fn try_eliminate_pre_body(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    cfg: PreConfig,
+) -> ![AllocErr, FlowErr] PreReport
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var report = PreReport.EMPTY;
+    return report while cfg.max_candidates == 0u32;
+
+    -- 若两阶段均启用且 gamma 阶段产生变换，theta 阶段独立重建新鲜 NestingTree/SPL/Liveness/Pressure，
+    -- 避免新外提节点在旧 SplSkeleton 中无 anchor 导致基线失真；若 gamma 零变动则单次投影直通！
+    if cfg.enable_gamma_pre and cfg.enable_theta_pre {
+        let nesting = try_build_nesting_tree(graph)!;
+        var proj = try_project_flow_to_spl_with_defs(graph)! {
+            AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+            AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+            _ => return report,
+        }
+        let liveness = try_run_spl_liveness(
+            proj.skel.ref,
+            proj.gen_def.as_slice(),
+            proj.var_classes.as_slice(),
+        )! {
+            AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+            AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+            _ => return report,
+        }
+        let old_root? = proj.skel.root else { return report; }
+        let old_root_s = if proj.skel.bounds_row(old_root) is b? do { b.v_s } else { 0u32 }
+        let base_entry_p =
+            liveness
+                .pressure
+                .get(old_root_s.as(usize))
+                .unwrap_or(PressurePoint { gpr_live: 0u16, vec_live: 0u16 });
+        let entry_atom = proj.skel.try_push_atom(.atom_eps, 0u16, false, null)!;
+        let new_root = proj.skel.try_push_series(entry_atom, old_root, 0u16)! {
+            AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+            AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+            _ => return report,
+        }
+        let root_entry_v = if proj.skel.bounds_row(new_root) is b? do { b.v_s } else { 0u32 }
+        let vcount = proj.skel.vertex_count.as(usize);
+        var pressure = Vec<PressurePoint, .A = A, .allocator = alloc>.try_with_capacity(vcount)!;
+        for v in 0usize..vcount {
+            let p0 = if v < liveness.pressure.len() { liveness.pressure[v].* } else { base_entry_p }
+            pressure
+                .try_push(
+                    PressurePoint {
+                        gpr_live: p0.gpr_live.saturating_add(cfg.extra_gpr_pressure),
+                        vec_live: p0.vec_live.saturating_add(cfg.extra_vec_pressure),
+                    },
+                )!;
+        }
+        var v_freq = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(vcount)!;
+        for _ in 0usize..vcount {
+            v_freq.try_push(256u32)!;
+        }
+        for si in 0usize..proj.skel.node_count() {
+            let sid? = SplNodeId.from_index(si) else { continue; }
+            let shot? = proj.skel.hot_row(sid) else { continue; }
+            let sbnd? = proj.skel.bounds_row(sid) else { continue; }
+            let fq = shot.freq_q8;
+            let verts = [sbnd.v_s, sbnd.v_t, sbnd.v_b, sbnd.v_c, sbnd.v_mid];
+            for vi in 0usize..5usize {
+                let idx = verts[vi].*.as(usize);
+                if idx < v_freq.len() and fq > v_freq[idx].* {
+                    v_freq.set(idx, fq);
+                }
+            }
+        }
+        var scratch = LospreDpScratch<.A = A, .allocator = alloc>.new();
+        try_run_gamma_pre(
+            graph,
+            nesting.ref,
+            proj.skel.ref,
+            root_entry_v,
+            v_freq.as_slice(),
+            pressure.ref,
+            scratch.ref,
+            cfg,
+            report.ref,
+        )!;
+        if report.total_transformed() > 0u32 {
+            try_run_pre_phase(graph, cfg, false, report.ref)!;
+        } else {
+            try_run_theta_pre(
+                graph,
+                nesting.ref,
+                proj.skel.ref,
+                root_entry_v,
+                v_freq.as_slice(),
+                pressure.ref,
+                scratch.ref,
+                cfg,
+                report.ref,
+            )!;
+        }
+    } else if cfg.enable_gamma_pre {
+        try_run_pre_phase(graph, cfg, true, report.ref)!;
+    } else if cfg.enable_theta_pre {
+        try_run_pre_phase(graph, cfg, false, report.ref)!;
+    }
+
+    report
+}
+
+pub fn try_eliminate_partial_redundancies_with_lospre(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    cfg: PreConfig,
+) -> ![AllocErr, FlowErr] PreReport
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.region_view(),
+                graph.extra_view(),
+                graph.state_view(),
+                graph.undo_view(),
+                graph.env_view(),
+                .heap,
+            )
+            and system(),
+{
+    let tx = graph.begin_tx();
+    let res = try_eliminate_pre_body(graph, cfg);
+    res match {
+        report! => {
+            let vres = verify_flow_graph(graph);
+            vres match {
+                _! => {
+                    tx.commit(graph);
+                    report
+                },
+                error e => {
+                    tx.rollback(graph);
+                    error e
+                },
+            }
+        },
+        error e => {
+            tx.rollback(graph);
+            error e
+        },
+    }
+}
+
+pub fn eliminate_partial_redundancies_with_lospre(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    cfg: PreConfig,
+) -> !DecideAllocErr(alloc) !FlowErr PreReport
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(graph, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.region_view(),
+                graph.extra_view(),
+                graph.state_view(),
+                graph.undo_view(),
+                graph.env_view(),
+                .heap,
+            )
+            and system(),
+{
+    deliver_domain_alloc<alloc>(FlowErr, try_eliminate_partial_redundancies_with_lospre(graph, cfg))
+}
