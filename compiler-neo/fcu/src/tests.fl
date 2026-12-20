@@ -278,3 +278,66 @@ test arena_backed_mounted_pool {
         _ => std.panic.panic("cleanup"),
     }
 }
+
+test verify_summary_seal_fast_hash_is_deterministic_and_field_sensitive {
+    var fcu = Fcu.new(TargetSpec.host_x86_64_linux());
+    let empty_err = luna_pool.ErrorRowId.EMPTY;
+    let empty_eff = luna_pool.EffectRowId.EMPTY;
+
+    var base = FnVerificationSummary.new(empty_err, empty_eff);
+    base.flags = VerifyFlags.from_bits(0x0005u32);
+    base.purity = 1u8;
+    base.stack_bytes = 32u32;
+    base.footprint = ExtraSlice.new(0u32, 2u32).unwrap();
+
+    let words_a = [11u32, 22u32];
+    let sealed_a = base.seal(fcu.ref.pool, words_a.as_slice()).unwrap();
+    let sealed_a2 = base.seal(fcu.ref.pool, words_a.as_slice()).unwrap();
+    std.panic.assert(sealed_a.summary_hash != Digest128.ZERO);
+    std.panic.assert_eq(sealed_a.summary_hash, sealed_a2.summary_hash);
+
+    -- Relocation independence: same payload at a shifted slab offset produces the exact same digest.
+    var shifted = base;
+    shifted.footprint = ExtraSlice.new(3u32, 2u32).unwrap();
+    let words_shifted = [99u32, 88u32, 77u32, 11u32, 22u32];
+    let sealed_shifted = shifted.seal(fcu.ref.pool, words_shifted.as_slice()).unwrap();
+    std.panic.assert_eq(sealed_a.summary_hash, sealed_shifted.summary_hash);
+
+    -- Sensitivity across flags, attributes, stack bytes, and payload words.
+    var diff_flags = base;
+    diff_flags.flags = VerifyFlags.from_bits(0x0007u32);
+    std
+        .panic
+        .assert(
+            diff_flags.seal(fcu.ref.pool, words_a.as_slice()).unwrap().summary_hash
+                != sealed_a.summary_hash,
+        );
+
+    var diff_purity = base;
+    diff_purity.purity = 2u8;
+    std
+        .panic
+        .assert(
+            diff_purity.seal(fcu.ref.pool, words_a.as_slice()).unwrap().summary_hash
+                != sealed_a.summary_hash,
+        );
+
+    var diff_stack = base;
+    diff_stack.stack_bytes = 48u32;
+    std
+        .panic
+        .assert(
+            diff_stack.seal(fcu.ref.pool, words_a.as_slice()).unwrap().summary_hash
+                != sealed_a.summary_hash,
+        );
+
+    let words_b = [11u32, 23u32];
+    std
+        .panic
+        .assert(base.seal(fcu.ref.pool, words_b.as_slice()).unwrap().summary_hash != sealed_a.summary_hash);
+
+    -- Out-of-bounds slice still fails with `SummaryErr.InvalidRange`.
+    var oob = base;
+    oob.footprint = ExtraSlice.new(1u32, 5u32).unwrap();
+    std.panic.assert(oob.seal(fcu.ref.pool, words_a.as_slice()) matches error SummaryErr.InvalidRange);
+}
