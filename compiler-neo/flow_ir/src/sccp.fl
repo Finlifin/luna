@@ -215,6 +215,16 @@ pure fn sext_from_width(v: u64, width: u32) -> i64 {
     }
 }
 
+-- FlowIR 规范 64 位寄存器表示：有符号窄整型（i8/i16/i32）符号扩展至 64 位，
+-- 无符号窄整型（bool/u8/u16/u32）零扩展至 64 位，与 `native_lower_state.fl` / x86-64 ISel 逐位对齐。
+pure fn canonicalize_int(v: u64, width: u32, is_signed: bool) -> u64 {
+    if is_signed and width < 64u32 {
+        sext_from_width(v, width)'bitvec.as(u64)
+    } else {
+        mask_to_width(v, width)
+    }
+}
+
 pure fn meet_lat(a: LatVal, b: LatVal) -> LatVal {
     (a, b) match {
         (.unknown, x) => x,
@@ -369,8 +379,7 @@ fn eval_int_binary_const(
 ) -> ?u64 {
     let a = mask_to_width(a_raw, width);
     let b = mask_to_width(b_raw, width);
-    let sh_mask = if width <= 32u32 { 31u64 } else { 63u64 }
-    let sh = bit_and(b, sh_mask).as(u32);
+    let sh = bit_and(b_raw, 63u64).as(u32);
     let res: u64 = bin_op match {
         .int_add => a.wrapping_add(b),
         .int_sub => a.wrapping_sub(b),
@@ -378,21 +387,30 @@ fn eval_int_binary_const(
         .bit_and => bit_and(a, b),
         .bit_or => bit_or(a, b),
         .bit_xor => bit_xor(a, b),
-        .bit_shl => a.wrapping_shl(sh),
-        .bit_shr => a.wrapping_shr(sh),
+        .bit_shl => {
+            return null while width < 64u32 and b_raw >= width.as(u64);
+            a.wrapping_shl(sh)
+        },
+        .bit_shr => {
+            return null while (is_signed and width < 64u32) or (width < 64u32 and b_raw >= width.as(u64));
+            a.wrapping_shr(sh)
+        },
         .bit_sar => {
-            let sa = sext_from_width(a, width);
+            return null while (not is_signed and width < 64u32)
+                or (width < 64u32 and b_raw >= width.as(u64));
+            let sa = sext_from_width(a_raw, width);
             sa.wrapping_shr(sh)'bitvec.as(u64)
         },
         .int_udiv => {
-            return null while b == 0u64;
+            return null while (is_signed and width < 64u32) or b == 0u64;
             a / b
         },
         .int_urem => {
-            return null while b == 0u64;
+            return null while (is_signed and width < 64u32) or b == 0u64;
             a % b
         },
         .int_sdiv => {
+            return null while not is_signed and width < 64u32;
             let sa = sext_from_width(a, width);
             let sb = sext_from_width(b, width);
             return null while sb == 0i64;
@@ -403,6 +421,7 @@ fn eval_int_binary_const(
             (sa / sb)'bitvec.as(u64)
         },
         .int_srem => {
+            return null while not is_signed and width < 64u32;
             let sa = sext_from_width(a, width);
             let sb = sext_from_width(b, width);
             return null while sb == 0i64;
@@ -413,24 +432,29 @@ fn eval_int_binary_const(
             (sa % sb)'bitvec.as(u64)
         },
         .bit_andn => bit_and(bit_xor(a, u64.MAX), b),
-        .bit_blsr => bit_and(a, a.wrapping_sub(1u64)),
-        .bit_blsi => bit_and(a, 0u64.wrapping_sub(a)),
-        .bit_popcnt => a.count_ones().as(u64),
+        .bit_blsr => {
+            return null while width < 64u32 and is_signed;
+            bit_and(a, a.wrapping_sub(1u64))
+        },
+        .bit_blsi => {
+            return null while width < 64u32 and is_signed;
+            bit_and(a, 0u64.wrapping_sub(a))
+        },
+        .bit_popcnt => {
+            return null while width < 64u32 and is_signed and a_raw != a;
+            a.count_ones().as(u64)
+        },
         .bit_tzcnt => {
-            if a == 0u64 { width.as(u64) } else { a.trailing_zeros().as(u64) }
+            return null while width < 64u32;
+            if a == 0u64 { 64u64 } else { a.trailing_zeros().as(u64) }
         },
         .bit_lzcnt => {
-            if width == 64u32 {
-                a.leading_zeros().as(u64)
-            } else {
-                let adj = 64u32 - width;
-                let lz = a.leading_zeros();
-                if lz >= adj { (lz - adj).as(u64) } else { 0u64 }
-            }
+            return null while width < 64u32;
+            a.leading_zeros().as(u64)
         },
         _ => return null,
     }
-    mask_to_width(res, width)
+    canonicalize_int(res, width, is_signed)
 }
 
 fn eval_scalar_cmp_const(cmp_k: FlowCmpKind, a_raw: u64, b_raw: u64, width: u32) -> ?u64 {
@@ -546,7 +570,7 @@ where
         },
         .int_unary => {
             return .overdefined while pkt.val_in.len_usize() < 1usize;
-            let (width, _) = if scalar_int_info(hot.result_ty) is info? do {
+            let (width, is_signed) = if scalar_int_info(hot.result_ty) is info? do {
                 info
             } else {
                 return .overdefined;
@@ -561,27 +585,31 @@ where
                     let out = sub match {
                         0u32 => 0u64.wrapping_sub(v),
                         1u32 => bit_xor(v, u64.MAX),
-                        2u32 => v.count_ones().as(u64),
-                        3u32 => {
-                            if width == 64u32 {
-                                v.leading_zeros().as(u64)
-                            } else {
-                                let adj = 64u32 - width;
-                                let lz = v.leading_zeros();
-                                if lz >= adj { (lz - adj).as(u64) } else { 0u64 }
-                            }
+                        2u32 => {
+                            return .overdefined while width < 64u32 and is_signed and v0 != v;
+                            v.count_ones().as(u64)
                         },
-                        4u32 => if v == 0u64 { width.as(u64) } else { v.trailing_zeros().as(u64) },
+                        3u32 => {
+                            return .overdefined while width < 64u32;
+                            v.leading_zeros().as(u64)
+                        },
+                        4u32 => {
+                            return .overdefined while width < 64u32;
+                            if v == 0u64 { 64u64 } else { v.trailing_zeros().as(u64) }
+                        },
                         5u32 =>
                             if width == 64u32 {
                                 v.swap_bytes()
                             } else {
                                 return .overdefined;
                             },
-                        6u32 => bit_and(v, v.wrapping_sub(1u64)),
+                        6u32 => {
+                            return .overdefined while width < 64u32 and is_signed;
+                            bit_and(v, v.wrapping_sub(1u64))
+                        },
                         _ => return .overdefined,
                     }
-                    LatVal.const_int { value: mask_to_width(out, width), ty: hot.result_ty }
+                    LatVal.const_int { value: canonicalize_int(out, width, is_signed), ty: hot.result_ty }
                 },
                 _ => .overdefined,
             }
@@ -606,9 +634,18 @@ where
             (ll, rl) match {
                 (.const_int { value: a, ty: aty }, .const_int { value: b, ty: bty }) => {
                     return .overdefined while is_float_ty(aty) or is_float_ty(bty);
-                    let w = if scalar_int_info(aty) is (wa, _)? do {
-                        wa
-                    } else if scalar_int_info(bty) is (wb, _)? do {
+                    let info_a = scalar_int_info(aty);
+                    let info_b = scalar_int_info(bty);
+                    let w = if info_a is (wa, _)? do {
+                        if info_b is (wb, _)? do {
+                            return .overdefined while wa != wb;
+                            wa
+                        } else {
+                            return .overdefined while wa < 64u32;
+                            wa
+                        }
+                    } else if info_b is (wb, _)? do {
+                        return .overdefined while wb < 64u32;
                         wb
                     } else {
                         64u32
@@ -694,15 +731,12 @@ where
                 .const_int { value: v, ty: sty } => {
                     return .overdefined while is_float_ty(sty);
                     if conv_kind == 1u32 {
+                        -- `conv_kind == 1` 严格对应 `movsxd`（低 32 位符号扩展至 64 位）
                         let sext = v'bitvec[0..32].as(i32).as(i64)'bitvec.as(u64);
                         LatVal.const_int { value: sext, ty: hot.result_ty }
                     } else {
-                        let out_v = if scalar_int_info(hot.result_ty) is (w, _)? do {
-                            mask_to_width(v, w)
-                        } else {
-                            v
-                        }
-                        LatVal.const_int { value: out_v, ty: hot.result_ty }
+                        -- `conv_kind == 0` 在 TPDE 与 ISel 中均为逐位 `mov_rr64`，绝不截断有符号窄整型高位！
+                        LatVal.const_int { value: v, ty: hot.result_ty }
                     }
                 },
                 _ => {
@@ -777,13 +811,23 @@ where
                     if val_type_of(graph, rv) is rty? do {
                         return null while rty.term().raw_u32() != cty.term().raw_u32();
                     }
-                    return (target_then, rv, c, cty);
+                    let canon_c = if scalar_int_info(cty) is (w, s)? do {
+                        canonicalize_int(c, w, s)
+                    } else {
+                        c
+                    }
+                    return (target_then, rv, canon_c, cty);
                 },
                 (_, .const_int { value: c, ty: cty }) => {
                     if val_type_of(graph, lv) is lty? do {
                         return null while lty.term().raw_u32() != cty.term().raw_u32();
                     }
-                    return (target_then, lv, c, cty);
+                    let canon_c = if scalar_int_info(cty) is (w, s)? do {
+                        canonicalize_int(c, w, s)
+                    } else {
+                        c
+                    }
+                    return (target_then, lv, canon_c, cty);
                 },
                 _ => return null,
             }

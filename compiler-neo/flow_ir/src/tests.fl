@@ -11604,3 +11604,672 @@ test wave9_mem2reg_skips_stack_slot_referenced_in_err_elim_catch_rid {
     std.panic.assert(not g.flags_of(st).unwrap().is_dead);
     std.panic.assert(not g.flags_of(catch_ld).unwrap().is_dead);
 }
+
+test wave9_sccp_signed_narrow_canonical_sign_extension {
+    -- #851 §4 回归测试：有符号窄整型（i8/i16/i32）在 SCCP 折叠后必须保持 64 位规范符号扩展，
+    -- 无符号窄整型（u8）保持零扩展，`scalar_conv(0)` 保持原 64 位值不截断，越宽窄移位拒折！
+    var pool = SemanticPool.new();
+    let ty_i8 = TypeId.from_term(pool.ref, TermId.ty_i8).unwrap();
+    let ty_u8 = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    let ty_i16 = TypeId.from_term(pool.ref, TermId.ty_i16).unwrap();
+    let ty_i32 = test_type_i32(pool.ref);
+    let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+    let ty_bool = test_type_bool(pool.ref);
+
+    var g = FlowGraph.new(test_phys_key(918u32), SymId.empty);
+    let x_i8 = g.alloc_region_arg_val().unwrap();
+    let root_r =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([x_i8.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root_r;
+
+    -- 1. i8: (-5i8) + (-3i8) == -8i8 (0xFFFF_FFFF_FFFF_FFF8), bit_sar(-16i8, 2) == -4i8 (0xFFFF_FFFF_FFFF_FFFC),
+    --        neg(5i8) == -5i8 (0xFFFF_FFFF_FFFF_FFFB), not(0i8) == -1i8 (0xFFFF_FFFF_FFFF_FFFF),
+    --        scalar_cmp(slt, -8i8, 0i8) == 1
+    let c_m5_i8 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_r,
+                    result_ty: ty_i8,
+                    data: 0xFFFF_FFFF_FFFF_FFFBu64,
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let c_m3_i8 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_r,
+                    result_ty: ty_i8,
+                    data: 0xFFFF_FFFF_FFFF_FFFDu64,
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let add_i8 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_r,
+                    result_ty: ty_i8,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(c_m5_i8.raw_u32()).unwrap(),
+                                FlowValId.out_at(c_m3_i8.raw_u32()).unwrap(),
+                            ]
+                                .as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i8].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let c_m16_i8 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_r,
+                    result_ty: ty_i8,
+                    data: 0xFFFF_FFFF_FFFF_FFF0u64,
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let c_2_i8 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_r,
+                    result_ty: ty_i8,
+                    data: 2u64,
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let sar_i8 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_r,
+                    result_ty: ty_i8,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(c_m16_i8.raw_u32()).unwrap(),
+                                FlowValId.out_at(c_2_i8.raw_u32()).unwrap(),
+                            ]
+                                .as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i8].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.bit_sar.code(), OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let c_5_i8 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_r,
+                    result_ty: ty_i8,
+                    data: 5u64,
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let neg_i8 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_unary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_r,
+                    result_ty: ty_i8,
+                    data: g
+                        .encode_packet(
+                            [FlowValId.out_at(c_5_i8.raw_u32()).unwrap()].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i8].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32].as_slice(),
+                        ),
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let c_0_i8 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_r,
+                    result_ty: ty_i8,
+                    data: 0u64,
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let not_i8 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_unary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_r,
+                    result_ty: ty_i8,
+                    data: g
+                        .encode_packet(
+                            [FlowValId.out_at(c_0_i8.raw_u32()).unwrap()].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i8].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [1u32].as_slice(),
+                        ),
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let cmp_slt_i8 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .scalar_cmp,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_r,
+                    result_ty: ty_bool,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(add_i8.raw_u32()).unwrap(),
+                                FlowValId.out_at(c_0_i8.raw_u32()).unwrap(),
+                            ]
+                                .as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_bool].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowCmpKind.slt.code()].as_slice(),
+                        ),
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+
+    -- 2. i16: (-100i16) + (-200i16) == -300i16 (0xFFFF_FFFF_FFFF_FED4), (-7i16) / 2i16 == -3i16 (0xFFFF_FFFF_FFFF_FFFD)
+    let c_m100_i16 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_r,
+                    result_ty: ty_i16,
+                    data: 0xFFFF_FFFF_FFFF_FF9Cu64,
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let c_m200_i16 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_r,
+                    result_ty: ty_i16,
+                    data: 0xFFFF_FFFF_FFFF_FF38u64,
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let add_i16 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_r,
+                    result_ty: ty_i16,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(c_m100_i16.raw_u32()).unwrap(),
+                                FlowValId.out_at(c_m200_i16.raw_u32()).unwrap(),
+                            ]
+                                .as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i16].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let c_m7_i16 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_r,
+                    result_ty: ty_i16,
+                    data: 0xFFFF_FFFF_FFFF_FFF9u64,
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let c_2_i16 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_r,
+                    result_ty: ty_i16,
+                    data: 2u64,
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let sdiv_i16 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_r,
+                    result_ty: ty_i16,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(c_m7_i16.raw_u32()).unwrap(),
+                                FlowValId.out_at(c_2_i16.raw_u32()).unwrap(),
+                            ]
+                                .as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i16].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.int_sdiv.code(), OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+
+    -- 3. i32: neg(42i32) == -42i32 (0xFFFF_FFFF_FFFF_FFD6), scalar_conv(0) 保持 64 位符号扩展，
+    --         scalar_conv(1) 对低 32 位执行 movsxd 符号扩展至 i64
+    let c_42_i32 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_r,
+                    result_ty: ty_i32,
+                    data: 42u64,
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let neg_i32 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_unary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_r,
+                    result_ty: ty_i32,
+                    data: g
+                        .encode_packet(
+                            [FlowValId.out_at(c_42_i32.raw_u32()).unwrap()].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i32].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32].as_slice(),
+                        ),
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let conv0_i32 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .scalar_conv,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_r,
+                    result_ty: ty_i32,
+                    data: g
+                        .encode_packet(
+                            [FlowValId.out_at(neg_i32.raw_u32()).unwrap()].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i32].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32].as_slice(),
+                        ),
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let c_raw_m42 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_r,
+                    result_ty: ty_i32,
+                    data: 0x0000_0000_FFFF_FFD6u64,
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let conv1_i64 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .scalar_conv,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_r,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [FlowValId.out_at(c_raw_m42.raw_u32()).unwrap()].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [1u32].as_slice(),
+                        ),
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+
+    -- 4. 无符号对照组 u8: not(0u8) == 0xFF (零扩展), bit_shr(0xF0u8, 4) == 0x0F
+    let c_0_u8 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_r,
+                    result_ty: ty_u8,
+                    data: 0u64,
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let not_u8 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_unary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_r,
+                    result_ty: ty_u8,
+                    data: g
+                        .encode_packet(
+                            [FlowValId.out_at(c_0_u8.raw_u32()).unwrap()].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_u8].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [1u32].as_slice(),
+                        ),
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+
+    -- 5. 反例：越宽窄移位 `bit_sar(ty_i8, -16i8, 56)` 绝不可误折（与 64 位 `sar` 语义对齐）
+    let c_56_i8 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_r,
+                    result_ty: ty_i8,
+                    data: 56u64,
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let overwide_sar =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_r,
+                    result_ty: ty_i8,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(c_m16_i8.raw_u32()).unwrap(),
+                                FlowValId.out_at(c_56_i8.raw_u32()).unwrap(),
+                            ]
+                                .as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i8].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.bit_sar.code(), OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+
+    -- 6. 路径敏感细化负窄整型：`if x_i8 == -5i8 { x_i8 + (-3i8) } else { x_i8 }` -> then 臂折为 -8i8 (0xFFFF_FFFF_FFFF_FFF8)
+    let cmp_x_m5 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .scalar_cmp,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_r,
+                    result_ty: ty_bool,
+                    data: g
+                        .encode_packet(
+                            [x_i8, FlowValId.out_at(c_m5_i8.raw_u32()).unwrap()].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_bool].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowCmpKind.eq.code()].as_slice(),
+                        ),
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let ref_t =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .gamma,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: root_r,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    let ref_e =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .gamma,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: root_r,
+                    args: ExtraSlice.EMPTY,
+                    results: g.push_extra_words([x_i8.raw_u32()].as_slice()),
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    let ref_then_add =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: ref_t,
+                    result_ty: ty_i8,
+                    data: g
+                        .encode_packet(
+                            [x_i8, FlowValId.out_at(c_m3_i8.raw_u32()).unwrap()].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i8].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    let ref_gb =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .gamma_branch,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_r,
+                    result_ty: ty_i8,
+                    data: g
+                        .encode_packet(
+                            [FlowValId.out_at(cmp_x_m5.raw_u32()).unwrap()].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i8].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ref_t.raw_u32(), ref_e.raw_u32()].as_slice(),
+                        ),
+                },
+                w8_cold(),
+                RuntimeEnvId.empty,
+            );
+    var rtr = g.region_row(ref_t).unwrap();
+    rtr.owner_node = ref_gb;
+    rtr.nodes = g.push_extra_words([ref_then_add.raw_u32()].as_slice());
+    rtr.results =
+        g.push_extra_words([FlowValId.out_at(ref_then_add.raw_u32()).unwrap().raw_u32()].as_slice());
+    expect_flow_void(g.try_update_region_row(ref_t, rtr));
+    var rer = g.region_row(ref_e).unwrap();
+    rer.owner_node = ref_gb;
+    expect_flow_void(g.try_update_region_row(ref_e, rer));
+
+    var rr = g.region_row(root_r).unwrap();
+    rr.nodes =
+        g
+            .push_extra_words(
+                [
+                    c_m5_i8.raw_u32(),
+                    c_m3_i8.raw_u32(),
+                    add_i8.raw_u32(),
+                    c_m16_i8.raw_u32(),
+                    c_2_i8.raw_u32(),
+                    sar_i8.raw_u32(),
+                    c_5_i8.raw_u32(),
+                    neg_i8.raw_u32(),
+                    c_0_i8.raw_u32(),
+                    not_i8.raw_u32(),
+                    cmp_slt_i8.raw_u32(),
+                    c_m100_i16.raw_u32(),
+                    c_m200_i16.raw_u32(),
+                    add_i16.raw_u32(),
+                    c_m7_i16.raw_u32(),
+                    c_2_i16.raw_u32(),
+                    sdiv_i16.raw_u32(),
+                    c_42_i32.raw_u32(),
+                    neg_i32.raw_u32(),
+                    conv0_i32.raw_u32(),
+                    c_raw_m42.raw_u32(),
+                    conv1_i64.raw_u32(),
+                    c_0_u8.raw_u32(),
+                    not_u8.raw_u32(),
+                    c_56_i8.raw_u32(),
+                    overwide_sar.raw_u32(),
+                    cmp_x_m5.raw_u32(),
+                    ref_gb.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    rr.results = g.push_extra_words([FlowValId.out_at(ref_gb.raw_u32()).unwrap().raw_u32()].as_slice());
+    expect_flow_void(g.try_update_region_row(root_r, rr));
+
+    let rep = run_flow_sccp_and_copy_prop(g.ref, SccpConfig.DEFAULT).unwrap();
+    verify_flow_graph(g.ref).unwrap();
+    std.panic.assert(rep.constants_folded >= 12u32);
+
+    -- 校验全部有符号窄整型常量均保持 64 位规范符号扩展
+    std.panic.assert_eq(g.hot_row(add_i8).unwrap().op.code(), FlowOpKind.const_int.code());
+    std.panic.assert_eq(g.hot_row(add_i8).unwrap().data, 0xFFFF_FFFF_FFFF_FFF8u64);
+    std.panic.assert_eq(g.hot_row(sar_i8).unwrap().op.code(), FlowOpKind.const_int.code());
+    std.panic.assert_eq(g.hot_row(sar_i8).unwrap().data, 0xFFFF_FFFF_FFFF_FFFCu64);
+    std.panic.assert_eq(g.hot_row(neg_i8).unwrap().op.code(), FlowOpKind.const_int.code());
+    std.panic.assert_eq(g.hot_row(neg_i8).unwrap().data, 0xFFFF_FFFF_FFFF_FFFBu64);
+    std.panic.assert_eq(g.hot_row(not_i8).unwrap().op.code(), FlowOpKind.const_int.code());
+    std.panic.assert_eq(g.hot_row(not_i8).unwrap().data, 0xFFFF_FFFF_FFFF_FFFFu64);
+    std.panic.assert_eq(g.hot_row(cmp_slt_i8).unwrap().op.code(), FlowOpKind.const_int.code());
+    std.panic.assert_eq(g.hot_row(cmp_slt_i8).unwrap().data, 1u64);
+
+    std.panic.assert_eq(g.hot_row(add_i16).unwrap().op.code(), FlowOpKind.const_int.code());
+    std.panic.assert_eq(g.hot_row(add_i16).unwrap().data, 0xFFFF_FFFF_FFFF_FED4u64);
+    std.panic.assert_eq(g.hot_row(sdiv_i16).unwrap().op.code(), FlowOpKind.const_int.code());
+    std.panic.assert_eq(g.hot_row(sdiv_i16).unwrap().data, 0xFFFF_FFFF_FFFF_FFFDu64);
+
+    std.panic.assert_eq(g.hot_row(neg_i32).unwrap().op.code(), FlowOpKind.const_int.code());
+    std.panic.assert_eq(g.hot_row(neg_i32).unwrap().data, 0xFFFF_FFFF_FFFF_FFD6u64);
+    std.panic.assert_eq(g.hot_row(conv0_i32).unwrap().op.code(), FlowOpKind.const_int.code());
+    std.panic.assert_eq(g.hot_row(conv0_i32).unwrap().data, 0xFFFF_FFFF_FFFF_FFD6u64);
+    std.panic.assert_eq(g.hot_row(conv1_i64).unwrap().op.code(), FlowOpKind.const_int.code());
+    std.panic.assert_eq(g.hot_row(conv1_i64).unwrap().data, 0xFFFF_FFFF_FFFF_FFD6u64);
+
+    -- 无符号 u8 保持零扩展
+    std.panic.assert_eq(g.hot_row(not_u8).unwrap().op.code(), FlowOpKind.const_int.code());
+    std.panic.assert_eq(g.hot_row(not_u8).unwrap().data, 0xFFu64);
+
+    -- 越宽窄移位拒折
+    std.panic.assert_eq(g.hot_row(overwide_sar).unwrap().op.code(), FlowOpKind.int_binary.code());
+
+    -- 路径细化臂内负窄整型同样符号扩展为 -8i8
+    std.panic.assert_eq(g.hot_row(ref_then_add).unwrap().op.code(), FlowOpKind.const_int.code());
+    std.panic.assert_eq(g.hot_row(ref_then_add).unwrap().data, 0xFFFF_FFFF_FFFF_FFF8u64);
+}
