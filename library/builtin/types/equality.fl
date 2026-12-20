@@ -1,7 +1,7 @@
 use bindings.integer_to_usize;
 use comparison.Eq;
 use primitives.{Type, bool, usize}
-use types.tuple.{Tuple, TupleElemType, tuple_slice_types}
+use types.tuple.{Tuple, TupleElemType}
 
 {-
     Runtime equality for native `?T`, `!E T`, `Tuple<>`, and arbitrary-arity
@@ -93,7 +93,10 @@ pure comptime fn tuple_non_empty(es: List<Type>) -> bool {
 }
 
 pure comptime fn tuple_tail_types(es: List<Type>) -> List<Type> {
-    tuple_slice_types(es, 1, integer_to_usize(es.len()))
+    es.slice(1, es.len()) match {
+        sliced? => sliced,
+        null => [],
+    }
 }
 
 impl Eq for Tuple<.Es = Es>
