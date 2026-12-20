@@ -62,15 +62,19 @@ pub struct Cfg {
 }
 
 impl Cfg {
+    ^attrs.compilation.inline_always
     pub fn outgoing(*self, id: ExprId) -> &self.edges.buffer() Slice<Edge> {
         let list = self.edges.as_slice();
         list.slice(self.offsets[id.index()].*, self.offsets[id.index() + 1usize].*).unwrap()
     }
 
+    ^attrs.compilation.inline_always
     pub fn parent(*self, id: ExprId) -> ?ExprId = self.parents[id.index()].*;
 
+    ^attrs.compilation.inline_always
     pub fn reachable(*self, id: ExprId) -> bool = self.owner[id.index()].* == 0usize;
 
+    ^attrs.compilation.inline_always
     pub fn reachable_including_closures(*self, id: ExprId) -> bool = self.owner[id.index()].*.is_some();
 
     pub fn active(*self, id: ExprId, region: Region) -> bool {
@@ -144,17 +148,20 @@ struct Builder {
 }
 
 impl Builder {
+    ^attrs.compilation.inline_always
     fn link(*self, from: ExprId, to: ExprId, kind: EdgeKind) {
         return while self.terminal[from.index()].*;
         self.links.push(Arc { from: from, edge: Edge { to: to, kind: kind } });
     }
 
+    ^attrs.compilation.inline_always
     fn child(*self, node: ExprId) -> !VerifyErr ExprId {
         return error VerifyErr.CfgMalformed while node.index() >= self.current.*.index();
         self.parent[node.index()].* = self.current.*;
         self.first[node.index()].*
     }
 
+    ^attrs.compilation.inline_always
     fn append(*self, node: ExprId) -> !VerifyErr void {
         return error VerifyErr.CfgMalformed while node.index() >= self.current.*.index();
 
@@ -169,10 +176,12 @@ impl Builder {
         self.tail.* = node;
     }
 
+    ^attrs.compilation.inline_always
     fn series(*self, body: *BodyIr, items: ExtraSlice, stride: usize) -> !VerifyErr void {
+        let data = body.extra_slice();
         var pos = items.start_usize() + stride - 1usize;
         while pos < items.end_usize() {
-            let raw = body.extra_slice()[pos].*;
+            let raw = data[pos].*;
             if raw != u32.MAX {
                 self.append(ExprId.new(raw).unwrap())!;
             }
@@ -438,6 +447,134 @@ impl Builder {
         self.terminal.push(false);
         self.loops.push(null);
         self.tail.* = null;
+
+        -- Fast-path common inline-encoded ops directly from `ops_slice`/`data_slice` while
+        -- preserving every `BodyExprView` malformed-payload validation verbatim.
+        let idx = id.index();
+        let exprs = body.expr_count();
+        let op = body.ops_slice()[idx].*;
+        let bits = body.data_slice()[idx].*;
+        let x = bits'bitvec[0..32].as(u32);
+        let y = bits'bitvec[32..64].as(u32);
+
+        op match {
+            .unit
+            or .lit_f16
+            or .lit_bf16
+            or .lit_f32
+            or .lit_f64
+            or .lit_i64
+            or .lit_u64
+            or .optional_absent => return,
+            .lit_bool => {
+                return error VerifyErr.CfgMalformed while bits >= 2u64;
+                return;
+            },
+            .local => {
+                return error VerifyErr.CfgMalformed while x == u32.MAX
+                    or x.as(usize) >= body.locals_slice().len();
+                return;
+            },
+            .function or .static_address => {
+                return error VerifyErr.CfgMalformed while DeclId.new(x).is_none();
+                return;
+            },
+            .let_op or .assign_local => {
+                return error VerifyErr.CfgMalformed while x == u32.MAX
+                    or x.as(usize) >= body.locals_slice().len()
+                    or y == u32.MAX
+                    or y.as(usize) >= exprs;
+                self.append(ExprId.new(y).unwrap())!;
+                if self.tail.* is last? do {
+                    self.link(last, id, .normal);
+                }
+                return;
+            },
+            .int_add
+            or .int_sub
+            or .int_mul
+            or .int_div_trunc
+            or .int_rem_trunc
+            or .int_eq
+            or .int_ne
+            or .int_lt
+            or .int_le
+            or .int_gt
+            or .int_ge
+            or .float_add
+            or .float_sub
+            or .float_mul
+            or .float_div
+            or .float_rem
+            or .scalar_eq
+            or .template_eq
+            or .scalar_le
+            or .scalar_lt
+            or .scalar_gt
+            or .scalar_ge
+            or .bit_eq
+            or .bit_index
+            or .bit_concat
+            or .write_ptr
+            or .index => {
+                return error VerifyErr.CfgMalformed while x == u32.MAX
+                    or x.as(usize) >= exprs
+                    or y == u32.MAX
+                    or y.as(usize) >= exprs;
+                self.append(ExprId.new(x).unwrap())!;
+                self.append(ExprId.new(y).unwrap())!;
+                if self.tail.* is last? do {
+                    self.link(last, id, .normal);
+                }
+                return;
+            },
+            .int_neg
+            or .float_neg
+            or .not_op
+            or .bit_slice
+            or .address_of
+            or .read_ptr
+            or .ptr_field
+            or .ptr_anon_field
+            or .field
+            or .anon_field
+            or .take_view
+            or .residual_comptime
+            or .error_propagate
+            or .optional_present
+            or .discard_op
+            or .unsafe_scope
+            or .inline_control => {
+                return error VerifyErr.CfgMalformed while x == u32.MAX or x.as(usize) >= exprs;
+                self.append(ExprId.new(x).unwrap())!;
+                if self.tail.* is last? do {
+                    self.link(last, id, .normal);
+                }
+                return;
+            },
+            .unary_conv or .error_convert => {
+                return error VerifyErr.CfgMalformed while x > 255u32
+                    or y == u32.MAX
+                    or y.as(usize) >= exprs;
+                self.append(ExprId.new(y).unwrap())!;
+                if self.tail.* is last? do {
+                    self.link(last, id, .normal);
+                }
+                return;
+            },
+            .return_op => {
+                if x != u32.MAX {
+                    return error VerifyErr.CfgMalformed while x.as(usize) >= exprs;
+                    self.append(ExprId.new(x).unwrap())!;
+                }
+                self.terminal[idx].* = true;
+                if self.tail.* is last? do {
+                    self.link(last, id, .normal);
+                }
+                return;
+            },
+            _ => {},
+        }
 
         let view = BodyExprView<.body = body> { id: id }
         view match {
@@ -746,16 +883,16 @@ pub fn build_cfg(body: *BodyIr) -> !VerifyErr Cfg {
 
     var b = Builder {
         current: root,
-        first: Vec<ExprId>.new(),
-        parent: Vec<?ExprId>.new(),
-        terminal: Vec<bool>.new(),
-        links: Vec<Arc>.new(),
+        first: Vec<ExprId>.with_capacity(n),
+        parent: Vec<?ExprId>.with_capacity(n),
+        terminal: Vec<bool>.with_capacity(n),
+        links: Vec<Arc>.with_capacity(n),
         pending: Vec<Jump>.new(),
-        loops: Vec<?LocalIdx>.new(),
+        loops: Vec<?LocalIdx>.with_capacity(n),
     }
 
-    var offsets = Vec<usize>.new();
-    var owner = Vec<?usize>.new();
+    var offsets = Vec<usize>.with_capacity(n + 1usize);
+    var owner = Vec<?usize>.with_capacity(n);
     offsets.push(0usize);
 
     for i in 0usize..n {
@@ -765,7 +902,7 @@ pub fn build_cfg(body: *BodyIr) -> !VerifyErr Cfg {
     }
 
     b.resolve_jumps()!;
-    var edges = Vec<Edge>.new();
+    var edges = Vec<Edge>.with_capacity(b.links.len());
     for i in 0usize..b.links.len() {
         let arc = b.links[i].*;
         offsets[arc.from.index() + 1usize].* += 1usize;
@@ -792,7 +929,7 @@ pub fn build_cfg(body: *BodyIr) -> !VerifyErr Cfg {
 
     offsets[n].* = edges.len();
     let entry = b.first[root.index()].*;
-    var regions = Vec<Region>.new();
+    var regions = Vec<Region>.with_capacity(1usize);
     regions.push(Region { root: root, entry: entry });
 
     var result = Cfg {

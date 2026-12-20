@@ -348,13 +348,118 @@ impl Analysis {
 
     fn step(*self, graph: *DependencyGraph, id: ExprId, cfg: *Cfg) -> !VerifyErr void {
         let body = self.body.*;
+        let idx = id.index();
+        let op = body.ops_slice()[idx].*;
         let reg = Slot.register(id);
         if not self.local_arms.is_empty() {
             self.async_arm.* = async_boundary(body, cfg, id)!;
         }
 
-        if body.op_of(id) != RawOp.loop_op {
+        if op != RawOp.loop_op and not graph.edges.is_empty() {
             graph.reset(reg);
+        }
+
+        -- Fast-path pure scalar constants, arithmetic/bit ops, local reads, and local binds
+        -- directly from `ops_slice`/`data_slice` without constructing `BodyExprView`.
+        op match {
+            .unit
+            or .lit_bool
+            or .lit_char
+            or .lit_f16
+            or .lit_bf16
+            or .lit_f32
+            or .lit_f64
+            or .lit_i64
+            or .lit_u64
+            or .lit_sym
+            or .lit_pending_num
+            or .function
+            or .type_value
+            or .comptime_value
+            or .staged_value
+            or .optional_absent
+            or .variant_unit
+            or .continue_op
+            or .loop_op
+            or .int_neg
+            or .int_add
+            or .int_sub
+            or .int_mul
+            or .int_div_trunc
+            or .int_rem_trunc
+            or .int_eq
+            or .int_ne
+            or .int_lt
+            or .int_le
+            or .int_gt
+            or .int_ge
+            or .float_neg
+            or .float_add
+            or .float_sub
+            or .float_mul
+            or .float_div
+            or .float_rem
+            or .scalar_eq
+            or .template_eq
+            or .scalar_le
+            or .scalar_lt
+            or .scalar_gt
+            or .scalar_ge
+            or .bit_eq
+            or .not_op
+            or .and_op
+            or .or_op
+            or .bit_index
+            or .bit_concat
+            or .bit_slice
+            or .bit_slice_wide
+            or .bit_window
+            or .bit_assign
+            or .bit_update => {
+                self.bind_source(graph, cfg, id)!;
+                if self.root.* == id {
+                    returned(self, graph, id, id)!;
+                }
+                return;
+            },
+            .local => {
+                let l =
+                    LocalIdx
+                        .new(body.data_slice()[idx].*'bitvec[0..32].as(u32))
+                        .ok_or(VerifyErr.CfgMalformed)!;
+                return error VerifyErr.CfgMalformed while l.index() >= body.locals_slice().len();
+                if not graph.edges.is_empty() {
+                    graph.transfer(.local(l), reg, id, .preserve = true)!;
+                }
+                self.bind_source(graph, cfg, id)!;
+                if self.root.* == id {
+                    returned(self, graph, id, id)!;
+                }
+                return;
+            },
+            .let_op or .assign_local => {
+                let bits = body.data_slice()[idx].*;
+                let local = LocalIdx.new(bits'bitvec[0..32].as(u32)).ok_or(VerifyErr.CfgMalformed)!;
+                let value = ExprId.new(bits'bitvec[32..64].as(u32)).ok_or(VerifyErr.CfgMalformed)!;
+                return error VerifyErr.CfgMalformed while local.index() >= body.locals_slice().len()
+                    or value.index() >= body.expr_count();
+                let address = Place { root: .stack, ordinal: local.raw_u32() }
+                if op == RawOp.let_op {
+                    self.output.scoped.bind(body, local, value);
+                } else {
+                    self.check_mutation(id, address)!;
+                }
+                self.check_local(graph, id, local, value)!;
+                graph.invalidate(address, id, .layout_only = true);
+                graph.reset(.local(local));
+                graph.transfer(.register(value), .local(local), id, .preserve = true)!;
+                self.bind_source(graph, cfg, id)!;
+                if self.root.* == id {
+                    returned(self, graph, id, id)!;
+                }
+                return;
+            },
+            _ => {},
         }
 
         let v = BodyExprView<.body = body> { id: id }
@@ -612,14 +717,23 @@ impl Analysis {
         self.bind_source(graph, cfg, id)!;
         if self.root.* == id {
             returned(self, graph, id, id)!;
-        } else if v is .control_flow(.block { statements, ... }) do {
-            for i in 0usize..statements.len_usize() {
-                let statement = extra_expr(body, statements, i)!;
-                let item = BodyExprView<.body = body> { id: statement }
-
-                if item is .local_write(.bind { local, ... }) do {
-                    graph.invalidate(Place { root: .stack, ordinal: local.raw_u32() }, id);
-                    graph.reset(.local(local));
+        } else if (op == RawOp.block or op == RawOp.call_prep) and not graph.edges.is_empty() {
+            if v is .control_flow(.block { statements, ... }) do {
+                let ops = body.ops_slice();
+                let datas = body.data_slice();
+                for i in 0usize..statements.len_usize() {
+                    let statement = extra_expr(body, statements, i)!;
+                    let st_idx = statement.index();
+                    if ops[st_idx].* == RawOp.let_op {
+                        let local =
+                            LocalIdx
+                                .new(datas[st_idx].*'bitvec[0..32].as(u32))
+                                .ok_or(VerifyErr.CfgMalformed)!;
+                        return error VerifyErr.CfgMalformed while local.index()
+                            >= body.locals_slice().len();
+                        graph.invalidate(Place { root: .stack, ordinal: local.raw_u32() }, id);
+                        graph.reset(.local(local));
+                    }
                 }
             }
         }

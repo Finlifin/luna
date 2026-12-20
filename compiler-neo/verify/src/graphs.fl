@@ -326,15 +326,17 @@ struct DependencyGraph {
 }
 
 impl DependencyGraph {
+    ^attrs.compilation.inline_always
     fn copy(*self) -> Self {
-        var edges = Vec<Link>.new();
+        var edges = Vec<Link>.with_capacity(self.edges.len());
         edges.extend_from_slice(self.edges.as_slice());
         Self { edges: edges, entry_preserved: self.entry_preserved.* }
     }
 
     fn insert(*self, link: Link) -> bool {
-        for i in 0usize..self.edges.len() {
-            let existing = self.edges.get(i).unwrap();
+        let n = self.edges.len();
+        for i in 0usize..n {
+            let existing = self.edges[i].*;
             continue while existing.slot != link.slot
                 or existing.structural != link.structural
                 or existing.place != link.place
@@ -370,17 +372,20 @@ impl DependencyGraph {
     fn join(*self, incoming: *Self) -> bool {
         var changed = self.entry_preserved.* and not incoming.entry_preserved.*;
         self.entry_preserved.* = self.entry_preserved.* and incoming.entry_preserved.*;
-        for i in 0usize..incoming.edges.len() {
-            changed = self.insert(incoming.edges.get(i).unwrap()) or changed;
+        let n = incoming.edges.len();
+        for i in 0usize..n {
+            changed = self.insert(incoming.edges[i].*) or changed;
         }
         changed
     }
 
+    ^attrs.compilation.inline_always
     fn reset(*self, slot: Slot) {
+        return while self.edges.is_empty();
         var i = self.edges.len();
         while i != 0usize {
             i -= 1usize;
-            if self.edges.get(i).unwrap().slot == slot {
+            if self.edges[i].slot.* == slot {
                 let _ = self.edges.swap_remove(i);
             }
         }
@@ -442,8 +447,9 @@ impl DependencyGraph {
         .project: ?u32 = null,
         .layout: bool = false,
     ) -> !VerifyErr void {
+        return while self.edges.is_empty();
         for i in 0usize..self.edges.len() {
-            let link = self.edges.get(i).unwrap();
+            let link = self.edges[i].*;
             continue while link.slot != source;
             link.validate(id)!;
             var p = link.place;
@@ -473,9 +479,10 @@ impl DependencyGraph {
     }
 
     fn intact(*self, source: Slot) -> bool {
+        return false while self.edges.is_empty();
         var found = false;
         for i in 0usize..self.edges.len() {
-            let link = self.edges.get(i).unwrap();
+            let link = self.edges[i].*;
             continue while link.slot != source;
             return false while found or not link.structural;
             found = true;
@@ -485,8 +492,9 @@ impl DependencyGraph {
 
     fn origins(*self, source: Slot, id: ExprId, .component: ?Place = null) -> !VerifyErr Vec<Place> {
         var list = Vec<Place>.new();
+        return list while self.edges.is_empty();
         for i in 0usize..self.edges.len() {
-            let link = self.edges.get(i).unwrap();
+            let link = self.edges[i].*;
             continue while link.slot != source;
             link.validate(id)!;
 
@@ -505,7 +513,9 @@ impl DependencyGraph {
         list
     }
 
+    ^attrs.compilation.inline_always
     fn has_origin(*self, slot: Slot) -> bool {
+        return false while self.edges.is_empty();
         for i in 0usize..self.edges.len() {
             return true while self.edges[i].slot.* == slot;
         }
@@ -515,8 +525,9 @@ impl DependencyGraph {
     -- Writes through a payload pointer leave its enclosing discriminant
     -- intact. Replacing the enclosing place invalidates the pointer.
     fn payload_view(*self, slot: Slot, index: u32, at: ExprId) -> !VerifyErr void {
+        return while self.edges.is_empty();
         for i in 0usize..self.edges.len() {
-            let link = self.edges.get(i).unwrap();
+            let link = self.edges[i].*;
             continue while link.slot != slot;
             self.edges[i].layout_owner.* = link.place;
             self.edges[i].place.* = link.place.project(index, at)!;
@@ -524,8 +535,9 @@ impl DependencyGraph {
     }
 
     fn project(*self, slot: Slot, index: u32, at: ExprId) -> !VerifyErr void {
+        return while self.edges.is_empty();
         for i in 0usize..self.edges.len() {
-            let link = self.edges.get(i).unwrap();
+            let link = self.edges[i].*;
             continue while link.slot != slot;
             self.edges[i].place.* = link.place.project(index, at)!;
         }
@@ -540,8 +552,9 @@ impl DependencyGraph {
         .fc: ?*luna_fcu.Fcu = null,
         .body: ?*luna_body_ir.BodyIr = null,
     ) {
+        return while self.edges.is_empty();
         for i in 0usize..self.edges.len() {
-            var link = self.edges.get(i).unwrap();
+            var link = self.edges[i].*;
             continue while p.reached_through(link.place);
             if not p.overlaps(link.place) {
                 -- Distinct pointer parameters can refer to the same

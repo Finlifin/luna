@@ -312,9 +312,12 @@ impl:origins Analysis {
         }
     }
 
+    ^attrs.compilation.inline_always
     fn bind_source(*self, graph: *DependencyGraph, cfg: *Cfg, id: ExprId) -> !VerifyErr void {
-        let body = self.body.*;
         let parent? = cfg.parent(id) else { return; }
+        let body = self.body.*;
+        let pop = body.ops_slice()[parent.index()].*;
+        return while not (pop matches .let_pattern or .match_op or .error_elim or .effect_handle);
         let v = BodyExprView<.body = body> { id: parent }
         v match {
             .local_write(.pattern { value, pattern, ... })
