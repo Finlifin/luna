@@ -42,13 +42,7 @@ use native_inline.{
     prepare_phase1_rule_pool,
     run_cross_cgu_inlining_round,
 }
-use native_lower.{
-    LoweredCallFacts,
-    build_decl_unit_syms,
-    lookup_unit_symbol_in,
-    lower_unit_structured,
-    populate_layout_world,
-}
+use native_lower.{LoweredCallFacts, UnitSymTable, lower_unit_structured, populate_layout_world}
 use native_pipeline_hydrate.is_text_section_kind;
 use native_rodata.RodataTable;
 use native_rt.finalize_user_product_pre_seal;
@@ -60,7 +54,7 @@ struct LoweredFlowMeta {
     atom_id: CguAtomId,
     atom_key: CguAtomKey,
     sym: SymId,
-    plan: AugmentPlan<>,
+    plan: AugmentPlan,
     inline_hint: InlineHint,
     import_syms: Vec<SymId>,
     call_facts: LoweredCallFacts,
@@ -73,21 +67,21 @@ struct LoweredFlowUnit {
     atom_id: CguAtomId,
     atom_key: CguAtomKey,
     sym: SymId,
-    plan: AugmentPlan<>,
+    plan: AugmentPlan,
     inline_hint: InlineHint,
-    flow: FlowGraph<>,
+    flow: FlowGraph,
     import_syms: Vec<SymId>,
     call_facts: LoweredCallFacts,
     dep_summary_hashes: Vec<Digest128>,
 }
 
 struct LoweredSession {
-    units: Vec<IirUnit<>>,
+    units: Vec<IirUnit>,
     lowered: Vec<LoweredFlowUnit>,
     rodata: RodataTable,
 }
 
-fn calling_conv_for(unit: *IirUnit<>) -> CallingConv {
+fn calling_conv_for(unit: *IirUnit) -> CallingConv {
     unit.link_attrs.call_conv.* match {
         .c_abi or .sysv64 => CallingConv.sysv64,
         .cold_cc => CallingConv.cold_cc,
@@ -96,8 +90,8 @@ fn calling_conv_for(unit: *IirUnit<>) -> CallingConv {
 }
 
 fn add_dag_stage(
-    dag: *PassDag<>,
-    fc: *Fcu<>,
+    dag: *PassDag,
+    fc: *Fcu,
     name: str,
     hash_tag: str,
     in_stage: StageKind,
@@ -109,8 +103,8 @@ fn add_dag_stage(
     }
 }
 
-fn build_track_pass_dag(fc: *Fcu<>, backend: BackendKind) -> !DriverErr PassDag<> {
-    var dag = PassDag<>.new();
+fn build_track_pass_dag(fc: *Fcu, backend: BackendKind) -> !DriverErr PassDag {
+    var dag = PassDag.new();
     let p_gate =
         add_dag_stage(
             dag.ref,
@@ -236,12 +230,12 @@ fn build_track_pass_dag(fc: *Fcu<>, backend: BackendKind) -> !DriverErr PassDag<
 }
 
 fn run_inlining_rounds(
-    fc: *Fcu<>,
-    units: Slice<IirUnit<>>,
+    fc: *Fcu,
+    units: Slice<IirUnit>,
     metas: *Vec<LoweredFlowMeta>,
-    flows: *Vec<?FlowGraph<>>,
+    flows: *Vec<?FlowGraph>,
     unit_syms: Slice<SymId>,
-    summaries: *Vec<InlineSummary<>>,
+    summaries: *Vec<InlineSummary>,
     flow_features: FlowIsaMask,
 ) -> !DriverErr void
 where
@@ -309,7 +303,7 @@ fn lower_all_units(
     backend: BackendKind,
     opts: SessionOptions,
     bindings: *Bindings,
-    atom_set: *AtomicCguSet<>,
+    atom_set: *AtomicCguSet,
     .prof: ?*timings.PhaseTimings = null,
 ) -> !DriverErr LoweredSession
 where
@@ -334,13 +328,13 @@ where
     let info =
         codegen_inputs
             .snapshot(fc, units.as_slice(), option_cases, .methods = methods, .compute_digest = false)!;
-    let decl_unit_syms = build_decl_unit_syms(units.as_slice());
+    let unit_syms_tbl = UnitSymTable.from_units(fc, units.as_slice());
 
     let ptr_bytes: u32 = if backend == .wasm { 4u32 } else { 8u32 }
-    var layout_world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = ptr_bytes);
+    var layout_world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = ptr_bytes);
     populate_layout_world(layout_world.ref, info.ref);
 
-    let rodata = RodataTable.collect_from_units(fc, units.as_slice(), info.ref)!;
+    let rodata = RodataTable.collect_from_units(fc, units.as_slice(), info.ref, layout_world.ref)!;
     timings.add_iir_us(prof, t_iir);
     timings.set_units(prof, units.len());
 
@@ -365,16 +359,16 @@ where
     var groups = HydrateGroupTable.new();
 
     let run_inlining = backend != .tpde or opts.opt_level > 0u8;
-    var default_plan = AugmentPlan<>.new();
+    var default_plan = AugmentPlan.new();
     default_plan.profile = profile_for_options(backend, opts);
     default_plan.route_domain = domain_for_backend(backend);
     let default_aug_hash = default_plan.compute_augment_hash(fc.strings);
 
     -- Phase 1: Lower every IirUnit -> structured RVSDG FlowGraph and (when optimizing) build InlineSummary.
     var metas = Vec<LoweredFlowMeta>.with_capacity(units.len());
-    var flows = Vec<?FlowGraph<>>.with_capacity(units.len());
+    var flows = Vec<?FlowGraph>.with_capacity(units.len());
     var unit_syms = Vec<SymId>.with_capacity(if run_inlining { units.len() } else { 0usize });
-    var summaries = Vec<InlineSummary<>>.with_capacity(if run_inlining { units.len() } else { 0usize });
+    var summaries = Vec<InlineSummary>.with_capacity(if run_inlining { units.len() } else { 0usize });
     var extra_words = Vec<u32>.new();
 
     for i in 0usize..units.len() {
@@ -393,11 +387,16 @@ where
             e => return error codegen.failure(fc, decl, "compliance gate", e.description()),
         }
 
-        let sym = if u.symbol.* != SymId.empty {
-            u.symbol.*
-        } else {
-            lookup_unit_symbol_in(fc, decl_unit_syms.as_slice(), decl)
-        }
+        let sym =
+            unit_syms_tbl
+                .lookup_key(u.physical_key.*)
+                .unwrap_or(
+                    if u.symbol.* != SymId.empty {
+                        u.symbol.*
+                    } else {
+                        unit_syms_tbl.lookup_decl(fc, decl)
+                    },
+                );
         var is_entry = fc.strings.get(sym).unwrap_or("") == "main";
         if entry_decl is ed? do {
             if ed == decl {
@@ -443,7 +442,7 @@ where
             lower_unit_structured(
                 fc,
                 u,
-                decl_unit_syms.as_slice(),
+                unit_syms_tbl.ref,
                 info.ref,
                 sym,
                 maybe_summary,
@@ -574,10 +573,10 @@ where
     let info =
         codegen_inputs
             .snapshot(fc, units.as_slice(), option_cases, .methods = methods, .compute_digest = false)!;
-    let decl_unit_syms = build_decl_unit_syms(units.as_slice());
-    var layout_world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = 8u32);
+    let unit_syms_tbl = UnitSymTable.from_units(fc, units.as_slice());
+    var layout_world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = 8u32);
     populate_layout_world(layout_world.ref, info.ref);
-    var rodata = RodataTable.collect_from_units(fc, units.as_slice(), info.ref)!;
+    var rodata = RodataTable.collect_from_units(fc, units.as_slice(), info.ref, layout_world.ref)!;
 
     let domain_sym = intern_str(fc, "host.native")!;
     let layout_spec = TargetLayoutSpec.host_x86_64_linux(domain_sym);
@@ -592,11 +591,16 @@ where
         _ => return null,
     }
 
-    let sym = if u.symbol.* != SymId.empty {
-        u.symbol.*
-    } else {
-        lookup_unit_symbol_in(fc, decl_unit_syms.as_slice(), target_decl)
-    }
+    let sym =
+        unit_syms_tbl
+            .lookup_key(u.physical_key.*)
+            .unwrap_or(
+                if u.symbol.* != SymId.empty {
+                    u.symbol.*
+                } else {
+                    unit_syms_tbl.lookup_decl(fc, target_decl)
+                },
+            );
     let atom_key = CguAtomKey {
         domain: plan.effective_domain(),
         role: EntryRole.normal_fn,
@@ -618,7 +622,7 @@ where
         lower_unit_structured(
             fc,
             u,
-            decl_unit_syms.as_slice(),
+            unit_syms_tbl.ref,
             info.ref,
             sym,
             maybe_summary,

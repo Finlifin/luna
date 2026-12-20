@@ -767,3 +767,146 @@ test p13_wave5_multifile_incremental_hotpatch_and_sig_change_fallback {
     std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 0u32);
     std.panic.assert_eq(run_built_elf(bin_path.as_str()), 89i32);
 }
+
+fn assert_native_tpde_and_max_opt_exit(tag: str, source: str, expected: i32) {
+    let src_path = std.fmt.format("/tmp/luna-w8-{}-{}.fl", tag, std.process.id());
+    let backends = [BackendKind.tpde, BackendKind.max_opt];
+    let levels = [0u8, 3u8];
+    for i in 0usize..2usize {
+        var opts = SessionOptions.default_options();
+        opts.no_cache = true;
+        opts.backend = backends[i].*;
+        opts.opt_level = levels[i].*;
+        if backends[i].* == BackendKind.max_opt {
+            opts.target_cpu = TargetCpuProfile.x86_64_v3;
+        }
+        var engine = DriverEngine.new(opts);
+        engine.set_overlay(src_path.as_str(), source).unwrap();
+        let res = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+        std.panic.assert(res.diagnostics.is_empty());
+        std.panic.assert_eq(res.exit_code, expected);
+    }
+}
+
+test wave8_monomorphized_calls_quote_env_and_sret_return_abi {
+    let source =
+        "struct Pair16 { a: u64, b: u64 }\n"
+        "struct Big24 { a: u64, b: u64, c: u64 }\n"
+        "fn pick(x: T, y: T, take_first: bool) -> T where T { if take_first { x } else { y } }\n"
+        "fn sub_named(.a: i32 = 0i32, .b: i32 = 0i32) -> i32 { a - b }\n"
+        "fn add_env(x: i32) -> i32 where quote bias: i32 { x + bias }\n"
+        "fn make_pair(x: u64, y: u64) -> Pair16 { Pair16 { a: x, b: y } }\n"
+        "fn make_big(x: u64, y: u64, z: u64) -> Big24 { Big24 { a: x, b: y, c: z } }\n"
+        "pub fn main() -> i32 {\n"
+        "    let m32 = pick<u32>(3u32, 99u32, true);\n"
+        "    let m64 = pick<u64>(100u64, 5u64, false);\n"
+        "    let sub = sub_named(.b = 8i32, .a = 20i32);\n"
+        "    let bias: i32 = 4i32;\n"
+        "    let env_v = add_env<bias>(3i32);\n"
+        "    let p = make_pair(2u64, 4u64);\n"
+        "    let big = make_big(1u64, 3u64, 5u64);\n"
+        "    m32.as(i32) + m64.as(i32) + sub + env_v + (p.a + p.b).as(i32) + (big.a + big.b + big.c).as(i32)\n"
+        "}\n";
+
+    -- 3 + 5 + 12 + 7 + 6 + 9 = 42
+    assert_native_tpde_and_max_opt_exit("mono-sret", source, 42i32);
+}
+
+test wave8_error_rows_catch_and_retag_propagation {
+    let source =
+        "enum IoErr { Eof, Broken }\n"
+        "enum ParseErr { Bad(u64) }\n"
+        "fn step(fail: bool) -> !IoErr u64 {\n"
+        "    if fail { return error IoErr.Broken; }\n"
+        "    10u64\n"
+        "}\n"
+        "fn check_void(ok: bool) -> !IoErr void {\n"
+        "    if ok { return; }\n"
+        "    return error IoErr.Eof;\n"
+        "}\n"
+        "fn mid(mode: i32) -> ![IoErr, ParseErr] u64 {\n"
+        "    if mode == 1i32 { return error ParseErr.Bad(17u64); }\n"
+        "    check_void(mode != 3i32)!;\n"
+        "    let v = step(mode == 2i32)!;\n"
+        "    v\n"
+        "}\n"
+        "pub fn main() -> i32 {\n"
+        "    let a = mid(0i32)! { _ => 99u64 };\n"
+        "    let b = mid(1i32)! {\n"
+        "        IoErr.Eof => 90u64,\n"
+        "        IoErr.Broken => 91u64,\n"
+        "        ParseErr.Bad(v) => v,\n"
+        "    };\n"
+        "    let c = mid(2i32)! {\n"
+        "        IoErr.Broken => 4u64,\n"
+        "        _ => 92u64,\n"
+        "    };\n"
+        "    let d = mid(3i32)! {\n"
+        "        IoErr.Eof => 6u64,\n"
+        "        _ => 93u64,\n"
+        "    };\n"
+        "    let e = mid(2i32)! { _ => 5u64 };\n"
+        "    (a + b + c + d + e).as(i32)\n"
+        "}\n";
+
+    -- 10 + 17 + 4 + 6 + 5 = 42
+    assert_native_tpde_and_max_opt_exit("err-catch", source, 42i32);
+}
+
+test wave8_rw_statics_packed_aggregates_optionals_and_decisions {
+    let source =
+        "static var COUNTER: u64 = 10u64;\n"
+        "static var ZERO_ACC: u64 = 0u64;\n"
+        "struct Small4 { a: u16, b: u8, c: u8 }\n"
+        "struct Pair4 { x: u16, y: u16 }\n"
+        "enum SmallE { a(u16), b(u32) }\n"
+        "enum BigE { x(u64, u64), y(u32) }\n"
+        "fn bump(p: *u64, delta: u64) { p.* = p.* + delta; }\n"
+        "fn read_u64(p: *u64) -> u64 { p.* }\n"
+        "fn opt_zero(flag: bool) -> ?usize { if flag { 0usize } else { null } }\n"
+        "pub fn main() -> i32\n"
+        "where\n"
+        "    outcomes read(COUNTER'cell, ZERO_ACC'cell) and write(COUNTER'cell, ZERO_ACC'cell) and system(),\n"
+        "{\n"
+        "    unsafe {\n"
+        "        bump(COUNTER.ref, 5u64);\n"
+        "        bump(ZERO_ACC.ref, 4u64);\n"
+        "    }\n"
+        "    let s = Small4 { a: 3u16, b: 2u8, c: 1u8 };\n"
+        "    let pair = Pair4 { x: 4u16, y: 2u16 };\n"
+        "    let Pair4 { x: px, y: py } = pair;\n"
+        "    let o0 = opt_zero(true);\n"
+        "    let o1 = opt_zero(false);\n"
+        "    let ov = if o0 is v? do { v + 1usize } else { 99usize };\n"
+        "    let on = if o1 is _? do { 99usize } else { 2usize };\n"
+        "    let se = SmallE.b(3u32);\n"
+        "    let sv = se match { .a(v) => v.as(u64), .b(v) => v.as(u64) };\n"
+        "    let be = BigE.x(2u64, 3u64);\n"
+        "    let bv = be match { .x(u, v) => u + v, .y(w) => w.as(u64) };\n"
+        "    let c0 = unsafe { read_u64(COUNTER.ref) };\n"
+        "    let c1 = unsafe { read_u64(ZERO_ACC.ref) };\n"
+        "    let total = c0 + c1 + s.a.as(u64) + s.b.as(u64) + s.c.as(u64)\n"
+        "        + px.as(u64) + py.as(u64) + ov.as(u64) + on.as(u64) + sv + bv;\n"
+        "    total.as(i32)\n"
+        "}\n";
+
+    -- 15 + 4 + (3+2+1) + (4+2) + 1 + 2 + 3 + 5 = 42
+    assert_native_tpde_and_max_opt_exit("statics-agg-opt", source, 42i32);
+}
+
+test wave8_narrow_signed_int_arithmetic_and_bitops {
+    let source =
+        "struct Narrow { a: i8, b: i16, c: i32 }\n"
+        "fn add_i8(x: i8, y: i8) -> i32 { (x + y).as(i32) }\n"
+        "pub fn main() -> i32 {\n"
+        "    let n = Narrow { a: -5i8, b: -10i16, c: -3i32 };\n"
+        "    let s1 = add_i8(n.a, 2i8);\n"
+        "    let bits32 = 0xFFFF_FFFFu32'bitvec.as(i32);\n"
+        "    let matched = bits32 match { -1i32 => 60i32, _ => 0i32 };\n"
+        "    let sum = matched + s1 + n.b.as(i32) + n.c + bits32 - 1i32;\n"
+        "    sum\n"
+        "}\n";
+
+    -- 60 + (-3) + (-10) + (-3) + (-1) - 1 = 42
+    assert_native_tpde_and_max_opt_exit("narrow-signed", source, 42i32);
+}

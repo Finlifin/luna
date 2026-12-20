@@ -201,7 +201,7 @@ fn load_package(
             .include_manifests = include_manifests,
             .exclude_scripts = true,
             .exclude_bin = exclude_bin,
-            .exclude_subpackages = true,
+            .exclude_subpackages = discover_standalone_siblings,
             .exclusions = exclusions,
         )!;
         if discover_standalone_siblings {
@@ -737,10 +737,12 @@ test project_walks_source_directories_and_links_packages_before_lowering {
 test source_subdirectory_loads_umbrella_module_file {
     let root = join_paths("/tmp", "luna-driver-src-umbrella");
     let src = join_paths(root.as_str(), "src");
-    let _ = std.fs.create_dir_all(src.as_str());
+    let info_dir = join_paths(src.as_str(), "info");
+    let _ = std.fs.create_dir_all(info_dir.as_str());
     let manifest = join_paths(root.as_str(), "package.fl");
     let lib = join_paths(src.as_str(), "lib.fl");
     let umbrella = join_paths(src.as_str(), "umbrella.fl");
+    let nested_pkg_mod = join_paths(info_dir.as_str(), "package.fl");
     std
         .fs
         .write_str(
@@ -748,8 +750,9 @@ test source_subdirectory_loads_umbrella_module_file {
             "pub const PACKAGE = { name: \"demo\", version: \"1.0.0\", entry: \"src/lib.fl\" }\n",
         )
         .unwrap();
-    std.fs.write_str(lib.as_str(), "pub use umbrella.answer;\n").unwrap();
+    std.fs.write_str(lib.as_str(), "pub use umbrella.answer;\npub use info.package.meta;\n").unwrap();
     std.fs.write_str(umbrella.as_str(), "pub fn answer() -> u32 { 42u32 }\n").unwrap();
+    std.fs.write_str(nested_pkg_mod.as_str(), "pub fn meta() -> u32 { 7u32 }\n").unwrap();
     var map = SourceMap<>.new();
     var strings = StringPool<>.new();
     var opts = SessionOptions.default_options();
@@ -757,18 +760,70 @@ test source_subdirectory_loads_umbrella_module_file {
     let project =
         read_project(SemanticRequest { path: root.as_str() }, opts, map.ref, strings.ref).unwrap();
     var found_umbrella = false;
+    var found_nested_pkg = false;
     for i in 0usize..map.len() {
         let fid = FileId.from_raw(i.as(u32)).unwrap();
-        if map.name(fid).unwrap_or("").ends_with("src/umbrella.fl") {
+        let name = map.name(fid).unwrap_or("");
+        if name.ends_with("src/umbrella.fl") {
             found_umbrella = true;
+        }
+        if name.ends_with("src/info/package.fl") {
+            found_nested_pkg = true;
         }
     }
     std.panic.assert(found_umbrella);
+    std.panic.assert(found_nested_pkg);
     let _ = project;
+    let _ = std.fs.remove_file(nested_pkg_mod.as_str());
     let _ = std.fs.remove_file(umbrella.as_str());
     let _ = std.fs.remove_file(lib.as_str());
     let _ = std.fs.remove_file(manifest.as_str());
+    let _ = std.fs.remove_dir(info_dir.as_str());
     let _ = std.fs.remove_dir(src.as_str());
+    let _ = std.fs.remove_dir(root.as_str());
+}
+
+test root_entry_package_loads_nested_info_package_module {
+    let root = join_paths("/tmp", "luna-driver-root-info-pkg");
+    let info_dir = join_paths(root.as_str(), "info");
+    let _ = std.fs.create_dir_all(info_dir.as_str());
+    let manifest = join_paths(root.as_str(), "package.fl");
+    let lib = join_paths(root.as_str(), "lib.fl");
+    let nested_pkg_mod = join_paths(info_dir.as_str(), "package.fl");
+    std
+        .fs
+        .write_str(
+            manifest.as_str(),
+            "pub const PACKAGE = { name: \"build_like\", version: \"1.0.0\", entry: \"lib.fl\" }\n",
+        )
+        .unwrap();
+    std.fs.write_str(lib.as_str(), "pub use info.package.meta;\n").unwrap();
+    std.fs.write_str(nested_pkg_mod.as_str(), "pub fn meta() -> u32 { 9u32 }\n").unwrap();
+    var map = SourceMap.new();
+    var strings = StringPool.new();
+    var opts = SessionOptions.default_options();
+    opts.no_sysroot = true;
+    let project =
+        read_project(SemanticRequest { path: root.as_str() }, opts, map.ref, strings.ref).unwrap();
+    var found_root_manifest_as_source = false;
+    var found_nested_pkg = false;
+    for i in 0usize..map.len() {
+        let fid = FileId.from_raw(i.as(u32)).unwrap();
+        let name = map.name(fid).unwrap_or("");
+        if name == manifest.as_str() {
+            found_root_manifest_as_source = true;
+        }
+        if name.ends_with("info/package.fl") {
+            found_nested_pkg = true;
+        }
+    }
+    std.panic.assert(not found_root_manifest_as_source);
+    std.panic.assert(found_nested_pkg);
+    let _ = project;
+    let _ = std.fs.remove_file(nested_pkg_mod.as_str());
+    let _ = std.fs.remove_file(lib.as_str());
+    let _ = std.fs.remove_file(manifest.as_str());
+    let _ = std.fs.remove_dir(info_dir.as_str());
     let _ = std.fs.remove_dir(root.as_str());
 }
 

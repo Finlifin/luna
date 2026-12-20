@@ -21,6 +21,7 @@ use luna_egraph.{
 }
 use luna_flow_ir.{
     DEFAULT_INLINE_COST_BUDGET,
+    FLOW_RET_ABI_SRET,
     FlowGraph,
     FlowNodeColdRow,
     FlowNodeFlags,
@@ -260,12 +261,26 @@ pure fn is_unspliceable_op(op: FlowOpKind) -> bool {
 -- leave `region_count > 1` even when zero live structural ops remain; inspect live ops directly.
 fn is_spliceable_leaf_summary(callee: *InlineSummary<>) -> bool {
     return false while not callee.has_body_slice.*;
-    let nodes = callee.body_slice.nodes;
+    let slice_ref = callee.body_slice;
+    let nodes = slice_ref.nodes;
     return false while nodes.is_empty();
     for i in 0usize..nodes.len() {
         let fn_row = nodes[i].*;
         if fn_row.op.is_structural() or fn_row.op == .err_elim or is_unspliceable_op(fn_row.op) {
             return false;
+        }
+        if fn_row.op == .early_exit and fn_row.flags.is_packet and fn_row.packet_extra.len >= 4u32 {
+            let ps = fn_row.packet_extra.start_usize();
+            let n_vin = slice_ref.extra.get(ps).unwrap_or(0u32).as(usize);
+            let n_sin = slice_ref.extra.get(ps + 1usize).unwrap_or(0u32).as(usize);
+            let n_vout = slice_ref.extra.get(ps + 2usize).unwrap_or(0u32).as(usize);
+            let n_sout = slice_ref.extra.get(ps + 3usize).unwrap_or(0u32).as(usize);
+            let aux_at = ps + 4usize + n_vin + n_sin + n_vout + n_sout;
+            if aux_at < fn_row.packet_extra.end_usize() {
+                if slice_ref.extra.get(aux_at).unwrap_or(0u32) == FLOW_RET_ABI_SRET {
+                    return false;
+                }
+            }
         }
     }
     true
@@ -296,8 +311,14 @@ fn is_spliceable_callee_graph(callee: *FlowGraph<>) -> bool {
         let nid = FlowNodeId.from_index(i).unwrap();
         let hot? = callee.hot_row(nid) else { continue; }
         continue while hot.flags.is_dead;
-        return false while is_unspliceable_op(hot.op);
+        return false while hot.op == .err_elim or is_unspliceable_op(hot.op);
         if hot.op == .early_exit {
+            if hot.flags.is_packet {
+                if callee.decode_packet(nid) is pkt? do {
+                    return false while callee.packet_aux(pkt, 0usize).unwrap_or(0u32) == FLOW_RET_ABI_SRET;
+                }
+            }
+
             -- Only a single trailing root-level `early_exit` (callee's return value) is spliceable;
             -- an interior `early_exit` inside a `gamma`/`theta` would prematurely return from caller!
             return false while hot.region != root_rid;
@@ -1035,6 +1056,7 @@ where
     let apply_hot? = caller.hot_row(apply_nid) else { return false; }
     return false while apply_hot.flags.is_dead or apply_hot.op != .apply_direct;
     let apply_pkt? = caller.decode_packet(apply_nid) else { return false; }
+    return false while caller.packet_aux(apply_pkt, 1usize).unwrap_or(0u32) == FLOW_RET_ABI_SRET;
 
     var call_args = Vec<FlowValId>.new();
     for ai in 0usize..apply_pkt.val_in.len_usize() {
@@ -1106,6 +1128,7 @@ fn try_splice_single_call(
     let apply_hot? = caller.hot_row(apply_nid) else { return false; }
     return false while apply_hot.flags.is_dead or apply_hot.op != .apply_direct;
     let apply_pkt? = caller.decode_packet(apply_nid) else { return false; }
+    return false while caller.packet_aux(apply_pkt, 1usize).unwrap_or(0u32) == FLOW_RET_ABI_SRET;
 
     var call_args = Vec<FlowValId>.new();
     for ai in 0usize..apply_pkt.val_in.len_usize() {

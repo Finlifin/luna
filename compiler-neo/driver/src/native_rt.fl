@@ -1134,9 +1134,13 @@ fn certify_user_closure_bounds(
                         },
                     );
             } else {
-                -- Ignore `.rodata` / `.static` data symbols; only unknown external functions mark extern_c.
+                -- Ignore `.rodata` / `.static` / `.const` data symbols; only unknown external functions mark extern_c.
                 let s = fc.strings.get(imp).unwrap_or("");
-                if not str_has_prefix(s, "__flurry_rodata_") and not str_has_prefix(s, "__flurry_static_") {
+                if
+                    not str_has_prefix(s, "__flurry_rodata_")
+                        and not str_has_prefix(s, "__flurry_static_")
+                        and not str_has_prefix(s, "__flurry_const_")
+                {
                     has_ext = true;
                 }
             }

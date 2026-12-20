@@ -11,12 +11,21 @@
     - Multi-level `break`/`continue` updates `cont_slot` and `iter_active_slot` from
       innermost loop up to the target label so interior jumps never fall through.
 -}
-use luna_base.ItemRelSpan;
-use luna_body_ir.{DecisionIdx, LocalIdx, RawPatOp}
+use luna_base.{ExtraSlice, ItemRelSpan}
+use luna_body_ir.{DecisionIdx, LocalIdx, Projection, RawPatOp}
 use luna_flow_ir.{FlowCmpKind, FlowNodeFlags, FlowRegionId, FlowValId}
 use luna_iir.{Branch, IirInstId, IirInstView, IirUnit, InstList, Leave, Loop, Switch}
-use luna_pool.TypeId;
-use native_lower.{ActiveLoop, FlowLowerer, PendingLoopGuard, is_void_or_unit_term, layout_type_size_bytes}
+use luna_pool.{RawTermTag, TermId, TypeId}
+use native_lower.{
+    ActiveLoop,
+    DecisionSubjectSlot,
+    FlowLowerer,
+    PendingLoopGuard,
+    flow_value_size_bytes,
+    is_void_or_unit_term,
+    layout_field_byte_offset,
+    layout_member_term,
+}
 use requests.DriverErr;
 use std.prelude.*;
 
@@ -33,7 +42,7 @@ fn matches_target_or_outer_loop(
 }
 
 fn inst_list_jumps_to_active_loop(
-    unit: *IirUnit<>,
+    unit: *IirUnit,
     list: InstList,
     start_idx: usize,
     target_label: LocalIdx,
@@ -50,7 +59,7 @@ fn inst_list_jumps_to_active_loop(
 -- Exact check whether `inst` contains any `break` or `continue` targeting `target_label`
 -- or any enclosing outer loop (ignores jumps confined to nested loops).
 fn subtree_jumps_to_active_loop(
-    unit: *IirUnit<>,
+    unit: *IirUnit,
     inst: IirInstId,
     target_label: LocalIdx,
     outer_loops: Slice<ActiveLoop>,
@@ -134,7 +143,7 @@ fn subtree_jumps_to_active_loop(
     }
 }
 
-fn is_plain_break_for_loop(unit: *IirUnit<>, inst: IirInstId, target_label: LocalIdx) -> bool {
+fn is_plain_break_for_loop(unit: *IirUnit, inst: IirInstId, target_label: LocalIdx) -> bool {
     let view = IirInstView<.unit = unit> { id: inst }
     view match {
         .break_op(lv) => lv.label == target_label and lv.result.is_none(),
@@ -144,7 +153,7 @@ fn is_plain_break_for_loop(unit: *IirUnit<>, inst: IirInstId, target_label: Loca
 
 -- Pure, non-binding, bounded-depth condition check for loop inversion (`while c { body }` ->
 -- `if c { do { body } while c }`).
-fn is_lightweight_invertible_cond(unit: *IirUnit<>, inst: IirInstId, depth: u32) -> bool {
+fn is_lightweight_invertible_cond(unit: *IirUnit, inst: IirInstId, depth: u32) -> bool {
     return false while depth >= 12u32;
     let next_d = depth + 1u32;
     let view = IirInstView<.unit = unit> { id: inst }
@@ -184,7 +193,7 @@ fn is_lightweight_invertible_cond(unit: *IirUnit<>, inst: IirInstId, depth: u32)
 }
 
 fn stmts_jump_to_active_loop(
-    unit: *IirUnit<>,
+    unit: *IirUnit,
     stmts: InstList,
     start_idx: usize,
     target_label: LocalIdx,
@@ -310,7 +319,11 @@ impl:loops FlowLowerer {
         let innermost = self.loops.get(self.loops.len() - 1usize).unwrap();
         let produces_val = has_result and not is_void_or_unit_term(res_ty.term());
         let merge_slot: ?FlowValId = if produces_val {
-            self.alloc_root_stack_slot(layout_type_size_bytes(self.layouts.*, res_ty.term()), span)
+            self
+                .alloc_root_stack_slot(
+                    flow_value_size_bytes(self.fc.*.pool, self.layouts.*, res_ty.term()),
+                    span,
+                )
         } else {
             null
         }
@@ -372,17 +385,134 @@ impl:loops FlowLowerer {
         self.emit_const_unit(rid, span)
     }
 
+    fn find_decision_subject_slot_since(*self, base_len: usize, source: IirInstId) -> ?DecisionSubjectSlot {
+        var i = self.decision_subjects.len();
+        while i > base_len {
+            i -= 1usize;
+            let row = self.decision_subjects.get(i).unwrap();
+            return row while row.source == source;
+        }
+        null
+    }
+
+    fn reserve_decision_subjects(*self, sw: Switch, span: ItemRelSpan) -> !DriverErr usize {
+        let base_len = self.decision_subjects.len();
+        let u = self.unit.*;
+        let pool = self.fc.*.pool;
+        for i in 0u32..(sw.root + 1u32) {
+            let idx? = DecisionIdx.new(i.as(usize)) else { continue; }
+            let d? = u.decision(sw, idx) else { continue; }
+            if d.action is .new_subject { value, next: _ } do {
+                if self.find_decision_subject_slot_since(base_len, value).is_none() {
+                    let vterm = u.ty_of(value).map(|t| t.term()).unwrap_or(TermId.ty_u64);
+                    let sz = flow_value_size_bytes(pool, self.layouts.*, vterm);
+                    let slot = self.alloc_root_stack_slot(sz, span);
+                    self
+                        .decision_subjects
+                        .push(DecisionSubjectSlot { source: value, slot: slot, term: vterm });
+                }
+            }
+        }
+        base_len
+    }
+
+    fn lower_decision_projection(
+        *self,
+        rid: FlowRegionId,
+        input: FlowValId,
+        core: TermId,
+        path: ExtraSlice,
+        sw: Switch,
+        subj_base: usize,
+        span: ItemRelSpan,
+        origin: IirInstId,
+    ) -> !DriverErr Tuple<FlowValId, TermId> {
+        let u = self.unit.*;
+        let pool = self.fc.*.pool;
+        var at = path.start_usize();
+        var t = core;
+        var v = input;
+
+        while at < path.end_usize() {
+            let n = self.unit.*.extra_slice().get(at).unwrap_or(0u32);
+            var field = n.as(usize);
+            if n == Projection.ESCAPE {
+                return error DriverErr.CompilationFailed while at + Projection.WIDTH > path.end_usize();
+                let opcode = self.unit.*.extra_slice().get(at + 1usize).unwrap_or(0u32);
+                return error DriverErr.CompilationFailed while opcode > u8.MAX.as(u32);
+                let op = RawPatOp.try_from(opcode.as(u8)).ok_or(DriverErr.CompilationFailed)!;
+                let link = self.unit.*.extra_slice().get(at + 2usize).unwrap_or(0u32).as(usize);
+                let tag = self.unit.*.extra_slice().get(at + 3usize).unwrap_or(0u32);
+                field = self.unit.*.extra_slice().get(at + 4usize).unwrap_or(0u32).as(usize);
+                at += Projection.WIDTH;
+
+                if op == RawPatOp.then_op {
+                    let source = u.input(sw.branches, link).ok_or(DriverErr.CompilationFailed)!;
+                    let sub =
+                        self
+                            .find_decision_subject_slot_since(subj_base, source)
+                            .ok_or(DriverErr.CompilationFailed)!;
+                    let sub_ty = TypeId.from_term(pool, sub.term).unwrap_or(self.ty_u64.*);
+                    v = self.emit_mem_load(rid, sub.slot, 0i32, sub_ty, false, span, origin);
+                    t = sub.term;
+                    continue;
+                }
+                if op == RawPatOp.error_result {
+                    let (payload, child) = self.emit_result_payload(rid, v, t, tag, span, origin)!;
+                    v = payload;
+                    t = child;
+                    continue;
+                }
+                if op == RawPatOp.optional_present {
+                    let (payload, child) = self.emit_optional_payload(rid, v, t, span, origin)!;
+                    v = payload;
+                    t = child;
+                    continue;
+                }
+                if op == RawPatOp.variant_op {
+                    let member = layout_member_term(self.fc.*, self.info.*, t, tag.as(usize));
+                    v = self.emit_variant_payload(rid, v, t, tag, member, span, origin)!;
+                    t = member;
+                    if pool.tag_of(t) != RawTermTag.record {
+                        return error DriverErr.CompilationFailed while field != 0usize;
+                        continue;
+                    }
+                } else if op != RawPatOp.record and op != RawPatOp.anon_record {
+                    return error DriverErr.CompilationFailed;
+                }
+            } else {
+                at += 1usize;
+            }
+            let child = layout_member_term(self.fc.*, self.info.*, t, field);
+            let foff = layout_field_byte_offset(self.layouts.*, self.fc.*, t, field.as(u32));
+            v = self.emit_extract_value(rid, v, t, foff, child, span, origin, .field_idx = field.as(u32));
+            t = child;
+        }
+        (v, t)
+    }
+
     fn lower_decision_switch_tag(
         *self,
         rid: FlowRegionId,
         sw: Switch,
-        targets: luna_base.ExtraSlice,
+        domain: u32,
+        targets: ExtraSlice,
         fallback: ?DecisionIdx,
+        proj_val: FlowValId,
+        proj_term: TermId,
         subject_val: FlowValId,
+        subject_term: TermId,
         merge_slot: ?FlowValId,
+        handled_slot: ?FlowValId,
+        subj_base: usize,
         span: ItemRelSpan,
         origin: IirInstId,
     ) -> !DriverErr void {
+        let pool = self.fc.*.pool;
+        let tag_v = self.emit_tag_value(rid, proj_val, proj_term, domain, span, origin)!;
+        let row_term = self.pattern_row(proj_term).unwrap_or(proj_term);
+        let is_err_row_switch = domain == 0u32 and pool.tag_of(row_term) == RawTermTag.error_qualified;
+
         let n_cases = targets.len_usize() / 2usize;
         var arm_rids = Vec<FlowRegionId>.with_capacity(n_cases + 1usize);
         var aux = Vec<u32>.with_capacity(2usize + n_cases * 2usize);
@@ -393,19 +523,55 @@ impl:loops FlowLowerer {
             let edge? = self.unit.*.tag_target(targets, k) else {
                 return error DriverErr.CompilationFailed;
             }
+            let label = if is_err_row_switch {
+                self.pattern_error_tag(row_term, edge.tag)!
+            } else {
+                edge.tag
+            }
             let arm_rid = self.alloc_child_region(rid, .gamma);
-            self.lower_decision(arm_rid, sw, edge.target, subject_val, merge_slot, span, origin)!;
+            self
+                .lower_decision_rec(
+                    arm_rid,
+                    sw,
+                    edge.target,
+                    subject_val,
+                    subject_term,
+                    merge_slot,
+                    handled_slot,
+                    subj_base,
+                    span,
+                    origin,
+                )!;
             arm_rids.push(arm_rid);
-            aux.push(edge.tag);
+            aux.push(label);
             aux.push(arm_rid.raw_u32());
         }
         if fallback is fb? do {
             let fb_rid = self.alloc_child_region(rid, .gamma);
-            self.lower_decision(fb_rid, sw, fb, subject_val, merge_slot, span, origin)!;
+            self
+                .lower_decision_rec(
+                    fb_rid,
+                    sw,
+                    fb,
+                    subject_val,
+                    subject_term,
+                    merge_slot,
+                    handled_slot,
+                    subj_base,
+                    span,
+                    origin,
+                )!;
             arm_rids.push(fb_rid);
             aux.set(1usize, fb_rid.raw_u32());
+        } else {
+            let miss_rid = self.alloc_child_region(rid, .gamma);
+            if handled_slot.is_none() {
+                self.emit_runtime_trap(miss_rid, span, origin);
+            }
+            arm_rids.push(miss_rid);
+            aux.set(1usize, miss_rid.raw_u32());
         }
-        let vin = [subject_val];
+        let vin = [tag_v];
         let _ =
             self
                 .emit_structured_control(
@@ -415,10 +581,188 @@ impl:loops FlowLowerer {
                     vin.as_slice(),
                     arm_rids.as_slice(),
                     aux.as_slice(),
-                    merge_slot.is_some(),
+                    true,
                     span,
                     origin,
                 )!;
+    }
+
+    fn lower_decision_rec(
+        *self,
+        rid: FlowRegionId,
+        sw: Switch,
+        at: DecisionIdx,
+        subject_val: FlowValId,
+        subject_term: TermId,
+        merge_slot: ?FlowValId,
+        handled_slot: ?FlowValId,
+        subj_base: usize,
+        span: ItemRelSpan,
+        origin: IirInstId,
+    ) -> !DriverErr void {
+        let dec? = self.unit.*.decision(sw, at) else { return error DriverErr.CompilationFailed; }
+        let (proj_v, proj_term) =
+            self
+                .lower_decision_projection(
+                    rid,
+                    subject_val,
+                    subject_term,
+                    dec.path,
+                    sw,
+                    subj_base,
+                    span,
+                    origin,
+                )!;
+        dec.action match {
+            .fail => {
+                if handled_slot.is_none() {
+                    self.emit_runtime_trap(rid, span, origin);
+                }
+            },
+            .leaf(arm_body) => {
+                let val = self.lower_inst(rid, arm_body)!;
+                if merge_slot is slot? do {
+                    let vty = self.unit.*.ty_of(arm_body).unwrap_or(self.ty_u64.*);
+                    if not is_void_or_unit_term(vty.term()) {
+                        self.emit_mem_store(rid, slot, val, vty, 0i32, false, span, arm_body);
+                    }
+                }
+                if handled_slot is hs? do {
+                    let one = self.emit_const_int(rid, self.ty_bool.*, 1u64, span);
+                    self.emit_mem_store(rid, hs, one, self.ty_u64.*, 0i32, false, span, arm_body);
+                }
+            },
+            .bind { local_pattern, next } => {
+                let bop = self.unit.*.pattern_op(local_pattern);
+                if bop == RawPatOp.binding or bop == RawPatOp.observe {
+                    let data = self.unit.*.pattern_data(local_pattern).unwrap_or(0u64);
+                    let lidx = data'bitvec[0..32].as(u32).as(usize);
+                    let pty = TypeId.from_term(self.fc.*.pool, proj_term).unwrap_or(self.ty_u64.*);
+                    self.bind_local_val(rid, lidx, proj_v, pty, span, origin);
+                }
+                self
+                    .lower_decision_rec(
+                        rid,
+                        sw,
+                        next,
+                        subject_val,
+                        subject_term,
+                        merge_slot,
+                        handled_slot,
+                        subj_base,
+                        span,
+                        origin,
+                    )!;
+            },
+            .new_subject { value, next } => {
+                let next_v = self.lower_inst(rid, value)!;
+                let sub =
+                    self
+                        .find_decision_subject_slot_since(subj_base, value)
+                        .ok_or(DriverErr.CompilationFailed)!;
+                let sub_ty = TypeId.from_term(self.fc.*.pool, sub.term).unwrap_or(self.ty_u64.*);
+                self.emit_mem_store(rid, sub.slot, next_v, sub_ty, 0i32, false, span, value);
+                self
+                    .lower_decision_rec(
+                        rid,
+                        sw,
+                        next,
+                        subject_val,
+                        subject_term,
+                        merge_slot,
+                        handled_slot,
+                        subj_base,
+                        span,
+                        origin,
+                    )!;
+            },
+            .guard { condition, yes, no } => {
+                let cond_v = self.lower_inst(rid, condition)!;
+                let yes_rid = self.alloc_child_region(rid, .gamma);
+                let no_rid = self.alloc_child_region(rid, .gamma);
+                self
+                    .lower_decision_rec(
+                        yes_rid,
+                        sw,
+                        yes,
+                        subject_val,
+                        subject_term,
+                        merge_slot,
+                        handled_slot,
+                        subj_base,
+                        span,
+                        origin,
+                    )!;
+                self
+                    .lower_decision_rec(
+                        no_rid,
+                        sw,
+                        no,
+                        subject_val,
+                        subject_term,
+                        merge_slot,
+                        handled_slot,
+                        subj_base,
+                        span,
+                        origin,
+                    )!;
+                let _ = self.emit_gamma_branch(rid, cond_v, yes_rid, no_rid, true, span, origin)!;
+            },
+            .test_literal { literal, yes, no } => {
+                let pat = dec.pattern.ok_or(DriverErr.CompilationFailed)!;
+                let cond_v =
+                    self.emit_literal_match_cond(rid, pat, proj_v, proj_term, literal, span, origin)!;
+                let yes_rid = self.alloc_child_region(rid, .gamma);
+                let no_rid = self.alloc_child_region(rid, .gamma);
+                self
+                    .lower_decision_rec(
+                        yes_rid,
+                        sw,
+                        yes,
+                        subject_val,
+                        subject_term,
+                        merge_slot,
+                        handled_slot,
+                        subj_base,
+                        span,
+                        origin,
+                    )!;
+                self
+                    .lower_decision_rec(
+                        no_rid,
+                        sw,
+                        no,
+                        subject_val,
+                        subject_term,
+                        merge_slot,
+                        handled_slot,
+                        subj_base,
+                        span,
+                        origin,
+                    )!;
+                let _ = self.emit_gamma_branch(rid, cond_v, yes_rid, no_rid, true, span, origin)!;
+            },
+            .switch_tag { implementation, domain, targets, fallback } => {
+                return error DriverErr.CompilationFailed while implementation.is_some();
+                self
+                    .lower_decision_switch_tag(
+                        rid,
+                        sw,
+                        domain,
+                        targets,
+                        fallback,
+                        proj_v,
+                        proj_term,
+                        subject_val,
+                        subject_term,
+                        merge_slot,
+                        handled_slot,
+                        subj_base,
+                        span,
+                        origin,
+                    )!;
+            },
+        }
     }
 
     fn lower_decision(
@@ -427,96 +771,31 @@ impl:loops FlowLowerer {
         sw: Switch,
         at: DecisionIdx,
         subject_val: FlowValId,
+        subject_term: TermId,
         merge_slot: ?FlowValId,
+        handled_slot: ?FlowValId,
         span: ItemRelSpan,
         origin: IirInstId,
     ) -> !DriverErr void {
-        let dec? = self.unit.*.decision(sw, at) else { return error DriverErr.CompilationFailed; }
-        dec.action match {
-            .fail => self.emit_runtime_trap(rid, span, origin),
-            .leaf(arm_body) => {
-                let val = self.lower_inst(rid, arm_body)!;
-                if merge_slot is slot? do {
-                    let vty = self.unit.*.ty_of(arm_body).unwrap_or(self.ty_u64.*);
-                    self.emit_mem_store(rid, slot, val, vty, 0i32, false, span, arm_body);
-                }
-            },
-            .bind { local_pattern, next } => {
-                if self.unit.*.pattern_op(local_pattern) == RawPatOp.binding {
-                    let lidx = self.unit.*.pattern_data(local_pattern).unwrap_or(0u64).as(usize);
-                    self.bind_local_val(rid, lidx, subject_val, self.ty_u64.*, span, origin);
-                }
-                self.lower_decision(rid, sw, next, subject_val, merge_slot, span, origin)!;
-            },
-            .new_subject { value, next } => {
-                let next_subj = self.lower_inst(rid, value)!;
-                self.lower_decision(rid, sw, next, next_subj, merge_slot, span, origin)!;
-            },
-            .guard { condition, yes, no } => {
-                let cond_v = self.lower_inst(rid, condition)!;
-                let yes_rid = self.alloc_child_region(rid, .gamma);
-                let no_rid = self.alloc_child_region(rid, .gamma);
-                self.lower_decision(yes_rid, sw, yes, subject_val, merge_slot, span, origin)!;
-                self.lower_decision(no_rid, sw, no, subject_val, merge_slot, span, origin)!;
-                let _ =
-                    self
-                        .emit_gamma_branch(
-                            rid,
-                            cond_v,
-                            yes_rid,
-                            no_rid,
-                            merge_slot.is_some(),
-                            span,
-                            origin,
-                        )!;
-            },
-            .test_literal { literal, yes, no } => {
-                let lit_v = self.emit_const_int(rid, self.ty_u64.*, literal, span);
-                let cond_v =
-                    self
-                        .emit_scalar_cmp(
-                            rid,
-                            FlowCmpKind.eq,
-                            self.ty_bool.*,
-                            subject_val,
-                            lit_v,
-                            span,
-                            origin,
-                        );
-                let yes_rid = self.alloc_child_region(rid, .gamma);
-                let no_rid = self.alloc_child_region(rid, .gamma);
-                self.lower_decision(yes_rid, sw, yes, subject_val, merge_slot, span, origin)!;
-                self.lower_decision(no_rid, sw, no, subject_val, merge_slot, span, origin)!;
-                let _ =
-                    self
-                        .emit_gamma_branch(
-                            rid,
-                            cond_v,
-                            yes_rid,
-                            no_rid,
-                            merge_slot.is_some(),
-                            span,
-                            origin,
-                        )!;
-            },
-            .switch_tag {
-                implementation: _,
-                domain: _,
-                targets,
-                fallback,
-            } =>
-                self
-                    .lower_decision_switch_tag(
-                        rid,
-                        sw,
-                        targets,
-                        fallback,
-                        subject_val,
-                        merge_slot,
-                        span,
-                        origin,
-                    )!,
+        let subj_base = self.reserve_decision_subjects(sw, span)!;
+        let res =
+            self
+                .lower_decision_rec(
+                    rid,
+                    sw,
+                    at,
+                    subject_val,
+                    subject_term,
+                    merge_slot,
+                    handled_slot,
+                    subj_base,
+                    span,
+                    origin,
+                );
+        while self.decision_subjects.len() > subj_base {
+            let _ = self.decision_subjects.pop();
         }
+        res
     }
 
     fn finish_inverted_keep_while(
@@ -976,14 +1255,19 @@ impl:loops FlowLowerer {
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
         let subj_v = self.lower_inst(rid, sw.scrutinee)!;
+        let subj_term = self.unit.*.ty_of(sw.scrutinee).map(|t| t.term()).unwrap_or(TermId.ty_u64);
         let produces_val = not is_void_or_unit_term(ty.term());
         let merge_slot: ?FlowValId = if produces_val {
-            self.alloc_root_stack_slot(layout_type_size_bytes(self.layouts.*, ty.term()), span)
+            self
+                .alloc_root_stack_slot(
+                    flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ty.term()),
+                    span,
+                )
         } else {
             null
         }
         let root_dec = DecisionIdx.new(sw.root.as(usize)).ok_or(DriverErr.CompilationFailed)!;
-        self.lower_decision(rid, sw, root_dec, subj_v, merge_slot, span, inst)!;
+        self.lower_decision(rid, sw, root_dec, subj_v, subj_term, merge_slot, null, span, inst)!;
         if merge_slot is slot? do {
             return self.emit_mem_load(rid, slot, 0i32, ty, false, span, inst);
         }
@@ -1004,7 +1288,11 @@ impl:loops FlowLowerer {
             return self.emit_const_unit(rid, span) while inverted;
         }
         let result_slot: ?FlowValId = if produces_val {
-            self.alloc_root_stack_slot(layout_type_size_bytes(self.layouts.*, ty.term()), span)
+            self
+                .alloc_root_stack_slot(
+                    flow_value_size_bytes(self.fc.*.pool, self.layouts.*, ty.term()),
+                    span,
+                )
         } else {
             null
         }
@@ -1138,7 +1426,10 @@ impl:loops FlowLowerer {
         if maybe_val is rv? do {
             val_opt = self.lower_inst(rid, rv)!;
         }
-        self.emit_early_exit(rid, .ret_val, val_opt, self.unit.*.return_ty.*, span, inst);
+        if val_opt.is_none() and self.fc.*.pool.tag_of(self.fn_ret_term.*) == RawTermTag.error_qualified {
+            val_opt = self.emit_err_wrap_node(rid, null, 0u32, 0u32, self.fn_ret_ty.*, span, inst);
+        }
+        self.emit_early_exit(rid, .ret_val, val_opt, self.fn_ret_ty.*, span, inst);
         self.emit_const_unit(rid, span)
     }
 }

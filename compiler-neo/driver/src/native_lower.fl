@@ -1,30 +1,29 @@
 {-
     `luna_driver.native_lower` — Structured RVSDG `IirUnit -> FlowGraph` lowering
-    orchestrator, `FlowLowerer` state container, layout/type helpers, and canonical
-    `FlowIntBinOp` / `FlowCmpKind` opcode mappers for Proposal 0013 native backends.
+    orchestrator, `FlowLowerer` state container, `UnitSymTable` (`PhysicalCodegenKey`
+    O(1) monomorphized symbol map), layout/return-ABI/SIMD-geometry helpers, and
+    canonical `FlowIntBinOp` / `FlowCmpKind` opcode mappers for Proposal 0013.
 
     Submodules (mounted via package-private `impl use`):
-    - `native_lower_state`: graph/region/packet/slot/state emitters and control nodes;
-    - `native_lower_loops`: structured `while` inversion, slotless/guarded loops, `if`/`match`;
-    - `native_lower_intrinsics`: scalar/bitop/SIMD/string/memory intrinsic lowering;
-    - `native_lower_calls`: direct/indirect/dyn calls, error rows, OSDC effects & drops;
-    - `native_lower_aggregates`: tuples, arrays, records, variants, unions, pointers, closures;
-    - `native_lower_exprs`: `lower_inst` dispatcher, literals, arithmetic, conversions, BitVec.
-
-    Key invariants:
-    - Recursive expression-DAG lowering rooted at `unit.root`, keeping `if_op`,
-      `match_op`, `loop_op`, and `effect_handle` inside dedicated child regions.
-    - Immutable locals promote to zero-overhead SSA `FlowValId`s; mutated or escaped
-      locals receive root frame-backed `stack_slot`s with `mem_load`/`mem_store`.
-    - Exhaustive `FlowIntBinOp` / `FlowCmpKind` mapping (zero raw opcode magic numbers).
-    - Guarantees explicit `0` return value materialization for `void`-returning
-      entry (`main`) and `test` functions so `_start` never exits with garbage `eax`.
+    - `native_lower_state`: graph/region/packet/slot/state/return-ABI emitters;
+    - `native_lower_loops`: structured `while` inversion, slotless/guarded loops,
+      full decision-tree `match`, `OptionCase`/`discrete_tag`/`EnumRepr` dispatch;
+    - `native_lower_intrinsics`: scalar/narrow-bitop/atomic/CPU-hint/SIMD/string/mem;
+    - `native_lower_calls`: monomorphized direct/indirect/dyn calls, `quote` env
+      params, unified `SCALAR`/`PAIR16`/`SRET` return ABI, full error rows & drops;
+    - `native_lower_aggregates`: `<=8B` packed & `>8B` multiword aggregates, tagged &
+      niche `?T`, `EnumRepr` variants, recursive `let_pattern`, pointers, closures;
+    - `native_lower_exprs`: `lower_inst` dispatcher, literals, narrow-int arithmetic,
+      conversions, and BitVec operations.
 -}
-use builtin.math.bit_and;
+use builtin.math.{bit_and, bit_xor}
 use luna_base.{DeclId, ExtraSlice, ItemRelSpan, SymId}
-use luna_body_ir.{LocalIdx, RawOp}
+use luna_body_ir.{LocalIdx, PatId, RawOp, RawPatOp}
 use luna_fcu.{Fcu, FnVerificationSummary}
 use luna_flow_ir.{
+    FLOW_RET_ABI_PAIR16,
+    FLOW_RET_ABI_SCALAR,
+    FLOW_RET_ABI_SRET,
     FlowCmpKind,
     FlowGraph,
     FlowIntBinOp,
@@ -37,13 +36,17 @@ use luna_flow_ir.{
     build_state_partition,
     verify_flow_graph,
 }
-use luna_iir.{CodegenDecl, CodegenInfo, IirInstId, IirInstView, IirUnit}
-use luna_pool.{LayoutWorld, PoolLayoutWorld, RawTermTag, TermId, TypeId, TypeRef}
+use luna_iir.{CodegenDecl, CodegenInfo, IirInstId, IirInstView, IirUnit, PhysicalCodegenKey}
+use luna_pool.{LayoutWorld, PoolLayoutWorld, RawTermTag, SemanticPool, TermId, TypeId, TypeRef}
 use native_rodata.RodataTable;
 use requests.DriverErr;
 use std.prelude.*;
 
-fn populate_layout_world(world: *PoolLayoutWorld<>, info: *CodegenInfo)
+fn align_up_8_u32(n: u32) -> u32 {
+    (n + 7u32) / 8u32 * 8u32
+}
+
+fn populate_layout_world(world: *PoolLayoutWorld, info: *CodegenInfo)
 where
     requires separated(world, info),
 {
@@ -63,7 +66,7 @@ where
     }
 }
 
-fn layout_type_size_bytes(world: *PoolLayoutWorld<>, term: TermId) -> u32 {
+fn layout_type_size_bytes(world: *PoolLayoutWorld, term: TermId) -> u32 {
     let layout = world.layout_of(term)! {
         _ => return 8u32,
     }
@@ -72,12 +75,124 @@ fn layout_type_size_bytes(world: *PoolLayoutWorld<>, term: TermId) -> u32 {
     layout.size.as(u32)
 }
 
-fn layout_field_byte_offset(
-    world: *PoolLayoutWorld<>,
-    fc: *Fcu<>,
-    base_term: TermId,
-    field_idx: u32,
-) -> i32 {
+fn layout_type_align_bytes(world: *PoolLayoutWorld, term: TermId) -> u32 {
+    let layout = world.layout_of(term)! {
+        _ => return 8u32,
+    }
+    layout.align.max(1u32)
+}
+
+fn error_row_tag_for(pool: *SemanticPool, row: TermId, err_ty: TermId) -> ?u32 {
+    return null while pool.tag_of(row) != RawTermTag.error_qualified;
+    let n = pool.extra_slice(row).len_usize();
+    for i in 2usize..n {
+        if pool.extra_word(row, i) is raw? do {
+            if TermId.from_raw(raw) == err_ty {
+                return (i - 1usize).as(u32);
+            }
+        }
+    }
+    null
+}
+
+fn error_row_err_max_payload_bytes(pool: *SemanticPool, world: *PoolLayoutWorld, row: TermId) -> u32 {
+    return 0u32 while pool.tag_of(row) != RawTermTag.error_qualified;
+    let n = pool.extra_slice(row).len_usize();
+    var terms = Vec<TermId>.with_capacity(if n > 2usize { n - 2usize } else { 0usize });
+    for i in 2usize..n {
+        if pool.extra_word(row, i) is raw? do {
+            if TermId.from_raw(raw) is et? do {
+                terms.push(et);
+            }
+        }
+    }
+    var max_pay = 0u32;
+    for k in 0usize..terms.len() {
+        let sz = layout_type_size_bytes(world, terms.get(k).unwrap());
+        if sz > max_pay {
+            max_pay = sz;
+        }
+    }
+    max_pay
+}
+
+fn error_row_max_payload_bytes(pool: *SemanticPool, world: *PoolLayoutWorld, row: TermId) -> u32 {
+    let ok_opt: ?TermId = if pool.extra_word(row, 0usize) is ok_raw? do {
+        TermId.from_raw(ok_raw)
+    } else {
+        null
+    }
+    var max_pay = error_row_err_max_payload_bytes(pool, world, row);
+    if ok_opt is ok_t? do {
+        let sz = layout_type_size_bytes(world, ok_t);
+        if sz > max_pay {
+            max_pay = sz;
+        }
+    }
+    max_pay
+}
+
+-- FlowIR canonical byte size for a value of type `term`:
+-- `error_qualified` ALWAYS uses the `{ [+0]: u64 tag, [+8]: payload }` (`>= 16B`) slot layout
+-- matching `FlowOpKind.{err_wrap, err_elim}` and `FLOW_RET_ABI_{PAIR16, SRET}`.
+fn flow_value_size_bytes(pool: *SemanticPool, world: *PoolLayoutWorld, term: TermId) -> u32 {
+    return 0u32 while is_void_or_unit_term(term);
+    if pool.tag_of(term) == RawTermTag.error_qualified {
+        let max_pay = error_row_max_payload_bytes(pool, world, term);
+        return (8u32 + align_up_8_u32(max_pay)).max(16u32);
+    }
+    layout_type_size_bytes(world, term)
+}
+
+fn effective_return_term(pool: *SemanticPool, unit: *IirUnit) -> TermId {
+    let base = unit.return_ty.*.term();
+    let errors = unit.error_row.*.term();
+    return base while errors == TermId.val_empty_error_row;
+    let n = pool.extra_slice(errors).len_usize();
+    var labels = Vec<TermId>.with_capacity(if n > 1usize { n - 1usize } else { 0usize });
+    for i in 1usize..n {
+        if pool.extra_word(errors, i) is raw? do {
+            if TermId.from_raw(raw) is lt? do {
+                labels.push(lt);
+            }
+        }
+    }
+    return base while labels.is_empty();
+    pool.error_result(base, labels.as_slice())
+}
+
+fn ret_abi_for_term(pool: *SemanticPool, world: *PoolLayoutWorld, term: TermId) -> Tuple<u32, u32> {
+    return (FLOW_RET_ABI_SCALAR, 0u32) while is_void_or_unit_term(term);
+    if pool.tag_of(term) == RawTermTag.error_qualified {
+        let max_pay = error_row_max_payload_bytes(pool, world, term);
+        if max_pay <= 8u32 {
+            return (FLOW_RET_ABI_PAIR16, 16u32);
+        }
+        return (FLOW_RET_ABI_SRET, 8u32 + align_up_8_u32(max_pay));
+    }
+    let sz = layout_type_size_bytes(world, term);
+    when {
+        sz <= 8u32 => (FLOW_RET_ABI_SCALAR, sz),
+        sz <= 16u32 => (FLOW_RET_ABI_PAIR16, 16u32),
+        else => (FLOW_RET_ABI_SRET, sz),
+    }
+}
+
+fn error_rows_same_tag_map(pool: *SemanticPool, src_row: TermId, dst_row: TermId) -> bool {
+    return true while src_row == dst_row;
+    return false while pool.tag_of(src_row) != RawTermTag.error_qualified
+        or pool.tag_of(dst_row) != RawTermTag.error_qualified;
+    let n = pool.extra_slice(src_row).len_usize();
+    for i in 2usize..n {
+        let raw? = pool.extra_word(src_row, i) else { return false; }
+        let et? = TermId.from_raw(raw) else { return false; }
+        let dst_tag? = error_row_tag_for(pool, dst_row, et) else { return false; }
+        return false while dst_tag != (i - 1usize).as(u32);
+    }
+    true
+}
+
+fn layout_field_byte_offset(world: *PoolLayoutWorld, fc: *Fcu, base_term: TermId, field_idx: u32) -> i32 {
     let pool = fc.pool;
     let subject = if pool.tag_of(base_term) == RawTermTag.pointer {
         TermId.from_raw(pool.data_of(base_term)).unwrap_or(base_term)
@@ -93,7 +208,7 @@ fn layout_field_byte_offset(
     (field_idx * 8u32).as(i32)
 }
 
-fn nominal_decl_for_term(fc: *Fcu<>, info: *CodegenInfo, term: TermId) -> ?CodegenDecl {
+fn nominal_decl_for_term(fc: *Fcu, info: *CodegenInfo, term: TermId) -> ?CodegenDecl {
     let pool = fc.pool;
     let raw = pool.tag_of(term) match {
         .nominal_nullary => pool.data_of(term),
@@ -105,7 +220,7 @@ fn nominal_decl_for_term(fc: *Fcu<>, info: *CodegenInfo, term: TermId) -> ?Codeg
     info.declarations[idx].*
 }
 
-fn layout_member_term(fc: *Fcu<>, info: *CodegenInfo, base_term: TermId, field_idx: usize) -> TermId {
+fn layout_member_term(fc: *Fcu, info: *CodegenInfo, base_term: TermId, field_idx: usize) -> TermId {
     let pool = fc.pool;
     let tag = pool.tag_of(base_term);
     if tag == RawTermTag.record {
@@ -115,7 +230,7 @@ fn layout_member_term(fc: *Fcu<>, info: *CodegenInfo, base_term: TermId, field_i
         return TermId.ty_u64;
     }
     let d? = nominal_decl_for_term(fc, info, base_term) else { return TermId.ty_u64; }
-    if d.kind == .array {
+    if d.kind == .array or d.kind == .vector {
         if pool.extra_word(base_term, 2usize) is raw? do {
             return TermId.from_raw(raw).unwrap_or(TermId.ty_u64);
         }
@@ -139,23 +254,23 @@ fn layout_member_term(fc: *Fcu<>, info: *CodegenInfo, base_term: TermId, field_i
 }
 
 fn layout_elem_stride_bytes(
-    world: *PoolLayoutWorld<>,
-    fc: *Fcu<>,
+    world: *PoolLayoutWorld,
+    fc: *Fcu,
     info: *CodegenInfo,
     base_term: TermId,
 ) -> u32 {
     let pool = fc.pool;
     if pool.tag_of(base_term) == RawTermTag.pointer {
         if TermId.from_raw(pool.data_of(base_term)) is elem? do {
-            let sz = layout_type_size_bytes(world, elem);
+            let sz = flow_value_size_bytes(pool, world, elem);
             return if sz == 0u32 { 1u32 } else { sz }
         }
     }
     let d? = nominal_decl_for_term(fc, info, base_term) else { return 8u32; }
-    return 8u32 while d.kind != .array;
+    return 8u32 while d.kind != .array and d.kind != .vector;
     let raw? = pool.extra_word(base_term, 2usize) else { return 8u32; }
     let elem? = TermId.from_raw(raw) else { return 8u32; }
-    let sz = layout_type_size_bytes(world, elem);
+    let sz = flow_value_size_bytes(pool, world, elem);
     if sz == 0u32 { 1u32 } else { sz }
 }
 
@@ -170,7 +285,7 @@ struct LoweredCallFacts {
 derive Clone, Copy for LoweredCallFacts;
 
 struct StructuredLowerOutput {
-    graph: FlowGraph<>,
+    graph: FlowGraph,
     import_syms: Vec<SymId>,
     call_facts: LoweredCallFacts,
 }
@@ -184,6 +299,33 @@ fn is_unsigned_int_term(term: TermId) -> bool {
         or term == TermId.ty_usize
         or term == TermId.ty_bool
         or term == TermId.ty_char
+}
+
+fn is_signed_int_term(term: TermId) -> bool {
+    term == TermId.ty_i8
+        or term == TermId.ty_i16
+        or term == TermId.ty_i32
+        or term == TermId.ty_i64
+        or term == TermId.ty_i128
+        or term == TermId.ty_isize
+}
+
+fn is_signed_narrow_int(term: TermId) -> bool {
+    term == TermId.ty_i8 or term == TermId.ty_i16 or term == TermId.ty_i32
+}
+
+fn int_bit_width(term: TermId) -> ?u32 {
+    when {
+        term == TermId.ty_bool => 1u32,
+        term == TermId.ty_u8 or term == TermId.ty_i8 => 8u32,
+        term == TermId.ty_u16 or term == TermId.ty_i16 => 16u32,
+        term == TermId.ty_u32 or term == TermId.ty_i32 or term == TermId.ty_char => 32u32,
+        term == TermId.ty_u64
+            or term == TermId.ty_i64
+            or term == TermId.ty_usize
+            or term == TermId.ty_isize => 64u32,
+        else => null,
+    }
 }
 
 fn is_void_or_unit_term(term: TermId) -> bool {
@@ -200,9 +342,9 @@ fn unsigned_narrow_mask(term: TermId) -> ?u64 {
     }
 }
 
-fn width_hint_for_term(world: *PoolLayoutWorld<>, term: TermId) -> u32 {
+fn width_hint_for_term(pool: *SemanticPool, world: *PoolLayoutWorld, term: TermId) -> u32 {
     return 0u32 while is_void_or_unit_term(term);
-    let sz = layout_type_size_bytes(world, term);
+    let sz = flow_value_size_bytes(pool, world, term);
     when {
         sz == 0u32 => 0u32,
         sz == 1u32 => 1u32,
@@ -214,9 +356,13 @@ fn width_hint_for_term(world: *PoolLayoutWorld<>, term: TermId) -> u32 {
     }
 }
 
-fn simd_geometry_for_term(world: *PoolLayoutWorld<>, term: TermId) -> Tuple<u32, u32> {
-    let sz = layout_type_size_bytes(world, term);
-    if sz >= 32u32 { (8u32, 32u32) } else { (8u32, 16u32) }
+-- Extract `(lane_bits, lanes, is_signed)` from a vector type or single-field `Simd<T, N>` wrapper.
+pure fn discriminant_bytes(domain: u32) -> u32 {
+    when {
+        domain <= 256u32 => 1u32,
+        domain <= 65536u32 => 2u32,
+        else => 4u32,
+    }
 }
 
 pure fn syscall_stub_name_for_arity(arity: u32) -> ?str {
@@ -245,7 +391,7 @@ pure fn syscall_stub_name_for_decl_name(name: str) -> ?str {
     }
 }
 
-fn bitvec_width_of_term(pool: *luna_pool.SemanticPool<>, term: TermId) -> ?u32 {
+fn bitvec_width_of_term(pool: *SemanticPool, term: TermId) -> ?u32 {
     when {
         term == TermId.ty_bv1 or term == TermId.ty_bool => 1u32,
         term == TermId.ty_bv8 or term == TermId.ty_u8 or term == TermId.ty_i8 => 8u32,
@@ -312,31 +458,205 @@ pure fn map_scalar_cmp_cc(raw_code: u32, is_unsigned: bool) -> ?FlowCmpKind {
     }
 }
 
-fn build_decl_unit_syms(units: Slice<IirUnit<>>) -> Vec<SymId> {
-    var max_len = 0usize;
-    for i in 0usize..units.len() {
-        let idx = units[i].key.decl.*.index() + 1usize;
-        if idx > max_len {
-            max_len = idx;
-        }
+fn digest128_lo64(d: luna_base.Digest128) -> u64 {
+    let bytes = d.bytes;
+    var acc = 0u64;
+    for i in 0usize..8usize {
+        acc = builtin.math.bit_or(acc, bytes[i].*.as(u64).wrapping_shl((i * 8usize).as(u32)));
     }
-    var table = Vec<SymId>.with_capacity(max_len);
-    for _ in 0usize..max_len {
-        table.push(SymId.empty);
-    }
-    for i in 0usize..units.len() {
-        let u = units[i];
-        let sym = u.symbol.*;
-        continue while sym == SymId.empty;
-        let idx = u.key.decl.*.index();
-        if table.get(idx).unwrap() == SymId.empty {
-            table.set(idx, sym);
-        }
-    }
-    table
+    acc
 }
 
-fn lookup_unit_symbol_in(fc: *Fcu<>, decl_syms: Slice<SymId>, decl: DeclId) -> SymId {
+fn hash_phys_key(key: PhysicalCodegenKey) -> usize {
+    let env_tag: u64 = key.env_abi_kind match {
+        .zero_default_alloc => 1u64,
+        .pointer_slots => 2u64,
+        .value_slots => 3u64,
+    }
+    var h = key.decl.raw_u32().as(u64).wrapping_mul(0x9E37_79B9_7F4A_7C15u64);
+    h = bit_xor(h, digest128_lo64(key.erased_abi_args));
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9u64);
+    h = bit_xor(h, digest128_lo64(key.dispatch_hash));
+    h = h.wrapping_mul(0x94D0_49BB_1331_11EBu64);
+    h = bit_xor(h, env_tag);
+    bit_xor(h, h.wrapping_shr(32u32)).as(usize)
+}
+
+struct UnitSymRecord {
+    raw_sym: SymId,
+    decl: DeclId,
+    pk: PhysicalCodegenKey,
+    keep_raw: bool,
+}
+
+derive Clone, Copy for UnitSymRecord;
+
+-- O(1) monomorphized `PhysicalCodegenKey -> SymId` + `DeclId -> SymId` fallback table.
+-- Units whose short name is unique (or marked `no_mangle`/`export_c`) retain their clean
+-- symbol; colliding instantiations (monomorphized generics or same-named impl methods)
+-- receive deterministic `PhysicalCodegenKey`-mangled symbols so ELF exports never collide.
+struct UnitSymTable {
+    keys: Vec<PhysicalCodegenKey>,
+    syms: Vec<SymId>,
+    key_slots: Vec<u32>,
+    decl_syms: Vec<SymId>,
+}
+
+impl UnitSymTable {
+    fn from_units(fc: *Fcu, units: Slice<IirUnit>) -> Self {
+        var max_decl = 0usize;
+        var recs = Vec<UnitSymRecord>.with_capacity(units.len());
+        for i in 0usize..units.len() {
+            let u = units[i];
+            let decl = u.key.decl.*;
+            let idx = decl.index() + 1usize;
+            if idx > max_decl {
+                max_decl = idx;
+            }
+            let raw_sym = u.symbol.*;
+            continue while raw_sym == SymId.empty;
+            let keep_raw = u.link_attrs.no_mangle.* or u.link_attrs.export_c.*;
+            recs
+                .push(
+                    UnitSymRecord {
+                        raw_sym: raw_sym,
+                        decl: decl,
+                        pk: u.physical_key.*,
+                        keep_raw: keep_raw,
+                    },
+                );
+        }
+
+        var decl_syms = Vec<SymId>.with_capacity(max_decl);
+        for _ in 0usize..max_decl {
+            decl_syms.push(SymId.empty);
+        }
+
+        var cap = 16usize;
+        while cap < recs.len() * 2usize + 4usize {
+            cap = cap * 2usize;
+        }
+        let mask = cap - 1usize;
+
+        -- Count occurrences of each raw symbol in O(n) to detect collisions.
+        var name_keys = Vec<u32>.with_capacity(cap);
+        var name_counts = Vec<u32>.with_capacity(cap);
+        for _ in 0usize..cap {
+            name_keys.push(0u32);
+            name_counts.push(0u32);
+        }
+        for i in 0usize..recs.len() {
+            let rk = recs.get(i).unwrap().raw_sym.raw_u32();
+            var slot = bit_and(rk.wrapping_mul(0x9E37_79B9u32).as(usize), mask);
+            while true {
+                let cur = name_keys.get(slot).unwrap();
+                if cur == 0u32 {
+                    name_keys.set(slot, rk);
+                    name_counts.set(slot, 1u32);
+                    break;
+                }
+                if cur == rk {
+                    name_counts.set(slot, name_counts.get(slot).unwrap() + 1u32);
+                    break;
+                }
+                slot = bit_and(slot + 1usize, mask);
+            }
+        }
+
+        var key_slots = Vec<u32>.with_capacity(cap);
+        for _ in 0usize..cap {
+            key_slots.push(0u32);
+        }
+        var keys = Vec<PhysicalCodegenKey>.with_capacity(recs.len());
+        var syms = Vec<SymId>.with_capacity(recs.len());
+
+        for i in 0usize..recs.len() {
+            let rec = recs.get(i).unwrap();
+            let rk = rec.raw_sym.raw_u32();
+            var n_occ = 1u32;
+            var nslot = bit_and(rk.wrapping_mul(0x9E37_79B9u32).as(usize), mask);
+            while true {
+                let cur = name_keys.get(nslot).unwrap();
+                break while cur == 0u32;
+                if cur == rk {
+                    n_occ = name_counts.get(nslot).unwrap();
+                    break;
+                }
+                nslot = bit_and(nslot + 1usize, mask);
+            }
+
+            let sym = if n_occ > 1u32 and not rec.keep_raw {
+                let mangled = do {
+                    let base_str = fc.strings.get(rec.raw_sym).unwrap_or("fn");
+                    let h0 = hash_phys_key(rec.pk).as(u64);
+                    let h1 =
+                        bit_xor(
+                            digest128_lo64(rec.pk.erased_abi_args),
+                            digest128_lo64(rec.pk.dispatch_hash),
+                        );
+                    std.fmt.format("{}__fl{}_{}_{}", base_str, rec.decl.raw_u32(), h0, h1)
+                }
+                fc.strings.intern(mangled.as_str()).unwrap_or(rec.raw_sym)
+            } else {
+                rec.raw_sym
+            }
+
+            let didx = rec.decl.index();
+            if decl_syms.get(didx).unwrap() == SymId.empty {
+                decl_syms.set(didx, sym);
+            }
+            var slot = bit_and(hash_phys_key(rec.pk), mask);
+            while true {
+                let entry = key_slots.get(slot).unwrap();
+                if entry == 0u32 {
+                    let pos = keys.len().as(u32);
+                    keys.push(rec.pk);
+                    syms.push(sym);
+                    key_slots.set(slot, pos + 1u32);
+                    break;
+                }
+                let existing = (entry - 1u32).as(usize);
+                break while keys.get(existing).unwrap() == rec.pk;
+                slot = bit_and(slot + 1usize, mask);
+            }
+        }
+        Self { keys: keys, syms: syms, key_slots: key_slots, decl_syms: decl_syms }
+    }
+
+    fn lookup_key(*self, key: PhysicalCodegenKey) -> ?SymId {
+        return null while self.key_slots.is_empty();
+        let mask = self.key_slots.len() - 1usize;
+        var slot = bit_and(hash_phys_key(key), mask);
+        while true {
+            let entry = self.key_slots.get(slot).unwrap();
+            return null while entry == 0u32;
+            let idx = (entry - 1u32).as(usize);
+            return self.syms.get(idx).unwrap() while self.keys.get(idx).unwrap() == key;
+            slot = bit_and(slot + 1usize, mask);
+        }
+        null
+    }
+
+    fn lookup_decl(*self, fc: *Fcu, decl: DeclId) -> SymId {
+        lookup_unit_symbol_in(fc, self.decl_syms.as_slice(), decl)
+    }
+
+    fn lookup_callee(*self, fc: *Fcu, key_opt: ?PhysicalCodegenKey, fallback_decl: DeclId) -> SymId {
+        if key_opt is pk? do {
+            if self.lookup_key(pk) is found? do {
+                return found;
+            }
+            return self.lookup_decl(fc, pk.decl);
+        }
+        self.lookup_decl(fc, fallback_decl)
+    }
+}
+
+fn build_decl_unit_syms(fc: *Fcu, units: Slice<IirUnit>) -> Vec<SymId> {
+    UnitSymTable.from_units(fc, units).decl_syms
+}
+
+fn lookup_unit_symbol_in(fc: *Fcu, decl_syms: Slice<SymId>, decl: DeclId) -> SymId {
     let idx = decl.index();
     if idx < decl_syms.len() {
         let sym = decl_syms[idx].*;
@@ -350,7 +670,7 @@ fn lookup_unit_symbol_in(fc: *Fcu<>, decl_syms: Slice<SymId>, decl: DeclId) -> S
     fc.strings.intern(std.fmt.format("fn_{}", decl.raw_u32()).as_str()).unwrap()
 }
 
-fn lookup_unit_symbol(fc: *Fcu<>, units: Slice<IirUnit<>>, decl: DeclId) -> SymId {
+fn lookup_unit_symbol(fc: *Fcu, units: Slice<IirUnit>, decl: DeclId) -> SymId {
     for i in 0usize..units.len() {
         let u = units[i];
         if u.key.decl.* == decl and u.symbol.* != SymId.empty {
@@ -365,7 +685,7 @@ fn lookup_unit_symbol(fc: *Fcu<>, units: Slice<IirUnit<>>, decl: DeclId) -> SymI
     fc.strings.intern(std.fmt.format("fn_{}", decl.raw_u32()).as_str()).unwrap()
 }
 
-fn intern_driver_sym(fc: *Fcu<>, name: str) -> !DriverErr SymId {
+fn intern_driver_sym(fc: *Fcu, name: str) -> !DriverErr SymId {
     fc.strings.intern(name)! {
         _ => error DriverErr.CompilationFailed,
     }
@@ -397,6 +717,14 @@ struct StateChainsPair {
 
 derive Clone, Copy for StateChainsPair;
 
+struct DecisionSubjectSlot {
+    source: IirInstId,
+    slot: FlowValId,
+    term: TermId,
+}
+
+derive Clone, Copy for DecisionSubjectSlot;
+
 struct FlowLowerer {
     impl use native_lower_state.state;
     impl use native_lower_loops.loops;
@@ -405,14 +733,14 @@ struct FlowLowerer {
     impl use native_lower_aggregates.aggregates;
     impl use native_lower_exprs.exprs;
 
-    fc: *Fcu<>,
-    unit: *IirUnit<>,
-    decl_unit_syms: Slice<SymId>,
+    fc: *Fcu,
+    unit: *IirUnit,
+    unit_syms: *UnitSymTable,
     info: *CodegenInfo,
-    layouts: *PoolLayoutWorld<>,
+    layouts: *PoolLayoutWorld,
     rodata: *RodataTable,
-    graph: FlowGraph<>,
-    state_plan: StatePartitionPlan<>,
+    graph: FlowGraph,
+    state_plan: StatePartitionPlan,
     import_syms: Vec<SymId>,
     import_slots: Vec<u32>,
     root_rid: FlowRegionId,
@@ -421,9 +749,17 @@ struct FlowLowerer {
     local_ssa: Vec<?FlowValId>,
     local_slots: Vec<?FlowValId>,
     loops: Vec<ActiveLoop>,
+    decision_subjects: Vec<DecisionSubjectSlot>,
+    fn_ret_term: TermId,
+    fn_ret_ty: TypeId,
+    fn_ret_abi: u32,
+    fn_ret_bytes: u32,
+    sret_arg: ?FlowValId,
     is_entry_or_test: bool,
     ty_unit: TypeId,
+    ty_u8: TypeId,
     ty_i32: TypeId,
+    ty_u32: TypeId,
     ty_u64: TypeId,
     ty_bool: TypeId,
     unit_val: ?FlowValId,
@@ -432,7 +768,43 @@ struct FlowLowerer {
 
 impl FlowLowerer {
     fn lookup_decl_symbol(*self, decl: DeclId) -> SymId {
-        lookup_unit_symbol_in(self.fc.*, self.decl_unit_syms.*, decl)
+        self.unit_syms.*.lookup_decl(self.fc.*, decl)
+    }
+
+    fn lookup_inst_callee_symbol(*self, inst: IirInstId, fallback_decl: DeclId) -> SymId {
+        self.unit_syms.*.lookup_callee(self.fc.*, self.unit.*.callee_for(inst), fallback_decl)
+    }
+
+    fn lookup_key_symbol(*self, key: PhysicalCodegenKey) -> SymId {
+        self.unit_syms.*.lookup_callee(self.fc.*, key, key.decl)
+    }
+
+    -- Extract `(lane_bits, lanes, is_signed)` from a vector type or single-field `Simd<T, N>` wrapper.
+    fn simd_geometry_for_term(*self, term: TermId) -> Tuple<u32, u32, bool> {
+        var cur = term;
+        for _ in 0usize..4usize {
+            if nominal_decl_for_term(self.fc.*, self.info.*, cur) is d? do {
+                if d.kind == .vector or d.kind == .array {
+                    if self.fc.*.pool.extra_word(cur, 2usize) is elem_raw? do {
+                        if TermId.from_raw(elem_raw) is elem? do {
+                            let elem_b = layout_type_size_bytes(self.layouts.*, elem).max(1u32);
+                            let total_b = layout_type_size_bytes(self.layouts.*, cur).max(elem_b);
+                            let lanes = (total_b / elem_b).max(1u32);
+                            return (elem_b * 8u32, lanes, is_signed_int_term(elem));
+                        }
+                    }
+                }
+                if d.fields.len == 1u32 {
+                    let inner = layout_member_term(self.fc.*, self.info.*, cur, 0usize);
+                    break while inner == cur;
+                    cur = inner;
+                    continue;
+                }
+            }
+            break;
+        }
+        let sz = layout_type_size_bytes(self.layouts.*, term);
+        if sz >= 32u32 { (8u32, 32u32, false) } else { (8u32, 16u32, false) }
     }
 
     fn rebuild_import_slots(*self, cap: usize) {
@@ -494,13 +866,96 @@ fn ensure_bool_len(flags: *Vec<bool>, idx: usize) {
     }
 }
 
-fn classify_mutated_or_escaped_locals(unit: *IirUnit<>) -> Vec<bool> {
+fn mark_pattern_bound_locals(unit: *IirUnit, pat: PatId, needs: *Vec<bool>, depth: u32) {
+    return while depth > 256u32;
+    let op? = unit.pattern_op(pat) else { return; }
+    let data = unit.pattern_data(pat).unwrap_or(0u64);
+    let lo = data'bitvec[0..32].as(u32);
+    let hi = data'bitvec[32..64].as(u32);
+    when {
+        op == RawPatOp.binding or op == RawPatOp.observe => {
+            let idx = lo.as(usize);
+            ensure_bool_len(needs, idx);
+            needs.set(idx, true);
+            if PatId.new(hi) is child? do {
+                if child.index() < pat.index() {
+                    mark_pattern_bound_locals(unit, child, needs, depth + 1u32);
+                }
+            }
+        },
+        op == RawPatOp.optional_present or op == RawPatOp.error_result => {
+            if PatId.new(lo) is child? do {
+                if child.index() < pat.index() {
+                    mark_pattern_bound_locals(unit, child, needs, depth + 1u32);
+                }
+            }
+        },
+        op == RawPatOp.or_op => {
+            for i in 0usize..lo.as(usize) {
+                let raw? = unit.pattern_word(hi.as(usize) + i) else { continue; }
+                if PatId.new(raw) is child? do {
+                    if child.index() < pat.index() {
+                        mark_pattern_bound_locals(unit, child, needs, depth + 1u32);
+                    }
+                }
+            }
+        },
+        op == RawPatOp.tuple
+            or op == RawPatOp.record
+            or op == RawPatOp.anon_record
+            or op == RawPatOp.variant_op => {
+            var cursor = hi.as(usize);
+            var count = lo.as(usize);
+            if op == RawPatOp.variant_op {
+                cursor += 1usize;
+            }
+            if op == RawPatOp.record or op == RawPatOp.variant_op {
+                count = unit.pattern_word(cursor).unwrap_or(0u32).as(usize);
+                cursor += 1usize;
+            }
+            for _ in 0usize..count {
+                if op == RawPatOp.anon_record {
+                    cursor += 1usize;
+                }
+                let raw? = unit.pattern_word(cursor) else { break; }
+                cursor += 1usize;
+                if PatId.new(raw) is child? do {
+                    if child.index() < pat.index() {
+                        mark_pattern_bound_locals(unit, child, needs, depth + 1u32);
+                    }
+                }
+            }
+        },
+        else => {},
+    }
+}
+
+fn mark_invocation_ref_locals(unit: *IirUnit, inv: luna_iir.Invocation, needs: *Vec<bool>) {
+    for k in 0usize..inv.arguments.len() {
+        let arg? = unit.argument(inv, k) else { continue; }
+        continue while arg.passing == .value;
+        let tview = IirInstView<.unit = unit> { id: arg.value }
+        if tview is .local(lidx) do {
+            let idx = lidx.index();
+            ensure_bool_len(needs, idx);
+            needs.set(idx, true);
+        }
+    }
+}
+
+fn classify_mutated_or_escaped_locals(unit: *IirUnit) -> Vec<bool> {
     var max_local: usize = unit.locals.len().max(16usize);
     for p in 0usize..unit.params.len() {
         if unit.params[p].local.* is lidx? do {
             if lidx.index() + 1usize > max_local {
                 max_local = lidx.index() + 1usize;
             }
+        }
+    }
+    for e in 0usize..unit.env_params.len() {
+        let idx = unit.env_params[e].local.*.index() + 1usize;
+        if idx > max_local {
+            max_local = idx;
         }
     }
     var needs = Vec<bool>.with_capacity(max_local);
@@ -530,6 +985,22 @@ fn classify_mutated_or_escaped_locals(unit: *IirUnit<>) -> Vec<bool> {
                     needs.set(idx, true);
                 }
             },
+            .drop_call(ds) => {
+                let idx = ds.local.index();
+                ensure_bool_len(needs.ref, idx);
+                needs.set(idx, true);
+            },
+            .call_direct(c) => {
+                if unit.direct_call(c) is inv? do {
+                    mark_invocation_ref_locals(unit, inv, needs.ref);
+                }
+            },
+            .call_indirect(ind) => {
+                if unit.indirect_call(ind) is inv? do {
+                    mark_invocation_ref_locals(unit, inv, needs.ref);
+                }
+            },
+            .let_pattern(pb) => mark_pattern_bound_locals(unit, pb.pat, needs.ref, 0u32),
             .local(lidx) => ensure_bool_len(needs.ref, lidx.index()),
             .let_local(st) => ensure_bool_len(needs.ref, st.target.index()),
             _ => {},
@@ -547,28 +1018,101 @@ fn root_ends_with_exit(lowerer: *FlowLowerer) -> bool {
     lop == .early_exit or lop == .runtime_trap
 }
 
+impl FlowLowerer {
+    fn lower_unit_body(*self) -> !DriverErr void {
+        let root_rid = self.root_rid.*;
+        let fn_ret_term = effective_return_term(self.fc.*.pool, self.unit.*);
+        let fn_ret_ty = TypeId.from_term(self.fc.*.pool, fn_ret_term).unwrap_or(self.unit.*.return_ty.*);
+        let (fn_ret_abi, fn_ret_bytes) = ret_abi_for_term(self.fc.*.pool, self.layouts.*, fn_ret_term);
+        self.fn_ret_term.* = fn_ret_term;
+        self.fn_ret_ty.* = fn_ret_ty;
+        self.fn_ret_abi.* = fn_ret_abi;
+        self.fn_ret_bytes.* = fn_ret_bytes;
+        let has_sret = fn_ret_abi == FLOW_RET_ABI_SRET;
+
+        -- 1. Allocate root `fn_region` ABI args: `[sret_ptr?, params..., env_params...]`.
+        let param_count = self.unit.*.params.len();
+        let env_count = self.unit.*.env_params.len();
+        let total_args = (if has_sret { 1usize } else { 0usize }) + param_count + env_count;
+        var root_args = Vec<FlowValId>.with_capacity(total_args);
+        if has_sret {
+            let sv = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            self.sret_arg.* = sv;
+            root_args.push(sv);
+        }
+        let param_base = root_args.len();
+        for _ in 0usize..param_count {
+            let av = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            root_args.push(av);
+        }
+        let env_base = root_args.len();
+        for _ in 0usize..env_count {
+            let ev = self.graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
+            root_args.push(ev);
+        }
+        self.set_region_args(root_rid, root_args.as_slice())!;
+
+        -- Seed single root `const_unit` value so child regions never emit redundant dead `const_unit` nodes.
+        let _ = self.emit_const_unit(root_rid, ItemRelSpan.SYNTHETIC);
+
+        -- 2a. Bind ordinary parameter locals (canonicalizing narrow signed params).
+        for p in 0usize..param_count {
+            var arg_fv = root_args.get(param_base + p).unwrap();
+            let lidx? = self.unit.*.params[p].local.* else { continue; }
+            let pty = self.unit.*.params[p].ty.*;
+            if is_signed_narrow_int(pty.term()) {
+                arg_fv = self.emit_canonicalize_int(root_rid, arg_fv, pty, ItemRelSpan.SYNTHETIC, null);
+            }
+            self.bind_local_val(root_rid, lidx.index(), arg_fv, pty, ItemRelSpan.SYNTHETIC, null);
+        }
+
+        -- 2b. Bind `quote` runtime environment parameter locals (`unit.env_params`).
+        for e in 0usize..env_count {
+            var env_fv = root_args.get(env_base + e).unwrap();
+            let ep = self.unit.*.env_params[e].*;
+            let ety = TypeId.from_term(self.fc.*.pool, ep.ty).unwrap_or(self.ty_u64.*);
+            if is_signed_narrow_int(ety.term()) {
+                env_fv = self.emit_canonicalize_int(root_rid, env_fv, ety, ItemRelSpan.SYNTHETIC, null);
+            }
+            self.bind_local_val(root_rid, ep.local.index(), env_fv, ety, ItemRelSpan.SYNTHETIC, null);
+        }
+
+        -- 3. Recursively lower `unit.root` inside `root_rid` and append trailing canonical `early_exit`.
+        var tail_val: ?FlowValId = null;
+        if self.unit.*.root.* is root_inst? do {
+            let rv = self.lower_inst(root_rid, root_inst)!;
+            if not is_void_or_unit_term(fn_ret_term) {
+                tail_val = rv;
+                let rv_arr = [rv];
+                self.set_region_results(root_rid, rv_arr.as_slice())!;
+            }
+        }
+
+        if not root_ends_with_exit(self) {
+            self.emit_early_exit(root_rid, .ret_val, tail_val, fn_ret_ty, ItemRelSpan.SYNTHETIC, null);
+        }
+
+        self.flush_all_regions()!;
+        verify_flow_graph(self.graph)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+    }
+}
+
 fn lower_unit_structured(
-    fc: *Fcu<>,
-    unit: *IirUnit<>,
-    decl_unit_syms: Slice<SymId>,
+    fc: *Fcu,
+    unit: *IirUnit,
+    unit_syms: *UnitSymTable,
     info: *CodegenInfo,
     sym: SymId,
     summary: ?FnVerificationSummary,
     summary_words: Slice<u32>,
-    layouts: *PoolLayoutWorld<>,
+    layouts: *PoolLayoutWorld,
     rodata: *RodataTable,
     is_entry_or_test: bool,
 ) -> !DriverErr StructuredLowerOutput {
-    var graph = FlowGraph<>.new(unit.physical_key.*, sym);
+    var graph = FlowGraph.new(unit.physical_key.*, sym);
     let state_plan = build_state_partition(graph.ref, unit, summary, summary_words);
-
-    -- 1. Build root `fn_region` and allocate function argument `FlowValId`s.
-    var root_arg_words = Vec<u32>.with_capacity(unit.params.len());
-    for _ in 0usize..unit.params.len() {
-        let av = graph.alloc_region_arg_val().ok_or(DriverErr.CompilationFailed)!;
-        root_arg_words.push(av.raw_u32());
-    }
-    let args_slice = graph.push_extra_words(root_arg_words.as_slice());
 
     var state_words = Vec<u32>.with_capacity(graph.state_chain_count());
     for s in 0usize..graph.state_chain_count() {
@@ -585,7 +1129,7 @@ fn lower_unit_structured(
                     purity_bound: state_plan.fn_purity,
                     owner_node: null,
                     parent: null,
-                    args: args_slice,
+                    args: ExtraSlice.EMPTY,
                     results: ExtraSlice.EMPTY,
                     state_in: sin_slice,
                     state_out: sin_slice,
@@ -605,10 +1149,11 @@ fn lower_unit_structured(
     var region_nodes = Vec<Vec<u32>>.new();
     region_nodes.push(Vec<u32>.new());
 
+    let init_ret_ty = unit.return_ty.*;
     var lowerer = FlowLowerer {
         fc: fc,
         unit: unit,
-        decl_unit_syms: decl_unit_syms,
+        unit_syms: unit_syms,
         info: info,
         layouts: layouts,
         rodata: rodata,
@@ -622,9 +1167,17 @@ fn lower_unit_structured(
         local_ssa: local_ssa,
         local_slots: local_slots,
         loops: Vec<ActiveLoop>.new(),
+        decision_subjects: Vec<DecisionSubjectSlot>.new(),
+        fn_ret_term: init_ret_ty.term(),
+        fn_ret_ty: init_ret_ty,
+        fn_ret_abi: FLOW_RET_ABI_SCALAR,
+        fn_ret_bytes: 0u32,
+        sret_arg: null,
         is_entry_or_test: is_entry_or_test,
         ty_unit: TypeId.from_term(fc.pool, TermId.ty_unit).unwrap(),
+        ty_u8: TypeId.from_term(fc.pool, TermId.ty_u8).unwrap(),
         ty_i32: TypeId.from_term(fc.pool, TermId.ty_i32).unwrap(),
+        ty_u32: TypeId.from_term(fc.pool, TermId.ty_u32).unwrap(),
         ty_u64: TypeId.from_term(fc.pool, TermId.ty_u64).unwrap(),
         ty_bool: TypeId.from_term(fc.pool, TermId.ty_bool).unwrap(),
         unit_val: null,
@@ -637,46 +1190,7 @@ fn lower_unit_structured(
         },
     }
 
-    -- Seed single root `const_unit` value so child regions never emit redundant dead `const_unit` nodes.
-    let _ = lowerer.ref.emit_const_unit(root_rid, ItemRelSpan.SYNTHETIC);
-
-    -- 2. Bind parameter locals (pure SSA if unmutated, root stack_slot + store if mutated/escaped).
-    for p in 0usize..unit.params.len() {
-        let arg_fv = FlowValId.new(root_arg_words.get(p).unwrap()).unwrap();
-        let lidx? = unit.params[p].local.* else { continue; }
-        let idx = lidx.index();
-        if idx < lowerer.needs_slot.len() and lowerer.needs_slot.get(idx).unwrap() {
-            let pty = unit.params[p].ty.*;
-            let slot = lowerer.ref.ensure_local_slot(idx, pty, ItemRelSpan.SYNTHETIC);
-            lowerer
-                .ref
-                .emit_mem_store(root_rid, slot, arg_fv, pty, 0i32, false, ItemRelSpan.SYNTHETIC, null);
-        } else {
-            lowerer.local_ssa.set(idx, arg_fv);
-        }
-    }
-
-    -- 3. Recursively lower `unit.root` inside `root_rid` and append trailing canonical `early_exit`.
-    var tail_val: ?FlowValId = null;
-    if unit.root.* is root_inst? do {
-        let rv = lowerer.ref.lower_inst(root_rid, root_inst)!;
-        if not is_void_or_unit_term(unit.return_ty.*.term()) {
-            tail_val = rv;
-            let rv_arr = [rv];
-            lowerer.ref.set_region_results(root_rid, rv_arr.as_slice())!;
-        }
-    }
-
-    if not root_ends_with_exit(lowerer.ref) {
-        lowerer
-            .ref
-            .emit_early_exit(root_rid, .ret_val, tail_val, unit.return_ty.*, ItemRelSpan.SYNTHETIC, null);
-    }
-
-    lowerer.ref.flush_all_regions()!;
-    verify_flow_graph(lowerer.graph.ref)! {
-        _ => return error DriverErr.CompilationFailed,
-    }
+    lowerer.ref.lower_unit_body()!;
 
     StructuredLowerOutput {
         graph: lowerer.graph,
