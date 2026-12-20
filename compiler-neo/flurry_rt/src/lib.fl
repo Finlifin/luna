@@ -41,12 +41,16 @@ pub use mem_ops.{
 }
 pub use mem_ops_x86_64.{
     flurry_memcmp_avx2_x86_64_bytes,
+    flurry_memcmp_avx2_x86_64_bytes_with_alloc,
     flurry_memcmp_baseline_x86_64_bytes,
     flurry_memcpy_avx2_x86_64_bytes,
+    flurry_memcpy_avx2_x86_64_bytes_with_alloc,
     flurry_memcpy_baseline_x86_64_bytes,
     flurry_memmove_avx2_x86_64_bytes,
+    flurry_memmove_avx2_x86_64_bytes_with_alloc,
     flurry_memmove_baseline_x86_64_bytes,
     flurry_memset_avx2_x86_64_bytes,
+    flurry_memset_avx2_x86_64_bytes_with_alloc,
     flurry_memset_baseline_x86_64_bytes,
 }
 pub use osdc_lifecycle.{
@@ -70,6 +74,8 @@ pub use osdc_lifecycle.{
 }
 pub use osdc_stack.{
     CACHE_SLOTS,
+    CERTIFIED_SLAB_BYTES,
+    CertifiedSlabPool,
     LockFreeStackCache,
     flurry_cont_swap_pool,
     flurry_current_thread_id,

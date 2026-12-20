@@ -500,26 +500,29 @@ use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_allo
 use std.sync.{AtomicOrdering, AtomicU64, AtomicUsize}
 use soa_kit.SoaVec;
 
-{- 零开销 4B Niche 句柄：全局符号、节区与函数内基本块 ID（最高位自动留作 ?Id 的 niche） -}
+{- 紧凑 4B 句柄：全局符号、节区与函数内基本块 ID（完整 32 位域 + 类型化 `.invalid` 哨兵） -}
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum GlobalSymId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum GlobalSecId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum LocalBbId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 {- 条件跳转目标零 Niche 4B 句柄：同时编码热/冷属性，0b10../0b11.. 自动留作 ?BranchBbTarget niche -}

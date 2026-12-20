@@ -148,8 +148,9 @@ pub pure fn compile_time_cpu_features() -> u64 {
 -}
 pub fn parse_auxv_words(words: Slice<u64>) -> AuxvInfo {
     var info = AuxvInfo.default_info();
-    var i: usize = 0usize;
-    while i + 1usize < words.len() {
+    let pairs = words.len() / 2usize;
+    for p in 0usize..pairs {
+        let i = p * 2usize;
         let tag = words[i].*;
         let val = words[i + 1usize].*;
         break while tag == AT_NULL;
@@ -167,7 +168,6 @@ pub fn parse_auxv_words(words: Slice<u64>) -> AuxvInfo {
             tag == AT_SYSINFO_EHDR => info.vdso_ehdr = val,
             else => {},
         }
-        i += 2usize;
     }
     info
 }
@@ -220,15 +220,12 @@ pub unsafe fn flurry_rt_init_from_env(argc: usize, argv_addr: usize, envp_addr: 
     var info = AuxvInfo.default_info();
     if envp_addr != 0usize {
         var cur = envp_addr;
-        var guard_limit: usize = 0usize;
-        while guard_limit < 65536usize {
+        for _ in 0usize..65536usize {
             let entry = builtin.mem.raw_read(u64, cur);
             cur = builtin.math.wrapping_add(cur, 8usize);
             break while entry == 0u64;
-            guard_limit += 1usize;
         }
-        var aux_limit: usize = 0usize;
-        while aux_limit < 512usize {
+        for _ in 0usize..512usize {
             let tag = builtin.mem.raw_read(u64, cur);
             let val = builtin.mem.raw_read(u64, builtin.math.wrapping_add(cur, 8usize));
             break while tag == AT_NULL;
@@ -247,7 +244,6 @@ pub unsafe fn flurry_rt_init_from_env(argc: usize, argv_addr: usize, envp_addr: 
                 else => {},
             }
             cur = builtin.math.wrapping_add(cur, 16usize);
-            aux_limit += 1usize;
         }
     }
     flurry_set_page_size(info.page_size);

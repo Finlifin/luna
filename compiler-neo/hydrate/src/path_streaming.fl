@@ -25,9 +25,11 @@ use elf64_emit.{
     write_elf64_skeleton_to_fd,
 }
 use errors.{HydrateErr, elf_to_hydrate, product_to_hydrate}
+use flpack.{read_flpack_index_from_fd, read_flpack_range_from_fd}
 use luna_base.{Digest256, StringPool, deliver_domain_alloc}
-use luna_pipeline.{CguAtomKey, CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI}
+use luna_pipeline.{CguAtomKey, CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI, FlpackTocEntry}
 use path_parallel.{
+    GlobalLinkPlan,
     LinkConfig,
     LinkedElfOutput,
     compute_global_link_plan,
@@ -733,6 +735,369 @@ where
         cu_base_vaddrs.try_push(base_va)!;
     }
 
+    let (dwarf_out, dwarf_stats) =
+        stream_dwarf_regions(
+            r2_slices.as_slice(),
+            cu_base_vaddrs.as_slice(),
+            build_id,
+            DwarfStreamConfig { separate_sidecar: cfg.separate_debug, ring_buffer_bytes: 4_194_304usize },
+        )!;
+
+    StreamingLinkFileOutput {
+        layout: plan.elf_layout,
+        build_id: build_id,
+        icf_folded_count: plan.icf_folded_count,
+        gc_dead_count: plan.gc_dead_count,
+        ipra_saved_bytes: plan.ipra_saved_bytes,
+        live_cgu_count: plan.live_cgu_count,
+        peak_payload_bytes: budget.peak_in_use(),
+        windows_processed: windows_processed,
+        dwarf_stats: dwarf_stats,
+        separate_debug_bytes: dwarf_out,
+        bytes_written: plan.elf_layout.total_file_bytes,
+    }
+}
+
+struct PackCguLocator {
+    pack_idx: usize,
+    entry: FlpackTocEntry,
+}
+
+derive Clone, Copy for PackCguLocator;
+
+fn emit_pack_cgu_to_fd(
+    out_fd: i32,
+    plan: *GlobalLinkPlan,
+    pack_path: str,
+    loc: PackCguLocator,
+    r0: *DecodedRegion0,
+    sorted_i: usize,
+) -> ![AllocErr, HydrateErr] void
+where
+    outcomes read(plan, pack_path, r0, .heap) and write(plan, .heap) and kill(.heap) and system(),
+{
+    let wire = r0.header.wire.*;
+    let is_flurry = builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
+    let r1_len = wire.region1_bytes.as(usize);
+    let in_fd_res = linux.open_str(pack_path, linux.read_only, 0u32);
+    return error HydrateErr.IoFailed while linux.is_syscall_err(in_fd_res);
+    let in_fd = in_fd_res.as(i32);
+
+    let r1_buf_res = read_flpack_range_from_fd(in_fd, loc.entry, wire.region1_offset, r1_len);
+    let _ = unsafe { linux.close(in_fd) }
+    let r1_buf = r1_buf_res!;
+
+    let r1 =
+        decode_flprod_region1(
+            r1_buf.as_slice(),
+            r0.header.section_tocs.as_slice(),
+            r0.reloc_count.*,
+            r0.relocs_rel_off.*,
+        )
+            .use(product_to_hydrate)!;
+    let sec_base = plan.cgu_sec_base.get(sorted_i).unwrap();
+    for s in 0usize..r1.sections.len() {
+        let gidx = sec_base + s;
+        let p = plan.placed_sections.get(gidx).unwrap();
+        continue while not p.alive or p.leader_sec.index() != gidx;
+        continue while p.kind matches .bss_zero;
+        let sec_slice = r1.sections.get_ref(s).unwrap().bytes.as_slice();
+        return error HydrateErr.CorruptProductFormat while sec_slice.len() > p.byte_len.as(usize);
+        relocate_section_slice_in_place(
+            sec_slice,
+            plan,
+            sorted_i,
+            s.as(u16),
+            is_flurry,
+            r1.relocs.as_slice(),
+        )!;
+        pwrite_all_at(out_fd, p.file_off, sec_slice).use(elf_to_hydrate)!;
+    }
+    for ri in 0usize..r1.relocs.len() {
+        verify_zero_flurry_tls(is_flurry, "", r1.relocs.get(ri).unwrap().kind)!;
+    }
+}
+
+{-
+    O(1)-VMA, O(1)-FD sharded `.flpack` file-backed Path 3 streaming ELF64 linker (`#380` P0 #3).
+    Never holds all CGU payloads or file mappings simultaneously:
+      - Phase A: Opens 1 `.flpack` shard at a time (`pread` TOC + Region 0 ONLY -> `close`),
+        feeding the exact same `compute_global_link_plan` as Path 2.
+      - Phase B: `ftruncate` sparse output ELF64 -> `write_elf64_skeleton_to_fd` + GOT ->
+        windowed `StreamBudget` + `Linear MemBudgetLease` Region 1 `pread` -> relocate -> `pwrite`
+        -> 1 MiB chunked Merkle Build-ID -> `fsync` + atomic `rename_str`.
+      - Phase C: Bounded `pread` Region 2 streaming DWARF 5.
+    Produces 100% **bit-for-bit identical bytes** to `link_path_parallel` with **0 `mmap` VMAs**
+    and `<= 2` open fds even at 100,000+ CGUs!
+-}
+pub fn link_path_streaming_from_packs(
+    pack_paths: Slice<str>,
+    strings: *StringPool<>,
+    out_path: str,
+    cfg: StreamingLinkConfig,
+) -> ![AllocErr, HydrateErr] StreamingLinkFileOutput
+where
+    outcomes
+        modify(strings)
+            and read(pack_paths, out_path, .heap)
+            and write(.heap)
+            and kill(strings.buffer(), strings.meta_view(), .heap)
+            and system(),
+{
+    -- ── Phase A: Scan ONLY `.flpack` TOC + Region 0 headers (1 fd at a time, 0 VMAs!) ──
+    var decoded_r0 = Vec<DecodedRegion0>.new();
+    var keys = Vec<CguAtomKey>.new();
+    var locators = Vec<PackCguLocator>.new();
+
+    for pi in 0usize..pack_paths.len() {
+        let fd_res = linux.open_str(pack_paths[pi].*, linux.read_only, 0u32);
+        return error HydrateErr.IoFailed while linux.is_syscall_err(fd_res);
+        let fd = fd_res.as(i32);
+        let idx_res = read_flpack_index_from_fd(fd);
+        let idx = idx_res match {
+            ok! => ok,
+            error AllocErr.OutOfMemory => {
+                let _ = unsafe { linux.close(fd) }
+                return error AllocErr.OutOfMemory;
+            },
+            error AllocErr.InvalidLayout => {
+                let _ = unsafe { linux.close(fd) }
+                return error AllocErr.InvalidLayout;
+            },
+            error he => {
+                let _ = unsafe { linux.close(fd) }
+                return error he;
+            },
+        }
+        for ei in 0usize..idx.entries.len() {
+            let entry = idx.entries.get(ei).unwrap();
+            let r0_res = read_flpack_range_from_fd(fd, entry, 0u64, entry.region0_bytes.as(usize));
+            let r0_buf = r0_res match {
+                ok! => ok,
+                error AllocErr.OutOfMemory => {
+                    let _ = unsafe { linux.close(fd) }
+                    return error AllocErr.OutOfMemory;
+                },
+                error AllocErr.InvalidLayout => {
+                    let _ = unsafe { linux.close(fd) }
+                    return error AllocErr.InvalidLayout;
+                },
+                error he => {
+                    let _ = unsafe { linux.close(fd) }
+                    return error he;
+                },
+            }
+            let dec_res = decode_flprod_region0(r0_buf.as_slice(), strings);
+            let r0 = dec_res match {
+                ok! => ok,
+                error AllocErr.OutOfMemory => {
+                    let _ = unsafe { linux.close(fd) }
+                    return error AllocErr.OutOfMemory;
+                },
+                error AllocErr.InvalidLayout => {
+                    let _ = unsafe { linux.close(fd) }
+                    return error AllocErr.InvalidLayout;
+                },
+                error _ => {
+                    let _ = unsafe { linux.close(fd) }
+                    return error HydrateErr.CorruptProductFormat;
+                },
+            }
+            keys.try_push(r0.header.key)!;
+            decoded_r0.try_push(r0)!;
+            locators.try_push(PackCguLocator { pack_idx: pi, entry: entry })!;
+        }
+        let _ = unsafe { linux.close(fd) }
+    }
+
+    let n = decoded_r0.len();
+    let order = sort_indices_by_cgu_key(keys.as_slice())!;
+    var hdr_ptrs = Vec<*CguProductHeader<>>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        let orig_i = order.get(i).unwrap();
+        hdr_ptrs.try_push(decoded_r0.get_ref(orig_i).unwrap().header)!;
+    }
+
+    let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, cfg.link)!;
+
+    -- ── Phase B: File-Backed `ftruncate` + Bounded-Window `pread -> relocate -> pwrite` ──
+    let tmp_path = std.fmt.format("{}.hydrate-pack-{}.tmp", out_path, std.process.id());
+    let flags = builtin.math.bit_or(linux.read_write, builtin.math.bit_or(linux.create, linux.truncate));
+    let out_fd_res = linux.open_str(tmp_path.as_str(), flags, 493u32);
+    return error HydrateErr.IoFailed while linux.is_syscall_err(out_fd_res);
+    let out_fd = out_fd_res.as(i32);
+
+    if linux.is_syscall_err(linux.ftruncate(out_fd, plan.elf_layout.total_file_bytes.as(i64))) {
+        let _ = unsafe { linux.close(out_fd) }
+        let _ = linux.unlink_str(tmp_path.as_str());
+        return error HydrateErr.IoFailed;
+    }
+
+    write_elf64_skeleton_to_fd(
+        out_fd,
+        plan.elf_layout,
+        plan.base_vaddr,
+        plan.elf_syms.as_slice(),
+        plan.strtab.as_slice(),
+        plan.shstrtab.as_slice(),
+    ) match {
+        _! => {},
+        error AllocErr.OutOfMemory => {
+            let _ = unsafe { linux.close(out_fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error AllocErr.OutOfMemory;
+        },
+        error AllocErr.InvalidLayout => {
+            let _ = unsafe { linux.close(out_fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error AllocErr.InvalidLayout;
+        },
+        error _ => {
+            let _ = unsafe { linux.close(out_fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error HydrateErr.IoFailed;
+        },
+    }
+
+    for gi in 0usize..plan.got_entries.len() {
+        let (file_off, sym_va) = plan.got_entries.get(gi).unwrap();
+        let va_bytes = sym_va.to_le_bytes();
+        if pwrite_all_at(out_fd, file_off, va_bytes.as_slice()) is error _ do {
+            let _ = unsafe { linux.close(out_fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error HydrateErr.IoFailed;
+        }
+    }
+
+    let budget = StreamBudget.new(cfg.mem_budget_bytes);
+    let chunk_cap = cfg.max_chunk_bytes.min(cfg.mem_budget_bytes);
+    var arena = StreamingChunkArena<>.new();
+    var windows_processed: usize = 0usize;
+    var cursor: usize = 0usize;
+
+    while cursor < n {
+        var win_bytes: usize = 0usize;
+        var win_end = cursor;
+        while win_end < n {
+            let orig_i = order.get(win_end).unwrap();
+            let cgu_r1_bytes = decoded_r0.get_ref(orig_i).unwrap().header.wire.*.region1_bytes.as(usize);
+            if cgu_r1_bytes > chunk_cap {
+                let _ = unsafe { linux.close(out_fd) }
+                let _ = linux.unlink_str(tmp_path.as_str());
+                return error HydrateErr.BudgetExhausted;
+            }
+            let next_win? = win_bytes.checked_add(cgu_r1_bytes) else {
+                let _ = unsafe { linux.close(out_fd) }
+                let _ = linux.unlink_str(tmp_path.as_str());
+                return error HydrateErr.BudgetExhausted;
+            }
+            break while win_end > cursor and next_win > chunk_cap;
+            win_bytes = next_win;
+            win_end += 1usize;
+        }
+        let lease_bytes = if win_bytes == 0usize { 1usize } else { win_bytes }
+        let lease? = budget.try_acquire(lease_bytes) else {
+            let _ = unsafe { linux.close(out_fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error HydrateErr.BudgetExhausted;
+        }
+        let ensure_res = arena.try_ensure_window(win_bytes, chunk_cap);
+        if ensure_res is error e do {
+            StreamBudget.release(lease);
+            let _ = unsafe { linux.close(out_fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error e;
+        }
+        var win_res: ![AllocErr, HydrateErr] void = do {}
+        for sorted_i in cursor..win_end {
+            let orig_i = order.get(sorted_i).unwrap();
+            let loc = locators.get(orig_i).unwrap();
+            let step_res =
+                emit_pack_cgu_to_fd(
+                    out_fd,
+                    plan.ref,
+                    pack_paths[loc.pack_idx].*,
+                    loc,
+                    decoded_r0.get_ref(orig_i).unwrap(),
+                    sorted_i,
+                );
+            if step_res is error _ do {
+                win_res = step_res;
+                break;
+            }
+        }
+        arena.reset();
+        StreamBudget.release(lease);
+
+        if win_res is error _ do {
+            let _ = unsafe { linux.close(out_fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            win_res!;
+        }
+        windows_processed += 1usize;
+        cursor = win_end;
+    }
+
+    let build_id = compute_and_stamp_build_id_on_fd(out_fd, plan.elf_layout) match {
+        d! => d,
+        error AllocErr.OutOfMemory => {
+            let _ = unsafe { linux.close(out_fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error AllocErr.OutOfMemory;
+        },
+        error AllocErr.InvalidLayout => {
+            let _ = unsafe { linux.close(out_fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error AllocErr.InvalidLayout;
+        },
+        error _ => {
+            let _ = unsafe { linux.close(out_fd) }
+            let _ = linux.unlink_str(tmp_path.as_str());
+            return error HydrateErr.IoFailed;
+        },
+    }
+
+    let sync_res = linux.fsync(out_fd);
+    let close_res = unsafe { linux.close(out_fd) }
+    if linux.is_syscall_err(sync_res) or linux.is_syscall_err(close_res) {
+        let _ = linux.unlink_str(tmp_path.as_str());
+        return error HydrateErr.IoFailed;
+    }
+    if linux.is_syscall_err(linux.rename_str(tmp_path.as_str(), out_path)) {
+        let _ = linux.unlink_str(tmp_path.as_str());
+        return error HydrateErr.IoFailed;
+    }
+
+    -- ── Phase C: Independent Single-Pass Streaming DWARF (Region 2 via bounded `pread`) ──
+    var r2_bufs = Vec<Vec<u8>>.try_with_capacity(n)!;
+    var cu_base_vaddrs = Vec<u64>.try_with_capacity(n)!;
+    for sorted_i in 0usize..n {
+        let orig_i = order.get(sorted_i).unwrap();
+        let wire = decoded_r0.get_ref(orig_i).unwrap().header.wire.*;
+        if wire.region2_offset != 0u64 and wire.region2_bytes != 0u64 {
+            let loc = locators.get(orig_i).unwrap();
+            let fd_res = linux.open_str(pack_paths[loc.pack_idx].*, linux.read_only, 0u32);
+            return error HydrateErr.IoFailed while linux.is_syscall_err(fd_res);
+            let fd = fd_res.as(i32);
+            let b_res =
+                read_flpack_range_from_fd(fd, loc.entry, wire.region2_offset, wire.region2_bytes.as(usize));
+            let _ = unsafe { linux.close(fd) }
+            r2_bufs.try_push(b_res!)!;
+        } else {
+            r2_bufs.try_push(Vec<u8>.new())!;
+        }
+        let sec_base = plan.cgu_sec_base.get(sorted_i).unwrap();
+        let base_va = if sec_base < plan.placed_sections.len() {
+            plan.placed_sections.get(sec_base).unwrap().vaddr
+        } else {
+            plan.elf_layout.text_vaddr
+        }
+        cu_base_vaddrs.try_push(base_va)!;
+    }
+    var r2_slices = Vec<Slice<u8>>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        r2_slices.try_push(r2_bufs.get_ref(i).unwrap().as_slice())!;
+    }
     let (dwarf_out, dwarf_stats) =
         stream_dwarf_regions(
             r2_slices.as_slice(),

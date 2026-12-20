@@ -1,9 +1,10 @@
 {-
-    `luna_pipeline.ids` — Zero-niche `discrete_tag` handles for domains, atomic CGUs,
+    `luna_pipeline.ids` — Compact `discrete_tag` handles for domains, atomic CGUs,
     Pass DAG nodes, HydrationGraph nodes/groups, rule packages, and 3rd-party dialects.
 
-    Every handle reserves its high bit so `Type.size_of(?Id) == Type.size_of(Id)` with
-    zero sentinel constants (`u16.MAX` / `u32.MAX`) leaked to public APIs.
+    Dense 32-bit/16-bit handles follow the uniform `{ invalid: 0xFFFF_FFFF, at: 0..0xFFFF_FFFF }`
+    (`0xFFFF` for 16-bit) layout so every ID fits in 4B/2B with full capacity and a typed
+    `.invalid` sentinel variant.
 -}
 use builtin.fmt.{ByteWriter, Debug}
 use std.hash.{Hash, Hasher}
@@ -87,7 +88,8 @@ impl DomainId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum CguAtomId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 impl Clone for CguAtomId {
@@ -135,12 +137,17 @@ unsafe impl Send for CguAtomId {}
 unsafe impl Sync for CguAtomId {}
 
 impl CguAtomId {
-    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
 
     pub pure fn from_index(i: usize) -> ?Self {
-        return null while i > u32.MAX.as(usize);
-        Self.try_from(i.as(u32))
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
     }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
 
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
@@ -151,7 +158,8 @@ impl CguAtomId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum PassId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 impl Clone for PassId {
@@ -199,12 +207,17 @@ unsafe impl Send for PassId {}
 unsafe impl Sync for PassId {}
 
 impl PassId {
-    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
 
     pub pure fn from_index(i: usize) -> ?Self {
-        return null while i > u32.MAX.as(usize);
-        Self.try_from(i.as(u32))
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
     }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
 
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
@@ -215,7 +228,8 @@ impl PassId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum HydrateNodeId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 impl Clone for HydrateNodeId {
@@ -263,12 +277,17 @@ unsafe impl Send for HydrateNodeId {}
 unsafe impl Sync for HydrateNodeId {}
 
 impl HydrateNodeId {
-    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
 
     pub pure fn from_index(i: usize) -> ?Self {
-        return null while i > u32.MAX.as(usize);
-        Self.try_from(i.as(u32))
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
     }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
 
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
@@ -279,8 +298,9 @@ impl HydrateNodeId {
 ^attrs.layout.width(16)
 ^attrs.layout.discrete_tag
 pub enum HydrateGroupId {
-    primary = 0,
-    at: (1..0x8000) as index,
+    primary: 0,
+    at: 1..0xFFFF,
+    invalid: 0xFFFF,
 }
 
 impl Clone for HydrateGroupId {
@@ -328,12 +348,17 @@ unsafe impl Send for HydrateGroupId {}
 unsafe impl Sync for HydrateGroupId {}
 
 impl HydrateGroupId {
-    pub pure fn new(raw: u16) -> ?Self = Self.try_from(raw);
+    pub pure fn new(raw: u16) -> ?Self {
+        return null while raw == 0xFFFFu16;
+        if raw == 0u16 { Self.primary } else { Self.at(raw) }
+    }
 
     pub pure fn from_index(i: usize) -> ?Self {
-        return null while i > u16.MAX.as(usize);
-        Self.try_from(i.as(u16))
+        return null while i >= 0xFFFFusize;
+        Self.new(i.as(u16))
     }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
 
     pub pure fn raw_u16(self) -> u16 = self'bitvec.as(u16);
 
@@ -346,7 +371,8 @@ impl HydrateGroupId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum RulePkgId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 impl Clone for RulePkgId {
@@ -394,12 +420,17 @@ unsafe impl Send for RulePkgId {}
 unsafe impl Sync for RulePkgId {}
 
 impl RulePkgId {
-    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
 
     pub pure fn from_index(i: usize) -> ?Self {
-        return null while i > u32.MAX.as(usize);
-        Self.try_from(i.as(u32))
+        return null while i >= 0xFFFF_FFFFusize;
+        Self.at(i.as(u32))
     }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
 
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
@@ -410,8 +441,9 @@ impl RulePkgId {
 ^attrs.layout.width(16)
 ^attrs.layout.discrete_tag
 pub enum DialectId {
-    core = 0,
-    at: (1..0x8000) as index,
+    core: 0,
+    at: 1..0xFFFF,
+    invalid: 0xFFFF,
 }
 
 impl Clone for DialectId {
@@ -459,12 +491,17 @@ unsafe impl Send for DialectId {}
 unsafe impl Sync for DialectId {}
 
 impl DialectId {
-    pub pure fn new(raw: u16) -> ?Self = Self.try_from(raw);
+    pub pure fn new(raw: u16) -> ?Self {
+        return null while raw == 0xFFFFu16;
+        if raw == 0u16 { Self.core } else { Self.at(raw) }
+    }
 
     pub pure fn from_index(i: usize) -> ?Self {
-        return null while i > u16.MAX.as(usize);
-        Self.try_from(i.as(u16))
+        return null while i >= 0xFFFFusize;
+        Self.new(i.as(u16))
     }
+
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
 
     pub pure fn raw_u16(self) -> u16 = self'bitvec.as(u16);
 

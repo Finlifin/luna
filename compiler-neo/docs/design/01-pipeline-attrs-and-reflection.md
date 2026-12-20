@@ -135,68 +135,78 @@ use std.hash.{Hash, Hasher}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
--- 2B 零 Niche 域标识（高 1 位保留作 ?DomainId niche；0..=7 预留给系统内置域）
+-- 2B 零 Niche 域标识（0..=7 预留给系统内置域，高 1 位保留作 ?DomainId niche）
 ^attrs.layout.base_type(u16)
 ^attrs.layout.width(16)
 ^attrs.layout.discrete_tag
 pub enum DomainId {
-    at: 0b0 (index: BitVec<15>),
+    host_native = 0,
+    wasm_plugin = 1,
+    llvm_oracle = 2,
+    reserved: (3..8) as slot,
+    user: (8..0x8000) as index,
 }
 
--- 4B 零 Niche 原子 CGU 句柄（高 1 位保留作 ?CguAtomId niche）
+-- 4B 紧凑原子 CGU 句柄（完整 32 位域 + 类型化 `.invalid` 哨兵）
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum CguAtomId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
--- 4B 零 Niche Pass 节点句柄
+-- 4B 紧凑 Pass 节点句柄
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum PassId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
--- 4B 零 Niche 水合图节点句柄
+-- 4B 紧凑水合图节点句柄
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum HydrateNodeId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
--- 2B 零 Niche 水合分组句柄（0 = 默认宿主主组 .primary）
+-- 2B 紧凑水合分组句柄（0 = 默认宿主主组 .primary，0xFFFF = .invalid）
 ^attrs.layout.base_type(u16)
 ^attrs.layout.width(16)
 ^attrs.layout.discrete_tag
 pub enum HydrateGroupId {
-    primary = 0,
-    at: (1..0x8000) as index,
+    primary: 0,
+    at: 1..0xFFFF,
+    invalid: 0xFFFF,
 }
 
--- 4B 零 Niche 规则包句柄
+-- 4B 紧凑规则包句柄
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum RulePkgId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
--- 2B 零 Niche 第三方方言标识（0 = 核心 FlowIR 方言，1..32767 = 注册第三方方言）
+-- 2B 紧凑第三方方言标识（0 = 核心 FlowIR 方言，1..0xFFFF = 注册第三方方言，0xFFFF = .invalid）
 ^attrs.layout.base_type(u16)
 ^attrs.layout.width(16)
 ^attrs.layout.discrete_tag
 pub enum DialectId {
-    core = 0,
-    at: (1..0x8000) as index,
+    core: 0,
+    at: 1..0xFFFF,
+    invalid: 0xFFFF,
 }
 
 impl DomainId {
-    pub const HOST_NATIVE: Self = .at { index: 0u16'bitvec[0..15] }
-    pub const WASM_PLUGIN: Self = .at { index: 1u16'bitvec[0..15] }
-    pub const LLVM_ORACLE: Self = .at { index: 2u16'bitvec[0..15] }
+    pub const HOST_NATIVE: Self = Self.host_native;
+    pub const WASM_PLUGIN: Self = Self.wasm_plugin;
+    pub const LLVM_ORACLE: Self = Self.llvm_oracle;
     pub const FIRST_USER_DOMAIN: u16 = 8u16;
 
     pub pure fn new(raw: u16) -> ?Self = Self.try_from(raw);

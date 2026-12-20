@@ -14,6 +14,7 @@
         unrolled compare -> 32B -> 16B -> 8B `xor+bsf` -> scalar tail.
       - Plus compact baseline x86-64 (non-AVX2) generators for `--target-cpu=baseline`.
 -}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
 struct StubAsm {
@@ -565,6 +566,72 @@ pub fn flurry_memcmp_avx2_x86_64_bytes() -> Vec<u8> {
     a.emit([0x29u8, 0xD0u8].as_slice()); -- sub eax, edx
     a.emit([0x48u8, 0x98u8, 0xC5u8, 0xF8u8, 0x77u8, 0xC3u8].as_slice()); -- cdqe; vzeroupper; ret
     a.finish()
+}
+
+fn clone_stub_with_alloc(
+    bytes: Slice<u8>,
+) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let try_build = || -> !AllocErr Vec<u8, .A = A, .allocator = allocator> {
+        var out = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(bytes.len())!;
+        for i in 0usize..bytes.len() {
+            out.try_push(bytes[i].*)!;
+        }
+        out
+    }
+    deliver_alloc<allocator>(try_build())
+}
+
+pub fn flurry_memcpy_avx2_x86_64_bytes_with_alloc() -> !DecideAllocErr(
+    allocator,
+) Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let src = flurry_memcpy_avx2_x86_64_bytes();
+    clone_stub_with_alloc<.A = A, .allocator = allocator>(src.as_slice())
+}
+
+pub fn flurry_memmove_avx2_x86_64_bytes_with_alloc() -> !DecideAllocErr(
+    allocator,
+) Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let src = flurry_memmove_avx2_x86_64_bytes();
+    clone_stub_with_alloc<.A = A, .allocator = allocator>(src.as_slice())
+}
+
+pub fn flurry_memset_avx2_x86_64_bytes_with_alloc() -> !DecideAllocErr(
+    allocator,
+) Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let src = flurry_memset_avx2_x86_64_bytes();
+    clone_stub_with_alloc<.A = A, .allocator = allocator>(src.as_slice())
+}
+
+pub fn flurry_memcmp_avx2_x86_64_bytes_with_alloc() -> !DecideAllocErr(
+    allocator,
+) Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let src = flurry_memcmp_avx2_x86_64_bytes();
+    clone_stub_with_alloc<.A = A, .allocator = allocator>(src.as_slice())
 }
 
 -- Compact baseline x86-64 (non-AVX2) stubs for `--target-cpu=baseline`

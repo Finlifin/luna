@@ -17,6 +17,7 @@
       - `compute_canonical_section_hash`: BLAKE3 digest over relocation-zeroed section bytes +
         normalized relocation shape for zero-payload 1-WL Safe ICF.
 -}
+use binary_kit.Cursor;
 use errors.ProductErr;
 use luna_base.{
     Blake3Hasher,
@@ -191,26 +192,19 @@ fn read_u8(buf: Slice<u8>, off: usize) -> !ProductErr u8 {
 }
 
 fn read_u16_le(buf: Slice<u8>, off: usize) -> !ProductErr u16 {
-    let end? = off.checked_add(2usize) else { return error ProductErr.TruncatedBuffer; }
-    return error ProductErr.TruncatedBuffer while end > buf.len();
-    let b0 = buf[off].*.as(u16);
-    let b1 = buf[off + 1usize].*.as(u16);
-    builtin.math.bit_or(b0, builtin.math.wrapping_shl(b1, 8u32))
+    var cur = Cursor.new(buf);
+    let v = cur.read_at(off, 2usize)! {
+        _ => return error ProductErr.TruncatedBuffer,
+    }
+    v.as(u16)
 }
 
 fn read_u32_le(buf: Slice<u8>, off: usize) -> !ProductErr u32 {
-    let end? = off.checked_add(4usize) else { return error ProductErr.TruncatedBuffer; }
-    return error ProductErr.TruncatedBuffer while end > buf.len();
-    let b0 = buf[off].*.as(u32);
-    let b1 = buf[off + 1usize].*.as(u32);
-    let b2 = buf[off + 2usize].*.as(u32);
-    let b3 = buf[off + 3usize].*.as(u32);
-    builtin
-        .math
-        .bit_or(
-            builtin.math.bit_or(b0, builtin.math.wrapping_shl(b1, 8u32)),
-            builtin.math.bit_or(builtin.math.wrapping_shl(b2, 16u32), builtin.math.wrapping_shl(b3, 24u32)),
-        )
+    var cur = Cursor.new(buf);
+    let v = cur.read_at(off, 4usize)! {
+        _ => return error ProductErr.TruncatedBuffer,
+    }
+    v.as(u32)
 }
 
 fn read_i32_le(buf: Slice<u8>, off: usize) -> !ProductErr i32 {
@@ -218,9 +212,10 @@ fn read_i32_le(buf: Slice<u8>, off: usize) -> !ProductErr i32 {
 }
 
 fn read_u64_le(buf: Slice<u8>, off: usize) -> !ProductErr u64 {
-    let lo = read_u32_le(buf, off)!.as(u64);
-    let hi = read_u32_le(buf, off + 4usize)!.as(u64);
-    builtin.math.bit_or(lo, builtin.math.wrapping_shl(hi, 32u32))
+    var cur = Cursor.new(buf);
+    cur.read_at(off, 8usize)! {
+        _ => return error ProductErr.TruncatedBuffer,
+    }
 }
 
 fn read_digest128(buf: Slice<u8>, off: usize) -> !ProductErr Digest128 {

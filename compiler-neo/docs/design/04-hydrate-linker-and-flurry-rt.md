@@ -355,7 +355,8 @@ use std.prelude.*;
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum HydrationNodeId {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 derive Clone, Copy for HydrationNodeId;
@@ -365,7 +366,11 @@ impl Eq for HydrationNodeId {
 }
 
 impl HydrationNodeId {
-    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == 0xFFFF_FFFFu32;
+        Self.at(raw)
+    }
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
 }

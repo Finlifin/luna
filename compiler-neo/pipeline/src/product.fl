@@ -24,6 +24,48 @@ pub const FLPROD_MAGIC: u64 = 0x0100_444F_5250_4C46u64; -- "FLPROD\0\1"
 pub const FLPROD_FORMAT_VERSION: u32 = 1u32;
 pub const FLPROD_PAGE_ALIGN: u64 = 4096u64;
 
+-- Sharded `.flpack` multi-CGU bundle constants (O(1) VMA / fd scaling for 100k+ CGUs)
+pub const FLPACK_MAGIC: u32 = 0x504B_4C46u32; -- "FLKP"
+pub const FLPACK_VERSION: u32 = 1u32;
+pub const FLPACK_HEADER_BYTES: usize = 32usize;
+pub const FLPACK_TOC_ENTRY_BYTES: usize = 40usize;
+pub const DEFAULT_FLPACK_SHARD_CGUS: usize = 128usize;
+pub const MAX_FLPACK_SLIDING_WINDOWS: usize = 16usize;
+
+-- 32B packed `.flpack` shard header at file offset 0
+^attrs.packed.byte
+pub struct FlpackHeader {
+    pub magic: u32,
+    pub version: u32,
+    pub entry_count: u32,
+    pub flags: u32,
+    pub toc_offset: u64,
+    pub total_bytes: u64,
+}
+
+derive Clone, Copy, Eq, Debug for FlpackHeader;
+
+unsafe impl Send for FlpackHeader {}
+
+unsafe impl Sync for FlpackHeader {}
+
+-- 40B packed `.flpack` per-CGU TOC entry locating Region 0/1/2 inside a shard without touching payload
+^attrs.packed.byte
+pub struct FlpackTocEntry {
+    pub cgu_offset: u64,
+    pub cgu_bytes: u64,
+    pub region0_bytes: u32,
+    pub _pad0: u32,
+    pub region1_rel_off: u64,
+    pub region1_bytes: u64,
+}
+
+derive Clone, Copy, Eq, Debug for FlpackTocEntry;
+
+unsafe impl Send for FlpackTocEntry {}
+
+unsafe impl Sync for FlpackTocEntry {}
+
 -- FlprodHeader.flags bit positions
 pub const FLPROD_FLAG_HAS_FROZEN_MACH_IR: u32 = 1u32;
 pub const FLPROD_FLAG_HAS_DEBUG: u32 = 2u32;

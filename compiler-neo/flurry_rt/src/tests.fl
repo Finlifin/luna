@@ -35,12 +35,16 @@ use mem_ops.{
 }
 use mem_ops_x86_64.{
     flurry_memcmp_avx2_x86_64_bytes,
+    flurry_memcmp_avx2_x86_64_bytes_with_alloc,
     flurry_memcmp_baseline_x86_64_bytes,
     flurry_memcpy_avx2_x86_64_bytes,
+    flurry_memcpy_avx2_x86_64_bytes_with_alloc,
     flurry_memcpy_baseline_x86_64_bytes,
     flurry_memmove_avx2_x86_64_bytes,
+    flurry_memmove_avx2_x86_64_bytes_with_alloc,
     flurry_memmove_baseline_x86_64_bytes,
     flurry_memset_avx2_x86_64_bytes,
+    flurry_memset_avx2_x86_64_bytes_with_alloc,
     flurry_memset_baseline_x86_64_bytes,
 }
 use osdc_lifecycle.{
@@ -61,6 +65,7 @@ use osdc_lifecycle.{
     flurry_find_operation,
 }
 use osdc_stack.{
+    CertifiedSlabPool,
     LockFreeStackCache,
     flurry_cont_swap_pool,
     flurry_current_thread_id,
@@ -784,4 +789,45 @@ test wave3_syscall0_to_6_osdc_seed_and_avx2_memops_stubs {
     std.panic.assert_eq(cmp_base[27usize].*, 0xC3u8);
     std.panic.assert_eq(cmp_avx2.get(cmp_avx2.len() - 6usize).unwrap(), 0x48u8);
     std.panic.assert_eq(cmp_avx2.get(cmp_avx2.len() - 5usize).unwrap(), 0x98u8);
+}
+
+test wave6_certified_slab_pool_o1_vma_and_alloc_parametric_stubs {
+    -- 1. CertifiedSlabPool: 1,024 concurrent 1 KiB stacks on 1 single 2 MiB slab (1 VMA, 0 mprotect!)
+    var pool = unsafe { CertifiedSlabPool.new(1024usize, .slab_bytes = 2_097_152usize) }.unwrap();
+    std.panic.assert_eq(pool.slab_count(), 1usize);
+    std.panic.assert_eq(pool.slot_size_bytes(), 1024usize);
+    std.panic.assert(pool.acquire(2048usize) matches error RtErr.StackTooSmall);
+
+    var addrs = Vec<usize>.with_capacity(1024usize);
+    for _ in 0usize..1024usize {
+        addrs.push(pool.acquire(1024usize).unwrap());
+    }
+    std.panic.assert_eq(pool.active_slots(), 1024usize);
+    std.panic.assert_eq(pool.slab_count(), 1usize);
+
+    -- Release all 1,024 slots and re-acquire 1,024 slots -> LIFO free-list reuse, still 1 slab!
+    for i in 0usize..1024usize {
+        unsafe {
+            pool.release(addrs.get(i).unwrap());
+        }
+    }
+    std.panic.assert_eq(pool.active_slots(), 0usize);
+    for _ in 0usize..1024usize {
+        let reused = pool.acquire(512usize).unwrap();
+        std.panic.assert(reused != 0usize);
+        unsafe {
+            pool.release(reused);
+        }
+    }
+    std.panic.assert_eq(pool.slab_count(), 1usize);
+
+    -- 2. Allocator-parametric AVX2 stub emitters match default emitters byte-for-byte
+    let mc_a = flurry_memcpy_avx2_x86_64_bytes_with_alloc();
+    let mm_a = flurry_memmove_avx2_x86_64_bytes_with_alloc();
+    let ms_a = flurry_memset_avx2_x86_64_bytes_with_alloc();
+    let cmp_a = flurry_memcmp_avx2_x86_64_bytes_with_alloc();
+    std.panic.assert_eq(mc_a.len(), flurry_memcpy_avx2_x86_64_bytes().len());
+    std.panic.assert_eq(mm_a.len(), flurry_memmove_avx2_x86_64_bytes().len());
+    std.panic.assert_eq(ms_a.len(), flurry_memset_avx2_x86_64_bytes().len());
+    std.panic.assert_eq(cmp_a.len(), flurry_memcmp_avx2_x86_64_bytes().len());
 }

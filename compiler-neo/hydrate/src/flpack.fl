@@ -1,0 +1,430 @@
+{-
+    `luna_hydrate.flpack` — Sharded `.flpack` multi-CGU bundle codec and `O(1)`-VMA
+    bounded reader/sliding-window `mmap` pool (`#380` P0 #3).
+
+    Input:  1..N encoded `.flprod` buffers or `*CguProduct<>` values (typically 128–256 CGUs/shard).
+    Output: Page-aligned `.flpack` shard binary with a compact TOC at offset 0 (`32B` header +
+            `40B * N` TOC entries), plus `O(1)`-VMA `pread` and bounded `SlidingMmapPool`
+            (`<= MAX_FLPACK_SLIDING_WINDOWS = 16` live mappings, immediately `munmap`ping evicted
+            windows) so 100k–1M CGU links never approach Linux `vm.max_map_count = 65530`.
+    Does not perform symbol resolution, relocation, or ELF64 emission (see `path_streaming.fl`).
+-}
+use binary_kit.Cursor;
+use elf64_emit.{align_up, alloc_zeroed_bytes, atomic_publish_file, pread_exact_at}
+use errors.{HydrateErr, elf_to_hydrate, product_to_hydrate}
+use luna_base.{StringPool, deliver_domain_alloc}
+use luna_pipeline.{
+    CguProduct,
+    DEFAULT_FLPACK_SHARD_CGUS,
+    FLPACK_HEADER_BYTES,
+    FLPACK_MAGIC,
+    FLPACK_TOC_ENTRY_BYTES,
+    FLPACK_VERSION,
+    FLPROD_PAGE_ALIGN,
+    FlpackHeader,
+    FlpackTocEntry,
+    MAX_FLPACK_SLIDING_WINDOWS,
+}
+use mmap_kit.{Access, Mapping}
+use product_format.{decode_flprod_header, encode_flprod}
+use std.fs.File;
+use std.mem.{AllocErr, DefaultAllocator}
+use std.prelude.*;
+
+pub struct FlpackIndex {
+    pub header: FlpackHeader,
+    pub entries: Vec<FlpackTocEntry>,
+}
+
+{-
+    Encode 1..N `.flprod` byte slices into a single 4 KiB-aligned `.flpack` shard bundle.
+    Every CGU starts on a 4 KiB boundary so both `pread` and `Mapping.file` sliding windows
+    can address any CGU directly without touching sibling payloads.
+-}
+pub fn try_encode_flpack(flprods: Slice<Slice<u8>>) -> ![AllocErr, HydrateErr] Vec<u8> {
+    let n = flprods.len();
+    let toc_bytes? = n.checked_mul(FLPACK_TOC_ENTRY_BYTES) else {
+        return error HydrateErr.CorruptProductFormat;
+    }
+    let meta_end? = FLPACK_HEADER_BYTES.checked_add(toc_bytes) else {
+        return error HydrateErr.CorruptProductFormat;
+    }
+    var cur_off = align_up(meta_end.as(u64), FLPROD_PAGE_ALIGN);
+    var entries = Vec<FlpackTocEntry>.try_with_capacity(n)!;
+
+    for i in 0usize..n {
+        let raw = flprods[i].*;
+        let wire = decode_flprod_header(raw).use(product_to_hydrate)!;
+        let aligned_len = align_up(raw.len().as(u64), FLPROD_PAGE_ALIGN);
+        entries
+            .try_push(
+                FlpackTocEntry {
+                    cgu_offset: cur_off,
+                    cgu_bytes: raw.len().as(u64),
+                    region0_bytes: wire.region0_bytes,
+                    _pad0: 0u32,
+                    region1_rel_off: wire.region1_offset,
+                    region1_bytes: wire.region1_bytes,
+                },
+            )!;
+        let next_off? = cur_off.checked_add(aligned_len) else {
+            return error HydrateErr.CorruptProductFormat;
+        }
+        cur_off = next_off;
+    }
+
+    let total_usize = cur_off.as(usize);
+    var out = alloc_zeroed_bytes(total_usize)!;
+    var cur = Cursor.new(out.as_slice());
+    cur.put(4usize, FLPACK_MAGIC.as(u64))! {
+        _ => return error HydrateErr.CorruptProductFormat,
+    }
+    cur.put(4usize, FLPACK_VERSION.as(u64))! {
+        _ => return error HydrateErr.CorruptProductFormat,
+    }
+    cur.put(4usize, n.as(u64))! {
+        _ => return error HydrateErr.CorruptProductFormat,
+    }
+    cur.put(4usize, 0u64)! {
+        _ => return error HydrateErr.CorruptProductFormat,
+    }
+    cur.put(8usize, FLPACK_HEADER_BYTES.as(u64))! {
+        _ => return error HydrateErr.CorruptProductFormat,
+    }
+    cur.put(8usize, cur_off)! {
+        _ => return error HydrateErr.CorruptProductFormat,
+    }
+
+    for i in 0usize..n {
+        let e = entries.get(i).unwrap();
+        cur.put(8usize, e.cgu_offset)! {
+            _ => return error HydrateErr.CorruptProductFormat,
+        }
+        cur.put(8usize, e.cgu_bytes)! {
+            _ => return error HydrateErr.CorruptProductFormat,
+        }
+        cur.put(4usize, e.region0_bytes.as(u64))! {
+            _ => return error HydrateErr.CorruptProductFormat,
+        }
+        cur.put(4usize, 0u64)! {
+            _ => return error HydrateErr.CorruptProductFormat,
+        }
+        cur.put(8usize, e.region1_rel_off)! {
+            _ => return error HydrateErr.CorruptProductFormat,
+        }
+        cur.put(8usize, e.region1_bytes)! {
+            _ => return error HydrateErr.CorruptProductFormat,
+        }
+    }
+
+    let out_base = unsafe { out.as_slice().ptr().addr() }
+    for i in 0usize..n {
+        let e = entries.get(i).unwrap();
+        let raw = flprods[i].*;
+        if not raw.is_empty() {
+            unsafe {
+                builtin
+                    .mem
+                    .copy_bytes_nonoverlapping(
+                        builtin.math.wrapping_add(out_base, e.cgu_offset.as(usize)),
+                        raw.ptr().addr(),
+                        raw.len(),
+                    );
+            }
+        }
+    }
+    out
+}
+
+pub fn encode_flpack(flprods: Slice<Slice<u8>>) -> !HydrateErr Vec<u8> {
+    deliver_domain_alloc<DefaultAllocator.default>(HydrateErr, try_encode_flpack(flprods))
+}
+
+pub fn try_encode_flpack_products(
+    products: Slice<*CguProduct<>>,
+    strings: *StringPool<>,
+) -> ![AllocErr, HydrateErr] Vec<u8> {
+    let n = products.len();
+    var encoded = Vec<Vec<u8>>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        let raw = encode_flprod(products[i].*, strings).use(product_to_hydrate)!;
+        encoded.try_push(raw)!;
+    }
+    var slices = Vec<Slice<u8>>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        slices.try_push(encoded.get_ref(i).unwrap().as_slice())!;
+    }
+    try_encode_flpack(slices.as_slice())
+}
+
+{-
+    Split `flprods` into sharded `.flpack` files (`shard_cgus` CGUs per shard, default 128)
+    and atomically publish them under `dir/{prefix}.shard{k}.flpack`.
+-}
+pub fn write_sharded_flpacks(
+    flprods: Slice<Slice<u8>>,
+    dir: str,
+    prefix: str,
+    .shard_cgus: usize = DEFAULT_FLPACK_SHARD_CGUS,
+) -> ![AllocErr, HydrateErr] Vec<String<>> {
+    let step = if shard_cgus == 0usize { DEFAULT_FLPACK_SHARD_CGUS } else { shard_cgus }
+    let n = flprods.len();
+    let shard_count = if n == 0usize { 0usize } else { (n + step - 1usize) / step }
+    var paths = Vec<String<>>.try_with_capacity(shard_count)!;
+    for s in 0usize..shard_count {
+        let start = s * step;
+        let end = (start + step).min(n);
+        let chunk = flprods.slice(start, end).unwrap();
+        let blob = try_encode_flpack(chunk)!;
+        let final_path = std.fmt.format("{}/{}.shard{}.flpack", dir, prefix, s);
+        let tmp_path = std.fmt.format("{}/{}.shard{}.{}.tmp", dir, prefix, s, std.process.id());
+        atomic_publish_file(final_path.as_str(), tmp_path.as_str(), blob.as_slice(), false)
+            .use(elf_to_hydrate)!;
+        paths.try_push(final_path)!;
+    }
+    paths
+}
+
+{-
+    Parse `.flpack` header + TOC from an in-memory buffer using `binary_kit.Cursor`.
+-}
+pub fn decode_flpack_index(buf: Slice<u8>) -> ![AllocErr, HydrateErr] FlpackIndex {
+    return error HydrateErr.CorruptProductFormat while buf.len() < FLPACK_HEADER_BYTES;
+    var cur = Cursor.new(buf);
+    let magic =
+        cur.read(4usize)! {
+            _ => return error HydrateErr.CorruptProductFormat,
+        }
+            .as(u32);
+    let version =
+        cur.read(4usize)! {
+            _ => return error HydrateErr.CorruptProductFormat,
+        }
+            .as(u32);
+    return error HydrateErr.CorruptProductFormat while magic != FLPACK_MAGIC or version != FLPACK_VERSION;
+    let entry_count =
+        cur.read(4usize)! {
+            _ => return error HydrateErr.CorruptProductFormat,
+        }
+            .as(u32);
+    let flags =
+        cur.read(4usize)! {
+            _ => return error HydrateErr.CorruptProductFormat,
+        }
+            .as(u32);
+    let toc_offset = cur.read(8usize)! {
+        _ => return error HydrateErr.CorruptProductFormat,
+    }
+    let total_bytes = cur.read(8usize)! {
+        _ => return error HydrateErr.CorruptProductFormat,
+    }
+
+    let n = entry_count.as(usize);
+    let toc_bytes? = n.checked_mul(FLPACK_TOC_ENTRY_BYTES) else {
+        return error HydrateErr.CorruptProductFormat;
+    }
+    let toc_end? = toc_offset.as(usize).checked_add(toc_bytes) else {
+        return error HydrateErr.CorruptProductFormat;
+    }
+    return error HydrateErr.CorruptProductFormat while toc_end > buf.len();
+
+    cur.seek(toc_offset.as(usize))! {
+        _ => return error HydrateErr.CorruptProductFormat,
+    }
+    var entries = Vec<FlpackTocEntry>.try_with_capacity(n)!;
+    for _ in 0usize..n {
+        let cgu_offset = cur.read(8usize)! {
+            _ => return error HydrateErr.CorruptProductFormat,
+        }
+        let cgu_bytes = cur.read(8usize)! {
+            _ => return error HydrateErr.CorruptProductFormat,
+        }
+        let region0_bytes =
+            cur.read(4usize)! {
+                _ => return error HydrateErr.CorruptProductFormat,
+            }
+                .as(u32);
+        let pad0 =
+            cur.read(4usize)! {
+                _ => return error HydrateErr.CorruptProductFormat,
+            }
+                .as(u32);
+        let region1_rel_off = cur.read(8usize)! {
+            _ => return error HydrateErr.CorruptProductFormat,
+        }
+        let region1_bytes = cur.read(8usize)! {
+            _ => return error HydrateErr.CorruptProductFormat,
+        }
+        let cgu_end? = cgu_offset.checked_add(cgu_bytes) else {
+            return error HydrateErr.CorruptProductFormat;
+        }
+        return error HydrateErr.CorruptProductFormat while cgu_end > total_bytes
+            or region0_bytes.as(u64) > cgu_bytes;
+        entries
+            .try_push(
+                FlpackTocEntry {
+                    cgu_offset: cgu_offset,
+                    cgu_bytes: cgu_bytes,
+                    region0_bytes: region0_bytes,
+                    _pad0: pad0,
+                    region1_rel_off: region1_rel_off,
+                    region1_bytes: region1_bytes,
+                },
+            )!;
+    }
+    FlpackIndex {
+        header: FlpackHeader {
+            magic: magic,
+            version: version,
+            entry_count: entry_count,
+            flags: flags,
+            toc_offset: toc_offset,
+            total_bytes: total_bytes,
+        },
+        entries: entries,
+    }
+}
+
+{-
+    Read ONLY the `.flpack` header + TOC from an open fd via `pread_exact_at` (ZERO `mmap` VMAs!).
+-}
+pub fn read_flpack_index_from_fd(fd: i32) -> ![AllocErr, HydrateErr] FlpackIndex {
+    var hdr_buf = alloc_zeroed_bytes(FLPACK_HEADER_BYTES)!;
+    pread_exact_at(fd, 0u64, hdr_buf.as_slice()).use(elf_to_hydrate)!;
+
+    var cur = Cursor.new(hdr_buf.as_slice());
+    let magic =
+        cur.read(4usize)! {
+            _ => return error HydrateErr.CorruptProductFormat,
+        }
+            .as(u32);
+    let version =
+        cur.read(4usize)! {
+            _ => return error HydrateErr.CorruptProductFormat,
+        }
+            .as(u32);
+    return error HydrateErr.CorruptProductFormat while magic != FLPACK_MAGIC or version != FLPACK_VERSION;
+    let entry_count =
+        cur.read(4usize)! {
+            _ => return error HydrateErr.CorruptProductFormat,
+        }
+            .as(u32);
+    let _flags =
+        cur.read(4usize)! {
+            _ => return error HydrateErr.CorruptProductFormat,
+        }
+            .as(u32);
+    let toc_offset = cur.read(8usize)! {
+        _ => return error HydrateErr.CorruptProductFormat,
+    }
+    let _total_bytes = cur.read(8usize)! {
+        _ => return error HydrateErr.CorruptProductFormat,
+    }
+
+    let toc_bytes? = entry_count.as(usize).checked_mul(FLPACK_TOC_ENTRY_BYTES) else {
+        return error HydrateErr.CorruptProductFormat;
+    }
+    let meta_len? = toc_offset.as(usize).checked_add(toc_bytes) else {
+        return error HydrateErr.CorruptProductFormat;
+    }
+    var full_meta = alloc_zeroed_bytes(meta_len)!;
+    pread_exact_at(fd, 0u64, full_meta.as_slice()).use(elf_to_hydrate)!;
+    decode_flpack_index(full_meta.as_slice())
+}
+
+{-
+    Read ONLY `[entry.cgu_offset + rel_off .. + len)` from an open `.flpack` fd (0 `mmap` VMAs).
+-}
+pub fn read_flpack_range_from_fd(
+    fd: i32,
+    entry: FlpackTocEntry,
+    rel_off: u64,
+    len: usize,
+) -> ![AllocErr, HydrateErr] Vec<u8> {
+    let end_rel? = rel_off.checked_add(len.as(u64)) else { return error HydrateErr.CorruptProductFormat; }
+    return error HydrateErr.CorruptProductFormat while end_rel > entry.cgu_bytes;
+    let abs_off? = entry.cgu_offset.checked_add(rel_off) else {
+        return error HydrateErr.CorruptProductFormat;
+    }
+    var buf = alloc_zeroed_bytes(len)!;
+    pread_exact_at(fd, abs_off, buf.as_slice()).use(elf_to_hydrate)!;
+    buf
+}
+
+{-
+    Bounded sliding-window `mmap` pool strictly capped at `<= MAX_FLPACK_SLIDING_WINDOWS` (16)
+    concurrent mappings. Mapping a new window when full immediately drops (`munmap`s) the oldest
+    window so total linker file VMAs stay strictly `O(1)` (`<= 16`) even at 100k–1M CGUs!
+-}
+pub struct SlidingMmapPool {
+    max_windows: usize,
+    windows: Vec<Mapping>,
+    evictions: usize,
+}
+
+impl SlidingMmapPool {
+    pub fn new(.max_windows: usize = MAX_FLPACK_SLIDING_WINDOWS) -> Self {
+        let cap = when {
+            max_windows == 0usize => 1usize,
+            max_windows > MAX_FLPACK_SLIDING_WINDOWS => MAX_FLPACK_SLIDING_WINDOWS,
+            else => max_windows,
+        }
+        Self { max_windows: cap, windows: Vec<Mapping>.new(), evictions: 0usize }
+    }
+
+    pub fn active_windows(*self) -> usize = self.windows.len();
+
+    pub fn max_allowed_windows(*self) -> usize = self.max_windows.*;
+
+    pub fn eviction_count(*self) -> usize = self.evictions.*;
+
+    pub unsafe fn map_window(
+        *self,
+        file: *File,
+        offset: u64,
+        length: usize,
+    ) -> ![AllocErr, HydrateErr] usize {
+        if self.windows.len() >= self.max_windows.* {
+            let _ = self.windows.remove(0usize);
+            self.evictions.* += 1usize;
+        }
+        let m = Mapping.file(file, offset, length, .access = Access.read_only)! {
+            _ => return error HydrateErr.IoFailed,
+        }
+        self.windows.try_push(m)!;
+        self.windows.len() - 1usize
+    }
+
+    pub fn window_ref(*self, idx: usize) -> &self.windows.buffer() ?*Mapping {
+        self.windows.get_ref(idx)
+    }
+
+    pub fn read_window_bytes(
+        *self,
+        idx: usize,
+        rel_off: usize,
+        len: usize,
+    ) -> ![AllocErr, HydrateErr] Vec<u8> {
+        let win? = self.windows.get_ref(idx) else { return error HydrateErr.CorruptProductFormat; }
+        let end? = rel_off.checked_add(len) else { return error HydrateErr.CorruptProductFormat; }
+        return error HydrateErr.CorruptProductFormat while end > win.len();
+        var out = Vec<u8>.try_with_capacity(len)!;
+        for i in rel_off..end {
+            let b? = win.get(i) else { return error HydrateErr.CorruptProductFormat; }
+            out.try_push(b)!;
+        }
+        out
+    }
+
+    pub fn clear(*self)
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.windows.buffer(), .heap)
+                and system(),
+    {
+        self.windows.clear();
+    }
+}

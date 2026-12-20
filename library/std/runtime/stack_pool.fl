@@ -471,6 +471,7 @@ where
 {}
 
 const DEFAULT_GUARD_BYTES: usize = 4096;
+const DEFAULT_MAX_CACHED_GUARDED_SLOTS: usize = 64; -- Cap idle cached slots to <= 128 VMAs
 const GUARD_PAGE_UNSUPPORTED_ERRNO: i64 = 95; -- Linux EOPNOTSUPP
 
 {-
@@ -479,8 +480,10 @@ const GUARD_PAGE_UNSUPPORTED_ERRNO: i64 = 95; -- Linux EOPNOTSUPP
 
     On Linux x86-64 with `DefaultAllocator.default`, each stack slot is
     allocated via `mmap` with an `mprotect(PROT_NONE)` low-end guard page and
-    returns physical pages via `madvise(MADV_DONTNEED)` on release. Custom
-    allocators and targets where hardware guard pages cannot be established
+    returns physical pages via `madvise(MADV_DONTNEED)` on release, with a hard
+    cap on retained free slots (`max_cached_slots`, default 64 -> `<= 128` idle
+    VMAs, immediately `munmap`ping excess slots so idle pools never leak VMAs).
+    Custom allocators and targets where hardware guard pages cannot be established
     fail explicitly with `StackPoolErr.GuardPageSetupFailed` instead of
     silently falling back to unguarded heap memory.
 -}
@@ -493,6 +496,7 @@ where
     pool_uid: u64,
     default_stack_bytes: usize,
     guard_bytes: usize,
+    max_cached_slots: usize,
     free_slots: Vec<StackSlot, .A = A, .allocator = allocator>,
     active_count: usize,
 }
@@ -523,6 +527,10 @@ where
     quote alloc: lift *A,
 {
     pub fn new(default_stack_bytes: usize) -> !StackPoolErr Self {
+        Self.with_max_cached(default_stack_bytes, DEFAULT_MAX_CACHED_GUARDED_SLOTS)
+    }
+
+    pub fn with_max_cached(default_stack_bytes: usize, max_cached: usize) -> !StackPoolErr Self {
         inline if is_default_allocator(alloc) and build.target.is_linux() and build.target.is_arch(.x86_64) {
             let aligned? = builtin.mem.align_up_usize(default_stack_bytes, 16) else { return error StackPoolErr.InvalidSlotAlignment; }
             if aligned < 128 {
@@ -532,17 +540,23 @@ where
                 pool_uid: allocate_pool_uid(),
                 default_stack_bytes: aligned,
                 guard_bytes: DEFAULT_GUARD_BYTES,
+                max_cached_slots: max_cached,
                 free_slots: Vec<StackSlot, .A = A, .allocator = alloc>.new(),
                 active_count: 0,
             }
         } else {
             let _ = default_stack_bytes;
+            let _ = max_cached;
             error StackPoolErr.GuardPageSetupFailed(IoErr.Os(GUARD_PAGE_UNSUPPORTED_ERRNO))
         }
     }
 
     pub fn active_slots(*self) -> usize {
         self.active_count.*
+    }
+
+    pub fn cached_slots(*self) -> usize {
+        self.free_slots.len()
     }
 
     pub fn guard_size_bytes(*self) -> usize {
@@ -637,6 +651,10 @@ where
             self.active_count.* = active - 1;
         }
         let guard_bytes = self.guard_bytes.*;
+        if self.free_slots.len() >= self.max_cached_slots.* {
+            free_guarded_slot<A, alloc>(guard_bytes, slot);
+            return;
+        }
         inline if is_default_allocator(alloc) and build.target.is_linux() and build.target.is_arch(.x86_64) {
             let _ = linux.madvise(slot.stack_base, slot.slot_bytes, linux.MADV_DONTNEED);
         }

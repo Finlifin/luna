@@ -113,6 +113,17 @@ pub use errors.{
     elf_to_hydrate,
     product_to_hydrate,
 }
+pub use flpack.{
+    FlpackIndex,
+    SlidingMmapPool,
+    decode_flpack_index,
+    encode_flpack,
+    read_flpack_index_from_fd,
+    read_flpack_range_from_fd,
+    try_encode_flpack,
+    try_encode_flpack_products,
+    write_sharded_flpacks,
+}
 pub use gc_icf.{GcSecNode, ICF_MAX_ROUNDS, IcfResult, IcfSectionInput, run_gc_sections, run_safe_icf}
 pub use graph.{
     BridgeKind,
@@ -200,6 +211,7 @@ pub use path_streaming.{
     StreamingLinkFileOutput,
     StreamingLinkOutput,
     link_path_streaming,
+    link_path_streaming_from_packs,
     link_path_streaming_to_file,
 }
 pub use product_format.{

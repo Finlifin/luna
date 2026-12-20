@@ -48,6 +48,7 @@ use elf64_emit.{
     write_u32_le_at,
 }
 use errors.HydrateErr;
+use flpack.{SlidingMmapPool, decode_flpack_index, write_sharded_flpacks}
 use gc_icf.{GcSecNode, IcfSectionInput, run_gc_sections, run_safe_icf}
 use graph.{
     BridgeKind,
@@ -111,7 +112,13 @@ use path_hotpatch.{
     serialize_hotpatch_state,
 }
 use path_parallel.{LinkConfig, link_path_parallel, link_path_parallel_products}
-use path_streaming.{StreamBudget, StreamingLinkConfig, link_path_streaming, link_path_streaming_to_file}
+use path_streaming.{
+    StreamBudget,
+    StreamingLinkConfig,
+    link_path_streaming,
+    link_path_streaming_from_packs,
+    link_path_streaming_to_file,
+}
 use product_format.{
     compute_canonical_section_hash,
     decode_flprod_full,
@@ -119,9 +126,12 @@ use product_format.{
     decode_flprod_region0,
     encode_flprod,
 }
+use std.fs.File;
+use std.mem.{Allocator, DefaultAllocator, Layout}
 use std.os.linux;
 use std.prelude.*;
 use std.process.Command;
+use std.runtime.{GuardedStackPool, StackPool, StackSlot}
 use symtab.{
     GlobalSymbolTable,
     LockFreeSymbolSlot,
@@ -272,13 +282,24 @@ fn read_u64(buf: Slice<u8>, off: usize) -> u64 {
 }
 
 test zero_niche_handles_and_lockfree_symtab {
-    std.panic.assert_eq(Type.size_of(?HydrationNodeId), 4usize);
-    std.panic.assert_eq(Type.size_of(?GlobalSymId), 4usize);
-    std.panic.assert_eq(Type.size_of(?InputCguId), 4usize);
-    std.panic.assert_eq(Type.size_of(?OutputSecId), 4usize);
-    std.panic.assert_eq(Type.size_of(?GlobalSecId), 4usize);
-    std.panic.assert_eq(Type.size_of(?LocalBbId), 4usize);
+    std.panic.assert_eq(Type.size_of(HydrationNodeId), 4usize);
+    std.panic.assert_eq(Type.size_of(GlobalSymId), 4usize);
+    std.panic.assert_eq(Type.size_of(InputCguId), 4usize);
+    std.panic.assert_eq(Type.size_of(OutputSecId), 4usize);
+    std.panic.assert_eq(Type.size_of(GlobalSecId), 4usize);
+    std.panic.assert_eq(Type.size_of(LocalBbId), 4usize);
     std.panic.assert_eq(Type.size_of(?BranchBbTarget), 4usize);
+
+    std.panic.assert(not GlobalSecId.invalid.is_valid());
+    std.panic.assert(GlobalSecId.new(0xFFFF_FFFFu32).is_none());
+    std.panic.assert(GlobalSymId.new(0xFFFF_FFFFu32).is_none());
+    let gsec = GlobalSecId.new(7u32).unwrap();
+    std.panic.assert(gsec.is_valid());
+    let extracted = gsec match {
+        .at(v) => v,
+        .invalid => 0u32,
+    }
+    std.panic.assert_eq(extracted, 7u32);
 
     -- Verify deterministic total order in LockFreeSymbolSlot (strong > weak > undef, lower CGU wins ties)
     var slot = LockFreeSymbolSlot.empty();
@@ -2155,7 +2176,7 @@ test wave3_parallel_products_file_streaming_ipra_nop_and_flpatch {
             },
         ];
     let hp = unwrap_ok(build_initial_hotpatch_image(hp_inputs.as_slice(), DEFAULT_BASE_VADDR));
-    let flpatch_bytes = serialize_hotpatch_state(hp.state.ref).unwrap();
+    let flpatch_bytes = unwrap_ok(serialize_hotpatch_state(hp.state.ref));
     var restored = unwrap_ok(deserialize_hotpatch_state(flpatch_bytes.as_slice()));
     std.panic.assert_eq(restored.entries.len(), 4usize);
     std.panic.assert_eq(restored.plt_base_vaddr, hp.state.plt_base_vaddr);
@@ -2533,7 +2554,7 @@ test wave4_fast_debug_link_bit_identity_and_warm_hotpatch_perf {
     let hp_path = std.fmt.format("/tmp/luna_hydrate_w4_hp_{}", pid);
     let hp_tmp = std.fmt.format("/tmp/luna_hydrate_w4_hp_{}.tmp", pid);
     atomic_publish_file(hp_path.as_str(), hp_tmp.as_str(), hp.image.as_slice(), false).unwrap();
-    let flpatch_blob = serialize_hotpatch_state(hp.state.ref).unwrap();
+    let flpatch_blob = unwrap_ok(serialize_hotpatch_state(hp.state.ref));
 
     let t0 = std.time.Instant.now();
     var restored = unwrap_ok(deserialize_hotpatch_state(flpatch_blob.as_slice()));
@@ -2555,7 +2576,7 @@ test wave4_fast_debug_link_bit_identity_and_warm_hotpatch_perf {
                 1usize,
             ),
         );
-    let next_blob = serialize_hotpatch_state(restored.ref).unwrap();
+    let next_blob = unwrap_ok(serialize_hotpatch_state(restored.ref));
     let elapsed_ms = t0.elapsed().as_millis();
 
     std.panic.assert(warm_out matches .patched_in_place { cgu_idx: 42usize, bytes_written: 6usize });
@@ -2572,4 +2593,228 @@ test wave4_fast_debug_link_bit_identity_and_warm_hotpatch_perf {
     let _ = unsafe { linux.close(cfd.as(i32)) }
     let _ = linux.unlink_str(hp_path.as_str());
     std.panic.assert_eq(check6[1usize].*, 0x7Bu8);
+}
+
+test wave6_flpack_sharded_o1_vma_streaming_bit_identity_and_std_vma_bounds {
+    -- 1. Build 4 CGUs (`_start`, `helper_a`, `helper_b` identical to `helper_a` for ICF, `dead_fn` for GC),
+    --    shard them across 2 `.flpack` bundles (`shard_cgus = 2`), link via `link_path_streaming_from_packs`,
+    --    and verify 100% bit-for-bit identity against `link_path_parallel`!
+    var strings = StringPool<>.new();
+    let helper_code = [0xB8u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]; -- mov eax, 42; ret
+    let dead_code = [0xB8u8, 0x09u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]; -- mov eax, 9; ret
+    let start_code =
+        [
+            0xE8u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x00u8, -- call w6_helper_a
+            0xE8u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x00u8, -- call w6_helper_b
+            0x89u8,
+            0xC7u8, -- mov edi, eax
+            0xB8u8,
+            0xE7u8,
+            0x00u8,
+            0x00u8,
+            0x00u8, -- mov eax, 231 (exit_group)
+            0x0Fu8,
+            0x05u8, -- syscall
+        ];
+
+    let start_relocs =
+        [
+            CompactReloc {
+                section_idx: 0u16,
+                kind: R_X86_64_PLT32,
+                _pad0: 0u8,
+                offset: 1u32,
+                target: .imported { index: 0u32'bitvec[0..31] },
+                addend: -4i32,
+            },
+            CompactReloc {
+                section_idx: 0u16,
+                kind: R_X86_64_PLT32,
+                _pad0: 0u8,
+                offset: 6u32,
+                target: .imported { index: 1u32'bitvec[0..31] },
+                addend: -4i32,
+            },
+        ];
+    let start_imports = ["w6_helper_a", "w6_helper_b"];
+    let no_relocs = Slice<CompactReloc>.empty();
+    let no_imports = Slice<str>.empty();
+    let no_dbg = Slice<u8>.empty();
+    let leaf_ipra = IpraFnSummary {
+        gpr_clobber_mask: 0x0001u16,
+        vec_clobber_mask: 0u16,
+        kmask_clobber: 0u8,
+        abi_flags: IPRA_FLAG_FLURRY_FAST,
+        callee_count: 0u16,
+        actual_frame_bytes: 0u32,
+        certified_bound_bytes: 64u32,
+    }
+
+    let enc0 =
+        make_native_cgu(
+            strings.ref,
+            6100u32,
+            "_start",
+            start_code.as_slice(),
+            SectionKind.text_hot,
+            SECTION_FLAG_EXECUTABLE,
+            start_imports.as_slice(),
+            start_relocs.as_slice(),
+            leaf_ipra,
+            no_dbg,
+        );
+    let enc1 =
+        make_native_cgu(
+            strings.ref,
+            6101u32,
+            "w6_helper_a",
+            helper_code.as_slice(),
+            SectionKind.text_normal,
+            builtin.math.bit_or(SECTION_FLAG_EXECUTABLE, SECTION_FLAG_ICF_ELIGIBLE),
+            no_imports,
+            no_relocs,
+            leaf_ipra,
+            no_dbg,
+        );
+    let enc2 =
+        make_native_cgu(
+            strings.ref,
+            6102u32,
+            "w6_helper_b",
+            helper_code.as_slice(),
+            SectionKind.text_normal,
+            builtin.math.bit_or(SECTION_FLAG_EXECUTABLE, SECTION_FLAG_ICF_ELIGIBLE),
+            no_imports,
+            no_relocs,
+            leaf_ipra,
+            no_dbg,
+        );
+    let enc3 =
+        make_native_cgu(
+            strings.ref,
+            6103u32,
+            "w6_dead_fn",
+            dead_code.as_slice(),
+            SectionKind.text_cold,
+            SECTION_FLAG_EXECUTABLE,
+            no_imports,
+            no_relocs,
+            leaf_ipra,
+            no_dbg,
+        );
+    let enc_slices = [enc0.as_slice(), enc1.as_slice(), enc2.as_slice(), enc3.as_slice()];
+
+    let pid = std.process.id();
+    let prefix = std.fmt.format("luna_w6_pack_{}", pid);
+    let shard_paths =
+        unwrap_ok(
+            write_sharded_flpacks(enc_slices.as_slice(), "/tmp", prefix.as_str(), .shard_cgus = 2usize),
+        );
+    std.panic.assert_eq(shard_paths.len(), 2usize);
+
+    var shard_strs = Vec<str>.new();
+    for i in 0usize..shard_paths.len() {
+        shard_strs.push(shard_paths.get_ref(i).unwrap().as_str());
+    }
+
+    let cfg = LinkConfig.default_exec();
+    let p2_out = unwrap_ok(link_path_parallel(enc_slices.as_slice(), strings.ref, cfg));
+
+    let pack_elf_path = std.fmt.format("/tmp/luna_w6_pack_out_{}.elf", pid);
+    let scfg = StreamingLinkConfig {
+        link: cfg,
+        mem_budget_bytes: 65536usize,
+        max_chunk_bytes: 32768usize,
+        separate_debug: false,
+    }
+    let p3_pack =
+        unwrap_ok(
+            link_path_streaming_from_packs(
+                shard_strs.as_slice(),
+                strings.ref,
+                pack_elf_path.as_str(),
+                scfg,
+            ),
+        );
+
+    std.panic.assert_eq(p3_pack.build_id, p2_out.build_id);
+    std.panic.assert_eq(p3_pack.bytes_written, p2_out.bytes.len().as(u64));
+    std.panic.assert_eq(p3_pack.icf_folded_count, p2_out.icf_folded_count);
+    std.panic.assert_eq(p3_pack.gc_dead_count, p2_out.gc_dead_count);
+
+    -- Read emitted ELF from disk and prove 100% byte-for-byte identity with Path 2!
+    let rfd = linux.open_str(pack_elf_path.as_str(), linux.read_only, 0u32);
+    std.panic.assert(not linux.is_syscall_err(rfd));
+    var disk_bytes = Vec<u8>.try_with_capacity(p2_out.bytes.len()).unwrap();
+    for _ in 0usize..p2_out.bytes.len() {
+        disk_bytes.push(0u8);
+    }
+    pread_exact_at(rfd.as(i32), 0u64, disk_bytes.as_slice()).unwrap();
+    let _ = unsafe { linux.close(rfd.as(i32)) }
+    for bi in 0usize..p2_out.bytes.len() {
+        std.panic.assert_eq(disk_bytes.get(bi).unwrap(), p2_out.bytes.get(bi).unwrap());
+    }
+
+    -- 2. Verify `SlidingMmapPool` strictly caps live VMAs to `max_windows` (evicts + `munmap`s oldest!)
+    let shard0_file = File.open_str(shard_paths.get_ref(0usize).unwrap().as_str()).unwrap();
+    var pool = SlidingMmapPool.new(.max_windows = 2usize);
+    std.panic.assert_eq(pool.max_allowed_windows(), 2usize);
+    for _ in 0usize..4usize {
+        let idx = unwrap_ok(unsafe { pool.map_window(shard0_file.ref, 0u64, 4096usize) });
+        let win_bytes = unwrap_ok(pool.ref.read_window_bytes(idx, 0usize, 112usize));
+        let hdr_idx = unwrap_ok(decode_flpack_index(win_bytes.as_slice()));
+        std.panic.assert_eq(hdr_idx.entries.len(), 2usize);
+    }
+    std.panic.assert_eq(pool.active_windows(), 2usize);
+    std.panic.assert_eq(pool.eviction_count(), 2usize);
+    pool.clear();
+    std.panic.assert_eq(pool.active_windows(), 0usize);
+
+    -- Cleanup temp files
+    let _ = linux.unlink_str(pack_elf_path.as_str());
+    for i in 0usize..shard_paths.len() {
+        let _ = linux.unlink_str(shard_paths.get_ref(i).unwrap().as_str());
+    }
+
+    -- 3. Verify `std.runtime.GuardedStackPool` caps idle cached VMAs (`with_max_cached`)
+    var gpool = GuardedStackPool.with_max_cached(65536usize, 4usize).unwrap();
+    var acquired = Vec<StackSlot>.new();
+    for _ in 0usize..8usize {
+        acquired.push(gpool.ref.as(StackPool).acquire_stack(65536usize).unwrap());
+    }
+    while acquired.pop() is slot? do {
+        unsafe {
+            gpool.ref.as(StackPool).release_stack(slot);
+        }
+    }
+    std.panic.assert_eq(gpool.ref.cached_slots(), 4usize);
+
+    -- 4. Verify `MimAllocator` medium-run (64 KiB..512 KiB) allocate / realloc grow / shrink / free
+    let lay64 = Layout.new(65536u64, 64u64).unwrap();
+    let lay192 = Layout.new(196608u64, 64u64).unwrap();
+    let lay96 = Layout.new(98304u64, 64u64).unwrap();
+    let blk0 = DefaultAllocator.default.as(Allocator).allocate(lay64).unwrap();
+    unsafe {
+        let a0 = blk0.address();
+        builtin.mem.raw_write(a0, 0x5Au8);
+        builtin.mem.raw_write(builtin.math.wrapping_add(a0, 65535usize), 0xA5u8);
+        let blk1 = DefaultAllocator.default.as(Allocator).reallocate(blk0, lay192).unwrap();
+        let a1 = blk1.address();
+        std.panic.assert_eq(builtin.mem.raw_read(u8, a1), 0x5Au8);
+        std.panic.assert_eq(builtin.mem.raw_read(u8, builtin.math.wrapping_add(a1, 65535usize)), 0xA5u8);
+        builtin.mem.raw_write(builtin.math.wrapping_add(a1, 90000usize), 0x3Cu8);
+        let blk2 = DefaultAllocator.default.as(Allocator).reallocate(blk1, lay96).unwrap();
+        let a2 = blk2.address();
+        std.panic.assert_eq(builtin.mem.raw_read(u8, a2), 0x5Au8);
+        std.panic.assert_eq(builtin.mem.raw_read(u8, builtin.math.wrapping_add(a2, 90000usize)), 0x3Cu8);
+        DefaultAllocator.default.as(Allocator).deallocate(blk2);
+    }
 }
