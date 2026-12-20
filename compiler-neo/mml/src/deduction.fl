@@ -1,0 +1,188 @@
+use calculus.{Formula, Graph}
+use kernel.Limits;
+use std.prelude.*;
+use wire.ReplayErr;
+
+pub enum Rule {
+    fact(usize),
+    assume,
+    discharge(usize),
+    apply(usize, usize),
+    cases(usize, usize, usize),
+    frame(usize),
+    park(usize),
+    substitute(usize, usize),
+    generalize(usize),
+    specialize(usize),
+}
+
+pub struct Line {
+    pub conclusion: usize,
+    pub rule: Rule,
+}
+
+derive Clone, Copy, Debug for Rule;
+derive Clone, Copy, Debug for Line;
+
+pub struct Sequent {
+    pub root: usize,
+    pub used_assumptions: Vec<usize>,
+}
+
+struct Scope {
+    start: usize,
+    hypothesis: usize,
+}
+
+derive Clone, Copy for Scope;
+
+struct Context {
+    scopes: Vec<Scope> = Vec<Scope>.new(),
+    levels: Vec<usize> = Vec<usize>.new(),
+    lines: Vec<Line> = Vec<Line>.new(),
+}
+
+impl Context {
+    fn read(*self, index: usize) -> !ReplayErr usize {
+        let depth = self.levels.get(index).ok_or(ReplayErr.BadReference)!;
+        if depth != 0usize {
+            let owner = self.scopes.get(depth - 1usize).ok_or(ReplayErr.LocalScope)!;
+            return error ReplayErr.LocalScope while index < owner.start;
+        }
+        self.lines.get(index).unwrap().conclusion
+    }
+
+    fn global(*self, i: usize) -> !ReplayErr usize {
+        return error ReplayErr.LocalScope while not self.scopes.is_empty();
+        self.read(i)
+    }
+
+    fn validate(*self, g: *Graph, facts: Slice<usize>, line: Line) -> !ReplayErr void {
+        let result = line.conclusion;
+        let term = g.at(result)!;
+        line.rule match {
+            .fact(i) => {
+                return error ReplayErr.BadReference while i >= facts.len();
+                return error ReplayErr.WrongGoal while facts[i].* != result;
+            },
+            .assume => self.scopes.push(Scope { start: self.lines.len(), hypothesis: result }),
+            .discharge(i) => {
+                let p = self.read(i)!;
+                let active = self.scopes.pop().ok_or(ReplayErr.LocalScope)!;
+                return error ReplayErr.WrongGoal while term != Formula.implies(active.hypothesis, p);
+            },
+            .apply(i, j) => {
+                let .implies(a, b) = g.at(self.read(i)!)! else { return error ReplayErr.WrongGoal; }
+                return error ReplayErr.WrongGoal while a != self.read(j)! or b != result;
+            },
+            .cases(i, j, k) => {
+                let .either(a, b) = g.at(self.read(i)!)! else { return error ReplayErr.WrongGoal; }
+                return error ReplayErr.WrongGoal while g.at(self.read(j)!)! != Formula.implies(a, result)
+                    or g.at(self.read(k)!)! != Formula.implies(b, result);
+            },
+            .frame(i) => {
+                let .implies(a, b) = g.at(self.global(i)!)! else { return error ReplayErr.WrongGoal; }
+                let .implies(x, y) = term else { return error ReplayErr.WrongGoal; }
+                return error ReplayErr.WrongGoal while g.at(x)! != Formula.prev(a)
+                    or g.at(y)! != Formula.prev(b);
+            },
+            .park(i) => {
+                let .implies(a, b) = g.at(self.global(i)!)! else { return error ReplayErr.WrongGoal; }
+                let .implies(x, y) = term else { return error ReplayErr.WrongGoal; }
+                let .least(body) = g.at(x)! else { return error ReplayErr.WrongGoal; }
+                return error ReplayErr.WrongGoal while b != y;
+                g.substitution(body, y, a)!;
+            },
+            .substitute(i, argument) => g.substitution(self.global(i)!, argument, result)!,
+            .generalize(i) => {
+                let p = self.global(i)!;
+                return error ReplayErr.WrongGoal while term != Formula.every(p);
+            },
+            .specialize(i) => {
+                let .every(body) = g.at(self.global(i)!)! else { return error ReplayErr.WrongGoal; }
+
+                -- Open the binder with fresh element #0 only.
+                return error ReplayErr.OpenPattern while g.data(body)!.elements > 1u64;
+                return error ReplayErr.WrongGoal while body != result;
+            },
+        }
+        self.levels.push(self.scopes.len());
+        self.lines.push(line);
+    }
+
+    fn dependencies(*self, count: usize) -> Vec<usize> {
+        var marks = Vec<bool>.new();
+        var used = Vec<bool>.new();
+        for i in 0usize..count {
+            used.push(false);
+        }
+        var i = self.lines.len();
+        for j in 0usize..i {
+            marks.push(false);
+        }
+        marks.set(i - 1usize, true);
+        while i > 0usize {
+            i -= 1usize;
+            continue while not marks.get(i).unwrap();
+            let row = self.lines.get(i).unwrap();
+            row.rule match {
+                .fact(f) => {
+                    used.set(f, true);
+                },
+                .assume => {},
+                .apply(a, b) => {
+                    marks.set(a, true);
+                    marks.set(b, true);
+                },
+                .cases(a, b, c) => {
+                    marks.set(a, true);
+                    marks.set(b, true);
+                    marks.set(c, true);
+                },
+                .discharge(a)
+                or .frame(a)
+                or .park(a)
+                or .generalize(a)
+                or .specialize(a)
+                or .substitute(a, _) => {
+                    marks.set(a, true);
+                },
+            }
+        }
+        var ids = Vec<usize>.new();
+        for j in 0usize..count {
+            if used.get(j).unwrap() {
+                ids.push(j);
+            }
+        }
+        ids
+    }
+}
+
+-- The caller owns the signature, closed premises and root. Lines are untrusted.
+pub fn derive_global(
+    terms: Slice<Formula>,
+    facts: Slice<usize>,
+    goal: usize,
+    steps: Slice<Line>,
+    .limits: Limits = Limits {},
+) -> !ReplayErr Sequent
+where
+    outcomes read(terms, facts, steps, .heap) and modify(.heap) and kill(.heap) and system(),
+{
+    return error ReplayErr.Budget while facts.len() > limits.facts or steps.len() > limits.steps;
+    var graph = Graph { fuel: limits.substitutions }
+    graph.load(terms, limits)!;
+    graph.closed(goal)!;
+    for i in 0usize..facts.len() {
+        graph.closed(facts[i].*)!;
+    }
+    var proof = Context {}
+    for i in 0usize..steps.len() {
+        proof.validate(graph.ref, facts, steps[i].*)!;
+    }
+    return error ReplayErr.LocalScope while not proof.scopes.is_empty();
+    return error ReplayErr.Unfinished while steps.is_empty();
+    return error ReplayErr.WrongGoal while steps[steps.len() - 1usize].conclusion.* != goal;
+    Sequent { root: goal, used_assumptions: proof.dependencies(facts.len()) }
+}
