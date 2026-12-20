@@ -5,32 +5,32 @@ use pkg_tests;
 use requests.{DriverErr, DriverResponse, PkgOpKind, SemanticRequest, SessionOptions}
 use std.prelude.*;
 
-fn response(text: String<>, ok: bool, json: bool) -> DriverResponse<> {
+fn response(text: String, ok: bool, json: bool) -> DriverResponse {
     let payload = if json {
         var out =
-            String<>.from_str(if ok { "{\"ok\":true,\"message\":" } else { "{\"ok\":false,\"error\":" });
+            String.from_str(if ok { "{\"ok\":true,\"message\":" } else { "{\"ok\":false,\"error\":" });
         json_output.json_quote(out.ref, text.as_str());
         out.push_str("}\n");
         out
     } else {
         text
     }
-    DriverResponse<> {
+    DriverResponse {
         exit_code: if ok { 0i32 } else { 1i32 },
         payload: payload,
-        sources: source_map.SourceMap<>.new(),
-        diagnostics: Vec<luna_base.CompilerDiag<>>.new(),
+        sources: source_map.SourceMap.new(),
+        diagnostics: Vec<luna_base.CompilerDiag>.new(),
     }
 }
 
-fn enforce(req: SemanticRequest, opts: SessionOptions) -> !DriverErr ?DriverResponse<> {
+fn enforce(req: SemanticRequest, opts: SessionOptions) -> !DriverErr ?DriverResponse {
     let p = Project.load(req.path, true, "", true)!;
     let (ok, text) = lockfile.run(p.ref, true)!;
     return null while ok;
     response(text, false, opts.format matches .json or .jsonl)
 }
 
-fn process(kind: PkgOpKind, req: SemanticRequest, opts: SessionOptions) -> !DriverErr DriverResponse<> {
+fn process(kind: PkgOpKind, req: SemanticRequest, opts: SessionOptions) -> !DriverErr DriverResponse {
     let json = opts.format matches .json or .jsonl;
     if opts.locked and (kind matches .tree_view or .metadata_view) {
         if (enforce(req, opts)!) is failure? do {

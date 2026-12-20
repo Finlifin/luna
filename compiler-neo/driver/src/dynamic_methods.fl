@@ -11,13 +11,13 @@ use luna_pool.{RawTermTag, TermId, TypeRef}
 use requests.DriverErr;
 use std.prelude.*;
 
-fn runtime_signature(fc: *Fcu<>, id: DeclId) -> !DriverErr ?TermId {
+fn runtime_signature(fc: *Fcu, id: DeclId) -> !DriverErr ?TermId {
     luna_iir.runtime_signature(fc, id)! {
         _ => return error DriverErr.CacheCorrupted,
     }
 }
 
-fn method(fc: *Fcu<>, selected: DeclId, name: SymId) -> !DriverErr DeclId {
+fn method(fc: *Fcu, selected: DeclId, name: SymId) -> !DriverErr DeclId {
     let row = fc.metadata(selected)! {
         _ => return error DriverErr.CacheCorrupted,
     }
@@ -156,7 +156,7 @@ impl Discovery {
         }
     }
 
-    fn discover(*self, queue: *MonoQueue<fc>, unit: *IirUnit<>) -> !DriverErr void where quote fc: *Fcu {
+    fn discover(*self, queue: *MonoQueue<fc>, unit: *IirUnit) -> !DriverErr void where quote fc: *Fcu {
         for i in 0usize..unit.inst_count() {
             let id = IirInstId.new(i.as(u32)).unwrap();
             continue while unit.op_of(id) != RawIirOp.dyn_cast;

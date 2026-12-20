@@ -3,7 +3,7 @@ use luna_fcu.Fcu;
 use requests.DriverErr;
 use std.prelude.*;
 
-fn cleanup(out: *String<>, words: Slice<u32>) -> !DriverErr void {
+fn cleanup(out: *String, words: Slice<u32>) -> !DriverErr void {
     let count = luna_verify.cleanup_count(words).ok_or(DriverErr.CacheCorrupted)!;
     for i in 0usize..count {
         let site = luna_verify.cleanup_site(words, i).ok_or(DriverErr.CacheCorrupted)!;
@@ -30,7 +30,7 @@ fn cleanup(out: *String<>, words: Slice<u32>) -> !DriverErr void {
     }
 }
 
-fn render_flags(out: *String<>, flags: luna_fcu.VerifyFlags) {
+fn render_flags(out: *String, flags: luna_fcu.VerifyFlags) {
     std
         .fmt
         .format_into(
@@ -55,7 +55,7 @@ fn render_flags(out: *String<>, flags: luna_fcu.VerifyFlags) {
         );
 }
 
-fn render(fc: *Fcu<>, decl: DeclId) -> !DriverErr String<> {
+fn render(fc: *Fcu, decl: DeclId) -> !DriverErr String {
     let loaded = fc.certificate(decl)! {
         _ => return error DriverErr.CacheCorrupted,
     }

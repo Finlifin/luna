@@ -74,7 +74,7 @@ impl Count {
     }
 }
 
-fn run(requested: str) -> !DriverErr String<> {
+fn run(requested: str) -> !DriverErr String {
     let root = if requested.is_empty() {
         let base = std.env.env_var("XDG_CACHE_HOME")! {
             _ => {
@@ -88,7 +88,7 @@ fn run(requested: str) -> !DriverErr String<> {
         return error DriverErr.InvalidRequest while base.is_empty();
         std.fmt.format("{}/luna/objects", base.as_str())
     } else {
-        String<>.from_str(requested)
+        String.from_str(requested)
     }
     let path = root.as_str().trim_end_matches(|c| c == '/');
     return error DriverErr.InvalidRequest while path.is_empty();

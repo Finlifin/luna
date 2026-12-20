@@ -7,7 +7,7 @@ use requests.DriverErr;
 use std.path.join_paths;
 use std.prelude.*;
 
-fn collect(root: str, dir: str, depth: usize, paths: *Vec<String<>>) -> !DriverErr void {
+fn collect(root: str, dir: str, depth: usize, paths: *Vec<String>) -> !DriverErr void {
     return error DriverErr.ManifestError while depth >= 256usize;
     let list = std.fs.read_dir(dir)! {
         _ => return error DriverErr.IoFailed,
@@ -31,7 +31,7 @@ fn collect(root: str, dir: str, depth: usize, paths: *Vec<String<>>) -> !DriverE
             let path = join_paths(dir, name);
             paths
                 .push(
-                    String<>
+                    String
                         .from_str(
                             path.as_str().strip_prefix(root).unwrap().trim_start_matches(|c| c == '/'),
                         ),
@@ -40,7 +40,7 @@ fn collect(root: str, dir: str, depth: usize, paths: *Vec<String<>>) -> !DriverE
     }
 }
 
-fn includes(root: str, path: str, src: str, assets: *Vec<String<>>) -> !DriverErr void {
+fn includes(root: str, path: str, src: str, assets: *Vec<String>) -> !DriverErr void {
     return while not src.contains("include_str") and not src.contains("include_bytes");
     let tokens = Tokens.scan(path, src)!;
     for start in 0usize..tokens.words.len() {
@@ -70,7 +70,7 @@ fn includes(root: str, path: str, src: str, assets: *Vec<String<>>) -> !DriverEr
         }
 
         if info.is_file() {
-            assets.push(String<>.from_str(rel.strip_prefix("/").unwrap()));
+            assets.push(String.from_str(rel.strip_prefix("/").unwrap()));
         }
     }
 }
@@ -85,12 +85,12 @@ fn bytes(path: str, hash: *Sha256Hasher) -> !DriverErr Vec<u8> {
     data
 }
 
-fn digest(root: str) -> !DriverErr String<> {
+fn digest(root: str) -> !DriverErr String {
     var hash = Sha256Hasher.new();
     hash.write_str("luna-pkg-content-v1\0manifest\0");
     let _ = bytes(join_paths(root, "package.fl").as_str(), hash.ref)!;
-    var sources = Vec<String<>>.new();
-    var assets = Vec<String<>>.new();
+    var sources = Vec<String>.new();
+    var assets = Vec<String>.new();
     collect(root, root, 0usize, sources.ref)!;
     sources.as_slice().sort_unstable_by(|a, b| a.cmp_ref(b));
 
@@ -102,7 +102,7 @@ fn digest(root: str) -> !DriverErr String<> {
         hash.write_str("\0");
 
         let data = bytes(full.as_str(), hash.ref)!;
-        let text = String<>.from_utf8(data.as_slice())! {
+        let text = String.from_utf8(data.as_slice())! {
             _ => continue,
         }
 

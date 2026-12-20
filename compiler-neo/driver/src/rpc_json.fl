@@ -29,18 +29,18 @@ struct Token {
 derive Clone, Copy for Token;
 
 pub struct Overlay {
-    pub path: String<>,
-    pub text: String<>,
+    pub path: String,
+    pub text: String,
 }
 
 pub struct Json {
     tokens: Vec<Token>,
-    strings: Vec<String<>>,
+    strings: Vec<String>,
 }
 
 impl Json {
     pub fn parse(text: str) -> ?Self {
-        var result = Self { tokens: Vec<Token>.new(), strings: Vec<String<>>.new() }
+        var result = Self { tokens: Vec<Token>.new(), strings: Vec<String>.new() }
         var input = Scanner { bytes: str_as_bytes(text), source: text }
         let _ = input.value(result.ref, null, 0usize)?;
         input.space();
@@ -66,7 +66,7 @@ impl Json {
                 return null while current.is_some() == previous.is_some();
                 self.string(if current is id? do { id } else { previous? })?
             }
-            entries.push(Overlay { path: String<>.from_str(path), text: String<>.from_str(text) });
+            entries.push(Overlay { path: String.from_str(path), text: String.from_str(text) });
             item = self.next(root, i);
         }
         entries
@@ -125,7 +125,7 @@ impl Json {
         }
     }
 
-    fn store(*self, s: String<>) -> usize {
+    fn store(*self, s: String) -> usize {
         let i = self.strings.len();
         self.strings.push(s);
         i
@@ -185,7 +185,7 @@ impl Scanner {
         start < self.at.*
     }
 
-    fn numeric(*self) -> ?String<> {
+    fn numeric(*self) -> ?String {
         let start = self.at.*;
         let _ = self.eat(45u8);
         return null while not self.eat(48u8) and not self.digits();
@@ -194,7 +194,7 @@ impl Scanner {
             let _ = self.eat(45u8) or self.eat(43u8);
             return null while not self.digits();
         }
-        String<>.from_str(self.source.*.slice(start.as(u64), self.at.*.as(u64))?)
+        String.from_str(self.source.*.slice(start.as(u64), self.at.*.as(u64))?)
     }
 
     fn hex4(*self) -> ?u32 {
@@ -227,10 +227,10 @@ impl Scanner {
         }
     }
 
-    fn quoted(*self) -> ?String<> {
+    fn quoted(*self) -> ?String {
         return null while not self.eat(34u8);
         var start = self.at.*;
-        var out = String<>.new();
+        var out = String.new();
         while self.advance() is b? do {
             return null while b < 32u8;
             continue while b != 34u8 and b != 92u8;
@@ -274,7 +274,7 @@ impl Scanner {
 
         let close = if kind == .object { 125u8 } else { 93u8 }
         return i while self.eat(close);
-        var names = HashSet<String<>>.new();
+        var names = HashSet<String>.new();
 
         while true {
             self.space();
@@ -282,7 +282,7 @@ impl Scanner {
 
             if kind == .object {
                 let text = self.quoted()?;
-                return null while not names.insert(String<>.from_str(text.as_str()));
+                return null while not names.insert(String.from_str(text.as_str()));
                 name = tape.store(text);
                 self.space();
                 return null while not self.eat(58u8);

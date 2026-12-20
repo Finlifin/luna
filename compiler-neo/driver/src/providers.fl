@@ -44,7 +44,7 @@ fn header(
     }
 }
 
-fn product(fc: *Fcu<>, term: TermId) -> UnitResult {
+fn product(fc: *Fcu, term: TermId) -> UnitResult {
     let digest = Digest128.hash_bytes(fc.pool.content_hash(term).to_le_bytes().as_slice());
     UnitResult { handle: term.raw_u32(), digest: digest }
 }
@@ -190,7 +190,7 @@ fn add_impls(
     builder: *ImplIndexBuilder,
     pending: *Vec<luna_elab.SignatureObligation>,
 ) -> !QueryErr void where quote fc: *Fcu {
-    var diags = Vec<luna_base.CompilerDiag<>>.new();
+    var diags = Vec<luna_base.CompilerDiag>.new();
     let attempt = luna_elab.collect_impls(fc, input, builder, .pending = pending)# {
         emit_diag(d) => frontend.record(diags.ref, d),
     }
@@ -249,11 +249,11 @@ fn ensure_const_val(
 }
 
 fn validate_signatures(
-    fc: *Fcu<>,
+    fc: *Fcu,
     inputs: Slice<UnitInput>,
     pending: Slice<luna_elab.SignatureObligation>,
 ) -> !QueryErr void {
-    var diags = Vec<luna_base.CompilerDiag<>>.new();
+    var diags = Vec<luna_base.CompilerDiag>.new();
     let attempt = luna_elab.validate_methods(fc, inputs, pending)# {
         emit_diag(d) => frontend.record(diags.ref, d),
     }
@@ -268,7 +268,7 @@ fn validate_signatures(
 test initializer_failure_keeps_its_own_source_location {
     let path = std.fmt.format("/tmp/luna-provider-{}.fl", std.process.id());
     let req = requests.SemanticRequest { path: path.as_str() }
-    var compiler = engine.DriverEngine<>.new(requests.SessionOptions.default_options());
+    var compiler = engine.DriverEngine.new(requests.SessionOptions.default_options());
     let prefix = "const base:u32 = 12u32;\nconst bad:*bool = ";
     let text = std.fmt.format("{}base.ref;", prefix);
     compiler.set_overlay(req.path, text.as_str()).unwrap();

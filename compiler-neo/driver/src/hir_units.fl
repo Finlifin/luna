@@ -13,13 +13,13 @@ use luna_pool.{RawTermTag, TermId}
 use source_map.SourceMap;
 use std.prelude.*;
 
-fn register(fc: *Fcu<>, source: str) -> DeclId {
-    var map = SourceMap<>.new();
+fn register(fc: *Fcu, source: str) -> DeclId {
+    var map = SourceMap.new();
     let file = map.add("advance.fl", source)! {
         _ => std.panic.panic("add source"),
     }
 
-    var diagnostics = Vec<CompilerDiag<>>.new();
+    var diagnostics = Vec<CompilerDiag>.new();
     var tokens = scan<map.ref, file>(fc.strings, diagnostics.ref)! {
         _ => std.panic.panic("scan"),
     }
@@ -55,13 +55,13 @@ fn register(fc: *Fcu<>, source: str) -> DeclId {
 }
 
 fn changed_owner(text: str) -> HirOwnerRecord {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let id = register(fc.ref, text);
     fc.ref.decls.source(id).unwrap().owner
 }
 
 test source_header_and_body_hashes_drive_different_units {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let id = register(fc.ref, "pub fn advance(x: u32) -> u32 { x + 1u32 }");
     let saved = fc.ref.decls.source(id).unwrap().owner;
     std.panic.assert_eq(fc.ref.strings.get(saved.name).unwrap(), "advance");

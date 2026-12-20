@@ -51,13 +51,13 @@ pure fn is_text_section_kind(kind: SectionKind) -> bool =
     kind matches .text_hot or .text_normal or .text_cold;
 
 fn build_hydration_graph(
-    fc: *Fcu<>,
+    fc: *Fcu,
     domain: DomainId,
     format: HydrateFormat,
     out_label: str,
     opts: SessionOptions,
-) -> !DriverErr HydrationGraph<> {
-    var graph = HydrationGraph<>.new();
+) -> !DriverErr HydrationGraph {
+    var graph = HydrationGraph.new();
     let lbl = intern_str(fc, out_label)!;
     let node = graph
         .add_node(
@@ -107,8 +107,8 @@ fn publish_file_atomic(
     `link_path_parallel_products`.
 -}
 fn build_rebased_hotpatch_state(
-    fc: *Fcu<>,
-    products: *Vec<CguProduct<>>,
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
     order: Slice<usize>,
     link_cfg: LinkConfig,
 ) -> !DriverErr HotpatchState
@@ -116,7 +116,7 @@ where
     requires separated(fc, products),
 {
     let n = order.len();
-    var sorted_hdrs = Vec<*CguProductHeader<>>.with_capacity(n);
+    var sorted_hdrs = Vec<*CguProductHeader>.with_capacity(n);
     for si in 0usize..n {
         let orig_i = order[si].*;
         sorted_hdrs.push(products.get_ref(orig_i).unwrap().header);
@@ -189,7 +189,7 @@ where
     }
 }
 
-fn product_fits_hotpatch_slot(p: *CguProduct<>, alloc_cap: u64) -> bool {
+fn product_fits_hotpatch_slot(p: *CguProduct, alloc_cap: u64) -> bool {
     p.payload match {
         .native_sections { sections, relocs, debug_bytes: _ } => {
             return false while sections.len() != 1usize or not relocs.is_empty();
@@ -200,7 +200,7 @@ fn product_fits_hotpatch_slot(p: *CguProduct<>, alloc_cap: u64) -> bool {
     }
 }
 
-fn try_warm_hotpatch_elf(output_path: str, products: *Vec<CguProduct<>>, order: Slice<usize>) -> bool {
+fn try_warm_hotpatch_elf(output_path: str, products: *Vec<CguProduct>, order: Slice<usize>) -> bool {
     let hp_path = std.fmt.format("{}.flpatch", output_path);
     return false while not std.fs.path_exists(output_path) or not std.fs.path_exists(hp_path.as_str());
 
@@ -279,8 +279,8 @@ fn try_warm_hotpatch_elf(output_path: str, products: *Vec<CguProduct<>>, order: 
 }
 
 fn hydrate_streaming_elf64(
-    fc: *Fcu<>,
-    products: *Vec<CguProduct<>>,
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
     link_cfg: LinkConfig,
     opts: SessionOptions,
     output_path: str,
@@ -316,8 +316,8 @@ where
 }
 
 fn hydrate_and_publish_elf64(
-    fc: *Fcu<>,
-    products: *Vec<CguProduct<>>,
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
     backend: BackendKind,
     opts: SessionOptions,
     output_path: str,
@@ -353,7 +353,7 @@ where
     }
 
     -- Path 2 (and Path 1 cold build / safe fallback): Zero-roundtrip `link_path_parallel_products`.
-    var prod_ptrs = Vec<*CguProduct<>>.with_capacity(products.len());
+    var prod_ptrs = Vec<*CguProduct>.with_capacity(products.len());
     for i in 0usize..products.len() {
         prod_ptrs.push(products.get_ref(i).unwrap());
     }
@@ -374,13 +374,13 @@ where
 
 -- Emit ALL `.flprod` CGU products + sealed `HydrationManifest` sidecar.
 fn emit_all_flprod_artifacts(
-    fc: *Fcu<>,
-    products: *Vec<CguProduct<>>,
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
     primary_out_path: str,
 ) -> !DriverErr void {
     return error DriverErr.CompilationFailed while products.is_empty();
 
-    var manifest = HydrationManifest<>.new();
+    var manifest = HydrationManifest.new();
     let src_node = HydrateNodeId.from_index(0usize).unwrap();
 
     for i in 0usize..products.len() {
@@ -389,7 +389,7 @@ fn emit_all_flprod_artifacts(
             _ => return error DriverErr.LinkFailed,
         }
         let target_path = if i == 0usize {
-            String<>.from_str(primary_out_path)
+            String.from_str(primary_out_path)
         } else {
             let sym_name = if not p.header.exports.is_empty() {
                 fc.strings.get(p.header.exports.get(0usize).unwrap().name).unwrap_or("cgu")
@@ -415,7 +415,7 @@ fn emit_all_flprod_artifacts(
 
     if products.len() > 1usize {
         let _ = manifest.seal(fc.strings);
-        var rendered = String<>.new();
+        var rendered = String.new();
         let disp = HydrationManifestDisplay { manifest: manifest.ref, strings: fc.strings }
         std.fmt.format_into(rendered.ref, "{}\n", disp);
         let manifest_path = std.fmt.format("{}.manifest", primary_out_path);

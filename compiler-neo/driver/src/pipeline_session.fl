@@ -33,7 +33,7 @@ derive Clone, Copy for Projection;
 -- A user package may declare a structurally identical type or even give
 -- it the same qualified spelling. Only the registered sysroot can supply
 -- the private seal of a projection callback.
-fn compiler_decl(fc: *Fcu<>, input: luna_elab.UnitInput, ty: TermId, module: str, name: str) -> ?DeclId {
+fn compiler_decl(fc: *Fcu, input: luna_elab.UnitInput, ty: TermId, module: str, name: str) -> ?DeclId {
     return null while fc.pool.tag_of(ty) != RawTermTag.nominal_nullary;
     let d = DeclId.new(fc.pool.data_of(ty))?;
     let file = input.for_decl(d)?;
@@ -45,7 +45,7 @@ fn compiler_decl(fc: *Fcu<>, input: luna_elab.UnitInput, ty: TermId, module: str
 }
 
 fn callback_signature(
-    fc: *Fcu<>,
+    fc: *Fcu,
     input: luna_elab.UnitInput,
     target: DeclId,
     callback: DeclId,
@@ -101,7 +101,7 @@ fn callback_signature(
 
 -- Interface validation runs after the declaration and constant barriers,
 -- independently of whether this request will demand any concrete IIR.
-fn discover(fc: *Fcu<>, inputs: Slice<luna_elab.UnitInput>) -> !DriverErr Vec<Projection> {
+fn discover(fc: *Fcu, inputs: Slice<luna_elab.UnitInput>) -> !DriverErr Vec<Projection> {
     var plan = Vec<Projection>.new();
     var marked = std.collections.HashMap<DeclId, bool>.new();
     var pending = Vec<Tuple<DeclId, DeclId>>.new();
@@ -161,7 +161,7 @@ fn discover(fc: *Fcu<>, inputs: Slice<luna_elab.UnitInput>) -> !DriverErr Vec<Pr
 -- projection work. UnitInput stores borrows and is reconstructed at each
 -- invocation, after all vectors have moved to their final address.
 struct Sources {
-    files: Vec<luna_hir.FileHir<>>,
+    files: Vec<luna_hir.FileHir>,
     ranges: Vec<ExtraSlice>,
     links: Vec<?DeclId>,
     names: Vec<SymId>,
@@ -177,7 +177,7 @@ struct Sources {
 
 impl Sources {
     fn take(
-        files: Vec<luna_hir.FileHir<>>,
+        files: Vec<luna_hir.FileHir>,
         ranges: Vec<ExtraSlice>,
         links: Vec<?DeclId>,
         names: Vec<SymId>,
@@ -224,7 +224,7 @@ impl Sources {
     }
 }
 
-fn number(fc: *Fcu<>, n: u64) -> TermId {
+fn number(fc: *Fcu, n: u64) -> TermId {
     return fc.pool.alloc_term(RawTermTag.val_int, n.as(u32)) while n <= i32.MAX.as(u64);
     let low = n'bitvec[0..32].as(u32);
     let high = n'bitvec[32..64].as(u32);
@@ -234,7 +234,7 @@ fn number(fc: *Fcu<>, n: u64) -> TermId {
     fc.pool.intern(RawTermTag.val_int_big, 0u32, [2u32, low, high].as_slice())
 }
 
-fn handle(fc: *Fcu<>, unit: *IirUnit<>, job: Projection, session: *MetaSession) -> TermId {
+fn handle(fc: *Fcu, unit: *IirUnit, job: Projection, session: *MetaSession) -> TermId {
     let seal = fc.pool.intern(RawTermTag.val_nominal, 0u32, [job.seal.raw_u32(), u32.MAX, 0u32].as_slice());
     let words =
         [
@@ -250,14 +250,14 @@ fn handle(fc: *Fcu<>, unit: *IirUnit<>, job: Projection, session: *MetaSession) 
     fc.pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
 }
 
-fn snapshot(unit: *IirUnit<>, job: Projection) -> !DriverErr MetaSession where quote fc: *Fcu {
+fn snapshot(unit: *IirUnit, job: Projection) -> !DriverErr MetaSession where quote fc: *Fcu {
     var failed = false;
     var session =
         prepare_pipeline_session(
             fc,
             unit,
             |t| {
-                var label = String<>.new();
+                var label = String.new();
                 query_type.describe(fc, t.core, label.ref, 0usize)! {
                     _ => failed = true,
                 }
@@ -278,7 +278,7 @@ fn snapshot(unit: *IirUnit<>, job: Projection) -> !DriverErr MetaSession where q
 }
 
 fn run_callback(
-    unit: *IirUnit<>,
+    unit: *IirUnit,
     job: Projection,
     sources: *Sources,
     session: *MetaSession,
@@ -295,7 +295,7 @@ fn run_callback(
 
     var pt = luna_fcu.PerThread<fc>.new(0u8);
     let args = [handle(fc, unit, job, session)];
-    var diags = Vec<luna_base.CompilerDiag<>>.new();
+    var diags = Vec<luna_base.CompilerDiag>.new();
     let value = luna_elab.eval_frozen(pt.ref, read.view(), args.as_slice(), budget.ref, .input = input)# {
         luna_base.emit_diag(d) => frontend.record(diags.ref, d),
     }
@@ -354,16 +354,16 @@ impl Plan {
                     .artifacts
                     .push(
                         requests.ProjectionArtifact {
-                            symbol: String<>
+                            symbol: String
                                 .from_str(
                                     fc.strings.get(unit.symbol.*).ok_or(DriverErr.CompilationFailed)!,
                                 ),
                             instance: unit.content_hash.*,
-                            kind: String<>
+                            kind: String
                                 .from_str(fc.strings.get(record.kind).ok_or(DriverErr.CompilationFailed)!),
-                            name: String<>
+                            name: String
                                 .from_str(fc.strings.get(record.name).ok_or(DriverErr.CompilationFailed)!),
-                            content: String<>
+                            content: String
                                 .from_str(
                                     fc.strings.get(record.content).ok_or(DriverErr.CompilationFailed)!,
                                 ),
@@ -374,7 +374,7 @@ impl Plan {
     }
 }
 
-fn local_name(fc: *Fcu<>, unit: *IirUnit<>, index: usize) -> ?SymId {
+fn local_name(fc: *Fcu, unit: *IirUnit, index: usize) -> ?SymId {
     let local = unit.params.get(index)?.local?;
     let read = fc.decls.body(unit.key.decl.*)?;
     let row = read.view().locals_slice().get(local.index())?;
@@ -382,7 +382,7 @@ fn local_name(fc: *Fcu<>, unit: *IirUnit<>, index: usize) -> ?SymId {
     row.name
 }
 
-fn text(fc: *Fcu<>, value: str) -> !DriverErr SymId
+fn text(fc: *Fcu, value: str) -> !DriverErr SymId
 where
     outcomes
         modify(fc)
@@ -397,9 +397,9 @@ where
 }
 
 pub fn prepare_pipeline_session(
-    fc: *Fcu<>,
-    unit: *IirUnit<>,
-    describe: %c fn(TypeRef) -> String<>,
+    fc: *Fcu,
+    unit: *IirUnit,
+    describe: %c fn(TypeRef) -> String,
 ) -> !DriverErr MetaSession
 where
     c: Type.vars.Closure,
@@ -460,14 +460,14 @@ where
     MetaSession.pipeline(fc.pool, snapshot)
 }
 
-fn describe_test_type(t: TypeRef) -> String<> = std.fmt.format("type({})", t.core.raw_u32());
+fn describe_test_type(t: TypeRef) -> String = std.fmt.format("type({})", t.core.raw_u32());
 
 test only_verified_iir_can_supply_a_comptime_pipeline_snapshot {
     let decl = DeclId.new(0u32).unwrap();
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let t = TypeId.from_term(fc.ref.pool, TermId.ty_u64).unwrap();
     var unit =
-        IirUnit<>
+        IirUnit
             .new(
                 MonoKey { decl: decl, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.empty },
                 PhysicalCodegenKey {
@@ -490,7 +490,7 @@ test only_verified_iir_can_supply_a_comptime_pipeline_snapshot {
     var session = prepare_pipeline_session(fc.ref, unit.ref, describe_test_type).unwrap();
     unit.root = null;
 
-    var b = BodyIrBuilder<>.new(decl);
+    var b = BodyIrBuilder.new(decl);
     let id = b.push_expr(RawOp.lit_u64, session.id(), TypeRef.pure_core(TermId.ty_usize));
     let optional = fc.pool.alloc_term(RawTermTag.optional, TermId.ty_str.raw_u32());
     let args = [BodyOperand.decl(decl), .word(0u32), .word(1u32), .expr(id)];
@@ -522,7 +522,7 @@ test only_verified_iir_can_supply_a_comptime_pipeline_snapshot {
 test pipeline_contracts_are_checked_even_when_no_iir_is_requested {
     use engine.DriverEngine;
     let path = std.fmt.format("/tmp/luna-projection-{}.fl", std.process.id());
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let req = requests.SemanticRequest { path: path.as_str() }
     let invalid =
         [
@@ -550,7 +550,7 @@ test pipeline_contracts_are_checked_even_when_no_iir_is_requested {
     std.panic.assert_eq(result.exit_code, 0i32);
 }
 
-fn install_pipeline_bindings(engine: *engine.DriverEngine<>) {
+fn install_pipeline_bindings(engine: *engine.DriverEngine) {
     engine
         .set_overlay(
             "compiler-neo/driver/fixtures/wave5/sysroot/meta/lib.fl",
@@ -576,7 +576,7 @@ fn install_pipeline_bindings(engine: *engine.DriverEngine<>) {
 test pipeline_projection_accepts_an_evaluated_constant_and_the_registered_handle {
     use engine.DriverEngine;
     let path = std.fmt.format("/tmp/luna-projection-accepted-{}.fl", std.process.id());
-    var driver = DriverEngine<>.new(SessionOptions.default_options());
+    var driver = DriverEngine.new(SessionOptions.default_options());
     install_pipeline_bindings(driver.ref);
     let req = requests.SemanticRequest {
         path: path.as_str(),
@@ -600,7 +600,7 @@ test pipeline_projection_accepts_an_evaluated_constant_and_the_registered_handle
 test pipeline_dispatch_publishes_only_successful_verified_instances {
     use engine.DriverEngine;
     let path = std.fmt.format("/tmp/luna-projection-run-{}.fl", std.process.id());
-    var driver = DriverEngine<>.new(SessionOptions.default_options());
+    var driver = DriverEngine.new(SessionOptions.default_options());
     install_pipeline_bindings(driver.ref);
     let req = requests.SemanticRequest {
         path: path.as_str(),
@@ -655,7 +655,7 @@ test pipeline_dispatch_publishes_only_successful_verified_instances {
 test pipeline_dispatch_reaches_nested_declarations_and_concrete_call_edges {
     use engine.DriverEngine;
     let path = std.fmt.format("/tmp/luna-projection-mono-{}.fl", std.process.id());
-    var driver = DriverEngine<>.new(SessionOptions.default_options());
+    var driver = DriverEngine.new(SessionOptions.default_options());
     install_pipeline_bindings(driver.ref);
     let req = requests.SemanticRequest {
         path: path.as_str(),

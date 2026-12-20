@@ -16,8 +16,8 @@ use requests.{DriverErr, SemanticRequest}
 use std.path.{Path, join_paths}
 use std.prelude.*;
 
-fn canonical(path: str) -> !DriverErr String<> {
-    WorkspaceGraph<>.canonical_path(path)! {
+fn canonical(path: str) -> !DriverErr String {
+    WorkspaceGraph.canonical_path(path)! {
         _ => return error DriverErr.IoFailed,
     }
 }
@@ -27,18 +27,18 @@ fn parent(path: str) -> &path str {
     if dir.is_empty() { "." } else { dir.as_str() }
 }
 
-fn relative(from: str, to: str) -> String<> {
-    var a = Vec<String<>>.new();
-    var b = Vec<String<>>.new();
+fn relative(from: str, to: str) -> String {
+    var a = Vec<String>.new();
+    var b = Vec<String>.new();
     for part in from.split("/") {
         if not part.is_empty() {
-            a.push(String<>.from_str(part));
+            a.push(String.from_str(part));
         }
     }
 
     for part in to.split("/") {
         if not part.is_empty() {
-            b.push(String<>.from_str(part));
+            b.push(String.from_str(part));
         }
     }
 
@@ -47,7 +47,7 @@ fn relative(from: str, to: str) -> String<> {
         first += 1usize;
     }
 
-    var out = String<>.new();
+    var out = String.new();
     for i in first..a.len() {
         if i > first {
             out.push_str("/");
@@ -68,11 +68,11 @@ fn relative(from: str, to: str) -> String<> {
     out
 }
 
-fn read_text(path: str) -> !DriverErr String<> {
+fn read_text(path: str) -> !DriverErr String {
     let bytes = std.fs.read_str(path)! {
         _ => return error DriverErr.IoFailed,
     }
-    String<>.from_utf8(bytes.as_slice())! {
+    String.from_utf8(bytes.as_slice())! {
         _ => return error DriverErr.ManifestError,
     }
 }
@@ -85,7 +85,7 @@ fn publish(path: str, text: str) -> !DriverErr void {
     }
 }
 
-fn package_at(path: str) -> !DriverErr PackageManifest<> {
+fn package_at(path: str) -> !DriverErr PackageManifest {
     let text = read_text(path)!;
     parse_package_manifest(text.as_str(), path)! {
         _ => return error DriverErr.ManifestError,
@@ -97,23 +97,23 @@ fn compare(a: str, b: str) -> Order {
     str_as_bytes(a).cmp(bytes.ref)
 }
 
-fn copy_text(slot: *?String<>) -> ?String<> {
+fn copy_text(slot: *?String) -> ?String {
     let value? = slot.take() else { return null; }
-    let copied = String<>.from_str(value.as_str());
+    let copied = String.from_str(value.as_str());
     slot.* = value;
     copied
 }
 
-fn version(manifest: *PackageManifest<>) -> String<> {
-    copy_text(manifest.version).unwrap_or(String<>.from_str("0.0.0"))
+fn version(manifest: *PackageManifest) -> String {
+    copy_text(manifest.version).unwrap_or(String.from_str("0.0.0"))
 }
 
 struct Project {
-    graph: WorkspaceGraph<>,
-    manifests: Vec<PackageManifest<>>,
-    shared: Vec<DepSpec<>>,
-    root: String<>,
-    name: String<>,
+    graph: WorkspaceGraph,
+    manifests: Vec<PackageManifest>,
+    shared: Vec<DepSpec>,
+    root: String,
+    name: String,
     umbrella: bool,
     order: Vec<usize>,
 }
@@ -132,7 +132,7 @@ impl Project {
             _ => return error DriverErr.ManifestError,
         }
 
-        var docs = Vec<PackageManifest<>>.new();
+        var docs = Vec<PackageManifest>.new();
         var order = Vec<usize>.new();
         for i in 0usize..graph.packages.len() {
             let file = join_paths(graph.packages[i].root_dir.as_str(), "package.fl");
@@ -168,7 +168,7 @@ impl Project {
                 graph: graph,
                 manifests: docs,
                 shared: ws.shared_dependencies,
-                root: String<>.from_str(parent(file.as_str())),
+                root: String.from_str(parent(file.as_str())),
                 name: ws.name,
                 umbrella: true,
                 order: order,
@@ -177,13 +177,13 @@ impl Project {
 
         let (root, name) = do {
             let app = graph.packages[graph.primary_index];
-            (String<>.from_str(app.root_dir.as_str()), String<>.from_str(app.name.as_str()))
+            (String.from_str(app.root_dir.as_str()), String.from_str(app.name.as_str()))
         }
 
         Self {
             graph: graph,
             manifests: docs,
-            shared: Vec<DepSpec<>>.new(),
+            shared: Vec<DepSpec>.new(),
             root: root,
             name: name,
             umbrella: false,
@@ -242,7 +242,7 @@ impl Project {
         result
     }
 
-    fn effective(*self, dep: *DepSpec<>) -> &self &dep *DepSpec<> {
+    fn effective(*self, dep: *DepSpec) -> &self &dep *DepSpec {
         if dep.from_workspace.* {
             for i in 0usize..self.shared.len() {
                 let d = self.shared[i];
@@ -266,7 +266,7 @@ impl Project {
 
 struct Edge {
     dev: bool,
-    alias: String<>,
+    alias: String,
     target: ?usize,
 }
 
@@ -285,7 +285,7 @@ fn edges(p: *Project, i: usize) -> Vec<Edge> {
             let alias = dep.alias.as_str();
             let target = p.target(i, alias, dev);
             continue while target.is_none() and not p.effective(dep).is_sysroot_std.*;
-            out.push(Edge { dev: dev, alias: String<>.from_str(alias), target: target });
+            out.push(Edge { dev: dev, alias: String.from_str(alias), target: target });
         }
     }
 

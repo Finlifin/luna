@@ -66,15 +66,15 @@ fn active_backend(cmd: DriverCommand, opts: SessionOptions) -> BackendKind {
 }
 
 fn dump_or_emit_flow_ir(
-    fc: *Fcu<>,
-    dag: *PassDag<>,
-    atom_set: *AtomicCguSet<>,
+    fc: *Fcu,
+    dag: *PassDag,
+    atom_set: *AtomicCguSet,
     session: *LoweredSession,
     cmd: DriverCommand,
     req: SemanticRequest,
-    log: *String<>,
+    log: *String,
 ) -> !DriverErr i32 {
-    var rendered = String<>.from_str("(flow-program\n  ");
+    var rendered = String.from_str("(flow-program\n  ");
     let dag_disp = PassDagDisplay { dag: dag, strings: fc.strings }
     std.fmt.format_into(rendered.ref, "{}\n  ", dag_disp);
     let atom_disp = AtomicCguSetDisplay { set: atom_set, strings: fc.strings }
@@ -96,20 +96,20 @@ fn dump_or_emit_flow_ir(
 }
 
 fn dump_or_emit_mach_ir(
-    fc: *Fcu<>,
+    fc: *Fcu,
     session: *LoweredSession,
     cmd: DriverCommand,
     req: SemanticRequest,
     opts: SessionOptions,
-    log: *String<>,
+    log: *String,
 ) -> !DriverErr i32 {
-    var rendered = String<>.from_str("(mach-program");
+    var rendered = String.from_str("(mach-program");
     for i in 0usize..session.lowered.len() {
         let item = session.lowered[i];
         let mfunc =
             compile_flow_to_allocated_mach(session.units[item.unit_idx.*], item.flow, item.plan, opts)!;
         rendered.push_str("\n  ");
-        let disp = MachFuncDisplay<> {
+        let disp = MachFuncDisplay {
             func: mfunc.ref,
             strings: fc.strings,
             isa_mnemonic: x86_opcode_mnemonic,
@@ -127,13 +127,8 @@ fn dump_or_emit_mach_ir(
     0i32
 }
 
-fn render_flprod_bundle(
-    fc: *Fcu<>,
-    hgraph: *HydrationGraph<>,
-    products: *Vec<CguProduct<>>,
-    log: *String<>,
-) {
-    var rendered = String<>.from_str("(flprod-bundle\n  ");
+fn render_flprod_bundle(fc: *Fcu, hgraph: *HydrationGraph, products: *Vec<CguProduct>, log: *String) {
+    var rendered = String.from_str("(flprod-bundle\n  ");
     let hg_disp = HydrationGraphDisplay { graph: hgraph, strings: fc.strings }
     std.fmt.format_into(rendered.ref, "{}", hg_disp);
     for i in 0usize..products.len() {
@@ -146,19 +141,19 @@ fn render_flprod_bundle(
 }
 
 fn execute_wasm_track(
-    fc: *Fcu<>,
+    fc: *Fcu,
     session: *LoweredSession,
     cmd: DriverCommand,
     req: SemanticRequest,
     opts: SessionOptions,
-    log: *String<>,
+    log: *String,
 ) -> !DriverErr i32 {
     let (modules, products) = compile_wasm_products(fc, session)!;
     if cmd == .dump_cmd(.wasm) {
-        var rendered = String<>.from_str("(wasm-program");
+        var rendered = String.from_str("(wasm-program");
         for i in 0usize..modules.len() {
             rendered.push_str("\n  ");
-            let disp = WasmModuleDisplay<> { module: modules[i] }
+            let disp = WasmModuleDisplay { module: modules[i] }
             std.fmt.format_into(rendered.ref, "{}", disp);
         }
         rendered.push_str(")\n");
@@ -187,9 +182,9 @@ fn execute(
     req: SemanticRequest,
     opts: SessionOptions,
     bindings: *Bindings,
-    log: *String<>,
+    log: *String,
     .proj: ?*Project = null,
-    .sources: ?*SourceMap<> = null,
+    .sources: ?*SourceMap = null,
     .prof: ?*timings.PhaseTimings = null,
 ) -> !DriverErr i32
 where
@@ -203,7 +198,7 @@ where
     let entry_decl = if selected.is_some() { selected } else { main }
 
     let dag = build_track_pass_dag(fc, backend)!;
-    var atom_set = AtomicCguSet<>.new();
+    var atom_set = AtomicCguSet.new();
     var session =
         lower_all_units<
             fc>(pkg, selected, entry_decl, backend, opts, bindings, atom_set.ref, .prof = prof)!;
@@ -228,7 +223,7 @@ where
         entry_sym = lookup_unit_symbol(fc, session.units.as_slice(), ed);
     }
 
-    var facts = CguFactsTable<>.new();
+    var facts = CguFactsTable.new();
     var products =
         compile_x86_products(
             fc,
@@ -260,7 +255,7 @@ where
         let t_hyd = timings.mark_opt(prof);
         hydrate_and_publish_elf64(fc, products.ref, backend, opts, bin_path.as_str())!;
         timings.add_hydrate_us(prof, t_hyd);
-        var command = Command<>.new(bin_path.as_str());
+        var command = Command.new(bin_path.as_str());
         if req.run_args is args? do {
             let _ = command.args(args);
         }
@@ -300,7 +295,7 @@ fn run_tests(
     req: SemanticRequest,
     opts: SessionOptions,
     bindings: *Bindings,
-    log: *String<>,
+    log: *String,
 ) -> !DriverErr i32
 where
     quote fc: *Fcu,
@@ -328,16 +323,16 @@ where
         }
 
         let _dag = build_track_pass_dag(fc, backend)!;
-        var atom_set = AtomicCguSet<>.new();
+        var atom_set = AtomicCguSet.new();
         var session = lower_all_units<fc>(pkg, id, id, backend, opts, bindings, atom_set.ref)!;
         let entry_sym = lookup_unit_symbol(fc, session.units.as_slice(), id);
-        var facts = CguFactsTable<>.new();
+        var facts = CguFactsTable.new();
         var products =
             compile_x86_products(fc, session.ref, atom_set.ref, facts.ref, backend, opts, entry_sym)!;
         let work = Scratch.create(base.as_str())!;
         let bin_path = join_paths(work.path.as_str(), "test_bin");
         hydrate_and_publish_elf64(fc, products.ref, backend, opts, bin_path.as_str())!;
-        var command = Command<>.new(bin_path.as_str());
+        var command = Command.new(bin_path.as_str());
         let then = Instant.now();
         let report = command.output()! {
             _ => return error DriverErr.IoFailed,
@@ -380,7 +375,7 @@ fn test_roots(
     req: SemanticRequest,
     opts: SessionOptions,
     bindings: *Bindings,
-    payload: *String<>,
+    payload: *String,
 ) -> !DriverErr i32
 where
     quote fc: *Fcu,

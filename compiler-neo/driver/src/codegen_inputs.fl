@@ -19,11 +19,11 @@ use requests.DriverErr;
 use std.prelude.*;
 
 fn snapshot(
-    fc: *Fcu<>,
-    units: Slice<luna_iir.IirUnit<>>,
+    fc: *Fcu,
+    units: Slice<luna_iir.IirUnit>,
     cases: Vec<luna_iir.CodegenOptionCase>,
     .methods: Vec<luna_iir.CodegenMethod> = Vec<luna_iir.CodegenMethod>.new(),
-    .sources: ?*source_map.SourceMap<> = null,
+    .sources: ?*source_map.SourceMap = null,
     .full_debug: bool = false,
     .compute_digest: bool = true,
 ) -> &fc !DriverErr CodegenInfo {
@@ -201,11 +201,11 @@ fn snapshot(
 }
 
 test variadic_declarations_change_the_codegen_contract {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let abi = fc.ref.strings.intern("c").unwrap();
     let id = fc.ref.decls.add();
     std.panic.assert(fc.ref.decls.set_call_attributes(id, abi, false));
-    let empty = Vec<luna_iir.IirUnit<>>.new();
+    let empty = Vec<luna_iir.IirUnit>.new();
     let fixed = do {
         let info = snapshot(fc.ref, empty.as_slice(), Vec<luna_iir.CodegenOptionCase>.new()).unwrap();
         std.panic.assert(not info.declarations[id.index()].link.*.unwrap().is_variadic);
@@ -220,7 +220,7 @@ test variadic_declarations_change_the_codegen_contract {
 
 -- Discovery order varies across workers. Freeze one checked operation
 -- per declaration and ordinal, sorted by identity before CGU hashing.
-fn collect_intrinsics(unit: *IirUnit<>, out: *Vec<CodegenIntrinsic>) -> !DriverErr void {
+fn collect_intrinsics(unit: *IirUnit, out: *Vec<CodegenIntrinsic>) -> !DriverErr void {
     for i in 0usize..unit.inst_count() {
         let id = IirInstId.new(i.as(u32)).unwrap();
         continue while unit.op_of(id) != RawIirOp.intrinsic_op;
@@ -255,7 +255,7 @@ fn collect_intrinsics(unit: *IirUnit<>, out: *Vec<CodegenIntrinsic>) -> !DriverE
 }
 
 test resolved_intrinsics_collapse_duplicates_and_reject_conflicting_bindings {
-    var pool = luna_pool.SemanticPool<>.new();
+    var pool = luna_pool.SemanticPool.new();
     let id = DeclId.new(0u32).unwrap();
     let key = luna_iir.MonoKey {
         decl: id,
@@ -269,7 +269,7 @@ test resolved_intrinsics_collapse_duplicates_and_reject_conflicting_bindings {
         dispatch_hash: luna_base.Digest128.ZERO,
     }
     let ty = luna_pool.TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
-    var unit = IirUnit<>.new(key, physical, ty);
+    var unit = IirUnit.new(key, physical, ty);
     let env = luna_pool.RuntimeEnvId.empty;
     let span = luna_base.ItemRelSpan.direct(1u32, 1u32).unwrap();
     let values = [unit.append(RawIirOp.lit_u64, 47u64, ty, env, span)];
@@ -300,7 +300,7 @@ use luna_fcu.DeclSource;
 use luna_iir.{DebugLocal, DebugPosition, DebugRange, DebugTable}
 use source_map.SourceMap;
 
-fn position(map: *SourceMap<>, src: DeclSource, span: ItemRelSpan) -> !DriverErr DebugPosition {
+fn position(map: *SourceMap, src: DeclSource, span: ItemRelSpan) -> !DriverErr DebugPosition {
     let (byte, _)? = span.to_file_range(src.byte_origin) else { return DebugPosition {} }
     let offset = byte.as(usize);
     let index = map.byte_line_index(src.file, offset).ok_or(DriverErr.CompilationFailed)!;
@@ -313,9 +313,9 @@ fn position(map: *SourceMap<>, src: DeclSource, span: ItemRelSpan) -> !DriverErr
 }
 
 fn collect_debug(
-    fc: *Fcu<>,
-    unit: *IirUnit<>,
-    map: *SourceMap<>,
+    fc: *Fcu,
+    unit: *IirUnit,
+    map: *SourceMap,
     table: *DebugTable,
     hash: *Blake3Hasher,
     full: bool,
@@ -376,9 +376,9 @@ fn collect_debug(
 }
 
 fn collect_locals(
-    body: *luna_body_ir.BodyIr<>,
+    body: *luna_body_ir.BodyIr,
     src: DeclSource,
-    map: *SourceMap<>,
+    map: *SourceMap,
     anchor: DebugPosition,
 ) -> !DriverErr Vec<DebugLocal> {
     var locals = Vec<DebugLocal>.with_capacity(body.locals_slice().len());
@@ -418,7 +418,7 @@ test debug_dump_tracks_instructions_and_visible_stack_variables {
         var opts = requests.SessionOptions.default_options();
         opts.no_cache = true;
         opts.debug = if mode == 0usize { .lines } else { .full }
-        var driver = engine.DriverEngine<>.new(opts);
+        var driver = engine.DriverEngine.new(opts);
         let dump = driver.execute_semantic(.dump_cmd(.llvm), req).unwrap();
         std.panic.assert_eq(dump.exit_code, 0i32);
         let text = dump.payload.as_str();

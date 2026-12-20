@@ -202,7 +202,7 @@ impl BlockOrderScratch {
 }
 
 fn apply_block_order(
-    mfunc: *MachFunc<>,
+    mfunc: *MachFunc,
     bid: MachBlockId,
     order: Slice<MachInstId>,
     scratch: *BlockOrderScratch,
@@ -246,11 +246,11 @@ where
 }
 
 fn compile_flow_to_allocated_mach(
-    unit: *IirUnit<>,
-    flow: *FlowGraph<>,
-    plan: *AugmentPlan<>,
+    unit: *IirUnit,
+    flow: *FlowGraph,
+    plan: *AugmentPlan,
     opts: SessionOptions,
-) -> !DriverErr MachFunc<> {
+) -> !DriverErr MachFunc {
     let isel_cfg = IselConfig {
         call_conv: calling_conv_for(unit),
         features: x86_features_for(opts.target_cpu),
@@ -344,14 +344,14 @@ fn build_compiled_user_meta(
 }
 
 fn compile_x86_user_unit(
-    fc: *Fcu<>,
-    u: *IirUnit<>,
+    fc: *Fcu,
+    u: *IirUnit,
     item: *LoweredFlowUnit,
     backend: BackendKind,
     opts: SessionOptions,
     x86_feats: luna_target_x86_64.IsaFeatureMask,
     feat_superset: u64,
-) -> !DriverErr Tuple<CguProduct<>, CompiledUserMeta> {
+) -> !DriverErr Tuple<CguProduct, CompiledUserMeta> {
     let decl = u.key.decl.*;
     if backend == .tpde {
         let tcfg = TpdeConfig {
@@ -430,20 +430,20 @@ fn compile_x86_user_unit(
 }
 
 fn compile_x86_products(
-    fc: *Fcu<>,
+    fc: *Fcu,
     session: *LoweredSession,
-    atom_set: *AtomicCguSet<>,
-    facts: *CguFactsTable<>,
+    atom_set: *AtomicCguSet,
+    facts: *CguFactsTable,
     backend: BackendKind,
     opts: SessionOptions,
     entry_sym: ?SymId,
     .prof: ?*timings.PhaseTimings = null,
-) -> !DriverErr Vec<CguProduct<>>
+) -> !DriverErr Vec<CguProduct>
 where
     requires separated(fc, session),
 {
     let t_cg = timings.mark_opt(prof);
-    var products = Vec<CguProduct<>>.with_capacity(session.lowered.len() + 4usize);
+    var products = Vec<CguProduct>.with_capacity(session.lowered.len() + 4usize);
     var user_metas = Vec<CompiledUserMeta>.with_capacity(session.lowered.len());
     let x86_feats = x86_features_for(opts.target_cpu);
     let feat_superset = x86_feats.to_u64();
@@ -485,11 +485,11 @@ where
 }
 
 fn compile_wasm_products(
-    fc: *Fcu<>,
+    fc: *Fcu,
     session: *LoweredSession,
-) -> !DriverErr Tuple<Vec<luna_target_wasm.WasmModule<>>, Vec<CguProduct<>>> {
-    var modules = Vec<luna_target_wasm.WasmModule<>>.with_capacity(session.lowered.len());
-    var products = Vec<CguProduct<>>.with_capacity(session.lowered.len());
+) -> !DriverErr Tuple<Vec<luna_target_wasm.WasmModule>, Vec<CguProduct>> {
+    var modules = Vec<luna_target_wasm.WasmModule>.with_capacity(session.lowered.len());
+    var products = Vec<CguProduct>.with_capacity(session.lowered.len());
     for i in 0usize..session.lowered.len() {
         let item = session.lowered[i];
         let u = session.units[item.unit_idx.*];
@@ -513,7 +513,7 @@ fn compile_wasm_products(
     (modules, products)
 }
 
-fn merge_wasm_products(products: *Vec<CguProduct<>>) -> !DriverErr Vec<u8> {
+fn merge_wasm_products(products: *Vec<CguProduct>) -> !DriverErr Vec<u8> {
     var slices = Vec<Slice<u8>>.with_capacity(products.len());
     for i in 0usize..products.len() {
         let p = products.get_ref(i).unwrap();

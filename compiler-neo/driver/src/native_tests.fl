@@ -8,7 +8,7 @@ const REGRESSIONS: str = "compiler-neo/driver/fixtures/wave65";
 
 -- Capture the native process separately so a missing, repeated or out-of-order
 -- destructor cannot be hidden by the program's ordinary return value.
-fn trace_program(engine: *DriverEngine<>, req: SemanticRequest, expected: i32, trace: str) {
+fn trace_program(engine: *DriverEngine, req: SemanticRequest, expected: i32, trace: str) {
     let parent = std.env.temp_dir();
     let scratch = linker.Scratch.create(parent.as_str()).unwrap();
     let path = std.path.join_paths(scratch.path.as_str(), "trace");
@@ -17,7 +17,7 @@ fn trace_program(engine: *DriverEngine<>, req: SemanticRequest, expected: i32, t
     let reply = engine.execute_semantic(.build_cmd(.native_object), build).unwrap();
     std.panic.assert(reply.diagnostics.is_empty());
     std.panic.assert_eq(reply.exit_code, 0i32);
-    var command = std.process.Command<>.new(path.as_str());
+    var command = std.process.Command.new(path.as_str());
     let result = command.output().unwrap();
     std.panic.assert_eq(result.status.code().unwrap(), expected);
     std.panic.assert_eq(result.stdout_str().unwrap(), trace);
@@ -32,7 +32,7 @@ fn native(path: str, expected: i32, .sysroot: str = "", .fixtures: str = FIXTURE
         options.no_cache = true;
         options.jobs = if j == 0u8 { 1u16 } else { 4u16 }
         options.opt_level = j * 2u8;
-        var engine = DriverEngine<>.new(options);
+        var engine = DriverEngine.new(options);
         if trace is output? do {
             trace_program(engine.ref, req, expected, output);
             continue;
@@ -45,15 +45,15 @@ fn native(path: str, expected: i32, .sysroot: str = "", .fixtures: str = FIXTURE
 
 -- Follow the attribute group on a specific function. Intrinsics in the same
 -- module may legitimately have stronger postconditions.
-fn function_attributes(ir: str, prefix: str) -> String<> {
+fn function_attributes(ir: str, prefix: str) -> String {
     for line in ir.split("\n") {
         continue while not line.starts_with(prefix);
-        let (_, suffix)? = line.split_once(") #") else { return String<>.new(); }
+        let (_, suffix)? = line.split_once(") #") else { return String.new(); }
         let (index, _) = suffix.split_once(" ").unwrap();
         for row in ir.split("\n") {
             let group? = row.strip_prefix("attributes #") else { continue; }
             let (id, attrs) = group.split_once(" = ").unwrap();
-            return String<>.from_str(attrs) while id == index;
+            return String.from_str(attrs) while id == index;
         }
         std.panic.panic("missing LLVM attribute group");
     }
@@ -65,7 +65,7 @@ test native_byval_and_effectful_functions_keep_memory_and_control_contracts {
     native("byval.fl", 42i32, .fixtures = REGRESSIONS, .sysroot = root);
     var opts = SessionOptions.default_options();
     opts.no_cache = true;
-    var engine = DriverEngine<>.new(opts);
+    var engine = DriverEngine.new(opts);
     var req = SemanticRequest { path: "compiler-neo/driver/fixtures/wave65/byval.fl", sysroot: root }
     let dump = engine.execute_semantic(.dump_cmd(.llvm), req).unwrap();
     std.panic.assert_eq(dump.exit_code, 0i32);
@@ -108,7 +108,7 @@ test native_catch_folding_and_mutable_captures {
     native("mutable.fl", 42i32, .fixtures = REGRESSIONS);
     var options = SessionOptions.default_options();
     options.no_cache = true;
-    var engine = DriverEngine<>.new(options);
+    var engine = DriverEngine.new(options);
     let req = SemanticRequest { path: "compiler-neo/driver/fixtures/wave65/fold.fl" }
     let dump = engine.execute_semantic(.dump_cmd(.iir), req).unwrap();
     std.panic.assert_eq(dump.exit_code, 0i32);
@@ -161,7 +161,7 @@ test isolate_native_test_processes_and_filter_before_linking {
     var options = SessionOptions.default_options();
     options.jobs = 4u16;
     options.no_cache = true;
-    var engine = DriverEngine<>.new(options);
+    var engine = DriverEngine.new(options);
     var req = SemanticRequest { path: "compiler-neo/driver/fixtures/wave5/tests.fl" }
     let both = engine.execute_semantic(.test_cmd, req).unwrap();
     std.panic.assert_eq(both.exit_code, 1i32);
@@ -178,7 +178,7 @@ test isolate_native_test_processes_and_filter_before_linking {
 test failed_link_keeps_prior_executable_and_input {
     var options = SessionOptions.default_options();
     options.no_cache = true;
-    var engine = DriverEngine<>.new(options);
+    var engine = DriverEngine.new(options);
     let out = std.fmt.format("/tmp/luna-retain-{}", std.process.id());
     var req = SemanticRequest {
         path: "compiler-neo/driver/fixtures/wave5/loop.fl",
@@ -190,7 +190,7 @@ test failed_link_keeps_prior_executable_and_input {
     std.panic.assert_eq(report.exit_code, 1i32);
     std.panic.assert(report.payload.as_str().contains("unable to start"));
     let data = std.fs.read_str(req.output).unwrap();
-    std.panic.assert_eq(String<>.from_utf8(data.as_slice()).unwrap().as_str(), "previous output");
+    std.panic.assert_eq(String.from_utf8(data.as_slice()).unwrap().as_str(), "previous output");
     std.fs.remove_file(req.output).unwrap();
     req.output = "compiler-neo/driver/fixtures/wave5/./loop.fl";
     std.panic.assert(native_build.destination(req, ".o") matches error DriverErr.InvalidRequest);
@@ -206,7 +206,7 @@ test builtin_constructors_and_packed_layouts_cross_the_native_abi {
 test quote_storage_uses_exactly_the_non_global_parameters {
     native("quote.fl", 42i32);
     native("allocator_buffer.fl", 42i32);
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     var req = SemanticRequest { path: "compiler-neo/driver/fixtures/wave5/quote.fl" }
     let dump = engine.execute_semantic(.dump_cmd(.iir), req).unwrap();
     std.panic.assert(dump.payload.as_str().contains("(env-abi zero_default_alloc) (env-slots 0)"));
@@ -225,7 +225,7 @@ test quote_storage_uses_exactly_the_non_global_parameters {
 }
 
 test external_declarations_share_the_definition_calling_convention {
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let request = SemanticRequest {
         path: "compiler-neo/driver/fixtures/wave5/callconv.fl",
         sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
@@ -277,7 +277,7 @@ test optional_witnesses_preserve_outer_null_and_specialization {
     native("option_case.fl", 42i32, .sysroot = sysroot);
     native("option_generic.fl", 42i32, .sysroot = sysroot);
     native("option_specialized.fl", 42i32, .sysroot = sysroot);
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let req = SemanticRequest {
         path: "compiler-neo/driver/fixtures/wave5/option_specialized.fl",
         sysroot: sysroot,
@@ -317,9 +317,9 @@ test invalid_optional_witnesses_cannot_reach_llvm {
     -- even when no LLVM generation has been requested.
     var options = SessionOptions.default_options();
     options.no_cache = true;
-    var engine = DriverEngine<>.new(options);
+    var engine = DriverEngine.new(options);
     for i in 0usize..cases.len() {
-        var source = String<>.from_str(cases[i].*);
+        var source = String.from_str(cases[i].*);
         source.push_str(" pub fn empty() -> ?X { null }");
         std.fs.write_str(request.path, source.as_str()).unwrap();
         let checked = engine.execute_semantic(.check_cmd, request).unwrap();
@@ -357,7 +357,7 @@ test workspace_runs_each_selected_root_and_excludes_transitive_only_tests {
     let request = SemanticRequest { path: path }
     var opts = SessionOptions.default_options();
     opts.no_cache = true;
-    var engine = DriverEngine<>.new(opts);
+    var engine = DriverEngine.new(opts);
     let one = engine.execute_semantic(.test_cmd, request).unwrap();
     std.panic.assert_eq(one.exit_code, 0i32);
     std.panic.assert(one.payload.as_str().contains("test app_ok ... ok"));
@@ -389,7 +389,7 @@ test native_c_variadic_calls_preserve_the_fixed_prefix {
         path: "compiler-neo/driver/fixtures/wave65/varargs.fl",
         sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
     }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let invalid =
         [
             "use builtin.Any; ^attrs.abi(.c) fn send(n:i32, ...xs:Any); fn run() { send(); }",

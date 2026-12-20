@@ -17,10 +17,10 @@ const SOURCE: str = "-- 增量\npub fn inc(x:u32)->u32 { (x + 1u32) }\n";
 
 fn assert_snapshot(name: str, actual: str, implicit __file__: str) {
     let (dir, _)? = __file__.rsplit_once("/") else { std.panic.panic("no source directory"); }
-    var path = String<>.from_str(dir);
+    var path = String.from_str(dir);
     path.push_str("/../fixtures/");
     path.push_str(name);
-    let snapshot = Snapshot<>.from_file(path.as_str(), actual)! {
+    let snapshot = Snapshot.from_file(path.as_str(), actual)! {
         _ => std.panic.panic("read snapshot"),
     }
     if not snapshot.matches_snapshot() {
@@ -32,7 +32,7 @@ fn assert_snapshot(name: str, actual: str, implicit __file__: str) {
     }
 }
 
-fn trivia(out: *String<>, pieces: Slice<TriviaPiece>, side: str) {
+fn trivia(out: *String, pieces: Slice<TriviaPiece>, side: str) {
     for i in 0usize..pieces.len() {
         let piece = pieces[i].*;
         out.push_str(side);
@@ -46,17 +46,17 @@ fn trivia(out: *String<>, pieces: Slice<TriviaPiece>, side: str) {
 }
 
 test lex_snapshot {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("inc.fl", SOURCE)! {
         _ => std.panic.panic("map"),
     }
-    var pool = StringPool<>.new();
-    var diagnostics = Vec<CompilerDiag<>>.new();
+    var pool = StringPool.new();
+    var diagnostics = Vec<CompilerDiag>.new();
     let tokens = scan<map.ref, file>(pool.ref, diagnostics.ref)! {
         _ => std.panic.panic("tokens"),
     }
     std.panic.assert(diagnostics.is_empty());
-    var out = String<>.new();
+    var out = String.new();
     for i in 0usize..tokens.len() {
         let id = TokenId.new(i.as(u32)).unwrap();
         trivia(out.ref, tokens.leading_trivia(id), "< ");

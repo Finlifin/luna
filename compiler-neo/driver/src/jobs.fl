@@ -38,7 +38,7 @@ enum Stage {
 }
 
 struct Job {
-    root: *Fcu<>,
+    root: *Fcu,
     source: UnitInput,
     decl: DeclId,
     stage: Stage,
@@ -87,7 +87,7 @@ impl Task for Job {
     }
 }
 
-fn signatures_inline(fc: *Fcu<>, inputs: Slice<UnitInput>) -> !DriverErr void {
+fn signatures_inline(fc: *Fcu, inputs: Slice<UnitInput>) -> !DriverErr void {
     var submitted = Vec<DeclId>.new();
     do {
         var pt = PerThread<fc>.new(0u8);
@@ -111,7 +111,7 @@ fn signatures_inline(fc: *Fcu<>, inputs: Slice<UnitInput>) -> !DriverErr void {
     }
 }
 
-fn signatures(fc: *Fcu<>, inputs: Slice<UnitInput>, threads: *ThreadPool<Job>) -> !DriverErr void {
+fn signatures(fc: *Fcu, inputs: Slice<UnitInput>, threads: *ThreadPool<Job>) -> !DriverErr void {
     var submitted = Vec<DeclId>.new();
     var group = TaskGroup<Job>.new();
     for i in 0usize..inputs.len() {
@@ -133,7 +133,7 @@ fn signatures(fc: *Fcu<>, inputs: Slice<UnitInput>, threads: *ThreadPool<Job>) -
     }
 }
 
-fn index_impls(fc: *Fcu<>, inputs: Slice<UnitInput>) -> !DriverErr void {
+fn index_impls(fc: *Fcu, inputs: Slice<UnitInput>) -> !DriverErr void {
     var builder = ImplIndexBuilder.new();
     var pending = Vec<luna_elab.SignatureObligation>.new();
     var failed = false;
@@ -206,7 +206,7 @@ fn check_layouts(inputs: Slice<UnitInput>) -> !DriverErr void where quote fc: *F
 }
 
 fn analyze_single_worker(
-    fc: *Fcu<>,
+    fc: *Fcu,
     inputs: Slice<UnitInput>,
     fuel: u64,
     discard: bool,
@@ -322,7 +322,7 @@ fn analyze_single_worker(
     }
 
     if unavailable.is_empty() {
-        var diagnostics = Vec<luna_base.CompilerDiag<>>.new();
+        var diagnostics = Vec<luna_base.CompilerDiag>.new();
         let checked = checks.finish(fc)# {
             emit_diag(d) => frontend.record(diagnostics.ref, d),
         }
@@ -365,7 +365,7 @@ fn analyze_single_worker(
 }
 
 fn analyze(
-    fc: *Fcu<>,
+    fc: *Fcu,
     inputs: Slice<UnitInput>,
     jobs: u16,
     fuel: u64,
@@ -509,7 +509,7 @@ fn analyze(
     -- No public consumer may use a private batch until its calls
     -- to other modules have discharged all latent conditions.
     if unavailable.is_empty() {
-        var diagnostics = Vec<luna_base.CompilerDiag<>>.new();
+        var diagnostics = Vec<luna_base.CompilerDiag>.new();
         let checked = checks.finish(fc)# {
             emit_diag(d) => frontend.record(diagnostics.ref, d),
         }
@@ -569,7 +569,7 @@ fn analyze(
 }
 
 fn elaborate(
-    fc: *Fcu<>,
+    fc: *Fcu,
     inputs: Slice<UnitInput>,
     threads: *ThreadPool<Job>,
     batch: Slice<Pending>,
@@ -596,7 +596,7 @@ test failed_private_groups_do_not_hide_independent_interface_errors {
     for i in 0usize..counts.len() {
         var opts = requests.SessionOptions.default_options();
         opts.jobs = counts[i].*;
-        var compiler = engine.DriverEngine<>.new(opts);
+        var compiler = engine.DriverEngine.new(opts);
         compiler.set_overlay(req.path, source).unwrap();
         let failed = compiler.execute_semantic(.check_cmd, req).unwrap();
         std.panic.assert_eq(failed.exit_code, 1i32);
@@ -642,7 +642,7 @@ test package_private_effects_are_sealed_before_interface_checks {
     for i in 0usize..workers.len() {
         var opts = requests.SessionOptions.default_options();
         opts.jobs = workers[i].*;
-        var compiler = engine.DriverEngine<>.new(opts);
+        var compiler = engine.DriverEngine.new(opts);
         for j in 0usize..sources.len() {
             std.fs.write_str(provider.as_str(), sources[j].*).unwrap();
             let response = compiler.execute_semantic(.check_cmd, req).unwrap();

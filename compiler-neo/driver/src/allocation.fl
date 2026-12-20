@@ -11,7 +11,7 @@ use luna_iir.AllocationContract;
 use luna_pool.RawTermTag;
 use std.prelude.*;
 
-fn singleton(fc: *Fcu<>, file: UnitInput, alias: DeclId) -> ?GlobalRuntimeId {
+fn singleton(fc: *Fcu, file: UnitInput, alias: DeclId) -> ?GlobalRuntimeId {
     let ty = fc.decls.signature(alias)?.term();
     return null while fc.pool.tag_of(ty) != RawTermTag.nominal;
     let allocator = DeclId.new(fc.pool.extra_word(ty, 0usize)?)?;
@@ -38,7 +38,7 @@ fn singleton(fc: *Fcu<>, file: UnitInput, alias: DeclId) -> ?GlobalRuntimeId {
     null
 }
 
-fn bound_policy(fc: *Fcu<>, pkg: PackageId, files: Slice<UnitInput>) -> ?AllocationContract {
+fn bound_policy(fc: *Fcu, pkg: PackageId, files: Slice<UnitInput>) -> ?AllocationContract {
     for i in 0usize..files.len() {
         let input = files[i].*;
         continue while input.hir.pkg.* != pkg;

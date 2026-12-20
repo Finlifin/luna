@@ -8,13 +8,13 @@ use requests.DriverErr;
 use source_map.FileId;
 use std.prelude.*;
 
-fn child(fc: *Fcu<>, core: TermId, index: usize, out: *String<>, depth: usize) -> !DriverErr void {
+fn child(fc: *Fcu, core: TermId, index: usize, out: *String, depth: usize) -> !DriverErr void {
     let value = fc.pool.extra_word(core, index).ok_or(DriverErr.CompilationFailed)!;
     let term = TermId.from_raw(value).ok_or(DriverErr.CompilationFailed)!;
     describe(fc, term, out, depth + 1usize)
 }
 
-fn describe(fc: *Fcu<>, core: TermId, out: *String<>, depth: usize) -> !DriverErr void {
+fn describe(fc: *Fcu, core: TermId, out: *String, depth: usize) -> !DriverErr void {
     return error DriverErr.CompilationFailed while depth > 128usize;
     let pool = fc.pool;
     let tag = pool.tag_of(core);
@@ -64,13 +64,7 @@ fn describe(fc: *Fcu<>, core: TermId, out: *String<>, depth: usize) -> !DriverEr
     presentation.render(fc, core, out, depth)
 }
 
-fn describe_effect(
-    fc: *Fcu<>,
-    core: TermId,
-    index: usize,
-    out: *String<>,
-    depth: usize,
-) -> !DriverErr usize {
+fn describe_effect(fc: *Fcu, core: TermId, index: usize, out: *String, depth: usize) -> !DriverErr usize {
     let pool = fc.pool;
     var position = index;
     let raw = pool.extra_word(core, position).ok_or(DriverErr.CompilationFailed)!;
@@ -97,7 +91,7 @@ fn describe_effect(
     position
 }
 
-fn describe_signature(fc: *Fcu<>, core: TermId, out: *String<>, depth: usize) -> !DriverErr void {
+fn describe_signature(fc: *Fcu, core: TermId, out: *String, depth: usize) -> !DriverErr void {
     let pool = fc.pool;
     let tag = pool.tag_of(core);
     let function = tag == RawTermTag.function;
@@ -130,7 +124,7 @@ fn describe_signature(fc: *Fcu<>, core: TermId, out: *String<>, depth: usize) ->
     return child(fc, core, 0usize, out, depth);
 }
 
-fn infer(fc: *Fcu<>, file: FileId, pos: usize, binding: ?SymId) -> !DriverErr ?String<> {
+fn infer(fc: *Fcu, file: FileId, pos: usize, binding: ?SymId) -> !DriverErr ?String {
     var size = usize.MAX;
     var best: ?TypeRef = null;
     for i in 0usize..fc.decls.len() {
@@ -162,7 +156,7 @@ fn infer(fc: *Fcu<>, file: FileId, pos: usize, binding: ?SymId) -> !DriverErr ?S
     }
 
     let ty? = best else { return null; }
-    var out = String<>.new();
+    var out = String.new();
     describe(fc, ty.core, out.ref, 0usize)!;
 
     if ty.has_runtime_env() {

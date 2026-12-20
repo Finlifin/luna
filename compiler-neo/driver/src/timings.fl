@@ -47,15 +47,15 @@ struct PhaseTimings {
     product_count: usize,
 }
 
-fn format_ms_2dp(us: u64) -> String<> {
+fn format_ms_2dp(us: u64) -> String {
     let whole = us / 1000u64;
     let frac = us % 1000u64 / 10u64;
     if frac < 10u64 { std.fmt.format("{}.0{}", whole, frac) } else { std.fmt.format("{}.{}", whole, frac) }
 }
 
-fn format_pct_1dp(part_us: u64, total_us: u64) -> String<> {
+fn format_pct_1dp(part_us: u64, total_us: u64) -> String {
     if total_us == 0u64 {
-        return String<>.from_str("0.0");
+        return String.from_str("0.0");
     }
     let tenths = part_us.as(u128) * 1000u128 / total_us.as(u128);
     let whole = (tenths / 10u128).as(u64);
@@ -63,7 +63,7 @@ fn format_pct_1dp(part_us: u64, total_us: u64) -> String<> {
     std.fmt.format("{}.{}", whole, frac)
 }
 
-fn append_row(out: *String<>, label: str, us: u64, total_us: u64) {
+fn append_row(out: *String, label: str, us: u64, total_us: u64) {
     let ms_txt = format_ms_2dp(us);
     let pct_txt = format_pct_1dp(us, total_us);
     out.push_str("  ");
@@ -121,8 +121,8 @@ impl PhaseTimings {
         start.elapsed().as_micros().as(u64)
     }
 
-    fn render(*self, total_us: u64) -> String<> {
-        var out = String<>.new();
+    fn render(*self, total_us: u64) -> String {
+        var out = String.new();
         let total_ms = format_ms_2dp(total_us);
         std
             .fmt

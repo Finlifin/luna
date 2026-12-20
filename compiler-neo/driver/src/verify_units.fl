@@ -48,7 +48,7 @@ fn applied_bound(
     for i in 0usize..file.hir.node(declaration.node).unwrap().children.len_usize() {
         let child = file.hir.child(declaration.node, i).unwrap();
         continue while not (file.hir.node(child).unwrap().element matches .clause(.outcomes_clause));
-        var unit = UnitElab<>.new(required);
+        var unit = UnitElab.new(required);
         unit.spec_instance = (iface, owner);
         let checked = luna_elab.elaborate_contract(pt, file, unit.ref)# {
             emit_diag(d) => fc.report(d),
@@ -84,7 +84,7 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
         } else {
             continue while not (clause matches .clause(.outcomes_clause) or .clause(.requires_clause));
         }
-        var unit = UnitElab<>.new(id);
+        var unit = UnitElab.new(id);
         var reported = false;
         var methods = Vec<DeclId>.new();
         let checked = luna_elab.elaborate_contract(pt, input, unit.ref, .scalar_specs = methods.ref)# {
@@ -107,7 +107,7 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
             },
         }
 
-        var diagnostics = Vec<luna_base.CompilerDiag<>>.new();
+        var diagnostics = Vec<luna_base.CompilerDiag>.new();
         let encoded = luna_verify.checked_contract_data<fc>(unit.ref.body.body)# {
             emit_diag(d) => frontend.record(diagnostics.ref, d),
         }
@@ -126,8 +126,8 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
             -- Keep public scalar calls intact in a separate recipe. The
             -- ordinary pass above is authoritative for checks and effects.
             let body = unit.ref.body.body;
-            var abstract_unit = UnitElab<>.new(id);
-            var symbolic: ?*BodyIr<> = null;
+            var abstract_unit = UnitElab.new(id);
+            var symbolic: ?*BodyIr = null;
             if not methods.is_empty() and body.contracts.outcomes_exprs.len.* == 1u32 {
                 let replay = luna_elab
                     .elaborate_contract(pt, input, abstract_unit.ref, .abstract_scalars = true)# {
@@ -177,7 +177,7 @@ fn register(pt: *PerThread<fc>, input: UnitInput, id: DeclId) -> !DriverErr void
         }
 
         if owner.modifiers.is_spec and paths.is_empty() {
-            var unit = UnitElab<>.new(id);
+            var unit = UnitElab.new(id);
             if luna_elab.view_decision(pt, input, unit.ref) is root? do {
                 let decision = luna_verify
                     .append_view_decision(fc.pool, unit.ref.body.body, root, words.ref)! {
@@ -256,14 +256,14 @@ fn check_exit(
     -- inner receiver methods too, as a local wrapper can expand to a
     -- call on an imported component.
     var methods = Vec<DeclId>.new();
-    var expanded = UnitElab<>.new(decl);
+    var expanded = UnitElab.new(decl);
     let local = luna_elab.elaborate_contract(pt, input, expanded.ref, .scalar_specs = methods.ref)# {
         emit_diag(_) => {},
     }
     local! {
         _ => return null,
     }
-    var abstract_unit = UnitElab<>.new(decl);
+    var abstract_unit = UnitElab.new(decl);
     let replay = luna_elab
         .elaborate_contract(
             pt,
@@ -277,7 +277,7 @@ fn check_exit(
     replay! {
         _ => return null,
     }
-    var diagnostics = Vec<luna_base.CompilerDiag<>>.new();
+    var diagnostics = Vec<luna_base.CompilerDiag>.new();
     let checked = do {
         let guard = fc.decls.body(decl).ok_or(DriverErr.CompilationFailed)!;
         luna_verify
@@ -328,7 +328,7 @@ fn certify(
     batch: Slice<Pending>,
     private_group: bool,
     checks: ?*luna_verify.CallbackChecks,
-) -> #emit_diag !QueryErr Vec<VerifyOutput<>> where quote fc: *Fcu {
+) -> #emit_diag !QueryErr Vec<VerifyOutput> where quote fc: *Fcu {
     var guards = Vec<BodyRead>.new();
     for i in 0usize..batch.len() {
         let job = batch[i];
@@ -337,7 +337,7 @@ fn certify(
         guards.push(fc.decls.body(id).ok_or(QueryErr.Failed)!);
     }
 
-    var bodies = Vec<*BodyIr<>>.new();
+    var bodies = Vec<*BodyIr>.new();
     var scopes = Vec<luna_resolution.BodyAssumptions>.new();
     for i in 0usize..guards.len() {
         let job = batch[i].*;
@@ -382,7 +382,7 @@ fn certify(
                 .hir = hir,
                 .assumptions = scopes.get_ref(0usize),
             )#;
-    var outputs = Vec<VerifyOutput<>>.new();
+    var outputs = Vec<VerifyOutput>.new();
     outputs
         .push(
             checked! {
@@ -469,7 +469,7 @@ test independent_contract_failures_retain_their_declaration_spans {
     for i in 0usize..counts.len() {
         var opts = requests.SessionOptions.default_options();
         opts.jobs = counts[i].*;
-        var compiler = engine.DriverEngine<>.new(opts);
+        var compiler = engine.DriverEngine.new(opts);
         compiler.set_overlay(req.path, source).unwrap();
         let failed = compiler.execute_semantic(.check_cmd, req).unwrap();
         std.panic.assert_eq(failed.exit_code, 1i32);
@@ -493,7 +493,7 @@ test public_body_failures_do_not_suppress_independent_checks {
     for i in 0usize..counts.len() {
         var opts = requests.SessionOptions.default_options();
         opts.jobs = counts[i].*;
-        var compiler = engine.DriverEngine<>.new(opts);
+        var compiler = engine.DriverEngine.new(opts);
         compiler.set_overlay(req.path, source).unwrap();
         let failed = compiler.execute_semantic(.check_cmd, req).unwrap();
         std.panic.assert_eq(failed.exit_code, 1i32);
@@ -540,7 +540,7 @@ test opaque_string_borrows_remain_read_only_through_wrappers {
 test inherent_quote_contract_receives_the_selected_substitution {
     let path = std.fmt.format("/tmp/quote-contract-{}.fl", std.process.id());
     let req = requests.SemanticRequest { path: path.as_str() }
-    var compiler = engine.DriverEngine<>.new(requests.SessionOptions.default_options());
+    var compiler = engine.DriverEngine.new(requests.SessionOptions.default_options());
     let source =
         "struct Bucket where T, quote a:lift *u32 {} "
         "impl Bucket<T,a> where T, quote a:lift *u32 { "
@@ -555,7 +555,7 @@ test inherent_quote_contract_receives_the_selected_substitution {
 test receiver_quote_identity_waits_for_method_instantiation {
     let path = std.fmt.format("/tmp/quote-identity-{}.fl", std.process.id());
     let req = requests.SemanticRequest { path: path.as_str() }
-    var compiler = engine.DriverEngine<>.new(requests.SessionOptions.default_options());
+    var compiler = engine.DriverEngine.new(requests.SessionOptions.default_options());
     let source =
         "struct Key where quote x:lift Type.vars.Any {} static token:u32 = 1u32; "
         "pure comptime fn same(quote x:lift Type.vars.Any) -> bool { Key<x> == Key<token.ref> } "

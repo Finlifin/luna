@@ -35,7 +35,7 @@ where
 {
     pub options: SessionOptions,
     pub backend: LlvmBackend,
-    fs: Vfs<>,
+    fs: Vfs,
     overlay_count: usize,
     state: resident.Session,
 }
@@ -50,7 +50,7 @@ where
         Self {
             options: options,
             backend: LlvmBackend.new(),
-            fs: Vfs<>.new(),
+            fs: Vfs.new(),
             overlay_count: 0usize,
             state: resident.Session.new(),
         }
@@ -103,7 +103,7 @@ where
         removed
     }
 
-    pub fn read_text(*self, path: str) -> !DriverErr String<> {
+    pub fn read_text(*self, path: str) -> !DriverErr String {
         let full = project.absolute(path)!;
         self.fs.read_text(full.as_str())! {
             _ => return error DriverErr.IoFailed,
@@ -205,9 +205,9 @@ where
 
     fn try_response(
         *self,
-        result: DriverResponse<>,
+        result: DriverResponse,
     ) -> ![AllocErr, DriverErr] DriverResponse<.A = A, .allocator = alloc> {
-        var diags = Vec<CompilerDiag<>, .A = A, .allocator = alloc>.new();
+        var diags = Vec<CompilerDiag, .A = A, .allocator = alloc>.new();
         diags.try_append(result.ref.diagnostics)!;
         var artifacts = Vec<requests.ProjectionArtifact, .A = A, .allocator = alloc>.new();
         artifacts.try_append(result.ref.artifacts)!;

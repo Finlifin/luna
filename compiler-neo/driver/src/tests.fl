@@ -6,7 +6,7 @@ test driver_engine_default_options {
     let opts = SessionOptions.default_options();
     std.panic.assert_eq(opts.opt_level, 0u8);
     std.panic.assert_eq(opts.format, OutputFormat.text);
-    let eng = DriverEngine<>.new(opts);
+    let eng = DriverEngine.new(opts);
     std.panic.assert_eq(eng.backend.llvm_major_version, 0u32);
 }
 
@@ -14,9 +14,9 @@ use requests.{DriverCommand, DriverErr}
 use std.mem.ArenaAllocator;
 
 test driver_snapshot_response_ownership {
-    var arena = ArenaAllocator<>.new();
+    var arena = ArenaAllocator.new();
     var engine =
-        DriverEngine<.A = ArenaAllocator<>, .allocator = arena.ref>.new(SessionOptions.default_options());
+        DriverEngine<.A = ArenaAllocator, .allocator = arena.ref>.new(SessionOptions.default_options());
     let path = "compiler-neo/base/src/lib.fl";
     let ast = engine.execute(DriverCommand.dump_cmd(.ast), path)! {
         _ => std.panic.panic("file dump"),

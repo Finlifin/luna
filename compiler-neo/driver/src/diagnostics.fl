@@ -17,18 +17,18 @@ fn severity(level: Severity) -> str =
         .help => "help",
     }
 
-fn location(map: *SourceMap<>, file: FileId, byte: usize) -> ?Tuple<usize, usize> {
+fn location(map: *SourceMap, file: FileId, byte: usize) -> ?Tuple<usize, usize> {
     let line = map.byte_line_index(file, byte)?;
     let scalar = map.byte_to_char(file, byte)?;
     (line + 1usize, scalar - map.line(file, line)?.char_start + 1usize)
 }
 
-fn encoded_span(map: *SourceMap<>, span: DiagSpan) -> ?String<> {
+fn encoded_span(map: *SourceMap, span: DiagSpan) -> ?String {
     let start = span.start.as(usize);
     let end = span.end().as(usize).min(map.text(span.file)?.len());
     let (line, col) = location(map, span.file, start)?;
     let (end_line, end_col) = location(map, span.file, end)?;
-    var out = String<>.from_str("{\"file\":");
+    var out = String.from_str("{\"file\":");
     json_quote(out.ref, map.name(span.file)?);
     std
         .fmt
@@ -45,7 +45,7 @@ fn encoded_span(map: *SourceMap<>, span: DiagSpan) -> ?String<> {
     out
 }
 
-fn fixes(out: *String<>, map: *SourceMap<>, diag: *CompilerDiag<>) {
+fn fixes(out: *String, map: *SourceMap, diag: *CompilerDiag) {
     out.push_str(",\"suggestions\":[");
     var comma = false;
     for i in 0usize..diag.suggestions.len() {
@@ -69,7 +69,7 @@ fn fixes(out: *String<>, map: *SourceMap<>, diag: *CompilerDiag<>) {
     out.push_char(']');
 }
 
-fn details(out: *String<>, map: *SourceMap<>, diag: *CompilerDiag<>) {
+fn details(out: *String, map: *SourceMap, diag: *CompilerDiag) {
     out.push_str(",\"labels\":[");
     var comma = false;
     var unlocated = Vec<usize>.new();
@@ -123,7 +123,7 @@ fn details(out: *String<>, map: *SourceMap<>, diag: *CompilerDiag<>) {
     fixes(out, map, diag);
 }
 
-fn emit_record(out: *String<>, map: *SourceMap<>, diag: *CompilerDiag<>, event: bool) {
+fn emit_record(out: *String, map: *SourceMap, diag: *CompilerDiag, event: bool) {
     out.push_char('{');
     if event {
         out.push_str("\"kind\":\"diagnostic\",");
@@ -158,7 +158,7 @@ fn emit_record(out: *String<>, map: *SourceMap<>, diag: *CompilerDiag<>, event: 
 
     details(out, map, diag);
     out.push_str(",\"rendered\":");
-    var plain = String<>.new();
+    var plain = String.new();
     render_diag_to_writer(diag, map, plain.ref, .color = .never)! {
         _ => {
             out.push_str("null}");
@@ -170,7 +170,7 @@ fn emit_record(out: *String<>, map: *SourceMap<>, diag: *CompilerDiag<>, event: 
     out.push_char('}');
 }
 
-fn concise(out: *String<>, map: *SourceMap<>, diag: *CompilerDiag<>) {
+fn concise(out: *String, map: *SourceMap, diag: *CompilerDiag) {
     let span = diag.primary.*;
     if location(map, span.file, span.start.as(usize)) is (line, col)? do {
         std.fmt.format_into(out, "{}:{}:{}: ", map.name(span.file).unwrap_or(""), line, col);
@@ -191,7 +191,7 @@ struct Counts {
     omitted: usize = 0usize,
 }
 
-fn counts(reply: *DriverResponse<>, limit: usize) -> Counts {
+fn counts(reply: *DriverResponse, limit: usize) -> Counts {
     var values = Counts { omitted: reply.diagnostics.len().saturating_sub(limit) }
     for i in 0usize..reply.diagnostics.len() {
         reply.diagnostics[i].severity.* match {
@@ -204,9 +204,9 @@ fn counts(reply: *DriverResponse<>, limit: usize) -> Counts {
 }
 
 fn summary(
-    out: *String<>,
+    out: *String,
     command: str,
-    reply: *DriverResponse<>,
+    reply: *DriverResponse,
     limit: usize,
     micros: u64,
     format: OutputFormat,
@@ -284,13 +284,13 @@ fn summary(
 -- Rich text is streamed to the terminal by the caller. For that format
 -- only the omission notice and summary are returned here.
 pub fn diagnostic_report(
-    reply: *DriverResponse<>,
+    reply: *DriverResponse,
     command: str,
     format: OutputFormat,
     limit: usize,
     micros: u64,
-) -> String<> {
-    var out = String<>.new();
+) -> String {
+    var out = String.new();
     if format == .json {
         summary(out.ref, command, reply, limit, micros, format);
         out.push_str(",\"diagnostics\":[");
@@ -331,27 +331,22 @@ pub fn diagnostic_report(
 test report_preserves_warning_identity_scalar_positions_and_full_counts {
     use luna_base.diag_codes;
     use rpc_json.Json;
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("主.fl", "a😃x\n语句");
     let dep = map.add("dep.fl", "name");
     let span = DiagSpan.new(file, 5u32, 5u32);
-    var warning = CompilerDiag<>.new(diag_codes.W2901, .warning, span, "redundant");
+    var warning = CompilerDiag.new(diag_codes.W2901, .warning, span, "redundant");
     warning.try_add_label(DiagSpan.new(dep, 0u32, 4u32), "earlier").unwrap();
     warning.try_add_help("remove parentheses").unwrap();
     warning.try_add_help("another tip").unwrap();
     warning.try_add_suggestion(span, "x", "simplify").unwrap();
-    var list = Vec<CompilerDiag<>>.new();
+    var list = Vec<CompilerDiag>.new();
     list.push(warning);
     list
         .push(
-            CompilerDiag<>.new(diag_codes.E2901, .error_sev, DiagSpan.new(file, 0u32, 1u32), "body failed"),
+            CompilerDiag.new(diag_codes.E2901, .error_sev, DiagSpan.new(file, 0u32, 1u32), "body failed"),
         );
-    let reply = DriverResponse<> {
-        exit_code: 1i32,
-        payload: String<>.new(),
-        sources: map,
-        diagnostics: list,
-    }
+    let reply = DriverResponse { exit_code: 1i32, payload: String.new(), sources: map, diagnostics: list }
     let json = diagnostic_report(reply.ref, "check", .json, 1usize, 1234u64);
     let value = Json.parse(json.as_str()).unwrap();
     std.panic.assert_eq(value.natural(0usize, "schema_version"), 1usize);

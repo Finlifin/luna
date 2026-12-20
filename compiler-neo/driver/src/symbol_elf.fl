@@ -110,8 +110,8 @@ impl Image {
 }
 
 struct Symbol {
-    name: String<>,
-    display: String<>,
+    name: String,
+    display: String,
     start: u64,
     size: u64,
 }
@@ -146,7 +146,7 @@ fn lookup(image: Image, pc: ?u64, want: str) -> ?Vec<Symbol> {
             continue while raw.is_empty();
             let text = symbols.decode(raw.as_str()) match {
                 decoded? => decoded.display,
-                null => String<>.from_str(raw.as_str()),
+                null => String.from_str(raw.as_str()),
             }
 
             continue while pc.is_none() and raw.as_str() != want and text.as_str() != want;
@@ -158,7 +158,7 @@ fn lookup(image: Image, pc: ?u64, want: str) -> ?Vec<Symbol> {
     found
 }
 
-fn hex_into(out: *String<>, value: u64) {
+fn hex_into(out: *String, value: u64) {
     let digits = "0123456789abcdef";
     if value >= 16u64 {
         hex_into(out, value / 16u64);
@@ -167,7 +167,7 @@ fn hex_into(out: *String<>, value: u64) {
     out.push_str(digits.slice(n, n + 1u64).unwrap());
 }
 
-fn show(out: *String<>, image: Image, item: *Symbol, pc: u64, format: OutputFormat) {
+fn show(out: *String, image: Image, item: *Symbol, pc: u64, format: OutputFormat) {
     let site = image.debug(pc);
     if format matches .json or .jsonl {
         out.push_str("{\"symbol\":");
@@ -214,7 +214,7 @@ fn show(out: *String<>, image: Image, item: *Symbol, pc: u64, format: OutputForm
     }
 }
 
-fn render(req: SemanticRequest, format: OutputFormat, fs: *Vfs<>) -> !DriverErr String<> {
+fn render(req: SemanticRequest, format: OutputFormat, fs: *Vfs) -> !DriverErr String {
     var pc: ?u64 = null;
     if req.filter != "--lookup" {
         pc = address(req.entry).ok_or(DriverErr.InvalidRequest)!;
@@ -234,15 +234,15 @@ fn render(req: SemanticRequest, format: OutputFormat, fs: *Vfs<>) -> !DriverErr 
         hits
             .push(
                 Symbol {
-                    name: String<>.new(),
-                    display: String<>.from_str("(unknown)"),
+                    name: String.new(),
+                    display: String.from_str("(unknown)"),
                     start: addr,
                     size: 0u64,
                 },
             );
     }
 
-    var out = String<>.new();
+    var out = String.new();
     if format == .json {
         out.push_str("{\"items\":[");
     }

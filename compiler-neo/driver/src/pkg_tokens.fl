@@ -21,12 +21,12 @@ struct Tokens {
 
 impl Tokens {
     fn scan(path: str, src: str) -> &src !DriverErr Self {
-        var map = SourceMap<>.new();
+        var map = SourceMap.new();
         let file = map.add(path, src)! {
             _ => return error DriverErr.IoFailed,
         }
-        var diagnostics = Vec<CompilerDiag<>>.new();
-        var pool = StringPool<>.new();
+        var diagnostics = Vec<CompilerDiag>.new();
+        var pool = StringPool.new();
         let tokens = frontend.scan<map.ref, file>(pool.ref, diagnostics.ref)! {
             _ => return error DriverErr.ManifestError,
         }

@@ -14,11 +14,11 @@ use std.prelude.*;
 
 fn resolve(
     tree: *AstTree<map, file>,
-    pool: *StringPool<>,
+    pool: *StringPool,
     package: PackageId,
     name: SymId,
-    diagnostics: *Vec<CompilerDiag<>>,
-) -> !ResolveErr ResolvedPackageSet<> where quote map: *SourceMap, quote file: FileId {
+    diagnostics: *Vec<CompilerDiag>,
+) -> !ResolveErr ResolvedPackageSet where quote map: *SourceMap, quote file: FileId {
     resolve_file(tree, pool, package, name)# {
         emit_diag(diag) => record(diagnostics, diag),
     }
@@ -26,12 +26,12 @@ fn resolve(
 
 fn lower(
     tree: *AstTree<map, file>,
-    resolved: *ResolvedPackageSet<>,
-    pool: *StringPool<>,
+    resolved: *ResolvedPackageSet,
+    pool: *StringPool,
     package: PackageId,
     module: ModuleId,
-    diagnostics: *Vec<CompilerDiag<>>,
-) -> FileHir<> where quote map: *SourceMap, quote file: FileId {
+    diagnostics: *Vec<CompilerDiag>,
+) -> FileHir where quote map: *SourceMap, quote file: FileId {
     lower_file_to_hir(tree, resolved, pool, package, module)# {
         emit_diag(diag) => record(diagnostics, diag),
     }
@@ -39,22 +39,22 @@ fn lower(
 
 fn dump_hir(
     tree: *AstTree<map, file>,
-    pool: *StringPool<>,
-    diagnostics: *Vec<CompilerDiag<>>,
-) -> !DriverErr String<> where quote map: *SourceMap, quote file: FileId {
+    pool: *StringPool,
+    diagnostics: *Vec<CompilerDiag>,
+) -> !DriverErr String where quote map: *SourceMap, quote file: FileId {
     let pkg = PackageId.new(0u16).unwrap();
     let name = pool.intern("dump")! {
         _ => return error DriverErr.CompilationFailed,
     }
     var resolved = resolve(tree, pool, pkg, name, diagnostics)! {
         _ => {
-            return String<>.new() while frontend.has_errors(diagnostics);
+            return String.new() while frontend.has_errors(diagnostics);
             return error DriverErr.CompilationFailed;
         },
     }
     let module? = resolved.tree.module_for_file(file) else { return error DriverErr.CompilationFailed; }
     let hir = lower(tree, resolved.ref, pool, pkg, module, diagnostics);
-    var out = String<>.new();
+    var out = String.new();
     dump_hir_sexpr(hir.ref, pool, out.ref)! {
         _ => return error DriverErr.CompilationFailed,
     }

@@ -17,7 +17,7 @@ fn configuration(path: str) -> !DriverErr ?FormatConfig {
             let text = std.fs.read_to_string(config.as_str())! {
                 _ => return error DriverErr.IoFailed,
             }
-            let settings = FormatSettings<>.parse(text.as_str())! {
+            let settings = FormatSettings.parse(text.as_str())! {
                 _ => return error DriverErr.ManifestError,
             }
             let relative =
@@ -30,40 +30,40 @@ fn configuration(path: str) -> !DriverErr ?FormatConfig {
     FormatConfig.default_config()
 }
 
-fn response(text: String<>, code: i32) -> DriverResponse<> {
-    DriverResponse<> {
+fn response(text: String, code: i32) -> DriverResponse {
+    DriverResponse {
         exit_code: code,
         payload: text,
-        sources: source_map.SourceMap<>.new(),
-        diagnostics: Vec<CompilerDiag<>>.new(),
+        sources: source_map.SourceMap.new(),
+        diagnostics: Vec<CompilerDiag>.new(),
     }
 }
 
-fn format_file(path: str, source: str, mode: FormatMode) -> !DriverErr DriverResponse<> {
+fn format_file(path: str, source: str, mode: FormatMode) -> !DriverErr DriverResponse {
     let style? = configuration(path)! else {
         if mode == .stdout {
-            return response(String<>.from_str(source), 0i32);
+            return response(String.from_str(source), 0i32);
         }
-        return response(String<>.new(), 0i32);
+        return response(String.new(), 0i32);
     }
     let formatted = format_source(source, style.ref)! {
         _ => return error DriverErr.CompilationFailed,
     }
     return response(formatted.text, 0i32) while mode == .stdout;
-    return response(String<>.new(), 0i32) while not formatted.changed;
+    return response(String.new(), 0i32) while not formatted.changed;
     if mode == .check {
         return response(formatted.unified(source, path), 1i32);
     }
-    var label = String<>.from_str(path);
+    var label = String.from_str(path);
     label.push_str("\n");
     response(label, 1i32)
 }
 
-fn check_directory(path: str, mode: FormatMode, fs: *vfs_kit.Vfs<>) -> !DriverErr DriverResponse<> {
-    var paths = Vec<String<>>.new();
+fn check_directory(path: str, mode: FormatMode, fs: *vfs_kit.Vfs) -> !DriverErr DriverResponse {
+    var paths = Vec<String>.new();
     project.directory(path, paths.ref, 0usize, .include_manifests = true)!;
     paths.as_slice().sort_unstable_by(|a, b| a.cmp_ref(b));
-    var out = String<>.new();
+    var out = String.new();
     var code = 0i32;
     for i in 0usize..paths.len() {
         let file = paths[i].as_str();
@@ -83,7 +83,7 @@ fn check_directory(path: str, mode: FormatMode, fs: *vfs_kit.Vfs<>) -> !DriverEr
 test directory_check_reads_sorted_overlays_without_mutating_files {
     let dir = std.fmt.format("/tmp/w6fmt-{}", std.process.id());
     std.fs.create_dir(dir.as_str()).unwrap();
-    var fs = vfs_kit.Vfs<>.new();
+    var fs = vfs_kit.Vfs.new();
     let a = std.fmt.format("{}/a.fl", dir.as_str());
     let b = std.fmt.format("{}/package.fl", dir.as_str());
     let text = "pub fn f() {}\n";

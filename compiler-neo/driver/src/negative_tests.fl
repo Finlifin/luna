@@ -10,7 +10,7 @@ use std.prelude.*;
 fn repair(code: u16, invalid: str, valid: str, .detail: str = "", .sysroot: str = "") {
     let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
     let path = std.fmt.format("/tmp/luna-verify-{}-{}-{}.fl", std.process.id(), code, stamp);
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let request = requests.SemanticRequest { path: path.as_str(), sysroot: sysroot }
     std.fs.write_str(path.as_str(), invalid).unwrap();
     let rejected = engine.execute_semantic(.check_cmd, request).unwrap();
@@ -261,8 +261,8 @@ test comptime_purity_is_a_declared_promise_not_an_implicit_runtime_footprint {
     );
 }
 
-fn cycle(count: u32) -> String<> {
-    var source = String<>.new();
+fn cycle(count: u32) -> String {
+    var source = String.new();
     source.push_str("pub fn ext() -> u32 { 1u32 }\n");
     for i in 0u32..count {
         source.push_str(std.fmt.format("fn f{}() -> u32 ", i).as_str());
@@ -401,7 +401,7 @@ test only_direct_observation_inherits_a_value_receiver_contract {
     let path = std.fmt.format("/tmp/luna-receiver-{}-{}.fl", std.process.id(), stamp);
     var options = SessionOptions.default_options();
     options.no_cache = true;
-    var engine = DriverEngine<>.new(options);
+    var engine = DriverEngine.new(options);
     let req = requests.SemanticRequest {
         path: path.as_str(),
         sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
@@ -442,7 +442,7 @@ test projected_constant_orders_dependencies_and_rejects_member_cycles {
 
 test initializers_collect_independent_cycles_without_cascading_into_the_reader {
     let path = std.fmt.format("/tmp/luna-const-cycles-{}.fl", std.process.id());
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let req = requests.SemanticRequest { path: path.as_str() }
     engine.set_overlay(req.path, "const A:u32 = A; const B:u32 = B; pub const C:u32 = A + B;").unwrap();
     let broken = engine.execute_semantic(.check_cmd, req).unwrap();
@@ -457,9 +457,9 @@ test initializers_collect_independent_cycles_without_cascading_into_the_reader {
     std.panic.assert_eq(engine.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
 }
 
-fn verification_report(input: str, code: luna_base.DiagCode, name: str) -> requests.DriverResponse<> {
+fn verification_report(input: str, code: luna_base.DiagCode, name: str) -> requests.DriverResponse {
     let path = std.fmt.format("/tmp/verify-report-{}-{}.fl", std.process.id(), code.number);
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     engine.set_overlay(path.as_str(), input).unwrap();
     let reply = engine.execute(.check_cmd, path.as_str()).unwrap();
     std.panic.assert_eq(reply.exit_code, 1i32);
@@ -698,7 +698,7 @@ test abstract_spec_inputs_do_not_disappear_at_a_pure_call {
 test splice_reports_the_generator_failure_once_at_the_use_site {
     let path = std.fmt.format("/tmp/code-generator-{}.fl", std.process.id());
     let req = requests.SemanticRequest { path: path.as_str() }
-    var compiler = engine.DriverEngine<>.new(requests.SessionOptions.default_options());
+    var compiler = engine.DriverEngine.new(requests.SessionOptions.default_options());
     let source =
         "comptime fn emit(x:u32) -> <|-u32> { let n = 42u32 / x; '(n) }\n"
         "pub fn main() -> u32 { ~<emit(0u32)> }";
@@ -808,7 +808,7 @@ fn callback_modules(first: str, second: str) {
     std.fs.write_str(provider.as_str(), once).unwrap();
     std.fs.write_str(consumer.as_str(), consume.as_str()).unwrap();
     let req = requests.SemanticRequest { path: root.as_str() }
-    var compiler = DriverEngine<>.new(SessionOptions.default_options());
+    var compiler = DriverEngine.new(SessionOptions.default_options());
     std.panic.assert_eq(compiler.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
 
     -- The declaration is unchanged. Only its body starts requiring
@@ -1149,7 +1149,7 @@ test reflected_fields_preserve_declared_and_escaping_origins {
         path: path.as_str(),
         sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
     }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let rec = "struct View { pub data:*i32, pub n:i32, } ";
     let tag = "enum View { none, item(*i32,i32), } ";
     let by_record = "pub fn make(ptr:*i32) -> View { meta.construct_struct(View, (ptr, 1i32)) }";
@@ -1206,7 +1206,7 @@ test tuple_patterns_preserve_input_fields_without_relabelling_reordered_borrows 
         path: path.as_str(),
         sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
     }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let bad = "pub fn leak(x:*u32,y:*u32) -> &x *u32 { let (a,b) = (y,x); a }";
     engine.set_overlay(req.path, bad).unwrap();
     let rejected = engine.execute_semantic(.check_cmd, req).unwrap();
@@ -1228,7 +1228,7 @@ test effect_overrides_apply_only_to_the_trait_method_being_checked {
         path: path.as_str(),
         sysroot: "compiler-neo/driver/fixtures/wave5/sysroot",
     }
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
     let base =
         "struct Holder { v:u32, other:u32, } trait Sink where T { "
         "spec fn bound(*self) -> MemoryEffect { read(self'refcell) } "
@@ -1271,7 +1271,7 @@ test concrete_calls_use_the_selected_spec_effect_without_inventing_writes {
         "fn touch(*self) where outcomes Self.as(Sink).bound(self); } "
         "impl Sink for Holder { spec fn bound(*self) -> MemoryEffect { ";
     let call = " } fn touch(*self) {} } pub fn run() { PTR.touch(); }";
-    var engine = DriverEngine<>.new(SessionOptions.default_options());
+    var engine = DriverEngine.new(SessionOptions.default_options());
 
     let bad = std.fmt.format("{}{}{}", defs, "write(self'refcell)", call);
     engine.set_overlay(req.path, bad.as_str()).unwrap();
@@ -1303,7 +1303,7 @@ test reachability_diagnostic_keeps_fields_from_other_files {
         "pub fn expose(x:*Outer) -> *u32 { x.inner.value.* }";
     std.fs.write_str(consumer.as_str(), source).unwrap();
     let req = requests.SemanticRequest { path: root.as_str() }
-    var compiler = DriverEngine<>.new(SessionOptions.default_options());
+    var compiler = DriverEngine.new(SessionOptions.default_options());
     let bad = compiler.execute_semantic(.check_cmd, req).unwrap();
     for file in [consumer.as_str(), model.as_str(), entry.as_str(), manifest.as_str()] {
         std.fs.remove_file(file).unwrap();
@@ -1519,8 +1519,8 @@ test callback_argument_proofs_cover_error_payloads_and_captured_slots {
     repair(7306u16, retain.as_str(), read.as_str());
 }
 
-fn assemble(prefix: str, clause: str, suffix: str) -> String<> {
-    var source = String<>.new();
+fn assemble(prefix: str, clause: str, suffix: str) -> String {
+    var source = String.new();
     source.push_str(prefix);
     source.push_str(clause);
     source.push_str(suffix);

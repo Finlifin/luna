@@ -11,7 +11,7 @@ use std.prelude.*;
 
 use rpc_status.RpcErr;
 
-fn failure(id: str, e: RpcErr) -> String<> {
+fn failure(id: str, e: RpcErr) -> String {
     let (code, message) = e match {
         .Parse => (-32700i32, "Parse error"),
         .InvalidRequest => (-32600i32, "Invalid Request"),
@@ -22,7 +22,7 @@ fn failure(id: str, e: RpcErr) -> String<> {
         .RequestFailed => (-32803i32, "Request failed"),
         .ContentModified => (-32801i32, "Content modified"),
     }
-    var body = String<>.from_str("{\"jsonrpc\":\"2.0\",\"id\":");
+    var body = String.from_str("{\"jsonrpc\":\"2.0\",\"id\":");
     body.push_str(id);
     body.push_str(",\"error\":{\"code\":");
     std.fmt.format_into(body.ref, "{}", code);
@@ -33,32 +33,32 @@ fn failure(id: str, e: RpcErr) -> String<> {
 }
 
 struct Session {
-    protocol: String<>,
-    sysroot: String<>,
-    cache_dir: String<>,
+    protocol: String,
+    sysroot: String,
+    cache_dir: String,
     initialized: bool = false,
     shutdown: bool = false,
     finished: bool = false,
     status: i32 = 0i32,
     documents: Vec<lsp.Document> = Vec<lsp.Document>.new(),
-    notifications: Vec<String<>> = Vec<String<>>.new(),
+    notifications: Vec<String> = Vec<String>.new(),
 }
 
 impl Session {
     fn route(
         *self,
-        engine: *DriverEngine<>,
+        engine: *DriverEngine,
         packet: *Json,
         method: str,
         params: ?usize,
         notification: bool,
-    ) -> !RpcErr String<> {
+    ) -> !RpcErr String {
         let editor = self.protocol.as_str() == "lsp";
         if method == "exit" and notification {
             self.status.* = if editor and not self.shutdown.* { 1i32 } else { 0i32 }
             self.finished.* = true;
 
-            return String<>.new();
+            return String.new();
         }
         return error RpcErr.InvalidRequest while self.shutdown.*;
 
@@ -78,17 +78,17 @@ impl Session {
             self.shutdown.* = true;
             self.finished.* = not editor;
 
-            return String<>.from_str(if editor { "null" } else { "{}" });
+            return String.from_str(if editor { "null" } else { "{}" });
         }
         if editor {
             return lsp.route(self, engine, packet, method, params, notification);
         }
 
-        return String<>.new() while notification;
+        return String.new() while notification;
         mcp.route(self, engine, packet, method, params)
     }
 
-    fn handle(*self, engine: *DriverEngine<>, input: str) -> String<> {
+    fn handle(*self, engine: *DriverEngine, input: str) -> String {
         let packet? = Json.parse(input) else { return failure("null", .Parse); }
         let top = 0usize;
         return failure(
@@ -99,7 +99,7 @@ impl Session {
         let method? = packet.text(top, "method") else { return failure("null", .InvalidRequest); }
         let mut_id = packet.field(top, "id");
         let notify = mut_id.is_none();
-        var id = String<>.new();
+        var id = String.new();
 
         if mut_id is i? do {
             packet.kind(i) match {
@@ -113,7 +113,7 @@ impl Session {
         let params = packet.field(top, "params");
         if params is p? do {
             if not (packet.kind(p) matches .object? or .nil?) {
-                return String<>.new() while notify;
+                return String.new() while notify;
 
                 return failure(id.as_str(), .InvalidParams);
             }
@@ -121,14 +121,14 @@ impl Session {
 
         let result = self.route(engine, packet.ref, method, params, notify)! {
             e => {
-                return String<>.new() while notify;
+                return String.new() while notify;
 
                 return failure(id.as_str(), e);
             },
         }
 
         return result while notify;
-        var body = String<>.from_str("{\"jsonrpc\":\"2.0\",\"id\":");
+        var body = String.from_str("{\"jsonrpc\":\"2.0\",\"id\":");
         body.push_str(id.as_str());
         body.push_str(",\"result\":");
         body.push_str(result.as_str());
@@ -137,16 +137,11 @@ impl Session {
     }
 }
 
-pub fn serve_stdio(
-    engine: *DriverEngine<>,
-    protocol: str,
-    .cache_dir: str = "",
-    .sysroot: str = "",
-) -> i32 {
+pub fn serve_stdio(engine: *DriverEngine, protocol: str, .cache_dir: str = "", .sysroot: str = "") -> i32 {
     var session = Session {
-        protocol: String<>.from_str(protocol),
-        sysroot: String<>.from_str(sysroot),
-        cache_dir: String<>.from_str(cache_dir),
+        protocol: String.from_str(protocol),
+        sysroot: String.from_str(sysroot),
+        cache_dir: String.from_str(cache_dir),
     }
 
     let editor = protocol == "lsp";
@@ -184,11 +179,11 @@ pub fn serve_stdio(
 }
 
 test rpc_lifecycle_rejects_invalid_transitions_and_preserves_request_ids {
-    var engine = DriverEngine<>.new(requests.SessionOptions.default_options());
+    var engine = DriverEngine.new(requests.SessionOptions.default_options());
     var session = Session {
-        protocol: String<>.from_str("lsp"),
-        sysroot: String<>.new(),
-        cache_dir: String<>.new(),
+        protocol: String.from_str("lsp"),
+        sysroot: String.new(),
+        cache_dir: String.new(),
     }
     let pre =
         session

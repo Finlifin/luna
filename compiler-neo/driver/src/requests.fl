@@ -178,11 +178,11 @@ derive Clone, Copy, Eq, Debug for DriverCommand;
 -- These strings own their bytes. FCU symbol IDs and VM handles never
 -- escape into the client response.
 pub struct ProjectionArtifact {
-    pub symbol: String<>,
+    pub symbol: String,
     pub instance: luna_base.Digest256,
-    pub kind: String<>,
-    pub name: String<>,
-    pub content: String<>,
+    pub kind: String,
+    pub name: String,
+    pub content: String,
 }
 
 pub struct DriverResponse
@@ -193,8 +193,8 @@ where
 {
     pub exit_code: i32,
     pub payload: String<.A = A, .allocator = allocator>,
-    pub sources: SourceMap<>,
-    pub diagnostics: Vec<CompilerDiag<>, .A = A, .allocator = allocator>,
+    pub sources: SourceMap,
+    pub diagnostics: Vec<CompilerDiag, .A = A, .allocator = allocator>,
     pub artifacts: Vec<
         ProjectionArtifact,
         .A = A,

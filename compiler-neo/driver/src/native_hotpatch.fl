@@ -81,7 +81,7 @@ impl FileStatStamp {
 }
 
 struct WatchDirStamp {
-    path: String<>,
+    path: String,
     dev: u64,
     ino: u64,
     nlink: u64,
@@ -93,7 +93,7 @@ struct WatchDirStamp {
 }
 
 struct SnapFile {
-    path: String<>,
+    path: String,
     text_hash: Digest128,
     stat: FileStatStamp,
     is_primary_pkg: bool,
@@ -122,9 +122,9 @@ struct HotpatchSnapshot {
     saved_sec: i64,
     single_no_sysroot: bool,
     primary_pkg_raw: u16,
-    primary_pkg_name: String<>,
-    primary_entry_path: String<>,
-    manifest_path: String<>,
+    primary_pkg_name: String,
+    primary_entry_path: String,
+    manifest_path: String,
     manifest_hash: Digest128,
     manifest_stat: FileStatStamp,
     watch_dirs: Vec<WatchDirStamp>,
@@ -226,7 +226,7 @@ fn compute_owner_meta_digest(owner: HirOwnerRecord, name_str: str) -> Digest128 
 
 -- Position-independent ABI signature hash (excludes `DeclId` / `PackageId` / `ModuleId`
 -- so an isolated dirty-module compilation proves exact ABI parity with the cold link).
-fn compute_pos_indep_abi_hash(pool: *SemanticPool<>, unit: *IirUnit<>) -> Digest128 {
+fn compute_pos_indep_abi_hash(pool: *SemanticPool, unit: *IirUnit) -> Digest128 {
     var h = Blake3Hasher.new();
     h.write_str("flhp-pos-indep-abi/v1");
     let link = unit.link_attrs.*;
@@ -276,9 +276,9 @@ fn compute_config_digest(
 
 fn hex_nibble(v: u8) -> char = char.from_digit(v.as(u32), 16u32).unwrap();
 
-fn digest128_hex(d: Digest128) -> String<> {
+fn digest128_hex(d: Digest128) -> String {
     let bytes = d.bytes;
-    var out = String<>.with_capacity(32usize);
+    var out = String.with_capacity(32usize);
     for i in 0usize..16usize {
         let b = bytes[i].*;
         out.push_char(hex_nibble(b.wrapping_shr(4u32)));
@@ -287,7 +287,7 @@ fn digest128_hex(d: Digest128) -> String<> {
     out
 }
 
-fn snapshot_path(cache_dir: str, opts: SessionOptions, req: SemanticRequest, output_path: str) -> String<> {
+fn snapshot_path(cache_dir: str, opts: SessionOptions, req: SemanticRequest, output_path: str) -> String {
     var h = Blake3Hasher.new();
     h.write_str("flhp-snap-path/v1");
     let abi = compiler_abi_hash(opts.target).bytes;
@@ -353,7 +353,7 @@ fn stat_file_stamp(path: str) -> ?FileStatStamp {
     }
 }
 
-fn read_file_text_opt(path: str) -> ?String<> {
+fn read_file_text_opt(path: str) -> ?String {
     std.fs.read_to_string(path)! {
         _ => return null,
     }
@@ -408,7 +408,7 @@ fn stat_watch_dir(dir_path: str) -> ?WatchDirStamp {
     return null while not md.is_dir();
     let fp = fingerprint_dir_visible_entries(dir_path)?;
     WatchDirStamp {
-        path: String<>.from_str(dir_path),
+        path: String.from_str(dir_path),
         dev: md.dev(),
         ino: md.inode(),
         nlink: md.nlink(),
@@ -420,10 +420,10 @@ fn stat_watch_dir(dir_path: str) -> ?WatchDirStamp {
     }
 }
 
-fn detect_manifest_path(req_path: str, primary_entry_path: str) -> String<> {
+fn detect_manifest_path(req_path: str, primary_entry_path: str) -> String {
     if not req_path.is_empty() {
         let abs_req = project.absolute(req_path)! {
-            _ => String<>.new(),
+            _ => String.new(),
         }
         if not abs_req.is_empty() {
             if abs_req.as_str().ends_with("/package.fl") or abs_req.as_str() == "package.fl" {
@@ -446,7 +446,7 @@ fn detect_manifest_path(req_path: str, primary_entry_path: str) -> String<> {
             }
         }
     }
-    String<>.new()
+    String.new()
 }
 
 fn push_unique_watch_dir(dirs: *Vec<WatchDirStamp>, dir_path: str) {
@@ -539,12 +539,12 @@ fn read_file_stat_cur(cur: *Cursor) -> ?FileStatStamp {
     FileStatStamp { dev: dev, ino: ino, size: size, mtime_sec: mtime_sec, ctime_sec: ctime_sec }
 }
 
-fn read_str_cur(cur: *Cursor) -> ?String<> {
+fn read_str_cur(cur: *Cursor) -> ?String {
     let len = read_u32_cur(cur)?.as(usize);
     let slice = cur.take(len)! {
         _ => return null,
     }
-    String<>.from_utf8(slice)! {
+    String.from_utf8(slice)! {
         _ => return null,
     }
 }
@@ -774,7 +774,7 @@ fn is_eligible_hotpatch_build(
     is_eligible_hotpatch_req(cmd, req, opts) and proj.roots.len() == 1usize
 }
 
-fn product_is_single_leaf_text(prod: *CguProduct<>) -> bool {
+fn product_is_single_leaf_text(prod: *CguProduct) -> bool {
     return false while prod.header.key.*.kind != .fn_unit;
     prod.payload match {
         .native_sections { sections, relocs, debug_bytes: _ } => {
@@ -787,11 +787,11 @@ fn product_is_single_leaf_text(prod: *CguProduct<>) -> bool {
 }
 
 fn build_snap_owner(
-    fc: *Fcu<>,
+    fc: *Fcu,
     decl: DeclId,
     owner: HirOwnerRecord,
     session: *native_pipeline_lower.LoweredSession,
-    products: *Vec<CguProduct<>>,
+    products: *Vec<CguProduct>,
     low_to_cgu: Slice<u32>,
 ) -> SnapOwner {
     let name_str = fc.strings.get(owner.name).unwrap_or("");
@@ -845,11 +845,11 @@ fn build_snap_owner(
 }
 
 fn persist_hotpatch_snapshot(
-    fc: *Fcu<>,
+    fc: *Fcu,
     proj: *Project,
-    sources: *SourceMap<>,
+    sources: *SourceMap,
     session: *native_pipeline_lower.LoweredSession,
-    products: *Vec<CguProduct<>>,
+    products: *Vec<CguProduct>,
     cmd: DriverCommand,
     req: SemanticRequest,
     opts: SessionOptions,
@@ -920,7 +920,7 @@ fn persist_hotpatch_snapshot(
         watch_source_dirs = true;
     } else if not req.path.is_empty() {
         let abs_req = project.absolute(req.path)! {
-            _ => String<>.new(),
+            _ => String.new(),
         }
         if not abs_req.is_empty() {
             if stat_watch_dir(abs_req.as_str()) is wd? do {
@@ -960,7 +960,7 @@ fn persist_hotpatch_snapshot(
         snap_files
             .push(
                 SnapFile {
-                    path: String<>.from_str(path_str),
+                    path: String.from_str(path_str),
                     text_hash: Digest128.hash_str(text_str),
                     stat: fstat,
                     is_primary_pkg: saw_primary,
@@ -978,8 +978,8 @@ fn persist_hotpatch_snapshot(
         saved_sec: saved_sec,
         single_no_sysroot: single_no_sysroot,
         primary_pkg_raw: primary_pkg.raw_u16(),
-        primary_pkg_name: String<>.from_str(primary_pkg_name),
-        primary_entry_path: String<>.from_str(primary_entry_path),
+        primary_pkg_name: String.from_str(primary_pkg_name),
+        primary_entry_path: String.from_str(primary_entry_path),
         manifest_path: manifest_path,
         manifest_hash: manifest_hash,
         manifest_stat: manifest_stat,
@@ -999,7 +999,7 @@ fn persist_hotpatch_snapshot(
 }
 
 fn collect_dirty_files(
-    sources: *SourceMap<>,
+    sources: *SourceMap,
     snap: *HotpatchSnapshot,
     dirty_files: *Vec<usize>,
     dirty_hashes: *Vec<Digest128>,
@@ -1043,8 +1043,8 @@ fn build_dirty_module_project(
     file_path: str,
     file_text: str,
     opts: SessionOptions,
-    mini_sources: *SourceMap<>,
-    strings: *StringPool<>,
+    mini_sources: *SourceMap,
+    strings: *StringPool,
 ) -> ?MiniModuleBuild {
     return null while entry_path.is_empty() or pkg_name.is_empty();
     let root = Path.new(entry_path).parent().unwrap_or(Path.new("")).as_str();
@@ -1086,7 +1086,7 @@ fn build_dirty_module_project(
         PackageSources.new(pkg_id, pkg_name_sym, root_fid, .is_sysroot = false, .auto_prelude = false);
 
     if part_spans.len() > 1usize {
-        var dir_rel = String<>.new();
+        var dir_rel = String.new();
         let last_dir_idx = part_spans.len() - 2usize;
         for d in 0usize..part_spans.len() - 1usize {
             if d > 0usize {
@@ -1125,7 +1125,7 @@ fn build_dirty_module_project(
         packages: pkgs,
         key: Digest256.ZERO,
         configuration: Digest256.ZERO,
-        eval_name: String<>.new(),
+        eval_name: String.new(),
         original_files: mini_sources.len(),
     }
     MiniModuleBuild { proj: mini_proj, target_fid: target_fid }
@@ -1147,9 +1147,9 @@ fn compile_dirty_file_patches(
     mini_opts.no_cache = true;
     mini_opts.jobs = 1u16;
 
-    var mini_sources = SourceMap<>.new();
-    var mini_diags = Vec<CompilerDiag<>>.new();
-    var mini_fc = Fcu<>.new(opts.target);
+    var mini_sources = SourceMap.new();
+    var mini_diags = Vec<CompilerDiag>.new();
+    var mini_fc = Fcu.new(opts.target);
     let built? = build_dirty_module_project(
         snap.primary_entry_path.as_str(),
         snap.primary_pkg_name.as_str(),
@@ -1318,7 +1318,7 @@ struct PreReadDirtyFile {
     file_idx: usize,
     text_hash: Digest128,
     stat: FileStatStamp,
-    text: String<>,
+    text: String,
 }
 
 fn verify_manifest_and_dirs_unchanged(snap: *HotpatchSnapshot) -> bool {
@@ -1431,7 +1431,7 @@ fn try_pre_read_fast_hotpatch(cmd: DriverCommand, req: SemanticRequest, opts: Se
     for di in 0usize..dirty.len() {
         let d = dirty[di];
         let fi = d.file_idx.*;
-        let file_path = String<>.from_str(snap.files[fi].path.as_str());
+        let file_path = String.from_str(snap.files[fi].path.as_str());
         return false while not compile_dirty_file_patches(
             snap.ref,
             state.ref,
@@ -1485,7 +1485,7 @@ fn try_pre_read_fast_hotpatch(cmd: DriverCommand, req: SemanticRequest, opts: Se
 -}
 fn try_fast_incremental_hotpatch(
     proj: *Project,
-    sources: *SourceMap<>,
+    sources: *SourceMap,
     cmd: DriverCommand,
     req: SemanticRequest,
     opts: SessionOptions,

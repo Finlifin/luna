@@ -12,7 +12,7 @@ use std.path.Path;
 use std.prelude.*;
 use vfs_kit.Vfs;
 
-fn root(fs: *Vfs<>, input: str) -> !DriverErr String<> {
+fn root(fs: *Vfs, input: str) -> !DriverErr String {
     let absolute = project.absolute(input)!;
     return absolute while not input.ends_with(".fl");
     var path = Path.new(absolute.as_str());
@@ -29,7 +29,7 @@ fn root(fs: *Vfs<>, input: str) -> !DriverErr String<> {
             let parent = entry.parent().ok_or(DriverErr.ManifestError)!;
             let prefix = std.fmt.format("{}/", parent.as_str());
             return absolute while not absolute.as_str().starts_with(prefix.as_str());
-            return String<>.from_str(dir.as_str());
+            return String.from_str(dir.as_str());
         }
         break while dir.as_str() == path.as_str();
         path = dir;
@@ -37,7 +37,7 @@ fn root(fs: *Vfs<>, input: str) -> !DriverErr String<> {
     absolute
 }
 
-fn file_id(map: *SourceMap<>, path: str) -> ?FileId {
+fn file_id(map: *SourceMap, path: str) -> ?FileId {
     if map.latest(path) is f? do {
         return f;
     }
@@ -54,7 +54,7 @@ fn file_id(map: *SourceMap<>, path: str) -> ?FileId {
     null
 }
 
-fn locate(hits: *Vec<Hit>, pool: *StringPool<>, req: SemanticRequest, file: ?FileId) -> !DriverErr ?Hit {
+fn locate(hits: *Vec<Hit>, pool: *StringPool, req: SemanticRequest, file: ?FileId) -> !DriverErr ?Hit {
     var found: ?Hit = null;
     for i in 0usize..hits.len() {
         let h = hits.get(i).unwrap();
@@ -86,7 +86,7 @@ fn matches_request(
     cmd: DriverCommand,
     req: SemanticRequest,
     item: Hit,
-    pool: *StringPool<>,
+    pool: *StringPool,
     file: ?FileId,
     selected: ?Hit,
 ) -> bool {
@@ -117,7 +117,7 @@ fn select(
     cmd: DriverCommand,
     req: SemanticRequest,
     hits: *Vec<Hit>,
-    pool: *StringPool<>,
+    pool: *StringPool,
     file: ?FileId,
     selected: ?Hit,
 ) -> !DriverErr Vec<Hit> {
@@ -140,15 +140,15 @@ fn semantic_query(
     cmd: DriverCommand,
     req: SemanticRequest,
     opts: SessionOptions,
-    fs: *Vfs<>,
-    map: *SourceMap<>,
-    diags: *Vec<CompilerDiag<>>,
+    fs: *Vfs,
+    map: *SourceMap,
+    diags: *Vec<CompilerDiag>,
     state: ?*resident.Session,
-) -> !DriverErr String<> {
+) -> !DriverErr String {
     -- Keep the in-progress world private until both binding and inference
     -- succeed. Reacquire its view after draining the diagnostic queue.
-    var pending = Vec<Fcu<>>.new();
-    pending.push(Fcu<>.new(opts.target));
+    var pending = Vec<Fcu>.new();
+    pending.push(Fcu.new(opts.target));
 
     let fc = pending[0usize];
     let path = root(fs, req.path)!;
@@ -177,7 +177,7 @@ fn semantic_query(
     if reusable {
         if state is cache? do {
             if cache.take(settings, proj.ref, map, need) is epoch? do {
-                var response = String<>.new();
+                var response = String.new();
                 render(cmd, req, opts, map, epoch.ref.world, epoch.ref.index, file, response.ref)!;
                 cache.stats.index_hits.* += 1usize;
                 cache.epochs.push(epoch);
@@ -270,7 +270,7 @@ fn semantic_query(
             );
     }
 
-    var response = String<>.new();
+    var response = String.new();
     if complete and reusable and diags.is_empty() and map.len() == proj.original_files {
         if state is cache? do {
             cache.remember(settings, proj.ref, map, pending.pop().unwrap(), 0i32, diags, need, hits, edit)!;
@@ -299,11 +299,11 @@ fn render(
     cmd: DriverCommand,
     req: SemanticRequest,
     opts: SessionOptions,
-    map: *SourceMap<>,
-    fc: *Fcu<>,
+    map: *SourceMap,
+    fc: *Fcu,
     hits: *Vec<Hit>,
     file: ?FileId,
-    out: *String<>,
+    out: *String,
     .infer_types: bool = true,
 ) -> !DriverErr void {
     let pool = fc.strings;
@@ -318,7 +318,7 @@ fn render(
         return;
     }
 
-    var ty = String<>.new();
+    var ty = String.new();
     if infer_types and cmd == .query_cmd(.type_q) {
         let fid = file.ok_or(DriverErr.InvalidRequest)!;
         let pos = req.offset.ok_or(DriverErr.InvalidRequest)!;
@@ -331,7 +331,7 @@ fn render(
         }
 
         let inferred = query_type.infer(fc, fid, pos, binding)!;
-        ty = inferred.unwrap_or(String<>.new());
+        ty = inferred.unwrap_or(String.new());
         if rows.is_empty() and not ty.is_empty() {
             let span = DiagSpan.new(fid, pos.as(u32), 0u32);
             rows
@@ -365,13 +365,13 @@ fn render(
             declaration(hits, row.target).unwrap_or(row)
         }
 
-        var detail = String<>.from_str(query_output.text(map, def.body));
+        var detail = String.from_str(query_output.text(map, def.body));
         if not ty.is_empty() {
-            detail = String<>.from_str(ty.as_str());
+            detail = String.from_str(ty.as_str());
         }
 
         if cmd == .rename_cmd {
-            detail = String<>.from_str(req.replacement);
+            detail = String.from_str(req.replacement);
         }
 
         query_output.show(map, pool, row, detail.as_str(), opts.format, out)!;
@@ -389,23 +389,23 @@ fn process(
     cmd: DriverCommand,
     req: SemanticRequest,
     opts: SessionOptions,
-    fs: *Vfs<>,
+    fs: *Vfs,
     .state: ?*resident.Session = null,
-) -> !DriverErr DriverResponse<> {
-    var map = SourceMap<>.new();
-    var diags = Vec<CompilerDiag<>>.new();
+) -> !DriverErr DriverResponse {
+    var map = SourceMap.new();
+    var diags = Vec<CompilerDiag>.new();
     let output = cmd match {
         .demangle_cmd => symbols.demangle(req.entry, req.filter == "verbose", opts.format),
         .symbolize_cmd => symbol_elf.render(req, opts.format, fs)!,
         .explain_cmd => explain.render(req, opts.format)!,
         _ =>
             semantic_query(cmd, req, opts, fs, map.ref, diags.ref, state)! {
-                .CompilationFailed if not diags.is_empty() => String<>.new(),
+                .CompilationFailed if not diags.is_empty() => String.new(),
                 e => return error e,
             },
     }
     frontend.finish_diagnostics(diags.ref, map.ref);
-    DriverResponse<> {
+    DriverResponse {
         exit_code: frontend.has_errors(diags.ref).select(1i32, 0i32),
         payload: output,
         sources: map,
@@ -414,7 +414,7 @@ fn process(
 }
 
 test query_uses_offsets_and_the_semantic_snapshot {
-    var fs = Vfs<>.new();
+    var fs = Vfs.new();
     let path = "/tmp/w6-query-read.fl";
     let text = "fn load(x: u32) -> u32 { let y = x + 1; y } pub fn main() -> u32 { load(5u32) }";
     fs.set_text(path, text).unwrap();
@@ -440,7 +440,7 @@ test query_uses_offsets_and_the_semantic_snapshot {
 }
 
 test query_across_files_tracks_the_import_and_the_definition {
-    var fs = Vfs<>.new();
+    var fs = Vfs.new();
     var opts = SessionOptions.default_options();
     let path = "compiler-neo/driver/fixtures/wave6_query";
     opts.format = .json;
@@ -462,7 +462,7 @@ test query_across_files_tracks_the_import_and_the_definition {
 }
 
 test expand_preserves_source_and_frozen_values {
-    var fs = Vfs<>.new();
+    var fs = Vfs.new();
     let path = "/tmp/w6-query-expand.fl";
     fs
         .set_text(
@@ -484,7 +484,7 @@ test expand_preserves_source_and_frozen_values {
 }
 
 test impl_query_counts_heads_not_uses_in_bodies {
-    var fs = Vfs<>.new();
+    var fs = Vfs.new();
     let path = "/tmp/w6-query-impl.fl";
     fs
         .set_text(

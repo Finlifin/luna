@@ -39,7 +39,7 @@ struct HydrateGroupTable {
 impl HydrateGroupTable {
     fn new() -> Self = Self { names: Vec<SymId>.new() }
 
-    fn intern(*self, fc: *Fcu<>, name: str) -> !DriverErr HydrateGroupId
+    fn intern(*self, fc: *Fcu, name: str) -> !DriverErr HydrateGroupId
     where
         requires separated(self, fc),
     {
@@ -59,7 +59,7 @@ impl HydrateGroupTable {
 }
 
 struct ResolvedItemAttrs {
-    plan: AugmentPlan<>,
+    plan: AugmentPlan,
     inline_hint: InlineHint,
     is_default_plan: bool,
 }
@@ -130,7 +130,7 @@ pure fn x86_features_for(cpu: TargetCpuProfile) -> X86IsaMask {
     }
 }
 
-fn intern_str(fc: *Fcu<>, text: str) -> !DriverErr SymId {
+fn intern_str(fc: *Fcu, text: str) -> !DriverErr SymId {
     fc.strings.intern(text)! {
         _ => error DriverErr.CompilationFailed,
     }
@@ -222,7 +222,7 @@ fn strip_quotes(text: str) -> str {
     text
 }
 
-fn expr_tag_of(hir: *FileHir<>, id: HirNodeId) -> ?HirExprTag {
+fn expr_tag_of(hir: *FileHir, id: HirNodeId) -> ?HirExprTag {
     let .expr(e) = hir.element(id)? else { return null; }
     hir.expr_tag(e)
 }
@@ -238,12 +238,7 @@ fn package_for_attrs(input: UnitInput) -> ?PackageId {
 }
 
 -- Verify that an attribute constructor belongs strictly to the registered sysroot `attrs` package.
-fn resolve_official_attrs_decl(
-    fc: *Fcu<>,
-    input: UnitInput,
-    attrs_pkg: PackageId,
-    id: HirNodeId,
-) -> ?DeclId {
+fn resolve_official_attrs_decl(fc: *Fcu, input: UnitInput, attrs_pkg: PackageId, id: HirNodeId) -> ?DeclId {
     if input.resolved(id) is d? do {
         let source = input.for_decl(d)?;
         return d while source.hir.pkg.* == attrs_pkg;
@@ -270,7 +265,7 @@ fn resolve_official_attrs_decl(
 }
 
 -- Decode a frozen comptime `TermId` (e.g. `const MAX_FRAME: u32 = 128u32;`) into an `AttrScalar`.
-fn decode_term_scalar(fc: *Fcu<>, term: TermId) -> AttrScalar {
+fn decode_term_scalar(fc: *Fcu, term: TermId) -> AttrScalar {
     if term == TermId.val_true {
         return .flag(true);
     }
@@ -310,7 +305,7 @@ fn decode_term_scalar(fc: *Fcu<>, term: TermId) -> AttrScalar {
 }
 
 -- Evaluate an attribute argument expression: supports literals, symbols, and comptime `const` items!
-fn eval_attr_expr(fc: *Fcu<>, input: UnitInput, expr_id: HirNodeId) -> AttrScalar {
+fn eval_attr_expr(fc: *Fcu, input: UnitInput, expr_id: HirNodeId) -> AttrScalar {
     let hir = input.hir;
     let node? = hir.node(expr_id) else { return .none; }
     let tag? = expr_tag_of(hir, expr_id) else { return .none; }
@@ -372,8 +367,8 @@ fn scalar_as_u32(val: AttrScalar) -> ?u32 {
 }
 
 fn apply_official_key(
-    fc: *Fcu<>,
-    plan: *AugmentPlan<>,
+    fc: *Fcu,
+    plan: *AugmentPlan,
     inline_hint: *InlineHint,
     groups: *HydrateGroupTable,
     key_name: str,
@@ -467,7 +462,7 @@ where
 }
 
 -- Locate the 1-based call-node child index matching a constructor parameter by name (fixes P1-2).
-fn find_param_call_child_index(h: *FileHir<>, owner_node: HirNodeId, param_name: SymId) -> ?usize {
+fn find_param_call_child_index(h: *FileHir, owner_node: HirNodeId, param_name: SymId) -> ?usize {
     let root = h.node(owner_node)?;
     var param_pos = 0usize;
     for i in 0usize..root.children.len_usize() {
@@ -487,12 +482,12 @@ fn find_param_call_child_index(h: *FileHir<>, owner_node: HirNodeId, param_name:
 -- Inspect a verified `attrs` package constructor body's returned `object_expr` to obtain
 -- its canonical `__flurry_*` keys and bind either constant fields or positional call arguments.
 fn apply_official_constructor(
-    fc: *Fcu<>,
+    fc: *Fcu,
     call_input: UnitInput,
     attrs_decl: DeclId,
     call_node: HirNodeId,
     called: bool,
-    plan: *AugmentPlan<>,
+    plan: *AugmentPlan,
     inline_hint: *InlineHint,
     groups: *HydrateGroupTable,
 ) -> !DriverErr void
@@ -538,11 +533,11 @@ where
 }
 
 fn scan_owner_attrs(
-    fc: *Fcu<>,
+    fc: *Fcu,
     input: UnitInput,
     decl: DeclId,
     attrs_pkg: ?PackageId,
-    plan: *AugmentPlan<>,
+    plan: *AugmentPlan,
     inline_hint: *InlineHint,
     groups: *HydrateGroupTable,
 ) -> !DriverErr void
@@ -625,8 +620,8 @@ where
     `session defaults -> enclosing package/module scopes -> item` merge order.
 -}
 fn resolve_item_attrs(
-    fc: *Fcu<>,
-    unit: *IirUnit<>,
+    fc: *Fcu,
+    unit: *IirUnit,
     bindings: *Bindings,
     backend: BackendKind,
     opts: SessionOptions,
@@ -636,7 +631,7 @@ where
     requires separated(fc, groups),
     requires separated(fc, bindings),
 {
-    var merged_plan = AugmentPlan<>.new();
+    var merged_plan = AugmentPlan.new();
     merged_plan.profile = profile_for_options(backend, opts);
     merged_plan.route_domain = domain_for_backend(backend);
 
@@ -695,9 +690,9 @@ where
                 idx -= 1usize;
                 let scope_decl = chain.get(idx).unwrap();
                 if input.for_decl(scope_decl) is sfile? do {
-                    var scope_plan = AugmentPlan<>.new();
+                    var scope_plan = AugmentPlan.new();
                     scan_owner_attrs(fc, sfile, scope_decl, attrs_pkg, scope_plan.ref, hint.ref, groups)!;
-                    merged_plan = AugmentPlan<>.merge_child(merged_plan.ref, scope_plan.ref)! {
+                    merged_plan = AugmentPlan.merge_child(merged_plan.ref, scope_plan.ref)! {
                         _ =>
                             return error codegen
                                 .failure(

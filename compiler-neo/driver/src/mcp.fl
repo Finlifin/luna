@@ -12,9 +12,9 @@ use rpc_status.RpcErr;
 use rpc_text.query_offset;
 use std.prelude.*;
 
-fn initialize(json: *Json, params: ?usize, protocol: str) -> String<> {
+fn initialize(json: *Json, params: ?usize, protocol: str) -> String {
     if protocol == "rpc" {
-        return String<>
+        return String
             .from_str(
                 "{\"name\":\"luna\",\"version\":\"0.1.0\",\"capabilities\":{\"check\":true,"
                 "\"outline\":true,\"query\":true,\"inspect\":true,\"eval\":true,\"format\":true,"
@@ -27,7 +27,7 @@ fn initialize(json: *Json, params: ?usize, protocol: str) -> String<> {
             version = "2025-03-26";
         }
     }
-    var out = String<>.from_str("{\"protocolVersion\":");
+    var out = String.from_str("{\"protocolVersion\":");
     json_quote(out.ref, version);
     out
         .push_str(
@@ -37,7 +37,7 @@ fn initialize(json: *Json, params: ?usize, protocol: str) -> String<> {
     out
 }
 
-fn tool(out: *String<>, name: str, description: str, extra: str) {
+fn tool(out: *String, name: str, description: str, extra: str) {
     if not out.as_str().ends_with("[") {
         out.push_str(",");
     }
@@ -56,7 +56,7 @@ fn tool(out: *String<>, name: str, description: str, extra: str) {
     out.push_str("}}}");
 }
 
-fn tools() -> String<> {
+fn tools() -> String {
     let query =
         ",\"kind\":{\"enum\":[\"def\",\"refs\",\"symbol\",\"type\",\"impls\"]},"
         "\"pattern\":{\"type\":\"string\"},\"target\":{\"type\":\"string\"},"
@@ -65,7 +65,7 @@ fn tools() -> String<> {
         "\"minimum\":0}";
     let inspect = ",\"item\":{\"type\":\"string\"},\"kind\":{\"enum\":[\"item\",\"verify\"]}";
 
-    var out = String<>.from_str("{\"tools\":[");
+    var out = String.from_str("{\"tools\":[");
     tool(
         out.ref,
         "flurry_check",
@@ -156,8 +156,8 @@ fn command(tool: str, json: *Json, args: usize) -> !RpcErr DriverCommand {
     }
 }
 
-fn report(reply: *DriverResponse<>, structured: bool, limit: usize) -> String<> {
-    var out = String<>.from_str("{\"ok\":");
+fn report(reply: *DriverResponse, structured: bool, limit: usize) -> String {
+    var out = String.from_str("{\"ok\":");
     out.push_str(if reply.exit_code.* == 0i32 { "true" } else { "false" });
     let ds = rpc_text.diagnostics(reply, null, limit);
     var errors = 0usize;
@@ -194,11 +194,11 @@ fn report(reply: *DriverResponse<>, structured: bool, limit: usize) -> String<> 
 
 fn invoke(
     session: *Session,
-    engine: *DriverEngine<>,
+    engine: *DriverEngine,
     json: *Json,
     args: usize,
     cmd: DriverCommand,
-) -> !RpcErr String<> {
+) -> !RpcErr String {
     let keys =
         [
             "path",
@@ -307,7 +307,7 @@ fn invoke(
     let started = std.time.Instant.now();
     let result = engine.execute_semantic(cmd, req)! {
         e => {
-            var failed = String<>.from_str("{\"ok\":false,\"error\":");
+            var failed = String.from_str("{\"ok\":false,\"error\":");
             json_quote(failed.ref, e'tag_name);
             failed.push_str("}");
 
@@ -326,7 +326,7 @@ fn invoke(
                     limit,
                     started.elapsed().as_micros().as(u64),
                 );
-        return String<>.from_str(encoded.as_str().trim_end());
+        return String.from_str(encoded.as_str().trim_end());
     }
 
     let structured =
@@ -336,11 +336,11 @@ fn invoke(
 
 fn call(
     session: *Session,
-    engine: *DriverEngine<>,
+    engine: *DriverEngine,
     json: *Json,
     args: usize,
     cmd: DriverCommand,
-) -> !RpcErr String<> {
+) -> !RpcErr String {
     -- The read-only server has no persistent editor overlays. Revert each
     -- temporary buffer on every exit, including an invalid later argument.
     let changes = if json.field(args, "overlays") is root? do {
@@ -367,8 +367,8 @@ fn call(
     response
 }
 
-fn wrap(value: str) -> String<> {
-    var result = String<>.from_str("{\"content\":[{\"type\":\"text\",\"text\":");
+fn wrap(value: str) -> String {
+    var result = String.from_str("{\"content\":[{\"type\":\"text\",\"text\":");
     json_quote(result.ref, value);
     result.push_str("}],\"structuredContent\":");
     result.push_str(value);
@@ -381,12 +381,12 @@ fn wrap(value: str) -> String<> {
 
 fn route(
     session: *Session,
-    engine: *DriverEngine<>,
+    engine: *DriverEngine,
     json: *Json,
     method: str,
     params: ?usize,
-) -> !RpcErr String<> {
-    return String<>.from_str("{}") while method == "ping";
+) -> !RpcErr String {
+    return String.from_str("{}") while method == "ping";
     if session.protocol.as_str() == "rpc" {
         let name = method.strip_prefix("compiler/").unwrap_or(method);
         let p = params.unwrap_or(0usize);
@@ -403,7 +403,7 @@ fn route(
         _ => return error RpcErr.InvalidParams,
     }
     let value = call(session, engine, json, args, cmd)! {
-        .RequestFailed => String<>.from_str("{\"ok\":false,\"error\":\"cannot read source file\"}"),
+        .RequestFailed => String.from_str("{\"ok\":false,\"error\":\"cannot read source file\"}"),
         e => return error e,
     }
     wrap(value.as_str())

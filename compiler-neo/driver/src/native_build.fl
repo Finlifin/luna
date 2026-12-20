@@ -14,7 +14,7 @@ use std.prelude.*;
 
 struct Native {
     host: *LlvmBackend,
-    sources: ?*source_map.SourceMap<> = null,
+    sources: ?*source_map.SourceMap = null,
     pkg: PackageId,
     req: SemanticRequest,
     options: SessionOptions,
@@ -23,7 +23,7 @@ struct Native {
     abi: Digest128,
 }
 
-fn find_main(fc: *Fcu<>, pkg: PackageId) -> !DriverErr ?DeclId {
+fn find_main(fc: *Fcu, pkg: PackageId) -> !DriverErr ?DeclId {
     var result: ?DeclId = null;
     for i in 0usize..fc.decls.len() {
         let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
@@ -109,12 +109,12 @@ impl Native {
     }
 }
 
-fn destination(req: SemanticRequest, suffix: str) -> !DriverErr String<> {
-    var name = String<>.from_str(req.output);
+fn destination(req: SemanticRequest, suffix: str) -> !DriverErr String {
+    var name = String.from_str(req.output);
     if name.is_empty() {
         name.push_str(Path.new(req.path).file_stem().unwrap_or("a"));
         if name.is_empty() or name.as_str() == "." {
-            name = String<>.from_str("a");
+            name = String.from_str("a");
         }
         name.push_str(suffix);
     }
@@ -155,8 +155,8 @@ fn execute(
     req: SemanticRequest,
     opts: SessionOptions,
     bindings: *Bindings,
-    log: *String<>,
-    .sources: ?*source_map.SourceMap<> = null,
+    log: *String,
+    .sources: ?*source_map.SourceMap = null,
 ) -> !DriverErr i32 where quote fc: *Fcu {
     let abi = host.backend_abi_id();
     if abi == Digest128.ZERO {
@@ -192,7 +192,7 @@ fn execute(
 
         if cmd matches .dump_cmd(_) {
             for i in 0usize..bytes.len() {
-                let text = String<>.from_utf8(bytes[i].as_slice())! {
+                let text = String.from_utf8(bytes[i].as_slice())! {
                     _ => return error DriverErr.CompilationFailed,
                 }
 
@@ -229,7 +229,7 @@ test debug_subprograms_use_source_map_coordinates {
     var opts = SessionOptions.default_options();
     opts.debug = .full;
     opts.no_cache = true;
-    var driver = engine.DriverEngine<>.new(opts);
+    var driver = engine.DriverEngine.new(opts);
     let dump = driver.execute_semantic(.dump_cmd(.llvm), req).unwrap();
     std.panic.assert_eq(dump.exit_code, 0i32);
     let text = dump.payload.as_str();
