@@ -15,6 +15,8 @@ pub struct FrameLayout {
     pub spill_bytes: u32,
     pub osdc_drop_bytes: u32,
     pub outgoing_arg_bytes: u32,
+    pub aligned_below_rbp: u32 = 0u32,
+    pub sub_imm_bytes: u32 = 0u32,
     pub total_frame_bytes: u32,
     pub needs_stack_probe: bool,
     pub reused_spill_slots: u32,
@@ -58,10 +60,23 @@ fn mark_used_reg(p: PReg, gpr_used: *u32, vec_used: *u32, kmask_used: *u8) {
 
 fn collect_used_regs(
     func: *MachFunc<.A = A, .allocator = alloc>,
-) -> Tuple<u32, u32, u8> where A :- Allocator, quote alloc: lift *A {
+    target: RegTargetConfig,
+) -> Tuple<u32, u32, u8, bool> where A :- Allocator, quote alloc: lift *A {
     var gpr_used = 0u32;
     var vec_used = 0u32;
     var kmask_used = 0u8;
+    var has_calls = false;
+
+    for i in 0usize..func.inst_count() {
+        if func.hot.get(i) is row? do {
+            if row.flags.is_call {
+                has_calls = true;
+                gpr_used = builtin.math.bit_or(gpr_used, target.gpr_caller_saved_mask);
+                vec_used = builtin.math.bit_or(vec_used, target.vec_caller_saved_mask);
+                kmask_used = builtin.math.bit_or(kmask_used, 0xFEu8);
+            }
+        }
+    }
 
     for i in 0usize..func.vreg_assigned.len() {
         if func.vreg_assigned.get(i).unwrap() is loc? do {
@@ -91,7 +106,7 @@ fn collect_used_regs(
         }
     }
 
-    (gpr_used, vec_used, kmask_used)
+    (gpr_used, vec_used, kmask_used, has_calls)
 }
 
 struct SpillColor {
@@ -114,7 +129,7 @@ where
     quote alloc: lift *A,
     outcomes modify(func, .heap) and kill(func.spill_slots.buffer(), .heap) and system(),
 {
-    let (gpr_used, vec_used, _) = collect_used_regs(func);
+    let (gpr_used, vec_used, _, has_calls) = collect_used_regs(func, target);
     let saved_gpr = builtin.math.bit_and(gpr_used, target.gpr_callee_saved_mask).count_ones();
     let saved_vec = builtin.math.bit_and(vec_used, target.vec_callee_saved_mask).count_ones();
     let inferred_callee_save_bytes = saved_gpr * 8u32 + saved_vec * 16u32;
@@ -236,8 +251,17 @@ where
         }
     }
 
-    -- Account for 8B call return address when frame is non-empty and align total to 16B.
-    let raw_total = if cursor == 0u32 { 0u32 } else { align_up(cursor + 8u32, 16u32) }
+    -- SysV AMD64 16B stack alignment (entry rsp % 16 == 8; push rbp makes rbp % 16 == 0).
+    -- Align depth below rbp to 16B so `(callee_save_bytes + sub_imm_bytes) % 16 == 0` -> `rsp % 16 == 0`
+    -- at every call site for both odd and even callee-saved counts.
+    let has_frame = cursor > 0u32 or has_calls;
+    let aligned_below_rbp = align_up(cursor, 16u32);
+    let sub_imm_bytes = if aligned_below_rbp > callee_save_bytes {
+        aligned_below_rbp - callee_save_bytes
+    } else {
+        0u32
+    }
+    let raw_total = if has_frame { 16u32 + aligned_below_rbp } else { 0u32 }
     if func.budget.*.certified_max_bytes is limit? do {
         return error MachErr.FrameBoundExceeded { actual: raw_total, limit: limit } while raw_total > limit;
     }
@@ -248,6 +272,8 @@ where
         spill_bytes: spill_bytes,
         osdc_drop_bytes: osdc_drop_bytes,
         outgoing_arg_bytes: outgoing_arg_bytes,
+        aligned_below_rbp: aligned_below_rbp,
+        sub_imm_bytes: sub_imm_bytes,
         total_frame_bytes: raw_total,
         needs_stack_probe: raw_total > 4096u32,
         reused_spill_slots: reused,
@@ -257,8 +283,9 @@ where
 pub fn compute_ipra_summary(
     func: *MachFunc<.A = A, .allocator = alloc>,
     layout: FrameLayout,
+    .target: RegTargetConfig = RegTargetConfig.x86_64_flurry_fast(),
 ) -> IpraSummary where A :- Allocator, quote alloc: lift *A {
-    let (gpr_used, vec_used, kmask_used) = collect_used_regs(func);
+    let (gpr_used, vec_used, kmask_used, _) = collect_used_regs(func, target);
     IpraSummary {
         gpr_clobber_mask: builtin.math.bit_and(gpr_used, 0xFFFFu32).as(u16),
         vec_clobber_mask: vec_used,

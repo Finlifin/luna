@@ -316,24 +316,29 @@ pub struct RegTargetConfig {
     pub vec_callee_saved_mask: u32,
     pub vec_caller_saved_mask: u32,
     pub gpr_scratch: ?PReg,
+    pub gpr_scratch2: ?PReg = PReg.gp(10u8),
     pub vec_scratch: ?PReg,
+    pub vec_scratch2: ?PReg = PReg.vec_reg(14u8),
     pub issue_width: u8,
 }
 
 derive Clone, Copy, Eq, Debug for RegTargetConfig;
 
 impl RegTargetConfig {
-    -- Standard x86_64 SysV AMD64: 14 allocable GPRs (excl. rsp=4, rbp=5; r11=11 scratch), 16 XMMs.
+    -- Standard x86_64 SysV AMD64: 12 allocable GPRs (excl. rsp=4, rbp=5, r10=10 & r11=11 scratch),
+    -- 14 allocable YMMs (excl. ymm14 & ymm15 scratch) so 2-spilled-source insts never collide.
     pub pure fn x86_64_sysv() -> Self {
         Self {
-            gpr_allocable_mask: 0xF7CFu32,
+            gpr_allocable_mask: 0xF3CFu32,
             gpr_callee_saved_mask: 0xF008u32,
             gpr_caller_saved_mask: 0x0FC7u32,
-            vec_allocable_mask: 0x7FFFu32,
+            vec_allocable_mask: 0x3FFFu32,
             vec_callee_saved_mask: 0x0000u32,
             vec_caller_saved_mask: 0xFFFFu32,
             gpr_scratch: PReg.gp(11u8),
+            gpr_scratch2: PReg.gp(10u8),
             vec_scratch: PReg.vec_reg(15u8),
+            vec_scratch2: PReg.vec_reg(14u8),
             issue_width: 4u8,
         }
     }
@@ -421,6 +426,7 @@ where
     pub vreg_classes: Vec<RegClass, .A = A, .allocator = allocator>,
     pub vreg_def_inst: Vec<?MachInstId, .A = A, .allocator = allocator>,
     pub vreg_remat_const: Vec<?u32, .A = A, .allocator = allocator>,
+    pub vreg_orig_alias: Vec<?VReg, .A = A, .allocator = allocator>,
     pub vreg_assigned: Vec<?PhysLoc, .A = A, .allocator = allocator>,
 
     pub blocks: Vec<MachBlock, .A = A, .allocator = allocator>,
@@ -451,6 +457,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
             self.vreg_classes.buffer(),
             self.vreg_def_inst.buffer(),
             self.vreg_remat_const.buffer(),
+            self.vreg_orig_alias.buffer(),
             self.vreg_assigned.buffer(),
             self.blocks.buffer(),
             self.block_insts.buffer(),
@@ -476,6 +483,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
             vreg_classes: Vec<RegClass, .A = A, .allocator = alloc>.new(),
             vreg_def_inst: Vec<?MachInstId, .A = A, .allocator = alloc>.new(),
             vreg_remat_const: Vec<?u32, .A = A, .allocator = alloc>.new(),
+            vreg_orig_alias: Vec<?VReg, .A = A, .allocator = alloc>.new(),
             vreg_assigned: Vec<?PhysLoc, .A = A, .allocator = alloc>.new(),
             blocks: Vec<MachBlock, .A = A, .allocator = alloc>.new(),
             block_insts: Vec<MachInstId, .A = A, .allocator = alloc>.new(),
@@ -569,6 +577,22 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         self.vreg_assigned.get(i).unwrap_or(null)
     }
 
+    pub fn canonical_vreg(*self, v: VReg) -> VReg {
+        let i = v.index();
+        return v while i >= self.vreg_orig_alias.len();
+        self.vreg_orig_alias.get(i).unwrap_or(null).unwrap_or(v)
+    }
+
+    pub fn set_vreg_orig_alias(*self, temp_v: VReg, orig_v: VReg)
+    where
+        outcomes modify(self, .heap) and kill(self.vreg_orig_alias.buffer(), .heap) and system(),
+    {
+        let i = temp_v.index();
+        if i < self.vreg_orig_alias.len() {
+            self.vreg_orig_alias.set(i, orig_v);
+        }
+    }
+
     pub fn try_new_vreg(*self, cls: RegClass, .remat_const: ?u32 = null) -> ![AllocErr, MachErr] VReg
     where
         outcomes
@@ -580,9 +604,11 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
         self.vreg_classes.try_reserve(1usize)!;
         self.vreg_def_inst.try_reserve(1usize)!;
         self.vreg_remat_const.try_reserve(1usize)!;
+        self.vreg_orig_alias.try_reserve(1usize)!;
         self.vreg_classes.try_push(cls)!;
         self.vreg_def_inst.try_push(null)!;
         self.vreg_remat_const.try_push(remat_const)!;
+        self.vreg_orig_alias.try_push(null)!;
         id
     }
 

@@ -93,6 +93,9 @@ fn push_arc(arcs: *Vec<RawArc>, from: usize, to: usize, lat: u16, kind: DepKind,
     for i in 0usize..arcs.len() {
         let cur = arcs.get(i).unwrap();
         if cur.from.as(usize) == from and cur.edge.to_local.as(usize) == to {
+            if cur.edge.kind == .macro_fuse {
+                return;
+            }
             let promote_fuse = kind == .macro_fuse and cur.edge.kind != .macro_fuse;
             if lat > cur.edge.latency or promote_fuse or weight > cur.edge.weight {
                 let updated = RawArc {
@@ -678,8 +681,18 @@ where
             let su_u = ddg.sethi_ullman.get(u).unwrap();
             let su_v = ddg.sethi_ullman.get(v).unwrap();
 
+            -- Never force a macro-fusible flag producer before an independent sibling root.
+            let u_fusible = func.inst_row(insts[u].*).unwrap().flags.is_macro_fusible;
+
             -- Superior dominance: u strictly dominates v if du <= dv and hu >= hv and su_u >= su_v.
-            if du <= dv and hu >= hv and su_u >= su_v and not ddg.has_edge(u, v) and u < v {
+            if
+                not u_fusible
+                    and du <= dv
+                    and hu >= hv
+                    and su_u >= su_v
+                    and not ddg.has_edge(u, v)
+                    and u < v
+            {
                 push_arc(arcs.ref, u, v, 0u16, .data_true, 0u8);
                 added += 1usize;
             }

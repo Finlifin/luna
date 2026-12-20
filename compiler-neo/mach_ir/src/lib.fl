@@ -52,6 +52,7 @@ pub use ra_chordal.{
     loop_depth_weight,
     lower_all_edge_copies,
     lower_parallel_moves,
+    materialize_spills_and_remats,
 }
 pub use ra_spl.{
     HybridAllocResult,

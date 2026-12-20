@@ -10,10 +10,12 @@ use ir.{EditMove, MachFunc, OperandRole, RegTargetConfig}
 use std.mem.Allocator;
 use std.prelude.*;
 
--- Height-2 abstract lattice per physical location: unvisited -> holds(VReg) / callee_saved_init(u8) -> unknown.
+-- Height-2 abstract lattice per physical location:
+-- unvisited -> holds(VReg) / remat_const(u32) / callee_saved_init(u8) -> unknown.
 enum SymVal {
     unvisited,
     holds(VReg),
+    remat_const(u32),
     callee_saved_init(u8),
     unknown,
 }
@@ -29,6 +31,13 @@ impl SymVal {
                 incoming match {
                     .unvisited => .holds(a),
                     .holds(b) if a == b => .holds(a),
+                    _ => .unknown,
+                }
+            },
+            .remat_const(a) => {
+                incoming match {
+                    .unvisited => .remat_const(a),
+                    .remat_const(b) if a == b => .remat_const(a),
                     _ => .unknown,
                 }
             },
@@ -60,10 +69,13 @@ fn loc_index(loc: PhysLoc, slot_count: usize) -> ?usize {
 
 fn apply_edit(state: *Vec<SymVal>, ed: EditMove, slot_count: usize) {
     let dst_i? = loc_index(ed.dst, slot_count) else { return; }
-    if ed.src.is_remat() {
-        -- Rematerialization overwrites `dst` with a constant; clear any prior symbolic occupant.
-        state.set(dst_i, .unknown);
-        return;
+    ed.src match {
+        .remat { const_id } => {
+            -- Rematerialization overwrites `dst` with an unforgeable constant token.
+            state.set(dst_i, .remat_const(const_id.as(u32)));
+            return;
+        },
+        _ => {},
     }
     let src_i? = loc_index(ed.src, slot_count) else {
         state.set(dst_i, .unknown);
@@ -148,7 +160,7 @@ pub fn verify_allocation(
         let v = b0_params[pi].*;
         let loc = func.assigned_loc(v).unwrap();
         if loc_index(loc, slot_count) is li? do {
-            entry_states.set(li, .holds(v));
+            entry_states.set(li, .holds(func.canonical_vreg(v)));
         }
     }
 
@@ -248,7 +260,13 @@ pub fn verify_allocation(
                             }
                         }
                         let observed = cur_state.get(li).unwrap();
-                        if observed != .holds(v) {
+                        let canon_v = func.canonical_vreg(v);
+                        let remat_ok = if func.vreg_remat_const.get(v.index()).unwrap_or(null) is cid? do {
+                            observed == .remat_const(cid)
+                        } else {
+                            false
+                        }
+                        if observed != .holds(canon_v) and not remat_ok {
                             return error VerifyAllocErr.UseValueMismatch {
                                 block: bi.as(u32),
                                 inst: iid.raw_u32(),
@@ -334,7 +352,7 @@ pub fn verify_allocation(
                         }
                     }
                     if loc_index(dloc, slot_count) is li? do {
-                        cur_state.set(li, .holds(dv));
+                        cur_state.set(li, .holds(func.canonical_vreg(dv)));
                     }
                 }
             }
@@ -385,6 +403,8 @@ pub fn verify_allocation(
             for pi in 0usize..succ_params.len() {
                 let param_v = succ_params[pi].*;
                 let arg_v = args[pi].*;
+                let canon_param = func.canonical_vreg(param_v);
+                let canon_arg = func.canonical_vreg(arg_v);
                 let ploc = func.assigned_loc(param_v).unwrap();
                 let arg_loc = func.assigned_loc(arg_v).unwrap();
                 if not ploc.is_remat() {
@@ -405,14 +425,14 @@ pub fn verify_allocation(
                         }
                     }
                     let obs = edge_state.get(li).unwrap();
-                    if not satisfied_by_remat and obs != .holds(arg_v) {
+                    if not satisfied_by_remat and obs != .holds(canon_arg) {
                         return error VerifyAllocErr.PhiEdgeMismatch {
                             from_block: bi.as(u32),
                             to_block: succ_i.as(u32),
                             expected_vreg: arg_v.raw_u32(),
                         }
                     }
-                    renamed_locs.push((li, param_v));
+                    renamed_locs.push((li, canon_param));
                 }
             }
             for ri in 0usize..renamed_locs.len() {

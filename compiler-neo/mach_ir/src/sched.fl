@@ -177,11 +177,26 @@ pub fn schedule_pre_ra(
         }
     }
 
+    -- Identify macro-fusion partners so Pre-RA scheduling keeps `cmp`/`test` + `jcc` adjacent
+    -- even in blocks that later receive RA `EditMove`s (where Post-RA preserves Pre-RA order).
+    var fuse_target = Vec<?usize>.new();
+    for u in 0usize..n {
+        var partner: ?usize = null;
+        let out = ddg.outgoing(u);
+        for j in 0usize..out.len() {
+            if out[j].*.kind == .macro_fuse {
+                partner = out[j].*.to_local.as(usize);
+            }
+        }
+        fuse_target.push(partner);
+    }
+
     var live_cnt = Array<usize, 4usize>.from_repeat(0usize);
     var peak_excess = Array<u32, 4usize>.from_repeat(0u32);
     var slil = 0u32;
     var makespan = 0u32;
     var order = Vec<MachInstId>.new();
+    var last_emitted: ?usize = null;
 
     for step in 0usize..n {
         return error SchedErr.DdgCycleDetected while ready.is_empty();
@@ -193,8 +208,15 @@ pub fn schedule_pre_ra(
             }
         }
 
+        var immediate_partner: ?usize = null;
+        if last_emitted is prev_u? do {
+            immediate_partner = fuse_target.get(prev_u).unwrap();
+        }
+
         var best_pos = 0usize;
         var best_score = i64.MIN;
+        var best_deferred = true;
+        var best_is_fused_partner = false;
         for ri in 0usize..ready.len() {
             let u = ready.get(ri).unwrap();
             let ops = func.inst_operands(insts[u].*);
@@ -246,13 +268,26 @@ pub fn schedule_pre_ra(
             } else {
                 h * 64i64 - (if delta_p > 0i64 { delta_p * 8i64 } else { delta_p * 2i64 })
             }
-            if score > best_score {
+            let is_fused_partner = if immediate_partner is ip? do { ip == u } else { false }
+            let is_deferred = fuse_target.get(u).unwrap().is_some() and ready.len() > 1usize;
+            let better = when {
+                is_fused_partner and not best_is_fused_partner => true,
+                not is_fused_partner and best_is_fused_partner => false,
+                best_deferred and not is_deferred => true,
+                not best_deferred and is_deferred => false,
+                score > best_score => true,
+                else => false,
+            }
+            if better or ri == 0usize {
                 best_score = score;
                 best_pos = ri;
+                best_deferred = is_deferred;
+                best_is_fused_partner = is_fused_partner;
             }
         }
 
         let chosen = ready.swap_remove(best_pos).unwrap();
+        last_emitted = chosen;
         let chosen_id = insts[chosen].*;
         order.push(chosen_id);
 

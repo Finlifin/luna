@@ -91,6 +91,7 @@ impl MachTx {
         func.vreg_classes.truncate(mark.vreg_len);
         func.vreg_def_inst.truncate(mark.vreg_len);
         func.vreg_remat_const.truncate(mark.vreg_len);
+        func.vreg_orig_alias.truncate(mark.vreg_len);
         if mark.assigned_len == 0usize and func.vreg_assigned.capacity() != 0usize {
             func.vreg_assigned.* = Vec<?PhysLoc, .A = A, .allocator = alloc>.new();
         } else {

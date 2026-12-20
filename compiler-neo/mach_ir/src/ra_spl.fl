@@ -20,6 +20,7 @@ use ra_chordal.{
     compute_vreg_forbidden_masks,
     find_fixed_constraint,
     lower_all_edge_copies,
+    materialize_spills_and_remats,
 }
 use ra_unison.{UnisonConfig, UnisonOutcome, is_unison_eligible, solve_unison_block}
 use ra_verify.verify_allocation;
@@ -31,7 +32,7 @@ use tx.MachTx;
 pub struct SplDpConfig {
     pub max_dp_states: usize = 16384usize,
     pub beam_width: usize = 64usize,
-    pub max_boundary_live: usize = 8usize,
+    pub max_boundary_live: usize = 12usize,
     pub max_break_depth: u8 = 1u8,
 }
 
@@ -577,6 +578,13 @@ where
     }
 
     lower_all_edge_copies(func, target) match {
+        _! => {},
+        error e => {
+            tx.rollback(func);
+            return error e;
+        },
+    }
+    materialize_spills_and_remats(func, target) match {
         _! => {},
         error e => {
             tx.rollback(func);
