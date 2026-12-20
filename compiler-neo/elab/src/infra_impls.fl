@@ -92,6 +92,11 @@ fn trait_requirements(
 -- Beta-reduce pure proposition calls into the same constraint tree as the
 -- caller. Only a complete expression body is eligible. Dropping a sibling
 -- statement or an unproved precondition would change candidate validity.
+-- When a pure comptime boolean predicate cannot be reduced syntactically
+-- (for example because it calls methods, compares values, branches, or
+-- contains statements), preserve it as a deferred opaque equality against
+-- `true`/`false` so PTC and specialization can check it without losing
+-- soundness or emitting spurious name errors on value subexpressions.
 fn predicate_call(
     b: *Binder,
     id: HirNodeId,
@@ -117,19 +122,46 @@ fn predicate_call(
 
     let decl = DeclId.new(pool.extra_word(call, 0usize).unwrap()).ok_or(ElabErr.InvalidCall)!;
     var callee = b.nested(decl)!;
+    return error ElabErr.Unsupported while callee.owner.item_tag != .fn_def
+        or not callee.owner.modifiers.is_comptime
+        or not callee.owner.modifiers.is_pure;
+
     var args = Vec<TypeRef>.new();
+    var reducible = true;
 
     for i in 4usize..pool.extra_slice(call).len_usize() {
         let term = TermId.from_raw(pool.extra_word(call, i).unwrap()).ok_or(ElabErr.InvalidCall)!;
         return error ElabErr.InvalidType while pool.sort(term) == .runtime_val;
-        return error ElabErr.Unsupported while pool.tag_of(term) == RawTermTag.comptime_call;
+        if pool.tag_of(term) == RawTermTag.comptime_call {
+            reducible = false;
+        }
         args.push(TypeRef.pure_core(term));
     }
 
-    let n = pool.extra_word(call, 2usize).unwrap().as(usize);
-    let body = pure_expression(callee.ref, args.as_slice(), n)!;
-    callee.alias_args = args.as_slice();
-    requirements(callee.ref, body, obligations, .depth = depth + 1u32, .negated = negated)
+    if reducible {
+        let n = pool.extra_word(call, 2usize).unwrap().as(usize);
+        let mark = obligations.len();
+        let saved_failure: ?sigs.TypeFailure = if b.failure.* is slot? do { slot.* } else { null }
+        let reduced: !ElabErr void = pure_expression(callee.ref, args.as_slice(), n) match {
+            body! => {
+                callee.alias_args = args.as_slice();
+                requirements(callee.ref, body, obligations, .depth = depth + 1u32, .negated = negated)
+            },
+            error err => error err,
+        }
+        reduced match {
+            _! => return,
+            error ElabErr.BudgetExhausted => return error ElabErr.BudgetExhausted,
+            error _ => {
+                obligations.truncate(mark);
+                if b.failure.* is slot? do {
+                    slot.* = saved_failure;
+                }
+            },
+        }
+    }
+
+    obligations.push(.equal(call, if negated { TermId.val_false } else { TermId.val_true }));
 }
 
 -- Predicates and type-valued associated functions use the same
@@ -420,6 +452,7 @@ fn requirements(
 
         return;
     }
+    return error ElabErr.Unsupported while op != "==" and op != "!=" and (op != ":-" or negated);
     let x = b.resolve(left)!;
     op match {
         "==" or "!=" => {
@@ -434,7 +467,7 @@ fn requirements(
                 );
         },
 
-        ":-" if not negated => trait_requirements(b, x, right, obligations)!,
+        ":-" => trait_requirements(b, x, right, obligations)!,
         _ => return error ElabErr.Unsupported,
     }
 }

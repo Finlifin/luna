@@ -266,6 +266,74 @@ fn conjuncts(
     parts
 }
 
+fn assume_requirement_tree(
+    source: UnitInput,
+    unit: *UnitElab,
+    tree: Slice<luna_fcu.ImplRequirement>,
+    phase: StagePhase,
+    depth: u32,
+) -> !ElabErr void where quote fc: *Fcu {
+    var at = 0usize;
+    while at < tree.len() {
+        tree[at].* match {
+            .either(left, right) => {
+                let end = at + 1usize + left.as(usize) + right.as(usize);
+                break while end > tree.len();
+                let _ = unit.ptc.assume_guard(fc.pool, tree.slice(at, end).unwrap());
+                at = end;
+            },
+            .test_type(_, _) => {
+                let _ = unit.ptc.assume_guard(fc.pool, tree.slice(at, at + 1usize).unwrap());
+                at += 1usize;
+            },
+            .equal(x, y) => {
+                if fc.pool.sort(x) == .ty and fc.pool.sort(y) == .ty {
+                    unit.ptc.assume(.ty_eq(x, y));
+                } else if fc.pool.sort(x) == .comptime_val and fc.pool.sort(y) == .comptime_val {
+                    unit.ptc.assume(.val_eq(x, y));
+                }
+                at += 1usize;
+            },
+            .unequal(x, y) => {
+                if fc.pool.sort(x) == .ty and fc.pool.sort(y) == .ty {
+                    unit.ptc.assume(.ty_neq(x, y));
+                }
+                at += 1usize;
+            },
+            .satisfies(subject, iface) => {
+                provide_trait<fc>(source, unit, subject, iface, Slice<TermId>.empty(), phase, depth)!;
+                at += 1usize;
+            },
+            .applied(subject, head) => {
+                if fc.pool.tag_of(head) == luna_pool.RawTermTag.nominal {
+                    if DeclId.new(fc.pool.extra_word(head, 0usize).unwrap_or(0u32)) is iface? do {
+                        let count = fc.pool.extra_word(head, 1usize).unwrap_or(0u32).as(usize);
+                        var args = Vec<TermId>.new();
+                        var ok = true;
+                        for j in 0usize..count {
+                            if fc.pool.extra_word(head, 2usize + j) is raw? do {
+                                if TermId.from_raw(raw) is term? do {
+                                    args.push(term);
+                                } else {
+                                    ok = false;
+                                    break;
+                                }
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            provide_trait<fc>(source, unit, subject, iface, args.as_slice(), phase, depth)!;
+                        }
+                    }
+                }
+                at += 1usize;
+            },
+        }
+    }
+}
+
 fn bind_fact(
     b: *Binder,
     unit: *UnitElab,
@@ -324,7 +392,7 @@ fn bind_fact(
             .BudgetExhausted => return error ElabErr.BudgetExhausted,
             _ => return,
         }
-        let _ = unit.ptc.assume_guard(fc.pool, tree.as_slice());
+        assume_requirement_tree<fc>(b.input.*, unit, tree.as_slice(), phase, b.depth.*)!;
         return;
     }
     return while not is_proposition<fc>(file, id, b.decl.*);

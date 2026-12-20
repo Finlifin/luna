@@ -1238,9 +1238,174 @@ test predicate_expansion_never_discards_statements_or_effects {
             count += 1u32;
         },
     }
+
+    -- Impure `comptime fn effectful` must still be rejected as unsupported, while
+    -- multi-statement `pure comptime fn extra` must stay an opaque predicate call
+    -- rather than silently dropping `let v = T;` and reducing to `T == u8`.
     std.panic.assert(result matches error unit_elab.ElabErr.Unsupported);
-    std.panic.assert_eq(count, 2u32);
-    std.panic.assert_eq(builder.freeze().len(), 0usize);
+    std.panic.assert_eq(count, 1u32);
+    let frozen = builder.freeze();
+    std.panic.assert_eq(frozen.len(), 1usize);
+    let .equal(pred_call, expected)? = frozen.requirement(0usize) else {
+        std.panic.panic("expected deferred predicate equality");
+    }
+    std.panic.assert_eq(fc.ref.pool.tag_of(pred_call), RawTermTag.comptime_call);
+    std.panic.assert_eq(expected, TermId.val_true);
+    fc.ref.impl_index.* = frozen;
+    let iface = find(fc.ref, input, "Marker");
+    var pt = PerThread<fc.ref>.new(0u8);
+    var unit = UnitElab.new(iface);
+    let pick =
+        luna_resolution
+            .select_trait_impl(
+                pt.ref,
+                luna_pool.TypeRef.pure_core(TermId.ty_u8),
+                iface,
+                Slice<luna_pool.TypeRef>.empty(),
+                .runtime_phase,
+                unit.ref.overlay,
+                unit.ref.inf,
+                unit.ref.ptc,
+            );
+    std.panic.assert(not (pick matches .selected(_)));
+}
+
+test opaque_pure_comptime_predicate_preserves_call_without_e4005_and_respects_caller_ptc {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "struct Seq { n: usize } "
+            "impl Seq { pub pure comptime fn len(self) -> usize { self.n } } "
+            "pure comptime fn non_empty(es: Seq) -> bool { es.len() > 0usize } "
+            "struct TupleBox where Es: Seq {} "
+            "trait Eq {} "
+            "impl Eq for TupleBox<Es> where Es: Seq, requires non_empty(Es) {} "
+            "fn ok(x: TupleBox<Es>) where Es: Seq, requires non_empty(Es) {} "
+            "fn refuted(x: TupleBox<Es>) where Es: Seq, requires not non_empty(Es) {} "
+            "fn open(x: TupleBox<Es>) where Es: Seq {}",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    var builder = ImplIndexBuilder.new();
+    let indexed = collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(d) => std.panic.panic("unexpected impl diag E{}", d.code.number),
+    }
+    indexed.unwrap();
+    let frozen = builder.freeze();
+    std.panic.assert_eq(frozen.len(), 2usize);
+    let .equal(pred_call, expected)? = frozen.requirement(0usize) else {
+        std.panic.panic("expected opaque predicate call requirement");
+    }
+    std.panic.assert_eq(fc.ref.pool.tag_of(pred_call), RawTermTag.comptime_call);
+    std.panic.assert_eq(expected, TermId.val_true);
+    fc.ref.impl_index.* = frozen;
+
+    let iface = find(fc.ref, input, "Eq");
+    let tuple_box = find(fc.ref, input, "TupleBox");
+    var pt = PerThread<fc.ref>.new(0u8);
+
+    -- Caller assuming `requires non_empty(Es)` discharges the opaque predicate.
+    let ok_fn = find(fc.ref, input, "ok");
+    var ok_unit = UnitElab.new(ok_fn);
+    infra_contracts.bind<fc.ref>(ok_unit.ref, input, ok_fn).unwrap();
+    let ok_es = fc.ref.pool.try_bound(0u32, 0u32, 1u32).unwrap();
+    let ok_args = [ok_es];
+    let ok_subj =
+        luna_pool
+            .TypeRef
+            .pure_core(fc.ref.pool.application(RawTermTag.nominal, tuple_box, ok_args.as_slice()));
+    let ok_pick =
+        luna_resolution
+            .select_trait_impl(
+                pt.ref,
+                ok_subj,
+                iface,
+                Slice<luna_pool.TypeRef>.empty(),
+                .runtime_phase,
+                ok_unit.ref.overlay,
+                ok_unit.ref.inf,
+                ok_unit.ref.ptc,
+            );
+    std.panic.assert(ok_pick matches .selected(_));
+
+    -- Caller assuming `requires not non_empty(Es)` refutes `non_empty(Es) == true`.
+    let bad_fn = find(fc.ref, input, "refuted");
+    var bad_unit = UnitElab.new(bad_fn);
+    infra_contracts.bind<fc.ref>(bad_unit.ref, input, bad_fn).unwrap();
+    let bad_pick =
+        luna_resolution
+            .select_trait_impl(
+                pt.ref,
+                ok_subj,
+                iface,
+                Slice<luna_pool.TypeRef>.empty(),
+                .runtime_phase,
+                bad_unit.ref.overlay,
+                bad_unit.ref.inf,
+                bad_unit.ref.ptc,
+            );
+    std.panic.assert(bad_pick matches .no_matching_impl);
+
+    -- Unconstrained caller must not satisfy `non_empty(Es)`.
+    let open_fn = find(fc.ref, input, "open");
+    var open_unit = UnitElab.new(open_fn);
+    infra_contracts.bind<fc.ref>(open_unit.ref, input, open_fn).unwrap();
+    let open_pick =
+        luna_resolution
+            .select_trait_impl(
+                pt.ref,
+                ok_subj,
+                iface,
+                Slice<luna_pool.TypeRef>.empty(),
+                .runtime_phase,
+                open_unit.ref.overlay,
+                open_unit.ref.inf,
+                open_unit.ref.ptc,
+            );
+    std.panic.assert(not (open_pick matches .selected(_)));
+}
+
+test constrained_generic_struct_signature_resolves_after_opaque_predicate_impl {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let file =
+        frontend(
+            "struct Seq { n: usize } "
+            "impl Seq { pub pure comptime fn len(self) -> usize { self.n } } "
+            "pure comptime fn non_empty(es: Seq) -> bool { es.len() > 0usize } "
+            "struct TupleBox where Es: Seq {} "
+            "trait Eq {} "
+            "impl Eq for TupleBox<Es> where Es: Seq, requires non_empty(Es) {} "
+            "trait AtomicScalar {} "
+            "impl AtomicScalar for u32 {} "
+            "pub struct Atomic where T: Type, requires T :- AtomicScalar { inner: T } "
+            "pub pure comptime fn static_atomic_u32(value: u32) -> Atomic<u32> { Atomic<u32> { inner: value } } "
+            "pub pure comptime fn static_atomic_bool(value: bool) -> Atomic<bool> { Atomic<bool> { inner: value } }",
+            fc.ref.strings,
+        );
+    let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
+    var builder = ImplIndexBuilder.new();
+    let indexed = collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(d) => std.panic.panic("unexpected impl diag E{}", d.code.number),
+    }
+    indexed.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = PerThread<fc.ref>.new(0u8);
+    let helper = find(fc.ref, input, "static_atomic_u32");
+    let sig = elaborate_decl_sig(pt.ref, input, helper)# {
+        emit_diag(d) => std.panic.panic("unexpected sig diag E{}", d.code.number),
+    }
+    std.panic.assert(sig.is_ok());
+
+    -- Negative control: unsatisfied constrained struct bound must still fail cleanly.
+    let bad_helper = find(fc.ref, input, "static_atomic_bool");
+    var bad_code = 0u16;
+    let bad_sig = elaborate_decl_sig(pt.ref, input, bad_helper)# {
+        emit_diag(d) => {
+            bad_code = d.code.number;
+        },
+    }
+    std.panic.assert(bad_sig.is_err());
+    std.panic.assert_eq(bad_code, luna_base.diag_codes.E2902.number);
 }
 
 test caller_evidence_for_an_applied_trait_dispatches_the_declared_method {
