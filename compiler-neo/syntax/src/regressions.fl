@@ -574,3 +574,26 @@ test unsafe_contextual_code_types_preserve_unsafe_modifier {
     std.panic.assert_eq(unsafe_count, 2usize);
     std.panic.assert_eq(safe_count, 1usize);
 }
+
+test negative_impl_not_syntax_and_named_rejection {
+    var strings = StringPool<>.new();
+    var sources = SourceMap<>.new();
+    let src =
+        "impl not Send for *T where T {}\n"
+        "impl not Sync for Foo;\n";
+    let file = sources.add("neg_impl.fl", src)! {
+        _ => std.panic.panic("source"),
+    }
+    var tokens = scan<sources.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    let tree = parse(tokens.ref, strings.ref);
+    var neg_count = 0usize;
+    for i in 0usize..tree.len() {
+        let id = AstId.new(i.as(u32)).unwrap();
+        continue while tree.tag(id) != AstTag.item_impl_trait;
+        std.panic.assert(tree.fn_modifiers(id).is_negative);
+        neg_count += 1usize;
+    }
+    std.panic.assert_eq(neg_count, 2usize);
+}

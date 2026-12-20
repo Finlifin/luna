@@ -365,7 +365,7 @@ fn add_range(
 ) -> !FlimgErr void {
     for i in range.start_usize()..range.end_usize() {
         let entry = fcu.impl_entry(source, i)!;
-        continue while entry.trait_decl != trait_decl or entry.inherent;
+        continue while entry.trait_decl != trait_decl or entry.inherent or entry.negative;
         let named = name.is_some();
         continue while named != entry.name.is_some() or (named and name != entry.impl_decl);
         let kind: WitnessKind = if named {

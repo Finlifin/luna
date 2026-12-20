@@ -70,7 +70,7 @@ pub fn requirement(fc: *Fcu<>, member: DeclId) -> !VerifyErr ?DeclId {
     let (start, end) = owner_rows(fc, member);
     for i in start..end {
         let owner = fc.impl_index.entry(i).ok_or(VerifyErr.CfgMalformed)!;
-        continue while owner.inherent;
+        continue while owner.inherent or owner.negative;
         let mapped = member_for(fc, owner.impl_decl, owner.trait_decl, member)!;
         let required? = mapped else { continue; }
         return required;
@@ -84,7 +84,7 @@ fn view_member(fc: *Fcu<>, member: DeclId, view_decl: DeclId) -> !VerifyErr ?Dec
     let (start, end) = owner_rows(fc, member);
     for i in start..end {
         let entry = fc.impl_index.entry(i).ok_or(VerifyErr.CfgMalformed)!;
-        continue while entry.inherent;
+        continue while entry.inherent or entry.negative;
         let owner = entry.impl_decl;
         let iface = entry.trait_decl;
         let required = member_for(fc, owner, iface, member)!;

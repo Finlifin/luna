@@ -59,6 +59,29 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         return error ElabErr.InvalidDeclaration while start >= end;
         if end - start == 1usize {
             let leaf = repr.leaf(fc.pool, start).ok_or(ElabErr.InvalidDeclaration)!;
+            if leaf.is_range {
+                let uint_ty = if fc.pool.tag_of(repr.base) == RawTermTag.primitive_bitvec {
+                    fc.pool.integer_type(repr.width.as(u16), false).ok_or(ElabErr.InvalidType)!
+                } else {
+                    repr.base
+                }
+                let raw = self.convert_bits(n, bits, uint_ty)!;
+                let lo = if leaf.range_lo > u64.MAX.as(u128) {
+                    let term = literals.wide_integer(fc, leaf.range_lo, false);
+                    self.emit(n, RawOp.lit_term, term.raw_u32().as(u64), ty(uint_ty))
+                } else {
+                    self.emit(n, RawOp.lit_u64, leaf.range_lo.as(u64), ty(uint_ty))
+                }
+                let hi = if leaf.range_hi > u64.MAX.as(u128) {
+                    let term = literals.wide_integer(fc, leaf.range_hi, false);
+                    self.emit(n, RawOp.lit_term, term.raw_u32().as(u64), ty(uint_ty))
+                } else {
+                    self.emit(n, RawOp.lit_u64, leaf.range_hi.as(u64), ty(uint_ty))
+                }
+                let ge = self.emit(n, RawOp.int_ge, pack2(raw.raw_u32(), lo.raw_u32()), ty(TermId.ty_bool));
+                let le = self.emit(n, RawOp.int_le, pack2(raw.raw_u32(), hi.raw_u32()), ty(TermId.ty_bool));
+                return self.emit(n, RawOp.and_op, pack2(ge.raw_u32(), le.raw_u32()), ty(TermId.ty_bool));
+            }
             let t = self.value_type(bits);
             let mask = self.bit_value(n, t, leaf.mask)!;
             let expected = self.bit_value(n, t, leaf.value)!;

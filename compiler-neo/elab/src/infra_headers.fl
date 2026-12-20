@@ -139,6 +139,7 @@ fn leaves(
 struct VariantField {
     name: ?luna_base.SymId,
     node: HirNodeId,
+    uses_enum_base: bool = false,
 }
 
 derive Copy, Clone for VariantField;
@@ -156,8 +157,20 @@ fn variant_payload(input: UnitInput, id: HirNodeId) -> !ElabErr VariantPayload {
     if n.flags == 4u16 {
         let first = h.child(id, 0usize).ok_or(ElabErr.InvalidPattern)!;
         let .pattern(pat) = h.element(first).unwrap() else { return error ElabErr.InvalidPattern; }
+        let ptag = h.pat_tag(pat).ok_or(ElabErr.InvalidPattern)!;
+        if ptag == .as_bind {
+            let name = h.node(first).unwrap().name.ok_or(ElabErr.InvalidPattern)!;
+            result.children.push(VariantField { name: name, node: first, uses_enum_base: true });
+            result.named = true;
+            return result;
+        }
+        if ptag == .range_pat {
+            result.children.push(VariantField { name: null, node: first, uses_enum_base: true });
+            result.named = false;
+            return result;
+        }
         let segments = h.node(first).unwrap().children;
-        if h.pat_tag(pat) != .bitvec_pat {
+        if ptag != .bitvec_pat {
             return error ElabErr.InvalidPattern while not segments.is_empty();
             return result;
         }
@@ -193,7 +206,12 @@ fn variant_payload(input: UnitInput, id: HirNodeId) -> !ElabErr VariantPayload {
     result
 }
 
-fn variant_payloads(b: *Binder, id: HirNodeId, out: *Vec<TermId>) -> !ElabErr void {
+fn variant_payloads(
+    b: *Binder,
+    id: HirNodeId,
+    out: *Vec<TermId>,
+    .enum_base: ?TermId = null,
+) -> !ElabErr void {
     let payload = variant_payload(b.input.*, id)!;
     let count = payload.children.len();
     if count == 0usize {
@@ -201,7 +219,13 @@ fn variant_payloads(b: *Binder, id: HirNodeId, out: *Vec<TermId>) -> !ElabErr vo
         return;
     }
     if count == 1usize and not payload.named {
-        out.push(b.resolve(payload.children.get(0usize).unwrap().node)!);
+        let field = payload.children.get(0usize).unwrap();
+        let ty = if field.uses_enum_base {
+            enum_base.ok_or(ElabErr.InvalidType)!
+        } else {
+            b.resolve(field.node)!
+        }
+        out.push(ty);
         return;
     }
 
@@ -209,8 +233,13 @@ fn variant_payloads(b: *Binder, id: HirNodeId, out: *Vec<TermId>) -> !ElabErr vo
     row.push(count.as(u32));
     for i in 0usize..count {
         let field = payload.children.get(i).unwrap();
+        let ty = if field.uses_enum_base {
+            enum_base.ok_or(ElabErr.InvalidType)!
+        } else {
+            b.resolve(field.node)!
+        }
         row.push(field.name.unwrap_or(luna_base.SymId.empty).raw_u32());
-        row.push(b.resolve(field.node)!.raw_u32());
+        row.push(ty.raw_u32());
     }
     out.push(b.fc.*.pool.intern(RawTermTag.record, 0u32, row.as_slice()));
 }
@@ -254,10 +283,11 @@ fn fields(binder: *Binder, layout: ?NominalKind, encoding: ?luna_pool.EnumRepr) 
     if kind == .enumeration {
         var variants = Vec<HirNodeId>.new();
         leaves(binder.input.*, item, variants.ref, 0u32)!;
+        let enum_base = if encoding is repr? do { repr.base } else { null }
 
         for i in 0usize..variants.len() {
             let variant = variants.get(i).unwrap();
-            variant_payloads(binder, variant, terms.ref)!;
+            variant_payloads(binder, variant, terms.ref, .enum_base = enum_base)!;
             names.push(h.node(variant).unwrap().name.unwrap_or(luna_base.SymId.empty));
         }
     }

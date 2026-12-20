@@ -61,6 +61,47 @@ impl Pattern {
     }
 }
 
+fn pattern_unsigned(b: *Binder, id: HirNodeId) -> !ElabErr u128 {
+    let h = b.input.hir.*;
+    let node = h.node(id).unwrap();
+    if node.element is .pattern(pat) do {
+        let tag = h.pat_tag(pat).ok_or(ElabErr.InvalidPattern)!;
+        if tag == .const_pat or (tag == .bitvec_pat and node.children.is_empty()) {
+            let token = node.token.ok_or(ElabErr.InvalidPattern)!;
+            let text = b.fc.*.strings.get(token).ok_or(ElabErr.InvalidPattern)!;
+            return literals.integer(text)!;
+        }
+    }
+    unsigned(b, id)
+}
+
+fn range_leaf(b: *Binder, id: HirNodeId, width: u32, bound: bool) -> !ElabErr BitEncoding {
+    let h = b.input.hir.*;
+    let range = h.node(id).unwrap();
+    let max_val = if width == 128u32 { u128.MAX } else { 1u128.wrapping_shl(width) - 1u128 }
+    let has_lo = range.flags % 2u16 != 0u16;
+    let inclusive = range.flags >= 2u16;
+    let lo = if has_lo {
+        pattern_unsigned(b, h.child(id, 0usize).ok_or(ElabErr.InvalidPattern)!)!
+    } else {
+        0u128
+    }
+    let hi_idx = has_lo.select(1usize, 0usize);
+    let hi = if hi_idx < range.children.len_usize() {
+        let raw_hi = pattern_unsigned(b, h.child(id, hi_idx).ok_or(ElabErr.InvalidPattern)!)!;
+        if inclusive {
+            raw_hi
+        } else {
+            return error ElabErr.InvalidPattern while raw_hi == 0u128;
+            raw_hi - 1u128
+        }
+    } else {
+        max_val
+    }
+    let captures = if bound { max_val } else { 0u128 }
+    BitEncoding.range(width, lo, hi, .captures = captures).ok_or(ElabErr.InvalidPattern)
+}
+
 fn leaf(b: *Binder, id: HirNodeId, width: u32) -> !ElabErr BitEncoding {
     let h = b.input.hir.*;
     let variant = h.node(id).unwrap();
@@ -71,7 +112,28 @@ fn leaf(b: *Binder, id: HirNodeId, width: u32) -> !ElabErr BitEncoding {
     return error ElabErr.InvalidPattern while variant.flags != 4u16;
     let node = h.node(root).unwrap();
     let .pattern(pat) = node.element else { return error ElabErr.InvalidPattern; }
-    return error ElabErr.InvalidPattern while h.pat_tag(pat) != .bitvec_pat;
+    let ptag = h.pat_tag(pat).ok_or(ElabErr.InvalidPattern)!;
+    if ptag == .as_bind {
+        let inner = h.child(root, 0usize).ok_or(ElabErr.InvalidPattern)!;
+        let inner_node = h.node(inner).unwrap();
+        let .pattern(inner_pat) = inner_node.element else { return error ElabErr.InvalidPattern; }
+        let inner_tag = h.pat_tag(inner_pat).ok_or(ElabErr.InvalidPattern)!;
+        if inner_tag == .range_pat {
+            return range_leaf(b, inner, width, true);
+        }
+        return error ElabErr.InvalidPattern;
+    }
+    if ptag == .range_pat {
+        return range_leaf(b, root, width, false);
+    }
+    if ptag == .const_pat {
+        return BitEncoding.fixed(width, pattern_unsigned(b, root)!).ok_or(ElabErr.InvalidPattern);
+    }
+    if ptag == .wild {
+        let max_val = if width == 128u32 { u128.MAX } else { 1u128.wrapping_shl(width) - 1u128 }
+        return BitEncoding.range(width, 0u128, max_val).ok_or(ElabErr.InvalidPattern);
+    }
+    return error ElabErr.InvalidPattern while ptag != .bitvec_pat;
     let strings = b.fc.*.strings;
     let token = strings.get(node.token.ok_or(ElabErr.InvalidPattern)!).ok_or(ElabErr.InvalidPattern)!;
     let step = token.byte(1u64).ok_or(ElabErr.InvalidPattern)! match {
@@ -167,5 +229,34 @@ test representation_preserves_segment_order_and_requires_disjoint_coverage {
             _ => continue,
         }
         std.panic.panic("invalid representation accepted");
+    }
+}
+
+test discrete_range_variants_support_hex_bounds_and_reject_overlaps {
+    var full = inspect("zero = 0, rest: (1..=255) as val,").unwrap();
+    std.panic.assert(full.exhaustive());
+    std.panic.assert(full.entries()[1usize].is_range.*);
+    std.panic.assert_eq(full.entries()[1usize].range_lo.*, 1u128);
+    std.panic.assert_eq(full.entries()[1usize].range_hi.*, 255u128);
+    std.panic.assert_eq(full.entries()[1usize].captures.*, 255u128);
+
+    var sym = inspect("empty = 0, at: (1..0x80) as index,").unwrap();
+    std.panic.assert(not sym.exhaustive());
+    let at = sym.entries()[1usize].*;
+    std.panic.assert(at.accepts(1u128) and at.accepts(0x7Fu128));
+    std.panic.assert(not at.accepts(0u128) and not at.accepts(0x80u128));
+
+    let bad =
+        [
+            "a: (0..=10) as x, b: (10..=20) as y,",
+            "a: 0b0 (x: Bits<7>), b: (100..=200) as y,",
+            "a: (0..0) as x,",
+            "a: (10..5) as x,",
+        ];
+    for i in 0usize..bad.len() {
+        let _ = inspect(bad[i].*)! {
+            _ => continue,
+        }
+        std.panic.panic("invalid range discrete representation accepted");
     }
 }

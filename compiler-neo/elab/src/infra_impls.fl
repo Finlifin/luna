@@ -762,6 +762,9 @@ fn entry_for(
     let row = b.owner.*;
     let hir = b.input.hir.*;
     let inherent = row.item_tag == .impl_def;
+    let negative = row.modifiers.is_negative;
+    return error ElabErr.InvalidDeclaration while negative
+        and (inherent or row.named_impl_or_derive.is_some());
     let subject = b.subject()!;
     var arguments = Vec<TermId>.new();
     let trait_id = if inherent {
@@ -780,7 +783,7 @@ fn entry_for(
         );
     }
 
-    if not inherent and not row.modifiers.is_unsafe {
+    if not inherent and not negative and not row.modifiers.is_unsafe {
         if b.fc.*.decls.source(trait_id) is iface? do {
             return error ElabErr.InvalidDeclaration while iface.owner.modifiers.is_unsafe;
         }
@@ -818,6 +821,7 @@ fn entry_for(
             },
 
             .item(item) => {
+                return error ElabErr.InvalidDeclaration while negative;
                 let nested = hir.owner(item).unwrap();
                 continue while nested.item_tag != .typealias_def and nested.item_tag != .assoc_decl;
 
@@ -835,7 +839,7 @@ fn entry_for(
         }
     }
 
-    if not inherent {
+    if not inherent and not negative {
         let consumed = associated_slots(b, trait_id, subject, arguments.as_slice(), types.ref, pending)! {
             err => {
                 if b.failure.* is failed? do {
@@ -856,6 +860,7 @@ fn entry_for(
         trait_decl: trait_id,
         subject: subject,
         inherent: inherent,
+        negative: negative,
         phase: if row.modifiers.is_comptime { .compile_time } else { .runtime },
         params: params,
         precision: depth,
@@ -884,7 +889,6 @@ where
     for i in 0usize..input.range.len_usize() {
         let owner = input.hir.owners_slice()[i].*;
         continue while not (owner.item_tag matches .impl_def or .impl_trait_def);
-        continue while owner.modifiers.is_negative;
 
         if owner.lexical_parent is parent? do {
             if input.relocate(parent) is decl? do {
@@ -1022,4 +1026,59 @@ test pure_comptime_bounds_choose_the_declared_phase_even_in_runtime_heads {
     let _ = expr_tests.program(generic, code.ref)! {
         err => std.panic.panic("comptime member {} {}", code, err'tag_name),
     }
+}
+
+test negative_impls_validate_headers_block_selection_and_reject_positive_overlap {
+    var code = 0u16;
+    let valid =
+        "unsafe trait Send {} "
+        "struct Token {} "
+        "impl not Send for *T where T {} "
+        "impl not Send for Token; "
+        "unsafe impl Send for u32 {} "
+        "fn ok(x: u32) -> u32 where requires u32 :- Send { x }";
+    let _ = expr_tests.program(valid, code.ref)! {
+        err => std.panic.panic("negative impl valid failed {} {}", code, err'tag_name),
+    }
+
+    -- Negative impl must NOT satisfy a positive trait requirement at a call site.
+    code = 0u16;
+    let blocked =
+        expr_tests
+            .program(
+                "unsafe trait Send {} "
+                "struct Token {} "
+                "impl not Send for Token {} "
+                "fn need(x: Token) -> Token where requires Token :- Send { x } "
+                "fn bad(x: Token) -> Token { need(x) }",
+                code.ref,
+            );
+    std.panic.assert(blocked.is_err());
+
+    -- Conflicting positive + negative impl on the same trait and subject must be rejected.
+    code = 0u16;
+    let overlap =
+        expr_tests
+            .program(
+                "unsafe trait Send {} "
+                "struct Token {} "
+                "impl not Send for Token {} "
+                "unsafe impl Send for Token {} "
+                "fn run() -> u32 { 0u32 }",
+                code.ref,
+            );
+    std.panic.assert(overlap.is_err());
+
+    -- Negative impl declaring a body item must be rejected.
+    code = 0u16;
+    let nonempty =
+        expr_tests
+            .program(
+                "trait Mark { fn ping(self) -> u32; } "
+                "struct Token {} "
+                "impl not Mark for Token { fn ping(self) -> u32 { 1u32 } } "
+                "fn run() -> u32 { 0u32 }",
+                code.ref,
+            );
+    std.panic.assert(nonempty.is_err());
 }

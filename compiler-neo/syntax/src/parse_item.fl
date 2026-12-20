@@ -282,8 +282,11 @@ where
 
         let key = if self.eat(.punct_colon) { self.name()! } else { null }
         var info = header;
-        if op == TokenKind.kw_impl and self.eat(.punct_bang) {
+        if op == TokenKind.kw_impl and self.eat(.kw_not) {
             info.flags.is_negative = true;
+            if key.is_some() {
+                self.complain("negative implementation cannot be named")!;
+            }
         }
         self.expr(0u8, .stop_before_outer_block)!;
         if op == TokenKind.kw_derive {

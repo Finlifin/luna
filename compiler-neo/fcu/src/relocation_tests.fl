@@ -248,6 +248,44 @@ test nominal_keys_and_environment_imports_survive_lane_changes {
     std.fs.remove_file(c.as_str()).unwrap();
 }
 
+test negative_impl_flag_survives_flimg_and_rejects_opposite_polarity_overlap {
+    let path = std.fmt.format("/tmp/luna-neg-impl-{}.flimg", std.process.id());
+    let key = do {
+        var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+        let iface = fc.ref.decls.add();
+        let neg_decl = fc.ref.decls.add();
+        let pos_decl = fc.ref.decls.add();
+        let subj = fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
+        var builder = ImplIndexBuilder.new();
+        let neg = ImplEntry {
+            impl_decl: neg_decl,
+            trait_decl: iface,
+            subject: subj,
+            phase: .runtime,
+            negative: true,
+        }
+        std.panic.assert(builder.duplicate_header(neg).is_none());
+        std.panic.assert(builder.add_for(fc.ref.pool, neg));
+        let pos = ImplEntry {
+            impl_decl: pos_decl,
+            trait_decl: iface,
+            subject: subj,
+            phase: .runtime,
+            priority: 10u32,
+            negative: false,
+        }
+        std.panic.assert_eq(builder.duplicate_header(pos), neg_decl);
+        fc.impl_index = builder.freeze();
+        fc.export_flimg(PackageId.new(1u16).unwrap(), path.as_str()).unwrap()
+    }
+    var reader = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    reader.mount_upstream_flimg(path.as_str(), key).unwrap();
+    let mounted = reader.impl_entry(128u8, 0usize).unwrap();
+    std.panic.assert(mounted.negative);
+    std.panic.assert(not mounted.inherent);
+    std.fs.remove_file(path.as_str()).unwrap();
+}
+
 use luna_base.ExtraSlice;
 use luna_pool.TypeLayout;
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}

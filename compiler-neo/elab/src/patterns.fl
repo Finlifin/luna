@@ -140,7 +140,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
     ) -> !ElabErr TypeRef {
         let source = self.input.*.for_decl(decl).ok_or(ElabErr.UnknownName)!;
         let field = v.children.get(index).ok_or(ElabErr.InvalidPattern)!;
-        let raw = sigs.resolve_type(fc, source, decl, field.node)!;
+        let raw = if field.uses_enum_base {
+            let meta = fc.metadata(decl)! {
+                _ => return error ElabErr.InvalidDeclaration,
+            }
+            meta.encoding.ok_or(ElabErr.InvalidType)!.base
+        } else {
+            sigs.resolve_type(fc, source, decl, field.node)!
+        }
         let args = self.nominal_arguments(t)!;
         fc.pool.try_instantiate(TypeRef.with_env(raw, t.env), args.as_slice()).unwrap()
     }
