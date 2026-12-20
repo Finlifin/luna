@@ -749,6 +749,59 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         self.emit(n, RawOp.build_nominal, luna_body_ir.pack_sub(0u8, packet.raw_u32()), ty(TermId.ty_type))
     }
 
+    fn build_abi_fn_type(*self, n: HirNode, d: DeclId) -> !ElabErr ExprId {
+        let sig = self.staged_signature(n, d, 5usize)!;
+        return error ElabErr.InvalidDeclaration while self.signature_term(sig, 0usize)! != TermId.ty_type;
+        let domains = [TermId.ty_type, TermId.ty_type, TermId.ty_symbol, TermId.ty_bool, TermId.ty_bool];
+        let mark = self.unit.*.body.checkpoint();
+        let before = self.staging.*;
+        self.staging.* = true;
+        var args = Vec<ExprId>.new();
+        for i in 0usize..domains.len() {
+            let domain = ty(self.signature_term(sig, i + 2usize)!);
+            let expected = ty(domains[i].*);
+            if i == 1usize {
+                if self.list_element(domain) != expected {
+                    self.staging.* = before;
+                    return error ElabErr.InvalidDeclaration;
+                }
+            } else if domain != expected {
+                self.staging.* = before;
+                return error ElabErr.InvalidDeclaration;
+            }
+            let checked = self.check(self.child(n, i + 1usize)!, domain);
+            let value = checked! {
+                err => {
+                    self.staging.* = before;
+                    return error err;
+                },
+            }
+            args.push(value);
+        }
+        self.staging.* = before;
+        let packet = self.argument_tuple(n, Slice<ExprId>.empty(), args.as_slice())!;
+        let data = luna_body_ir.pack_sub(RawOp.ABI_FN_TYPE, packet.raw_u32());
+        let call = self.emit(n, RawOp.reflect_unary, data, ty(TermId.ty_type))!;
+        return self.fold_call(n, call, mark) while self.phase() == .runtime_phase;
+        call
+    }
+
+    fn build_impl(*self, n: HirNode, d: DeclId) -> !ElabErr ExprId {
+        return error ElabErr.InvalidCall while self.phase() != .comptime_phase;
+        let sig = self.staged_signature(n, d, 2usize)!;
+        let out = self.signature_term(sig, 0usize)!;
+        return error ElabErr.InvalidDeclaration while fc.pool.tag_of(out) != RawTermTag.optional
+            or fc.pool.data_of(out) != TermId.ty_bool.raw_u32()
+            or self.signature_term(sig, 2usize)! != TermId.ty_type
+            or self.signature_term(sig, 3usize)! != TermId.ty_any;
+        let target = self.check(self.child(n, 1usize)!, ty(TermId.ty_type))!;
+        let methods = self.check(self.child(n, 2usize)!, ty(TermId.ty_any))!;
+        let args = [target, methods];
+        let packet = self.argument_tuple(n, Slice<ExprId>.empty(), args.as_slice())!;
+        let data = luna_body_ir.pack_sub(RawOp.BUILD_IMPL, packet.raw_u32());
+        self.emit(n, RawOp.reflect_unary, data, ty(out))
+    }
+
     fn has_runtime_requires(*self, d: DeclId) -> bool {
         let file? = self.input.*.for_decl(d) else { return false; }
         let owner? = file.owner(d) else { return false; }
@@ -858,7 +911,25 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             return spec_bindings.lower(self, n, d, operation, want);
         }
         return self.build_structure(n, d) while name == "build_struct";
+        return self.build_abi_fn_type(n, d) while name == "abi_fn_type";
+        return self.build_impl(n, d) while name == "build_impl";
         name match {
+            "reflect_callable" => {
+                let sig = self.staged_signature(n, d, 1usize)!;
+                return error ElabErr.InvalidDeclaration while self.signature_term(sig, 2usize)!
+                    != TermId.ty_type
+                    or self.signature_term(sig, 0usize)! != TermId.ty_object;
+                let mark = self.unit.*.body.checkpoint();
+                let before = self.staging.*;
+                self.staging.* = true;
+                let source = self.check(self.child(n, 1usize)!, ty(TermId.ty_type));
+                self.staging.* = before;
+                let value = source!;
+                let data = luna_body_ir.pack_sub(RawOp.REFLECT_CALLABLE, value.raw_u32());
+                let call = self.emit(n, RawOp.reflect_unary, data, ty(TermId.ty_object))!;
+                return self.fold_call(n, call, mark) while self.phase() == .runtime_phase;
+                return call;
+            },
             "implicit_caller"
             or "implicit_package"
             or "implicit_module"

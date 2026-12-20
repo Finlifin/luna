@@ -788,6 +788,153 @@ fn bounded_stack_bytes(
     }
 }
 
+fn reflect_callable(fc: *Fcu, input: ?UnitInput, subject: TermId) -> HostObserveReply {
+    let pool = fc.pool;
+    var cur = subject;
+    var is_comptime = false;
+    var is_unsafe = false;
+    var is_pure = false;
+    var is_closure = false;
+
+    for _ in 0usize..8usize {
+        let tag = pool.tag_of(cur);
+        tag match {
+            .unsafe_function => {
+                is_unsafe = true;
+                let next? = TermId.from_raw(pool.data_of(cur)) else { break; }
+                cur = next;
+            },
+            .pure_function => {
+                is_pure = true;
+                let next? = TermId.from_raw(pool.data_of(cur)) else { break; }
+                cur = next;
+            },
+            .comptime_function or .nf_function => {
+                is_comptime = true;
+                let next? = TermId.from_raw(pool.data_of(cur)) else { break; }
+                cur = next;
+            },
+            .nf_function_collected => {
+                is_comptime = true;
+                let raw? = pool.extra_word(cur, 0usize) else { break; }
+                let next? = TermId.from_raw(raw) else { break; }
+                cur = next;
+            },
+            .contextual_closure => {
+                is_closure = true;
+                let raw? = pool.extra_word(cur, 1usize) else { break; }
+                let next? = TermId.from_raw(raw) else { break; }
+                cur = next;
+            },
+            _ => break,
+        }
+    }
+
+    let list_ty = if input is scope? do {
+        if ingest.builtin_binding(fc, scope, "List") is list_decl? do {
+            let nf = [list_decl.raw_u32(), 1u32, TermId.ty_type.raw_u32()];
+            pool.intern(RawTermTag.normal_form_type, 0u32, nf.as_slice())
+        } else {
+            TermId.ty_any
+        }
+    } else {
+        TermId.ty_any
+    }
+
+    var is_callable = false;
+    var signature_ty = subject;
+    var ret_ty = TermId.ty_void;
+    var is_variadic = false;
+    let flurry_sym = fc.strings.intern_generated("flurry")! {
+        _ => return failed(),
+    }
+    var abi_sym = flurry_sym;
+    var param_words = Vec<u32>.new();
+    param_words.push(list_ty.raw_u32());
+    param_words.push(0u32);
+
+    if pool.tag_of(cur) == RawTermTag.function {
+        is_callable = true;
+        signature_ty = cur;
+        ret_ty =
+            TermId
+                .from_raw(pool.extra_word(cur, 0usize).unwrap_or(TermId.ty_void.raw_u32()))
+                .unwrap_or(TermId.ty_void);
+        let pcount = pool.extra_word(cur, 1usize).unwrap_or(0u32).as(usize);
+        param_words[1usize].* = pcount.as(u32);
+        for i in 0usize..pcount {
+            let pty = pool.extra_word(cur, 2usize + i).unwrap_or(TermId.ty_any.raw_u32());
+            param_words.push(pty);
+        }
+        if pool.function_abi(cur) is abi? do {
+            abi_sym = abi;
+        }
+        is_variadic = pool.variadic_arity(cur).is_some();
+    }
+
+    let param_list = pool.intern(RawTermTag.val_list_concat, 0u32, param_words.as_slice());
+    let abi_val = pool.alloc_term(RawTermTag.val_symbol, abi_sym.raw_u32());
+    let keys_text =
+        [
+            "subject",
+            "callable",
+            "signature",
+            "is_callable",
+            "is_comptime",
+            "is_unsafe",
+            "is_pure",
+            "is_variadic",
+            "is_closure",
+            "abi",
+            "param_types",
+            "return_type",
+        ];
+    let vals =
+        [
+            subject,
+            subject,
+            signature_ty,
+            is_callable.select(TermId.val_true, TermId.val_false),
+            is_comptime.select(TermId.val_true, TermId.val_false),
+            is_unsafe.select(TermId.val_true, TermId.val_false),
+            is_pure.select(TermId.val_true, TermId.val_false),
+            is_variadic.select(TermId.val_true, TermId.val_false),
+            is_closure.select(TermId.val_true, TermId.val_false),
+            abi_val,
+            param_list,
+            ret_ty,
+        ];
+    let domains =
+        [
+            TermId.ty_type,
+            TermId.ty_type,
+            TermId.ty_type,
+            TermId.ty_bool,
+            TermId.ty_bool,
+            TermId.ty_bool,
+            TermId.ty_bool,
+            TermId.ty_bool,
+            TermId.ty_bool,
+            TermId.ty_symbol,
+            list_ty,
+            TermId.ty_type,
+        ];
+    var words = Vec<u32>.with_capacity(1usize + 3usize * keys_text.len());
+    words.push(keys_text.len().as(u32));
+    for i in 0usize..keys_text.len() {
+        let sym = fc.strings.intern_generated(keys_text[i].*)! {
+            _ => return failed(),
+        }
+        words.push(sym.raw_u32());
+        words.push(vals[i].*.raw_u32());
+    }
+    for i in 0usize..domains.len() {
+        words.push(domains[i].*.raw_u32());
+    }
+    let record = pool.intern(RawTermTag.val_record, 0u32, words.as_slice());
+    HostObserveReply.ready(ComptimeVal.from_term_id(record))
+}
+
 fn query(
     pt: *PerThread<fc>,
     op: u8,
@@ -800,6 +947,9 @@ fn query(
     return failed() while not fc.pool.contains(t);
     if op == RawOp.reflect_unary.code() and selector == RawOp.TYPE_ATTRIBUTES {
         return infra_attrs.observe(pt, input, .type_term(t));
+    }
+    if op == RawOp.reflect_unary.code() and selector == RawOp.REFLECT_CALLABLE.as(u32) {
+        return reflect_callable(fc, input, t);
     }
     if op == RawOp.reflect_unary.code() and selector == RawOp.BOUNDED_STACK_BYTES.as(u32) {
         return bounded_stack_bytes(pt, input, t);

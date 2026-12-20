@@ -235,6 +235,13 @@ impl:types Binder {
                     return self.project(id, name);
                 }
 
+                if input.synth_bindings is bindings? do {
+                    for i in 0usize..bindings.len() {
+                        let (sym, bound_ty) = bindings[i].*;
+                        return bound_ty while sym == name;
+                    }
+                }
+
                 let text = fc.strings.get(name).unwrap_or("");
                 if primitive(text) is prim? do {
                     return prim;
@@ -529,6 +536,9 @@ impl:types Binder {
     }
 
     fn receiver(*self) -> !ElabErr TermId {
+        if self.input.synth_self.* is target? do {
+            return target;
+        }
         if self.trait_subject.* is term? do {
             return term;
         }

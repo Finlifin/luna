@@ -69,7 +69,18 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return error ElabErr.UnknownName;
         }
         let decl? = self.nominal(t.core) else { return error ElabErr.InvalidType; }
-        let input? = self.input.*.for_decl(decl) else { return error ElabErr.InvalidDeclaration; }
+        let input? = self.input.*.for_decl(decl) else {
+            let names? = fc.decls.generated_names(decl) else { return error ElabErr.InvalidDeclaration; }
+            let count = fc.field_count(decl);
+            for i in 0usize..count {
+                let raw? = fc.pool.extra_word(names, i + 3usize) else { return error ElabErr.InvalidType; }
+                let sym_term? = TermId.from_raw(raw) else { return error ElabErr.InvalidType; }
+                continue while fc.pool.data_of(sym_term) != name.raw_u32();
+                let fty? = fc.field_type(decl, i) else { return error ElabErr.InvalidType; }
+                return Field { index: i, decl: decl, t: TypeRef.with_env(fty, t.env) }
+            }
+            return error ElabErr.UnknownName;
+        }
         let owner = input.owner(decl).unwrap();
         let root = input.hir.node(owner.node).unwrap();
         var index = 0usize;
@@ -392,7 +403,16 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return keys;
         }
         let decl = self.nominal(t.core).ok_or(ElabErr.InvalidType)!;
-        let input = self.input.*.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
+        let input? = self.input.*.for_decl(decl) else {
+            let names? = fc.decls.generated_names(decl) else { return error ElabErr.InvalidDeclaration; }
+            let count = fc.field_count(decl);
+            for i in 0usize..count {
+                let raw? = fc.pool.extra_word(names, i + 3usize) else { return error ElabErr.InvalidType; }
+                let sym_term? = TermId.from_raw(raw) else { return error ElabErr.InvalidType; }
+                keys.push(SymId.new(fc.pool.data_of(sym_term)).ok_or(ElabErr.InvalidType)!);
+            }
+            return keys;
+        }
         let owner = input.owner(decl).unwrap();
         return error ElabErr.InvalidType while owner.item_tag != .struct_def;
         let root = input.hir.node(owner.node).unwrap();

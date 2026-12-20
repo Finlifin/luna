@@ -59,14 +59,22 @@ impl Task for Job {
         let fc = self.root;
         var pt = PerThread<fc>.new(worker.as(u8));
         let result = self.stage match {
-            .signatures => ensure_decl_sig(pt.ref, self.source, self.decl),
+            .signatures => {
+                var src = self.source;
+                src.synth_decls = fc.decls;
+                ensure_decl_sig(pt.ref, src, self.decl)
+            },
             .contracts(failed) => {
                 verify_units.register(pt.ref, self.source, self.decl)! {
                     _ => failed.report(),
                 }
                 return Control.proceed;
             },
-            .bodies => ensure_fn_body(pt.ref, self.source, self.decl),
+            .bodies => {
+                var src = self.source;
+                src.synth_decls = fc.decls;
+                ensure_fn_body(pt.ref, src, self.decl)
+            },
             .verify_public { failed, discard } => {
                 let inputs = [self.source];
                 let batch =
@@ -92,7 +100,8 @@ fn signatures_inline(fc: *Fcu, inputs: Slice<UnitInput>) -> !DriverErr void {
     do {
         var pt = PerThread<fc>.new(0u8);
         for i in 0usize..inputs.len() {
-            let source = inputs[i].*;
+            var source = inputs[i].*;
+            source.synth_decls = fc.decls;
             for j in 0usize..source.range.len_usize() {
                 let owner = source.hir.owners_slice()[j].*;
                 let tag = owner.item_tag;
@@ -187,6 +196,54 @@ fn index_impls(fc: *Fcu, inputs: Slice<UnitInput>) -> !DriverErr void {
     }
 }
 
+fn verify_synthesized(fc: *Fcu, inputs: Slice<UnitInput>) -> !DriverErr void {
+    return while inputs.is_empty();
+    var source_end = fc.decls.first_local().as(usize);
+    for i in 0usize..inputs.len() {
+        let end = inputs[i].*.range.end_usize();
+        if end > source_end {
+            source_end = end;
+        }
+    }
+    let total_end = fc.decls.first_local().as(usize) + fc.decls.len();
+    return while source_end >= total_end;
+
+    var pt = PerThread<fc>.new(0u8);
+    var overlay = luna_elab.protocol_overlay<fc>(inputs[0usize].*);
+    for raw in source_end..total_end {
+        let id = DeclId.new(raw.as(u32)).unwrap();
+        continue while fc.decls.summary(id).is_some() or fc.decls.body(id).is_none();
+        if fc.decls.source(id) is s? do {
+            continue while s.owner.modifiers.is_comptime;
+        }
+        var diagnostics = Vec<luna_base.CompilerDiag>.new();
+        let checked = do {
+            let guard = fc.decls.body(id).unwrap();
+            luna_verify.verify_fn_unit(pt.ref, id, guard.view(), overlay.ref)# {
+                emit_diag(d) => frontend.record(diagnostics.ref, d),
+            }
+        }
+        while diagnostics.pop() is d? do {
+            fc.report(d);
+        }
+        let proof = checked! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        let records =
+            [
+                luna_fcu.VerificationRecord {
+                    decl: id,
+                    summary: proof.summary,
+                    words: proof.extra_words.as_slice(),
+                    effect_members: proof.effect_members.as_slice(),
+                },
+            ];
+        return error DriverErr.CompilationFailed while not fc
+            .decls
+            .publish_verified(fc.pool, records.as_slice());
+    }
+}
+
 fn check_layouts(inputs: Slice<UnitInput>) -> !DriverErr void where quote fc: *Fcu {
     -- Validate by-value layout edges only once all referenced declarations
     -- have signatures. A bad cycle must not suppress independent files.
@@ -266,6 +323,7 @@ fn analyze_single_worker(
 
     return error DriverErr.CompilationFailed while invalid_contract;
     verify_units.certify_exits(pt.ref, inputs, exits.ref)!;
+    verify_synthesized(fc, inputs)!;
     local
         .as_slice()
         .sort_unstable_by(
@@ -298,7 +356,9 @@ fn analyze_single_worker(
         let batch = locals.slice(start, end).unwrap();
         for bi in 0usize..batch.len() {
             let item = batch[bi].*;
-            let _ = ensure_fn_body(pt.ref, inputs[item.source].*, item.decl)! {
+            var src = inputs[item.source].*;
+            src.synth_decls = fc.decls;
+            let _ = ensure_fn_body(pt.ref, src, item.decl)! {
                 _ => continue,
             }
         }
@@ -337,7 +397,8 @@ fn analyze_single_worker(
     var any_failed = false;
     for i in 0usize..public_jobs.len() {
         let item = public_jobs[i].*;
-        let src = inputs[item.source].*;
+        var src = inputs[item.source].*;
+        src.synth_decls = fc.decls;
         let _ = ensure_fn_body(pt.ref, src, item.decl)! {
             _ => {
                 any_failed = true;
@@ -456,6 +517,7 @@ fn analyze(
     }
     return error DriverErr.CompilationFailed while invalid_contract.any();
     verify_units.certify_exits(pt.ref, inputs, exits.ref)!;
+    verify_synthesized(fc, inputs)!;
     local
         .as_slice()
         .sort_unstable_by(

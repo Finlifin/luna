@@ -5,10 +5,27 @@
     object, so a draft may survive a cache round trip without process pointers.
     Validate a complete batch before making any descriptor observable.
 -}
-use luna_base.{Blake3Hasher, CompilerDiag, DiagSpan, StringPool, SymId, diag_codes, emit_diag}
+use input.UnitInput;
+use luna_base.{
+    Blake3Hasher,
+    CompilerDiag,
+    DeclId,
+    DiagSpan,
+    ExtraSlice,
+    PackageId,
+    StringPool,
+    SymId,
+    diag_codes,
+    emit_diag,
+}
+use luna_body_ir.LocalMeta;
 use luna_comptime.VmBudget;
-use luna_fcu.{Fcu, SynthDeclKey, SynthDefinition}
-use luna_pool.{PoolTypeIdWorld, RawTermTag, TermId, TypeRef}
+use luna_fcu.{Fcu, PerThread, SynthDeclKey, SynthDefinition}
+use luna_hir.{FileHir, lower_file_to_hir}
+use luna_lex.tokenize_file;
+use luna_pool.{PoolTypeIdWorld, RawTermTag, SemanticPool, TermId, TypeRef}
+use luna_resolve.resolve_file;
+use luna_syntax.parse_file;
 use source_map.SourceMap;
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
@@ -182,6 +199,7 @@ fn validate(fc: *Fcu, entries: Slice<SynthDefinition>, origin: DiagSpan) -> #emi
         continue while entry.key.kind != .local_impl;
 
         let packet = entry.packet.ok_or(ElabErr.FreezeFailed)!;
+        continue while fc.pool.tag_of(packet) == RawTermTag.val_nominal;
         return error ElabErr.FreezeFailed while fc.pool.tag_of(packet) != RawTermTag.val_record
             or fc.pool.extra_word(packet, 0usize) != 2u32;
         let key = field_name(fc, packet, 1usize).ok_or(ElabErr.FreezeFailed)!;
@@ -209,6 +227,457 @@ fn validate(fc: *Fcu, entries: Slice<SynthDefinition>, origin: DiagSpan) -> #emi
         }
     }
     return error ElabErr.ComptimeFailed while failed;
+}
+
+fn tuple_count(pool: *SemanticPool, term: TermId) -> ?usize {
+    return null while not pool.contains(term)
+        or pool.tag_of(term) != RawTermTag.val_nominal
+        or pool.extra_word(term, 1usize) != u32.MAX;
+    let n = pool.extra_word(term, 2usize)?.as(usize);
+    return null while pool.extra_slice(term).len_usize() != n + 3usize;
+    n
+}
+
+fn tuple_item(pool: *SemanticPool, term: TermId, pos: usize) -> ?TermId {
+    let child = TermId.from_raw(pool.extra_word(term, pos + 3usize)?)?;
+    return null while not pool.contains(child);
+    child
+}
+
+fn remap_staged(
+    pool: *SemanticPool,
+    term: TermId,
+    site_map: Slice<Tuple<u32, TermId>>,
+    depth: u32,
+) -> !ElabErr TermId {
+    return error ElabErr.BudgetExhausted while depth >= 128u32;
+    return error ElabErr.FreezeFailed while not pool.contains(term);
+    let tag = pool.tag_of(term);
+    if tag == RawTermTag.rigid_type {
+        let data = pool.data_of(term);
+        if data >= 0x8000_0000u32 {
+            let site = data - 0x8000_0000u32;
+            for i in 0usize..site_map.len() {
+                let (k, target) = site_map[i].*;
+                return target while k == site;
+            }
+            return error ElabErr.FreezeFailed;
+        }
+        return term;
+    }
+    if luna_pool.data_is_term(tag) {
+        let inner = TermId.from_raw(pool.data_of(term)).ok_or(ElabErr.FreezeFailed)!;
+        let mapped = remap_staged(pool, inner, site_map, depth + 1u32)!;
+        return term while mapped == inner;
+        return pool.alloc_term(tag, mapped.raw_u32());
+    }
+    let count = pool.extra_slice(term).len_usize();
+    return term while count == 0usize;
+    var words = Vec<u32>.with_capacity(count);
+    var changed = false;
+    for i in 0usize..count {
+        let raw = pool.extra_word(term, i).ok_or(ElabErr.FreezeFailed)!;
+        if pool.extra_is_term(term, i) {
+            let child = TermId.from_raw(raw).ok_or(ElabErr.FreezeFailed)!;
+            let mapped = remap_staged(pool, child, site_map, depth + 1u32)!;
+            changed = changed or mapped != child;
+            words.push(mapped.raw_u32());
+        } else {
+            words.push(raw);
+        }
+    }
+    return term while not changed;
+    pool.intern(tag, 0u32, words.as_slice())
+}
+
+struct DecodedSynthMethod {
+    decl: DeclId,
+    name: SymId,
+    flags: u32,
+    result_ty: TermId,
+    body_source: ?SymId,
+    param_names: Vec<SymId>,
+    param_types: Vec<TermId>,
+    type_bindings: Vec<Tuple<SymId, TermId>>,
+}
+
+fn parse_synth_method(
+    fc: *Fcu,
+    source: str,
+    pkg: PackageId,
+    name: str,
+    origin: DiagSpan,
+) -> #emit_diag !ElabErr FileHir {
+    var map = SourceMap.new();
+    let fid = map.add("<generated method>", source)! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+    var errors = Vec<CompilerDiag>.new();
+    let scanned = tokenize_file<map.ref, fid>(fc.strings)# {
+        emit_diag(d) => capture(errors.ref, d),
+    }
+    var tokens = scanned! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+    if not errors.is_empty() {
+        var diag =
+            CompilerDiag
+                .new(
+                    diag_codes.E2510,
+                    .error_sev,
+                    origin,
+                    std.fmt.format("invalid generated body for method `{}`", name).as_str(),
+                );
+        emit_diag(diag)#;
+        return error ElabErr.ComptimeFailed;
+    }
+    var tree = parse_file(tokens.ref, fc.strings)# {
+        emit_diag(d) => capture(errors.ref, d),
+    }
+    if not errors.is_empty() {
+        var diag =
+            CompilerDiag
+                .new(
+                    diag_codes.E2510,
+                    .error_sev,
+                    origin,
+                    std.fmt.format("invalid generated body for method `{}`", name).as_str(),
+                );
+        emit_diag(diag)#;
+        return error ElabErr.ComptimeFailed;
+    }
+    let root_sym = intern(fc, "__synth_impl")!;
+    let resolved = resolve_file(tree.ref, fc.strings, pkg, root_sym)# {
+        emit_diag(d) => capture(errors.ref, d),
+    }
+    var scope = resolved! {
+        _ => return error ElabErr.ComptimeFailed,
+    }
+    let module = scope.tree.module_for_file(fid).ok_or(ElabErr.FreezeFailed)!;
+    let hir = lower_file_to_hir(tree.ref, scope.ref, fc.strings, pkg, module)# {
+        emit_diag(d) => capture(errors.ref, d),
+    }
+    if not errors.is_empty() or hir.owner_count() != 1usize {
+        var diag =
+            CompilerDiag
+                .new(
+                    diag_codes.E2510,
+                    .error_sev,
+                    origin,
+                    std.fmt.format("invalid generated body for method `{}`", name).as_str(),
+                );
+        emit_diag(diag)#;
+        return error ElabErr.ComptimeFailed;
+    }
+    hir
+}
+
+fn materialize_impls(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    entries: Slice<SynthDefinition>,
+    site_map: Slice<Tuple<u32, TermId>>,
+    origin: DiagSpan,
+) -> #emit_diag !ElabErr void where quote fc: *Fcu {
+    let pool = fc.pool;
+    for i in 0usize..entries.len() {
+        let entry = entries[i].*;
+        continue while entry.key.kind != .local_impl;
+        let packet? = entry.packet else { continue; }
+        continue while pool.tag_of(packet) != RawTermTag.val_nominal;
+        return error ElabErr.FreezeFailed while tuple_count(pool, packet) != 2usize;
+
+        let raw_target = tuple_item(pool, packet, 0usize).ok_or(ElabErr.FreezeFailed)!;
+        let target_ty = remap_staged(pool, raw_target, site_map, 0u32)!;
+        let target_decl = infra_reflect.head(fc, target_ty).ok_or(ElabErr.FreezeFailed)!;
+        return error ElabErr.FreezeFailed while fc.decls.local_index(target_decl).is_none();
+        let target_meta = fc.metadata(target_decl)! {
+            _ => return error ElabErr.FreezeFailed,
+        }
+        let target_module = target_meta.module;
+
+        let methods_list = tuple_item(pool, packet, 1usize).ok_or(ElabErr.FreezeFailed)!;
+        let mcount = tuple_count(pool, methods_list).ok_or(ElabErr.FreezeFailed)!;
+        var decoded = Vec<DecodedSynthMethod>.with_capacity(mcount);
+        var associated = Vec<DeclId>.new();
+        for a in 0usize..target_meta.associated.len_usize() {
+            let existing = fc.associated(target_decl, a)! {
+                _ => return error ElabErr.FreezeFailed,
+            }
+            associated.push(existing);
+        }
+
+        for m in 0usize..mcount {
+            let mterm = tuple_item(pool, methods_list, m).ok_or(ElabErr.FreezeFailed)!;
+            return error ElabErr.FreezeFailed while tuple_count(pool, mterm) != 10usize;
+            let name_term = tuple_item(pool, mterm, 0usize).ok_or(ElabErr.FreezeFailed)!;
+            return error ElabErr.FreezeFailed while pool.tag_of(name_term) != RawTermTag.val_symbol;
+            let m_name = SymId.new(pool.data_of(name_term)).ok_or(ElabErr.FreezeFailed)!;
+
+            let flags_term = tuple_item(pool, mterm, 1usize).ok_or(ElabErr.FreezeFailed)!;
+            return error ElabErr.FreezeFailed while pool.tag_of(flags_term) != RawTermTag.val_int;
+            let flags = pool.data_of(flags_term);
+            let is_public = flags % 2u32 != 0u32;
+            let is_comptime = flags / 2u32 % 2u32 != 0u32;
+            let is_pure = flags / 4u32 % 2u32 != 0u32;
+            let is_unsafe = flags / 8u32 % 2u32 != 0u32;
+            let is_inline = flags / 16u32 % 2u32 != 0u32;
+            let is_variadic = flags / 32u32 % 2u32 != 0u32;
+
+            let abi_term = tuple_item(pool, mterm, 2usize).ok_or(ElabErr.FreezeFailed)!;
+            let raw_ret = tuple_item(pool, mterm, 3usize).ok_or(ElabErr.FreezeFailed)!;
+            let ret_ty = remap_staged(pool, raw_ret, site_map, 0u32)!;
+            let raw_err = tuple_item(pool, mterm, 4usize).ok_or(ElabErr.FreezeFailed)!;
+            let result_ty = if raw_err != TermId.val_unit {
+                let err_ty = remap_staged(pool, raw_err, site_map, 0u32)!;
+                pool.error_result(ret_ty, [err_ty].as_slice())
+            } else {
+                ret_ty
+            }
+
+            let body_term = tuple_item(pool, mterm, 5usize).ok_or(ElabErr.FreezeFailed)!;
+            let body_source: ?SymId = if body_term != TermId.val_unit {
+                return error ElabErr.FreezeFailed while pool.tag_of(body_term) != RawTermTag.val_str;
+                SymId.new(pool.data_of(body_term)).ok_or(ElabErr.FreezeFailed)!
+            } else {
+                null
+            }
+
+            let pnames_list = tuple_item(pool, mterm, 6usize).ok_or(ElabErr.FreezeFailed)!;
+            let ptypes_list = tuple_item(pool, mterm, 7usize).ok_or(ElabErr.FreezeFailed)!;
+            let pcount = tuple_count(pool, pnames_list).ok_or(ElabErr.FreezeFailed)!;
+            return error ElabErr.FreezeFailed while tuple_count(pool, ptypes_list) != pcount;
+            var pnames = Vec<SymId>.with_capacity(pcount);
+            var ptypes = Vec<TermId>.with_capacity(pcount);
+            for p in 0usize..pcount {
+                let pnt = tuple_item(pool, pnames_list, p).ok_or(ElabErr.FreezeFailed)!;
+                return error ElabErr.FreezeFailed while pool.tag_of(pnt) != RawTermTag.val_symbol;
+                pnames.push(SymId.new(pool.data_of(pnt)).ok_or(ElabErr.FreezeFailed)!);
+                let raw_pt = tuple_item(pool, ptypes_list, p).ok_or(ElabErr.FreezeFailed)!;
+                ptypes.push(remap_staged(pool, raw_pt, site_map, 0u32)!);
+            }
+
+            let tbn_list = tuple_item(pool, mterm, 8usize).ok_or(ElabErr.FreezeFailed)!;
+            let tbv_list = tuple_item(pool, mterm, 9usize).ok_or(ElabErr.FreezeFailed)!;
+            let tb_count = tuple_count(pool, tbn_list).ok_or(ElabErr.FreezeFailed)!;
+            return error ElabErr.FreezeFailed while tuple_count(pool, tbv_list) != tb_count;
+            var bindings = Vec<Tuple<SymId, TermId>>.with_capacity(tb_count);
+            for b in 0usize..tb_count {
+                let bnt = tuple_item(pool, tbn_list, b).ok_or(ElabErr.FreezeFailed)!;
+                return error ElabErr.FreezeFailed while pool.tag_of(bnt) != RawTermTag.val_symbol;
+                let bsym = SymId.new(pool.data_of(bnt)).ok_or(ElabErr.FreezeFailed)!;
+                let raw_bt = tuple_item(pool, tbv_list, b).ok_or(ElabErr.FreezeFailed)!;
+                let bty = remap_staged(pool, raw_bt, site_map, 0u32)!;
+                bindings.push((bsym, bty));
+            }
+
+            -- Build signature TermId matching `infra_binders.function` wrapper order.
+            var fn_words = Vec<u32>.new();
+            fn_words.push(result_ty.raw_u32());
+            fn_words.push(pcount.as(u32));
+            for p in 0usize..pcount {
+                fn_words.push(ptypes[p].*.raw_u32());
+            }
+            let sort_words = (pcount + 15usize) / 16usize;
+            let param_sort = is_comptime.select(1u32, 2u32);
+            for w in 0usize..sort_words {
+                var packed = 0u32;
+                let base = w * 16usize;
+                for bit in 0usize..16usize {
+                    break while base + bit >= pcount;
+                    packed += param_sort.wrapping_shl((bit * 2usize).as(u32));
+                }
+                fn_words.push(packed);
+            }
+            if abi_term != TermId.val_unit {
+                return error ElabErr.FreezeFailed while pool.tag_of(abi_term) != RawTermTag.val_symbol;
+                fn_words.push(pool.data_of(abi_term));
+                if is_variadic {
+                    fn_words.push(1u32);
+                }
+            }
+            var sig = pool.intern(RawTermTag.function, 0u32, fn_words.as_slice());
+            if is_comptime {
+                sig = pool.alloc_term(RawTermTag.comptime_function, sig.raw_u32());
+            }
+            if is_unsafe {
+                sig = pool.alloc_term(RawTermTag.unsafe_function, sig.raw_u32());
+            }
+            if is_pure {
+                sig = pool.alloc_term(RawTermTag.pure_function, sig.raw_u32());
+            }
+
+            let sig_id = luna_pool.TypeId.from_term(pool, sig).ok_or(ElabErr.FreezeFailed)!;
+            let d =
+                fc
+                    .decls
+                    .add(
+                        .name = m_name,
+                        .module = target_module,
+                        .exported = is_public,
+                        .transparent = is_inline,
+                    );
+            return error ElabErr.FreezeFailed while not fc.decls.set_signature(d, sig_id);
+            associated.push(d);
+            decoded
+                .push(
+                    DecodedSynthMethod {
+                        decl: d,
+                        name: m_name,
+                        flags: flags,
+                        result_ty: result_ty,
+                        body_source: body_source,
+                        param_names: pnames,
+                        param_types: ptypes,
+                        type_bindings: bindings,
+                    },
+                );
+        }
+
+        return error ElabErr.FreezeFailed while not fc
+            .decls
+            .set_associated(target_decl, associated.as_slice());
+
+        -- Elaborate every synthesized method body now that all sibling signatures are visible.
+        for m in 0usize..decoded.len() {
+            let item = decoded.get_ref(m).unwrap();
+            let body_sym? = item.body_source.* else { continue; }
+            let body_text = fc.strings.get(body_sym).ok_or(ElabErr.FreezeFailed)!;
+            let m_name_str = fc.strings.get(item.name.*).unwrap_or("__synth");
+            let flags = item.flags.*;
+            let is_public = flags % 2u32 != 0u32;
+            let is_comptime = flags / 2u32 % 2u32 != 0u32;
+            let is_pure = flags / 4u32 % 2u32 != 0u32;
+            let is_unsafe = flags / 8u32 % 2u32 != 0u32;
+            let is_inline = flags / 16u32 % 2u32 != 0u32;
+
+            var src = String.new();
+            if is_public {
+                src.push_str("pub ");
+            }
+            if is_pure {
+                src.push_str("pure ");
+            }
+            if is_comptime {
+                src.push_str("comptime ");
+            }
+            if is_unsafe {
+                src.push_str("unsafe ");
+            }
+            src.push_str("fn ");
+            src.push_str(m_name_str);
+            src.push_str("(");
+            for p in 0usize..item.param_names.len() {
+                if p > 0usize {
+                    src.push_str(", ");
+                }
+                let pname = fc.strings.get(item.param_names[p].*).unwrap_or("_");
+                if p == 0usize and pname == "self" {
+                    if pool.tag_of(item.param_types[0usize].*) == RawTermTag.pointer {
+                        src.push_str("*self");
+                    } else {
+                        src.push_str("self");
+                    }
+                } else {
+                    src.push_str(pname);
+                    src.push_str(": u8");
+                }
+            }
+            src.push_str(") {\n");
+            src.push_str(body_text);
+            src.push_str("\n}\n");
+
+            let synth_hir = parse_synth_method(fc, src.as_str(), input.hir.pkg.*, m_name_str, origin)#!;
+            let synth_owner = synth_hir.owners_slice()[0usize].*;
+            let d = item.decl.*;
+            return error ElabErr.FreezeFailed while not fc.decls.set_synth_hir(d, synth_hir);
+            let stored_hir = fc.decls.synth_hir_ptr(d).ok_or(ElabErr.FreezeFailed)!;
+            var synth_input = input;
+            synth_input.hir = stored_hir;
+            synth_input.range = ExtraSlice.new(d.raw_u32(), 1u32).ok_or(ElabErr.FreezeFailed)!;
+            synth_input.default_owner = null;
+            synth_input.synth_self = target_ty;
+            synth_input.synth_bindings = item.type_bindings.as_slice();
+            if input.files.is_none() {
+                synth_input.synth_parent_hir = input.hir;
+                synth_input.synth_parent_range = input.range;
+            }
+            synth_input.synth_decls = fc.decls;
+            literals.prepare_literals(fc, synth_input);
+
+            var unit = UnitElab.new(d);
+            ingest.register_protocols<fc>(synth_input, unit.ref);
+            unit.expected = item.result_ty.*;
+            unit.result = TypeRef.pure_core(item.result_ty.*);
+            for p in 0usize..item.param_names.len() {
+                let local = unit
+                    .body
+                    .push_local(
+                        LocalMeta {
+                            name: item.param_names[p].*,
+                            ty: TypeRef.pure_core(item.param_types[p].*),
+                            is_mutable: false,
+                            is_comptime: is_comptime,
+                            is_param: true,
+                            is_env_param: false,
+                        },
+                    )! {
+                    _ => return error ElabErr.FreezeFailed,
+                }
+                unit.slots.push(local);
+            }
+
+            let _ =
+                fc
+                    .decls
+                    .set_source(
+                        d,
+                        luna_fcu.DeclSource {
+                            pkg: input.hir.pkg.*,
+                            byte_origin: origin.start,
+                            declaration: origin,
+                            file: origin.file,
+                            owner: synth_owner,
+                        },
+                        .inherent_member = true,
+                    );
+            let checked = if is_comptime {
+                exprs.check_in_phase<fc, exprs.ComptimeOwner>(pt, synth_input, unit.ref, synth_owner)#
+            } else {
+                exprs.check_in_phase<fc, exprs.RuntimeOwner>(pt, synth_input, unit.ref, synth_owner)#
+            }
+            infra_eval.flush_source_diags(unit.ref)#!;
+            let root = checked!;
+            if not is_comptime {
+                drop_evidence.collect(pt, unit.ref)! {
+                    .Missing(subject, err, capability, reason) => {
+                        let printer = type_display.TypePrinter {
+                            fc: fc,
+                            input: synth_input,
+                            owner: d,
+                            body: unit.ref.body.body,
+                        }
+                        let message =
+                            std
+                                .fmt
+                                .format(
+                                    "cannot establish {} evidence for `{}` during implicit cleanup: {}",
+                                    capability,
+                                    printer.format(subject).as_str(),
+                                    reason,
+                                );
+                        var diag = CompilerDiag.new(diag_codes.E6007, .error_sev, origin, message.as_str());
+                        emit_diag(diag)#;
+                        return error err;
+                    },
+                }
+            }
+            let frozen = freeze.freeze<fc>(unit, root, .source = synth_input)!;
+            return error ElabErr.FreezeFailed while not fc
+                .decls
+                .set_frozen_definitions(d, frozen.body, frozen.keys.as_slice(), .transparent = is_inline);
+        }
+    }
 }
 
 test generated_methods_are_checked_before_batch_publication {
