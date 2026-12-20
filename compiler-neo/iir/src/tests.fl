@@ -397,3 +397,109 @@ test continuation_and_control_panic_intrinsics_verify_arity_and_unsafe {
         reject_code(ir.ref, pool.ref, diag_codes.E8111, .located = true);
     }
 }
+
+test fast_iir_hash_is_deterministic_sensitive_and_full_256_bits {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let env = RuntimeEnvId.empty;
+    var a = empty(ty);
+    let x1 = a.append(RawIirOp.lit_u64, 17u64, ty, env, origin());
+    let x2 = a.append(RawIirOp.lit_u64, 25u64, ty, env, origin());
+    let mode = [64u32, 0u32];
+    let sum_a = a.encode([x1, x2].as_slice(), mode.as_slice());
+    a.root = a.append(RawIirOp.int_binary, sum_a, ty, env, origin());
+    a.refresh_hash(pool.ref);
+    let h1 = a.content_hash;
+    let abi1 = a.abi_sig_hash;
+
+    -- Identical unit must yield bit-identical 128-bit ABI and 256-bit content digests.
+    var b = empty(ty);
+    let y1 = b.append(RawIirOp.lit_u64, 17u64, ty, env, origin());
+    let y2 = b.append(RawIirOp.lit_u64, 25u64, ty, env, origin());
+    let sum_b = b.encode([y1, y2].as_slice(), mode.as_slice());
+    b.root = b.append(RawIirOp.int_binary, sum_b, ty, env, origin());
+    b.refresh_hash(pool.ref);
+    std.panic.assert_eq(a.content_hash, b.content_hash);
+    std.panic.assert_eq(a.abi_sig_hash, b.abi_sig_hash);
+
+    -- Both 128-bit halves of Digest256 must be populated and distinct.
+    let bytes = h1.bytes;
+    var lo_nonzero = false;
+    var hi_nonzero = false;
+    var halves_differ = false;
+    for i in 0usize..16usize {
+        if bytes[i].* != 0u8 {
+            lo_nonzero = true;
+        }
+        if bytes[16usize + i].* != 0u8 {
+            hi_nonzero = true;
+        }
+        if bytes[i].* != bytes[16usize + i].* {
+            halves_differ = true;
+        }
+    }
+    std.panic.assert(lo_nonzero and hi_nonzero and halves_differ);
+
+    -- Perturbing an operand literal must change content_hash while keeping abi_sig_hash identical.
+    b.rewrite(y2, RawIirOp.lit_u64, 26u64);
+    b.refresh_hash(pool.ref);
+    std.panic.assert(b.content_hash != h1);
+    std.panic.assert_eq(b.abi_sig_hash, abi1);
+}
+
+test verify_iir_type_cache_and_invocation_param_bitmask {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let env = RuntimeEnvId.empty;
+    var ir = empty(ty);
+
+    -- Exercise pre-interned fast path + >8 compound types to test ring eviction and MRU hits.
+    var ptrs = Vec<TypeId>.new();
+    for k in 0u32..10u32 {
+        let nom = pool.alloc_term(RawTermTag.nominal_nullary, 500u32 + k);
+        let ptr = pool.alloc_term(RawTermTag.pointer, nom.raw_u32());
+        let tid = TypeId.from_term(pool.ref, ptr).unwrap();
+        ptrs.push(tid);
+        let _ = ir.append(RawIirOp.static_addr, k.as(u64), tid, env, origin());
+        let _ = ir.append(RawIirOp.static_addr, (k + 100u32).as(u64), tid, env, origin());
+    }
+
+    -- Build a valid 66-argument direct call covering both <64 bitmask and >=64 overflow list.
+    var args = Vec<IirInstId>.new();
+    var aux = Vec<u32>.new();
+    aux.push(7u32); -- target decl
+    aux.push(66u32); -- ordinary arg count
+    aux.push(0u32); -- env arg count
+    aux.push(0u32); -- bindings count
+    for p in 0u32..66u32 {
+        args.push(ir.append(RawIirOp.lit_u64, p.as(u64), ty, env, origin()));
+        aux.push(p * 256u32);
+    }
+    aux.push(0u32); -- instance type arg count
+    aux.push(0u32); -- runtime env id (empty)
+
+    let valid_call = ir.encode(args.as_slice(), aux.as_slice());
+    let call_id = ir.append(RawIirOp.call_direct, valid_call, ty, env, origin());
+    ir.root = call_id;
+    verify_iir_unit(ir.ref, pool.ref).unwrap();
+
+    -- Duplicate parameter <64 must be rejected as MalformedInstruction.
+    aux.set(4usize + 5usize, 2u32 * 256u32);
+    let dup_lo = ir.encode(args.as_slice(), aux.as_slice());
+    ir.rewrite(call_id, RawIirOp.call_direct, dup_lo);
+    must_reject(ir.ref, pool.ref, .MalformedInstruction);
+
+    -- Restore <64 and introduce duplicate parameter >=64 (65 -> 64): must also be rejected.
+    aux.set(4usize + 5usize, 5u32 * 256u32);
+    aux.set(4usize + 65usize, 64u32 * 256u32);
+    let dup_hi = ir.encode(args.as_slice(), aux.as_slice());
+    ir.rewrite(call_id, RawIirOp.call_direct, dup_hi);
+    must_reject(ir.ref, pool.ref, .MalformedInstruction);
+
+    -- Non-type pre-interned term (val_int_0 = raw 43) must NOT bypass Types.check.
+    aux.set(4usize + 65usize, 65u32 * 256u32);
+    let restored = ir.encode(args.as_slice(), aux.as_slice());
+    ir.rewrite(call_id, RawIirOp.call_direct, restored);
+    ir.locals.push(TypeRef.pure_core(TermId.val_int_0));
+    must_reject(ir.ref, pool.ref, .MalformedTypeRef);
+}

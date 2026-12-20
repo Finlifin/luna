@@ -3,14 +3,37 @@
     capacity. Digest the physical ABI separately from executable content.
 -}
 use keys.PhysicalCodegenKey;
-use luna_base.{Blake3Hasher, ExtraSlice, StableHasher}
+use luna_base.{Digest128, Digest256, ExtraSlice, FastHasher128, StableHasher}
 use luna_body_ir.RawPatOp;
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId}
 use std.mem.Allocator;
 use std.prelude.*;
 use unit.{IirInstId, IirUnit, RawIirOp}
 
-fn dependency(hash: *Blake3Hasher, key: PhysicalCodegenKey) {
+^attrs.compilation.inline_always
+fn term_content_hash(pool: *SemanticPool, id: TermId) -> u64 {
+    return id.raw_u32().as(u64) while id.is_preinterned();
+    pool.content_hash(id)
+}
+
+^attrs.compilation.inline_always
+fn finish_fast_256(h: *FastHasher128) -> Digest256
+where
+    outcomes modify(h) and read(.heap, .external) and write(.heap) and system(),
+{
+    let lo = h.finish_128().bytes;
+    h.write_u8(0xA5u8);
+    let hi = h.finish_128().bytes;
+    var out = Array<u8, 32usize>.from_repeat(0u8);
+    for i in 0usize..16usize {
+        out[i].* = lo[i].*;
+        out[16usize + i].* = hi[i].*;
+    }
+    Digest256 { bytes: out }
+}
+
+^attrs.compilation.inline_always
+fn dependency(hash: *FastHasher128, key: PhysicalCodegenKey) {
     hash.write_u32(key.decl.raw_u32());
     let abi = key.erased_abi_args.bytes;
     hash.write_bytes(abi.as_slice());
@@ -19,14 +42,37 @@ fn dependency(hash: *Blake3Hasher, key: PhysicalCodegenKey) {
     hash.write_bytes(dispatch.as_slice());
 }
 
-fn ty(hash: *Blake3Hasher, pool: *SemanticPool, core: TermId, env: RuntimeEnvId) {
-    hash.write_u64(pool.content_hash(core));
-    hash.write_u64(pool.env_len(env).as(u64));
-    for i in 0usize..pool.env_len(env) {
+^attrs.compilation.inline_always
+fn ty(hash: *FastHasher128, pool: *SemanticPool, core: TermId, env: RuntimeEnvId) {
+    hash.write_u64(term_content_hash(pool, core));
+    if env.is_empty() {
+        hash.write_u64(0u64);
+        return;
+    }
+    let n = pool.env_len(env);
+    hash.write_u64(n.as(u64));
+    for i in 0usize..n {
         let atom = pool.env_atom(env, i).unwrap();
         hash.write_str(atom.kind'tag_name);
         hash.write_u32(atom.payload_a);
         hash.write_u32(atom.payload_b);
+    }
+}
+
+^attrs.compilation.inline_always
+fn has_semantic_aux(op: RawIirOp) -> bool {
+    op match {
+        .call_direct
+        or .call_indirect
+        or .dyn_cast
+        or .bit_assign
+        or .bit_update
+        or .effect_computation
+        or .effect_request
+        or .closure
+        or .effect_handle
+        or .error_elim => true,
+        _ => false,
     }
 }
 
@@ -118,31 +164,38 @@ fn environment_hash(pool: *SemanticPool, id: RuntimeEnvId) -> u64 {
     h.finish()
 }
 
+^attrs.compilation.inline_always
 fn stable_term(pool: *SemanticPool, raw: u32) -> u64 {
     if TermId.from_raw(raw) is id? do {
+        return raw.as(u64) while id.is_preinterned();
         return pool.content_hash(id) while pool.contains(id);
     }
     raw.as(u64)
+}
+
+^attrs.compilation.inline_always
+fn aux_word_value(pool: *SemanticPool, op: RawIirOp, words: Slice<u32>, index: usize) -> u64 {
+    let raw? = words.get(index) else { return u64.MAX; }
+    role(op, words, index) match {
+        .plain => raw.as(u64),
+        .term => stable_term(pool, raw),
+        .env => {
+            let id? = RuntimeEnvId.new(raw) else { return u64.MAX; }
+            return u64.MAX while not pool.has_env(id);
+            environment_hash(pool, id)
+        },
+    }
 }
 
 impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     pub fn aux_value(*self, pool: *SemanticPool, op: RawIirOp, aux: ExtraSlice, index: usize) -> u64 {
         let all = self.extra_slice();
         let words? = all.slice(aux.start_usize(), aux.end_usize()) else { return u64.MAX; }
-        let raw? = words.get(index) else { return u64.MAX; }
-        role(op, words, index) match {
-            .plain => raw.as(u64),
-            .term => stable_term(pool, raw),
-            .env => {
-                let id? = RuntimeEnvId.new(raw) else { return u64.MAX; }
-                return u64.MAX while not pool.has_env(id);
-                environment_hash(pool, id)
-            },
-        }
+        aux_word_value(pool, op, words, index)
     }
 
-    pub fn refresh_hash(*self, pool: *SemanticPool) {
-        var hash = Blake3Hasher.new();
+    fn compute_abi_hash(*self, pool: *SemanticPool) -> Digest128 {
+        var hash = FastHasher128.new();
         hash.write_str("luna.iir.abi.v2");
         dependency(hash.ref, self.physical_key.*);
 
@@ -152,27 +205,32 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
         ty(hash.ref, pool, self.return_ty.*.term(), self.return_env.*);
         ty(hash.ref, pool, self.error_row.*.term(), self.error_row_env.*);
         ty(hash.ref, pool, self.effect_row.*.term(), self.effect_row_env.*);
-        hash.write_u64(self.params.len().as(u64));
 
-        for i in 0usize..self.params.len() {
-            let p = self.params.get(i).unwrap();
+        let params = self.params.as_slice();
+        hash.write_u64(params.len().as(u64));
+        for i in 0usize..params.len() {
+            let p = params[i].*;
             ty(hash.ref, pool, p.ty.term(), p.env);
             hash.write_u32(p.ptr_attrs'bitvec.as(u32));
             hash.write_u32(if p.local is slot? do { slot.raw_u32() } else { u32.MAX });
             hash.write_u32(p.by_move.select(1u32, 0u32));
         }
 
-        hash.write_u64(self.env_params.len().as(u64));
-        for i in 0usize..self.env_params.len() {
-            let p = self.env_params.get(i).unwrap();
-            hash.write_u64(pool.content_hash(p.ty));
+        let env_params = self.env_params.as_slice();
+        hash.write_u64(env_params.len().as(u64));
+        for i in 0usize..env_params.len() {
+            let p = env_params[i].*;
+            hash.write_u64(term_content_hash(pool, p.ty));
             hash.write_u32(p.by_pointer.select(1u32, 0u32));
         }
-        self.abi_sig_hash.* = hash.finish_128();
+        hash.finish_128()
+    }
 
-        var h = Blake3Hasher.new();
+    fn compute_content_hash(*self, pool: *SemanticPool, abi_hash: Digest128) -> Digest256 {
+        let link = self.link_attrs.*;
+        var h = FastHasher128.new();
         h.write_str("luna.iir.unit.v2");
-        let abi = self.abi_sig_hash.*.bytes;
+        let abi = abi_hash.bytes;
         h.write_bytes(abi.as_slice());
 
         let summary = self.verified_hash.*.bytes;
@@ -189,34 +247,39 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
         h.write_u32(link.export_c.select(1u32, 0u32));
         h.write_u32(link.is_weak.select(1u32, 0u32));
         h.write_u32(if self.root.* is root? do { root.raw_u32() } else { u32.MAX });
-        h.write_u64(self.locals.len().as(u64));
 
-        for i in 0usize..self.locals.len() {
-            let local = self.locals.get(i).unwrap();
+        let locals = self.locals.as_slice();
+        h.write_u64(locals.len().as(u64));
+        for i in 0usize..locals.len() {
+            let local = locals[i].*;
             ty(h.ref, pool, local.core, local.env);
         }
 
-        h.write_u64(self.instance_drops.len().as(u64));
-        for i in 0usize..self.instance_drops.len() {
-            let task = self.instance_drops.get(i).unwrap();
+        let drops = self.instance_drops.as_slice();
+        let drop_types = self.drop_types.as_slice();
+        h.write_u64(drops.len().as(u64));
+        for i in 0usize..drops.len() {
+            let task = drops[i].*;
             h.write_u32(task.method.raw_u32());
             ty(h.ref, pool, task.subject.core, task.subject.env);
             h.write_u32(task.type_args.len);
 
             for j in task.type_args.start_usize()..task.type_args.end_usize() {
-                let arg = self.drop_types.get(j).unwrap();
+                let arg = drop_types[j].*;
                 ty(h.ref, pool, arg.core, arg.env);
             }
         }
 
-        h.write_u64(self.c_barriers.len().as(u64));
-        for i in 0usize..self.c_barriers.len() {
-            h.write_u32(self.c_barriers.get(i).unwrap().raw_u32());
+        let barriers = self.c_barriers.as_slice();
+        h.write_u64(barriers.len().as(u64));
+        for i in 0usize..barriers.len() {
+            h.write_u32(barriers[i].*.raw_u32());
         }
 
-        h.write_u64(self.deliveries.len().as(u64));
-        for i in 0usize..self.deliveries.len() {
-            let item = self.deliveries.get(i).unwrap();
+        let deliveries = self.deliveries.as_slice();
+        h.write_u64(deliveries.len().as(u64));
+        for i in 0usize..deliveries.len() {
+            let item = deliveries[i].*;
             h.write_u32(item.target_hole.as(u32));
             h.write_str(item.source'tag_name);
 
@@ -229,43 +292,80 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
 
             h.write_u32(source);
         }
-        h.write_u64(self.inst_count().as(u64));
 
-        for i in 0usize..self.inst_count() {
-            let id = IirInstId.new(i.as(u32)).unwrap();
-            let op = self.op_of(id).unwrap();
+        let n_inst = self.inst_count();
+        let ops = self.hot.col(.op);
+        let datas = self.hot.col(.data);
+        let tys = self.hot.col(.ty);
+        let spans = self.spans.as_slice();
+        let envs = self.envs.as_slice();
+        let has_envs = not envs.is_empty();
+        let extra = self.extra.as_slice();
+        let extra_len = extra.len();
+        h.write_u64(n_inst.as(u64));
+
+        for i in 0usize..n_inst {
+            let op = ops[i].*;
+            let data = datas[i].*;
+            let inst_ty = tys[i].*;
+            let inst_env = if has_envs and i < envs.len() { envs[i].* } else { RuntimeEnvId.empty }
             h.write_u32(op.code().as(u32));
-            ty(h.ref, pool, self.ty_of(id).unwrap().term(), self.env_of(id).unwrap());
+            ty(h.ref, pool, inst_ty.term(), inst_env);
 
-            let span = self.span_of(id).unwrap();
+            let span = spans[i].*;
             h.write_u32(span.rel_start);
             h.write_u32(span.rel_len);
 
-            if self.operands(id) is packet? do {
-                h.write_u64(packet.inputs.len().as(u64));
-                for j in 0usize..packet.inputs.len() {
-                    h.write_u32(self.input(packet.inputs, j).unwrap().raw_u32());
-                }
+            var hashed_packet = false;
+            if op.is_packet() {
+                let p_start = data'bitvec[0..32].as(u32);
+                let p_len = data'bitvec[32..64].as(u32);
+                if p_len > 0u32 and (p_start.as(usize) + p_len.as(usize)) <= extra_len {
+                    let p_start_u = p_start.as(usize);
+                    let n_in = extra[p_start_u].*;
+                    if n_in < p_len {
+                        hashed_packet = true;
+                        let n_in_u = n_in.as(usize);
+                        let in_base = p_start_u + 1usize;
+                        h.write_u64(n_in.as(u64));
+                        for j in 0usize..n_in_u {
+                            h.write_u32(extra[in_base + j].*);
+                        }
 
-                h.write_u32(packet.aux.len);
-                for j in 0usize..packet.aux.len_usize() {
-                    h.write_u64(self.aux_value(pool, op, packet.aux, j));
+                        let aux_len = p_len - n_in - 1u32;
+                        let aux_len_u = aux_len.as(usize);
+                        let aux_base = in_base + n_in_u;
+                        h.write_u32(aux_len);
+                        if aux_len_u > 0usize {
+                            if has_semantic_aux(op) {
+                                let words = extra.slice(aux_base, aux_base + aux_len_u).unwrap();
+                                for j in 0usize..aux_len_u {
+                                    h.write_u64(aux_word_value(pool, op, words, j));
+                                }
+                            } else {
+                                for j in 0usize..aux_len_u {
+                                    h.write_u64(extra[aux_base + j].*.as(u64));
+                                }
+                            }
+                        }
+                    }
                 }
-            } else {
-                let data = self.raw_data_of(id).unwrap();
-
+            }
+            if not hashed_packet {
                 if op == RawIirOp.lit_term {
-                    h.write_u64(pool.content_hash(TermId.from_raw(data.as(u32)).unwrap()));
+                    h.write_u64(term_content_hash(pool, TermId.from_raw(data.as(u32)).unwrap()));
                 } else {
                     h.write_u64(data);
                 }
             }
         }
 
-        h.write_u64(self.patterns.hot.len().as(u64));
-        for i in 0usize..self.patterns.hot.len() {
-            let op = self.patterns.hot.col_get(.op, i).unwrap();
-            let value = self.patterns.hot.col_get(.data, i).unwrap();
+        let pat_ops = self.patterns.hot.col(.op);
+        let pat_datas = self.patterns.hot.col(.data);
+        h.write_u64(pat_ops.len().as(u64));
+        for i in 0usize..pat_ops.len() {
+            let op = pat_ops[i].*;
+            let value = pat_datas[i].*;
             let lo = value'bitvec[0..32].as(u32);
             let hi = value'bitvec[32..64].as(u32);
             h.write_u32(op.code().as(u32));
@@ -273,16 +373,25 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
             h.write_u64(if op == RawPatOp.error_result { stable_term(pool, hi) } else { hi.as(u64) });
         }
 
-        h.write_u64(self.patterns.extra.len().as(u64));
-        for i in 0usize..self.patterns.extra.len() {
-            h.write_u32(self.patterns.extra.get(i).unwrap());
+        let pat_extra = self.patterns.extra.as_slice();
+        h.write_u64(pat_extra.len().as(u64));
+        for i in 0usize..pat_extra.len() {
+            h.write_u32(pat_extra[i].*);
         }
 
-        h.write_u64(self.callees.len().as(u64));
-        for i in 0usize..self.callees.len() {
-            h.write_u32(self.callee_sites.get(i).unwrap().raw_u32());
-            dependency(h.ref, self.callees.get(i).unwrap());
+        let sites = self.callee_sites.as_slice();
+        let callees = self.callees.as_slice();
+        h.write_u64(callees.len().as(u64));
+        for i in 0usize..callees.len() {
+            h.write_u32(sites[i].*.raw_u32());
+            dependency(h.ref, callees[i].*);
         }
-        self.content_hash.* = h.finish_256();
+        finish_fast_256(h.ref)
+    }
+
+    pub fn refresh_hash(*self, pool: *SemanticPool) {
+        let abi = self.compute_abi_hash(pool);
+        self.abi_sig_hash.* = abi;
+        self.content_hash.* = self.compute_content_hash(pool, abi);
     }
 }

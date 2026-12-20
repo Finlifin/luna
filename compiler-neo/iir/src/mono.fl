@@ -4,8 +4,9 @@
     A physical key erases pointer representation only in code that does
     not observe its pointee. Logical checking always visits every instance.
 -}
+use hash.term_content_hash;
 use keys.{EnvAbiKind, MethodReceiver, MonoKey, PhysicalCodegenKey, RuntimeEnvShapeId}
-use luna_base.{Blake3Hasher, DeclId, Digest128, ExtraSlice}
+use luna_base.{DeclId, Digest128, ExtraSlice, FastHasher128}
 use luna_body_ir.{BodyExprView, BodyIr, ExprId, InstanceArgs, RawOp}
 use luna_fcu.Fcu;
 use luna_pool.{RawTermTag, RuntimeAtom, RuntimeEnvId, SemanticPool, TermId, TypeRef, data_is_term}
@@ -140,9 +141,15 @@ impl Shape {
     }
 }
 
-fn env_hash(hash: *Blake3Hasher, pool: *SemanticPool, env: RuntimeEnvId) {
-    hash.write_u64(pool.env_len(env).as(u64));
-    for i in 0usize..pool.env_len(env) {
+^attrs.compilation.inline_always
+fn env_hash(hash: *FastHasher128, pool: *SemanticPool, env: RuntimeEnvId) {
+    if env.is_empty() {
+        hash.write_u64(0u64);
+        return;
+    }
+    let n = pool.env_len(env);
+    hash.write_u64(n.as(u64));
+    for i in 0usize..n {
         let a = pool.env_atom(env, i).unwrap();
         hash.write_str(a.kind'tag_name);
         hash.write_u32(a.payload_a);
@@ -150,12 +157,13 @@ fn env_hash(hash: *Blake3Hasher, pool: *SemanticPool, env: RuntimeEnvId) {
     }
 }
 
-fn abi_term(hash: *Blake3Hasher, pool: *SemanticPool, t: TermId, erase: bool) {
+^attrs.compilation.inline_always
+fn abi_term(hash: *FastHasher128, pool: *SemanticPool, t: TermId, erase: bool) {
     if erase and pool.is_thin_pointer(t) {
         hash.write_str("pointer");
     } else {
         hash.write_str("term");
-        hash.write_u64(pool.content_hash(t));
+        hash.write_u64(term_content_hash(pool, t));
     }
 }
 
@@ -184,7 +192,7 @@ fn physical(
     receiver: ?MethodReceiver,
 ) -> PhysicalCodegenKey {
     let erase = erases_pointers(body);
-    var abi = Blake3Hasher.new();
+    var abi = FastHasher128.new();
     abi.write_str("mono.abi.v1");
     abi.write_u32(fc.target.pointer_bits.*.as(u32));
     abi.write_u64(args.len().as(u64));
@@ -200,7 +208,7 @@ fn physical(
     }
 
     env_hash(abi.ref, fc.pool, runtime);
-    var dispatch = Blake3Hasher.new();
+    var dispatch = FastHasher128.new();
     if receiver is r? do {
         dispatch.write_str("default.receiver");
         dispatch.write_u32(r.iface.raw_u32());
@@ -221,7 +229,7 @@ fn physical(
             .builtin_canonical(k) => dispatch.write_u32(k.as(u32)),
         }
 
-        dispatch.write_u64(fc.pool.content_hash(w.subject.core));
+        dispatch.write_u64(term_content_hash(fc.pool, w.subject.core));
     }
     let kind: EnvAbiKind = when {
         shape.atoms.is_empty() => .zero_default_alloc,
@@ -283,7 +291,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
 
     fn intern_list(*self, values: Slice<TypeRef>) -> !MonoErr ExtraSlice {
         return ExtraSlice.EMPTY while values.is_empty();
-        var h = Blake3Hasher.new();
+        var h = FastHasher128.new();
         for i in 0usize..values.len() {
             h.write_u32(values[i].core.*.raw_u32());
             h.write_u32(values[i].env.*.raw_u32());
@@ -312,7 +320,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         -- Two instantiations of a lifted Any can have the same alias
         -- partition but distinct carrier types. Keep logical keys apart
         -- even if the backend can share their pointer representation.
-        var hash = Blake3Hasher.new();
+        var hash = FastHasher128.new();
         hash.write_u32(env.raw_u32());
         for i in 0usize..carriers.len() {
             hash.write_u32(carriers[i].raw_u32());

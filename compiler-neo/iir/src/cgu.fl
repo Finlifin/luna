@@ -5,8 +5,8 @@
       256-decl LLVM bucketing (which now lives exclusively inside `luna_backend_llvm`).
     - Pop in ascending order so moving owning units requires no cloning.
 -}
-use hash.dependency;
-use luna_base.{Blake3Hasher, Digest128, Digest256}
+use hash.{dependency, finish_fast_256, term_content_hash}
+use luna_base.{Digest128, Digest256, FastHasher128}
 use pipeline.{CguKind, CguUnit, CodegenConfig}
 use std.prelude.*;
 use unit.IirUnit;
@@ -59,7 +59,7 @@ pub fn compute_cgu_digest(
 where
     outcomes read(group, pool, .heap, .external) and write(.heap, .external) and system(),
 {
-    var hash = Blake3Hasher.new();
+    var hash = FastHasher128.new();
     hash.write_str("luna.cgu.v4");
     let abi = backend.bytes;
     hash.write_bytes(abi.as_slice());
@@ -81,7 +81,7 @@ where
 
         for i in 0usize..data.option_cases.len() {
             let entry = data.option_cases.get(i).unwrap();
-            hash.write_u64(pool.content_hash(entry.subject));
+            hash.write_u64(term_content_hash(pool, entry.subject));
             dependency(hash.ref, entry.is_some);
             dependency(hash.ref, entry.make_null);
         }
@@ -91,11 +91,11 @@ where
             let row = data.methods.get(i).unwrap();
             hash.write_u32(row.iface.raw_u32());
             hash.write_u32(row.impl_decl.raw_u32());
-            hash.write_u64(pool.content_hash(row.interface_type));
+            hash.write_u64(term_content_hash(pool, row.interface_type));
             hash.write_u32(if row.member is member? do { member.raw_u32() } else { u32.MAX });
             hash.write_u32(row.slot);
-            hash.write_u64(pool.content_hash(row.subject));
-            hash.write_u64(pool.content_hash(row.signature));
+            hash.write_u64(term_content_hash(pool, row.subject));
+            hash.write_u64(term_content_hash(pool, row.signature));
             hash.write_u32(row.target.decl.raw_u32());
             hash.write_str(row.target.env_abi_kind'tag_name);
 
@@ -157,7 +157,7 @@ where
         hash.write_bytes(signature.as_slice());
         hash.write_bytes(proof.as_slice());
     }
-    hash.finish_256()
+    finish_fast_256(hash.ref)
 }
 
 fn empty(key: CguKind) -> CguUnit {
