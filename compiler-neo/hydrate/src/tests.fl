@@ -29,6 +29,7 @@ use elf64_emit.{
     PT_LOAD,
     PT_NOTE,
     R_X86_64_64,
+    R_X86_64_GOT32,
     R_X86_64_GOTPCREL,
     R_X86_64_PC32,
     R_X86_64_PLT32,
@@ -36,6 +37,8 @@ use elf64_emit.{
     R_X86_64_TPOFF32,
     SHDR_SIZE,
     apply_x86_64_reloc,
+    apply_x86_64_reloc_with_got_base,
+    atomic_publish_file,
     build_eh_frame_hdr,
     build_plt_slot_bytes,
     decode_relr,
@@ -58,7 +61,7 @@ use graph.{
 use ids.{BranchBbTarget, GlobalSecId, GlobalSymId, HydrationNodeId, InputCguId, LocalBbId, OutputSecId}
 use ipra.{CallGraphCsr, run_bottom_up_ipra}
 use layout_ext_tsp.{LayoutBlock, LayoutEdge, compute_ext_tsp_layout, ext_tsp_edge_score, score_block_order}
-use luna_base.{DeclId, Digest128, Digest256, DiskHandle, ExtraSlice, StringPool, SymId}
+use luna_base.{DeclId, Digest128, Digest256, DiskHandle, ExtraSlice, StringPool, SymId, str_as_bytes}
 use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
 use luna_pipeline.{
     AtomKind,
@@ -109,7 +112,9 @@ use product_format.{
     decode_flprod_region0,
     encode_flprod,
 }
+use std.os.linux;
 use std.prelude.*;
+use std.process.Command;
 use symtab.{
     GlobalSymbolTable,
     LockFreeSymbolSlot,
@@ -1356,8 +1361,7 @@ test multi_segment_rodata_data_bss_got_and_scale_path2_eq_path3 {
     }
     let cgu_data = encode_flprod(data_prod.ref, strings.ref).unwrap();
 
-    var cfg = LinkConfig.default_exec();
-    cfg.emit_got_for_globals = true;
+    let cfg = LinkConfig.default_exec_with_got();
     let inputs = [cgu_data.as_slice(), cgu_main.as_slice(), cgu_start.as_slice()];
     let p2 = unwrap_ok(link_path_parallel(inputs.as_slice(), strings.ref, cfg));
     let scfg = StreamingLinkConfig {
@@ -1501,4 +1505,325 @@ test multi_segment_rodata_data_bss_got_and_scale_path2_eq_path3 {
     std.panic.assert_eq(sp2.bytes.len(), sp3.elf.bytes.len());
     std.panic.assert(sp3.windows_processed >= 8usize);
     std.panic.assert(sp3.peak_payload_bytes <= 1024usize);
+
+    -- 4. Verify `R_X86_64_GOT32` computes true GOT-relative offset `G + A = (got_slot - got_base) + addend`
+    var got32_buf = [0u8, 0u8, 0u8, 0u8];
+    apply_x86_64_reloc_with_got_base(
+        got32_buf.as_slice(),
+        0usize,
+        R_X86_64_GOT32,
+        0x402000u64,
+        4i64,
+        0x401000u64,
+        0x403018u64,
+        0x403000u64,
+        0u64,
+        false,
+    )
+        .unwrap();
+    std.panic.assert_eq(read_u32(got32_buf.as_slice(), 0usize), 28u32);
+}
+
+test live_linux_x86_64_zero_libc_exec_stdout_and_exit_42 {
+    -- End-to-end live execution test: hydrate a 3-CGU standalone Linux x86-64 ELF64 binary
+    -- (`_start` -> `main` -> `flurry_sys_write(1, .rodata, 20)` -> `SYS_exit_group(42)`),
+    -- verify Path 2 == Path 3 bit-identity, execute the real binary on Linux, and assert
+    -- exact stdout output ("flurry-zero-libc-ok\n") and exit code 42 with ZERO libc/crt/LLVM!
+    var strings = StringPool<>.new();
+
+    -- CGU 1: Exact 36-byte `flurry_rt` `_start` stub calling `main` (reloc @ +21, addend -4)
+    let start_stub =
+        [
+            0x31u8,
+            0xEDu8,
+            0x48u8,
+            0x8Bu8,
+            0x3Cu8,
+            0x24u8,
+            0x48u8,
+            0x8Du8,
+            0x74u8,
+            0x24u8,
+            0x08u8,
+            0x48u8,
+            0x8Du8,
+            0x54u8,
+            0xFEu8,
+            0x08u8,
+            0x48u8,
+            0x83u8,
+            0xE4u8,
+            0xF0u8,
+            0xE8u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x89u8,
+            0xC7u8,
+            0xB8u8,
+            0xE7u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x0Fu8,
+            0x05u8,
+            0x0Fu8,
+            0x0Bu8,
+        ];
+    let cgu_start =
+        make_native_cgu(
+            strings.ref,
+            2001u32,
+            "_start",
+            start_stub.as_slice(),
+            SectionKind.text_hot,
+            SECTION_FLAG_EXECUTABLE,
+            ["main"].as_slice(),
+            [
+                CompactReloc {
+                    section_idx: 0u16,
+                    kind: R_X86_64_PLT32,
+                    _pad0: 0u8,
+                    offset: 21u32,
+                    target: DiskHandle.imported_at(0u32).unwrap(),
+                    addend: -4i32,
+                },
+            ]
+                .as_slice(),
+            IpraFnSummary.empty(),
+            Slice<u8>.empty(),
+        );
+
+    -- CGU 2: `main` (36B `.text` + 20B `.rodata` string "flurry-zero-libc-ok\n")
+    --   00: 48 83 ec 08          sub rsp, 8
+    --   04: bf 01 00 00 00       mov edi, 1 (stdout)
+    --   09: 48 8d 35 00 00 00 00 lea rsi, [rip + disp32] (local sec 1 `.rodata`, PC32 @ +12)
+    --   10: ba 14 00 00 00       mov edx, 20
+    --   15: e8 00 00 00 00       call flurry_sys_write (PLT32 @ +22)
+    --   1a: b8 2a 00 00 00       mov eax, 42
+    --   1f: 48 83 c4 08          add rsp, 8
+    --   23: c3                   ret
+    let main_code =
+        [
+            0x48u8,
+            0x83u8,
+            0xECu8,
+            0x08u8,
+            0xBFu8,
+            0x01u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x48u8,
+            0x8Du8,
+            0x35u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0xBAu8,
+            0x14u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0xE8u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0xB8u8,
+            0x2Au8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x48u8,
+            0x83u8,
+            0xC4u8,
+            0x08u8,
+            0xC3u8,
+        ];
+    let expected_msg = "flurry-zero-libc-ok\n";
+    let msg_raw = str_as_bytes(expected_msg);
+    std.panic.assert_eq(msg_raw.len(), 20usize);
+
+    var main_hdr =
+        CguProductHeader<>
+            .new(make_atom_key(2002u32), HydrateGroupId.primary, ProductPayloadKind.native_sections);
+    var main_t_vec = Vec<u8>.with_capacity(main_code.len());
+    for i in 0usize..main_code.len() {
+        main_t_vec.push(main_code[i].*);
+    }
+    var main_ro_vec = Vec<u8>.with_capacity(msg_raw.len());
+    for i in 0usize..msg_raw.len() {
+        main_ro_vec.push(msg_raw[i].*);
+    }
+    var main_relocs = Vec<CompactReloc>.new();
+    main_relocs
+        .push(
+            CompactReloc {
+                section_idx: 0u16,
+                kind: R_X86_64_PC32,
+                _pad0: 0u8,
+                offset: 12u32,
+                target: DiskHandle.local_at(1u32).unwrap(),
+                addend: -4i32,
+            },
+        );
+    main_relocs
+        .push(
+            CompactReloc {
+                section_idx: 0u16,
+                kind: R_X86_64_PLT32,
+                _pad0: 0u8,
+                offset: 22u32,
+                target: DiskHandle.imported_at(0u32).unwrap(),
+                addend: -4i32,
+            },
+        );
+    let m_t_toc = SectionToc {
+        kind: SectionKind.text_normal,
+        align_log2: 4u8,
+        icf_flags: SECTION_FLAG_EXECUTABLE,
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: 0u32,
+        byte_len: main_t_vec.len().as(u32),
+        reloc_start: 0u32,
+        reloc_count: 2u32,
+        canonical_content_hash: compute_canonical_section_hash(
+            SectionKind.text_normal,
+            4u8,
+            SECTION_FLAG_EXECUTABLE,
+            main_t_vec.as_slice(),
+            main_relocs.as_slice(),
+        ),
+    }
+    let m_ro_toc = SectionToc {
+        kind: SectionKind.rodata,
+        align_log2: 4u8,
+        icf_flags: 0u8,
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: 0u32,
+        byte_len: main_ro_vec.len().as(u32),
+        reloc_start: 0u32,
+        reloc_count: 0u32,
+        canonical_content_hash: compute_canonical_section_hash(
+            SectionKind.rodata,
+            4u8,
+            0u8,
+            main_ro_vec.as_slice(),
+            Slice<CompactReloc>.empty(),
+        ),
+    }
+    main_hdr.section_names.push(strings.intern(".text.main").unwrap());
+    main_hdr.section_names.push(strings.intern(".rodata.msg").unwrap());
+    main_hdr.section_tocs.push(m_t_toc);
+    main_hdr.section_tocs.push(m_ro_toc);
+    main_hdr
+        .exports
+        .push(
+            ExportedSymbol {
+                name: strings.intern("main").unwrap(),
+                section_idx: 0u16,
+                visibility: SymbolVisibility.global_export,
+                offset: 0u32,
+                size: main_t_vec.len().as(u32),
+                align: 16u32,
+            },
+        );
+    main_hdr
+        .imports
+        .push(
+            ImportedRef {
+                symbol: strings.intern("flurry_sys_write").unwrap(),
+                expected_interface: null,
+                is_extern_c: false,
+                is_weak_extern: false,
+            },
+        );
+    var main_secs = Vec<SectionBlob<>>.new();
+    main_secs.push(SectionBlob<> { toc: m_t_toc, bytes: main_t_vec });
+    main_secs.push(SectionBlob<> { toc: m_ro_toc, bytes: main_ro_vec });
+    let main_prod = CguProduct<> {
+        header: main_hdr,
+        payload: ProductPayload<>
+            .native_sections { sections: main_secs, relocs: main_relocs, debug_bytes: Vec<u8>.new() },
+    }
+    let cgu_main = encode_flprod(main_prod.ref, strings.ref).unwrap();
+
+    -- CGU 3: Exact 14-byte EINTR-safe `flurry_rt` `flurry_sys_write` stub
+    let sys_write_stub =
+        [
+            0xB8u8,
+            0x01u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x0Fu8,
+            0x05u8,
+            0x48u8,
+            0x83u8,
+            0xF8u8,
+            0xFCu8,
+            0x74u8,
+            0xF3u8,
+            0xC3u8,
+        ];
+    let cgu_write =
+        make_native_cgu(
+            strings.ref,
+            2003u32,
+            "flurry_sys_write",
+            sys_write_stub.as_slice(),
+            SectionKind.text_normal,
+            SECTION_FLAG_EXECUTABLE,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+            IpraFnSummary.empty(),
+            Slice<u8>.empty(),
+        );
+
+    -- Hydrate via BOTH Path 2 and Path 3 and prove exact bit-for-bit identity!
+    let cfg = LinkConfig.default_exec();
+    let inputs = [cgu_write.as_slice(), cgu_main.as_slice(), cgu_start.as_slice()];
+    let p2 = unwrap_ok(link_path_parallel(inputs.as_slice(), strings.ref, cfg));
+    let p3 =
+        unwrap_ok(
+            link_path_streaming(
+                inputs.as_slice(),
+                strings.ref,
+                StreamingLinkConfig {
+                    link: cfg,
+                    mem_budget_bytes: 16384usize,
+                    max_chunk_bytes: 4096usize,
+                    separate_debug: false,
+                },
+            ),
+        );
+    std.panic.assert_eq(p2.build_id, p3.elf.build_id);
+    std.panic.assert_eq(p2.bytes.len(), p3.elf.bytes.len());
+    for i in 0usize..p2.bytes.len() {
+        std.panic.assert_eq(p2.bytes.get(i).unwrap(), p3.elf.bytes.get(i).unwrap());
+    }
+
+    -- Publish with 0755 permissions and EXECUTE on real Linux x86-64!
+    let pid = std.process.id();
+    let bin_path = std.fmt.format("/tmp/luna_hydrate_live_e2e_{}", pid);
+    let tmp_path = std.fmt.format("/tmp/luna_hydrate_live_e2e_{}.tmp", pid);
+    atomic_publish_file(bin_path.as_str(), tmp_path.as_str(), p2.bytes.as_slice(), true).unwrap();
+
+    var cmd = Command<>.new(bin_path.as_str());
+    let out_res = cmd.output();
+    let _ = linux.unlink_str(bin_path.as_str());
+    let output = out_res.unwrap();
+
+    -- Assert BOTH real stdout output AND exit code 42!
+    std.panic.assert_eq(output.status.code().unwrap(), 42i32);
+    std.panic.assert(output.stderr.is_empty());
+    std.panic.assert_eq(output.stdout.len(), msg_raw.len());
+    for i in 0usize..msg_raw.len() {
+        std.panic.assert_eq(output.stdout.get(i).unwrap(), msg_raw[i].*);
+    }
 }

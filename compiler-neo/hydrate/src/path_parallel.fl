@@ -9,7 +9,7 @@ use elf64_emit.{
     Elf64SymEntry,
     align_up,
     alloc_zeroed_bytes,
-    apply_x86_64_reloc,
+    apply_x86_64_reloc_with_got_base,
     build_standard_shstrtab,
     compute_elf64_layout,
     stamp_build_id,
@@ -65,6 +65,14 @@ impl LinkConfig {
             emit_got_for_globals: false,
         }
     }
+
+    pub pure fn with_got(self) -> &self Self {
+        var next = self;
+        next.emit_got_for_globals = true;
+        next
+    }
+
+    pub pure fn default_exec_with_got() -> Self = Self.default_exec().with_got();
 }
 
 pub struct PlacedSection {
@@ -93,6 +101,7 @@ pub struct GlobalLinkPlan {
     pub symtab: GlobalSymbolTable<>,
     pub sym_vaddrs: Vec<u64>,
     pub sym_got_vaddrs: Vec<u64>,
+    pub got_base_vaddr: u64,
     pub got_entries: Vec<Tuple<u64, u64>>,
     pub cgu_import_sym_ids: Vec<Vec<GlobalSymId>>,
     pub elf_syms: Vec<Elf64SymEntry>,
@@ -607,6 +616,7 @@ pub fn compute_global_link_plan(
     var sym_vaddrs = Vec<u64>.try_with_capacity(symtab.len())!;
     var sym_got_vaddrs = Vec<u64>.try_with_capacity(symtab.len())!;
     var got_entries = Vec<Tuple<u64, u64>>.try_with_capacity(got_count.as(usize))!;
+    var got_base_vaddr: u64 = 0u64;
     for i in 0usize..symtab.len() {
         let gid = GlobalSymId.from_index(i).unwrap();
         let slot = symtab.slot_ref(gid).unwrap();
@@ -632,6 +642,9 @@ pub fn compute_global_link_plan(
         if sym_got_rel_off.get(i).unwrap() is rel_off? do {
             let got_va = elf_layout.data_vaddr + rel_off;
             let got_fo = elf_layout.data_file_off + rel_off;
+            if got_base_vaddr == 0u64 {
+                got_base_vaddr = got_va;
+            }
             sym_got_vaddrs.try_push(got_va)!;
             got_entries.try_push((got_fo, va))!;
         } else {
@@ -675,6 +688,7 @@ pub fn compute_global_link_plan(
         symtab: symtab,
         sym_vaddrs: sym_vaddrs,
         sym_got_vaddrs: sym_got_vaddrs,
+        got_base_vaddr: got_base_vaddr,
         got_entries: got_entries,
         cgu_import_sym_ids: cgu_import_sym_ids,
         elf_syms: elf_syms,
@@ -785,7 +799,7 @@ pub fn emit_cgu_sections_and_relocs(
             return error HydrateErr.RelocationOverflow;
         }
         let place_vaddr = p.vaddr + rel.offset.as(u64);
-        apply_x86_64_reloc(
+        apply_x86_64_reloc_with_got_base(
             out_image,
             patch_off,
             rel.kind,
@@ -793,6 +807,7 @@ pub fn emit_cgu_sections_and_relocs(
             rel.addend.as(i64),
             place_vaddr,
             got_vaddr,
+            plan.got_base_vaddr.*,
             0u64,
             true,
         )

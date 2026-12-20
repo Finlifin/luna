@@ -154,9 +154,10 @@ where
 {-
     Apply a single `R_X86_64_*` relocation in-place inside `buf` at `patch_off`.
     Performs strict signed/unsigned range checks (`ElfErr.RelocationOverflow`) and
-    supports `R_X86_64_REX_GOTPCRELX` `movq -> leaq` relaxation when `relax_got_local == true`!
+    supports `R_X86_64_REX_GOTPCRELX` `mov -> lea`, `call`, and `jmp` relaxations
+    when `relax_got_local == true`, plus true GOT-relative `R_X86_64_GOT32` (`G + A`).
 -}
-pub fn apply_x86_64_reloc(
+pub fn apply_x86_64_reloc_with_got_base(
     buf: Slice<u8>,
     patch_off: usize,
     kind: u8,
@@ -164,6 +165,7 @@ pub fn apply_x86_64_reloc(
     addend: i64,
     place_vaddr: u64,
     got_slot_vaddr: u64,
+    got_base_vaddr: u64,
     plt_slot_vaddr: u64,
     relax_got_local: bool,
 ) -> !ElfErr void {
@@ -195,8 +197,9 @@ pub fn apply_x86_64_reloc(
             write_u32_le_at(buf, patch_off, s_plus_a.as(i32)'bitvec.as(u32))!;
         },
         kind == R_X86_64_GOT32 => {
-            return error ElfErr.RelocationOverflow while got_slot_vaddr == 0u64;
-            let val = got_slot_vaddr.as(i64) +% addend;
+            -- System V AMD64 ABI: `G + A`, where `G = got_slot_vaddr - _GLOBAL_OFFSET_TABLE_`
+            return error ElfErr.RelocationOverflow while got_slot_vaddr == 0u64 or got_base_vaddr == 0u64;
+            let val = got_slot_vaddr.as(i64) -% got_base_vaddr.as(i64) +% addend;
             return error ElfErr.RelocationOverflow while val < i32.MIN.as(i64) or val > i32.MAX.as(i64);
             write_u32_le_at(buf, patch_off, val.as(i32)'bitvec.as(u32))!;
         },
@@ -259,6 +262,31 @@ pub fn apply_x86_64_reloc(
         },
         else => return error ElfErr.UnsupportedRelocKind,
     }
+}
+
+pub fn apply_x86_64_reloc(
+    buf: Slice<u8>,
+    patch_off: usize,
+    kind: u8,
+    sym_vaddr: u64,
+    addend: i64,
+    place_vaddr: u64,
+    got_slot_vaddr: u64,
+    plt_slot_vaddr: u64,
+    relax_got_local: bool,
+) -> !ElfErr void {
+    apply_x86_64_reloc_with_got_base(
+        buf,
+        patch_off,
+        kind,
+        sym_vaddr,
+        addend,
+        place_vaddr,
+        got_slot_vaddr,
+        got_slot_vaddr,
+        plt_slot_vaddr,
+        relax_got_local,
+    )
 }
 
 {-

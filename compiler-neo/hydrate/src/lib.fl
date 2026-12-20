@@ -84,6 +84,7 @@ pub use elf64_emit.{
     align_up,
     alloc_zeroed_bytes,
     apply_x86_64_reloc,
+    apply_x86_64_reloc_with_got_base,
     atomic_publish_file,
     build_eh_frame_hdr,
     build_plt_slot_bytes,
