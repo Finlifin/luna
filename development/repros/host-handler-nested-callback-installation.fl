@@ -1,13 +1,5 @@
 -- Nested installations borrow the current candidate; an outer installation
 -- remains live across both inner requests.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
 fn identity(value: bool) -> bool {
     value
 }

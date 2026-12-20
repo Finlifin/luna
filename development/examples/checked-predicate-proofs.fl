@@ -1,4 +1,4 @@
-typealias Byte = .u8'builtin;
+typealias Byte = u8;
 
 fn repeated(a: Byte, b: Byte) -> Byte {
     assumes a <= b;

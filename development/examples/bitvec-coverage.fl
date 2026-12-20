@@ -1,13 +1,13 @@
-typealias Tail = .BitVec'builtin<7>;
+typealias Tail = BitVec<7>;
 
-fn high_bit(value: .u8'builtin) -> bool {
+fn high_bit(value: u8) -> bool {
     value'bitvec match {
         0b0(_: Tail) => false,
         0b1(_: Tail) => true,
     }
 }
 
-fn low_bit(value: .u8'builtin) -> bool {
+fn low_bit(value: u8) -> bool {
     value'bitvec[0] match {
         0b0 => false,
         0b1 => true,
@@ -20,7 +20,7 @@ fn empty() -> bool {
     }
 }
 
-fn correlated(value: .u8'builtin, flag: bool) -> bool {
+fn correlated(value: u8, flag: bool) -> bool {
     (value'bitvec[0], flag) match {
         (0b0, false) => true,
         (0b0, true) => false,

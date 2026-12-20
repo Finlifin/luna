@@ -1,15 +1,5 @@
 -- Callee contracts refer to entry values even when parameters are overwritten.
-typealias Byte = .u8'builtin;
-
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for Byte {}
-
-impl Duplicate for bool {}
+typealias Byte = u8;
 
 fn square(value: Byte) -> result: Byte
 where
@@ -62,7 +52,7 @@ struct Sample {
     value: Byte,
 }
 
-impl Duplicate for Sample {}
+derive Clone, Copy for Sample;
 
 fn from_sample(sample: Sample) -> result: Byte
 where

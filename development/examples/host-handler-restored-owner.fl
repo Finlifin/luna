@@ -1,18 +1,10 @@
 -- Each request replaces the borrowed owner, then retires the old value locally.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
 struct State {
     flag: bool,
     live: bool,
 }
 
-impl Retire for State {
+impl Drop for State {
     fn drop(*self) {
         assumes self.live.*;
         self.live.* = false;

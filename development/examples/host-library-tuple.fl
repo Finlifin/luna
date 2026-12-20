@@ -1,7 +1,5 @@
 -- Use real Tuple/meta.List packages; every tuple is consumed once.
--- Run: python3 -B development/host_examples.py library-tuple --release-driver --compare-optimization
 use builtin.{Type, bool}
-use tuples.Tuple;
 
 fn reverse(pair: Tuple<bool, bool>) -> Tuple<bool, bool> {
     let (first, second) = pair;
@@ -46,7 +44,7 @@ struct Tracked {
     retired: *bool,
 }
 
-impl resources.Drop for Tracked {
+impl Drop for Tracked {
     fn drop(*self) {
         assumes not self.retired.*.*;
         self.retired.*.* = true;

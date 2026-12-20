@@ -2,7 +2,6 @@
   A code generator publishes and reflects a fresh definition at comptime.
   Only its selected expression is connected to the runtime function.
 -}
-use primitives.Type;
 
 comptime fn generate() -> < |- bool > {
     var builder = meta.StructBuilder.new(.name = .QuoteLocal);

@@ -1,30 +1,18 @@
--- Bind fma=input.Ops.fma and enable Duplicate/Retire when building run.
+-- Intrinsic enum predicate example (fma = input.Ops.fma).
 -- The operation has scalar target evidence; unsafe does not authorize writes
 -- or unchecked function calls inside the predicate.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for .f32'builtin {}
-
-impl Duplicate for .f64'builtin {}
-
 ^{ __flurry_intrinsic_enum: true }
 enum Ops {
     fma,
 }
 
-fn check32(a: .f32'builtin, b: .f32'builtin, c: .f32'builtin, expected: .f32'builtin) {
-    let actual = unsafe { Ops.fma'intrinsic(a, b, c).as(.f32'builtin) }
+fn check32(a: f32, b: f32, c: f32, expected: f32) {
+    let actual = unsafe { Ops.fma'intrinsic(a, b, c).as(f32) }
     assumes actual == expected;
 }
 
-fn check64(a: .f64'builtin, b: .f64'builtin, c: .f64'builtin, expected: .f64'builtin) {
-    let actual = unsafe { Ops.fma'intrinsic(a, b, c).as(.f64'builtin) }
+fn check64(a: f64, b: f64, c: f64, expected: f64) {
+    let actual = unsafe { Ops.fma'intrinsic(a, b, c).as(f64) }
     assumes actual == expected;
 }
 

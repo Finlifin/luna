@@ -1,14 +1,3 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Type = .Type'builtin;
-
 pure comptime fn Tagged<T: Type, value: T> -> Type {
     T
 }
@@ -25,7 +14,7 @@ comptime fn Negative(ty: Type) -> Type {
     Tagged<ty, -128>
 }
 
-comptime fn Pass(ty: Type, value: .u8'builtin) -> Type {
+comptime fn Pass(ty: Type, value: u8) -> Type {
     Tagged<ty, value>
 }
 
@@ -45,24 +34,24 @@ comptime fn Early(ty: Type) -> Type {
     Tagged<
         ty,
         do {
-            return .u16'builtin;
+            return u16;
         }>
 }
 
-typealias Byte = Number(.u8'builtin);
-typealias SameByte = Tagged<.u8'builtin, 255>;
+typealias Byte = Number(u8);
+typealias SameByte = Tagged<u8, 255>;
 
 fn same(value: Byte) -> SameByte {
     value
 }
 
-typealias SignedByte = Negative(.i8'builtin);
+typealias SignedByte = Negative(i8);
 typealias Flags = Truth(bool, true);
-typealias TypeTag = TypeInput(Type, .u8'builtin);
+typealias TypeTag = TypeInput(Type, u8);
 
 pure comptime fn OnlyByte<T: Type, value: T> -> Type
 where
-    requires T == .u8'builtin,
+    requires T == u8,
 {
     T
 }
@@ -71,18 +60,18 @@ comptime fn Checked(ty: Type) -> Type {
     OnlyByte<ty, 255>
 }
 
-typealias CheckedByte = Checked(.u8'builtin);
+typealias CheckedByte = Checked(u8);
 
 comptime fn Ordered() -> Type {
     var chosen = false;
     Pair<
         do {
             chosen = true;
-            .u8'builtin
+            u8
         },
         1,
         do {
-            if chosen { .i8'builtin } else { .u8'builtin }
+            if chosen { i8 } else { u8 }
         },
         -2>
 }

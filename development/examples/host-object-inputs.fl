@@ -2,7 +2,6 @@
   Ordered heterogeneous metadata participates in a normal-form Type identity.
   Reconstruct the same metadata as a clause input to a comptime consumer.
 -}
-use primitives.Type;
 
 pure comptime fn Tagged<metadata: meta.Object> -> Type {
     bool

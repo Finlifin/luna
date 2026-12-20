@@ -1,5 +1,4 @@
 -- A comparator owns its environment; invoking it only borrows the candidates.
-use resources.Drop;
 
 struct Watch {
     value: bool,

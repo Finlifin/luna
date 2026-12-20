@@ -1,5 +1,4 @@
 -- Explicit development analysis; this does not execute Drop.
--- Select CopyForAnalysis through --copy-protocol, rather than by its spelling.
 trait CopyForAnalysis {}
 
 struct Cell {

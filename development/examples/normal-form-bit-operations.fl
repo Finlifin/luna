@@ -1,8 +1,7 @@
-typealias Type = .Type'builtin;
-typealias Bits = .BitVec'builtin<8>;
+typealias Bits = BitVec<8>;
 
 pure comptime fn Mask<value: Bits> -> Type {
-    .u8'builtin
+    u8
 }
 
 pure comptime fn Checked<T: Type, value: Bits> -> Type
@@ -13,7 +12,7 @@ where
 }
 
 pure comptime fn Flag<value: bool> -> Type {
-    .u8'builtin
+    u8
 }
 
 pure comptime fn CheckedFlag<T: Type, value: bool> -> Type
@@ -35,8 +34,8 @@ comptime fn Slice() -> Type {
     Checked<
         Mask<
             do {
-                let high: .BitVec'builtin<4> = 10;
-                let low: .BitVec'builtin<4> = 15;
+                let high: BitVec<4> = 10;
+                let low: BitVec<4> = 15;
                 (high ++ low)[0..8]
             }>,
         0xAF>
@@ -46,7 +45,7 @@ comptime fn Widen() -> Type {
     Checked<
         Mask<
             do {
-                let low: .BitVec'builtin<4> = 15;
+                let low: BitVec<4> = 15;
                 low.as(Bits)
             }>,
         0x0F>
@@ -56,7 +55,7 @@ comptime fn Equal() -> Type {
     CheckedFlag<
         Flag<
             (do {
-                let byte: .u8'builtin = 10;
+                let byte: u8 = 10;
                 byte'bitvec == byte'bitvec
             })>,
         true>

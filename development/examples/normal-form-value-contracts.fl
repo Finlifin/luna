@@ -1,12 +1,11 @@
-typealias Type = .Type'builtin;
-typealias Int = .Integer'builtin;
+typealias Int = Integer;
 
 pure comptime fn Bits<N: Int> -> Type {
-    .BitVec'builtin<N>
+    BitVec<N>
 }
 
 pure comptime fn Select<B: bool> -> Type {
-    .u8'builtin
+    u8
 }
 
 pure comptime fn Checked<T: Type, N: Int> -> Type
@@ -29,7 +28,7 @@ pure comptime fn Forward<N: Int> -> Type {
 
 pure comptime fn Independent<T: Type, N: Int> -> Type
 where
-    requires T == .u8'builtin,
+    requires T == u8,
 {
     T
 }
@@ -43,7 +42,7 @@ comptime fn Enabled() -> Type {
 }
 
 comptime fn Deferred(width: Int) -> Type {
-    Independent<.u8'builtin, width>
+    Independent<u8, width>
 }
 
 typealias Byte = Checked<Bits<8>, 8>;

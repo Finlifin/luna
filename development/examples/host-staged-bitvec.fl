@@ -1,21 +1,21 @@
 -- Widths become concrete at invocation; the generic result explicitly defers.
-fn zeros() -> defer .BitVec'builtin<N> where N: .Integer'builtin {
+fn zeros() -> defer BitVec<N> where N: Integer {
     0
 }
 
-fn ordinary(comptime width: .Integer'builtin) -> defer .BitVec'builtin<width> {
+fn ordinary(comptime width: Integer) -> defer BitVec<width> {
     0
 }
 
-fn ones() -> defer .BitVec'builtin<N> where N: .Integer'builtin {
+fn ones() -> defer BitVec<N> where N: Integer {
     not 0
 }
 
-fn twice() -> defer .BitVec'builtin<N> where N: .Integer'builtin {
+fn twice() -> defer BitVec<N> where N: Integer {
     not not 1
 }
 
-fn relay(comptime width: .Integer'builtin, callback: defer (fn() -> .BitVec'builtin<width>)) -> defer (fn() -> .BitVec'builtin<width>) {
+fn relay(comptime width: Integer, callback: defer (fn() -> BitVec<width>)) -> defer (fn() -> BitVec<width>) {
     callback
 }
 
@@ -26,7 +26,7 @@ fn callbacks() -> bool {
     callback() == not 0 and nested() == not 0 and empty() == 0
 }
 
-fn factory() -> defer (fn() -> .BitVec'builtin<N>) where N: .Integer'builtin {
+fn factory() -> defer (fn() -> BitVec<N>) where N: Integer {
     ones<N>
 }
 
@@ -38,11 +38,11 @@ fn factories() -> bool {
     empty() == 0 and small() == 255 and captured() == not 0
 }
 
-fn ordinary_factory(comptime width: .Integer'builtin) -> defer (fn() -> .BitVec'builtin<width>) {
+fn ordinary_factory(comptime width: Integer) -> defer (fn() -> BitVec<width>) {
     ones<width>
 }
 
-fn defaulted_factory(comptime .width: .Integer'builtin = 8) -> defer (fn() -> .BitVec'builtin<width>) {
+fn defaulted_factory(comptime .width: Integer = 8) -> defer (fn() -> BitVec<width>) {
     ones<width>
 }
 
@@ -55,11 +55,11 @@ fn ordinary_factories() -> bool {
     empty() == 0 and captured() == not 0 and fallback() == 255 and explicit() == not 0
 }
 
-comptime fn increment(width: .Integer'builtin) -> .Integer'builtin {
+comptime fn increment(width: Integer) -> Integer {
     width + 1
 }
 
-fn computed_factory(comptime width: .Integer'builtin) -> defer (fn() -> .BitVec'builtin<width + 1>) {
+fn computed_factory(comptime width: Integer) -> defer (fn() -> BitVec<width + 1>) {
     ones<increment(width)>
 }
 

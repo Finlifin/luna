@@ -1,14 +1,3 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Type = .Type'builtin;
-
 pure comptime fn Tagged<T: Type, value: T> -> Type {
     T
 }
@@ -21,19 +10,19 @@ pure comptime fn Pair<A: Type, left: A, B: Type, right: B> -> Type {
     Tuple<A, B>
 }
 
-typealias Byte = Tagged<.u8'builtin, 255>;
-typealias SameByte = Tagged<.u8'builtin, 0xff>;
+typealias Byte = Tagged<u8, 255>;
+typealias SameByte = Tagged<u8, 0xff>;
 
 fn same(value: Byte) -> SameByte {
     value
 }
 
 comptime fn Observed() -> Type {
-    Pair<bool, false, .i8'builtin, -128>
+    Pair<bool, false, i8, -128>
 }
 
 comptime fn IntegerTag() -> Type {
-    Tagged<.Integer'builtin, 2 * 3>
+    Tagged<Integer, 2 * 3>
 }
 
 pure comptime fn EqualForward<A: Type, value: A, B: Type> -> Type
@@ -43,10 +32,10 @@ where
     Tagged<B, value>
 }
 
-typealias EqualByte = EqualForward<.u8'builtin, 255, .u8'builtin>;
+typealias EqualByte = EqualForward<u8, 255, u8>;
 
 comptime fn TypeTag() -> Type {
-    Tagged<Type, .u8'builtin>
+    Tagged<Type, u8>
 }
 
 pure comptime fn TypeForward<T: Type> -> Type {

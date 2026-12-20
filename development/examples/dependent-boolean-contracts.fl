@@ -1,5 +1,3 @@
-typealias Type = .Type'builtin;
-
 -- Type equality supplies a Boolean domain; the separate value premise
 -- supplies truth. The declared parameter and result types remain T.
 fn keep(comptime T: Type, value: T) -> result: T

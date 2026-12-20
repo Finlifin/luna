@@ -1,13 +1,3 @@
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for .u32'builtin {}
-
 comptime fn enabled(flag: bool) -> bool {
     flag
 }
@@ -25,7 +15,7 @@ fn typed_configuration(comptime flag: bool) -> bool {
     value
 }
 
-pure comptime fn Descriptor<T, value: T> -> .Type'builtin {
+pure comptime fn Descriptor<T, value: T> -> Type {
     T
 }
 
@@ -67,7 +57,7 @@ fn nested_configuration(comptime flag: bool) -> bool {
     enabled
 }
 
-comptime fn Configuration(enabled: bool) -> .Type'builtin {
+comptime fn Configuration(enabled: bool) -> Type {
     Switch<enabled>
 }
 
@@ -78,17 +68,17 @@ fn computed_configuration(comptime flag: bool) -> bool {
     enabled
 }
 
-comptime fn ValueConfiguration(T: .Type'builtin) -> .Type'builtin {
+comptime fn ValueConfiguration(T: Type) -> Type {
     Settings<T>
 }
 
-fn configured_value(comptime T: .Type'builtin, value: defer T) -> defer T
+fn configured_value(comptime T: Type, value: defer T) -> defer T
 where
-    requires T :- Duplicate,
+    requires T :- Copy,
 {
     const Container = ValueConfiguration(T);
     const Selected = Container.Selected<T>;
-    const Alias: .Type'builtin = Selected.Value;
+    const Alias: Type = Selected.Value;
     let result: *Alias = value.ref;
     result.*
 }
@@ -111,7 +101,7 @@ fn invert(value: bool) -> bool {
     not value
 }
 
-fn configured_callback(comptime Container: .Type'builtin, action: fn(bool) -> bool, value: bool) -> bool {
+fn configured_callback(comptime Container: Type, action: fn(bool) -> bool, value: bool) -> bool {
     let callback: fn(Container.Value) -> Container.Value = action;
     callback(value)
 }
@@ -144,7 +134,7 @@ fn run() -> bool {
         and computed_configuration(true)
         and not computed_configuration(false)
         and configured_value(bool, true)
-        and configured_value(.u32'builtin, 7) == 7
+        and configured_value(u32, 7) == 7
         and configured_callback(Settings<bool>, invert, false)
         and not configured_callback(Settings<bool>, invert, true)
         and not next

@@ -1,18 +1,5 @@
--- python3 -B development/host_examples.py owned-field-callback --release-driver --compare-optimization
 -- A generic call owns the callback, updates it, and returns that same environment.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for *T where T {}
-
-typealias Count = .u8'builtin;
-
-impl Duplicate for Count {}
+typealias Count = u8;
 
 struct State {
     bit: bool,
@@ -21,7 +8,7 @@ struct State {
     done: *bool,
 }
 
-impl Retire for State {
+impl Drop for State {
     fn drop(*self) {
         assumes self.live.*;
         assumes self.bit.* and self.calls.* == 3;

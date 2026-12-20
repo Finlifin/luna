@@ -1,5 +1,3 @@
-typealias Type = .Type'builtin;
-
 -- The body does not reduce Pair<T, U> to T in normalized IR.
 pure comptime fn Pair<T, .U: Type = T> -> Type {
     T
@@ -28,8 +26,6 @@ fn keep(value: Pair<bool>) -> Pair<bool, .U = bool> {
     value
 }
 
-typealias Integer = .Integer'builtin;
-
 -- Scalar inputs can feed later scalar defaults; the head is still opaque.
 pure comptime fn Bits<width: Integer, .storage: Integer = (width + 1)> -> Type {
     bool
@@ -53,7 +49,7 @@ comptime fn RepeatByte(t: Type) -> Type {
 }
 
 comptime fn Dynamic() -> Type {
-    RepeatByte(.u8'builtin)
+    RepeatByte(u8)
 }
 
 -- The explicit value is evaluated before its later Type supplier. Conversion
@@ -67,7 +63,7 @@ comptime fn Late(t: Type) -> Type {
 }
 
 comptime fn LateByte() -> Type {
-    Late(.u8'builtin)
+    Late(u8)
 }
 
 -- A generic alias retains T and the opaque Layout head while normalizing

@@ -1,5 +1,5 @@
 trait Source {
-    assoc Item: .Type'builtin = bool;
+    assoc Item: Type = bool;
 }
 
 impl Source for bool {}

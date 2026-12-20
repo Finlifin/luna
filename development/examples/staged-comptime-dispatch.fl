@@ -1,14 +1,3 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Type = .Type'builtin;
-
 trait Inspect {
     comptime fn inspect(self) -> bool;
 }
@@ -19,7 +8,7 @@ impl Inspect for bool {
     }
 }
 
-impl Inspect for .u8'builtin {
+impl Inspect for u8 {
     comptime fn inspect(self) -> bool {
         self == 7
     }
@@ -40,7 +29,7 @@ where
 }
 
 comptime fn entry() -> Tuple<bool, bool> {
-    (forward(bool, true, true), leaf(.u8'builtin, 7))
+    (forward(bool, true, true), leaf(u8, 7))
 }
 
 comptime fn defaulted(comptime .T: Type = bool, .value: T = true) -> bool

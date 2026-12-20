@@ -1,5 +1,5 @@
 typealias Flag = bool;
-typealias Int = .Integer'builtin;
+typealias Int = Integer;
 
 struct Box where T {
     value: T,
@@ -49,4 +49,4 @@ comptime fn changed() -> Int {
 }
 
 const WIDTH = read();
-typealias Bits = .BitVec'builtin<WIDTH>;
+typealias Bits = BitVec<WIDTH>;

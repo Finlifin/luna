@@ -1,14 +1,4 @@
 -- Inner resume returns to its request; outer return delivers an owned snapshot.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for *T where T {}
-
 effect change(pointer: *bool) -> bool;
 effect inspect(pointer: *bool) -> bool;
 

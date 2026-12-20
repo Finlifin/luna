@@ -6,7 +6,7 @@ mod machine {
     }
 }
 
-typealias F = .f32'builtin;
+typealias F = f32;
 
 pure fn fused(a: F, b: F, c: F) -> F {
     unsafe { machine.Scalar.fused'intrinsic(a, b, c).as(F) }

@@ -1,5 +1,4 @@
 use builtin.{bool, u8}
-use conversion.{From, Into}
 
 struct Flag {
     value: bool,
@@ -65,7 +64,7 @@ struct Token {
     retired: *bool,
 }
 
-impl resources.Drop for Token {
+impl Drop for Token {
     fn drop(*self) {
         assumes not self.retired.*.*;
         self.retired.*.* = true;

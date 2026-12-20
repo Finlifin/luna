@@ -2,7 +2,6 @@
   Generate an enum through the public builder, then construct and match all
   payload shapes at runtime. The generated descriptor reaches native lowering.
 -}
-use primitives.Type;
 
 comptime fn EventType() -> Type {
     var builder = meta.EnumBuilder.new(.name = .Event);

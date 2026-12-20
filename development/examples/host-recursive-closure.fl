@@ -1,18 +1,11 @@
--- luna host-recursive-closure.fl --build run --copy-protocol Duplicate --drop-protocol Retire --output /tmp/flurry-recursive-closure
 -- The native entry reports (unsigned-integer 4).
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-typealias Count = .u32'builtin;
+typealias Count = u32;
 
 struct Counted {
     target: *Count,
 }
 
-impl Retire for Counted {
+impl Drop for Counted {
     fn drop(*self) {
         let value = self.target.*.*;
         if value < 100 {
@@ -21,7 +14,7 @@ impl Retire for Counted {
     }
 }
 
-typealias Action = %{ target: *Count } fn() -> .void'builtin;
+typealias Action = %{ target: *Count } fn() -> void;
 
 fn repeat(action: Action, remaining: Count) {
     action();

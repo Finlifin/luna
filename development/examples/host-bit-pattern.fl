@@ -1,6 +1,6 @@
-typealias Instruction = .BitVec'builtin<32>;
-typealias Register = .BitVec'builtin<5>;
-typealias Byte = .u8'builtin;
+typealias Instruction = BitVec<32>;
+typealias Register = BitVec<5>;
+typealias Byte = u8;
 
 fn destination(code: Instruction) -> Byte {
     code match {

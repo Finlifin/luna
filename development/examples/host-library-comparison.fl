@@ -1,17 +1,16 @@
--- Load comparison.fl and resources.fl as explicit dependencies.
+-- Exercise builtin.prelude Eq/Ord traits on scalars, characters, and symbols.
 use builtin.{Symbol, bool, i128, isize, u32, usize}
-use comparison.{Eq, Ord}
 
-fn lower(a: T, b: T) -> T where T :- Ord + resources.Copy {
-    if a.as(Ord).lt(b) { a } else { b }
+fn lower(a: T, b: T) -> T where T :- Ord + Copy {
+    if a.as(Ord).lt(b.ref) { a } else { b }
 }
 
 test boolean_order {
     let a = false;
     let b = true;
-    let ordered = a.as(Ord).lt(b);
-    let equal = a.as(Eq).eq(a);
-    let distinct = a.as(Eq).ne(b);
+    let ordered = a.as(Ord).lt(b.ref);
+    let equal = a.as(Eq).eq(a.ref);
+    let distinct = a.as(Eq).ne(b.ref);
     assumes ordered and equal and distinct;
 }
 
@@ -19,8 +18,8 @@ test signed_boundaries {
     let low: i128 = -170141183460469231731687303715884105728;
     let high: i128 = 170141183460469231731687303715884105727;
     let smaller = lower(low, high);
-    let forward = low.as(Ord).cmp(high) matches .less;
-    let backward = high.as(Ord).cmp(low) matches .greater;
+    let forward = low.as(Ord).cmp(high.ref) matches .less;
+    let backward = high.as(Ord).cmp(low.ref) matches .greater;
     assumes smaller == low and forward and backward;
 }
 
@@ -28,22 +27,26 @@ test default_methods {
     let a: u32 = 7;
     let b: u32 = 9;
     let smaller = lower(b, a);
-    let reflexive = a.as(Ord).le(a) and a.as(Ord).ge(a);
-    let strict = b.as(Ord).gt(a) and not a.as(Ord).gt(b);
+    let reflexive = a.as(Ord).le(a.ref) and a.as(Ord).ge(a.ref);
+    let strict = b.as(Ord).gt(a.ref) and not a.as(Ord).gt(b.ref);
     assumes smaller == a and reflexive and strict;
 }
 
 test unicode_characters {
-    let smaller = lower('😀', '中');
-    let same = smaller.as(Eq).eq('中');
-    let ordered = '中'.as(Ord).lt('😀');
+    let c_emoji = '😀';
+    let c_zhong = '中';
+    let smaller = lower(c_emoji, c_zhong);
+    let same = smaller.as(Eq).eq(c_zhong.ref);
+    let ordered = c_zhong.as(Ord).lt(c_emoji.ref);
     assumes same and ordered;
 }
 
 test symbolic_names {
     let state: Symbol = .ready;
-    let same = state.as(Eq).eq(.ready);
-    let other = state.as(Eq).ne(.waiting);
+    let ready: Symbol = .ready;
+    let waiting: Symbol = .waiting;
+    let same = state.as(Eq).eq(ready.ref);
+    let other = state.as(Eq).ne(waiting.ref);
     assumes same and other;
 }
 
@@ -54,6 +57,6 @@ test platform_integers {
     let zero: usize = 0;
     let other: usize = 9;
     let unsigned = lower(other, zero);
-    let distinct = other.as(Eq).ne(zero);
+    let distinct = other.as(Eq).ne(zero.ref);
     assumes signed == negative and unsigned == zero and distinct;
 }

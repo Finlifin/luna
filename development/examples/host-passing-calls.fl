@@ -1,14 +1,3 @@
--- luna host-passing-calls.fl --build run --copy-protocol Duplicate --drop-protocol Retire
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for .u32'builtin {}
-
 ^attrs.effects.direct_passing
 effect enabled() -> bool;
 
@@ -28,7 +17,7 @@ fn forwarded() -> #[enabled, ready] bool {
     read_again(enabled()#)
 }
 
-fn recursive(remaining: .u32'builtin) -> #ready bool {
+fn recursive(remaining: u32) -> #ready bool {
     if remaining == 0 { ready()# } else { recursive(remaining - 1) }
 }
 

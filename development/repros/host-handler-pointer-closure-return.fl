@@ -1,14 +1,4 @@
 -- Returning a code identity is distinct from returning a data pointer.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for *T where T {}
-
 effect inspect(pointer: *bool) -> bool;
 
 fn subject(pointer: *bool) -> #inspect bool {

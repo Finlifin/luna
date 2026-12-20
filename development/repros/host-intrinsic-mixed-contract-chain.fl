@@ -1,16 +1,6 @@
 -- Mixed constant/range contract chain: retain all caller values.
 -- Regression: build with --fuel 1000000 and all seven operation bindings.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-typealias U = .u16'builtin;
-
-impl Duplicate for U {}
+typealias U = u16;
 
 ^{ __flurry_intrinsic_enum: true }
 enum Ops {

@@ -1,4 +1,4 @@
-typealias Int = .Integer'builtin;
+typealias Int = Integer;
 typealias Callback = comptime fn(Int) -> Int;
 
 comptime fn identity(value: T) -> T where T {
@@ -25,7 +25,7 @@ const IDENTITY: Callback = identity;
 const INCREMENT = increment;
 const SELECTED = choose(true);
 const WIDTH = twice(SELECTED, 6);
-typealias Byte = .BitVec'builtin<WIDTH>;
+typealias Byte = BitVec<WIDTH>;
 
 struct Pipeline {
     first: Callback,

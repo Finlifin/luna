@@ -1,53 +1,52 @@
-typealias Type = .Type'builtin;
-typealias Int = .Integer'builtin;
+typealias Int = Integer;
 
 comptime fn Byte() -> Type {
-    .u8'builtin
+    u8
 }
 
 comptime fn Countdown(n: Int) -> Type {
-    if n == 0 { .u8'builtin } else { Countdown(n - 1) }
+    if n == 0 { u8 } else { Countdown(n - 1) }
 }
 
 comptime fn Even(n: Int) -> Type {
-    if n == 0 { .u8'builtin } else { Odd(n - 1) }
+    if n == 0 { u8 } else { Odd(n - 1) }
 }
 
 comptime fn Odd(n: Int) -> Type {
-    if n == 0 { .u16'builtin } else { Even(n - 1) }
+    if n == 0 { u16 } else { Even(n - 1) }
 }
 
 fn simple() -> bool
 where
-    requires Byte() == .u8'builtin,
+    requires Byte() == u8,
 {
     true
 }
 
 fn recursive() -> bool
 where
-    requires Countdown(8) == .u8'builtin,
+    requires Countdown(8) == u8,
 {
     true
 }
 
 fn mutual() -> bool
 where
-    requires Even(8) == .u8'builtin,
+    requires Even(8) == u8,
 {
     true
 }
 
 comptime fn Wrapped() -> Type
 where
-    requires Byte() == .u8'builtin,
+    requires Byte() == u8,
 {
     Countdown(4)
 }
 
 fn nested() -> bool
 where
-    requires Wrapped() == .u8'builtin,
+    requires Wrapped() == u8,
 {
     true
 }

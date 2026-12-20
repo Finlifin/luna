@@ -1,22 +1,19 @@
-trait Duplicate {}
+typealias Payload = BitVec<256>;
 
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-typealias Payload = .BitVec'builtin<256>;
-
+^attrs.layout.width(257)
+^attrs.layout.discrete_tag
 enum Message {
-    .width 257,
-    .discrete_tag true,
-
     low: 0b0 (payload: Payload),
     high: 0b1 (payload: Payload),
 }
 
-impl Duplicate for Message {}
+impl Clone for Message {
+    fn clone(*self) -> Self {
+        self.*
+    }
+}
+
+impl Copy for Message {}
 
 fn make(payload: Payload) -> Message {
     Message.high { payload: payload }
@@ -31,5 +28,6 @@ fn inspect(message: Message) -> bool {
 }
 
 fn run() -> bool {
-    inspect(make(not 0)) and not inspect(Message.low { payload: 0 })
+    let zero: Payload = 0;
+    inspect(make(not zero)) and not inspect(Message.low { payload: 0 })
 }

@@ -2,10 +2,9 @@
     Once-constrained forwarding moves native wrappers without introducing a
     library enum or duplicating the selected payload's cleanup responsibility.
 -}
-use resources.{Drop, Once}
 
 struct Token {
-    drops: *.u32'builtin,
+    drops: *u32,
 }
 
 impl Drop for Token {
@@ -20,7 +19,7 @@ fn forward(value: T) -> T where T :- Once {
 }
 
 fn optional_trial(present: bool) -> bool {
-    var drops: .u32'builtin = 0;
+    var drops: u32 = 0;
     let original: ?Token = if present { Token { drops: drops.ref } } else { null }
     let moved = forward(original);
     let found = moved match {
@@ -31,7 +30,7 @@ fn optional_trial(present: bool) -> bool {
 }
 
 fn nested_trial(present: bool) -> bool {
-    var drops: .u32'builtin = 0;
+    var drops: u32 = 0;
     let inner: ?Token = if present { Token { drops: drops.ref } } else { null }
     let outer: ??Token = inner;
     let moved = forward(outer);
@@ -47,7 +46,7 @@ fn nested_trial(present: bool) -> bool {
 }
 
 fn result_trial(ok: bool) -> bool {
-    var drops: .u32'builtin = 0;
+    var drops: u32 = 0;
     let original: !Token Token = if ok { Token { drops: drops.ref } } else { error Token { drops: drops.ref } }
     let moved = forward(original);
     let success = moved match {

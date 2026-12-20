@@ -1,7 +1,7 @@
-typealias Byte = .u8'builtin;
-typealias Word = .u16'builtin;
-typealias Bits = .BitVec'builtin<16>;
-typealias Nibble = .BitVec'builtin<4>;
+typealias Byte = u8;
+typealias Word = u16;
+typealias Bits = BitVec<16>;
+typealias Nibble = BitVec<4>;
 
 pure fn rotate(bits: Bits) -> Bits {
     bits[0..4] ++ bits[4..16]

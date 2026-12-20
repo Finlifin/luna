@@ -1,9 +1,8 @@
--- python3 -B development/host_examples.py generic-integers --compare-optimization
 -- The same runtime algorithms are checked for every allowed integer width.
 pure fn gcd(left: T, right: T) -> T
 where
     T,
-    requires T == .u8'builtin or T == .u16'builtin or T == .u32'builtin or T == .u64'builtin or T == .u128'builtin or T == .usize'builtin,
+    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
 {
     var a = left;
     var b = right;
@@ -18,7 +17,7 @@ where
 pure fn distance(left: T, right: T) -> T
 where
     T,
-    requires T == .u8'builtin or T == .u16'builtin or T == .u32'builtin or T == .u64'builtin or T == .u128'builtin or T == .usize'builtin,
+    requires T == u8 or T == u16 or T == u32 or T == u64 or T == u128 or T == usize,
 {
     if left >= right { left - right } else { right - left }
 }
@@ -28,7 +27,7 @@ where
 pure fn negate(value: T) -> result: T
 where
     T,
-    requires T == .i8'builtin or T == .i16'builtin or T == .i32'builtin or T == .i64'builtin or T == .i128'builtin or T == .isize'builtin,
+    requires T == i8 or T == i16 or T == i32 or T == i64 or T == i128 or T == isize,
     requires value >= -127,
     ensures result == -value'old,
 {
@@ -36,12 +35,12 @@ where
 }
 
 fn run() -> bool {
-    gcd<.u32'builtin>(48, 18) == 6
-        and gcd<.u128'builtin>(340282366920938463463374607431768211455, 255) == 255
-        and distance<.u16'builtin>(9, 42) == 33
-        and negate<.i8'builtin>(-127) == 127
-        and negate<.i128'builtin>(42) == -42
-        and gcd<.usize'builtin>(48, 18) == 6
-        and distance<.usize'builtin>(9, 42) == 33
-        and negate<.isize'builtin>(-127) == 127
+    gcd<u32>(48, 18) == 6
+        and gcd<u128>(340282366920938463463374607431768211455, 255) == 255
+        and distance<u16>(9, 42) == 33
+        and negate<i8>(-127) == 127
+        and negate<i128>(42) == -42
+        and gcd<usize>(48, 18) == 6
+        and distance<usize>(9, 42) == 33
+        and negate<isize>(-127) == 127
 }

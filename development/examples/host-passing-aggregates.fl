@@ -1,15 +1,4 @@
--- Run: python3 -B development/host_examples.py passing-aggregates --opt-level 3
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-typealias U = .u128'builtin;
-
-impl Duplicate for bool {}
-
-impl Duplicate for U {}
+typealias U = u128;
 
 -- Same layout, distinct nominal types and effect instances.
 struct Config {
@@ -22,9 +11,9 @@ struct Other {
     mask: U,
 }
 
-impl Duplicate for Config {}
+derive Clone, Copy for Config;
 
-impl Duplicate for Other {}
+derive Clone, Copy for Other;
 
 ^attrs.effects.direct_passing
 effect setting() -> T where T;

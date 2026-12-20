@@ -1,9 +1,8 @@
--- The runner binds comparison.Ord by declaration identity.
-use comparison.{Eq, Ord, Order}
+-- The runner binds Ord by declaration identity.
 
 struct Version {
-    major: .u32'builtin,
-    minor: .u32'builtin,
+    major: u32,
+    minor: u32,
 }
 
 impl Eq for Version {

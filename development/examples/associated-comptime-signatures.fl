@@ -1,11 +1,11 @@
 trait Source {
-    assoc Item: .Type'builtin;
+    assoc Item: Type;
 
     comptime fn initial() -> Item;
 }
 
 impl Source for bool {
-    assoc Item: .Type'builtin = bool;
+    assoc Item: Type = bool;
 
     comptime fn initial() -> bool {
         true
@@ -13,7 +13,7 @@ impl Source for bool {
 }
 
 impl Source for 'x''type {
-    assoc Item: .Type'builtin = 'x''type;
+    assoc Item: Type = 'x''type;
 
     comptime fn initial() -> 'x''type {
         'x'

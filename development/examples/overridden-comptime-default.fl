@@ -1,4 +1,3 @@
-typealias Type = .Type'builtin;
 typealias Chosen = (Selector {}).as(Shape).Output();
 
 trait Shape {

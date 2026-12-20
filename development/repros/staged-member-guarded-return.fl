@@ -1,9 +1,9 @@
 -- Pending: lexical return inside a const initializer is not yet admitted.
-pure comptime fn Elements<T> -> .Type'builtin {
+pure comptime fn Elements<T> -> Type {
     T
 }
 
-pure comptime fn Tuple<...Es: Elements<.Type'builtin>> -> .Type'builtin {
+pure comptime fn Tuple<...Es: Elements<Type>> -> Type {
     bool
 }
 
@@ -13,7 +13,7 @@ struct Outer {
     }
 }
 
-comptime fn Make() -> .Type'builtin {
+comptime fn Make() -> Type {
     Outer
 }
 

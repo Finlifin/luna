@@ -2,7 +2,6 @@
   Reflect a concrete generic enum application, retain its logical payload and
   group structure, and extend the resulting draft before native construction.
 -}
-use primitives.Type;
 
 enum Source where T {
     net.{

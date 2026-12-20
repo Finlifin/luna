@@ -1,4 +1,4 @@
-typealias Int = .i32'builtin;
+typealias Int = i32;
 
 fn in_range(value: Int) -> bool {
     value match {

@@ -1,7 +1,5 @@
 {- Regression: a method-valued staged default retains its interface origin
    through invocation freezing and concrete IIR materialization. -}
-typealias Type = .Type'builtin;
-
 trait Selector {
     fn select(comptime value: bool) -> bool;
 }

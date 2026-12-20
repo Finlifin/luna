@@ -14,7 +14,7 @@ comptime fn ordinary_default(.value: bool = flag) -> bool where flag: bool {
     value
 }
 
-comptime fn constrained(comptime Actual: .Type'builtin, .value: bool = flag) -> bool
+comptime fn constrained(comptime Actual: Type, .value: bool = flag) -> bool
 where
     Expected,
     flag: bool,

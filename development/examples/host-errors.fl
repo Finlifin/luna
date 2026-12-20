@@ -1,32 +1,24 @@
-trait Duplicate {}
+typealias Word = u32;
 
-trait Retire {
-    fn drop(*self);
+enum ReadErr {
+    Missing,
+    Invalid(bool),
 }
 
-impl Duplicate for bool {}
+derive Clone, Copy for ReadErr;
 
-typealias Word = .u32'builtin;
-
-enum ReadError {
-    missing,
-    invalid(bool),
+fn read(found: bool) -> !ReadErr Word {
+    if found { 42 } else { error ReadErr.Missing }
 }
 
-impl Duplicate for ReadError {}
-
-fn read(found: bool) -> !ReadError Word {
-    if found { 42 } else { error ReadError.missing }
-}
-
-fn forward(found: bool) -> !ReadError Word {
+fn forward(found: bool) -> !ReadErr Word {
     read(found)!
 }
 
 fn recover(found: bool) -> Word {
     forward(found)! {
-        ReadError.missing => 7,
-        ReadError.invalid(_) => 9,
+        ReadErr.Missing => 7,
+        ReadErr.Invalid(_) => 9,
     }
 }
 

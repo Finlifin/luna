@@ -1,10 +1,10 @@
 -- Regression: retain function-value formation until the abstract declaration
 -- width is supplied. Also covered by pure_bitvec and staged-bitvec.
-fn ones() -> defer .BitVec'builtin<N> where N: .Integer'builtin {
+fn ones() -> defer BitVec<N> where N: Integer {
     not 0
 }
 
-fn factory() -> defer (fn() -> .BitVec'builtin<N>) where N: .Integer'builtin {
+fn factory() -> defer (fn() -> BitVec<N>) where N: Integer {
     ones<N>
 }
 

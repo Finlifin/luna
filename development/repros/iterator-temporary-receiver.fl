@@ -5,9 +5,9 @@
     return true. This direct receiver form must preserve the handler input
     temporary when selecting a static trait method at the same source range.
 -}
-use iteration.{Iterator, emit_item}
+use builtin.emit_item;
 
-typealias Unit = .void'builtin;
+typealias Unit = void;
 
 struct Pair {
     first: bool,
@@ -15,7 +15,7 @@ struct Pair {
 }
 
 impl Iterator for Pair {
-    assoc Item: (.Type'builtin) = bool;
+    assoc Item: (Type) = bool;
 
     inline fn iterate(self) -> #emit_item<bool> Unit {
         emit_item<bool>(self.first)#;
@@ -27,7 +27,7 @@ inline fn expand(iter: I, f: %c fn(I.as(Iterator).Item) -> J) -> #emit_item<J.as
 where
     I :- Iterator,
     J :- Iterator,
-    c: (.Type'builtin).vars.Closure,
+    c: (Type).vars.Closure,
 {
     iter.as(Iterator).iterate()# {
         emit_item<I.as(Iterator).Item>(value) => f(value).as(Iterator).iterate(),
@@ -35,7 +35,7 @@ where
 }
 
 fn run() -> bool {
-    var count: .u32'builtin = 0;
+    var count: u32 = 0;
     let observed = count.ref;
     let source: ?bool = false;
     expand(source, |value| Pair { first: value, second: not value })# {

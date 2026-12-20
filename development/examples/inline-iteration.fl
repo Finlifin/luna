@@ -1,5 +1,5 @@
-typealias Unit = .void'builtin;
-typealias Number = .u8'builtin;
+typealias Unit = void;
+typealias Number = u8;
 
 inline effect emit(value: T) where T;
 

@@ -1,12 +1,3 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
 -- Match chooses the instance input; no matching remains in the runtime body.
 fn selected(comptime value: bool) -> bool {
     value
@@ -22,8 +13,6 @@ fn opposite(comptime flag: bool) -> bool {
 }
 
 -- A normal-form head is observed without invoking its body.
-typealias Type = .Type'builtin;
-
 pure comptime fn Identity<T> -> Type {
     T
 }

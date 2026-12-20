@@ -7,7 +7,7 @@ struct Outer {
     }
 }
 
-comptime fn Make() -> .Type'builtin {
+comptime fn Make() -> Type {
     Outer
 }
 

@@ -1,24 +1,21 @@
--- Build with --copy-protocol Duplicate --drop-protocol Retire.
-trait Duplicate {}
+-- Run with: luna build development/examples/host-enum.fl --entry run --sysroot library
+typealias Byte = u8;
 
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-typealias Byte = .u8'builtin;
-
+^attrs.layout.base_type(Byte)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
 enum State {
-    .base_type Byte,
-    .width 8,
-    .discrete_tag true,
-
     off: 0b01011010,
     on: 0b10100101,
 }
 
-impl Duplicate for State {}
+impl Clone for State {
+    fn clone(*self) -> Self {
+        self.*
+    }
+}
+
+impl Copy for State {}
 
 fn enable(pointer: *State) {
     pointer.* = State.on;

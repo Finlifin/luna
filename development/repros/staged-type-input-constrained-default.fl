@@ -1,8 +1,5 @@
 {- Regression: dependent defaults retain ordinary Type binders and their
    trait evidence until invocation selects the concrete method. -}
-typealias Type = .Type'builtin;
-typealias char = .char'builtin;
-
 trait Selector {
     fn select(comptime value: bool) -> bool;
 }

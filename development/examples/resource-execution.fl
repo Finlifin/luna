@@ -1,5 +1,3 @@
--- Run with --interpret entry --copy-protocol CopyForExecution
---          --drop-protocol DropForExecution.
 -- The driver binds these declarations explicitly as the resource protocols.
 trait CopyForExecution {}
 

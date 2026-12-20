@@ -3,7 +3,7 @@ struct Holder where flag: bool {
     pub const FLAG = flag;
 }
 
-comptime fn Make(flag: bool) -> .Type'builtin {
+comptime fn Make(flag: bool) -> Type {
     Holder<flag>
 }
 

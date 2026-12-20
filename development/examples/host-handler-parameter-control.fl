@@ -1,22 +1,12 @@
 -- A handler reads and updates request storage, then either returns from its
 -- installer, resumes the request, or completes its arm normally.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for *T where T {}
-
 struct Watch {
     retired: *bool,
     value: *bool,
     original: bool,
 }
 
-impl Retire for Watch {
+impl Drop for Watch {
     fn drop(*self) {
         assumes not self.retired.*.*;
         assumes self.value.*.* != self.original.*;

@@ -1,7 +1,6 @@
 -- Supply library/builtin/protocols/resources.fl as package resources.
--- Use luna packages test with resources.Copy and resources.Drop protocol bindings.
+-- Use luna packages test with Copy and Drop protocol bindings.
 use builtin.{Symbol, bool, u32}
-use resources.{Clone, Copy, Drop, Once}
 
 test clone_scalar {
     let tag: Symbol = .ready;

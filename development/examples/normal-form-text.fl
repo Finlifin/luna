@@ -1,13 +1,12 @@
-typealias Type = .Type'builtin;
 typealias Text = ""'type;
 typealias Char = 'x''type;
 
 pure comptime fn Named<Name: Text> -> Type {
-    .u8'builtin
+    u8
 }
 
 pure comptime fn Symbol<C: Char> -> Type {
-    .u8'builtin
+    u8
 }
 
 pure comptime fn Tagged<T: Type, value: T> -> Type {

@@ -1,6 +1,6 @@
 -- Explicit builtin views until builtin package/prelude loading is connected.
-typealias Byte = .u8'builtin;
-typealias Signed = .i8'builtin;
+typealias Byte = u8;
+typealias Signed = i8;
 
 fn byte() -> Byte {
     175
@@ -54,9 +54,9 @@ fn low_byte() -> Byte {
     combined()[0..8].as(Byte)
 }
 
-fn swapped() -> .u16'builtin {
+fn swapped() -> u16 {
     let bits = combined();
-    (bits[0..8] ++ bits[8..16]).as(.u16'builtin)
+    (bits[0..8] ++ bits[8..16]).as(u16)
 }
 
 fn top_bit() -> Byte {

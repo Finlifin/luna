@@ -1,14 +1,5 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
 -- Mutable comptime closures freeze their current state and internal sharing.
-typealias Int = .Integer'builtin;
+typealias Int = Integer;
 typealias Counter = %{ value: Int } comptime fn() -> Int;
 
 comptime fn counter() -> Counter {
@@ -52,7 +43,7 @@ const REPLACED = do {
     replace
 }
 const WIDTH = SNAPSHOT();
-typealias Bits = .BitVec'builtin<WIDTH>;
+typealias Bits = BitVec<WIDTH>;
 
 comptime fn run() -> Tuple<Int, Int, Int> {
     let next = SNAPSHOT;

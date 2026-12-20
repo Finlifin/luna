@@ -1,5 +1,4 @@
 -- The trait supplies P4 evidence to generic callers.
--- Run with: luna pure-trait.fl --interpret run
 trait Flip {
     pure fn flip(self) -> Self;
 

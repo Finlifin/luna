@@ -1,5 +1,4 @@
-typealias Type = .Type'builtin;
-typealias Int = .Integer'builtin;
+typealias Int = Integer;
 
 pure comptime fn Tagged<T: Type, value: T> -> Type {
     T
@@ -51,7 +50,7 @@ comptime fn Early(ty: Type, first: bool) -> Type {
         when {
             first =>
                 do {
-                    return .u16'builtin;
+                    return u16;
                 },
             else => 8,
         }>
@@ -87,6 +86,6 @@ comptime fn UnselectedOverflow(ty: Type) -> Type {
         }>
 }
 
-typealias First = Choose(.u8'builtin, true, true);
-typealias Second = Choose(.u8'builtin, false, true);
-typealias Last = Choose(.u8'builtin, false, false);
+typealias First = Choose(u8, true, true);
+typealias Second = Choose(u8, false, true);
+typealias Last = Choose(u8, false, false);

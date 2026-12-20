@@ -1,20 +1,10 @@
 -- Each request calls an outlined handler, sharing the installer's captures.
--- Run with Duplicate/Retire protocols; expected output: (bool true).
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for *T where T {}
-
+-- Uses builtin.prelude Copy/Drop protocols; expected output: (bool true).
 struct Watch {
     target: *bool,
 }
 
-impl Retire for Watch {
+impl Drop for Watch {
     fn drop(*self) {
         self.target.*.* = not self.target.*.*;
     }
@@ -26,7 +16,7 @@ struct Control {
     target: *bool,
 }
 
-impl Duplicate for Control {}
+derive Clone, Copy for Control;
 
 effect read() -> bool;
 

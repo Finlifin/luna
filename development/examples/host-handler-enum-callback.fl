@@ -1,15 +1,5 @@
 -- Code evidence is conditional on the captured enum tag.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
 typealias Action = fn(bool) -> bool;
-
-impl Duplicate for Action {}
 
 enum Choice {
     none,
@@ -17,14 +7,14 @@ enum Choice {
     second(Action),
 }
 
-impl Duplicate for Choice {}
+derive Clone, Copy for Choice;
 
 struct Actions {
     selected: Choice,
     flag: bool,
 }
 
-impl Duplicate for Actions {}
+derive Clone, Copy for Actions;
 
 fn identity(value: bool) -> bool {
     value

@@ -1,21 +1,8 @@
--- python3 -B development/host_examples.py effect-callback-cleanup --opt-level 3
 -- A captured callback requests a pointer. The inner handler may return from
 -- forward; otherwise the outer handler supplies the original request argument.
 -- Destructors check handler -> callback -> installer -> caller order. The
 -- returned pointer must still select the correct live caller-owned variable.
-typealias Stage = .u8'builtin;
-
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for Stage {}
-
-impl Duplicate for *T where T {}
+typealias Stage = u8;
 
 struct Step {
     counter: *Stage,
@@ -23,7 +10,7 @@ struct Step {
     next: Stage,
 }
 
-impl Retire for Step {
+impl Drop for Step {
     fn drop(*self) {
         assumes self.counter.*.* == self.expected.*;
         self.counter.*.* = self.next.*;

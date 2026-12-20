@@ -1,14 +1,5 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias F32 = .f32'builtin;
-typealias F64 = .f64'builtin;
+typealias F32 = f32;
+typealias F64 = f64;
 
 comptime fn single(a: F32, b: F32) -> Tuple<F32, F32, F32, F32, F32> {
     (-a, a + b, a - b, a * b, a / b)
@@ -79,7 +70,7 @@ comptime fn early_right() -> F32 {
         })
 }
 
-comptime fn Select() -> .Type'builtin {
+comptime fn Select() -> Type {
     if rounding() == 0.0 { bool } else { 'x''type }
 }
 

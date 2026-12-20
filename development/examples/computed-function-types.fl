@@ -1,5 +1,4 @@
-typealias Type = .Type'builtin;
-typealias Int = .Integer'builtin;
+typealias Int = Integer;
 
 comptime fn IdentityType(value: Type) -> Type {
     value

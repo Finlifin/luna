@@ -1,6 +1,5 @@
--- Run with: python3 -B development/host_examples.py number-theory --compare-optimization
 -- The native entry returns 1060 + 6 + 55 = 1121.
-typealias UInt = .u32'builtin;
+typealias UInt = u32;
 
 fn gcd(left: UInt, right: UInt) -> UInt {
     var a = left;

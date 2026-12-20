@@ -1,6 +1,4 @@
 -- 运行：development/cargo.py run -p luna --
--- development/examples/higher-order-memory.fl --interpret entry
--- --copy-protocol CopyForExecution --drop-protocol DropForExecution
 -- 回调的具体代码证据进入内存分析；复制能力与析构协议仍单独检查。
 trait CopyForExecution {}
 

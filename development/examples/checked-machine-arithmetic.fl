@@ -1,5 +1,5 @@
-typealias Byte = .u8'builtin;
-typealias Signed = .i8'builtin;
+typealias Byte = u8;
+typealias Signed = i8;
 
 fn increment(value: Byte) -> Byte {
     assumes value < 255;
@@ -29,7 +29,7 @@ comptime fn folded() -> Byte {
     (10 + 2) * 3
 }
 
-comptime fn Select() -> .Type'builtin {
+comptime fn Select() -> Type {
     let value: Byte = 10 + 2;
     if value == 12 { bool } else { Byte }
 }
@@ -81,12 +81,12 @@ fn checked_iteration(flag: bool) -> Byte {
     value
 }
 
-comptime fn signed_edge() -> .i128'builtin {
-    let value: .i128'builtin = -170141183460469231731687303715884105728;
+comptime fn signed_edge() -> i128 {
+    let value: i128 = -170141183460469231731687303715884105728;
     value + 1
 }
 
-comptime fn unsigned_edge() -> .u128'builtin {
-    let value: .u128'builtin = 340282366920938463463374607431768211455;
+comptime fn unsigned_edge() -> u128 {
+    let value: u128 = 340282366920938463463374607431768211455;
     value - 1
 }

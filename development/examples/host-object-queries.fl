@@ -2,7 +2,6 @@
   A library consumer inspects heterogeneous metadata at comptime and connects
   only the chosen Boolean expression to runtime code.
 -}
-use primitives.Type;
 
 comptime fn configured() -> < |- bool > {
     let metadata = { enabled: true, .example, enabled: false }

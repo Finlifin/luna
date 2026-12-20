@@ -1,14 +1,4 @@
 -- A local closure borrows the request pointer; the returned closure owns a bool snapshot.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for *T where T {}
-
 effect inspect(pointer: *bool) -> bool;
 
 fn subject(pointer: *bool) -> #inspect bool {

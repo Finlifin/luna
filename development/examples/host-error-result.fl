@@ -1,6 +1,5 @@
 -- Build run for success, or missing for an error payload.
-typealias Symbol = .Symbol'builtin;
-typealias Char = .char'builtin;
+typealias Char = char;
 
 fn run() -> !Symbol Char {
     '中'
@@ -11,7 +10,7 @@ fn missing() -> !Symbol Char {
 }
 
 -- Success may carry no payload; falling through still produces a success tag.
-typealias Void = .void'builtin;
+typealias Void = void;
 
 fn acknowledge(failed: bool) -> !Symbol Void {
     if failed {

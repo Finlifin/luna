@@ -1,23 +1,20 @@
--- Build with --copy-protocol Duplicate --drop-protocol Retire.
-trait Duplicate {}
+-- Run with: luna build development/examples/host-platform-enum.fl --entry run --sysroot library
+typealias U = usize;
+typealias I = isize;
 
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-typealias U = .usize'builtin;
-typealias I = .isize'builtin;
-
+^attrs.layout.base_type(U)
+^attrs.layout.discrete_tag
 enum Packet {
-    .base_type U,
-    .discrete_tag true,
-
     data: 0b(value: I),
 }
 
-impl Duplicate for Packet {}
+impl Clone for Packet {
+    fn clone(*self) -> Self {
+        self.*
+    }
+}
+
+impl Copy for Packet {}
 
 fn run() -> bool {
     let packet = Packet.data { value: -1 }

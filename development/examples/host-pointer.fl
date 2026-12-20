@@ -1,12 +1,3 @@
--- Build with --copy-protocol Duplicate --drop-protocol Retire.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
 fn borrow(pointer: *bool) -> *bool {
     pointer
 }

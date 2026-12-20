@@ -2,7 +2,6 @@
   Machine arithmetic in a Type argument must preserve its effects while
   reflection and checked list indexing build the resulting runtime type.
 -}
-use primitives.Type;
 
 struct Inner {
     flag: bool,
@@ -13,7 +12,7 @@ struct Source where T {
 }
 
 comptime fn FirstType(types: meta.List<Type>) -> Type {
-    var calls: primitives.u8 = 0;
+    var calls: u8 = 0;
     let ignored =
         types[
             do {
@@ -26,7 +25,7 @@ comptime fn FirstType(types: meta.List<Type>) -> Type {
 
 comptime fn Generate() -> Type {
     let selected = bool;
-    var calls: primitives.u32 = 0;
+    var calls: u32 = 0;
     let types =
         meta
             .struct_field_types(

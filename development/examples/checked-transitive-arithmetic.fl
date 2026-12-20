@@ -1,5 +1,5 @@
-typealias Byte = .u8'builtin;
-typealias Signed = .i8'builtin;
+typealias Byte = u8;
+typealias Signed = i8;
 
 struct Triple {
     first: Byte,

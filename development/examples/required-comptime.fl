@@ -1,10 +1,9 @@
-typealias Type = .Type'builtin;
-typealias Int = .Integer'builtin;
+typealias Int = Integer;
 
 -- Forward references: type formation requests only the necessary definitions.
-typealias Number = Identity(.u32'builtin);
+typealias Number = Identity(u32);
 typealias Nine = Bits(Width());
-typealias AlsoNine = .BitVec'builtin<Width()>;
+typealias AlsoNine = BitVec<Width()>;
 
 fn number() -> Number {
     9
@@ -31,11 +30,11 @@ comptime fn Width() -> Int {
 }
 
 comptime fn Bits(width: Int) -> Type {
-    .BitVec'builtin<width>
+    BitVec<width>
 }
 
 comptime fn Choose(flag: bool) -> Type {
-    if flag { .u8'builtin } else { .u16'builtin }
+    if flag { u8 } else { u16 }
 }
 
 typealias Chosen = Choose(false);
@@ -49,13 +48,13 @@ comptime fn Unused() -> Type {
     Unused()
 }
 
-typealias Conditional = if 1 == 1 { Identity(.u8'builtin) } else { .u16'builtin }
+typealias Conditional = if 1 == 1 { Identity(u8) } else { u16 }
 typealias BlockType = do {
     let flag = true;
     Choose(flag)
 }
 
-fn direct() -> Identity(.u16'builtin) {
+fn direct() -> Identity(u16) {
     65535
 }
 

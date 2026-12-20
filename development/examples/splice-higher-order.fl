@@ -1,17 +1,5 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
 -- Intermediate functions and closures stay at comptime.
 -- Only the final bool crosses into runtime through Splice.
--- Run with --interpret run --splice-protocol Splice.
-typealias Type = .Type'builtin;
-
 trait Splice {
     assoc RuntimeTarget: Type;
 

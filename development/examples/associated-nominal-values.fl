@@ -8,15 +8,15 @@ enum Maybe where X {
 }
 
 trait Source {
-    assoc Item: .Type'builtin;
+    assoc Item: Type;
 }
 
 impl Source for bool {
-    assoc Item: .Type'builtin = bool;
+    assoc Item: Type = bool;
 }
 
 impl Source for 'x''type {
-    assoc Item: .Type'builtin = 'x''type;
+    assoc Item: Type = 'x''type;
 }
 
 -- Each selected Item is retained in the resulting nominal value's arguments.

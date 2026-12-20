@@ -1,5 +1,5 @@
 struct Packet {
-    selected: .Type'builtin,
+    selected: Type,
     value: bool,
 }
 

@@ -1,14 +1,8 @@
 -- Each counter owns its capture; calls update that stored value.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-typealias Counter = %{ value: .u32'builtin } fn() -> .u32'builtin;
+typealias Counter = %{ value: u32 } fn() -> u32;
 
 fn counter() -> Counter {
-    var value: .u32'builtin = 0;
+    var value: u32 = 0;
     || {
         assumes value < 4294967295;
         value = value + 1;

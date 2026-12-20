@@ -1,4 +1,4 @@
-typealias Word = .u16'builtin;
+typealias Word = u16;
 
 fn combined(a: Word, b: Word, c: Word, d: Word) -> Word {
     assumes a <= 10000 and b <= 10000;

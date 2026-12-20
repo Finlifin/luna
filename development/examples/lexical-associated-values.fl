@@ -11,7 +11,7 @@ trait Ready {
 impl Ready for Payload {}
 
 trait Source {
-    assoc Element: .Type'builtin;
+    assoc Element: Type;
     assoc first: bool;
     assoc second: bool;
 
@@ -22,7 +22,7 @@ trait Source {
 struct Holder {}
 
 impl Source for Holder {
-    assoc Element: .Type'builtin = Payload;
+    assoc Element: Type = Payload;
     assoc first: bool = second;
     assoc second: bool = true;
 

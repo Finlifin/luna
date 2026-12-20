@@ -1,9 +1,9 @@
 -- Scaling is performed directly, without a separate floating power of two.
-fn single(value: .f32'builtin, exponent: .i32'builtin) -> .f32'builtin {
+fn single(value: f32, exponent: i32) -> f32 {
     math.ldexp(value, exponent)
 }
 
-fn double(value: .f64'builtin, exponent: .i32'builtin) -> .f64'builtin {
+fn double(value: f64, exponent: i32) -> f64 {
     math.ldexp(value, exponent)
 }
 
@@ -15,13 +15,13 @@ fn run() -> bool {
             do {
                 assumes not value_seen;
                 value_seen = true;
-                let value: .f64'builtin = 1.5;
+                let value: f64 = 1.5;
                 value
             },
             do {
                 assumes value_seen and not exponent_seen;
                 exponent_seen = true;
-                let exponent: .i32'builtin = 3;
+                let exponent: i32 = 3;
                 exponent
             },
         );

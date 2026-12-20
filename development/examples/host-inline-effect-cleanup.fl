@@ -1,20 +1,9 @@
--- luna host-inline-effect-cleanup.fl --build run --inline-functions --copy-protocol Duplicate --drop-protocol Retire --output /tmp/flurry-inline-effect
 -- Expected native output: (bool true)
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
-impl Duplicate for *T where T {}
-
 struct Watch {
     target: *bool,
 }
 
-impl Retire for Watch {
+impl Drop for Watch {
     fn drop(*self) {
         self.target.*.* = not self.target.*.*;
     }

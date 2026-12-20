@@ -1,18 +1,8 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Type = .Type'builtin;
-typealias Int = .Integer'builtin;
+typealias Int = Integer;
 typealias Flag = bool;
 
 pure comptime fn Pair<value: Tuple<Int, Flag>> -> Type {
-    .u8'builtin
+    u8
 }
 
 pure comptime fn RequirePair<T: Type, value: Tuple<Int, Flag>> -> Type
@@ -30,7 +20,7 @@ where
 }
 
 pure comptime fn Nested<value: Tuple<Tuple<Int, Flag>, Type>> -> Type {
-    .u8'builtin
+    u8
 }
 
 pure comptime fn RequireNested<T: Type, value: Tuple<Tuple<Int, Flag>, Type>> -> Type
@@ -48,4 +38,4 @@ where
 }
 
 typealias First = Forward<7>;
-typealias Second = NestedForward<.u8'builtin, 19>;
+typealias Second = NestedForward<u8, 19>;

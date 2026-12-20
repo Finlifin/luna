@@ -1,14 +1,5 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Byte = .u8'builtin;
-typealias Signed = .i128'builtin;
+typealias Byte = u8;
+typealias Signed = i128;
 typealias Char = 'a''type;
 
 comptime fn byte(a: Byte, b: Byte) -> Tuple<bool, bool, bool, bool> {

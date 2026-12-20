@@ -1,18 +1,10 @@
 -- A handler borrows an owned data record, preserving the installer responsibility.
-trait Duplicate {}
-
-trait Retire {
-    fn drop(*self);
-}
-
-impl Duplicate for bool {}
-
 struct Actions {
     flag: bool,
     live: bool,
 }
 
-impl Retire for Actions {
+impl Drop for Actions {
     fn drop(*self) {
         assumes self.live.*;
         assumes not self.flag.*;

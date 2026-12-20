@@ -1,14 +1,4 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Type = .Type'builtin;
-typealias Int = .Integer'builtin;
+typealias Int = Integer;
 
 pure comptime fn Array<T, N: Int> -> Type {
     T
@@ -69,18 +59,18 @@ comptime fn tuple_value() -> Int {
     TagNumber(Tagged<(11, true)>)
 }
 
-pure comptime fn Small<value: .u8'builtin> -> Type {
+pure comptime fn Small<value: u8> -> Type {
     bool
 }
 
-comptime fn SmallNumber(value: Type) -> .u8'builtin {
+comptime fn SmallNumber(value: Type) -> u8 {
     value match {
         Small<number> => number,
         _ => 0,
     }
 }
 
-comptime fn fixed_value() -> .u8'builtin {
+comptime fn fixed_value() -> u8 {
     SmallNumber(Small<9>)
 }
 

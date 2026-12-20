@@ -1,14 +1,3 @@
--- Bind --meta-list-type input.TupleElements --tuple-type input.Tuple.
-pure comptime fn TupleElements<T> -> .Type'builtin {
-    T
-}
-
-pure comptime fn Tuple<...Es: TupleElements<.Type'builtin>> -> .Type'builtin {
-    bool
-}
-
-typealias Type = .Type'builtin;
-
 comptime fn identity(value: T) -> T where T {
     value
 }
@@ -21,8 +10,8 @@ comptime fn Pair(value: T) -> Type where T {
     Tuple<T, T>
 }
 
-typealias Byte = identity(.u8'builtin);
-typealias Word = identity(.u16'builtin);
+typealias Byte = identity(u8);
+typealias Word = identity(u16);
 typealias Inferred = Forward(true);
 typealias PairOfFlags = Pair(false);
 
@@ -42,7 +31,7 @@ fn pair() -> PairOfFlags {
     (true, false)
 }
 
-comptime fn nested() -> .Integer'builtin {
+comptime fn nested() -> Integer {
     identity(identity(12345678901234567890))
 }
 
@@ -51,7 +40,7 @@ comptime fn relay(value: T) -> T where T {
 }
 
 comptime fn Mixed() -> Tuple<Type, Type> {
-    (relay(.u8'builtin), relay(.u16'builtin))
+    (relay(u8), relay(u16))
 }
 
 comptime fn ConcretePair() -> Type {

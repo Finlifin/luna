@@ -1,6 +1,6 @@
 -- Current host support uses immutable UTF-8 literal storage.
 -- Checked str backing-region provenance is still a frontend checkpoint.
-typealias Text = .str'builtin;
+typealias Text = str;
 
 fn select(language: Text) -> Text {
     language match {

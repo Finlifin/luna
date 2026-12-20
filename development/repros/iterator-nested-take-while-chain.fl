@@ -3,11 +3,10 @@
     The rejected prefix must stop without stopping the enclosing chain's tail.
     Load the actual iteration and resources packages; run should return true.
 -}
-use iteration.Iterator;
 
 fn run() -> bool {
-    var calls: .u32'builtin = 0;
-    var outputs: .u32'builtin = 0;
+    var calls: u32 = 0;
+    var outputs: u32 = 0;
     let counter = calls.ref;
     let output = outputs.ref;
     let a: ?bool = true;
