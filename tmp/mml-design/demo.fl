@@ -1,0 +1,214 @@
+-- Unary positive fragment. Each name denotes a set of configurations.
+enum Op {
+    atom(u32),
+    bound,
+    prev,
+    join,
+}
+
+typealias Pattern = meta.List<Op>;
+
+pure comptime fn atom(id: u32) -> Pattern = [Op.atom(id)];
+pure comptime fn prev(p: Pattern) -> Pattern = p.concat([Op.prev]);
+pure comptime fn join(a: Pattern, b: Pattern) -> Pattern = a.concat(b).concat([Op.join]);
+
+pure comptime fn reaches(seed: Pattern) -> Pattern {
+    join(seed, prev([Op.bound]))
+}
+
+pure comptime fn valid(p: Pattern, open_body: bool) -> bool {
+    var depth = 0;
+    for op in p {
+        op match {
+            .atom(_) => depth += 1,
+            .bound => {
+                if not open_body {
+                    return false;
+                }
+                depth += 1;
+            },
+            .prev => {
+                if depth == 0 {
+                    return false;
+                }
+            },
+            .join => {
+                if depth < 2 {
+                    return false;
+                }
+                depth -= 1;
+            },
+        }
+    }
+    depth == 1
+}
+
+-- This fragment has one outer binder. Its argument is always closed.
+pure comptime fn plug(body: Pattern, arg: Pattern) -> Pattern {
+    var out: Pattern = [];
+    for op in body {
+        op match {
+            .bound => out = out.concat(arg),
+            _ => out = out.concat([op]),
+        }
+    }
+    out
+}
+
+pure comptime fn same(a: Pattern, b: Pattern) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var i = 0;
+    for x in a {
+        let y = b[i];
+        let ok = x match {
+            .atom(
+                n,
+            ) =>
+                y match {
+                    .atom(m) => n == m,
+                    _ => false,
+                },
+            .bound => y matches .bound,
+            .prev => y matches .prev,
+            .join => y matches .join,
+        }
+        if not ok {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+struct Inclusion {
+    lhs: Pattern,
+    rhs: Pattern,
+}
+
+struct Goal {
+    body: Pattern,
+    upper: Pattern,
+}
+
+enum Step {
+    fact(u32),
+    refl(Pattern),
+    merge(u32, u32),
+    park(u32),
+}
+
+enum ProofErr {
+    BadPattern,
+    BadReference,
+    IncompatibleBound,
+    WrongGoal,
+    Unfinished,
+    TrailingStep,
+}
+
+comptime fn fetch(rows: meta.List<Inclusion>, id: u32) -> !ProofErr Inclusion {
+    rows.get(id.as(Integer)) match {
+        item? => item,
+        null => error ProofErr.BadReference,
+    }
+}
+
+-- The checker derives each row. The producer supplies no trusted conclusion.
+comptime fn replay(goal: Goal, facts: meta.List<Inclusion>, code: meta.List<Step>) -> !ProofErr void {
+    if not valid(goal.body, true) or not valid(goal.upper, false) {
+        return error ProofErr.BadPattern;
+    }
+    for fact in facts {
+        if not valid(fact.lhs, false) or not valid(fact.rhs, false) {
+            return error ProofErr.BadPattern;
+        }
+    }
+    var rows: meta.List<Inclusion> = [];
+    var closed = false;
+    for step in code {
+        if closed {
+            return error ProofErr.TrailingStep;
+        }
+        step match {
+            .fact(i) => rows.append(fetch(facts, i)!),
+            .refl(p) => {
+                if not valid(p, false) {
+                    return error ProofErr.BadPattern;
+                }
+                rows.append(Inclusion { lhs: p, rhs: p });
+            },
+            .merge(i, j) => {
+                let a = fetch(rows, i)!;
+                let b = fetch(rows, j)!;
+                if not same(a.rhs, b.rhs) {
+                    return error ProofErr.IncompatibleBound;
+                }
+                rows.append(Inclusion { lhs: join(a.lhs, b.lhs), rhs: a.rhs });
+            },
+            .park(i) => {
+                let row = fetch(rows, i)!;
+                if not same(row.rhs, goal.upper) or not same(row.lhs, plug(goal.body, goal.upper)) {
+                    return error ProofErr.WrongGoal;
+                }
+                closed = true;
+            },
+        }
+    }
+    if not closed {
+        return error ProofErr.Unfinished;
+    }
+}
+
+-- Untrusted tactic. It can look up premises in either order.
+comptime fn premise(facts: meta.List<Inclusion>, p: Pattern, q: Pattern) -> Step {
+    if same(p, q) {
+        return Step.refl(p);
+    }
+    var i = 0u32;
+    for f in facts {
+        if same(f.lhs, p) and same(f.rhs, q) {
+            return Step.fact(i);
+        }
+        i += 1u32;
+    }
+    meta.compilation.err("tactic could not find a premise")
+}
+
+pure comptime fn induction(base: Step, step: Step) -> meta.List<Step> {
+    [base, step, Step.merge(0u32, 1u32), Step.park(2u32)]
+}
+
+comptime fn prove_reach(seed: Pattern, region: Pattern, facts: meta.List<Inclusion>) -> meta.List<Step> {
+    induction(premise(facts, seed, region), premise(facts, prev(region), region))
+}
+
+comptime fn require_proof(goal: Goal, facts: meta.List<Inclusion>, code: meta.List<Step>) {
+    replay(goal, facts, code)! {
+        ProofErr.BadPattern => meta.compilation.err("proof: bad pattern"),
+        ProofErr.BadReference => meta.compilation.err("proof: bad reference"),
+        ProofErr.IncompatibleBound => meta.compilation.err("proof: incompatible bound"),
+        ProofErr.WrongGoal => meta.compilation.err("proof: wrong goal"),
+        ProofErr.Unfinished => meta.compilation.err("proof: unfinished"),
+        ProofErr.TrailingStep => meta.compilation.err("proof: trailing step"),
+    };
+}
+
+comptime fn example() -> u32 {
+    let target = atom(0u32);
+    let region = atom(1u32);
+    let goal = Goal { body: reaches(target), upper: region }
+    let facts: meta.List<Inclusion> = [Inclusion { lhs: prev(region), rhs: region }, Inclusion { lhs: target, rhs: region }];
+    let code = prove_reach(target, region, facts);
+    require_proof(goal, facts, code);
+
+    -- A closed theorem, with no assumptions. The same derivation is shared.
+    let idempotent = Goal { body: join(target, [Op.bound]), upper: target }
+    require_proof(idempotent, [], [Step.refl(target), Step.merge(0u32, 0u32), Step.park(1u32)]);
+    0u32
+}
+
+fn main() -> u32 {
+    comptime { example() }
+}
