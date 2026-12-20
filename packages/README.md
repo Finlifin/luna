@@ -23,6 +23,11 @@ and `ecosystem/` (Tier 2). Its [manifest](package.fl) lists every member.
 ./target/release/luna metadata packages --format json
 ```
 
+The workspace covers every top-level package. The standalone applications
+under `examples/` and rejection fixtures under `tests/` have their own
+manifests. Run them separately using the instructions in each parent package.
+The `uring_rt` and `web_kit` tests need local loopback sockets.
+
 The full native test run includes `llvm_kit`. Its tests load `libLLVM.so`
 through the system loader and require the LLVM-C interface and x86 target
 symbols described in the [LLVM setup guide](llvm_kit/README.md).
@@ -136,11 +141,12 @@ explains how to compare the output with Ariadne 0.5.1.
 | `prng` | `std` | SplitMix64, PCG32, Xoshiro256++, ChaCha20-DRBG, Lemire bounded ints, Box-Muller Gaussian, Fisher-Yates, `effect Random` |
 | `id_gen` | `std`, `prng` | RFC 9562 UUID v4 & v7, Crockford Base32 monotonic ULID, 64-bit Snowflake |
 
-### 3. Data Formats, Wire Encodings & Compression (5)
+### 3. Data Formats, Wire Encodings & Compression
 | Package | Dependencies | Highlights |
 |---|---|---|
 | `codec_base` | `std`, `ecosystem/encoding` | RFC 4648 Base64 (Std/URL), Base32 (Std/Crockford), Hex, RFC 3986 Percent, ULEB128/SLEB128/ZigZag; implements `WireEncode` |
 | `json_kit` | `std`, `ecosystem/serialization` | RFC 8259 DOM + UTF-16 surrogate pairs, zero-copy `JsonScanner`, RFC 6901 JSON Pointer, pretty emitter; implements `Serialize<.json>`/`Deserialize<.json>` |
+| [`yaml_kit`](yaml_kit/README.md) | `std`, `ecosystem/serialization`, `ecosystem/config` | Parse YAML documents, replay events, emit block YAML and load typed configuration |
 | `toml_cfg` | `std`, `ecosystem/config` | TOML v1.0 parser (tables, `[[array]]`, inline tables, multiline strings), `LayeredConfig` deep merge; implements `ConfigLoad<.toml>` |
 | `csv_kit` | `std`, `ecosystem/serialization` | RFC 4180 CSV/TSV cursor & writer with named defaults, algebraic `effect on_row`/`on_field`; implements `Serialize<.csv>`/`Deserialize<.csv>` |
 | `lz_compress` | `std`, `ecosystem/compression` | LZ4 Block hash-table codec, LZSS sliding-window, PackBits RLE, Delta+ZigZag+Varint; implements `Compress`/`Decompress`/`BoundedCompress` |
@@ -162,6 +168,20 @@ explains how to compare the output with Ariadne 0.5.1.
 | `cli_kit` | `std`, `ecosystem/cli` | Declarative POSIX/GNU flag/subcommand parser, clustered switches, repeatable opts, aligned `--help` renderer (`ArgDescriptor`, `ArgValue<.gnu>`) |
 | [math_linalg](math_linalg/src/lib.fl) | `std`, `num_big`, `ecosystem/numerics`, `simd` | Re-export `num_big` types and provide complex arithmetic, dense matrix solvers, radix-2 FFTs and statistics |
 | `observability` | `std`, `ecosystem/telemetry` | Algebraic-effect structured JSON Lines/logfmt logger, nested parent-child `SpanTracer`, `Counter`/`Gauge`/`Histogram` + Prometheus 0.0.4 text exporter |
+
+### 6. Silver desktop and document components
+
+| Package | Use |
+|---|---|
+| [`silver_desktop`](silver_desktop/src/lib.fl) | Access the native window, input and presentation API from `silver_window` |
+| [`silver_editor`](silver_editor/README.md) | Edit UTF-8 documents, search, undo and render viewport text |
+| [`silver_vterm`](silver_vterm/README.md) | Stream terminal bytes into a cell grid with scrollback |
+| [`silver_grid`](silver_grid/README.md) | Display editor and terminal views on a shared grid surface |
+| [`silver_markdown`](silver_markdown/README.md) | Parse Markdown, lay out blocks and render visible content |
+
+The retained rendering path uses `silver_layout.visual_eq` for read-only
+comparison of visual records. It uses total ordering for `f32` and `?f32`
+measurements, distinguishing signed zeros and NaN payloads.
 
 ## Attribution & Third-Party Licenses
 
