@@ -36,11 +36,11 @@ derive Clone, Copy for LoopTarget;
 fn pointer(p: PtrRef) -> Operand = p.value();
 
 struct FnCtx {
-    impl use @emit_data.field_layout;
-    impl use @emit_errors.error_layout;
-    impl use @emit_debug.source_debug;
-    impl use @emit_globals.globals;
-    impl use @emit_calls.references;
+    impl use emit_data.field_layout;
+    impl use emit_errors.error_layout;
+    impl use emit_debug.source_debug;
+    impl use emit_globals.globals;
+    impl use emit_calls.references;
 
     unit: *IirUnit<>,
     module: *Program,
@@ -100,23 +100,23 @@ struct Writer {
     drops: emit_drop.DropTracker,
     loops: Vec<LoopTarget> = Vec<LoopTarget>.new(),
 
-    impl use @cf_builder.branches;
-    impl use @emit_errors.errors;
-    impl use @emit_effects.effects;
-    impl use @emit_const.constants;
-    impl use @emit_encoding.discrete;
-    impl use @emit_data.data;
-    impl use @emit_data.indexing;
-    impl use @emit_tag.tagged;
-    impl use @emit_ops.ops;
-    impl use @emit_control.control;
-    impl use @emit_drop.drops;
-    impl use @emit_calls.calls;
-    impl use @emit_intrinsics.intrinsics;
-    impl use @emit_dyn.dynamic;
-    impl use @emit_patterns.patterns;
-    impl use @emit_bits.bits;
-    impl use @emit_closures.closures;
+    impl use cf_builder.branches;
+    impl use emit_errors.errors;
+    impl use emit_effects.effects;
+    impl use emit_const.constants;
+    impl use emit_encoding.discrete;
+    impl use emit_data.data;
+    impl use emit_data.indexing;
+    impl use emit_tag.tagged;
+    impl use emit_ops.ops;
+    impl use emit_control.control;
+    impl use emit_drop.drops;
+    impl use emit_calls.calls;
+    impl use emit_intrinsics.intrinsics;
+    impl use emit_dyn.dynamic;
+    impl use emit_patterns.patterns;
+    impl use emit_bits.bits;
+    impl use emit_closures.closures;
 }
 
 impl Writer {

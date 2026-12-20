@@ -45,9 +45,9 @@ where
     -- Counterexample candidate for resource case analysis, never evidence.
     open_qualifier: ?ImplRequirement = null,
 
-    impl use @matching.matching;
-    impl use @pending.pending;
-    impl use @requirements.requirements;
+    impl use matching.matching;
+    impl use pending.pending;
+    impl use requirements.requirements;
 }
 
 enum TrialErr {

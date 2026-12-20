@@ -37,23 +37,23 @@ where
     pub wait_graph: WaitGraph,
     scheduler: Scheduler,
 
-    impl use @ready.enqueue;
+    impl use ready.enqueue;
 
     pub strings: StringPool<>,
     pub decls: DenseDeclTable,
     pub impl_index: FrozenImplIndex,
 
-    impl use @queries.frozen_queries;
-    impl use @queries.decl_queries;
-    impl use @publication.verified_queries;
+    impl use queries.frozen_queries;
+    impl use queries.decl_queries;
+    impl use publication.verified_queries;
 
     pub pool: SemanticPool<.A = A, .allocator = allocator>,
     mounted_images: Vec<MappedFlimg, .A = A, .allocator = allocator>,
     diag_lock: Mutex<u8>,
     diags: Vec<CompilerDiag<>>,
 
-    impl use @engine.epoch_queries;
-    impl use @images.image_access;
+    impl use engine.epoch_queries;
+    impl use images.image_access;
 }
 
 impl Fcu<.A = A, .allocator = alloc>
@@ -90,8 +90,8 @@ pub struct PerThread where quote fcu: *Fcu {
     stack: Vec<AnalUnit>,
     observed: Vec<Observation>,
 
-    impl use @engine.queries;
-    impl use @ready.stealing;
+    impl use engine.queries;
+    impl use ready.stealing;
 }
 
 impl PerThread<fcu> where quote fcu: *Fcu {

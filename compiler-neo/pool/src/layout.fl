@@ -64,7 +64,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    impl use @packed.packed_layout;
+    impl use packed.packed_layout;
 
     pool: *SemanticPool<.A = A, .allocator = allocator>,
     pointer_bytes: u32,

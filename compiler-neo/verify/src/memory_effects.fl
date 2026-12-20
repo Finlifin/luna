@@ -33,7 +33,7 @@ struct Analysis {
     drop_calls: ?*drop_effects.DropCalls = null,
     guard_facts: Vec<outcome_cases.Predicate> = Vec<outcome_cases.Predicate>.new(),
 
-    impl use @memory_flow.origins;
+    impl use memory_flow.origins;
 
     fc: *Fcu<>,
     body: *BodyIr<>,

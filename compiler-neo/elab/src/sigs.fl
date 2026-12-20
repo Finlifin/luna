@@ -221,11 +221,11 @@ struct Binder {
     origins: ?requirements.OriginScope = null,
     obligations: ?*Vec<infra_methods.SignatureObligation> = null,
 
-    impl use @infra_types.types;
-    impl use @infra_rows.rows;
-    impl use @infra_binders.binders;
-    impl use @infra_scopes.scopes;
-    impl use @infra_projections.projections;
+    impl use infra_types.types;
+    impl use infra_rows.rows;
+    impl use infra_binders.binders;
+    impl use infra_scopes.scopes;
+    impl use infra_projections.projections;
 }
 
 impl Binder {

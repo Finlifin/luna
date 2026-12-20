@@ -52,7 +52,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     result_context: bool = false,
     unreachable: Vec<CompilerDiag<>> = Vec<CompilerDiag<>>.new(),
 
-    impl use @diagnostics.reporting;
+    impl use diagnostics.reporting;
 
     frames: Vec<Frame>,
     alternatives: ?patterns.Alternatives = null,
@@ -80,35 +80,35 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     unsafe_scope: ?usize = null,
     template_exit: ?LocalIdx = null,
 
-    impl use @cmtt.code;
-    impl use @expr_stage.staged;
-    impl use @expr_inline.inline_controls;
-    impl use @expr_iteration.iteration;
-    impl use @expr_intrinsics.intrinsic_calls;
-    impl use @expr_bits.bits;
-    impl use @expr_dynamic.dynamic_dispatch;
-    impl use @expr_runtime.runtime;
-    impl use @expr_sequences.sequences;
-    impl use @expr_type_app.type_app;
+    impl use cmtt.code;
+    impl use expr_stage.staged;
+    impl use expr_inline.inline_controls;
+    impl use expr_iteration.iteration;
+    impl use expr_intrinsics.intrinsic_calls;
+    impl use expr_bits.bits;
+    impl use expr_dynamic.dynamic_dispatch;
+    impl use expr_runtime.runtime;
+    impl use expr_sequences.sequences;
+    impl use expr_type_app.type_app;
 
-    impl use @closures.closures;
-    impl use @effects.effects;
-    impl use @expr_values.values;
-    impl use @expr_methods.methods;
-    impl use @expr_errors.errors;
+    impl use closures.closures;
+    impl use effects.effects;
+    impl use expr_values.values;
+    impl use expr_methods.methods;
+    impl use expr_errors.errors;
 
     depth: usize = 0usize,
 
-    impl use @coercions.coercions;
-    impl use @control.control;
-    impl use @literals.literals;
-    impl use @operators.operators;
-    impl use @expr_overloads.overloads;
-    impl use @patterns.patterns;
-    impl use @calls.calls;
-    impl use @calls.closed_guards;
-    impl use @call_goals.goals;
-    impl use @expr_protocol_calls.protocol_calls;
+    impl use coercions.coercions;
+    impl use control.control;
+    impl use literals.literals;
+    impl use operators.operators;
+    impl use expr_overloads.overloads;
+    impl use patterns.patterns;
+    impl use calls.calls;
+    impl use calls.closed_guards;
+    impl use call_goals.goals;
+    impl use expr_protocol_calls.protocol_calls;
 }
 
 impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {

@@ -169,3 +169,19 @@ test macro_inputs_preserve_their_own_error_domain {
         std.panic.assert_eq(found[0usize].code.*, expected);
     }
 }
+
+test rejects_at_package_paths_while_keeping_macros {
+    let bad_use = issues("use @foo.bar;");
+    std.panic.assert(not bad_use.is_empty());
+    std.panic.assert_eq(bad_use[0usize].code.*, diag_codes.E2001);
+
+    let bad_impl_use = issues("struct S { impl use @m.part; }");
+    std.panic.assert(not bad_impl_use.is_empty());
+    std.panic.assert_eq(bad_impl_use[0usize].code.*, diag_codes.E2001);
+
+    let bad_grouped = issues("use a.{@b};");
+    std.panic.assert(not bad_grouped.is_empty());
+    std.panic.assert_eq(bad_grouped[0usize].code.*, diag_codes.E2001);
+
+    std.panic.assert(issues("@use builtin.str.*; const s = @builtin.str.raw { hello };").is_empty());
+}

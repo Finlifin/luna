@@ -240,7 +240,7 @@ test declaration_families {
         "fn format() for "
         "Display {} case value(*self) -> bool { true } typealias N = u8; newtype Number = u8; const A "
         "= 2; static B: "
-        "u32 = 3; mod m {} mod n; use a.{b, c as d} impl use @a.show; test a {} template fn add(x: "
+        "u32 = 3; mod m {} mod n; use a.{b, c as d} impl use a.show; test a {} template fn add(x: "
         "u32) -> u32; "
         "template test check where body: <|- void> {} fn main use add {} test demo use check {} predicate "
         "positive(x: u32) { x > 0 } axiom reflexive(x: T);";

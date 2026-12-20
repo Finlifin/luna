@@ -356,7 +356,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    impl use @graph.node_access;
+    impl use graph.node_access;
 
     pub pkg: PackageId,
     pub file: FileId,

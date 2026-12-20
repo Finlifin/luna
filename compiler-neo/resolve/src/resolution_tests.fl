@@ -106,10 +106,14 @@ test modules_use_vfs_and_exact_negative_dependencies {
                 .invalidated(user, ExportSlotKey { module: provider, name: sym(strings.ref, "other") }),
         );
     let path = [sym(strings.ref, "api"), value];
-    let found = base.tree.resolve_path(user, .package_anchor, path.as_slice())! {
-        _ => std.panic.panic("rooted path"),
+    let found = base.tree.resolve_path(user, .super_anchor(2u16), path.as_slice())! {
+        _ => std.panic.panic("parent-anchored path"),
     }
     std.panic.assert(found.unwrap() == target);
+    let lexical = base.tree.resolve_path(user, .local_anchor, path.as_slice())! {
+        _ => std.panic.panic("lexical path"),
+    }
+    std.panic.assert(lexical.unwrap() == target);
 }
 
 test forbid_public_glob {

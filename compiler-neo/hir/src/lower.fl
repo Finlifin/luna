@@ -153,13 +153,13 @@ where
     SA :- Allocator,
     quote salloc: lift *SA,
 {
-    impl use @take_view.view_plans;
-    impl use @lower_item.owners;
-    impl use @lower_clause.parameter_modes;
-    impl use @hash.hash_steps;
-    impl use @names.bindings;
-    impl use @diagnostics.validation;
-    impl use @materialize.lower_nodes;
+    impl use take_view.view_plans;
+    impl use lower_item.owners;
+    impl use lower_clause.parameter_modes;
+    impl use hash.hash_steps;
+    impl use names.bindings;
+    impl use diagnostics.validation;
+    impl use materialize.lower_nodes;
 
     ast: *AstTree<map, file, .A = AA, .allocator = aalloc>,
     resolved: *ResolvedPackageSet<.A = RA, .allocator = ralloc>,

@@ -68,7 +68,7 @@ struct Matrix where A :- Allocator, quote alloc: lift *A {
     fuel: usize,
     exhaustive: bool,
 
-    impl use @specialize.specialize;
+    impl use specialize.specialize;
 }
 
 impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {

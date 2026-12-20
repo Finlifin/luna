@@ -41,7 +41,7 @@ fn path_anchor(
     node: AstId,
 ) -> !ResolveErr PathAnchor where quote map: *SourceMap, quote file: FileId {
     let start? = ast.first_token(node) else { return error ResolveErr.InvalidPath; }
-    return PathAnchor.package_anchor while ast.token_kind(start) == TokenKind.punct_at;
+    return error ResolveErr.InvalidPath while ast.token_kind(start) == TokenKind.punct_at;
     var count = 0u16;
     var token = start;
     while ast.token_kind(token) == TokenKind.punct_dot {
@@ -94,7 +94,8 @@ fn collect_import(
         let mut_first? = ast.first_token(node) else { return error ResolveErr.InvalidPath; }
         var first = mut_first;
 
-        while ast.token_kind(first) matches .punct_dot? or .punct_at? {
+        return error ResolveErr.InvalidPath while ast.token_kind(first) == TokenKind.punct_at;
+        while ast.token_kind(first) == TokenKind.punct_dot {
             first = TokenId.new(first.raw_u32() + 1u32).ok_or(ResolveErr.InvalidPath)!;
         }
 
@@ -169,10 +170,9 @@ fn collect_import(
 
 impl:resolve_imports ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     fn anchor_scope(*self, module: ModuleId, anchor: PathAnchor) -> !ResolveErr ModuleId {
-        let meta? = self.get(module) else { return error ResolveErr.UnknownModule; }
+        let _ = self.get(module).ok_or(ResolveErr.UnknownModule)!;
         anchor match {
             .local_anchor => module,
-            .package_anchor => self.package_root(meta.pkg).ok_or(ResolveErr.UnknownModule),
             .super_anchor(count) => {
                 var current = module;
                 for _ in 0usize..count.as(usize) {

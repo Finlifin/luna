@@ -43,8 +43,8 @@ struct Layout where A :- Allocator, quote alloc: lift *A {
     off_depth: usize = 0usize,
     after_comment: bool = false,
 
-    impl use @comments.render_trivia;
-    impl use @imports.order_imports;
+    impl use comments.render_trivia;
+    impl use imports.order_imports;
 }
 
 fn token(i: usize) -> TokenId = TokenId.new(i.as(u32)).unwrap();

@@ -35,8 +35,8 @@ pub struct ReadonlyLane {
     controls: usize,
     capacity: usize,
 
-    impl use @probe.probe;
-    impl use @validate_lane.validate_lane;
+    impl use probe.probe;
+    impl use validate_lane.validate_lane;
 }
 
 impl ReadonlyLane {

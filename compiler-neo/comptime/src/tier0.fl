@@ -52,14 +52,14 @@ struct Walk where A :- Allocator, quote a: lift *A {
     returns: Vec<u32>,
     depth: u32 = 0u32,
 
-    impl use @cmtt.quotes;
-    impl use @closures.closures;
-    impl use @bitvec.write_bits;
-    impl use @matching.decisions;
-    impl use @destructure.binding;
-    impl use @errors.errors;
-    impl use @control.control;
-    impl use @decode.operands;
+    impl use cmtt.quotes;
+    impl use closures.closures;
+    impl use bitvec.write_bits;
+    impl use matching.decisions;
+    impl use destructure.binding;
+    impl use errors.errors;
+    impl use control.control;
+    impl use decode.operands;
 }
 
 fn run(

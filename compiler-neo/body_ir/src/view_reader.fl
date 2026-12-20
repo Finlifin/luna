@@ -35,9 +35,9 @@ struct Reader {
     plans: usize,
     witnesses: usize,
 
-    impl use @view_effects.compound;
-    impl use @view_values.values;
-    impl use @view_types_extra.forms;
+    impl use view_effects.compound;
+    impl use view_values.values;
+    impl use view_types_extra.forms;
 }
 
 derive Clone, Copy for Reader;

@@ -62,13 +62,13 @@ struct IntrinsicCall {
     ty: LlvmTypeKind,
     arguments: Slice<Operand>,
 
-    impl use @emit_scalar.scalar;
-    impl use @emit_simd.vectors;
-    impl use @emit_text.text_intrinsics;
-    impl use @emit_atomic.atomic_intrinsics;
-    impl use @emit_memory.memory_intrinsics;
-    impl use @emit_integer.numeric;
-    impl use @emit_libm.math_library;
+    impl use emit_scalar.scalar;
+    impl use emit_simd.vectors;
+    impl use emit_text.text_intrinsics;
+    impl use emit_atomic.atomic_intrinsics;
+    impl use emit_memory.memory_intrinsics;
+    impl use emit_integer.numeric;
+    impl use emit_libm.math_library;
 }
 
 impl IntrinsicCall {

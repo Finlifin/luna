@@ -52,10 +52,10 @@ where
     key_lock: Mutex<usize>,
     keys: SliceTable<u32, A, allocator>,
 
-    impl use @constructors.constructors;
-    impl use @layout.products;
-    impl use @environments.environments;
-    impl use @substitute.substitutions;
+    impl use constructors.constructors;
+    impl use layout.products;
+    impl use environments.environments;
+    impl use substitute.substitutions;
 }
 
 impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {

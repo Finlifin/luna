@@ -73,7 +73,7 @@ impl Node {
 }
 
 struct Graph {
-    impl use @umbrella.workspace_graph;
+    impl use umbrella.workspace_graph;
 
     strings: StringPool<>,
     nodes: Vec<Node>,

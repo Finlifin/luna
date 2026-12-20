@@ -24,8 +24,8 @@ struct Program {
     lookup_ready: bool = false,
     sequence: u32 = 0u32,
 
-    impl use @types.types;
-    impl use @abi.classify;
+    impl use types.types;
+    impl use abi.classify;
 }
 
 impl Program {

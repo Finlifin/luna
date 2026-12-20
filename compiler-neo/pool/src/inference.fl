@@ -184,9 +184,9 @@ where
     terms: Vec<InferTerm, .A = A, .allocator = allocator>,
     args: Vec<InferTermId, .A = A, .allocator = allocator>,
 
-    impl use @infer_walk.walk;
-    impl use @decompose.decomposition;
-    impl use @freeze.freeze;
+    impl use infer_walk.walk;
+    impl use decompose.decomposition;
+    impl use freeze.freeze;
 
     undo_log: Vec<UndoEntry, .A = A, .allocator = allocator>,
 }

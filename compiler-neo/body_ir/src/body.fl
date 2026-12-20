@@ -312,12 +312,12 @@ where
     pub contracts: BodyContracts,
     spans: Vec<ItemRelSpan, .A = A, .allocator = allocator>,
 
-    impl use @wire.write_body;
-    impl use @wire_tags.wire_tags;
-    impl use @columns.columns;
-    impl use @plan_check.plan_check;
-    impl use @projection.projections;
-    impl use @transaction.transaction;
+    impl use wire.write_body;
+    impl use wire_tags.wire_tags;
+    impl use columns.columns;
+    impl use plan_check.plan_check;
+    impl use projection.projections;
+    impl use transaction.transaction;
 }
 
 impl BodyIr<.A = A, .allocator = alloc>

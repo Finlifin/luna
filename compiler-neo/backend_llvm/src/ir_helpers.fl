@@ -64,7 +64,7 @@ struct IrEmit {
     terminated: bool = false,
     flow: cf_builder.BlockTable = cf_builder.BlockTable.new(),
 
-    impl use @abi.abi_values;
+    impl use abi.abi_values;
 
     values: Vec<llvm_kit.Value>,
 }

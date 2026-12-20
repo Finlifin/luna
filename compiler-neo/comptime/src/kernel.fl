@@ -43,29 +43,29 @@ struct Vm {
     saved: ?meta_session.Mark = null,
     projected: Vec<receivers.Loan> = Vec<receivers.Loan>.new(),
 
-    impl use @receivers.receivers;
+    impl use receivers.receivers;
 
     owner: u32 = u32.MAX,
     replayable: bool = true,
     observed: Vec<luna_fcu.Observation> = Vec<luna_fcu.Observation>.new(),
 
-    impl use @errors.error_values;
-    impl use @reflection.reflection;
-    impl use @cmtt.code;
-    impl use @closures.environment;
-    impl use @floating.floating;
-    impl use @bitvec.bitvec;
-    impl use @bitvec.updates;
-    impl use @wide.wide;
-    impl use @arithmetic.arithmetic;
-    impl use @matching.tests;
-    impl use @aggregate.aggregate;
-    impl use @aggregate.construction;
-    impl use @discrete_vm.encoded;
-    impl use @intrinsics.target_ops;
-    impl use @meta_ops.session_ops;
-    impl use @host_calls.invocations;
-    impl use @objects.object_ops;
+    impl use errors.error_values;
+    impl use reflection.reflection;
+    impl use cmtt.code;
+    impl use closures.environment;
+    impl use floating.floating;
+    impl use bitvec.bitvec;
+    impl use bitvec.updates;
+    impl use wide.wide;
+    impl use arithmetic.arithmetic;
+    impl use matching.tests;
+    impl use aggregate.aggregate;
+    impl use aggregate.construction;
+    impl use discrete_vm.encoded;
+    impl use intrinsics.target_ops;
+    impl use meta_ops.session_ops;
+    impl use host_calls.invocations;
+    impl use objects.object_ops;
 }
 
 impl Vm {

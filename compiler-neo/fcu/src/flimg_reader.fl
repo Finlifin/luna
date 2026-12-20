@@ -32,13 +32,13 @@ pub struct MappedFlimg {
     chunks: usize,
     vector_binding: u32,
 
-    impl use @flimg_impl.impl_access;
-    impl use @flimg_decl.decl_access;
-    impl use @synth.read_synth;
-    impl use @flimg_deps.dep_access;
-    impl use @flimg_swiss.swiss_access;
-    impl use @flimg_body.body_access;
-    impl use @flimg_summary.summary_access;
+    impl use flimg_impl.impl_access;
+    impl use flimg_decl.decl_access;
+    impl use synth.read_synth;
+    impl use flimg_deps.dep_access;
+    impl use flimg_swiss.swiss_access;
+    impl use flimg_body.body_access;
+    impl use flimg_summary.summary_access;
 }
 
 -- Fixed-size hashing scratch is independent of image size. Mapping has

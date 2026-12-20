@@ -10,7 +10,7 @@
         与 `trivia`、`postfixes` 侧表分离，编译器热路径不触碰 trivia 页。
     - 词法错误通过 `#emit_diag` 报告并写入 `TokenKind.invalid` 后恢复继续扫描，绝不首错即停。
 -}
-impl use @columns.tokenize;
+impl use columns.tokenize;
 
 use errors.LexErr;
 use luna_base.{ExtraSlice, OpPostfix, StringPool, SymId, deliver_domain_alloc, emit_diag}
