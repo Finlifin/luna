@@ -92,6 +92,7 @@ DEFAULT_MAX_RSS_MIB = 6144
 DEFAULT_KILL_AVAIL_MIB = 4096
 LUNA_SAFE_LOCK_PATH = Path("/tmp/luna-dev-002/luna-safe.lock")
 WATCHDOG_POLL_S = 0.25
+FLPATCH_MAGIC = b"LFLP"
 
 
 @dataclass
@@ -799,14 +800,14 @@ def mode_debug_speed(cfg: HarnessConfig) -> dict[str, Any]:
         _, _, c2 = parse_checksum(r_llvm.stdout, expected_name="compile_scale")
         checksum_match = r_tpde.returncode == 0 and r_llvm.returncode == 0 and c1 == c2
 
-    # Incremental single-function hot-patch (Wild Path 1 + `.flpatch` FLPATCH1 index)
+    # Incremental single-function hot-patch (Wild Path 1 + canonical `.flpatch` "LFLP" index)
     compile_or_dry(tpde_hp_cmd, cfg=cfg, label="tpde-hotpatch-init")
     compile_scale_gen.touch_single_function(proj_dir, 0)
     tpde_hot = compile_or_dry(tpde_hp_cmd, cfg=cfg, label="tpde-hotpatch")
 
     flpatch_path = Path(f"{tpde_hp_bin}.flpatch")
     flpatch_ok = cfg.dry_run or (
-        flpatch_path.exists() and flpatch_path.read_bytes().startswith(b"FLPATCH1")
+        flpatch_path.exists() and flpatch_path.read_bytes().startswith(FLPATCH_MAGIC)
     )
 
     speedup = (llvm_cold.wall_ms / tpde_cold.wall_ms) if tpde_cold.wall_ms > 0.0 else 0.0
@@ -1288,6 +1289,7 @@ def mode_self_test() -> dict[str, Any]:
     assert sample_cmd[:2] == ["stage1/luna", "build"]
     assert "-j" in sample_cmd and sample_cmd[sample_cmd.index("-j") + 1] == "1"
     assert "--hydrate-mode=streaming" in sample_cmd and "--hydrate-mem-budget=512MiB" in sample_cmd
+    assert FLPATCH_MAGIC == b"LFLP"
     sb = summarize_all_gates(
         diff_res={"passed": True},
         zero_res={"passed": True},
