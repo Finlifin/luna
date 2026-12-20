@@ -54,6 +54,7 @@ pub const TPDE_FLAG_TRIVIALLY_RECOMP: u16 = 2u16;
 pub const TPDE_FLAG_LOOP_FIXED: u16 = 4u16;
 pub const TPDE_FLAG_IS_STACK_ADDR: u16 = 8u16;
 pub const TPDE_FLAG_IS_CONST_INT: u16 = 16u16;
+pub const TPDE_FLAG_IS_VEC_HOME: u16 = 32u16;
 
 {- 16-bit packed per-part register/state slot (aligned with TPDE §3.2). -}
 ^attrs.packed.bit
@@ -127,6 +128,9 @@ impl TpdeValueSlot {
 
     pub pure fn is_stack_addr(self) -> bool =
         (self.flags'bitvec and TPDE_FLAG_IS_STACK_ADDR'bitvec).as(u16) != 0u16;
+
+    pub pure fn is_vec_home(self) -> bool =
+        (self.flags'bitvec and TPDE_FLAG_IS_VEC_HOME'bitvec).as(u16) != 0u16;
 }
 
 {- Linear register lock guard: guarantees every locked register is released after emission. -}
@@ -433,15 +437,23 @@ where
     let frame_imm_off = ctx.code.len();
     ctx.code.try_emit_i32(0i32)!;
 
-    -- Bind function entry parameters in root region to ABI argument registers (disjoint from node slots!).
+    -- Bind function entry parameters in root region to ABI argument registers and incoming stack slots!
+    -- Incoming stack args sit at `[rbp + 16 + 8 * (pi - gp_arg_count)]` (above saved rbp + return address).
     if graph.region_row(root_rid) is root_row? do {
-        let n_params = root_row.args.len_usize().min(abi.gp_arg_count.as(usize));
+        let gp_cap = abi.gp_arg_count.as(usize);
+        let n_params = root_row.args.len_usize();
         for pi in 0usize..n_params {
             if graph.extra_word(root_row.args.start_usize() + pi) is raw_v? do {
                 if FlowValId.new(raw_v) is fv? do {
                     let s = ctx.val_slot_of(fv);
                     ctx.try_ensure_slot(s)!;
-                    ctx.bind_slot_reg(s, abi.gp_args[pi].*, true, false);
+                    if pi < gp_cap {
+                        ctx.bind_slot_reg(s, abi.gp_args[pi].*, true, false);
+                    } else {
+                        var sl = ctx.slots.get(s).unwrap();
+                        sl.frame_off = 16i32 + ((pi - gp_cap) * 8usize).as(i32);
+                        ctx.slots.set(s, sl);
+                    }
                 }
             }
         }

@@ -198,7 +198,7 @@ where
                 let pkt? = graph.decode_packet(nid) else { return (false, false); }
                 let sub = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
                 when {
-                    sub == 13u32 => (false, true),
+                    sub == 13u32 or (sub >= 18u32 and sub <= 27u32) => (false, true),
                     sub == 16u32 => (true, true),
                     else => (false, false),
                 }

@@ -68,6 +68,8 @@ pure fn op_may_mutate_state(op: FlowOpKind) -> bool {
         or .osdc_drop_node
         or .osdc_drop_call
         or .runtime_trap
+        or .atomic_op
+        or .cpu_hint
         or .dialect_ext => true,
         _ => false,
     }
@@ -82,6 +84,8 @@ fn is_opaque_effect_or_call(op: FlowOpKind) -> bool {
         or .eff_resume
         or .osdc_drop_call
         or .osdc_drop_node
+        or .atomic_op
+        or .cpu_hint
         or .dialect_ext => true,
         _ => false,
     }

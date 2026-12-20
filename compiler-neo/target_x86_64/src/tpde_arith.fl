@@ -26,6 +26,7 @@ where
         *self,
         bin_op: FlowIntBinOp,
         lhs_v: FlowValId,
+        width_bits: u32,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void {
         let feats = self.features.*;
@@ -99,9 +100,111 @@ where
                     self.code.try_and_rr64(dst_reg, Gpr64.r11)
                 }
             },
-            .bit_popcnt => self.code.try_popcnt_rr64(dst_reg, l_reg),
-            .bit_tzcnt => self.code.try_tzcnt_rr64(dst_reg, l_reg),
-            _ => self.code.try_lzcnt_rr64(dst_reg, l_reg),
+            .bit_popcnt =>
+                when {
+                    width_bits == 32u32 => self.code.try_popcnt_rr32(dst_reg, l_reg),
+                    width_bits == 16u32 => {
+                        let r1 = self.code.try_movzx_r64_r16(Gpr64.r11, l_reg);
+                        if r1 is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            self.release_use(l_guard);
+                            return error e;
+                        }
+                        self.code.try_popcnt_rr32(dst_reg, Gpr64.r11)
+                    },
+                    width_bits == 8u32 => {
+                        let r1 = self.code.try_movzx_r64_r8(Gpr64.r11, l_reg);
+                        if r1 is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            self.release_use(l_guard);
+                            return error e;
+                        }
+                        self.code.try_popcnt_rr32(dst_reg, Gpr64.r11)
+                    },
+                    else => self.code.try_popcnt_rr64(dst_reg, l_reg),
+                },
+            .bit_tzcnt =>
+                when {
+                    width_bits == 32u32 => self.code.try_tzcnt_rr32(dst_reg, l_reg),
+                    width_bits == 16u32 => {
+                        let r1 = self.code.try_movzx_r64_r16(Gpr64.r11, l_reg);
+                        if r1 is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            self.release_use(l_guard);
+                            return error e;
+                        }
+                        let r2 = self.code.try_or_ri32(Gpr64.r11, 0x1_0000i32);
+                        if r2 is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            self.release_use(l_guard);
+                            return error e;
+                        }
+                        self.code.try_tzcnt_rr32(dst_reg, Gpr64.r11)
+                    },
+                    width_bits == 8u32 => {
+                        let r1 = self.code.try_movzx_r64_r8(Gpr64.r11, l_reg);
+                        if r1 is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            self.release_use(l_guard);
+                            return error e;
+                        }
+                        let r2 = self.code.try_or_ri32(Gpr64.r11, 0x100i32);
+                        if r2 is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            self.release_use(l_guard);
+                            return error e;
+                        }
+                        self.code.try_tzcnt_rr32(dst_reg, Gpr64.r11)
+                    },
+                    else => self.code.try_tzcnt_rr64(dst_reg, l_reg),
+                },
+            _ =>
+                when {
+                    width_bits == 32u32 => self.code.try_lzcnt_rr32(dst_reg, l_reg),
+                    width_bits == 16u32 => {
+                        let r1 = self.code.try_mov_rr32(Gpr64.r11, l_reg);
+                        if r1 is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            self.release_use(l_guard);
+                            return error e;
+                        }
+                        let r2 = self.code.try_shl_ri8(Gpr64.r11, 16u8);
+                        if r2 is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            self.release_use(l_guard);
+                            return error e;
+                        }
+                        let r3 = self.code.try_or_ri32(Gpr64.r11, 0x8000i32);
+                        if r3 is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            self.release_use(l_guard);
+                            return error e;
+                        }
+                        self.code.try_lzcnt_rr32(dst_reg, Gpr64.r11)
+                    },
+                    width_bits == 8u32 => {
+                        let r1 = self.code.try_mov_rr32(Gpr64.r11, l_reg);
+                        if r1 is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            self.release_use(l_guard);
+                            return error e;
+                        }
+                        let r2 = self.code.try_shl_ri8(Gpr64.r11, 24u8);
+                        if r2 is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            self.release_use(l_guard);
+                            return error e;
+                        }
+                        let r3 = self.code.try_or_ri32(Gpr64.r11, 0x0080_0000i32);
+                        if r3 is error e do {
+                            self.regs.unlock_reg(d_guard);
+                            self.release_use(l_guard);
+                            return error e;
+                        }
+                        self.code.try_lzcnt_rr32(dst_reg, Gpr64.r11)
+                    },
+                    else => self.code.try_lzcnt_rr64(dst_reg, l_reg),
+                },
         }
         self.regs.unlock_reg(d_guard);
         self.release_use(l_guard);
@@ -386,7 +489,8 @@ where
 
         bin_op match {
             .bit_blsr or .bit_blsi or .bit_popcnt or .bit_tzcnt or .bit_lzcnt => {
-                self.try_emit_int_binary_unary_bit(bin_op, lhs_v, out_slot)!;
+                let width_bits = graph.packet_aux(pkt, 2usize).unwrap_or(64u32);
+                self.try_emit_int_binary_unary_bit(bin_op, lhs_v, width_bits, out_slot)!;
                 return;
             },
             .simd_prefix_xor => {

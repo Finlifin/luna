@@ -13,7 +13,7 @@ use graph.FlowGraph;
 use ids.{FlowNodeId, FlowRegionId, FlowValId, SplNodeId}
 use luna_base.ExtraSlice;
 use luna_pool.TermId;
-use ops.{EarlyExitKind, FlowOpKind, RegionKind, SimdMemMode, SimdSubOp}
+use ops.{EarlyExitKind, FlowAtomicOp, FlowOpKind, RegionKind, SimdMemMode, SimdSubOp}
 use soa_kit.{SoaRecord, SoaVec}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
@@ -518,7 +518,16 @@ where
         or .runtime_trap
         or .early_exit
         or .osdc_drop_node
-        or .osdc_drop_call => RegClass.ignored_zst_or_state,
+        or .osdc_drop_call
+        or .cpu_hint => RegClass.ignored_zst_or_state,
+        .atomic_op => {
+            if graph.decode_packet(nid) is pkt? do {
+                if graph.packet_aux(pkt, 0usize).and_then(|r: u32| FlowAtomicOp.from_code(r)) is aop? do {
+                    return if aop.has_value_result() { RegClass.gpr } else { RegClass.ignored_zst_or_state }
+                }
+            }
+            RegClass.gpr
+        },
         .simd_op => {
             if graph.decode_packet(nid) is pkt? do {
                 if graph.packet_aux(pkt, 0usize).and_then(|r: u32| SimdSubOp.decode(r)) is sub? do {

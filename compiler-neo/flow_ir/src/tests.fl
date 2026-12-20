@@ -59,7 +59,25 @@ use luna_iir.{
 use luna_pool.{EffectRowId, ErrorRowId, RuntimeEnvId, SemanticPool, TermId, TypeId}
 use mem2reg.promote_stack_slots_to_ssa;
 use nesting.{NestingTreeDisplay, build_nesting_tree}
-use ops.{FlowNodeFlags, FlowOpKind, OverflowMode, RegionKind, SimdMemMode, SimdSubOp, StateChainKind}
+use ops.{
+    FLOW_AGG_PACK_MAGIC,
+    FLOW_RET_ABI_PAIR16,
+    FLOW_RET_ABI_SCALAR,
+    FLOW_RET_ABI_SRET,
+    FlowAtomicOp,
+    FlowAtomicOrdering,
+    FlowCpuHint,
+    FlowNodeFlags,
+    FlowOpKind,
+    OverflowMode,
+    RegionKind,
+    SimdMemMode,
+    SimdSubOp,
+    StateChainKind,
+    pack_agg_field_desc,
+    unpack_agg_field_bit_off,
+    unpack_agg_field_bit_width,
+}
 use spl_liveness.{
     AtomGenDef,
     PressurePoint,
@@ -5302,4 +5320,157 @@ test wave5_hoist_large_and_multiuse_const_int_with_gpr_headroom_gate {
     let rr_after = g.region_row(r_root).unwrap();
     std.panic.assert_eq(rr_after.nodes.len_usize(), 4usize);
     std.panic.assert_eq(g.extra_word(rr_after.nodes.start_usize() + 3usize).unwrap(), theta_nid.raw_u32());
+}
+
+test wave8_atomic_cpu_hint_simd_and_agg_pack_contracts {
+    -- 1. Enum round-trips & helpers
+    std.panic.assert_eq(FlowOpKind.atomic_op.code(), 69u8);
+    std.panic.assert_eq(FlowOpKind.cpu_hint.code(), 70u8);
+    std.panic.assert_eq(FlowAtomicOp.from_code(FlowAtomicOp.cmpxchg.code()), FlowAtomicOp.cmpxchg);
+    std.panic.assert(FlowAtomicOp.load.has_value_result());
+    std.panic.assert(not FlowAtomicOp.store.has_value_result());
+    std.panic.assert(not FlowAtomicOp.fence.has_value_result());
+    std.panic.assert_eq(FlowAtomicOrdering.from_code(4u32), FlowAtomicOrdering.seq_cst);
+    std.panic.assert_eq(FlowCpuHint.from_code(0u32), FlowCpuHint.pause);
+    std.panic.assert_eq(FlowCpuHint.from_code(1u32), FlowCpuHint.prefetch_t0);
+
+    std.panic.assert(SimdSubOp.cmpeq_mask.result_is_gpr());
+    std.panic.assert(SimdSubOp.reduce_add.result_is_gpr());
+    std.panic.assert(SimdSubOp.reduce_xor.result_is_gpr());
+    std.panic.assert(not SimdSubOp.bit_not.result_is_gpr());
+    std.panic.assert(not SimdSubOp.select_bitmask.result_is_gpr());
+    std.panic.assert_eq(SimdSubOp.decode(30u32), SimdSubOp.select_bitmask);
+    std.panic.assert(not SimdMemMode.masked_load.is_store());
+    std.panic.assert(SimdMemMode.masked_store.is_store());
+
+    let packed = pack_agg_field_desc(16u8, 32u8);
+    std.panic.assert_eq(unpack_agg_field_bit_off(packed), 16u8);
+    std.panic.assert_eq(unpack_agg_field_bit_width(packed), 32u8);
+    std.panic.assert_eq(FLOW_AGG_PACK_MAGIC, 0x504B_4147u32);
+    std.panic.assert_eq(FLOW_RET_ABI_SCALAR, 0u32);
+    std.panic.assert_eq(FLOW_RET_ABI_PAIR16, 1u32);
+    std.panic.assert_eq(FLOW_RET_ABI_SRET, 2u32);
+
+    -- 2. Verify valid atomic_op + cpu_hint pass `verify_flow_graph`
+    var pool = SemanticPool<>.new();
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    var g = FlowGraph<>.new(test_phys_key(94u32), SymId.empty);
+    let p_ptr = g.alloc_region_arg_val().unwrap();
+    let p_exp = g.alloc_region_arg_val().unwrap();
+    let p_val = g.alloc_region_arg_val().unwrap();
+    let r_root =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p1,
+                    owner_node: null,
+                    parent: null,
+                    args: g
+                        .push_extra_words([p_ptr.raw_u32(), p_exp.raw_u32(), p_val.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = r_root;
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    let st = [StateChainId.root_io];
+    let n_cas =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .atomic_op,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r_root,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [p_ptr, p_exp, p_val].as_slice(),
+                            st.as_slice(),
+                            [ty_u64].as_slice(),
+                            st.as_slice(),
+                            [FlowAtomicOp.cmpxchg.code(), 8u32, 3u32, 1u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n_pause =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .cpu_hint,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r_root,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            Slice<FlowValId>.empty(),
+                            st.as_slice(),
+                            Slice<TypeId>.empty(),
+                            st.as_slice(),
+                            [FlowCpuHint.pause.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n_pf =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .cpu_hint,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r_root,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [p_ptr].as_slice(),
+                            st.as_slice(),
+                            Slice<TypeId>.empty(),
+                            st.as_slice(),
+                            [FlowCpuHint.prefetch_t0.code(), 64u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var rr = g.region_row(r_root).unwrap();
+    rr.nodes = g.push_extra_words([n_cas.raw_u32(), n_pause.raw_u32(), n_pf.raw_u32()].as_slice());
+    expect_flow_void(g.try_update_region_row(r_root, rr));
+    verify_flow_graph(g.ref).unwrap();
+
+    -- 3. Invalid atomic width (3B) MUST fail verification!
+    let n_bad =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .atomic_op,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: r_root,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [p_ptr].as_slice(),
+                            st.as_slice(),
+                            [ty_u64].as_slice(),
+                            st.as_slice(),
+                            [FlowAtomicOp.load.code(), 3u32, 1u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let _ = n_bad;
+    verify_flow_graph(g.ref) match {
+        _! => std.panic.panic("invalid 3-byte atomic_op must fail verification"),
+        error e => std.panic.assert_eq(e, FlowErr.MalformedPacket),
+    }
 }

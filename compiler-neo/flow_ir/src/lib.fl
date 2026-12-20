@@ -74,7 +74,14 @@ pub use mem2reg.{Mem2RegReport, promote_stack_slots_to_ssa, try_promote_stack_sl
 pub use nesting.{NestNodeRow, NestingTree, NestingTreeDisplay, build_nesting_tree, try_build_nesting_tree}
 pub use ops.{
     EarlyExitKind,
+    FLOW_AGG_PACK_MAGIC,
+    FLOW_RET_ABI_PAIR16,
+    FLOW_RET_ABI_SCALAR,
+    FLOW_RET_ABI_SRET,
+    FlowAtomicOp,
+    FlowAtomicOrdering,
     FlowCmpKind,
+    FlowCpuHint,
     FlowIntBinOp,
     FlowNodeFlags,
     FlowOpKind,
@@ -84,11 +91,14 @@ pub use ops.{
     SimdMemMode,
     SimdSubOp,
     StateChainKind,
+    pack_agg_field_desc,
     purity_from_u3,
     purity_min,
     purity_name,
     purity_rank,
     purity_to_u3,
+    unpack_agg_field_bit_off,
+    unpack_agg_field_bit_width,
 }
 pub use spl_liveness.{
     AtomGenDef,

@@ -638,4 +638,333 @@ where
     {
         deliver_alloc<alloc>(self.try_setcc_r8(cc, dst))
     }
+
+    -- =========================================================================
+    -- Zero/Sign-Extending Register Moves, Atomics, Memory Barriers, & CPU Hints
+    -- =========================================================================
+
+    -- Intel SDM: `[REX] 0F B6 /r` (`MOVZX r32, r8`, zero-extends to 64 bits).
+    pub fn try_movzx_r64_r8(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_rex_opt(0, dst.hi1(), 0, src.hi1(), src.needs_rex_for_byte_reg())!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0xB6u8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+    }
+
+    -- Intel SDM: `[REX] 0F B7 /r` (`MOVZX r32, r16`, zero-extends to 64 bits).
+    pub fn try_movzx_r64_r16(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_rex_opt(0, dst.hi1(), 0, src.hi1(), false)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0xB7u8)!;
+        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+    }
+
+    -- Intel SDM: `REX.W 0F BE /r` (`MOVSX r64, m8`).
+    pub fn try_movsx_r64_m8(*self, dst: Gpr64, src: MemAddr) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let mem = encode_mem_operand(dst.low3(), src)!;
+        self.try_emit_rex_opt(1, dst.hi1(), mem.rex_x, mem.rex_b, true)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0xBEu8)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
+
+    -- Intel SDM: `F3 90` (`PAUSE`).
+    pub fn try_pause(*self) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_u8(0xF3u8)!;
+        self.try_emit_u8(0x90u8)!;
+    }
+
+    -- Intel SDM: `0F AE F0` (`MFENCE`).
+    pub fn try_mfence(*self) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0xAEu8)!;
+        self.try_emit_u8(0xF0u8)!;
+    }
+
+    -- Intel SDM: `[REX] 0F 18 /ext` (`PREFETCHNTA=/0`, `PREFETCHT0=/1`, `PREFETCHT1=/2`).
+    fn try_prefetch_m(*self, ext: BitVec<3>, addr: MemAddr) -> ![AllocErr, X86EncodeErr] void {
+        let mem = encode_mem_operand(ext, addr)!;
+        self.try_emit_rex_opt(0, 0, mem.rex_x, mem.rex_b, false)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0x18u8)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
+
+    pub fn try_prefetchnta(*self, addr: MemAddr) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_prefetch_m(0, addr)
+    }
+
+    pub fn try_prefetcht0(*self, addr: MemAddr) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_prefetch_m(1, addr)
+    }
+
+    pub fn try_prefetcht1(*self, addr: MemAddr) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_prefetch_m(2, addr)
+    }
+
+    -- Intel SDM: `XCHG r/m{8,16,32,64}, r{8,16,32,64}` (implicitly LOCK-asserted on memory operand!).
+    pub fn try_xchg_mr64(*self, dst: MemAddr, reg: Gpr64) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let mem = encode_mem_operand(reg.low3(), dst)!;
+        self.try_emit_rex_opt(1, reg.hi1(), mem.rex_x, mem.rex_b, true)!;
+        self.try_emit_u8(0x87u8)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
+
+    pub fn try_xchg_mr32(*self, dst: MemAddr, reg: Gpr64) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let mem = encode_mem_operand(reg.low3(), dst)!;
+        self.try_emit_rex_opt(0, reg.hi1(), mem.rex_x, mem.rex_b, false)!;
+        self.try_emit_u8(0x87u8)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
+
+    pub fn try_xchg_mr16(*self, dst: MemAddr, reg: Gpr64) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let mem = encode_mem_operand(reg.low3(), dst)!;
+        self.try_emit_u8(0x66u8)!;
+        self.try_emit_rex_opt(0, reg.hi1(), mem.rex_x, mem.rex_b, false)!;
+        self.try_emit_u8(0x87u8)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
+
+    pub fn try_xchg_mr8(*self, dst: MemAddr, reg: Gpr64) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let mem = encode_mem_operand(reg.low3(), dst)!;
+        self.try_emit_rex_opt(0, reg.hi1(), mem.rex_x, mem.rex_b, reg.needs_rex_for_byte_reg())!;
+        self.try_emit_u8(0x86u8)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
+
+    -- Intel SDM: `F0 [66] [REX] 0F {B0|B1} /r` (`LOCK CMPXCHG r/m, r`, implicit `rax/eax/ax/al`).
+    pub fn try_lock_cmpxchg_mr64(*self, dst: MemAddr, reg: Gpr64) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let mem = encode_mem_operand(reg.low3(), dst)!;
+        self.try_emit_u8(0xF0u8)!;
+        self.try_emit_rex_opt(1, reg.hi1(), mem.rex_x, mem.rex_b, true)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0xB1u8)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
+
+    pub fn try_lock_cmpxchg_mr32(*self, dst: MemAddr, reg: Gpr64) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let mem = encode_mem_operand(reg.low3(), dst)!;
+        self.try_emit_u8(0xF0u8)!;
+        self.try_emit_rex_opt(0, reg.hi1(), mem.rex_x, mem.rex_b, false)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0xB1u8)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
+
+    pub fn try_lock_cmpxchg_mr16(*self, dst: MemAddr, reg: Gpr64) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let mem = encode_mem_operand(reg.low3(), dst)!;
+        self.try_emit_u8(0xF0u8)!;
+        self.try_emit_u8(0x66u8)!;
+        self.try_emit_rex_opt(0, reg.hi1(), mem.rex_x, mem.rex_b, false)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0xB1u8)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
+
+    pub fn try_lock_cmpxchg_mr8(*self, dst: MemAddr, reg: Gpr64) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let mem = encode_mem_operand(reg.low3(), dst)!;
+        self.try_emit_u8(0xF0u8)!;
+        self.try_emit_rex_opt(0, reg.hi1(), mem.rex_x, mem.rex_b, reg.needs_rex_for_byte_reg())!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0xB0u8)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
+
+    -- Intel SDM: `F0 [66] [REX] 0F {C0|C1} /r` (`LOCK XADD r/m, r`, old value returned in `reg`).
+    pub fn try_lock_xadd_mr64(*self, dst: MemAddr, reg: Gpr64) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let mem = encode_mem_operand(reg.low3(), dst)!;
+        self.try_emit_u8(0xF0u8)!;
+        self.try_emit_rex_opt(1, reg.hi1(), mem.rex_x, mem.rex_b, true)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0xC1u8)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
+
+    pub fn try_lock_xadd_mr32(*self, dst: MemAddr, reg: Gpr64) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let mem = encode_mem_operand(reg.low3(), dst)!;
+        self.try_emit_u8(0xF0u8)!;
+        self.try_emit_rex_opt(0, reg.hi1(), mem.rex_x, mem.rex_b, false)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0xC1u8)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
+
+    pub fn try_lock_xadd_mr16(*self, dst: MemAddr, reg: Gpr64) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let mem = encode_mem_operand(reg.low3(), dst)!;
+        self.try_emit_u8(0xF0u8)!;
+        self.try_emit_u8(0x66u8)!;
+        self.try_emit_rex_opt(0, reg.hi1(), mem.rex_x, mem.rex_b, false)!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0xC1u8)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
+
+    pub fn try_lock_xadd_mr8(*self, dst: MemAddr, reg: Gpr64) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let mem = encode_mem_operand(reg.low3(), dst)!;
+        self.try_emit_u8(0xF0u8)!;
+        self.try_emit_rex_opt(0, reg.hi1(), mem.rex_x, mem.rex_b, reg.needs_rex_for_byte_reg())!;
+        self.try_emit_u8(0x0Fu8)!;
+        self.try_emit_u8(0xC0u8)!;
+        self.try_emit_encoded_mem(mem)!;
+    }
 }

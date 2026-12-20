@@ -182,6 +182,10 @@ pub enum FlowOpKind {
     osdc_drop_call = 67,
     runtime_trap = 68,
 
+    -- 原子内存操作与 CPU 架构提示 (69..70)
+    atomic_op = 69,
+    cpu_hint = 70,
+
     -- 第三方方言扩展与中端模式原语 (72..73)
     byte_scan_vec = 72,
     dialect_ext = 73,
@@ -288,6 +292,8 @@ impl FlowOpKind {
             .osdc_drop_node => "osdc_drop_node",
             .osdc_drop_call => "osdc_drop_call",
             .runtime_trap => "runtime_trap",
+            .atomic_op => "atomic_op",
+            .cpu_hint => "cpu_hint",
             .byte_scan_vec => "byte_scan_vec",
             .dialect_ext => "dialect_ext",
         }
@@ -493,6 +499,20 @@ pub enum SimdSubOp {
     srl_nibble,
     select,
     extract_lane,
+    bit_not,
+    cmpeq_mask,
+    cmpne_mask,
+    cmplt_u_mask,
+    cmple_u_mask,
+    cmpgt_u_mask,
+    cmpge_u_mask,
+    cmplt_s_mask,
+    cmple_s_mask,
+    cmpgt_s_mask,
+    cmpge_s_mask,
+    reduce_add,
+    reduce_xor,
+    select_bitmask,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for SimdSubOp;
@@ -521,6 +541,20 @@ impl SimdSubOp {
             .srl_nibble => 14u32,
             .select => 15u32,
             .extract_lane => 16u32,
+            .bit_not => 17u32,
+            .cmpeq_mask => 18u32,
+            .cmpne_mask => 19u32,
+            .cmplt_u_mask => 20u32,
+            .cmple_u_mask => 21u32,
+            .cmpgt_u_mask => 22u32,
+            .cmpge_u_mask => 23u32,
+            .cmplt_s_mask => 24u32,
+            .cmple_s_mask => 25u32,
+            .cmpgt_s_mask => 26u32,
+            .cmpge_s_mask => 27u32,
+            .reduce_add => 28u32,
+            .reduce_xor => 29u32,
+            .select_bitmask => 30u32,
         }
     }
 
@@ -543,13 +577,40 @@ impl SimdSubOp {
             14u32 => .srl_nibble,
             15u32 => .select,
             16u32 => .extract_lane,
+            17u32 => .bit_not,
+            18u32 => .cmpeq_mask,
+            19u32 => .cmpne_mask,
+            20u32 => .cmplt_u_mask,
+            21u32 => .cmple_u_mask,
+            22u32 => .cmpgt_u_mask,
+            23u32 => .cmpge_u_mask,
+            24u32 => .cmplt_s_mask,
+            25u32 => .cmple_s_mask,
+            26u32 => .cmpgt_s_mask,
+            27u32 => .cmpge_s_mask,
+            28u32 => .reduce_add,
+            29u32 => .reduce_xor,
+            30u32 => .select_bitmask,
             _ => null,
         }
     }
 
     pub pure fn result_is_gpr(self) -> bool {
         self match {
-            .msb_mask or .extract_lane => true,
+            .msb_mask
+            or .extract_lane
+            or .cmpeq_mask
+            or .cmpne_mask
+            or .cmplt_u_mask
+            or .cmple_u_mask
+            or .cmpgt_u_mask
+            or .cmpge_u_mask
+            or .cmplt_s_mask
+            or .cmple_s_mask
+            or .cmpgt_s_mask
+            or .cmpge_s_mask
+            or .reduce_add
+            or .reduce_xor => true,
             _ => false,
         }
     }
@@ -560,6 +621,8 @@ pub enum SimdMemMode {
     loada,
     storeu,
     storea,
+    masked_load,
+    masked_store,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for SimdMemMode;
@@ -575,6 +638,8 @@ impl SimdMemMode {
             .loada => 1u32,
             .storeu => 2u32,
             .storea => 3u32,
+            .masked_load => 4u32,
+            .masked_store => 5u32,
         }
     }
 
@@ -584,14 +649,249 @@ impl SimdMemMode {
             1u32 => .loada,
             2u32 => .storeu,
             3u32 => .storea,
+            4u32 => .masked_load,
+            5u32 => .masked_store,
             _ => null,
         }
     }
 
     pub pure fn is_store(self) -> bool {
         self match {
-            .storeu or .storea => true,
+            .storeu or .storea or .masked_store => true,
             _ => false,
+        }
+    }
+}
+
+-- `<= 8B` 小聚合打包 aux 头哨兵（`"PKAG"`）：`aux = [FLOW_AGG_PACK_MAGIC, num_fields, desc0, ...]`
+-- 其中 `desc_i = bit_off(u8) | (bit_width(u8) << 8)`。
+pub const FLOW_AGG_PACK_MAGIC: u32 = 0x504B_4147u32;
+
+pub pure fn pack_agg_field_desc(bit_off: u8, bit_width: u8) -> u32 {
+    builtin.math.bit_or(bit_off.as(u32), builtin.math.wrapping_shl(bit_width.as(u32), 8u32))
+}
+
+pub pure fn unpack_agg_field_bit_off(desc: u32) -> u8 = builtin.math.bit_and(desc, 0xFFu32).as(u8);
+
+pub pure fn unpack_agg_field_bit_width(desc: u32) -> u8 =
+    builtin.math.bit_and(builtin.math.wrapping_shr(desc, 8u32), 0xFFu32).as(u8);
+
+-- 统一函数返回 ABI 模式标记（用于 `early_exit` `aux[0]`、`apply_direct` `aux[1]`、`apply_indirect` `aux[0]`、`err_elim` `aux[3]`）：
+-- 0 = 单寄存器标量 (`rax`)；1 = 16B 双寄存器对 (`rax` = word0/tag, `rdx` = word1/payload)；2 = 调用方 `sret` 缓冲。
+pub const FLOW_RET_ABI_SCALAR: u32 = 0u32;
+pub const FLOW_RET_ABI_PAIR16: u32 = 1u32;
+pub const FLOW_RET_ABI_SRET: u32 = 2u32;
+
+-- 全仓统一 `FlowOpKind.atomic_op` `aux[0]` 原子操作规范枚举（1B discrete_tag）
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum FlowAtomicOp {
+    load = 0,
+    store = 1,
+    swap = 2,
+    cmpxchg = 3,
+    cmpxchg_weak = 4,
+    fetch_add = 5,
+    fetch_sub = 6,
+    fence = 7,
+    compiler_fence = 8,
+}
+
+impl Clone for FlowAtomicOp {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for FlowAtomicOp {}
+
+impl Eq for FlowAtomicOp {
+    fn eq(*self, other: *Self) -> bool = self.*.code_u8() == other.*.code_u8();
+}
+
+impl Ord for FlowAtomicOp {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.code_u8();
+        let b = other.*.code_u8();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for FlowAtomicOp {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u8(self.*.code_u8());
+    }
+}
+
+impl Debug for FlowAtomicOp {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.name())
+    }
+}
+
+unsafe impl Send for FlowAtomicOp {}
+
+unsafe impl Sync for FlowAtomicOp {}
+
+impl FlowAtomicOp {
+    pub pure fn code(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn code_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn from_code(raw: u32) -> ?Self {
+        return null while raw > 255u32;
+        Self.try_from(raw.as(u8))
+    }
+
+    pub pure fn name(self) -> str {
+        self match {
+            .load => "atomic_load",
+            .store => "atomic_store",
+            .swap => "atomic_swap",
+            .cmpxchg => "atomic_cmpxchg",
+            .cmpxchg_weak => "atomic_cmpxchg_weak",
+            .fetch_add => "atomic_fetch_add",
+            .fetch_sub => "atomic_fetch_sub",
+            .fence => "atomic_fence",
+            .compiler_fence => "atomic_compiler_fence",
+        }
+    }
+
+    pub pure fn has_value_result(self) -> bool {
+        self match {
+            .store or .fence or .compiler_fence => false,
+            _ => true,
+        }
+    }
+}
+
+-- 全仓统一原子内存序（与 `builtin.atomics` 0..=4 完全一致）
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum FlowAtomicOrdering {
+    relaxed = 0,
+    acquire = 1,
+    release = 2,
+    acq_rel = 3,
+    seq_cst = 4,
+}
+
+impl Clone for FlowAtomicOrdering {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for FlowAtomicOrdering {}
+
+impl Eq for FlowAtomicOrdering {
+    fn eq(*self, other: *Self) -> bool = self.*.code_u8() == other.*.code_u8();
+}
+
+impl Ord for FlowAtomicOrdering {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.code_u8();
+        let b = other.*.code_u8();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for FlowAtomicOrdering {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u8(self.*.code_u8());
+    }
+}
+
+impl Debug for FlowAtomicOrdering {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.name())
+    }
+}
+
+unsafe impl Send for FlowAtomicOrdering {}
+
+unsafe impl Sync for FlowAtomicOrdering {}
+
+impl FlowAtomicOrdering {
+    pub pure fn code(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn code_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn from_code(raw: u32) -> ?Self {
+        return null while raw > 255u32;
+        Self.try_from(raw.as(u8))
+    }
+
+    pub pure fn name(self) -> str {
+        self match {
+            .relaxed => "relaxed",
+            .acquire => "acquire",
+            .release => "release",
+            .acq_rel => "acq_rel",
+            .seq_cst => "seq_cst",
+        }
+    }
+}
+
+-- 全仓统一 `FlowOpKind.cpu_hint` `aux[0]` 硬件提示枚举（`pause` / `prefetch*`）
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum FlowCpuHint {
+    pause = 0,
+    prefetch_t0 = 1,
+    prefetch_t1 = 2,
+    prefetch_nta = 3,
+}
+
+impl Clone for FlowCpuHint {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for FlowCpuHint {}
+
+impl Eq for FlowCpuHint {
+    fn eq(*self, other: *Self) -> bool = self.*.code_u8() == other.*.code_u8();
+}
+
+impl Ord for FlowCpuHint {
+    fn cmp(*self, other: *Self) -> Order {
+        let a = self.*.code_u8();
+        let b = other.*.code_u8();
+        a.cmp(b.ref)
+    }
+}
+
+impl Hash for FlowCpuHint {
+    fn hash(*self, state: *H) where H :- Hasher {
+        state.write_u8(self.*.code_u8());
+    }
+}
+
+impl Debug for FlowCpuHint {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.name())
+    }
+}
+
+unsafe impl Send for FlowCpuHint {}
+
+unsafe impl Sync for FlowCpuHint {}
+
+impl FlowCpuHint {
+    pub pure fn code(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn code_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn from_code(raw: u32) -> ?Self {
+        return null while raw > 255u32;
+        Self.try_from(raw.as(u8))
+    }
+
+    pub pure fn name(self) -> str {
+        self match {
+            .pause => "pause",
+            .prefetch_t0 => "prefetch_t0",
+            .prefetch_t1 => "prefetch_t1",
+            .prefetch_nta => "prefetch_nta",
         }
     }
 }

@@ -23,6 +23,8 @@ use luna_mach_ir.{
     MachOperand,
     PReg,
     RegClass,
+    SpillSlotDesc,
+    SpillSlotKind,
     SplKind,
     SplNodeId,
     VReg,
@@ -343,6 +345,100 @@ where
         }
     }
 
+    fn lookup_existing_val_vreg(*self, fv: FlowValId) -> ?VReg {
+        let idx = fv.slot_index();
+        if fv.is_region_arg() {
+            return null while idx >= self.arg_to_vreg.len();
+            self.arg_to_vreg.get(idx).unwrap()
+        } else {
+            return null while idx >= self.node_to_vreg.len();
+            self.node_to_vreg.get(idx).unwrap()
+        }
+    }
+
+    {- Coerce a `FlowValId` to `RegClass.vec256`, reloading from a GPR64 16B/32B slot pointer if needed. -}
+    fn try_get_val_as_vec256(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        fv: FlowValId,
+    ) -> ![AllocErr, X86CodegenErr] VReg {
+        let v = self.try_get_val_vreg(fv, RegClass.vec256)!;
+        if self.func.vreg_class(v) == RegClass.vec256 {
+            return v;
+        }
+        let vec_v = self.func.try_new_vreg(RegClass.vec256)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        var rf = MachInstFlags.empty();
+        rf.has_mem_read = true;
+        let id = self
+            .func
+            .try_push_inst(
+                X86MachOp.vmovdqu_ym.code(),
+                [
+                    MachOperand.def_reg(vec_v, RegClass.vec256),
+                    MachOperand.use_reg(v, RegClass.gpr64),
+                    MachOperand.imm_i32(0i32),
+                ]
+                    .as_slice(),
+                .flags = rf,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(id)!;
+        vec_v
+    }
+
+    {- Coerce a `FlowValId` to `RegClass.gpr64`, spilling a `vec256` into a 32B stack slot and yielding its pointer if needed. -}
+    fn try_get_val_as_gpr64_or_vec_slot(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        fv: FlowValId,
+    ) -> ![AllocErr, X86CodegenErr] VReg {
+        let v = self.try_get_val_vreg(fv, RegClass.gpr64)!;
+        if self.func.vreg_class(v) == RegClass.gpr64 {
+            return v;
+        }
+        let slot_id = self
+            .func
+            .try_add_spill_slot(
+                SpillSlotDesc { size_bytes: 32u32, align_bytes: 16u32, kind: SpillSlotKind.local_var },
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let ptr_v = self.func.try_new_vreg(RegClass.gpr64)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let lid = self
+            .func
+            .try_push_inst(
+                X86MachOp.lea_disp.code(),
+                [MachOperand.def_reg(ptr_v, RegClass.gpr64), MachOperand.slot_ref(slot_id, RegClass.gpr64)]
+                    .as_slice(),
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(lid)!;
+        var wf = MachInstFlags.empty();
+        wf.has_mem_write = true;
+        let sid = self
+            .func
+            .try_push_inst(
+                X86MachOp.vmovdqu_my.code(),
+                [
+                    MachOperand.use_reg(ptr_v, RegClass.gpr64),
+                    MachOperand.use_reg(v, RegClass.vec256),
+                    MachOperand.imm_i32(0i32),
+                ]
+                    .as_slice(),
+                .flags = wf,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(sid)!;
+        ptr_v
+    }
+
     fn node_const_of(*self, fv: FlowValId) -> ?i32 {
         return null while fv.is_region_arg();
         let idx = fv.slot_index();
@@ -617,13 +713,15 @@ where
             is_cold: is_cold,
         }
 
-        -- Root entry has no CFG predecessors, so ABI args enter via `fixed_def_reg` (NOT also `params`);
+        -- Root entry has no CFG predecessors, so ABI register args enter via `fixed_def_reg`
+        -- and overflow stack args (`ai >= gp_arg_count`) load via `load_stack_arg`;
         -- nested child regions receive SSA values via CFG `params`.
+        let gp_cap = self.abi.gp_arg_count.*.as(usize);
         for ai in 0usize..row.args.len_usize() {
             if graph.extra_word(row.args.start_usize() + ai) is raw_v? do {
                 if FlowValId.new(raw_v) is fv? do {
                     let v = self.try_get_val_vreg(fv, RegClass.gpr64)!;
-                    if row.parent.is_none() and ai < self.abi.gp_arg_count.*.as(usize) {
+                    if row.parent.is_none() and ai < gp_cap {
                         let arg_hw = self.abi.gp_args[ai].*.raw_u8();
                         let arg_preg = PReg.gp(arg_hw).unwrap();
                         let raw_arg = self.func.try_new_vreg(RegClass.gpr64)! {
@@ -650,6 +748,21 @@ where
                             _ => return error X86CodegenErr.MachIrFailure,
                         }
                         bb.insts.try_push(cid)!;
+                    } else if row.parent.is_none() {
+                        let stack_idx = (ai - gp_cap).as(i32);
+                        var rf = MachInstFlags.empty();
+                        rf.has_mem_read = true;
+                        let lid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.load_stack_arg.code(),
+                                [MachOperand.def_reg(v, RegClass.gpr64), MachOperand.imm_i32(stack_idx)]
+                                    .as_slice(),
+                                .flags = rf,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        bb.insts.try_push(lid)!;
                     } else {
                         bb.params.try_push(v)!;
                     }
@@ -713,7 +826,9 @@ where
                 or .array_make
                 or .record_make
                 or .variant_make
-                or .union_make => self.try_lower_agg_make(graph, bb.insts.ref, nid, out_slot)!,
+                or .union_make => self.try_lower_agg_make(graph, bb.insts.ref, nid, hot, out_slot)!,
+                .atomic_op => self.try_lower_atomic_op(graph, bb.insts.ref, nid, out_slot)!,
+                .cpu_hint => self.try_lower_cpu_hint(graph, bb.insts.ref, nid)!,
                 .seq_node or .handle_scope => self.try_lower_seq_node(graph, bb.ref, nid)!,
                 .gamma_branch => self.try_lower_gamma_branch(graph, bb.ref, nid, out_slot)!,
                 .gamma_switch => self.try_lower_gamma_switch(graph, bb.ref, nid, out_slot)!,

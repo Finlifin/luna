@@ -17,12 +17,13 @@ use fixup.LabelId;
 use isa.IsaFeatureMask;
 use luna_flow_ir.{FlowGraph, FlowNodeId, FlowRegionId, FlowValId}
 use luna_pipeline.{BB_FLAG_CAN_FALLTHROUGH, BB_FLAG_LOOP_HEADER, BbLayoutEntry}
-use regs.{Gpr64, MemAddr}
+use regs.{Gpr64, MemAddr, YmmReg}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 use tpde.{
     TPDE_FLAG_IS_CONST_INT,
     TPDE_FLAG_IS_STACK_ADDR,
+    TPDE_FLAG_IS_VEC_HOME,
     TPDE_FLAG_LOOP_FIXED,
     TPDE_FLAG_TRIVIALLY_RECOMP,
     TpdeRegLock,
@@ -214,11 +215,35 @@ where
     fn ensure_vec_home_off(*self, slot_idx: usize) -> !AllocErr i32 {
         self.try_ensure_slot(slot_idx)!;
         var sl = self.slots.get(slot_idx).unwrap();
-        if sl.frame_off == 0i32 {
+        if sl.frame_off == 0i32 or not sl.is_vec_home() {
             sl.frame_off = self.alloc_frame_slot(32u32, 16u32);
+            sl.flags = (sl.flags'bitvec or TPDE_FLAG_IS_VEC_HOME'bitvec).as(u16);
             self.slots.set(slot_idx, sl);
         }
         sl.frame_off
+    }
+
+    {- Load a vector operand into `dst_y`, coherently handling both 32B vec home slots and GPR slot pointers. -}
+    fn try_load_vec_to_ymm(*self, val_slot: usize, dst_y: YmmReg) -> ![AllocErr, X86CodegenErr] void {
+        self.try_ensure_slot(val_slot)!;
+        let sl = self.slots.get(val_slot).unwrap();
+        if sl.is_vec_home() and sl.frame_off != 0i32 {
+            map_tpde_enc(self.code.try_vmovdqu_ym(dst_y, MemAddr.disp(Gpr64.rbp, sl.frame_off)))!;
+        } else {
+            self.try_materialize_slot_into(val_slot, Gpr64.r11)!;
+            map_tpde_enc(self.code.try_vmovdqu_ym(dst_y, MemAddr.disp(Gpr64.r11, 0i32)))!;
+        }
+    }
+
+    {- Materialize the address of a 16B/32B vector operand into `dst_gpr` (vec home slot or GPR pointer). -}
+    fn try_materialize_vec_ptr(*self, val_slot: usize, dst_gpr: Gpr64) -> ![AllocErr, X86CodegenErr] void {
+        self.try_ensure_slot(val_slot)!;
+        let sl = self.slots.get(val_slot).unwrap();
+        if sl.is_vec_home() and sl.frame_off != 0i32 {
+            map_tpde_enc(self.code.try_lea(dst_gpr, MemAddr.disp(Gpr64.rbp, sl.frame_off)))!;
+        } else {
+            self.try_materialize_slot_into(val_slot, dst_gpr)!;
+        }
     }
 
     fn ensure_scalar_home_off(*self, slot_idx: usize) -> !AllocErr i32 {
@@ -322,7 +347,7 @@ where
             } else {
                 self.code.try_mov_ri64(dst, cval)!;
             }
-        } else if slot.is_stack_addr() {
+        } else if slot.is_stack_addr() or slot.is_vec_home() {
             map_tpde_enc(self.code.try_lea(dst, MemAddr.disp(Gpr64.rbp, slot.frame_off)))!;
         } else if slot.frame_off != 0i32 {
             map_tpde_enc(self.code.try_mov_rm64(dst, MemAddr.disp(Gpr64.rbp, slot.frame_off)))!;
@@ -553,7 +578,7 @@ where
                 or .array_make
                 or .record_make
                 or .variant_make
-                or .union_make => self.try_emit_agg_make(graph, nid, out_slot)!,
+                or .union_make => self.try_emit_agg_make(graph, nid, hot, out_slot)!,
                 .bit_index
                 or .bit_slice
                 or .bit_window => self.try_emit_bit_extract(graph, nid, hot, out_slot)!,
@@ -579,6 +604,8 @@ where
                 .gamma_switch => self.try_emit_gamma_switch(graph, nid, out_slot)!,
                 .theta_loop => self.try_emit_theta_loop(graph, nid, out_slot)!,
                 .early_exit => self.try_emit_early_exit(graph, nid)!,
+                .atomic_op => self.try_emit_atomic_op(graph, nid, out_slot)!,
+                .cpu_hint => self.try_emit_cpu_hint(graph, nid)!,
                 .runtime_trap => self.code.try_ud2()!,
                 _ => self.code.try_nop()!,
             }
