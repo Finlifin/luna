@@ -331,7 +331,20 @@ pub fn schedule_pre_ra(
     }
 }
 
+fn block_has_edits(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    block: MachBlockId,
+) -> bool where A :- Allocator, quote alloc: lift *A {
+    for i in 0usize..func.edits.len() {
+        return true while func.edits.get(i).unwrap().block == block;
+    }
+    false
+}
+
 -- Post-RA microarchitectural reservation-table scheduler preserving macro-fusion bundles.
+-- When `func.edits` already contains per-instruction spill/reload `EditMove`s for `block`,
+-- preserves original instruction order so `EditMove.pos_in_block` indices remain exact while
+-- still computing makespan, macro-fusion count, and DSB/LSD loop alignment metadata.
 pub fn schedule_post_ra(
     func: *MachFunc<.A = A, .allocator = alloc>,
     block: MachBlockId,
@@ -342,6 +355,44 @@ pub fn schedule_post_ra(
     let n = insts.len();
     let blk = func.blocks.get(block.index()).unwrap();
     let align_bytes = if blk.is_loop_header { profile.loop_align_bytes() } else { 1u8 }
+
+    if block_has_edits(func, block) {
+        var preserved = Vec<MachInstId>.new();
+        var makespan = 0u32;
+        var fused_pairs = 0u32;
+        for i in 0usize..n {
+            let iid = insts[i].*;
+            preserved.push(iid);
+            let row = func.inst_row(iid).unwrap();
+            let d = desc_of(row.opcode);
+            makespan += d.latency.as(u32);
+            if i > 0usize and row.flags.is_terminator {
+                var term_reads_flags = row.flags.uses_flags;
+                if not term_reads_flags {
+                    let ops = func.inst_operands(iid);
+                    for oi in 0usize..ops.len() {
+                        let op = ops[oi].*;
+                        if op.is_use() and op.reg_class == .flags {
+                            term_reads_flags = true;
+                            break;
+                        }
+                    }
+                }
+                if term_reads_flags {
+                    let prev_row = func.inst_row(insts[i - 1usize].*).unwrap();
+                    if prev_row.flags.is_macro_fusible {
+                        fused_pairs += 1u32;
+                    }
+                }
+            }
+        }
+        return PostRaSchedResult {
+            order: preserved,
+            makespan: makespan,
+            fused_pairs: fused_pairs,
+            loop_align_bytes: align_bytes,
+        }
+    }
 
     var lats = Vec<u16>.new();
     for i in 0usize..n {
@@ -387,7 +438,16 @@ pub fn schedule_post_ra(
         var best_pos = 0usize;
         var best_cyc = u32.MAX;
         var best_h = 0u16;
+        var best_lat = 0u8;
         var best_deferred = true;
+        var best_is_fused_partner = false;
+
+        -- If the previous instruction was a macro-fusion flag producer, give its fused
+        -- terminator partner immediate top priority so no instruction can break the bundle.
+        var immediate_partner: ?usize = null;
+        if last_emitted is prev_u? do {
+            immediate_partner = fuse_target.get(prev_u).unwrap();
+        }
 
         for ri in 0usize..ready.len() {
             let u = ready.get(ri).unwrap();
@@ -395,21 +455,29 @@ pub fn schedule_post_ra(
             let issue_cyc = table.earliest_issue(ready_cycle.get(u).unwrap(), d.uops, d.port_mask);
             let h = ddg.height.get(u).unwrap();
 
+            let is_fused_partner = if immediate_partner is ip? do { ip == u } else { false }
+
             -- Defer macro-fusible flag producer when other non-terminator instructions are still ready.
             let is_deferred = fuse_target.get(u).unwrap().is_some() and ready.len() > 1usize;
 
             let better = when {
+                is_fused_partner and not best_is_fused_partner => true,
+                not is_fused_partner and best_is_fused_partner => false,
                 best_deferred and not is_deferred => true,
                 not best_deferred and is_deferred => false,
                 issue_cyc < best_cyc => true,
                 issue_cyc == best_cyc and h > best_h => true,
+                -- Latency-hiding tie-breaker: launch longer-latency loads/SIMD/muls earlier.
+                issue_cyc == best_cyc and h == best_h and d.latency > best_lat => true,
                 else => false,
             }
             if better or ri == 0usize {
                 best_pos = ri;
                 best_cyc = issue_cyc;
                 best_h = h;
+                best_lat = d.latency;
                 best_deferred = is_deferred;
+                best_is_fused_partner = is_fused_partner;
             }
         }
 
@@ -455,5 +523,37 @@ pub fn schedule_post_ra(
         makespan: makespan,
         fused_pairs: fused_pairs,
         loop_align_bytes: align_bytes,
+    }
+}
+
+-- Commit a Post-RA schedule back into `func.block_insts` and stamp DSB/LSD uOp-cache
+-- alignment metadata (`loop_align_bytes`) onto `func.blocks[block].align_bytes`.
+pub fn apply_post_ra_schedule(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    block: MachBlockId,
+    res: *PostRaSchedResult,
+)
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
+            and read(res)
+            and kill(func.state_view(), .heap)
+            and system(),
+{
+    if func.blocks.get(block.index()) is blk? do {
+        if not block_has_edits(func, block) {
+            let slice = blk.insts;
+            let n = res.order.len();
+            if n == slice.len_usize() {
+                for i in 0usize..n {
+                    func.block_insts.set(slice.start_usize() + i, res.order.get(i).unwrap());
+                }
+            }
+        }
+        if func.blocks.get_ref(block.index()) is b_ref? do {
+            b_ref.align_bytes.* = res.loop_align_bytes.*;
+        }
     }
 }

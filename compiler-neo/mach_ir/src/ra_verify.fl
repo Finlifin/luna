@@ -61,7 +61,8 @@ fn loc_index(loc: PhysLoc, slot_count: usize) -> ?usize {
 fn apply_edit(state: *Vec<SymVal>, ed: EditMove, slot_count: usize) {
     let dst_i? = loc_index(ed.dst, slot_count) else { return; }
     if ed.src.is_remat() {
-        -- Rematerialization produces a constant; handled at use sites with remat assignment.
+        -- Rematerialization overwrites `dst` with a constant; clear any prior symbolic occupant.
+        state.set(dst_i, .unknown);
         return;
     }
     let src_i? = loc_index(ed.src, slot_count) else {
@@ -385,6 +386,7 @@ pub fn verify_allocation(
                 let param_v = succ_params[pi].*;
                 let arg_v = args[pi].*;
                 let ploc = func.assigned_loc(param_v).unwrap();
+                let arg_loc = func.assigned_loc(arg_v).unwrap();
                 if not ploc.is_remat() {
                     let li? = loc_index(ploc, slot_count) else {
                         return error VerifyAllocErr.PhiEdgeMismatch {
@@ -393,8 +395,17 @@ pub fn verify_allocation(
                             expected_vreg: arg_v.raw_u32(),
                         }
                     }
+                    var satisfied_by_remat = false;
+                    if arg_loc.is_remat() {
+                        for eci in 0usize..func.edge_copies.len() {
+                            let ec = func.edge_copies.get(eci).unwrap();
+                            if ec.from_block == bid and ec.to_block == succ_id and ec.dst == ploc {
+                                satisfied_by_remat = ec.src == arg_loc;
+                            }
+                        }
+                    }
                     let obs = edge_state.get(li).unwrap();
-                    if obs != .holds(arg_v) {
+                    if not satisfied_by_remat and obs != .holds(arg_v) {
                         return error VerifyAllocErr.PhiEdgeMismatch {
                             from_block: bi.as(u32),
                             to_block: succ_i.as(u32),

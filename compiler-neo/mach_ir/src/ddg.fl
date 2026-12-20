@@ -93,13 +93,14 @@ fn push_arc(arcs: *Vec<RawArc>, from: usize, to: usize, lat: u16, kind: DepKind,
     for i in 0usize..arcs.len() {
         let cur = arcs.get(i).unwrap();
         if cur.from.as(usize) == from and cur.edge.to_local.as(usize) == to {
-            if lat > cur.edge.latency {
+            let promote_fuse = kind == .macro_fuse and cur.edge.kind != .macro_fuse;
+            if lat > cur.edge.latency or promote_fuse or weight > cur.edge.weight {
                 let updated = RawArc {
                     from: cur.from,
                     edge: DdgEdge {
                         to_local: cur.edge.to_local,
-                        latency: lat,
-                        kind: cur.edge.kind,
+                        latency: if promote_fuse { 0u16 } else { cur.edge.latency.max(lat) },
+                        kind: if promote_fuse { .macro_fuse } else { cur.edge.kind },
                         weight: cur.edge.weight.max(weight),
                         _pad: 0u16,
                     },
@@ -383,7 +384,11 @@ pub fn build_block_ddg_latencies(
             }
         }
 
-        -- 3. SSA data RAW edges + fixed/Post-RA physical register RAW/WAR/WAW edges.
+        -- 3. SSA data RAW edges + fixed/Post-RA physical register RAW/WAR/WAW edges
+        --    + implicit RFLAGS (`defs_flags` / `uses_flags` / `is_macro_fusible` / `is_call`) edges.
+        let flags_pf = PReg.flags_reg().flat_index();
+        var explicit_flags_use = false;
+        var explicit_flags_def = false;
         for k in 0usize..ops.len() {
             let op = ops[k].*;
             if op.is_use() {
@@ -391,7 +396,10 @@ pub fn build_block_ddg_latencies(
                     if vreg_def_local.get(v.index()).unwrap() is def_i? do {
                         let def_row = func.inst_row(insts[def_i.as(usize)].*).unwrap();
                         let edge_lat = latencies[def_i.as(usize)].*;
-                        let is_fuse = def_row.flags.is_macro_fusible and row.flags.is_terminator;
+                        let is_fuse =
+                            def_row.flags.is_macro_fusible
+                                and row.flags.is_terminator
+                                and (op.reg_class == .flags or row.flags.uses_flags);
                         push_arc(
                             arcs.ref,
                             def_i.as(usize),
@@ -401,10 +409,30 @@ pub fn build_block_ddg_latencies(
                             if is_fuse { 8u8 } else { 1u8 },
                         );
                     }
-                    if post_ra {
+                    if op.reg_class == .flags {
+                        explicit_flags_use = true;
+                        if preg_last_def[flags_pf].* is pd? do {
+                            let def_row = func.inst_row(insts[pd.as(usize)].*).unwrap();
+                            let is_fuse = def_row.flags.is_macro_fusible and row.flags.is_terminator;
+                            push_arc(
+                                arcs.ref,
+                                pd.as(usize),
+                                i,
+                                if is_fuse { 0u16 } else { latencies[pd.as(usize)].* },
+                                if is_fuse { .macro_fuse } else { .data_true },
+                                if is_fuse { 8u8 } else { 1u8 },
+                            );
+                        }
+                        if preg_readers.get_ref(flags_pf) is pr? do {
+                            pr.push(i.as(u16));
+                        }
+                    } else if post_ra {
                         if func.assigned_loc(v) is loc? do {
                             if loc.as_reg() is p? do {
                                 let pf = p.flat_index();
+                                if pf == flags_pf {
+                                    explicit_flags_use = true;
+                                }
                                 if preg_last_def[pf].* is pd? do {
                                     push_arc(
                                         arcs.ref,
@@ -424,6 +452,9 @@ pub fn build_block_ddg_latencies(
                 }
                 if op.as_fixed_preg() is fp? do {
                     let pf = fp.flat_index();
+                    if pf == flags_pf {
+                        explicit_flags_use = true;
+                    }
                     if preg_last_def[pf].* is pd? do {
                         push_arc(arcs.ref, pd.as(usize), i, 1u16, .data_true, 1u8);
                     }
@@ -434,15 +465,48 @@ pub fn build_block_ddg_latencies(
             }
         }
 
+        if row.flags.uses_flags and not explicit_flags_use {
+            if preg_last_def[flags_pf].* is pd? do {
+                let def_row = func.inst_row(insts[pd.as(usize)].*).unwrap();
+                let is_fuse = def_row.flags.is_macro_fusible and row.flags.is_terminator;
+                push_arc(
+                    arcs.ref,
+                    pd.as(usize),
+                    i,
+                    if is_fuse { 0u16 } else { latencies[pd.as(usize)].* },
+                    if is_fuse { .macro_fuse } else { .data_true },
+                    if is_fuse { 8u8 } else { 1u8 },
+                );
+            }
+            if preg_readers.get_ref(flags_pf) is pr? do {
+                pr.push(i.as(u16));
+            }
+        }
+
         for k in 0usize..ops.len() {
             let op = ops[k].*;
             if op.is_def() {
                 if op.as_vreg() is v? do {
                     vreg_def_local.set(v.index(), i.as(u16));
-                    if post_ra {
+                    if op.reg_class == .flags {
+                        explicit_flags_def = true;
+                        if preg_readers.get_ref(flags_pf) is pr? do {
+                            for ri in 0usize..pr.len() {
+                                push_arc(arcs.ref, pr.get(ri).unwrap().as(usize), i, 0u16, .anti_war, 1u8);
+                            }
+                            pr.clear();
+                        }
+                        if preg_last_def[flags_pf].* is pd? do {
+                            push_arc(arcs.ref, pd.as(usize), i, 1u16, .output_waw, 1u8);
+                        }
+                        preg_last_def[flags_pf].* = i.as(u16);
+                    } else if post_ra {
                         if func.assigned_loc(v) is loc? do {
                             if loc.as_reg() is p? do {
                                 let pf = p.flat_index();
+                                if pf == flags_pf {
+                                    explicit_flags_def = true;
+                                }
                                 if preg_readers.get_ref(pf) is pr? do {
                                     for ri in 0usize..pr.len() {
                                         push_arc(
@@ -466,6 +530,9 @@ pub fn build_block_ddg_latencies(
                 }
                 if op.as_fixed_preg() is fp? do {
                     let pf = fp.flat_index();
+                    if pf == flags_pf {
+                        explicit_flags_def = true;
+                    }
                     if preg_readers.get_ref(pf) is pr? do {
                         for ri in 0usize..pr.len() {
                             push_arc(arcs.ref, pr.get(ri).unwrap().as(usize), i, 0u16, .anti_war, 1u8);
@@ -480,6 +547,9 @@ pub fn build_block_ddg_latencies(
             } else if op.role == .clobber_preg {
                 if op.as_fixed_preg() is cp? do {
                     let pf = cp.flat_index();
+                    if pf == flags_pf {
+                        explicit_flags_def = true;
+                    }
                     if preg_readers.get_ref(pf) is pr? do {
                         for ri in 0usize..pr.len() {
                             push_arc(arcs.ref, pr.get(ri).unwrap().as(usize), i, 0u16, .anti_war, 1u8);
@@ -494,11 +564,26 @@ pub fn build_block_ddg_latencies(
             }
         }
 
+        let writes_flags = row.flags.defs_flags or row.flags.is_macro_fusible or row.flags.is_call;
+        if writes_flags and not explicit_flags_def {
+            if preg_readers.get_ref(flags_pf) is pr? do {
+                for ri in 0usize..pr.len() {
+                    push_arc(arcs.ref, pr.get(ri).unwrap().as(usize), i, 0u16, .anti_war, 1u8);
+                }
+                pr.clear();
+            }
+            if preg_last_def[flags_pf].* is pd? do {
+                push_arc(arcs.ref, pd.as(usize), i, 1u16, .output_waw, 1u8);
+            }
+            preg_last_def[flags_pf].* = i.as(u16);
+        }
+
         -- 4. Pin terminator at the very end of the block.
         if row.flags.is_terminator {
+            let term_reads_flags = row.flags.uses_flags or explicit_flags_use;
             for prev in 0usize..i {
                 let prev_row = func.inst_row(insts[prev].*).unwrap();
-                let is_fuse = prev_row.flags.is_macro_fusible and prev + 1usize == i;
+                let is_fuse = prev_row.flags.is_macro_fusible and prev + 1usize == i and term_reads_flags;
                 push_arc(
                     arcs.ref,
                     prev,

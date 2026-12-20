@@ -7,18 +7,23 @@
 -}
 use errors.{MachErr, RegAllocErr}
 use frame.{FrameLayout, compute_frame_layout}
-use ids.{MachBlockId, PReg, PhysLoc, SplNodeId, VReg}
+use ids.{MachBlockId, MachInstId, PReg, PhysLoc, SplNodeId, VReg}
 use ir.{MachFunc, RegTargetConfig, SplKind}
 use ra_chordal.{
     LivenessInfo,
+    allocate_chordal,
     compute_block_last_use_inst,
     compute_dom_preorder,
     compute_inst_clobber_mask,
     compute_liveness_and_next_use,
+    compute_vreg_affinities,
     compute_vreg_forbidden_masks,
     find_fixed_constraint,
     lower_all_edge_copies,
 }
+use ra_unison.{UnisonConfig, UnisonOutcome, is_unison_eligible, solve_unison_block}
+use ra_verify.verify_allocation;
+use sched.{MicroArchProfile, SchedInstDesc}
 use std.mem.Allocator;
 use std.prelude.*;
 use tx.MachTx;
@@ -286,50 +291,33 @@ where
 
     -- Materialize zero-spill coalesced coloring respecting fixed/tied/early-def constraints.
     let vc = func.vreg_count();
-    let nb = func.block_count();
     var coalesced = 0u32;
 
-    -- Build copy/phi affinity hints so SPL coalescing eliminates redundant movs.
-    var affinity = Vec<?VReg>.new();
-    for _ in 0usize..vc {
-        affinity.push(null);
-    }
-    for bi in 0usize..nb {
-        let bid = MachBlockId.from_index(bi).unwrap();
-        let insts = func.block_inst_slice(bid);
-        for ii in 0usize..insts.len() {
-            let iid = insts[ii].*;
-            let row = func.inst_row(iid).unwrap();
-            let ops = func.inst_operands(iid);
-            if row.flags.is_copy {
-                var def_v: ?VReg = null;
-                var use_v: ?VReg = null;
-                for oi in 0usize..ops.len() {
-                    let op = ops[oi].*;
-                    if op.is_def() {
-                        def_v = op.as_vreg();
-                    }
-                    if op.is_use() {
-                        use_v = op.as_vreg();
-                    }
-                }
-                if def_v is dv? do {
-                    if use_v is uv? do {
-                        affinity.set(dv.index(), uv);
-                    }
-                }
-            }
-        }
+    -- Bidirectional loop-weighted copy/tied/phi back-edge affinity (zero-copy hot loops!).
+    let affinity = compute_vreg_affinities(func);
 
-        -- Also record block-param -> edge-arg affinity.
-        let succs = func.block_succ_slice(bid);
-        for si in 0usize..succs.len() {
-            let sid = succs[si].*;
-            let params = func.block_param_slice(sid);
-            let args = func.block_edge_args_for_succ(bid, si);
-            for pi in 0usize..params.len() {
-                if pi < args.len() {
-                    affinity.set(params[pi].*.index(), args[pi].*);
+    -- Track VRegs with fixed or tied operand constraints (must NEVER be assigned `.remat`).
+    var vreg_has_constraint = Vec<bool>.new();
+    for vi in 0usize..vc {
+        let v = VReg.from_index(vi).unwrap();
+        vreg_has_constraint.push(find_fixed_constraint(func, v).is_some());
+    }
+    for bi in 0usize..func.block_count() {
+        let insts = func.block_inst_slice(MachBlockId.from_index(bi).unwrap());
+        for ii in 0usize..insts.len() {
+            let ops = func.inst_operands(insts[ii].*);
+            for oi in 0usize..ops.len() {
+                let op = ops[oi].*;
+                if op.role == .tied_use_vreg {
+                    if op.as_vreg() is tv? do {
+                        vreg_has_constraint.set(tv.index(), true);
+                    }
+                    let def_idx = op.aux_u8.as(usize);
+                    if def_idx < ops.len() {
+                        if ops[def_idx].*.as_vreg() is dv? do {
+                            vreg_has_constraint.set(dv.index(), true);
+                        }
+                    }
                 }
             }
         }
@@ -432,6 +420,13 @@ where
                         let uloc? = func.assigned_loc(uv) else {
                             tx.rollback(func);
                             return .fallback(.pressure_exceeds_regs);
+                        }
+                        if uloc.is_remat() {
+                            if op.role != .use_vreg {
+                                tx.rollback(func);
+                                return .fallback(.pressure_exceeds_regs);
+                            }
+                            continue;
                         }
                         let up? = uloc.as_reg() else {
                             tx.rollback(func);
@@ -545,6 +540,20 @@ where
                     }
                     if chosen.is_none() {
                         if free == 0u32 {
+                            -- Cheap rematerialization avoids unnecessary fallback when an unconstrained
+                            -- constant VReg hits register pressure inside Tier A!
+                            if not vreg_has_constraint.get(dv.index()).unwrap() {
+                                if func.vreg_remat_const.get(dv.index()).unwrap() is cid? do {
+                                    func.try_assign_vreg(dv, PhysLoc.from_remat(cid).unwrap()) match {
+                                        _! => {},
+                                        error _ => {
+                                            tx.rollback(func);
+                                            return error RegAllocErr.InvalidSsaForm;
+                                        },
+                                    }
+                                    continue;
+                                }
+                            }
                             tx.rollback(func);
                             return .fallback(.pressure_exceeds_regs);
                         }
@@ -587,11 +596,193 @@ where
     }
     tx.commit(func);
 
-    let final_cost = if dp_cost >= coalesced.as(u64) { dp_cost - coalesced.as(u64) } else { 0u64 };
-    .solved {
+    let final_cost = if dp_cost >= coalesced.as(u64) { dp_cost - coalesced.as(u64) } else { 0u64 }
+    SplRaOutcome.solved {
         total_cost: final_cost,
         states_explored: states_explored,
         coalesced_copies: coalesced,
         frame: layout,
+    }
+}
+
+pub enum HybridAllocTier {
+    tier_a_spl,
+    tier_a_spl_with_unison,
+    tier_c_chordal,
+    tier_c_chordal_with_unison,
+}
+
+derive Clone, Copy, Eq, Debug for HybridAllocTier;
+
+pub struct HybridAllocResult {
+    pub tier: HybridAllocTier,
+    pub unison_blocks_optimized: u32,
+    pub coalesced_copies: u32,
+    pub spilled_vregs: u32,
+    pub remat_vregs: u32,
+    pub frame: FrameLayout,
+}
+
+derive Clone, Copy, Eq, Debug for HybridAllocResult;
+
+-- Full 3-Tier Hybrid SSA Register Allocator orchestrator:
+--   1. Tier A: SPL Grammatical DP (exact zero-spill coalescing along `func.spl_root`,
+--      rolling back cleanly via `MachTx` on any threshold/pressure fallback).
+--   2. Tier C: Loop-depth-weighted Bélády MIN + remat-first SSA Chordal fallback.
+--   3. Tier B: Bounded Unison joint RA+Scheduling refinement on eligible ultra-hot
+--      inner loop blocks (`loop_depth > 0`, `<= 64` insts), freeing strictly
+--      block-local VRegs for joint re-coloring and rolling back cleanly if
+--      fallback or cross-block verification fails.
+--   4. Unconditional `verify_allocation` soundness gate before returning.
+pub fn allocate_hybrid_3tier(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    target: RegTargetConfig,
+    profile: MicroArchProfile,
+    desc_of: fn(u16) -> SchedInstDesc,
+    .spl_cfg: SplDpConfig = SplDpConfig {},
+    .unison_cfg: UnisonConfig = UnisonConfig {},
+) -> !RegAllocErr HybridAllocResult
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
+            and kill(func.state_view(), .heap)
+            and system(),
+{
+    var used_spl = false;
+    var coalesced = 0u32;
+    var spilled = 0u32;
+    var remat = 0u32;
+    var frame_layout = FrameLayout {
+        callee_save_bytes: 0u32,
+        locals_bytes: 0u32,
+        spill_bytes: 0u32,
+        osdc_drop_bytes: 0u32,
+        outgoing_arg_bytes: 0u32,
+        total_frame_bytes: 0u32,
+        needs_stack_probe: false,
+        reused_spill_slots: 0u32,
+    }
+
+    if func.spl_root.*.is_some() {
+        let spl_out = allocate_spl_dp(func, target, .cfg = spl_cfg)!;
+        spl_out match {
+            .solved { total_cost: _, states_explored: _, coalesced_copies, frame } => {
+                used_spl = true;
+                coalesced = coalesced_copies;
+                frame_layout = frame;
+            },
+            .fallback(_) => {},
+        }
+    }
+
+    if not used_spl {
+        let ch = allocate_chordal(func, target)!;
+        coalesced = ch.coalesced_copies;
+        spilled = ch.spilled_vregs;
+        remat = ch.remat_vregs;
+        frame_layout = ch.frame;
+    }
+
+    -- Tier B refinement: run bounded Unison joint RA+Scheduling on eligible hot inner-loop blocks.
+    var unison_count = 0u32;
+    let live = compute_liveness_and_next_use(func);
+    let nb = func.block_count();
+    for bi in 0usize..nb {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        let blk = func.blocks.get(bi).unwrap();
+        continue while blk.loop_depth == 0u16;
+        continue while not is_unison_eligible(func, bid, unison_cfg);
+        var has_block_edits = false;
+        for ei in 0usize..func.edits.len() {
+            if func.edits.get(ei).unwrap().block == bid {
+                has_block_edits = true;
+                break;
+            }
+        }
+        continue while has_block_edits;
+
+        -- Snapshot block instructions and current vreg assignments before speculative Unison solve.
+        let b_slice = blk.insts;
+        var saved_insts = Vec<MachInstId>.new();
+        for k in 0usize..b_slice.len_usize() {
+            saved_insts.push(func.block_insts.get(b_slice.start_usize() + k).unwrap());
+        }
+        var saved_assigned = Vec<?PhysLoc>.new();
+        for vi in 0usize..func.vreg_assigned.len() {
+            saved_assigned.push(func.vreg_assigned.get(vi).unwrap());
+        }
+
+        -- Identify strictly block-local VRegs (defined in `bid`, NOT live-out, NOT edge-args)
+        -- and clear their assignment so Unison jointly optimizes both schedule and local RA.
+        let last_use = compute_block_last_use_inst(func, live.ref, bid);
+        let n_local = b_slice.len_usize();
+        for k in 0usize..n_local {
+            let iid = saved_insts.get(k).unwrap();
+            let ops_len = func.inst_operands(iid).len();
+            for oi in 0usize..ops_len {
+                let op = func.inst_operands(iid)[oi].*;
+                if op.is_def() {
+                    if op.as_vreg() is dv? do {
+                        let di = dv.index();
+                        if last_use.get(di).unwrap() < n_local.as(i32) and di < func.vreg_assigned.len() {
+                            func.vreg_assigned.set(di, null);
+                        }
+                    }
+                }
+            }
+        }
+
+        let u_res = solve_unison_block(func, bid, target, profile, desc_of, .cfg = unison_cfg) match {
+            v! => v,
+            error _ => .fallback,
+        }
+        let u_frame: ?FrameLayout = u_res match {
+            .optimal { makespan: _, nodes_explored: _, frame } => frame,
+            .incumbent { makespan: _, nodes_explored: _, frame } => frame,
+            .fallback => null,
+        }
+        var accepted = false;
+        if u_frame is frame? do {
+            verify_allocation(func, target) match {
+                _! => {
+                    frame_layout = frame;
+                    unison_count += 1u32;
+                    accepted = true;
+                },
+                error _ => {},
+            }
+        }
+        if not accepted {
+            for k in 0usize..saved_insts.len() {
+                func.block_insts.set(b_slice.start_usize() + k, saved_insts.get(k).unwrap());
+            }
+            func.vreg_assigned.truncate(saved_assigned.len());
+            for vi in 0usize..saved_assigned.len() {
+                func.vreg_assigned.set(vi, saved_assigned.get(vi).unwrap());
+            }
+        }
+    }
+
+    -- Unconditional post-RA soundness gate.
+    verify_allocation(func, target)! {
+        _ => return error RegAllocErr.VerifierMismatch,
+    }
+
+    let tier: HybridAllocTier = when {
+        used_spl and unison_count > 0u32 => .tier_a_spl_with_unison,
+        used_spl => .tier_a_spl,
+        unison_count > 0u32 => .tier_c_chordal_with_unison,
+        else => .tier_c_chordal,
+    }
+
+    HybridAllocResult {
+        tier: tier,
+        unison_blocks_optimized: unison_count,
+        coalesced_copies: coalesced,
+        spilled_vregs: spilled,
+        remat_vregs: remat,
+        frame: frame_layout,
     }
 }

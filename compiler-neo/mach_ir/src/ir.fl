@@ -72,7 +72,9 @@ pub struct MachInstFlags {
     pub is_two_addr: bool,
     pub is_commutable: bool,
     pub is_macro_fusible: bool,
-    pub _reserved: BitVec<5>,
+    pub defs_flags: bool,
+    pub uses_flags: bool,
+    pub _reserved: BitVec<3>,
 }
 
 impl Clone for MachInstFlags {
@@ -111,7 +113,9 @@ impl MachInstFlags {
             is_two_addr: false,
             is_commutable: false,
             is_macro_fusible: false,
-            _reserved: 0u8'bitvec[0..5],
+            defs_flags: false,
+            uses_flags: false,
+            _reserved: 0u8'bitvec[0..3],
         }
     }
 }
@@ -278,6 +282,7 @@ pub struct MachBlock {
     pub loop_depth: u16 = 0u16,
     pub is_cold: bool = false,
     pub is_loop_header: bool = false,
+    pub align_bytes: u8 = 1u8,
 }
 
 derive Clone, Copy, Eq, Debug for MachBlock;
@@ -692,6 +697,7 @@ impl MachFunc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
                     loop_depth: loop_depth,
                     is_cold: is_cold,
                     is_loop_header: is_loop_header,
+                    align_bytes: if is_loop_header and not is_cold { 32u8 } else { 1u8 },
                 },
             )!;
         id

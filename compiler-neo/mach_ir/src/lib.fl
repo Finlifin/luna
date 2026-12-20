@@ -47,10 +47,22 @@ pub use ra_chordal.{
     SeqMove,
     allocate_chordal,
     compute_liveness_and_next_use,
+    compute_vreg_affinities,
+    compute_vreg_spill_weights,
+    loop_depth_weight,
     lower_all_edge_copies,
     lower_parallel_moves,
 }
-pub use ra_spl.{SplDpConfig, SplFallbackReason, SplRaOutcome, allocate_spl_dp, canonicalize_coloring}
+pub use ra_spl.{
+    HybridAllocResult,
+    HybridAllocTier,
+    SplDpConfig,
+    SplFallbackReason,
+    SplRaOutcome,
+    allocate_hybrid_3tier,
+    allocate_spl_dp,
+    canonicalize_coloring,
+}
 pub use ra_unison.{UnisonConfig, UnisonOutcome, is_unison_eligible, solve_unison_block}
 pub use ra_verify.verify_allocation;
 pub use sched.{
@@ -59,6 +71,7 @@ pub use sched.{
     PreRaSchedResult,
     SchedInstDesc,
     X64ReservationTable,
+    apply_post_ra_schedule,
     schedule_post_ra,
     schedule_pre_ra,
 }
