@@ -3138,3 +3138,237 @@ test wave5_egglog_magic_div_movsxd_sext_and_redundant_ext_elision {
     }
     std.panic.assert(saw_sext_magic);
 }
+
+test const_reassoc_and_shared_sext_magic_srem {
+    var pool = SemanticPool.new();
+    let i32_ty = ty_i32(pool.ref);
+
+    -- 1. AeGraph (-O1): `(x + 11) + 17 => x + 28`, `(x + 11) - 11 => x`, `(x - 5) + 12 => x + 7`,
+    --    `(x - 5) - 7 => x - 12`, `(x * 3) * 5 => (x << 4) - x`, `(x | 0x3) | 0xC => x | 0xF`,
+    --    `(x ^ 0x5) ^ 0x5 => x`.
+    var ae = AeGraph.new(.max_nodes = 256u32, .active_features = IsaFeatureMask.X86_64_BASELINE);
+    let x = ok_eg(ae.try_add_param(i32_ty, 0u64));
+    let c11 = ok_eg(ae.try_add_const(i32_ty, 11u64));
+    let c17 = ok_eg(ae.try_add_const(i32_ty, 17u64));
+    let c5 = ok_eg(ae.try_add_const(i32_ty, 5u64));
+    let c12 = ok_eg(ae.try_add_const(i32_ty, 12u64));
+    let c7 = ok_eg(ae.try_add_const(i32_ty, 7u64));
+    let c3 = ok_eg(ae.try_add_const(i32_ty, 3u64));
+    let c0x3 = ok_eg(ae.try_add_const(i32_ty, 0x3u64));
+    let c0xc = ok_eg(ae.try_add_const(i32_ty, 0xCu64));
+
+    let x_p11 = ok_eg(ae.try_add_binary(.int_binary, .int_add, i32_ty, x, c11));
+    let x_p28 = ok_eg(ae.try_add_binary(.int_binary, .int_add, i32_ty, x_p11, c17));
+    let r_p28 = ae.row(ae.best_of(x_p28).unwrap()).unwrap();
+    std.panic.assert_eq(r_p28.sub_op.code(), AeSubOp.int_add.code());
+    std.panic.assert_eq(ae.const_val_of(r_p28.rhs.unwrap()), 28u64);
+
+    let x_cancel = ok_eg(ae.try_add_binary(.int_binary, .int_sub, i32_ty, x_p11, c11));
+    std.panic.assert_eq(ae.best_of(x_cancel).unwrap().raw_u32(), x.raw_u32());
+
+    let x_m5 = ok_eg(ae.try_add_binary(.int_binary, .int_sub, i32_ty, x, c5));
+    let x_p7 = ok_eg(ae.try_add_binary(.int_binary, .int_add, i32_ty, x_m5, c12));
+    let r_p7 = ae.row(ae.best_of(x_p7).unwrap()).unwrap();
+    std.panic.assert_eq(r_p7.sub_op.code(), AeSubOp.int_add.code());
+    std.panic.assert_eq(ae.const_val_of(r_p7.rhs.unwrap()), 7u64);
+
+    let x_m12 = ok_eg(ae.try_add_binary(.int_binary, .int_sub, i32_ty, x_m5, c7));
+    let r_m12 = ae.row(ae.best_of(x_m12).unwrap()).unwrap();
+    std.panic.assert_eq(r_m12.sub_op.code(), AeSubOp.int_sub.code());
+    std.panic.assert_eq(ae.const_val_of(r_m12.rhs.unwrap()), 12u64);
+
+    let x_mul3 = ok_eg(ae.try_add_binary(.int_binary, .int_mul, i32_ty, x, c3));
+    let x_mul15 = ok_eg(ae.try_add_binary(.int_binary, .int_mul, i32_ty, x_mul3, c5));
+    let r_mul15 = ae.row(ae.best_of(x_mul15).unwrap()).unwrap();
+    std.panic.assert_eq(r_mul15.sub_op.code(), AeSubOp.int_sub.code());
+
+    let x_or3 = ok_eg(ae.try_add_binary(.int_binary, .bit_or, i32_ty, x, c0x3));
+    let x_orf = ok_eg(ae.try_add_binary(.int_binary, .bit_or, i32_ty, x_or3, c0xc));
+    let r_orf = ae.row(ae.best_of(x_orf).unwrap()).unwrap();
+    std.panic.assert_eq(r_orf.sub_op.code(), AeSubOp.bit_or.code());
+    std.panic.assert_eq(ae.const_val_of(r_orf.rhs.unwrap()), 0xFu64);
+
+    let x_xor5 = ok_eg(ae.try_add_binary(.int_binary, .bit_xor, i32_ty, x, c5));
+    let x_xor0 = ok_eg(ae.try_add_binary(.int_binary, .bit_xor, i32_ty, x_xor5, c5));
+    std.panic.assert_eq(ae.best_of(x_xor0).unwrap().raw_u32(), x.raw_u32());
+
+    -- 2. Egglog + Statewalk DP (-O3): `(x + 11) + 17 => x + 28` and `x % 95` (`add_fixup == true`)
+    --    shares ONE `(x << 32) >>s 32` across `mulhi_s32`, `add_fixup`, and `srem` (ZERO post-fixup `t_sext`!).
+    var g = FlowGraph.new(test_bridge_phys_key(101u32), SymId.empty);
+    let a0 = g.alloc_region_arg_val().unwrap();
+    let r =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([a0.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = r;
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    let n_c11 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r,
+                    result_ty: i32_ty,
+                    data: 11u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n_c17 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r,
+                    result_ty: i32_ty,
+                    data: 17u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n_c95 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r,
+                    result_ty: i32_ty,
+                    data: 95u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n_add1 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r,
+                    result_ty: i32_ty,
+                    data: g
+                        .encode_packet(
+                            [a0, FlowValId.out_at(n_c11.raw_u32()).unwrap()].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [i32_ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32, OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n_add2 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r,
+                    result_ty: i32_ty,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(n_add1.raw_u32()).unwrap(),
+                                FlowValId.out_at(n_c17.raw_u32()).unwrap(),
+                            ]
+                                .as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [i32_ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32, OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n_srem95 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r,
+                    result_ty: i32_ty,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(n_add2.raw_u32()).unwrap(),
+                                FlowValId.out_at(n_c95.raw_u32()).unwrap(),
+                            ]
+                                .as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [i32_ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [11u32, OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var rr = g.region_row(r).unwrap();
+    rr.nodes =
+        g
+            .push_extra_words(
+                [
+                    n_c11.raw_u32(),
+                    n_c17.raw_u32(),
+                    n_c95.raw_u32(),
+                    n_add1.raw_u32(),
+                    n_add2.raw_u32(),
+                    n_srem95.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    rr.results = g.push_extra_words([FlowValId.out_at(n_srem95.raw_u32()).unwrap().raw_u32()].as_slice());
+    g.try_update_region_row(r, rr) match {
+        _! => {},
+        error _ => std.panic.panic("update r failed"),
+    }
+
+    let st = apply_statewalk_extraction_to_flow(g.ref).unwrap();
+    verify_flow_graph(g.ref).unwrap();
+    std.panic.assert(st.nodes_rewritten >= 2u32);
+
+    -- Verify `n_add2` folded `(a0 + 11) + 17` into `a0 + 28`!
+    let p_add2 = g.decode_packet(n_add2).unwrap();
+    std.panic.assert_eq(g.packet_val_in(p_add2, 0usize).unwrap().raw_u32(), a0.raw_u32());
+    let c28_fv = g.packet_val_in(p_add2, 1usize).unwrap();
+    let c28_hot = g.hot_row(FlowNodeId.from_index(c28_fv.slot_index()).unwrap()).unwrap();
+    std.panic.assert_eq(c28_hot.data, 28u64);
+
+    -- Verify `n_srem95` (`add_fixup == true`) emits ONLY ONE `bit_shl(_, 32)` (`l_sext` shared; ZERO `t_sext`!).
+    var shl32_count = 0usize;
+    let r_after = g.region_row(r).unwrap();
+    for k in 0usize..r_after.nodes.len_usize() {
+        let nid = FlowNodeId.new(g.extra_word(r_after.nodes.start_usize() + k).unwrap()).unwrap();
+        let h = g.hot_row(nid).unwrap();
+        if h.op.code() == FlowOpKind.int_binary.code() {
+            if g.decode_packet(nid) is pkt? do {
+                if g.packet_aux(pkt, 0usize) == 6u32 {
+                    shl32_count += 1usize;
+                }
+            }
+        }
+    }
+    std.panic.assert_eq(shl32_count, 1usize);
+}

@@ -65,6 +65,9 @@ where
             if cs < self.node_cmp_active.len() and self.node_cmp_active.get(cs).unwrap() {
                 if self.node_cmp_lhs.get(cs).unwrap() is clhs? do {
                     let cc_raw = self.node_cmp_cc.get(cs).unwrap();
+                    let is_w32 = cs < self.node_cmp_is_w32.len() and self.node_cmp_is_w32.get(cs).unwrap();
+                    let cmp_imm_op = if is_w32 { X86MachOp.cmp_ri32_w32 } else { X86MachOp.cmp_ri32 }
+                    let cmp_rr_op = if is_w32 { X86MachOp.cmp_rr32 } else { X86MachOp.cmp_rr64 }
                     var cmp_flags = MachInstFlags.empty();
                     cmp_flags.is_macro_fusible = true;
                     cmp_flags.defs_flags = true;
@@ -72,7 +75,7 @@ where
                         let cmp_id = self
                             .func
                             .try_push_inst(
-                                X86MachOp.cmp_ri32.code(),
+                                cmp_imm_op.code(),
                                 [MachOperand.use_reg(clhs, RegClass.gpr64), MachOperand.imm_i32(cimm)]
                                     .as_slice(),
                                 .flags = cmp_flags,
@@ -85,7 +88,7 @@ where
                         let cmp_id = self
                             .func
                             .try_push_inst(
-                                X86MachOp.cmp_rr64.code(),
+                                cmp_rr_op.code(),
                                 [
                                     MachOperand.use_reg(clhs, RegClass.gpr64),
                                     MachOperand.use_reg(crhs, RegClass.gpr64),
@@ -176,6 +179,10 @@ where
                     let raw_cc = self.node_cmp_cc.get(cslot).unwrap();
                     let cc = CondCode.from_u8(raw_cc).unwrap_or(CondCode.e);
                     let br_cc = if branch_on_true { cc } else { cc.invert() }
+                    let is_w32 =
+                        cslot < self.node_cmp_is_w32.len() and self.node_cmp_is_w32.get(cslot).unwrap();
+                    let cmp_imm_op = if is_w32 { X86MachOp.cmp_ri32_w32 } else { X86MachOp.cmp_ri32 }
+                    let cmp_rr_op = if is_w32 { X86MachOp.cmp_rr32 } else { X86MachOp.cmp_rr64 }
                     var cmp_flags = MachInstFlags.empty();
                     cmp_flags.is_macro_fusible = true;
                     cmp_flags.defs_flags = true;
@@ -183,7 +190,7 @@ where
                         let cid = self
                             .func
                             .try_push_inst(
-                                X86MachOp.cmp_ri32.code(),
+                                cmp_imm_op.code(),
                                 [MachOperand.use_reg(l_r, RegClass.gpr64), MachOperand.imm_i32(imm)]
                                     .as_slice(),
                                 .flags = cmp_flags,
@@ -196,7 +203,7 @@ where
                         let cid = self
                             .func
                             .try_push_inst(
-                                X86MachOp.cmp_rr64.code(),
+                                cmp_rr_op.code(),
                                 [
                                     MachOperand.use_reg(l_r, RegClass.gpr64),
                                     MachOperand.use_reg(r_r, RegClass.gpr64),

@@ -186,6 +186,8 @@ pub enum X86MachOp {
     lock_cmpxchg_mr8 = 156,
     simd_reduce_mem = 157,
     simd_masked_copy = 158,
+    cmp_rr32 = 159,
+    cmp_ri32_w32 = 160,
 }
 
 derive Clone, Copy, Eq, Debug for X86MachOp;
@@ -356,6 +358,8 @@ impl X86MachOp {
             .lock_cmpxchg_mr8 => "x86.lock_cmpxchg_mr8",
             .simd_reduce_mem => "x86.simd_reduce_mem",
             .simd_masked_copy => "x86.simd_masked_copy",
+            .cmp_rr32 => "x86.cmp_rr32",
+            .cmp_ri32_w32 => "x86.cmp_ri32_w32",
         }
     }
 }
@@ -408,6 +412,7 @@ where
         arg_to_vreg: Vec<?VReg, .A = A, .allocator = alloc>.new(),
         arg_is_sext32: Vec<bool, .A = A, .allocator = alloc>.new(),
         arg_is_zext32: Vec<bool, .A = A, .allocator = alloc>.new(),
+        arg_bit_width: Vec<u8, .A = A, .allocator = alloc>.new(),
         node_to_vreg: Vec<?VReg, .A = A, .allocator = alloc>.new(),
         node_const_imm: Vec<?i32, .A = A, .allocator = alloc>.new(),
         node_const_u64: Vec<?u64, .A = A, .allocator = alloc>.new(),
@@ -427,6 +432,11 @@ where
         node_cmp_imm: Vec<?i32, .A = A, .allocator = alloc>.new(),
         node_cmp_cc: Vec<u8, .A = A, .allocator = alloc>.new(),
         node_cmp_active: Vec<bool, .A = A, .allocator = alloc>.new(),
+        node_cmp_is_w32: Vec<bool, .A = A, .allocator = alloc>.new(),
+        block_sext32_vals: Vec<u32, .A = A, .allocator = alloc>.new(),
+        block_sext32_vregs: Vec<VReg, .A = A, .allocator = alloc>.new(),
+        block_zext32_vals: Vec<u32, .A = A, .allocator = alloc>.new(),
+        block_zext32_vregs: Vec<VReg, .A = A, .allocator = alloc>.new(),
         node_use_count: Vec<u32, .A = A, .allocator = alloc>.new(),
         node_branch_use_count: Vec<u32, .A = A, .allocator = alloc>.new(),
         node_shl32_fusible_use_count: Vec<u32, .A = A, .allocator = alloc>.new(),

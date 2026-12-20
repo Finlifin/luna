@@ -134,7 +134,7 @@ pub pure fn default_microarch_cost(row: ENodeRow) -> MicroArchCost {
         or .int_srem
         or .int_urem =>
             MicroArchCost {
-                latency_x10: 400u32,
+                latency_x10: 800u32,
                 uops_x10: 150u32,
                 reg_pressure_delta: 2i16,
                 code_bytes: 5u16,

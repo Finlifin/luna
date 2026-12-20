@@ -795,9 +795,25 @@ where
                 )!;
             true
         },
+        .cmp_rr32 => {
+            code
+                .try_cmp_rr32(
+                    resolve_operand_gpr(func, ops[0usize].*)!,
+                    resolve_operand_gpr(func, ops[1usize].*)!,
+                )!;
+            true
+        },
         .cmp_ri32 => {
             code
                 .try_cmp_ri32(
+                    resolve_operand_gpr(func, ops[0usize].*)!,
+                    ops[1usize].*.payload'bitvec.as(i32),
+                )!;
+            true
+        },
+        .cmp_ri32_w32 => {
+            code
+                .try_cmp_ri32_w32(
                     resolve_operand_gpr(func, ops[0usize].*)!,
                     ops[1usize].*.payload'bitvec.as(i32),
                 )!;

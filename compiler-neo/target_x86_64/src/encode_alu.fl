@@ -149,6 +149,18 @@ where
         self.try_alu_rr(true, 0x39u8, lhs, rhs)
     }
 
+    pub fn try_cmp_rr32(*self, lhs: Gpr64, rhs: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_alu_rr(false, 0x39u8, lhs, rhs)
+    }
+
     pub fn try_test_rr64(*self, lhs: Gpr64, rhs: Gpr64) -> !AllocErr void
     where
         outcomes
@@ -291,6 +303,18 @@ where
                 and system(),
     {
         self.try_alu_ri32(true, 7, dst, imm)
+    }
+
+    pub fn try_cmp_ri32_w32(*self, dst: Gpr64, imm: i32) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_alu_ri32(false, 7, dst, imm)
     }
 
     pub fn try_not_r64(*self, dst: Gpr64) -> !AllocErr void
@@ -679,6 +703,18 @@ where
         deliver_alloc<alloc>(self.try_alu_rr(true, 0x39u8, lhs, rhs))
     }
 
+    pub fn cmp_rr32(*self, lhs: Gpr64, rhs: Gpr64) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_alu_rr(false, 0x39u8, lhs, rhs))
+    }
+
     pub fn test_rr64(*self, lhs: Gpr64, rhs: Gpr64) -> !DecideAllocErr(alloc) void
     where
         outcomes
@@ -773,6 +809,18 @@ where
                 and system(),
     {
         deliver_alloc<alloc>(self.try_alu_ri32(true, 7, dst, imm))
+    }
+
+    pub fn cmp_ri32_w32(*self, dst: Gpr64, imm: i32) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_alu_ri32(false, 7, dst, imm))
     }
 
     fn try_unary_f7(*self, is64: bool, ext: BitVec<3>, reg: Gpr64) -> !AllocErr void {

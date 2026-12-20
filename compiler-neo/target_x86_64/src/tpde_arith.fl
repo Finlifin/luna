@@ -10,6 +10,7 @@
     - Every `Linear` `TpdeRegLock` guard is unlocked/released on all error paths.
 -}
 use errors.X86CodegenErr;
+use isel_state.scalar_int_bit_width;
 use luna_flow_ir.{FlowCmpKind, FlowGraph, FlowIntBinOp, FlowNodeHotRow, FlowNodeId, FlowPacket, FlowValId}
 use regs.{CondCode, Gpr64, MemAddr, XmmReg, YmmReg}
 use std.mem.{AllocErr, Allocator}
@@ -443,18 +444,51 @@ where
         self.last_written_slot.* = out_slot;
     }
 
+    fn try_norm_tpde_div_reg(*self, reg: Gpr64, div_w: u32, is_signed: bool) -> !AllocErr void {
+        when {
+            div_w == 32u32 => {
+                if is_signed {
+                    self.code.try_movsxd_rr(reg, reg)!;
+                } else {
+                    self.code.try_mov_rr32(reg, reg)!;
+                }
+            },
+            div_w == 16u32 => {
+                if is_signed {
+                    self.code.try_shl_ri8(reg, 48u8)!;
+                    self.code.try_sar_ri8(reg, 48u8)!;
+                } else {
+                    self.code.try_movzx_r64_r16(reg, reg)!;
+                }
+            },
+            div_w == 8u32 => {
+                if is_signed {
+                    self.code.try_shl_ri8(reg, 56u8)!;
+                    self.code.try_sar_ri8(reg, 56u8)!;
+                } else {
+                    self.code.try_movzx_r64_r8(reg, reg)!;
+                }
+            },
+            else => {},
+        }
+    }
+
     fn try_emit_int_div_rem(
         *self,
         bin_op: FlowIntBinOp,
         lhs_v: FlowValId,
         rhs_v: FlowValId,
+        div_w: u32,
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void {
         -- Division/remainder uses fixed `rax`/`rdx`: spill caller-saved, materialize into `rax`/`r11`.
         self.try_spill_caller_saved()!;
         self.try_materialize_slot_into(self.val_slot_of(lhs_v), Gpr64.rax)!;
         self.try_materialize_slot_into(self.val_slot_of(rhs_v), Gpr64.r11)!;
-        if bin_op == .int_sdiv or bin_op == .int_srem {
+        let is_signed = bin_op == .int_sdiv or bin_op == .int_srem;
+        self.try_norm_tpde_div_reg(Gpr64.rax, div_w, is_signed)!;
+        self.try_norm_tpde_div_reg(Gpr64.r11, div_w, is_signed)!;
+        if is_signed {
             self.code.try_cqo()!;
             self.code.try_idiv_r64(Gpr64.r11)!;
         } else {
@@ -526,7 +560,8 @@ where
         }
 
         if bin_op.is_div_rem() {
-            self.try_emit_int_div_rem(bin_op, lhs_v, rhs_v, out_slot)!;
+            let div_w = graph.result_ty_of(nid).and_then(|t| scalar_int_bit_width(t)).unwrap_or(64u32);
+            self.try_emit_int_div_rem(bin_op, lhs_v, rhs_v, div_w, out_slot)!;
             return;
         }
 
@@ -1370,6 +1405,23 @@ where
         let cmp_kind =
             graph.packet_aux(pkt, 0usize).and_then(|c| FlowCmpKind.from_code(c)).unwrap_or(FlowCmpKind.eq);
         let cc = CondCode.from_u8(cmp_kind.code_u8()).unwrap_or(CondCode.e);
+        let l_bw = if not lhs_v.is_region_arg() {
+            FlowNodeId
+                .from_index(lhs_v.slot_index())
+                .and_then(|n| graph.result_ty_of(n))
+                .and_then(|t| scalar_int_bit_width(t))
+        } else {
+            null
+        }
+        let r_bw = if not rhs_v.is_region_arg() {
+            FlowNodeId
+                .from_index(rhs_v.slot_index())
+                .and_then(|n| graph.result_ty_of(n))
+                .and_then(|t| scalar_int_bit_width(t))
+        } else {
+            null
+        }
+        let is_w32 = l_bw.or_else(|| r_bw).unwrap_or(64u32) == 32u32;
         let l_guard = self.try_load_val(self.val_slot_of(lhs_v))!;
         if self.const_i32_of(rhs_v) is imm? do {
             let dst_reg = self.try_acquire_reg() match {
@@ -1380,7 +1432,11 @@ where
                 },
             }
             let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
-            let r1 = self.code.try_cmp_ri32(l_guard.reg, imm);
+            let r1 = if is_w32 {
+                self.code.try_cmp_ri32_w32(l_guard.reg, imm)
+            } else {
+                self.code.try_cmp_ri32(l_guard.reg, imm)
+            }
             if r1 is error e do {
                 self.regs.unlock_reg(d_guard);
                 self.release_use(l_guard);
@@ -1416,7 +1472,11 @@ where
             },
         }
         let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
-        let r1 = self.code.try_cmp_rr64(l_guard.reg, r_guard.reg);
+        let r1 = if is_w32 {
+            self.code.try_cmp_rr32(l_guard.reg, r_guard.reg)
+        } else {
+            self.code.try_cmp_rr64(l_guard.reg, r_guard.reg)
+        }
         if r1 is error e do {
             self.regs.unlock_reg(d_guard);
             self.release_use(r_guard);

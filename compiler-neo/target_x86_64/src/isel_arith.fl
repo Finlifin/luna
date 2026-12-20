@@ -11,7 +11,7 @@
 -}
 use errors.X86CodegenErr;
 use isel.X86MachOp;
-use isel_state.{IselState, checked_add_disp, pow2_shift_i32}
+use isel_state.{IselState, checked_add_disp, pow2_shift_i32, scalar_int_bit_width}
 use luna_flow_ir.{FlowCmpKind, FlowGraph, FlowIntBinOp, FlowNodeHotRow, FlowNodeId, FlowValId}
 use luna_mach_ir.{MachInstFlags, MachInstId, MachOperand, PReg, RegClass, VReg}
 use regs.CondCode;
@@ -1055,13 +1055,27 @@ where
             },
             .int_sdiv or .int_udiv or .int_srem or .int_urem => {
                 let is_rem = bin_op == .int_srem or bin_op == .int_urem;
+                let is_signed_div = bin_op == .int_sdiv or bin_op == .int_srem;
                 let op = bin_op match {
                     .int_sdiv => X86MachOp.sdiv_rr64,
                     .int_udiv => X86MachOp.udiv_rr64,
                     .int_srem => X86MachOp.srem_rr64,
                     _ => X86MachOp.urem_rr64,
                 }
-                let lt = self.try_copy_gpr(insts, l_r)!;
+                let div_w = scalar_int_bit_width(hot.result_ty).unwrap_or(64u32);
+                let l_norm = when {
+                    div_w == 32u32 => self.try_get_or_emit_ext32(insts, lhs_v, l_r, is_signed_div)!,
+                    div_w == 8u32
+                        or div_w == 16u32 => self.try_norm_sub32_cmp_reg(insts, l_r, div_w, is_signed_div)!,
+                    else => l_r,
+                }
+                let r_norm = when {
+                    div_w == 32u32 => self.try_get_or_emit_ext32(insts, rhs_v, r_r, is_signed_div)!,
+                    div_w == 8u32
+                        or div_w == 16u32 => self.try_norm_sub32_cmp_reg(insts, r_r, div_w, is_signed_div)!,
+                    else => r_r,
+                }
+                let lt = self.try_copy_gpr(insts, l_norm)!;
                 let dst_p = if is_rem { PReg.gp(2u8).unwrap() } else { PReg.gp(0u8).unwrap() }
                 let clob_p = if is_rem { PReg.gp(0u8).unwrap() } else { PReg.gp(2u8).unwrap() }
                 var flags = MachInstFlags.empty();
@@ -1071,7 +1085,7 @@ where
                     [
                         MachOperand.fixed_def_reg(dst, RegClass.gpr64, dst_p),
                         MachOperand.fixed_use_reg(lt, RegClass.gpr64, PReg.gp(0u8).unwrap()),
-                        MachOperand.use_reg(r_r, RegClass.gpr64),
+                        MachOperand.use_reg(r_norm, RegClass.gpr64),
                         MachOperand.clobber(clob_p, RegClass.gpr64),
                     ];
                 let id = self.func.try_push_inst(op.code(), ops.as_slice(), .flags = flags)! {
@@ -1395,10 +1409,17 @@ where
         let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
         let conv_kind = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
         if hot.op == .scalar_conv and conv_kind == 1u32 {
-            let ops = [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(s_r, RegClass.gpr64)];
+            var reused: ?VReg = null;
             if self.is_sext32_val(src_v) {
+                reused = s_r;
+            } else {
+                reused = self.lookup_block_sext32(src_v);
+            }
+            if reused is sr? do {
                 var flags = MachInstFlags.empty();
                 flags.is_copy = true;
+                let ops =
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(sr, RegClass.gpr64)];
                 let id = self
                     .func
                     .try_push_inst(X86MachOp.mov_rr64.code(), ops.as_slice(), .flags = flags)! {
@@ -1406,10 +1427,13 @@ where
                 }
                 insts.try_push(id)!;
             } else {
+                let ops =
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(s_r, RegClass.gpr64)];
                 let id = self.func.try_push_inst(X86MachOp.movsxd_rr.code(), ops.as_slice())! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
                 insts.try_push(id)!;
+                self.try_record_block_sext32(src_v, dst)!;
             }
             self.node_is_sext32.set(out_slot, true);
         } else {
@@ -2229,6 +2253,74 @@ where
         }
     }
 
+    fn try_norm_sub32_cmp_reg(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        raw_r: VReg,
+        cmp_bits: u32,
+        is_signed: bool,
+    ) -> ![AllocErr, X86CodegenErr] VReg {
+        if not is_signed {
+            let zop = if cmp_bits == 8u32 { X86MachOp.movzx_r64_r8 } else { X86MachOp.movzx_r64_r16 }
+            let dst = self.func.try_new_vreg(RegClass.gpr64)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let zid = self
+                .func
+                .try_push_inst(
+                    zop.code(),
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(raw_r, RegClass.gpr64)]
+                        .as_slice(),
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(zid)!;
+            return dst;
+        }
+        let sh = (64u32 - cmp_bits).as(i32);
+        let c0 = self.try_copy_gpr(insts, raw_r)!;
+        let shifted = self.func.try_new_vreg(RegClass.gpr64)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        var sf = MachInstFlags.empty();
+        sf.is_two_addr = true;
+        sf.defs_flags = true;
+        let sid1 = self
+            .func
+            .try_push_inst(
+                X86MachOp.shl_ri8.code(),
+                [
+                    MachOperand.def_reg(shifted, RegClass.gpr64),
+                    MachOperand.tied_use(c0, RegClass.gpr64, 0u8),
+                    MachOperand.imm_i32(sh),
+                ]
+                    .as_slice(),
+                .flags = sf,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let dst = self.func.try_new_vreg(RegClass.gpr64)! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        let sid2 = self
+            .func
+            .try_push_inst(
+                X86MachOp.sar_ri8.code(),
+                [
+                    MachOperand.def_reg(dst, RegClass.gpr64),
+                    MachOperand.tied_use(shifted, RegClass.gpr64, 0u8),
+                    MachOperand.imm_i32(sh),
+                ]
+                    .as_slice(),
+                .flags = sf,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
+        insts.try_push(sid1)!;
+        insts.try_push(sid2)!;
+        dst
+    }
+
     fn try_lower_scalar_cmp(
         *self,
         graph: *FlowGraph<.A = FA, .allocator = fa>,
@@ -2251,13 +2343,59 @@ where
         let cmp_kind =
             graph.packet_aux(pkt, 0usize).and_then(|c| FlowCmpKind.from_code(c)).unwrap_or(FlowCmpKind.eq);
         let cc_raw = cmp_kind.code();
-        let l_r = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
+        let cmp_bits =
+            self
+                .infer_flow_val_bit_width(graph, lhs_v)
+                .or_else(|| self.infer_flow_val_bit_width(graph, rhs_v))
+                .unwrap_or(64u32);
+        let is_sub32 = cmp_bits == 8u32 or cmp_bits == 16u32;
+        let is_w32 = cmp_bits == 32u32 or is_sub32;
+        let is_signed_cmp = cmp_kind == .slt or cmp_kind == .sge or cmp_kind == .sle or cmp_kind == .sgt;
+
+        let l_raw = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
+        let l_r = if is_sub32 {
+            self.try_norm_sub32_cmp_reg(insts, l_raw, cmp_bits, is_signed_cmp)!
+        } else {
+            l_raw
+        }
         self.try_ensure_node(out_slot)!;
         self.node_cmp_lhs.set(out_slot, l_r);
         self.node_cmp_cc.set(out_slot, cc_raw.as(u8));
         self.node_cmp_active.set(out_slot, true);
+        self.node_cmp_is_w32.set(out_slot, is_w32);
         let branch_only = self.is_branch_only_cmp(out_slot);
-        if self.node_const_of(rhs_v) is imm? do {
+
+        let rhs_imm_opt: ?i32 = if is_sub32 {
+            if self.node_const_u64_of(rhs_v) is raw_c? do {
+                let mask = if cmp_bits == 8u32 { 0xFFu64 } else { 0xFFFFu64 }
+                let low = builtin.math.bit_and(raw_c, mask);
+                if is_signed_cmp {
+                    if cmp_bits == 8u32 {
+                        low.as(u8)'bitvec.as(i8).as(i32)
+                    } else {
+                        low.as(u16)'bitvec.as(i16).as(i32)
+                    }
+                } else {
+                    low.as(i32)
+                }
+            } else {
+                null
+            }
+        } else if is_w32 {
+            if self.node_const_of(rhs_v) is imm? do {
+                imm
+            } else if self.node_const_u64_of(rhs_v) is raw_c? do {
+                if raw_c <= 0xFFFF_FFFFu64 { raw_c'bitvec[0..32].as(i32) } else { null }
+            } else {
+                null
+            }
+        } else {
+            self.node_const_of(rhs_v)
+        }
+        let cmp_imm_op = if is_w32 { X86MachOp.cmp_ri32_w32 } else { X86MachOp.cmp_ri32 }
+        let cmp_rr_op = if is_w32 { X86MachOp.cmp_rr32 } else { X86MachOp.cmp_rr64 }
+
+        if rhs_imm_opt is imm? do {
             self.node_cmp_imm.set(out_slot, imm);
             self.node_cmp_rhs.set(out_slot, null);
             if not branch_only {
@@ -2268,7 +2406,7 @@ where
                 let cmp_ops = [MachOperand.use_reg(l_r, RegClass.gpr64), MachOperand.imm_i32(imm)];
                 let cmp_id = self
                     .func
-                    .try_push_inst(X86MachOp.cmp_ri32.code(), cmp_ops.as_slice(), .flags = cmp_flags)! {
+                    .try_push_inst(cmp_imm_op.code(), cmp_ops.as_slice(), .flags = cmp_flags)! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
                 var set_flags = MachInstFlags.empty();
@@ -2284,7 +2422,12 @@ where
                 insts.try_push(set_id)!;
             }
         } else {
-            let r_r = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
+            let r_raw = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
+            let r_r = if is_sub32 {
+                self.try_norm_sub32_cmp_reg(insts, r_raw, cmp_bits, is_signed_cmp)!
+            } else {
+                r_raw
+            }
             self.node_cmp_rhs.set(out_slot, r_r);
             self.node_cmp_imm.set(out_slot, null);
             if not branch_only {
@@ -2296,7 +2439,7 @@ where
                     [MachOperand.use_reg(l_r, RegClass.gpr64), MachOperand.use_reg(r_r, RegClass.gpr64)];
                 let cmp_id = self
                     .func
-                    .try_push_inst(X86MachOp.cmp_rr64.code(), cmp_ops.as_slice(), .flags = cmp_flags)! {
+                    .try_push_inst(cmp_rr_op.code(), cmp_ops.as_slice(), .flags = cmp_flags)! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
                 var set_flags = MachInstFlags.empty();

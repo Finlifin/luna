@@ -388,9 +388,11 @@ where
         }
         self.arg_is_sext32.try_reserve(max_arg_len)!;
         self.arg_is_zext32.try_reserve(max_arg_len)!;
+        self.arg_bit_width.try_reserve(max_arg_len)!;
         for _ in 0usize..max_arg_len {
             self.arg_is_sext32.try_push(false)!;
             self.arg_is_zext32.try_push(false)!;
+            self.arg_bit_width.try_push(0u8)!;
         }
         self.node_is_sext32.try_reserve(n_nodes)!;
         self.node_is_zext32.try_reserve(n_nodes)!;
@@ -414,6 +416,11 @@ where
                         if afv.is_region_arg() and afv.slot_index() < max_arg_len {
                             self.arg_is_sext32.set(afv.slot_index(), true);
                             self.arg_is_zext32.set(afv.slot_index(), true);
+                            if graph.packet_val_in(pkt, ai) is init_fv? do {
+                                if self.infer_flow_val_bit_width(graph, init_fv) is bw? do {
+                                    self.arg_bit_width.set(afv.slot_index(), bw.as(u8));
+                                }
+                            }
                         }
                     }
                 }
@@ -464,6 +471,16 @@ where
                                 if FlowValId.new(back_raw) is back_fv? do {
                                     next_s = self.is_sext32_val(init_fv) and self.is_sext32_val(back_fv);
                                     next_z = self.is_zext32_val(init_fv) and self.is_zext32_val(back_fv);
+                                    if self.arg_bit_width.get(aslot).unwrap() == 0u8 {
+                                        let bw_opt =
+                                            self
+                                                .infer_flow_val_bit_width(graph, init_fv)
+                                                .or_else(|| self.infer_flow_val_bit_width(graph, back_fv));
+                                        if bw_opt is bw? do {
+                                            self.arg_bit_width.set(aslot, bw.as(u8));
+                                            changed = true;
+                                        }
+                                    }
                                 }
                             }
                         }

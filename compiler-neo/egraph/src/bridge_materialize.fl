@@ -153,7 +153,8 @@ where
     return false while not hot.flags.no_trap;
     if pkt.aux.len_usize() >= 2usize {
         if graph.packet_aux(pkt, 1usize) is mode_code? do {
-            return false while mode_code == OverflowMode.checked_trap.code();
+            return false while mode_code == OverflowMode.checked_trap.code()
+                or mode_code == OverflowMode.saturating.code();
         }
     }
     true

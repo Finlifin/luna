@@ -652,6 +652,168 @@ where
         self.try_append_pure_opt(comb_op, ty, sh, x)
     }
 
+    fn try_rewrite_add_sub(
+        *self,
+        is_sub: bool,
+        ty: TypeId,
+        lhs: AeNodeId,
+        rhs: AeNodeId,
+        c_lhs: ?u64,
+        c_rhs: ?u64,
+    ) -> ?AeNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and system(),
+    {
+        if is_sub {
+            when {
+                c_rhs == 0u64 => return lhs,
+                lhs.raw_u32() == rhs.raw_u32() => return self.try_add_const_opt(ty, 0u64),
+                else => {},
+            }
+        } else {
+            when {
+                c_rhs == 0u64 => return lhs,
+                c_lhs == 0u64 => return rhs,
+                else => {},
+            }
+        }
+        let ty_mask? = type_all_ones_mask(ty) else { return null; }
+        var has_c2 = false;
+        var side_id = lhs;
+        var c2_raw = 0u64;
+        if c_rhs is rv? do {
+            has_c2 = true;
+            c2_raw = rv;
+        } else if not is_sub {
+            if c_lhs is lv? do {
+                has_c2 = true;
+                side_id = rhs;
+                c2_raw = lv;
+            }
+        }
+        return null while not has_c2;
+        let c2 = bit_and(c2_raw, ty_mask);
+        return null while c2 == 0u64;
+        let s_rep = self.best_of(side_id).unwrap_or(side_id);
+        let sr? = self.row(s_rep) else { return null; }
+        let inner_is_add = sr.sub_op.code() == AeSubOp.int_add.code();
+        let inner_is_sub = sr.sub_op.code() == AeSubOp.int_sub.code();
+        return null while not inner_is_add and not inner_is_sub;
+        let ix? = sr.lhs else { return null; }
+        let iy? = sr.rhs else { return null; }
+        let c1_r = self.const_val_of(iy);
+        let c1_l = self.const_val_of(ix);
+        var has_pair = false;
+        var base_x = ix;
+        var c1_raw = 0u64;
+        if c1_r is rv? do {
+            if c1_l.is_none() {
+                has_pair = true;
+                c1_raw = rv;
+            }
+        } else if inner_is_add {
+            if c1_l is lv? do {
+                has_pair = true;
+                base_x = iy;
+                c1_raw = lv;
+            }
+        }
+        return null while not has_pair;
+        let c1 = bit_and(c1_raw, ty_mask);
+        return null while c1 == 0u64;
+        if is_sub == inner_is_sub {
+            let sum = bit_and(c1.wrapping_add(c2), ty_mask);
+            return base_x while sum == 0u64;
+            let sc? = self.try_add_const_opt(ty, sum) else { return null; }
+            let op = if is_sub { AeSubOp.int_sub } else { AeSubOp.int_add }
+            return self.try_append_pure_opt(op, ty, base_x, sc);
+        }
+        return base_x while c1 == c2;
+        if inner_is_add {
+            if c1 > c2 {
+                let dc? = self.try_add_const_opt(ty, c1 - c2) else { return null; }
+                self.try_append_pure_opt(.int_add, ty, base_x, dc)
+            } else {
+                let dc? = self.try_add_const_opt(ty, c2 - c1) else { return null; }
+                self.try_append_pure_opt(.int_sub, ty, base_x, dc)
+            }
+        } else if c2 > c1 {
+            let dc? = self.try_add_const_opt(ty, c2 - c1) else { return null; }
+            self.try_append_pure_opt(.int_add, ty, base_x, dc)
+        } else {
+            let dc? = self.try_add_const_opt(ty, c1 - c2) else { return null; }
+            self.try_append_pure_opt(.int_sub, ty, base_x, dc)
+        }
+    }
+
+    fn try_rewrite_mul_reassoc(*self, ty: TypeId, side_id: AeNodeId, c2_raw: u64) -> ?AeNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and system(),
+    {
+        let ty_mask? = type_all_ones_mask(ty) else { return null; }
+        let c2 = bit_and(c2_raw, ty_mask);
+        return null while c2 <= 1u64;
+
+        -- Walk `side_id`'s union chain so `(x * 3) * 5` still sees `int_mul(x, 3)` even after `x * 3 => (x << 1) + x`.
+        var cand: ?AeNodeId = side_id;
+        var steps: u32 = 0u32;
+        while cand is nid? do {
+            break while steps >= 8u32;
+            steps += 1u32;
+            let r? = self.row(nid) else { break; }
+            if r.sub_op.code() == AeSubOp.int_mul.code() {
+                if r.lhs is ix? do {
+                    if r.rhs is iy? do {
+                        let c1_r = self.const_val_of(iy);
+                        let c1_l = self.const_val_of(ix);
+                        var has_pair = false;
+                        var base_x = ix;
+                        var c1_raw = 0u64;
+                        if c1_r is rv? do {
+                            if c1_l.is_none() {
+                                has_pair = true;
+                                c1_raw = rv;
+                            }
+                        } else if c1_l is lv? do {
+                            has_pair = true;
+                            base_x = iy;
+                            c1_raw = lv;
+                        }
+                        if has_pair {
+                            let c1 = bit_and(c1_raw, ty_mask);
+                            if c1 > 1u64 {
+                                let prod = bit_and(c1.wrapping_mul(c2), ty_mask);
+                                when {
+                                    prod == 0u64 => return self.try_add_const_opt(ty, 0u64),
+                                    prod == 1u64 => return base_x,
+                                    else => {
+                                        if self.try_rewrite_mul_const(ty, base_x, prod) is sr? do {
+                                            return sr;
+                                        }
+                                        let pc? = self.try_add_const_opt(ty, prod) else { return null; }
+                                        return self.try_append_pure_opt(.int_mul, ty, base_x, pc);
+                                    },
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cand = r.union_next;
+        }
+        null
+    }
+
     fn try_rewrite_mul(
         *self,
         ty: TypeId,
@@ -675,9 +837,15 @@ where
             else => {},
         }
         if c_rhs is rv? do {
+            if self.try_rewrite_mul_reassoc(ty, lhs, rv) is hit? do {
+                return hit;
+            }
             return self.try_rewrite_mul_const(ty, lhs, rv);
         }
         if c_lhs is lv? do {
+            if self.try_rewrite_mul_reassoc(ty, rhs, lv) is hit? do {
+                return hit;
+            }
             return self.try_rewrite_mul_const(ty, rhs, lv);
         }
         null
@@ -818,12 +986,19 @@ where
                 }
             }
         }
-        let mask_c? = c_rhs else { return null; }
-        let lr? = l_row else { return null; }
-        self.try_rewrite_nested_and_or_bextr(ty, l_rep, lr, mask_c)
+        if c_rhs is mask_c? do {
+            if l_row is lr? do {
+                return self.try_rewrite_nested_and_or_bextr(ty, l_rep, lr, mask_c);
+            }
+        } else if c_lhs is mask_c? do {
+            if r_row is rr? do {
+                return self.try_rewrite_nested_and_or_bextr(ty, r_rep, rr, mask_c);
+            }
+        }
+        null
     }
 
-    -- 精确位宽循环左移融合: `(x << k) | (x >> (W - k)) => bit_rotl(x, k)`
+    -- 精确位宽循环左移融合 `(x << k) | (x >> (W - k)) => bit_rotl(x, k)` + 常量重结合 `(x | c1) | c2`
     fn try_rewrite_bit_or(
         *self,
         ty: TypeId,
@@ -840,18 +1015,70 @@ where
                 and kill(self.nodes_view(), self.gvn_view(), .heap)
                 and system(),
     {
+        let all_ones = type_all_ones_mask(ty);
+        let hit_all_ones = if all_ones is ao? do { c_rhs == ao or c_lhs == ao } else { false }
         when {
             c_rhs == 0u64 => return lhs,
             c_lhs == 0u64 => return rhs,
             lhs.raw_u32() == rhs.raw_u32() => return lhs,
+            hit_all_ones => return self.try_add_const_opt(ty, all_ones.unwrap()),
             else => {},
+        }
+        let l_rep = self.best_of(lhs).unwrap_or(lhs);
+        let r_rep = self.best_of(rhs).unwrap_or(rhs);
+        let l_row = self.row(l_rep);
+        let r_row = self.row(r_rep);
+        if all_ones is ty_mask? do {
+            var side_rep = l_rep;
+            var s_row: ?AeNodeHotRow = null;
+            var c2_raw = 0u64;
+            if c_rhs is rv? do {
+                s_row = l_row;
+                c2_raw = rv;
+            } else if c_lhs is lv? do {
+                side_rep = r_rep;
+                s_row = r_row;
+                c2_raw = lv;
+            }
+            if s_row is sr? do {
+                if sr.sub_op.code() == AeSubOp.bit_or.code() {
+                    if sr.lhs is ix? do {
+                        if sr.rhs is iy? do {
+                            let c1_r = self.const_val_of(iy);
+                            let c1_l = self.const_val_of(ix);
+                            var has_pair = false;
+                            var base_x = ix;
+                            var c1_raw = 0u64;
+                            if c1_r is rv? do {
+                                if c1_l.is_none() {
+                                    has_pair = true;
+                                    c1_raw = rv;
+                                }
+                            } else if c1_l is lv? do {
+                                has_pair = true;
+                                base_x = iy;
+                                c1_raw = lv;
+                            }
+                            if has_pair {
+                                let c1 = bit_and(c1_raw, ty_mask);
+                                let c2 = bit_and(c2_raw, ty_mask);
+                                if c1 != 0u64 and c2 != 0u64 {
+                                    let comb = bit_or(c1, c2);
+                                    return self.try_add_const_opt(ty, ty_mask) while comb == ty_mask;
+                                    return side_rep while comb == c1;
+                                    let cc? = self.try_add_const_opt(ty, comb) else { return null; }
+                                    return self.try_append_pure_opt(.bit_or, ty, base_x, cc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         let bw? = bit_width_of_ty(ty) else { return null; }
         let w64 = bw.as(u64);
-        let l_rep = self.best_of(lhs).unwrap_or(lhs);
-        let r_rep = self.best_of(rhs).unwrap_or(rhs);
-        let lr? = self.row(l_rep) else { return null; }
-        let rr? = self.row(r_rep) else { return null; }
+        let lr? = l_row else { return null; }
+        let rr? = r_row else { return null; }
         return null while lr.sub_op.code() != AeSubOp.bit_shl.code()
             or rr.sub_op.code() != AeSubOp.bit_shr.code();
         let lx? = lr.lhs else { return null; }
@@ -863,6 +1090,67 @@ where
         let rv? = self.const_val_of(rk) else { return null; }
         return null while kv == 0u64 or kv >= w64 or kv + rv != w64;
         self.try_append_pure_opt(.bit_rotl, ty, lx, lk)
+    }
+
+    fn try_rewrite_bit_xor(
+        *self,
+        ty: TypeId,
+        lhs: AeNodeId,
+        rhs: AeNodeId,
+        c_lhs: ?u64,
+        c_rhs: ?u64,
+    ) -> ?AeNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and system(),
+    {
+        when {
+            lhs.raw_u32() == rhs.raw_u32() => return self.try_add_const_opt(ty, 0u64),
+            c_rhs == 0u64 => return lhs,
+            c_lhs == 0u64 => return rhs,
+            else => {},
+        }
+        let ty_mask? = type_all_ones_mask(ty) else { return null; }
+        let (side_id, c2_raw) = if c_rhs is rv? do {
+            (lhs, rv)
+        } else if c_lhs is lv? do {
+            (rhs, lv)
+        } else {
+            return null;
+        }
+        let c2 = bit_and(c2_raw, ty_mask);
+        return null while c2 == 0u64;
+        let s_rep = self.best_of(side_id).unwrap_or(side_id);
+        let sr? = self.row(s_rep) else { return null; }
+        return null while sr.sub_op.code() != AeSubOp.bit_xor.code();
+        let ix? = sr.lhs else { return null; }
+        let iy? = sr.rhs else { return null; }
+        let c1_r = self.const_val_of(iy);
+        let c1_l = self.const_val_of(ix);
+        var has_pair = false;
+        var base_x = ix;
+        var c1_raw = 0u64;
+        if c1_r is rv? do {
+            if c1_l.is_none() {
+                has_pair = true;
+                c1_raw = rv;
+            }
+        } else if c1_l is lv? do {
+            has_pair = true;
+            base_x = iy;
+            c1_raw = lv;
+        }
+        return null while not has_pair;
+        let c1 = bit_and(c1_raw, ty_mask);
+        return null while c1 == 0u64;
+        let comb = bit_xor(c1, c2);
+        return base_x while comb == 0u64;
+        let cc? = self.try_add_const_opt(ty, comb) else { return null; }
+        self.try_append_pure_opt(.bit_xor, ty, base_x, cc)
     }
 
     -- 单遍添加二元节点 + 立即应用定向急切代数/位向量规则，经无环 Union 链挂接等价最优解
@@ -901,29 +1189,13 @@ where
         }
 
         let simplified: ?AeNodeId = sub match {
-            .int_add =>
-                when {
-                    c_rhs == 0u64 => lhs,
-                    c_lhs == 0u64 => rhs,
-                    else => null,
-                },
-            .int_sub =>
-                when {
-                    c_rhs == 0u64 => lhs,
-                    lhs.raw_u32() == rhs.raw_u32() => self.try_add_const_opt(ty, 0u64),
-                    else => null,
-                },
+            .int_add => self.try_rewrite_add_sub(false, ty, lhs, rhs, c_lhs, c_rhs),
+            .int_sub => self.try_rewrite_add_sub(true, ty, lhs, rhs, c_lhs, c_rhs),
             .int_mul => self.try_rewrite_mul(ty, lhs, rhs, c_lhs, c_rhs),
             .int_udiv or .int_urem => self.try_rewrite_udiv_urem(sub, ty, lhs, c_rhs),
             .int_sdiv => if c_rhs == 1u64 { lhs } else { null },
             .int_srem => if c_rhs == 1u64 { self.try_add_const_opt(ty, 0u64) } else { null },
-            .bit_xor =>
-                when {
-                    lhs.raw_u32() == rhs.raw_u32() => self.try_add_const_opt(ty, 0u64),
-                    c_rhs == 0u64 => lhs,
-                    c_lhs == 0u64 => rhs,
-                    else => null,
-                },
+            .bit_xor => self.try_rewrite_bit_xor(ty, lhs, rhs, c_lhs, c_rhs),
             .bit_and => self.try_rewrite_bit_and(ty, lhs, rhs, c_lhs, c_rhs),
             .bit_or => self.try_rewrite_bit_or(ty, lhs, rhs, c_lhs, c_rhs),
             _ => null,

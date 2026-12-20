@@ -24,6 +24,9 @@ use luna_mach_ir.{
     MachErr,
     MachFunc,
     MachInstId,
+    MachOperand,
+    PReg,
+    PhysLoc,
     RegTargetConfig,
     compute_frame_layout,
     compute_ipra_summary,
@@ -164,9 +167,327 @@ where
 {
     for ci in 0usize..func.edge_copies.len() {
         let ec = func.edge_copies.get(ci).unwrap();
-        return true while ec.from_block == from_bb and ec.to_block == to_bb;
+        return true while ec.from_block == from_bb and ec.to_block == to_bb and ec.src != ec.dst;
     }
     false
+}
+
+pure fn preg_bit_masks(p: PReg) -> Tuple<u16, u32> {
+    p match {
+        .gpr { hw } => (builtin.math.wrapping_shl(1u16, hw.as(u32)), 0u32),
+        .vec { hw } => (0u16, builtin.math.wrapping_shl(1u32, hw.as(u32))),
+        _ => (0u16, 0u32),
+    }
+}
+
+fn operand_phys_reg(func: *MachFunc<.A = FA, .allocator = fa>, op: MachOperand) -> ?PReg
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    if op.as_fixed_preg() is fp? do {
+        return fp;
+    }
+    let v? = op.as_vreg() else { return null; }
+    let loc? = func.assigned_loc(v) else { return null; }
+    loc.as_reg()
+}
+
+fn apply_phys_move_backward(src: PhysLoc, dst: PhysLoc, gpr_mask: *u16, vec_mask: *u32) {
+    return while src == dst;
+    if dst.as_reg() is dp? do {
+        let (dg, dv) = preg_bit_masks(dp);
+        gpr_mask.* = builtin.math.bit_and(gpr_mask.*, builtin.math.bit_xor(0xFFFFu16, dg));
+        vec_mask.* = builtin.math.bit_and(vec_mask.*, builtin.math.bit_xor(0xFFFF_FFFFu32, dv));
+    }
+    if src.as_reg() is sp? do {
+        let (sg, sv) = preg_bit_masks(sp);
+        gpr_mask.* = builtin.math.bit_or(gpr_mask.*, sg);
+        vec_mask.* = builtin.math.bit_or(vec_mask.*, sv);
+    }
+}
+
+fn apply_edge_copies_backward(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    from_bb: MachBlockId,
+    to_bb: MachBlockId,
+    gpr_mask: *u16,
+    vec_mask: *u32,
+)
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    var ci = func.edge_copies.len();
+    while ci > 0usize {
+        ci -= 1usize;
+        let ec = func.edge_copies.get(ci).unwrap();
+        if ec.from_block == from_bb and ec.to_block == to_bb {
+            apply_phys_move_backward(ec.src, ec.dst, gpr_mask, vec_mask);
+        }
+    }
+}
+
+{-
+    Exact post-RA backward physical-register liveness fixpoint over `MachFunc.blocks`.
+    Conservatively falls back to all-live `(0xFFFF, 0xFFFF_FFFF)` if iteration cap is hit.
+-}
+fn try_compute_block_phys_live_in(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+) -> !AllocErr Tuple<Vec<u16, .A = A, .allocator = alloc>, Vec<u32, .A = A, .allocator = alloc>>
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n_blocks = func.block_count();
+    var live_in_gpr = Vec<u16, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
+    var live_in_vec = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
+    for _ in 0usize..n_blocks {
+        live_in_gpr.try_push(0u16)!;
+        live_in_vec.try_push(0u32)!;
+    }
+    let max_iters = n_blocks + 8usize;
+    var converged = false;
+    for _iter in 0usize..max_iters {
+        var changed = false;
+        var bi = n_blocks;
+        while bi > 0usize {
+            bi -= 1usize;
+            let b_id = MachBlockId.from_index(bi).unwrap();
+            var g_live = 0u16;
+            var v_live = 0u32;
+            let succs = func.block_succ_slice(b_id);
+            for si in 0usize..succs.len() {
+                let sbb = succs[si].*;
+                var sg = live_in_gpr.get(sbb.index()).unwrap();
+                var sv = live_in_vec.get(sbb.index()).unwrap();
+                apply_edge_copies_backward(func, b_id, sbb, sg.ref, sv.ref);
+                g_live = builtin.math.bit_or(g_live, sg);
+                v_live = builtin.math.bit_or(v_live, sv);
+            }
+            let inst_slice = func.block_inst_slice(b_id);
+            var pos = inst_slice.len();
+            while pos > 0usize {
+                pos -= 1usize;
+                var ei = func.edits.len();
+                while ei > 0usize {
+                    ei -= 1usize;
+                    let ed = func.edits.get(ei).unwrap();
+                    if ed.block == b_id and ed.pos_in_block == pos.as(u32) and not ed.before_inst {
+                        apply_phys_move_backward(ed.src, ed.dst, g_live.ref, v_live.ref);
+                    }
+                }
+                let inst_id = inst_slice[pos].*;
+                if func.inst_row(inst_id) is row? do {
+                    let ops = func.inst_operands(inst_id);
+                    for oi in 0usize..ops.len() {
+                        let op = ops[oi].*;
+                        if op.is_def() or op.role == .clobber_preg {
+                            if operand_phys_reg(func, op) is dp? do {
+                                let (dg, dv) = preg_bit_masks(dp);
+                                g_live = builtin.math.bit_and(g_live, builtin.math.bit_xor(0xFFFFu16, dg));
+                                v_live =
+                                    builtin.math.bit_and(v_live, builtin.math.bit_xor(0xFFFF_FFFFu32, dv));
+                            }
+                        }
+                    }
+                    for oi in 0usize..ops.len() {
+                        let op = ops[oi].*;
+                        if op.is_use() {
+                            if operand_phys_reg(func, op) is sp? do {
+                                let (sg, sv) = preg_bit_masks(sp);
+                                g_live = builtin.math.bit_or(g_live, sg);
+                                v_live = builtin.math.bit_or(v_live, sv);
+                            }
+                        }
+                    }
+                    if X86MachOp.from_code(row.opcode) is mop? do {
+                        if mop == .ret {
+                            -- Conservatively preserve scalar/vector ABI return registers (`rax`, `rdx`, `xmm0`, `xmm1`).
+                            g_live = builtin.math.bit_or(g_live, 0x0005u16);
+                            v_live = builtin.math.bit_or(v_live, 0x0003u32);
+                        } else if mop == .jmp_sym or mop == .jmp_r {
+                            -- Tail-call jump may read any SysV/FlurryFast argument register.
+                            g_live = builtin.math.bit_or(g_live, 0x03C7u16);
+                            v_live = builtin.math.bit_or(v_live, 0x00FFu32);
+                        }
+                    }
+                }
+                var bi_e = func.edits.len();
+                while bi_e > 0usize {
+                    bi_e -= 1usize;
+                    let ed = func.edits.get(bi_e).unwrap();
+                    if ed.block == b_id and ed.pos_in_block == pos.as(u32) and ed.before_inst {
+                        apply_phys_move_backward(ed.src, ed.dst, g_live.ref, v_live.ref);
+                    }
+                }
+            }
+            let old_g = live_in_gpr.get(bi).unwrap();
+            let old_v = live_in_vec.get(bi).unwrap();
+            if g_live != old_g or v_live != old_v {
+                live_in_gpr.set(bi, g_live);
+                live_in_vec.set(bi, v_live);
+                changed = true;
+            }
+        }
+        if not changed {
+            converged = true;
+            break;
+        }
+    }
+    if not converged {
+        for bi in 0usize..n_blocks {
+            live_in_gpr.set(bi, 0xFFFFu16);
+            live_in_vec.set(bi, 0xFFFF_FFFFu32);
+        }
+    }
+    (live_in_gpr, live_in_vec)
+}
+
+fn has_non_noop_edit_at(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    b_id: MachBlockId,
+    pos: usize,
+    before_inst: bool,
+) -> bool
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    for ei in 0usize..func.edits.len() {
+        let ed = func.edits.get(ei).unwrap();
+        return true while ed.block == b_id
+            and ed.pos_in_block == pos.as(u32)
+            and ed.before_inst == before_inst
+            and ed.src != ed.dst;
+    }
+    false
+}
+
+{-
+    If block `b_id` ends in `[cmp?, jcc(taken_bb), jmp(fall_bb)]` and every non-noop
+    register edge copy on `(b_id -> taken_bb)` writes ONLY registers that are provably
+    dead along `(b_id -> fall_bb)` (including `fall_bb` live-ins), return
+    `Some((hoist_before_pos, taken_bb))` so `emit_mach` emits a single conditional
+    branch (`cmp; jcc taken_bb` macro-fused when `cmp` is independent of the hoisted
+    moves, or `cmp; mov; jcc taken_bb` since `mov`/`vmovdqu` never modify EFLAGS!).
+-}
+fn plan_taken_edge_hoist(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    b_id: MachBlockId,
+    inst_slice: Slice<MachInstId>,
+    live_in_gpr: Slice<u16>,
+    live_in_vec: Slice<u32>,
+) -> ?Tuple<usize, MachBlockId>
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    let inst_len = inst_slice.len();
+    return null while inst_len < 2usize;
+    let jcc_pos = inst_len - 2usize;
+    let jmp_pos = inst_len - 1usize;
+
+    let jcc_id = inst_slice[jcc_pos].*;
+    let jmp_id = inst_slice[jmp_pos].*;
+    let jcc_row? = func.inst_row(jcc_id) else { return null; }
+    let jmp_row? = func.inst_row(jmp_id) else { return null; }
+    return null while not jcc_row.flags.is_terminator or not jmp_row.flags.is_terminator;
+    let jcc_op? = X86MachOp.from_code(jcc_row.opcode) else { return null; }
+    let jmp_op? = X86MachOp.from_code(jmp_row.opcode) else { return null; }
+    return null while not (jcc_op == .jcc_cc or jcc_op == .jcc_nz or jcc_op == .jcc_z) or jmp_op != .jmp;
+
+    let jcc_ops = func.inst_operands(jcc_id);
+    let jmp_ops = func.inst_operands(jmp_id);
+    return null while jcc_ops.is_empty() or jmp_ops.is_empty();
+    let taken_bb? = jcc_ops[0usize].*.as_block() else { return null; }
+    let fall_bb? = jmp_ops[0usize].*.as_block() else { return null; }
+    return null while taken_bb == fall_bb;
+    return null while not has_edge_copies_for(func, b_id, taken_bb);
+    return null while has_non_noop_edit_at(func, b_id, jcc_pos, true)
+        or has_non_noop_edit_at(func, b_id, jcc_pos, false)
+        or has_non_noop_edit_at(func, b_id, jmp_pos, true);
+
+    var taken_dst_gpr = 0u16;
+    var taken_dst_vec = 0u32;
+    var taken_src_gpr = 0u16;
+    var taken_src_vec = 0u32;
+    for ci in 0usize..func.edge_copies.len() {
+        let ec = func.edge_copies.get(ci).unwrap();
+        continue while ec.from_block != b_id or ec.to_block != taken_bb or ec.src == ec.dst;
+
+        -- Only hoist pure register-destination moves (zero memory store side effects on fallthrough!).
+        let dp? = ec.dst.as_reg() else { return null; }
+        let (dg, dv) = preg_bit_masks(dp);
+        taken_dst_gpr = builtin.math.bit_or(taken_dst_gpr, dg);
+        taken_dst_vec = builtin.math.bit_or(taken_dst_vec, dv);
+        if ec.src.as_reg() is sp? do {
+            let (sg, sv) = preg_bit_masks(sp);
+            taken_src_gpr = builtin.math.bit_or(taken_src_gpr, sg);
+            taken_src_vec = builtin.math.bit_or(taken_src_vec, sv);
+        }
+    }
+
+    var fall_live_gpr = live_in_gpr[fall_bb.index()].*;
+    var fall_live_vec = live_in_vec[fall_bb.index()].*;
+    apply_edge_copies_backward(func, b_id, fall_bb, fall_live_gpr.ref, fall_live_vec.ref);
+    return null while builtin.math.bit_and(taken_dst_gpr, fall_live_gpr) != 0u16
+        or builtin.math.bit_and(taken_dst_vec, fall_live_vec) != 0u32;
+
+    -- Upgrade: hoist BEFORE immediately preceding macro-fusible `cmp`/`test` when disjoint,
+    -- preserving hardware `cmp + jcc` macro-fusion on Intel/AMD!
+    var hoist_pos = jcc_pos;
+    if jcc_pos >= 1usize and not has_non_noop_edit_at(func, b_id, jcc_pos - 1usize, false) {
+        let prev_id = inst_slice[jcc_pos - 1usize].*;
+        if func.inst_row(prev_id) is prev_row? do {
+            if prev_row.flags.defs_flags and prev_row.flags.is_macro_fusible {
+                var prev_use_gpr = 0u16;
+                var prev_use_vec = 0u32;
+                var prev_def_gpr = 0u16;
+                var prev_def_vec = 0u32;
+                let prev_ops = func.inst_operands(prev_id);
+                for oi in 0usize..prev_ops.len() {
+                    let op = prev_ops[oi].*;
+                    if op.is_use() {
+                        if operand_phys_reg(func, op) is sp? do {
+                            let (sg, sv) = preg_bit_masks(sp);
+                            prev_use_gpr = builtin.math.bit_or(prev_use_gpr, sg);
+                            prev_use_vec = builtin.math.bit_or(prev_use_vec, sv);
+                        }
+                    }
+                    if op.is_def() or op.role == .clobber_preg {
+                        if operand_phys_reg(func, op) is dp? do {
+                            let (dg, dv) = preg_bit_masks(dp);
+                            prev_def_gpr = builtin.math.bit_or(prev_def_gpr, dg);
+                            prev_def_vec = builtin.math.bit_or(prev_def_vec, dv);
+                        }
+                    }
+                }
+                let dst_hit_prev =
+                    builtin.math.bit_and(taken_dst_gpr, builtin.math.bit_or(prev_use_gpr, prev_def_gpr))
+                        != 0u16
+                        or builtin
+                            .math
+                            .bit_and(taken_dst_vec, builtin.math.bit_or(prev_use_vec, prev_def_vec))
+                            != 0u32;
+                let src_hit_prev_def =
+                    builtin.math.bit_and(taken_src_gpr, prev_def_gpr) != 0u16
+                        or builtin.math.bit_and(taken_src_vec, prev_def_vec) != 0u32;
+                if not dst_hit_prev and not src_hit_prev_def {
+                    hoist_pos = jcc_pos - 1usize;
+                }
+            }
+        }
+    }
+    (hoist_pos, taken_bb)
 }
 
 fn try_handle_term_edge_split(
@@ -229,6 +550,8 @@ fn try_emit_block_body(
     b_id: MachBlockId,
     bi: usize,
     bb_labels: Slice<LabelId>,
+    live_in_gpr: Slice<u16>,
+    live_in_vec: Slice<u32>,
     saved_regs: Slice<Gpr64>,
     has_frame: bool,
     emit_vzeroupper: bool,
@@ -244,6 +567,7 @@ where
     quote alloc: lift *A,
 {
     let inst_slice = func.block_inst_slice(b_id);
+    let hoist_plan = plan_taken_edge_hoist(func, b_id, inst_slice, live_in_gpr, live_in_vec);
     for pos in 0usize..inst_slice.len() {
         for ei in 0usize..func.edits.len() {
             let ed = func.edits.get(ei).unwrap();
@@ -251,9 +575,21 @@ where
                 try_emit_phys_move(func, code, ed.src, ed.dst, ed.reg_class)!;
             }
         }
+        var skip_split_for_hoisted_jcc = false;
+        if hoist_plan is (hoist_pos, hoisted_taken_bb)? do {
+            if pos == hoist_pos {
+                try_emit_edge_copies_for(func, b_id, hoisted_taken_bb, code)!;
+            }
+            if pos + 2usize == inst_slice.len() {
+                skip_split_for_hoisted_jcc = true;
+            }
+        }
         let inst_id = inst_slice[pos].*;
-        let handled =
-            try_handle_term_edge_split(func, b_id, bi, pos, inst_slice.len(), inst_id, bb_labels, code)!;
+        let handled = if skip_split_for_hoisted_jcc {
+            false
+        } else {
+            try_handle_term_edge_split(func, b_id, bi, pos, inst_slice.len(), inst_id, bb_labels, code)!
+        }
         if not handled {
             try_emit_mach_inst(
                 func,
@@ -499,6 +835,9 @@ where
         bb_labels.try_push(map_enc(code.try_alloc_label())!)!;
     }
 
+    let (live_in_gpr, live_in_vec) =
+        try_compute_block_phys_live_in<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func)!;
+
     let emit_vzeroupper =
         ipra_mach.vec_clobber_mask != 0u32 and (func.call_conv.* == .sysv64 or func.call_conv.* == .c_abi);
     var bb_layout = Vec<BbLayoutEntry, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
@@ -532,6 +871,8 @@ where
             b_id,
             bi,
             bb_labels.as_slice(),
+            live_in_gpr.as_slice(),
+            live_in_vec.as_slice(),
             saved_regs.as_slice(),
             has_frame,
             emit_vzeroupper,

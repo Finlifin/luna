@@ -58,9 +58,17 @@ where
         }
         let orig_r = self.try_get_val_vreg(orig_v, RegClass.gpr64)!;
         let already_ext = if is_signed { self.is_sext32_val(orig_v) } else { self.is_zext32_val(orig_v) }
+        var cached_ext: ?VReg = null;
+        if already_ext {
+            cached_ext = orig_r;
+        } else if is_signed {
+            cached_ext = self.lookup_block_sext32(orig_v);
+        } else {
+            cached_ext = self.lookup_block_zext32(orig_v);
+        }
         let ext_op = if is_signed { X86MachOp.movsxd_rr } else { X86MachOp.mov_rr32 }
         if exact32 {
-            if already_ext {
+            if cached_ext is reused_r? do {
                 var cf = MachInstFlags.empty();
                 cf.is_copy = true;
                 let cid = self
@@ -69,7 +77,7 @@ where
                         X86MachOp.mov_rr64.code(),
                         [
                             MachOperand.def_reg(dst, RegClass.gpr64),
-                            MachOperand.use_reg(orig_r, RegClass.gpr64),
+                            MachOperand.use_reg(reused_r, RegClass.gpr64),
                         ]
                             .as_slice(),
                         .flags = cf,
@@ -91,6 +99,11 @@ where
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
                 insts.try_push(eid)!;
+                if is_signed {
+                    self.try_record_block_sext32(orig_v, dst)!;
+                } else {
+                    self.try_record_block_zext32(orig_v, dst)!;
+                }
             }
         } else if not is_signed {
             -- Unsigned `(x << 32) >>u (32 + rem_sh)` (`rem_sh in 1..31`):
@@ -115,27 +128,8 @@ where
             }
             insts.try_push(sid)!;
         } else {
-            let ext_v = if already_ext {
-                self.try_copy_gpr(insts, orig_r)!
-            } else {
-                let tmp = self.func.try_new_vreg(RegClass.gpr64)! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
-                let eid = self
-                    .func
-                    .try_push_inst(
-                        ext_op.code(),
-                        [
-                            MachOperand.def_reg(tmp, RegClass.gpr64),
-                            MachOperand.use_reg(orig_r, RegClass.gpr64),
-                        ]
-                            .as_slice(),
-                    )! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
-                insts.try_push(eid)!;
-                tmp
-            }
+            let ext_base = self.try_get_or_emit_ext32(insts, orig_v, orig_r, true)!;
+            let ext_v = self.try_copy_gpr(insts, ext_base)!;
             let sh_op = X86MachOp.sar_ri8;
             var sf = MachInstFlags.empty();
             sf.is_two_addr = true;
@@ -186,14 +180,20 @@ where
             return true;
         }
         let other_r = self.try_get_val_vreg(other_v, RegClass.gpr64)!;
+        var reused_z: ?VReg = null;
         if self.is_zext32_val(other_v) {
+            reused_z = other_r;
+        } else {
+            reused_z = self.lookup_block_zext32(other_v);
+        }
+        if reused_z is rz? do {
             var cf = MachInstFlags.empty();
             cf.is_copy = true;
             let cid = self
                 .func
                 .try_push_inst(
                     X86MachOp.mov_rr64.code(),
-                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(other_r, RegClass.gpr64)]
+                    [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(rz, RegClass.gpr64)]
                         .as_slice(),
                     .flags = cf,
                 )! {
@@ -211,6 +211,7 @@ where
                 _ => return error X86CodegenErr.MachIrFailure,
             }
             insts.try_push(mid)!;
+            self.try_record_block_zext32(other_v, dst)!;
         }
         self.node_is_zext32.set(out_slot, true);
         true
@@ -226,7 +227,6 @@ where
         out_slot: usize,
     ) -> ![AllocErr, X86CodegenErr] void {
         let is_signed = bin_op == .int_mulhi_s32;
-        let ext_op = if is_signed { X86MachOp.movsxd_rr } else { X86MachOp.mov_rr32 }
         let sh_op = if is_signed { X86MachOp.sar_ri8 } else { X86MachOp.shr_ri8 }
         let lc_opt = self.node_const_u64_of(lhs_v);
         let rc_opt = self.node_const_u64_of(rhs_v);
@@ -251,11 +251,6 @@ where
                 c_u64,
             ) = if rc_opt is rc? do { (lhs_v, rhs_v, rc) } else { (rhs_v, lhs_v, lc_opt.unwrap()) }
             let var_r = self.try_get_val_vreg(var_v, RegClass.gpr64)!;
-            let var_already_ext = if is_signed {
-                self.is_sext32_val(var_v)
-            } else {
-                self.is_zext32_val(var_v)
-            }
             let m_u32 = builtin.math.bit_and(c_u64, 0xFFFF_FFFFu64);
             let prod = self.func.try_new_vreg(RegClass.gpr64)! {
                 _ => return error X86CodegenErr.MachIrFailure,
@@ -264,27 +259,7 @@ where
             -- `s32` magic multiplier ALWAYS fits in signed `i32` (`imul_rri32`);
             -- `u32` fits in `imul_rri32` iff bit 31 is 0 (`<= 0x7FFF_FFFF`).
             if is_signed or m_u32 <= 0x7FFF_FFFFu64 {
-                let a_ext = if var_already_ext {
-                    var_r
-                } else {
-                    let tmp = self.func.try_new_vreg(RegClass.gpr64)! {
-                        _ => return error X86CodegenErr.MachIrFailure,
-                    }
-                    let id0 = self
-                        .func
-                        .try_push_inst(
-                            ext_op.code(),
-                            [
-                                MachOperand.def_reg(tmp, RegClass.gpr64),
-                                MachOperand.use_reg(var_r, RegClass.gpr64),
-                            ]
-                                .as_slice(),
-                        )! {
-                        _ => return error X86CodegenErr.MachIrFailure,
-                    }
-                    insts.try_push(id0)!;
-                    tmp
-                }
+                let a_ext = self.try_get_or_emit_ext32(insts, var_v, var_r, is_signed)!;
                 let m_i32 = c_u64'bitvec[0..32].as(i32);
                 var mf = MachInstFlags.empty();
                 mf.defs_flags = true;
@@ -306,27 +281,8 @@ where
             } else {
                 -- `u32` constant with bit 31 set (`>= 0x8000_0000`): reuse already-zext32
                 -- hoisted `const_v` (5B `mov_ri32`) with ZERO `mov_rr32` on the constant!
-                let a_ext = if var_already_ext {
-                    self.try_copy_gpr(insts, var_r)!
-                } else {
-                    let tmp = self.func.try_new_vreg(RegClass.gpr64)! {
-                        _ => return error X86CodegenErr.MachIrFailure,
-                    }
-                    let id0 = self
-                        .func
-                        .try_push_inst(
-                            X86MachOp.mov_rr32.code(),
-                            [
-                                MachOperand.def_reg(tmp, RegClass.gpr64),
-                                MachOperand.use_reg(var_r, RegClass.gpr64),
-                            ]
-                                .as_slice(),
-                        )! {
-                        _ => return error X86CodegenErr.MachIrFailure,
-                    }
-                    insts.try_push(id0)!;
-                    tmp
-                }
+                let a_base = self.try_get_or_emit_ext32(insts, var_v, var_r, false)!;
+                let a_ext = self.try_copy_gpr(insts, a_base)!;
                 let b_ext = if c_u64 == m_u32 {
                     self.try_get_val_vreg(const_v, RegClass.gpr64)!
                 } else {
@@ -379,44 +335,9 @@ where
         }
         let l_r = self.try_get_val_vreg(lhs_v, RegClass.gpr64)!;
         let r_r = self.try_get_val_vreg(rhs_v, RegClass.gpr64)!;
-        let l_ext_done = if is_signed { self.is_sext32_val(lhs_v) } else { self.is_zext32_val(lhs_v) }
-        let r_ext_done = if is_signed { self.is_sext32_val(rhs_v) } else { self.is_zext32_val(rhs_v) }
-        let a_ext = if l_ext_done {
-            self.try_copy_gpr(insts, l_r)!
-        } else {
-            let tmp = self.func.try_new_vreg(RegClass.gpr64)! {
-                _ => return error X86CodegenErr.MachIrFailure,
-            }
-            let id0 = self
-                .func
-                .try_push_inst(
-                    ext_op.code(),
-                    [MachOperand.def_reg(tmp, RegClass.gpr64), MachOperand.use_reg(l_r, RegClass.gpr64)]
-                        .as_slice(),
-                )! {
-                _ => return error X86CodegenErr.MachIrFailure,
-            }
-            insts.try_push(id0)!;
-            tmp
-        }
-        let b_ext = if r_ext_done {
-            r_r
-        } else {
-            let tmp = self.func.try_new_vreg(RegClass.gpr64)! {
-                _ => return error X86CodegenErr.MachIrFailure,
-            }
-            let id1 = self
-                .func
-                .try_push_inst(
-                    ext_op.code(),
-                    [MachOperand.def_reg(tmp, RegClass.gpr64), MachOperand.use_reg(r_r, RegClass.gpr64)]
-                        .as_slice(),
-                )! {
-                _ => return error X86CodegenErr.MachIrFailure,
-            }
-            insts.try_push(id1)!;
-            tmp
-        }
+        let a_base = self.try_get_or_emit_ext32(insts, lhs_v, l_r, is_signed)!;
+        let a_ext = self.try_copy_gpr(insts, a_base)!;
+        let b_ext = self.try_get_or_emit_ext32(insts, rhs_v, r_r, is_signed)!;
         let prod = self.func.try_new_vreg(RegClass.gpr64)! {
             _ => return error X86CodegenErr.MachIrFailure,
         }

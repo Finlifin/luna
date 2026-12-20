@@ -597,10 +597,10 @@ where
         -- 预符号扩展 32 位魔数乘子至 64 位，令负乘子（如 1000003 的 -2043167482）直接落入 i32 立即数范围！
         let m_bits = cfg.multiplier.as(i64)'bitvec.as(u64);
         let m_app = eg.try_add_const(ty, m_bits)!;
-        let hi_app = try_add_pure_bin(eg, .int_mulhi_s32, ty, l_app, m_app)!;
         let c63 = eg.try_add_const(ty, 63u64)!;
         if not cfg.add_fixup and not cfg.sub_fixup {
             -- hi 已由 int_mulhi_s32 精确符号扩展至 64 位，直接 bit_sar(hi, s) + bit_shr(hi, 63)！
+            let hi_app = try_add_pure_bin(eg, .int_mulhi_s32, ty, l_app, m_app)!;
             let q0 = if cfg.shift == 0u8 {
                 hi_app
             } else {
@@ -610,23 +610,31 @@ where
             let sign = try_add_pure_bin(eg, .bit_shr, ty, hi_app, c63)!;
             return try_add_pure_bin(eg, .int_add, ty, q0, sign)!;
         }
-        let t_app = if cfg.add_fixup {
-            try_add_pure_bin(eg, .int_add, ty, hi_app, l_app)!
-        } else {
-            try_add_pure_bin(eg, .int_sub, ty, hi_app, l_app)!
-        }
 
-        -- 共享 t_sext = (t << 32) >>s 32，精确对齐后端单指令 movsxd 融合（shift==0 时省掉整条 sar 指令！）
-        let c32 = eg.try_add_const(ty, 32u64)!;
-        let t_sh = try_add_pure_bin(eg, .bit_shl, ty, t_app, c32)!;
-        let t_sext = try_add_pure_bin(eg, .bit_sar, ty, t_sh, c32)!;
+        -- 先对输入做唯一一次符号扩展 l_sext = (x << 32) >>s 32（跨 mulhi_s32、add/sub_fixup 与 srem 哈希共享！）。
+        -- 数学不变量：对任意 sext32 的 x ∈ [-2^31, 2^31-1]，add_fixup（M < 0 时 hi + x）与
+        -- sub_fixup（M > 0 时 hi - x）在 64 位有符号算术下恒落于 [-2^31, 2^31-1]，省去后续冗余 movsxd！
+        let l_root = eg.find(l_app.class_id);
+        let l_sext = if is_class_sign_extended_i32(eg, l_root) {
+            l_app
+        } else {
+            let c32 = eg.try_add_const(ty, 32u64)!;
+            let l_sh = try_add_pure_bin(eg, .bit_shl, ty, l_app, c32)!;
+            try_add_pure_bin(eg, .bit_sar, ty, l_sh, c32)!
+        }
+        let hi_app = try_add_pure_bin(eg, .int_mulhi_s32, ty, l_app, m_app)!;
+        let t_app = if cfg.add_fixup {
+            try_add_pure_bin(eg, .int_add, ty, hi_app, l_sext)!
+        } else {
+            try_add_pure_bin(eg, .int_sub, ty, hi_app, l_sext)!
+        }
         let q0 = if cfg.shift == 0u8 {
-            t_sext
+            t_app
         } else {
             let s_app = eg.try_add_const(ty, cfg.shift.as(u64))!;
-            try_add_pure_bin(eg, .bit_sar, ty, t_sext, s_app)!
+            try_add_pure_bin(eg, .bit_sar, ty, t_app, s_app)!
         }
-        let sign = try_add_pure_bin(eg, .bit_shr, ty, t_sext, c63)!;
+        let sign = try_add_pure_bin(eg, .bit_shr, ty, t_app, c63)!;
         return try_add_pure_bin(eg, .int_add, ty, q0, sign)!;
     }
 
@@ -914,13 +922,94 @@ where
         eff_l == 1u64 => return try_union_if_distinct(eg, pc, p_app, r_app)!,
         else => {},
     }
+    var added: u32 = 0u32;
     if eff_r is rv? do {
-        return try_saturate_mul_const(eg, pc, p_app, row.ty, l_app, rv)!;
+        added += try_saturate_mul_reassoc(eg, pc, p_app, row.ty, l_root, rv)!;
+        added += try_saturate_mul_const(eg, pc, p_app, row.ty, l_app, rv)!;
+        return added;
     }
     if eff_l is lv? do {
-        return try_saturate_mul_const(eg, pc, p_app, row.ty, r_app, lv)!;
+        added += try_saturate_mul_reassoc(eg, pc, p_app, row.ty, r_root, lv)!;
+        added += try_saturate_mul_const(eg, pc, p_app, row.ty, r_app, lv)!;
+        return added;
     }
     0u32
+}
+
+-- 精确位宽常量乘法重结合: `(x * c1) * c2 => x * wrap(c1 * c2)`
+fn try_saturate_mul_reassoc(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    pc: EClassId,
+    p_app: AppliedId,
+    ty: TypeId,
+    side_root: EClassId,
+    c2_raw: u64,
+) -> ![AllocErr, EGraphErr] u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(eg, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                eg.classes_view(),
+                eg.nodes_view(),
+                eg.uf_view(),
+                eg.uf_undo_view(),
+                eg.class_undo_view(),
+                eg.node_undo_view(),
+                eg.pending_view(),
+                .heap,
+            )
+            and system(),
+{
+    let ty_mask? = type_all_ones_mask(ty) else { return 0u32; }
+    let c2 = bit_and(c2_raw, ty_mask);
+    return 0u32 while c2 <= 1u64;
+    let scrow? = eg.class_row(side_root) else { return 0u32; }
+    var added: u32 = 0u32;
+    var cur = scrow.node_head;
+    while cur is snid? do {
+        let snr = eg.node_row(snid).unwrap();
+        cur = snr.next_in_class;
+        continue while snr.sub_op.code() != AeSubOp.int_mul.code();
+        let sl_c? = snr.lhs_class else { continue; }
+        let sr_c? = snr.rhs_class else { continue; }
+        let sl_root = eg.find(sl_c);
+        let sr_root = eg.find(sr_c);
+        let c1_r = class_const_val(eg, sr_root);
+        let c1_l = class_const_val(eg, sl_root);
+        var has_pair = false;
+        var x_app = AppliedId { class_id: sl_root, slots: snr.lhs_slots }
+        var c1_raw = 0u64;
+        if c1_r is rv? do {
+            if c1_l.is_none() {
+                has_pair = true;
+                c1_raw = rv;
+            }
+        } else if c1_l is lv? do {
+            has_pair = true;
+            x_app = AppliedId { class_id: sr_root, slots: snr.rhs_slots }
+            c1_raw = lv;
+        }
+        continue while not has_pair;
+        let c1 = bit_and(c1_raw, ty_mask);
+        continue while c1 <= 1u64;
+        let prod = bit_and(c1.wrapping_mul(c2), ty_mask);
+        let target = when {
+            prod == 0u64 => eg.try_add_const(ty, 0u64)!,
+            prod == 1u64 => x_app,
+            prod == c1 or prod == c2 => continue,
+            else => {
+                let pc_app = eg.try_add_const(ty, prod)!;
+                try_add_pure_bin(eg, .int_mul, ty, x_app, pc_app)!
+            },
+        }
+        added += try_union_if_distinct(eg, pc, p_app, target)!;
+    }
+    added
 }
 
 fn try_saturate_udiv_urem(
@@ -1284,6 +1373,245 @@ where
     added
 }
 
+fn try_saturate_add_sub_reassoc(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    pc: EClassId,
+    p_app: AppliedId,
+    ty: TypeId,
+    side_root: EClassId,
+    c2_raw: u64,
+    outer_is_sub: bool,
+) -> ![AllocErr, EGraphErr] u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(eg, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                eg.classes_view(),
+                eg.nodes_view(),
+                eg.uf_view(),
+                eg.uf_undo_view(),
+                eg.class_undo_view(),
+                eg.node_undo_view(),
+                eg.pending_view(),
+                .heap,
+            )
+            and system(),
+{
+    let ty_mask? = type_all_ones_mask(ty) else { return 0u32; }
+    let c2 = bit_and(c2_raw, ty_mask);
+    return 0u32 while c2 == 0u64;
+    let scrow? = eg.class_row(side_root) else { return 0u32; }
+    var added: u32 = 0u32;
+    var cur = scrow.node_head;
+    while cur is snid? do {
+        let snr = eg.node_row(snid).unwrap();
+        cur = snr.next_in_class;
+        let inner_is_add = snr.sub_op.code() == AeSubOp.int_add.code();
+        let inner_is_sub = snr.sub_op.code() == AeSubOp.int_sub.code();
+        continue while not inner_is_add and not inner_is_sub;
+        let sl_c? = snr.lhs_class else { continue; }
+        let sr_c? = snr.rhs_class else { continue; }
+        let sl_root = eg.find(sl_c);
+        let sr_root = eg.find(sr_c);
+        let c1_r = class_const_val(eg, sr_root);
+        let c1_l = class_const_val(eg, sl_root);
+        var has_pair = false;
+        var x_app = AppliedId { class_id: sl_root, slots: snr.lhs_slots }
+        var c1_raw = 0u64;
+        if c1_r is rv? do {
+            if c1_l.is_none() {
+                has_pair = true;
+                c1_raw = rv;
+            }
+        } else if inner_is_add {
+            if c1_l is lv? do {
+                has_pair = true;
+                x_app = AppliedId { class_id: sr_root, slots: snr.rhs_slots }
+                c1_raw = lv;
+            }
+        }
+        continue while not has_pair;
+        let c1 = bit_and(c1_raw, ty_mask);
+        continue while c1 == 0u64;
+        let target: AppliedId = if outer_is_sub == inner_is_sub {
+            let sum = bit_and(c1.wrapping_add(c2), ty_mask);
+            if sum == 0u64 {
+                x_app
+            } else {
+                let sc = eg.try_add_const(ty, sum)!;
+                let op = if outer_is_sub { AeSubOp.int_sub } else { AeSubOp.int_add }
+                try_add_pure_bin(eg, op, ty, x_app, sc)!
+            }
+        } else if c1 == c2 {
+            x_app
+        } else if inner_is_add {
+            -- `(x + c1) - c2`
+            if c1 > c2 {
+                let dc = eg.try_add_const(ty, c1 - c2)!;
+                try_add_pure_bin(eg, .int_add, ty, x_app, dc)!
+            } else {
+                let dc = eg.try_add_const(ty, c2 - c1)!;
+                try_add_pure_bin(eg, .int_sub, ty, x_app, dc)!
+            }
+        } else {
+            -- `(x - c1) + c2`
+            if c2 > c1 {
+                let dc = eg.try_add_const(ty, c2 - c1)!;
+                try_add_pure_bin(eg, .int_add, ty, x_app, dc)!
+            } else {
+                let dc = eg.try_add_const(ty, c1 - c2)!;
+                try_add_pure_bin(eg, .int_sub, ty, x_app, dc)!
+            }
+        }
+        added += try_union_if_distinct(eg, pc, p_app, target)!;
+    }
+    added
+}
+
+fn try_saturate_add_sub(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    pc: EClassId,
+    p_app: AppliedId,
+    row: ENodeRow,
+    l_root: EClassId,
+    r_root: EClassId,
+    eff_l: ?u64,
+    eff_r: ?u64,
+) -> ![AllocErr, EGraphErr] u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(eg, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                eg.classes_view(),
+                eg.nodes_view(),
+                eg.uf_view(),
+                eg.uf_undo_view(),
+                eg.class_undo_view(),
+                eg.node_undo_view(),
+                eg.pending_view(),
+                .heap,
+            )
+            and system(),
+{
+    let is_sub = row.sub_op.code() == AeSubOp.int_sub.code();
+    let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
+    let r_app = AppliedId { class_id: r_root, slots: row.rhs_slots }
+    if is_sub {
+        if eff_r == 0u64 {
+            return try_union_if_distinct(eg, pc, p_app, l_app)!;
+        }
+        if l_root.raw_u32() == r_root.raw_u32() and row.lhs_slots == row.rhs_slots {
+            let zero_app = eg.try_add_const(row.ty, 0u64)!;
+            return try_union_if_distinct(eg, pc, p_app, zero_app)!;
+        }
+        if eff_r is rv? do {
+            return try_saturate_add_sub_reassoc(eg, pc, p_app, row.ty, l_root, rv, true)!;
+        }
+        return 0u32;
+    }
+    if eff_r == 0u64 {
+        return try_union_if_distinct(eg, pc, p_app, l_app)!;
+    }
+    if eff_l == 0u64 {
+        return try_union_if_distinct(eg, pc, p_app, r_app)!;
+    }
+    var added: u32 = 0u32;
+    if eff_r is rv? do {
+        added += try_saturate_add_sub_reassoc(eg, pc, p_app, row.ty, l_root, rv, false)!;
+    } else if eff_l is lv? do {
+        added += try_saturate_add_sub_reassoc(eg, pc, p_app, row.ty, r_root, lv, false)!;
+    }
+    added
+}
+
+fn try_saturate_bit_or_xor_reassoc(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    pc: EClassId,
+    p_app: AppliedId,
+    sub: AeSubOp,
+    ty: TypeId,
+    side_app: AppliedId,
+    c2_raw: u64,
+) -> ![AllocErr, EGraphErr] u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(eg, A.as(Allocator).alloc_state_view(alloc))
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                eg.classes_view(),
+                eg.nodes_view(),
+                eg.uf_view(),
+                eg.uf_undo_view(),
+                eg.class_undo_view(),
+                eg.node_undo_view(),
+                eg.pending_view(),
+                .heap,
+            )
+            and system(),
+{
+    let ty_mask? = type_all_ones_mask(ty) else { return 0u32; }
+    let c2 = bit_and(c2_raw, ty_mask);
+    return 0u32 while c2 == 0u64;
+    let is_or = sub.code() == AeSubOp.bit_or.code();
+    let side_root = eg.find(side_app.class_id);
+    let scrow? = eg.class_row(side_root) else { return 0u32; }
+    var added: u32 = 0u32;
+    var cur = scrow.node_head;
+    while cur is snid? do {
+        let snr = eg.node_row(snid).unwrap();
+        cur = snr.next_in_class;
+        continue while snr.sub_op.code() != sub.code();
+        let sl_c? = snr.lhs_class else { continue; }
+        let sr_c? = snr.rhs_class else { continue; }
+        let sl_root = eg.find(sl_c);
+        let sr_root = eg.find(sr_c);
+        let c1_r = class_const_val(eg, sr_root);
+        let c1_l = class_const_val(eg, sl_root);
+        var has_pair = false;
+        var x_app = AppliedId { class_id: sl_root, slots: snr.lhs_slots }
+        var c1_raw = 0u64;
+        if c1_r is rv? do {
+            if c1_l.is_none() {
+                has_pair = true;
+                c1_raw = rv;
+            }
+        } else if c1_l is lv? do {
+            has_pair = true;
+            x_app = AppliedId { class_id: sr_root, slots: snr.rhs_slots }
+            c1_raw = lv;
+        }
+        continue while not has_pair;
+        let c1 = bit_and(c1_raw, ty_mask);
+        continue while c1 == 0u64;
+        let comb = if is_or { bit_or(c1, c2) } else { bit_xor(c1, c2) }
+        let target = when {
+            comb == 0u64 => x_app,
+            is_or and comb == ty_mask => eg.try_add_const(ty, ty_mask)!,
+            is_or and comb == c1 => side_app,
+            else => {
+                let cc = eg.try_add_const(ty, comb)!;
+                try_add_pure_bin(eg, sub, ty, x_app, cc)!
+            },
+        }
+        added += try_union_if_distinct(eg, pc, p_app, target)!;
+    }
+    added
+}
+
 fn resolve_effective_const(
     eg: *SlottedEGraph<.A = A, .allocator = alloc>,
     db: *EgglogRelDb<.A = A, .allocator = alloc>,
@@ -1410,34 +1738,88 @@ where
                         }
                     }
                 },
-                .bit_or => rewrites += try_saturate_bit_or_rotl(eg, pc, p_app, row.ty, l_root, r_root)!,
-                .int_add => {
+                .bit_or => {
+                    let all_ones = type_all_ones_mask(row.ty);
+                    let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
+                    let r_app = AppliedId { class_id: r_root, slots: row.rhs_slots }
+                    let hit_all_ones = if all_ones is ao? do { eff_r == ao or eff_l == ao } else { false }
                     when {
-                        eff_r
-                            == 0u64 =>
-                            rewrites +=
-                                try_union_if_distinct(
-                                    eg,
-                                    pc,
-                                    p_app,
-                                    AppliedId { class_id: l_root, slots: row.lhs_slots },
-                                )!,
-                        eff_l
-                            == 0u64 =>
-                            rewrites +=
-                                try_union_if_distinct(
-                                    eg,
-                                    pc,
-                                    p_app,
-                                    AppliedId { class_id: r_root, slots: row.rhs_slots },
-                                )!,
-                        else => {},
+                        eff_r == 0u64 => rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!,
+                        eff_l == 0u64 => rewrites += try_union_if_distinct(eg, pc, p_app, r_app)!,
+                        l_root.raw_u32() == r_root.raw_u32()
+                            and row.lhs_slots
+                                == row.rhs_slots =>
+                            rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!,
+                        hit_all_ones => {
+                            let ao_app = eg.try_add_const(row.ty, all_ones.unwrap())!;
+                            rewrites += try_union_if_distinct(eg, pc, p_app, ao_app)!;
+                        },
+                        else => {
+                            if eff_r is rv? do {
+                                rewrites +=
+                                    try_saturate_bit_or_xor_reassoc(
+                                        eg,
+                                        pc,
+                                        p_app,
+                                        .bit_or,
+                                        row.ty,
+                                        l_app,
+                                        rv,
+                                    )!;
+                            } else if eff_l is lv? do {
+                                rewrites +=
+                                    try_saturate_bit_or_xor_reassoc(
+                                        eg,
+                                        pc,
+                                        p_app,
+                                        .bit_or,
+                                        row.ty,
+                                        r_app,
+                                        lv,
+                                    )!;
+                            }
+                            rewrites += try_saturate_bit_or_rotl(eg, pc, p_app, row.ty, l_root, r_root)!;
+                        },
                     }
                 },
+                .int_add
+                or .int_sub =>
+                    rewrites += try_saturate_add_sub(eg, pc, p_app, row, l_root, r_root, eff_l, eff_r)!,
                 .bit_xor => {
-                    if l_root.raw_u32() == r_root.raw_u32() and row.lhs_slots == row.rhs_slots {
-                        let zero_app = eg.try_add_const(row.ty, 0u64)!;
-                        rewrites += try_union_if_distinct(eg, pc, p_app, zero_app)!;
+                    let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
+                    let r_app = AppliedId { class_id: r_root, slots: row.rhs_slots }
+                    when {
+                        l_root.raw_u32() == r_root.raw_u32() and row.lhs_slots == row.rhs_slots => {
+                            let zero_app = eg.try_add_const(row.ty, 0u64)!;
+                            rewrites += try_union_if_distinct(eg, pc, p_app, zero_app)!;
+                        },
+                        eff_r == 0u64 => rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!,
+                        eff_l == 0u64 => rewrites += try_union_if_distinct(eg, pc, p_app, r_app)!,
+                        else => {
+                            if eff_r is rv? do {
+                                rewrites +=
+                                    try_saturate_bit_or_xor_reassoc(
+                                        eg,
+                                        pc,
+                                        p_app,
+                                        .bit_xor,
+                                        row.ty,
+                                        l_app,
+                                        rv,
+                                    )!;
+                            } else if eff_l is lv? do {
+                                rewrites +=
+                                    try_saturate_bit_or_xor_reassoc(
+                                        eg,
+                                        pc,
+                                        p_app,
+                                        .bit_xor,
+                                        row.ty,
+                                        r_app,
+                                        lv,
+                                    )!;
+                            }
+                        },
                     }
                 },
                 _ => {},

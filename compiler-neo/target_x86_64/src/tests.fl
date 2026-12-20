@@ -50,11 +50,20 @@ use luna_flow_ir.{
 }
 use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
 use luna_mach_ir.{
+    EdgeCopy,
+    MachBlockId,
+    MachFunc,
+    MachInstFlags,
     MachInstId,
+    MachOperand,
+    PReg,
+    PhysLoc,
     RegAllocErr,
+    RegClass,
     RegTargetConfig,
     SpillSlotDesc,
     SpillSlotKind,
+    VReg,
     allocate_chordal,
     verify_allocation,
 }
@@ -4143,8 +4152,10 @@ test wave5_movsxd_mov32_and_mulhi32_const_fusion_e2e {
     }
     std.panic.assert_eq(shl_count, 0usize);
     std.panic.assert_eq(and_count, 0usize);
-    std.panic.assert_eq(movsxd_count, 4usize);
-    std.panic.assert_eq(mov32_count, 5usize);
+
+    -- Per-block `sext32`/`zext32` CSE deduplicates `movsxd_rr` (`a0`, `a1`) -> 2 and `mov_rr32` (`a0`, `a1`) -> 2!
+    std.panic.assert_eq(movsxd_count, 2usize);
+    std.panic.assert_eq(mov32_count, 2usize);
     std.panic.assert_eq(imul_rri32_count, 4usize);
     std.panic.assert_eq(imul_rr64_count, 1usize);
     std.panic.assert_eq(sar_count, 4usize);
@@ -6713,4 +6724,643 @@ test wave8_simd_masks_masked_load_reductions_vec_slot_coherence_and_tpde_baselin
         _ => std.panic.panic("wave8 simd Track-1 baseline TPDE failed"),
     }
     std.panic.assert(out1_base.code_bytes >= 200usize);
+}
+
+test perf_cmp32_narrow_and_sext32_cse_e2e {
+    -- 1. Intel SDM byte-exact verification for 32-bit `cmp_rr32` and `cmp_ri32_w32`.
+    var enc = CodeBuffer.new();
+    enc.cmp_rr32(Gpr64.rax, Gpr64.rcx);
+    enc.cmp_rr32(Gpr64.r8, Gpr64.r9);
+    enc.cmp_ri32_w32(Gpr64.rdx, 1_000_000i32);
+    enc.cmp_ri32_w32(Gpr64.rcx, 0i32);
+    enc.cmp_ri32_w32(Gpr64.r8, 5i32);
+    let expected =
+        [
+            0x39u8,
+            0xC8u8,
+            0x45u8,
+            0x39u8,
+            0xC8u8,
+            0x81u8,
+            0xFAu8,
+            0x40u8,
+            0x42u8,
+            0x0Fu8,
+            0x00u8,
+            0x83u8,
+            0xF9u8,
+            0x00u8,
+            0x41u8,
+            0x83u8,
+            0xF8u8,
+            0x05u8,
+        ];
+    assert_bytes_eq(enc.as_bytes(), expected.as_slice());
+
+    -- 2. End-to-end `i32` narrow compare (`z > 1000000i32`) + `cmov_select` + 3x `sext32` consumers on `z`.
+    var pool = SemanticPool.new();
+    let ty_i32 = TypeId.from_term(pool.ref, TermId.ty_i32).unwrap();
+    let ty_bool = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+    let key = make_test_cgu_key();
+    var g = FlowGraph.new(key.physical, SymId.empty);
+    let a0 = g.alloc_region_arg_val().unwrap();
+    let root_rid =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: PurityTier.p5,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([a0.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root_rid;
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    let n_c1m =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_rid,
+                    result_ty: ty_i32,
+                    data: 1_000_000u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n_c13 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_rid,
+                    result_ty: ty_i32,
+                    data: 13u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n_c32 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_rid,
+                    result_ty: ty_i32,
+                    data: 32u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n_m1 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_rid,
+                    result_ty: ty_i32,
+                    data: 0x151D_07EBu64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n_m2 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_rid,
+                    result_ty: ty_i32,
+                    data: 0xFFFF_FFFF_AC76_9185u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_c1m = FlowValId.out_at(n_c1m.raw_u32()).unwrap();
+    let v_c13 = FlowValId.out_at(n_c13.raw_u32()).unwrap();
+    let v_c32 = FlowValId.out_at(n_c32.raw_u32()).unwrap();
+    let v_m1 = FlowValId.out_at(n_m1.raw_u32()).unwrap();
+    let v_m2 = FlowValId.out_at(n_m2.raw_u32()).unwrap();
+
+    let n_z =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i32,
+                    data: g
+                        .encode_packet(
+                            [a0, v_c13].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i32].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.int_add.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_z = FlowValId.out_at(n_z.raw_u32()).unwrap();
+
+    -- `z > 1_000_000i32` (`FlowCmpKind.sgt = 15`)
+    let n_cmp =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .scalar_cmp,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_bool,
+                    data: g
+                        .encode_packet(
+                            [v_z, v_c1m].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_bool].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [15u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_cmp = FlowValId.out_at(n_cmp.raw_u32()).unwrap();
+
+    let n_sel =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i32,
+                    data: g
+                        .encode_packet(
+                            [v_cmp, v_c13, v_z].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i32].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.cmov_select.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_sel = FlowValId.out_at(n_sel.raw_u32()).unwrap();
+
+    -- 3 separate `sext32` consumers of the SAME `v_z` in one block -> MUST emit ONLY 1 `movsxd_rr`!
+    let n_hi1 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i32,
+                    data: g
+                        .encode_packet(
+                            [v_z, v_m1].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i32].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.int_mulhi_s32.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_hi1 = FlowValId.out_at(n_hi1.raw_u32()).unwrap();
+    let n_hi2 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i32,
+                    data: g
+                        .encode_packet(
+                            [v_z, v_m2].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i32].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.int_mulhi_s32.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_hi2 = FlowValId.out_at(n_hi2.raw_u32()).unwrap();
+    let n_shl =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i32,
+                    data: g
+                        .encode_packet(
+                            [v_z, v_c32].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i32].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.bit_shl.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_shl = FlowValId.out_at(n_shl.raw_u32()).unwrap();
+    let n_sext =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i32,
+                    data: g
+                        .encode_packet(
+                            [v_shl, v_c32].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i32].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.bit_sar.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_sext = FlowValId.out_at(n_sext.raw_u32()).unwrap();
+
+    let n_sum1 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i32,
+                    data: g
+                        .encode_packet(
+                            [v_sel, v_hi1].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i32].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.int_add.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_sum1 = FlowValId.out_at(n_sum1.raw_u32()).unwrap();
+    let n_sum2 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i32,
+                    data: g
+                        .encode_packet(
+                            [v_hi2, v_sext].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i32].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.int_add.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_sum2 = FlowValId.out_at(n_sum2.raw_u32()).unwrap();
+    let n_sum3 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i32,
+                    data: g
+                        .encode_packet(
+                            [v_sum1, v_sum2].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i32].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.int_add.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_sum3 = FlowValId.out_at(n_sum3.raw_u32()).unwrap();
+    let n_ret =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i32,
+                    data: g
+                        .encode_packet(
+                            [v_sum3].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            Slice<TypeId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            Slice<u32>.empty(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+
+    var rrow = g.region_row(root_rid).unwrap();
+    rrow.nodes =
+        g
+            .push_extra_words(
+                [
+                    n_c1m.raw_u32(),
+                    n_c13.raw_u32(),
+                    n_c32.raw_u32(),
+                    n_m1.raw_u32(),
+                    n_m2.raw_u32(),
+                    n_z.raw_u32(),
+                    n_cmp.raw_u32(),
+                    n_sel.raw_u32(),
+                    n_hi1.raw_u32(),
+                    n_hi2.raw_u32(),
+                    n_shl.raw_u32(),
+                    n_sext.raw_u32(),
+                    n_sum1.raw_u32(),
+                    n_sum2.raw_u32(),
+                    n_sum3.raw_u32(),
+                    n_ret.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    g.try_update_region_row(root_rid, rrow)! {
+        _ => std.panic.panic("update perf cmp32 root failed"),
+    }
+
+    var mfunc = lower_flow_to_mach_x86(
+        g.ref,
+        IselConfig { certified_max_frame: 256u32, features: IsaFeatureMask.x86_64_v3() },
+    )! {
+        _ => std.panic.panic("perf cmp32 Track 2 ISel failed"),
+    }
+    var cmp32_count = 0usize;
+    var cmp64_count = 0usize;
+    var movsxd_count = 0usize;
+    for ii in 0usize..mfunc.inst_count() {
+        let iid = MachInstId.from_index(ii).unwrap();
+        if mfunc.inst_row(iid) is row? do {
+            if row.opcode == X86MachOp.cmp_ri32_w32.code() {
+                cmp32_count += 1usize;
+            }
+            if row.opcode == X86MachOp.cmp_ri32.code() {
+                cmp64_count += 1usize;
+            }
+            if row.opcode == X86MachOp.movsxd_rr.code() {
+                movsxd_count += 1usize;
+            }
+        }
+    }
+    std.panic.assert_eq(cmp32_count, 1usize);
+    std.panic.assert_eq(cmp64_count, 0usize);
+    std.panic.assert_eq(movsxd_count, 1usize);
+
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let _ra = allocate_chordal(mfunc.ref, target)! {
+        _ => std.panic.panic("perf cmp32 RA failed"),
+    }
+    verify_allocation(mfunc.ref, target)! {
+        _ => std.panic.panic("perf cmp32 verifier failed"),
+    }
+    let out2 = emit_mach_func_x86(
+        mfunc.ref,
+        EmitMachConfig {
+            key: key,
+            hydrate_group: HydrateGroupId.primary,
+            target: target,
+            features: IsaFeatureMask.x86_64_v3(),
+        },
+    )! {
+        _ => std.panic.panic("perf cmp32 emit failed"),
+    }
+    std.panic.assert(out2.code_bytes >= 32usize);
+
+    let out1 = compile_flow_tpde(
+        g.ref,
+        TpdeConfig {
+            key: key,
+            hydrate_group: HydrateGroupId.primary,
+            certified_max_frame: 256u32,
+            features: IsaFeatureMask.x86_64_v3(),
+        },
+    )! {
+        _ => std.panic.panic("perf cmp32 TPDE failed"),
+    }
+    std.panic.assert(out1.code_bytes >= 32usize);
+}
+
+test perf_single_branch_macro_fused_loop_latch_hoist {
+    let key = make_test_cgu_key();
+    let target = RegTargetConfig.x86_64_flurry_fast();
+
+    -- Helper closure-free builder for two identical loops differing ONLY in whether `rax` is live on `exit_bb`:
+    -- Case A (`rax` dead on `exit_bb`): MUST hoist `mov %rdx, %rax` before `cmp $100, %ecx` and emit single `jl` (0 `jge`, 0 `jmp`)!
+    -- Case B (`rax` live on `exit_bb`): MUST NOT hoist; emits safe `jge` + trampoline `jmp`!
+    for case_idx in 0usize..2usize {
+        let rax_live_on_exit = case_idx == 1usize;
+        var mf = MachFunc.new(SymId.empty);
+        let bb_hdr = mf.add_block(.exec_weight = 100u32, .loop_depth = 1u16, .is_loop_header = false)! {
+            _ => std.panic.panic("add_block bb_hdr failed"),
+        }
+        let bb_exit = mf.add_block(.exec_weight = 1u32, .loop_depth = 0u16, .is_loop_header = false)! {
+            _ => std.panic.panic("add_block bb_exit failed"),
+        }
+
+        let v_rax = mf.new_vreg(RegClass.gpr64)! {
+            _ => std.panic.panic("new_vreg failed"),
+        }
+        let v_rcx = mf.new_vreg(RegClass.gpr64)! {
+            _ => std.panic.panic("new_vreg failed"),
+        }
+        let v_rdx = mf.new_vreg(RegClass.gpr64)! {
+            _ => std.panic.panic("new_vreg failed"),
+        }
+        mf.assign_vreg(v_rax, PhysLoc.from_reg(PReg.gp(0u8).unwrap()))! {
+            _ => std.panic.panic("assign_vreg failed"),
+        }
+        mf.assign_vreg(v_rcx, PhysLoc.from_reg(PReg.gp(1u8).unwrap()))! {
+            _ => std.panic.panic("assign_vreg failed"),
+        }
+        mf.assign_vreg(v_rdx, PhysLoc.from_reg(PReg.gp(2u8).unwrap()))! {
+            _ => std.panic.panic("assign_vreg failed"),
+        }
+
+        var cflags = MachInstFlags.empty();
+        cflags.is_macro_fusible = true;
+        cflags.defs_flags = true;
+        let i_cmp = mf
+            .try_push_inst(
+                X86MachOp.cmp_ri32_w32.code(),
+                [MachOperand.use_reg(v_rcx, RegClass.gpr64), MachOperand.imm_i32(100i32)].as_slice(),
+                .flags = cflags,
+            )! {
+            _ => std.panic.panic("push cmp failed"),
+        }
+        var jflags = MachInstFlags.empty();
+        jflags.is_terminator = true;
+        jflags.uses_flags = true;
+        let i_jl = mf
+            .try_push_inst(
+                X86MachOp.jcc_cc.code(),
+                [MachOperand.branch_target(bb_hdr), MachOperand.imm_i32(CondCode.l.raw_u8().as(i32))]
+                    .as_slice(),
+                .flags = jflags,
+            )! {
+            _ => std.panic.panic("push jl failed"),
+        }
+        var brflags = MachInstFlags.empty();
+        brflags.is_terminator = true;
+        let i_jmp = mf
+            .try_push_inst(
+                X86MachOp.jmp.code(),
+                [MachOperand.branch_target(bb_exit)].as_slice(),
+                .flags = brflags,
+            )! {
+            _ => std.panic.panic("push jmp failed"),
+        }
+        mf
+            .set_block_contents(
+                bb_hdr,
+                [i_cmp, i_jl, i_jmp].as_slice(),
+                Slice<VReg>.empty(),
+                [bb_hdr, bb_exit].as_slice(),
+                [bb_hdr].as_slice(),
+                Slice<VReg>.empty(),
+            )! {
+            _ => std.panic.panic("set_block_contents hdr failed"),
+        }
+
+        -- Backedge copy `(bb_hdr -> bb_hdr)`: `mov %rdx, %rax`.
+        mf
+            .record_edge_copy(
+                EdgeCopy {
+                    from_block: bb_hdr,
+                    to_block: bb_hdr,
+                    src: PhysLoc.from_reg(PReg.gp(2u8).unwrap()),
+                    dst: PhysLoc.from_reg(PReg.gp(0u8).unwrap()),
+                    reg_class: RegClass.gpr64,
+                },
+            );
+
+        let ret_v = if rax_live_on_exit { v_rax } else { v_rdx }
+        var copy_f = MachInstFlags.empty();
+        copy_f.is_copy = true;
+        let i_mov_ret = mf
+            .try_push_inst(
+                X86MachOp.mov_rr64.code(),
+                [
+                    MachOperand.fixed_def_reg(v_rax, RegClass.gpr64, PReg.gp(0u8).unwrap()),
+                    MachOperand.use_reg(ret_v, RegClass.gpr64),
+                ]
+                    .as_slice(),
+                .flags = copy_f,
+            )! {
+            _ => std.panic.panic("push mov_ret failed"),
+        }
+        let i_ret = mf.try_push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = brflags)! {
+            _ => std.panic.panic("push ret failed"),
+        }
+        mf
+            .set_block_contents(
+                bb_exit,
+                [i_mov_ret, i_ret].as_slice(),
+                Slice<VReg>.empty(),
+                Slice<MachBlockId>.empty(),
+                [bb_hdr].as_slice(),
+                Slice<VReg>.empty(),
+            )! {
+            _ => std.panic.panic("set_block_contents exit failed"),
+        }
+
+        let out = emit_mach_func_x86(
+            mf.ref,
+            EmitMachConfig {
+                key: key,
+                hydrate_group: HydrateGroupId.primary,
+                target: target,
+                features: IsaFeatureMask.x86_64_v3(),
+            },
+        )! {
+            _ => std.panic.panic("perf loop latch hoist emit failed"),
+        }
+        if out.product.payload.ref is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+            let sec = sections.get_ref(0usize).unwrap().bytes.as_slice();
+            var saw_jge = false;
+            var saw_jl = false;
+            var saw_jmp = false;
+            var saw_hoisted_macro_fused = false;
+            for bi in 0usize..sec.len() {
+                if bi + 1usize < sec.len() and sec[bi].* == 0x0Fu8 and sec[bi + 1usize].* == 0x8Du8 {
+                    saw_jge = true;
+                }
+                if bi + 1usize < sec.len() and sec[bi].* == 0x0Fu8 and sec[bi + 1usize].* == 0x8Cu8 {
+                    saw_jl = true;
+                }
+                if sec[bi].* == 0xE9u8 {
+                    saw_jmp = true;
+                }
+
+                -- Exact hoisted macro-fused sequence: `48 89 D0` (`mov %rdx,%rax`) + `83 F9 64` (`cmp $100,%ecx`) + `0F 8C` (`jl`)!
+                if
+                    bi + 7usize < sec.len()
+                        and sec[bi].* == 0x48u8
+                        and sec[bi + 1usize].* == 0x89u8
+                        and sec[bi + 2usize].* == 0xD0u8
+                        and sec[bi + 3usize].* == 0x83u8
+                        and sec[bi + 4usize].* == 0xF9u8
+                        and sec[bi + 5usize].* == 0x64u8
+                        and sec[bi + 6usize].* == 0x0Fu8
+                        and sec[bi + 7usize].* == 0x8Cu8
+                {
+                    saw_hoisted_macro_fused = true;
+                }
+            }
+            if not rax_live_on_exit {
+                std.panic.assert(saw_hoisted_macro_fused);
+                std.panic.assert(saw_jl);
+                std.panic.assert(not saw_jge);
+                std.panic.assert(not saw_jmp);
+            } else {
+                std.panic.assert(not saw_hoisted_macro_fused);
+                std.panic.assert(saw_jge);
+                std.panic.assert(saw_jmp);
+            }
+        } else {
+            std.panic.panic("expected native_sections");
+        }
+    }
 }
