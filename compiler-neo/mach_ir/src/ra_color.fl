@@ -525,14 +525,15 @@ where
                         }
                         if builtin.math.bit_and(clobber_mask[bk].*, bit) != 0u32 {
                             let acls = func.vreg_class(av).unwrap_or(.gpr64);
+                            let gpos = live.block_start_pos.get(bi).unwrap() + ii.as(u32);
                             let slot = func
                                 .try_add_spill_slot(
                                     SpillSlotDesc {
                                         size_bytes: acls.byte_size(),
                                         align_bytes: acls.align_bytes(),
                                         kind: .spill,
-                                        live_start: ii.as(u32),
-                                        live_end: ii.as(u32) + 1u32,
+                                        live_start: gpos,
+                                        live_end: gpos + 1u32,
                                     },
                                 )! {
                                 _ => return error RegAllocErr.NoAllocatableRegister,
@@ -611,6 +612,23 @@ where
                         return error RegAllocErr.InvalidSsaForm;
                     }
                     if tl.is_stack() {
+                        if tl.as_stack_slot() is slot_raw? do {
+                            let s_idx = slot_raw.as(usize);
+                            if func.spill_slots.get(s_idx) is cur_desc? do {
+                                var updated = cur_desc;
+                                let dv_start = live.first_pos_global.get(dv.index()).unwrap();
+                                let dv_end = live.last_pos_global.get(dv.index()).unwrap();
+                                if dv_start < updated.live_start {
+                                    updated.live_start = dv_start;
+                                }
+                                if dv_end > updated.live_end {
+                                    updated.live_end = dv_end;
+                                }
+                                updated.size_bytes = updated.size_bytes.max(cls.byte_size());
+                                updated.align_bytes = updated.align_bytes.max(cls.align_bytes());
+                                func.spill_slots.set(s_idx, updated);
+                            }
+                        }
                         func.try_assign_vreg(dv, tl)! {
                             _ => return error RegAllocErr.InvalidSsaForm,
                         }

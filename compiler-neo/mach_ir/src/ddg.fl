@@ -5,7 +5,7 @@
 -}
 use errors.SchedErr;
 use ids.{MachBlockId, MachInstId, PReg, VReg}
-use ir.{MachFunc, MachOperand, OperandRole, RegTargetConfig}
+use ir.{EditMove, MachFunc, MachOperand, OperandRole, RegTargetConfig}
 use luna_base.deliver_domain_alloc;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
@@ -302,6 +302,86 @@ fn record_call_caller_saved_clobbers(
     }
 }
 
+fn spill_slots_alias(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    s1: usize,
+    s2: usize,
+) -> bool where A :- Allocator, quote alloc: lift *A {
+    return true while s1 == s2;
+    if func.spill_slots.get(s1) is d1? do {
+        if func.spill_slots.get(s2) is d2? do {
+            if d1.rbp_offset != 0i32 and d2.rbp_offset != 0i32 {
+                let sz1 = if d1.size_bytes == 0u32 { 8i32 } else { d1.size_bytes.as(i32) }
+                let sz2 = if d2.size_bytes == 0u32 { 8i32 } else { d2.size_bytes.as(i32) }
+                return d1.rbp_offset < d2.rbp_offset + sz2 and d2.rbp_offset < d1.rbp_offset + sz1;
+            }
+        }
+    }
+    false
+}
+
+fn record_edit_move_deps(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    arcs: *Vec<RawArc>,
+    preg_last_def: *Array<?u16, 73usize>,
+    preg_readers: *Vec<Vec<u16>>,
+    slot_last_write: *Vec<?u16>,
+    slot_readers: *Vec<Vec<u16>>,
+    latencies: Slice<u16>,
+    ed: EditMove,
+    i: usize,
+) where A :- Allocator, quote alloc: lift *A {
+    let slot_count = slot_last_write.len();
+    if ed.src.as_stack_slot() is src_raw? do {
+        let src_s = src_raw.as(usize);
+        if src_s < slot_count {
+            for s in 0usize..slot_count {
+                if spill_slots_alias(func, s, src_s) {
+                    if slot_last_write.get(s).unwrap() is w? do {
+                        push_arc(arcs, w.as(usize), i, 2u16, .ho_dosl_mem, 1u8);
+                    }
+                }
+            }
+            if slot_readers.get_ref(src_s) is sr? do {
+                sr.push(i.as(u16));
+            }
+        }
+    }
+    if ed.src.as_reg() is sp? do {
+        let pf = sp.flat_index();
+        if preg_last_def[pf].* is pd? do {
+            push_arc(arcs, pd.as(usize), i, latencies[pd.as(usize)].*, .data_true, 1u8);
+        }
+        if preg_readers.get_ref(pf) is pr? do {
+            pr.push(i.as(u16));
+        }
+    }
+    if ed.dst.as_stack_slot() is dst_raw? do {
+        let dst_s = dst_raw.as(usize);
+        if dst_s < slot_count {
+            for s in 0usize..slot_count {
+                if spill_slots_alias(func, s, dst_s) {
+                    if slot_readers.get_ref(s) is sr? do {
+                        for ri in 0usize..sr.len() {
+                            push_arc(arcs, sr.get(ri).unwrap().as(usize), i, 1u16, .ho_dosl_mem, 1u8);
+                        }
+                        if s == dst_s {
+                            sr.clear();
+                        }
+                    }
+                    if slot_last_write.get(s).unwrap() is w? do {
+                        push_arc(arcs, w.as(usize), i, 1u16, .ho_dosl_mem, 1u8);
+                    }
+                }
+            }
+            slot_last_write.set(dst_s, i.as(u16));
+        }
+    }
+    if ed.dst.as_reg() is dp? do {
+        record_preg_write(arcs, preg_last_def, preg_readers, dp.flat_index(), i);
+    }
+}
+
 -- Build CSR DDG for a single basic block using precomputed per-instruction latencies.
 -- Disjoint HO-DOSL `mem_chain` values emit ZERO memory dependence edges.
 pub fn build_block_ddg_latencies(
@@ -341,6 +421,26 @@ pub fn build_block_ddg_latencies(
         chain_readers.push(Vec<u16>.new());
     }
     var last_barrier: ?u16 = null;
+
+    -- Collect Post-RA `EditMove`s attached to `block` so stack-slot (and reused `rbp_offset`)
+    -- RAW/WAR/WAW dependencies are strictly enforced in Post-RA DDGs.
+    var block_edits = Vec<EditMove>.new();
+    if post_ra {
+        for ei in 0usize..func.edits.len() {
+            let ed = func.edits.get(ei).unwrap();
+            if ed.block == block and ed.pos_in_block.as(usize) < n {
+                block_edits.push(ed);
+            }
+        }
+    }
+    var slot_last_write = Vec<?u16>.new();
+    var slot_readers = Vec<Vec<u16>>.new();
+    if not block_edits.is_empty() {
+        for _ in 0usize..func.spill_slots.len() {
+            slot_last_write.push(null);
+            slot_readers.push(Vec<u16>.new());
+        }
+    }
 
     for i in 0usize..n {
         let id = insts[i].*;
@@ -436,6 +536,24 @@ pub fn build_block_ddg_latencies(
 
         -- 3. SSA data RAW edges + fixed/Post-RA physical register RAW/WAR/WAW edges
         --    + implicit RFLAGS (`defs_flags` / `uses_flags` / `is_macro_fusible` / `is_call`) edges.
+        if not block_edits.is_empty() {
+            for ei in 0usize..block_edits.len() {
+                let ed = block_edits.get(ei).unwrap();
+                if ed.pos_in_block.as(usize) == i and ed.before_inst {
+                    record_edit_move_deps(
+                        func,
+                        arcs.ref,
+                        preg_last_def.ref,
+                        preg_readers.ref,
+                        slot_last_write.ref,
+                        slot_readers.ref,
+                        latencies,
+                        ed,
+                        i,
+                    );
+                }
+            }
+        }
         let flags_pf = PReg.flags_reg().flat_index();
         var explicit_flags_use = false;
         var explicit_flags_def = false;
@@ -579,6 +697,25 @@ pub fn build_block_ddg_latencies(
         -- Implicit ABI caller-saved physical-register clobbers on `is_call` (matching `ra_verify`).
         if row.flags.is_call {
             record_call_caller_saved_clobbers(arcs.ref, preg_last_def.ref, preg_readers.ref, target, i);
+        }
+
+        if not block_edits.is_empty() {
+            for ei in 0usize..block_edits.len() {
+                let ed = block_edits.get(ei).unwrap();
+                if ed.pos_in_block.as(usize) == i and not ed.before_inst {
+                    record_edit_move_deps(
+                        func,
+                        arcs.ref,
+                        preg_last_def.ref,
+                        preg_readers.ref,
+                        slot_last_write.ref,
+                        slot_readers.ref,
+                        latencies,
+                        ed,
+                        i,
+                    );
+                }
+            }
         }
 
         -- 4. Pin terminator at the very end of the block.
