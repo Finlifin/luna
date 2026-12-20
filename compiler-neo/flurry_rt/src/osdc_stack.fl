@@ -239,6 +239,16 @@ pub unsafe fn flurry_system_stack_drain_cache() -> usize {
 
 pub const CERTIFIED_SLAB_BYTES: usize = 16_777_216usize; -- 16 MiB contiguous slab (1 VMA)
 
+pub const SLAB_POOL_OFF_SLOT_BYTES: usize = 0x00usize;
+pub const SLAB_POOL_OFF_SLAB_BYTES: usize = 0x08usize;
+pub const SLAB_POOL_OFF_SLOTS_PER_SLAB: usize = 0x10usize;
+pub const SLAB_POOL_OFF_SLAB_HEAD: usize = 0x18usize;
+pub const SLAB_POOL_OFF_SLAB_COUNT: usize = 0x20usize;
+pub const SLAB_POOL_OFF_FREE_HEAD: usize = 0x28usize;
+pub const SLAB_POOL_OFF_BUMP_PTR: usize = 0x30usize;
+pub const SLAB_POOL_OFF_BUMP_REMAINING: usize = 0x38usize;
+pub const SLAB_POOL_OFF_ACTIVE_COUNT: usize = 0x40usize;
+
 struct CertifiedSlabHeader {
     prev_slab: usize,
     slab_bytes: usize,
@@ -299,6 +309,27 @@ impl CertifiedSlabPool {
     pub fn active_slots(*self) -> usize = self.active_count.*;
 
     pub fn slot_size_bytes(*self) -> usize = self.slot_bytes.*;
+
+    {-
+        Runtime field byte offsets verifying exact ABI alignment with
+        `flurry_certified_slab_acquire_x86_64_bytes` and `flurry_certified_slab_release_x86_64_bytes`.
+    -}
+    pub fn abi_field_offsets(*self) -> Array<usize, 9usize> {
+        let base = unsafe { builtin.mem.ptr_addr(self) }
+        let res =
+            [
+                unsafe { builtin.mem.ptr_addr(self.slot_bytes) } - base,
+                unsafe { builtin.mem.ptr_addr(self.slab_bytes) } - base,
+                unsafe { builtin.mem.ptr_addr(self.slots_per_slab) } - base,
+                unsafe { builtin.mem.ptr_addr(self.slab_head) } - base,
+                unsafe { builtin.mem.ptr_addr(self.slab_count_val) } - base,
+                unsafe { builtin.mem.ptr_addr(self.free_head) } - base,
+                unsafe { builtin.mem.ptr_addr(self.bump_ptr) } - base,
+                unsafe { builtin.mem.ptr_addr(self.bump_remaining) } - base,
+                unsafe { builtin.mem.ptr_addr(self.active_count) } - base,
+            ];
+        res
+    }
 
     fn grow_slab(*self) -> !RtErr void {
         let bytes = self.slab_bytes.*;
@@ -375,4 +406,141 @@ impl Drop for CertifiedSlabPool {
             cur = next;
         }
     }
+}
+
+{-
+    Exact 67-byte x86-64 leaf machine code for
+    `flurry_certified_slab_acquire_fast(rdi=pool:*CertifiedSlabPool, rsi=min_bytes:usize) -> rax:usize`:
+    Zero-frame, zero-syscall, zero-TLS fast path matching `CertifiedSlabPool.acquire`:
+      - If `min_bytes > pool.slot_bytes`: returns `0` (slow/error path).
+      - If `pool.free_head != 0`: pops intrusive link at `[head + slot_bytes - 8]`, increments
+        `pool.active_count`, returns `head`.
+      - Else if `pool.bump_remaining != 0`: bumps `pool.bump_ptr += slot_bytes`, decrements
+        `pool.bump_remaining`, increments `pool.active_count`, returns old `bump_ptr`.
+      - Else returns `0` so caller invokes cold `grow_slab()` slow path.
+-}
+pub pure fn flurry_certified_slab_acquire_x86_64_bytes() -> Array<u8, 67usize> {
+    [
+        0x4Cu8,
+        0x8Bu8,
+        0x07u8, -- mov r8, [rdi+0x00]         ; slot_bytes
+        0x4Cu8,
+        0x39u8,
+        0xC6u8, -- cmp rsi, r8
+        0x77u8,
+        0x38u8, -- ja .slow_zero
+        0x48u8,
+        0x8Bu8,
+        0x47u8,
+        0x28u8, -- mov rax, [rdi+0x28]        ; free_head
+        0x48u8,
+        0x85u8,
+        0xC0u8, -- test rax, rax
+        0x74u8,
+        0x0Eu8, -- je .try_bump
+        0x4Eu8,
+        0x8Bu8,
+        0x4Cu8,
+        0x00u8,
+        0xF8u8, -- mov r9, [rax+r8-8]         ; next free slot
+        0x4Cu8,
+        0x89u8,
+        0x4Fu8,
+        0x28u8, -- mov [rdi+0x28], r9
+        0x48u8,
+        0xFFu8,
+        0x47u8,
+        0x40u8, -- inc qword ptr [rdi+0x40]   ; active_count++
+        0xC3u8, -- ret
+        -- .try_bump:
+        0x4Cu8,
+        0x8Bu8,
+        0x4Fu8,
+        0x38u8, -- mov r9, [rdi+0x38]         ; bump_remaining
+        0x4Du8,
+        0x85u8,
+        0xC9u8, -- test r9, r9
+        0x74u8,
+        0x18u8, -- je .slow_zero
+        0x48u8,
+        0x8Bu8,
+        0x47u8,
+        0x30u8, -- mov rax, [rdi+0x30]        ; bump_ptr
+        0x4Au8,
+        0x8Du8,
+        0x0Cu8,
+        0x00u8, -- lea rcx, [rax+r8]
+        0x48u8,
+        0x89u8,
+        0x4Fu8,
+        0x30u8, -- mov [rdi+0x30], rcx
+        0x49u8,
+        0xFFu8,
+        0xC9u8, -- dec r9
+        0x4Cu8,
+        0x89u8,
+        0x4Fu8,
+        0x38u8, -- mov [rdi+0x38], r9
+        0x48u8,
+        0xFFu8,
+        0x47u8,
+        0x40u8, -- inc qword ptr [rdi+0x40]
+        0xC3u8, -- ret
+        -- .slow_zero:
+        0x31u8,
+        0xC0u8, -- xor eax, eax
+        0xC3u8, -- ret
+    ]
+}
+
+{-
+    Exact 38-byte x86-64 leaf machine code for
+    `flurry_certified_slab_release_fast(rdi=pool:*CertifiedSlabPool, rsi=slot_base:usize)`:
+    Zero-frame, zero-syscall, zero-TLS fast path matching `CertifiedSlabPool.release`:
+      - If `slot_base == 0`: returns immediately.
+      - Stores `pool.free_head` at `[slot_base + slot_bytes - 8]`, sets `pool.free_head = slot_base`,
+        and saturating-decrements `pool.active_count`.
+-}
+pub pure fn flurry_certified_slab_release_x86_64_bytes() -> Array<u8, 38usize> {
+    [
+        0x48u8,
+        0x85u8,
+        0xF6u8, -- test rsi, rsi
+        0x74u8,
+        0x20u8, -- je .done
+        0x4Cu8,
+        0x8Bu8,
+        0x07u8, -- mov r8, [rdi+0x00]         ; slot_bytes
+        0x4Cu8,
+        0x8Bu8,
+        0x4Fu8,
+        0x28u8, -- mov r9, [rdi+0x28]         ; old free_head
+        0x4Eu8,
+        0x89u8,
+        0x4Cu8,
+        0x06u8,
+        0xF8u8, -- mov [rsi+r8-8], r9
+        0x48u8,
+        0x89u8,
+        0x77u8,
+        0x28u8, -- mov [rdi+0x28], rsi        ; free_head = slot_base
+        0x48u8,
+        0x8Bu8,
+        0x47u8,
+        0x40u8, -- mov rax, [rdi+0x40]        ; active_count
+        0x48u8,
+        0x85u8,
+        0xC0u8, -- test rax, rax
+        0x74u8,
+        0x07u8, -- je .done
+        0x48u8,
+        0xFFu8,
+        0xC8u8, -- dec rax
+        0x48u8,
+        0x89u8,
+        0x47u8,
+        0x40u8, -- mov [rdi+0x40], rax
+        -- .done:
+        0xC3u8, -- ret
+    ]
 }

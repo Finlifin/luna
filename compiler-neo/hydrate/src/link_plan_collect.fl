@@ -12,7 +12,14 @@ use gc_icf.{GcSecNode, IcfSectionInput, run_gc_sections, run_safe_icf}
 use ids.{GlobalSecId, GlobalSymId, InputCguId}
 use ipra.{AppliedIpraPatch, CallGraphCsr, run_bottom_up_ipra}
 use luna_base.StringPool;
-use luna_pipeline.{CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI, IpraFnSummary, PatchPointEntry}
+use luna_pipeline.{
+    CguProductHeader,
+    FLPROD_FLAG_HAS_TLS_CFFI,
+    IpraFnSummary,
+    PatchPointEntry,
+    SECTION_FLAG_WRITABLE,
+    SectionKind,
+}
 use std.mem.AllocErr;
 use std.prelude.*;
 use symtab.{GlobalSymbolTable, RANK_STRONG, RANK_UNDEF, RANK_WEAK, SymbolDefRecord, hash_sym_name}
@@ -410,12 +417,17 @@ pub fn collect_link_graph(
                 let toc = h.section_tocs.get(s).unwrap();
                 let gidx = sec_base + s;
                 let node = gc_nodes.get(gidx).unwrap();
+                let eff_icf_flags = if toc.kind matches .data_rw or .bss_zero {
+                    builtin.math.bit_or(toc.icf_flags, SECTION_FLAG_WRITABLE)
+                } else {
+                    toc.icf_flags
+                }
                 icf_inputs
                     .try_push(
                         IcfSectionInput {
                             sec_id: GlobalSecId.from_index(gidx).unwrap(),
                             alive: sec_alive.get(gidx).unwrap(),
-                            icf_flags: toc.icf_flags,
+                            icf_flags: eff_icf_flags,
                             canonical_content_hash: toc.canonical_content_hash,
                             reloc_target_start: node.edge_start,
                             reloc_target_count: node.edge_count,

@@ -235,3 +235,129 @@ pub pure fn flurry_ctx_seed_x86_64_bytes() -> Array<u8, 44usize> {
 pub pure fn flurry_osdc_drop_noop_x86_64_bytes() -> Array<u8, 1usize> {
     [0xC3u8]
 }
+
+{-
+    Exact 107-byte x86-64 machine code for `flurry_osdc_unwind(rdi=ctx:*TaskContext, rsi=stop_addr:usize) -> rax:usize`:
+    Walks `ctx.cleanup_head` (`[rdi+0x00]`) over intrusive `DropNode` records (`+0x00 prev`, `+0x08 thunk`,
+    `+0x10 frame`, `+0x18 live_mask:u32`, `+0x1C kind:u32`) until reaching `0`, `stop_addr`, or
+    `CLEANUP_BOUNDARY (1)`. Traps (`ud2`) if a `CLEANUP_BARRIER (2)` or unknown node kind is crossed.
+    Unlinks `ctx.cleanup_head = node.prev` and clears `node.live_mask = 0` BEFORE invoking
+    `thunk(rdi=frame, rsi=live_mask, rdx=ctx)` with 16B-aligned `%rsp` (5 callee-saved pushes = 40B + 8B
+    retaddr = 48B, matching `RT_PRIMITIVE_SPECS["flurry_osdc_unwind"].min_frame_bytes == 48`).
+    Returns the number of invoked cleanup thunks in `rax`. Zero TLS, zero external relocations.
+-}
+pub pure fn flurry_osdc_unwind_x86_64_bytes() -> Array<u8, 107usize> {
+    [
+        0x53u8, -- push rbx
+        0x41u8,
+        0x54u8, -- push r12
+        0x41u8,
+        0x55u8, -- push r13
+        0x41u8,
+        0x56u8, -- push r14
+        0x41u8,
+        0x57u8, -- push r15
+        0x48u8,
+        0x89u8,
+        0xFBu8, -- mov rbx, rdi        ; rbx = ctx
+        0x49u8,
+        0x89u8,
+        0xF4u8, -- mov r12, rsi        ; r12 = stop_addr
+        0x45u8,
+        0x31u8,
+        0xEDu8, -- xor r13d, r13d      ; r13 = executed_count
+        0x4Cu8,
+        0x8Bu8,
+        0x33u8, -- mov r14, [rbx]      ; r14 = ctx.cleanup_head
+        -- .loop:
+        0x4Du8,
+        0x85u8,
+        0xF6u8, -- test r14, r14
+        0x74u8,
+        0x44u8, -- je .done
+        0x4Du8,
+        0x39u8,
+        0xE6u8, -- cmp r14, r12
+        0x74u8,
+        0x3Fu8, -- je .done
+        0x41u8,
+        0x8Bu8,
+        0x46u8,
+        0x1Cu8, -- mov eax, [r14+0x1c] ; kind
+        0x83u8,
+        0xF8u8,
+        0x01u8, -- cmp eax, 1          ; CLEANUP_BOUNDARY
+        0x74u8,
+        0x36u8, -- je .done
+        0x85u8,
+        0xC0u8, -- test eax, eax       ; CLEANUP_DROP == 0
+        0x75u8,
+        0x30u8, -- jne .barrier_trap
+        0x4Du8,
+        0x8Bu8,
+        0x3Eu8, -- mov r15, [r14]      ; r15 = node.prev
+        0x4Cu8,
+        0x89u8,
+        0x3Bu8, -- mov [rbx], r15      ; ctx.cleanup_head = prev
+        0x41u8,
+        0x8Bu8,
+        0x76u8,
+        0x18u8, -- mov esi, [r14+0x18] ; esi = live_mask
+        0x41u8,
+        0xC7u8,
+        0x46u8,
+        0x18u8,
+        0x00u8,
+        0x00u8,
+        0x00u8,
+        0x00u8, -- mov dword ptr [r14+0x18], 0
+        0x85u8,
+        0xF6u8, -- test esi, esi
+        0x74u8,
+        0x15u8, -- je .next
+        0x49u8,
+        0x8Bu8,
+        0x46u8,
+        0x08u8, -- mov rax, [r14+0x08] ; thunk
+        0x48u8,
+        0x85u8,
+        0xC0u8, -- test rax, rax
+        0x74u8,
+        0x0Cu8, -- je .next
+        0x49u8,
+        0x8Bu8,
+        0x7Eu8,
+        0x10u8, -- mov rdi, [r14+0x10] ; frame
+        0x48u8,
+        0x89u8,
+        0xDAu8, -- mov rdx, rbx        ; ctx
+        0xFFu8,
+        0xD0u8, -- call rax
+        0x49u8,
+        0xFFu8,
+        0xC5u8, -- inc r13
+        -- .next:
+        0x4Du8,
+        0x89u8,
+        0xFEu8, -- mov r14, r15
+        0xEBu8,
+        0xB9u8, -- jmp .loop
+        -- .barrier_trap:
+        0x0Fu8,
+        0x0Bu8, -- ud2
+        -- .done:
+        0x4Cu8,
+        0x89u8,
+        0xE8u8, -- mov rax, r13
+        0x41u8,
+        0x5Fu8, -- pop r15
+        0x41u8,
+        0x5Eu8, -- pop r14
+        0x41u8,
+        0x5Du8, -- pop r13
+        0x41u8,
+        0x5Cu8, -- pop r12
+        0x5Bu8, -- pop rbx
+        0xC3u8, -- ret
+    ]
+}

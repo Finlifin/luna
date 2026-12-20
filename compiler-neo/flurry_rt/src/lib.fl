@@ -77,6 +77,17 @@ pub use osdc_stack.{
     CERTIFIED_SLAB_BYTES,
     CertifiedSlabPool,
     LockFreeStackCache,
+    SLAB_POOL_OFF_ACTIVE_COUNT,
+    SLAB_POOL_OFF_BUMP_PTR,
+    SLAB_POOL_OFF_BUMP_REMAINING,
+    SLAB_POOL_OFF_FREE_HEAD,
+    SLAB_POOL_OFF_SLAB_BYTES,
+    SLAB_POOL_OFF_SLAB_COUNT,
+    SLAB_POOL_OFF_SLAB_HEAD,
+    SLAB_POOL_OFF_SLOTS_PER_SLAB,
+    SLAB_POOL_OFF_SLOT_BYTES,
+    flurry_certified_slab_acquire_x86_64_bytes,
+    flurry_certified_slab_release_x86_64_bytes,
     flurry_cont_swap_pool,
     flurry_current_thread_id,
     flurry_system_stack_acquire,
@@ -96,6 +107,7 @@ pub use osdc_switch.{
     flurry_ctx_switch_x86_64_bytes,
     flurry_ctx_trampoline_x86_64_bytes,
     flurry_osdc_drop_noop_x86_64_bytes,
+    flurry_osdc_unwind_x86_64_bytes,
 }
 pub use osdc_unwind.{
     flurry_c_barrier_pop,
@@ -197,7 +209,7 @@ use tests;
     Canonical runtime primitive symbol registry consumed by `luna_pipeline` & `luna_hydrate`
     when lazily pulling `EntryRole.rt_primitive` atomic CGUs.
 -}
-pub const RT_PRIMITIVE_SPECS: Array<RtSymbolSpec, 32usize> =
+pub const RT_PRIMITIVE_SPECS: Array<RtSymbolSpec, 34usize> =
     [
         RtSymbolSpec { name: "_start", min_frame_bytes: 0u32, zero_tls: true, cold: false },
         RtSymbolSpec { name: "flurry_stack_probe", min_frame_bytes: 0u32, zero_tls: true, cold: false },
@@ -231,4 +243,16 @@ pub const RT_PRIMITIVE_SPECS: Array<RtSymbolSpec, 32usize> =
         RtSymbolSpec { name: "flurry_memmove", min_frame_bytes: 48u32, zero_tls: true, cold: false },
         RtSymbolSpec { name: "flurry_memset", min_frame_bytes: 32u32, zero_tls: true, cold: false },
         RtSymbolSpec { name: "flurry_memcmp", min_frame_bytes: 32u32, zero_tls: true, cold: false },
+        RtSymbolSpec {
+            name: "flurry_certified_slab_acquire_fast",
+            min_frame_bytes: 0u32,
+            zero_tls: true,
+            cold: false,
+        },
+        RtSymbolSpec {
+            name: "flurry_certified_slab_release_fast",
+            min_frame_bytes: 0u32,
+            zero_tls: true,
+            cold: false,
+        },
     ];

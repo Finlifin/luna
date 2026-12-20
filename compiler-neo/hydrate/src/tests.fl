@@ -92,6 +92,7 @@ use luna_pipeline.{
     SECTION_FLAG_ADDRESS_TAKEN,
     SECTION_FLAG_EXECUTABLE,
     SECTION_FLAG_ICF_ELIGIBLE,
+    SECTION_FLAG_WRITABLE,
     SectionBlob,
     SectionKind,
     SectionToc,
@@ -2817,4 +2818,502 @@ test wave6_flpack_sharded_o1_vma_streaming_bit_identity_and_std_vma_bounds {
         std.panic.assert_eq(builtin.mem.raw_read(u8, builtin.math.wrapping_add(a2, 90000usize)), 0x3Cu8);
         DefaultAllocator.default.as(Allocator).deallocate(blk2);
     }
+}
+
+test wave8_live_rw_data_bss_mutation_and_streaming_bit_identity {
+    var strings = StringPool<>.new();
+    let start_sym = strings.ref.intern("_start").unwrap();
+    let data_a_sym = strings.ref.intern("data_a").unwrap();
+    let data_b_sym = strings.ref.intern("data_b").unwrap();
+    let bss_a_sym = strings.ref.intern("bss_a").unwrap();
+    let bss_b_sym = strings.ref.intern("bss_b").unwrap();
+    let data_ptr_sym = strings.ref.intern("data_ptr").unwrap();
+    let text_sec_sym = strings.ref.intern(".text").unwrap();
+    let data_sec_sym = strings.ref.intern(".data").unwrap();
+    let bss_sec_sym = strings.ref.intern(".bss").unwrap();
+
+    -- 1. Two `.data_rw` CGUs with IDENTICAL initial bytes (`19u64`) and `SECTION_FLAG_ICF_ELIGIBLE`
+    --    intentionally set to prove Safe ICF NEVER folds writable `.data_rw` globals together!
+    let init19 = 19u64.to_le_bytes();
+    var da_bytes = Vec<u8>.new();
+    da_bytes.extend_from_slice(init19.as_slice());
+    var db_bytes = Vec<u8>.new();
+    db_bytes.extend_from_slice(init19.as_slice());
+
+    let da_hash =
+        compute_canonical_section_hash(
+            SectionKind.data_rw,
+            3u8,
+            SECTION_FLAG_ICF_ELIGIBLE,
+            da_bytes.as_slice(),
+            Slice<CompactReloc>.empty(),
+        );
+    let make_data_cgu = |decl_raw: u32, sym: SymId, bytes_in: Vec<u8>| -> CguProduct<> {
+        let toc = SectionToc {
+            kind: SectionKind.data_rw,
+            align_log2: 3u8,
+            icf_flags: SECTION_FLAG_ICF_ELIGIBLE,
+            _pad0: 0u8,
+            name_str_off: 0u32,
+            payload_rel_off: 0u32,
+            byte_len: 8u32,
+            reloc_start: 0u32,
+            reloc_count: 0u32,
+            canonical_content_hash: da_hash,
+        }
+        var hdr =
+            CguProductHeader<>
+                .new(make_atom_key(decl_raw), HydrateGroupId.primary, ProductPayloadKind.native_sections);
+        hdr.wire.cgu_digest = da_hash;
+        hdr.wire.section_count = 1u16;
+        hdr.wire.export_count = 1u16;
+        hdr.section_tocs.push(toc);
+        hdr.section_names.push(data_sec_sym);
+        hdr
+            .exports
+            .push(
+                ExportedSymbol {
+                    name: sym,
+                    section_idx: 0u16,
+                    visibility: SymbolVisibility.global_export,
+                    offset: 0u32,
+                    size: 8u32,
+                    align: 8u32,
+                },
+            );
+        var secs = Vec<SectionBlob<>>.new();
+        secs.push(SectionBlob<> { toc: toc, bytes: bytes_in });
+        CguProduct<> {
+            header: hdr,
+            payload: ProductPayload<>
+                .native_sections {
+                sections: secs,
+                relocs: Vec<CompactReloc>.new(),
+                debug_bytes: Vec<u8>.new(),
+            },
+        }
+    }
+    let prod_data_a = make_data_cgu(910u32, data_a_sym, da_bytes);
+    let prod_data_b = make_data_cgu(911u32, data_b_sym, db_bytes);
+
+    -- 2. Two `.bss_zero` CGUs (8 zero bytes each, `SECTION_FLAG_ICF_ELIGIBLE` intentionally set)
+    --    proving Linux loads `.bss` zeroed and Safe ICF NEVER aliases distinct `.bss_zero` globals!
+    let bss_hash =
+        compute_canonical_section_hash(
+            SectionKind.bss_zero,
+            3u8,
+            SECTION_FLAG_ICF_ELIGIBLE,
+            Slice<u8>.empty(),
+            Slice<CompactReloc>.empty(),
+        );
+    let make_bss_cgu = |decl_raw: u32, sym: SymId| -> CguProduct<> {
+        let toc = SectionToc {
+            kind: SectionKind.bss_zero,
+            align_log2: 3u8,
+            icf_flags: SECTION_FLAG_ICF_ELIGIBLE,
+            _pad0: 0u8,
+            name_str_off: 0u32,
+            payload_rel_off: 0u32,
+            byte_len: 8u32,
+            reloc_start: 0u32,
+            reloc_count: 0u32,
+            canonical_content_hash: bss_hash,
+        }
+        var hdr =
+            CguProductHeader<>
+                .new(make_atom_key(decl_raw), HydrateGroupId.primary, ProductPayloadKind.native_sections);
+        hdr.wire.cgu_digest = bss_hash;
+        hdr.wire.section_count = 1u16;
+        hdr.wire.export_count = 1u16;
+        hdr.section_tocs.push(toc);
+        hdr.section_names.push(bss_sec_sym);
+        hdr
+            .exports
+            .push(
+                ExportedSymbol {
+                    name: sym,
+                    section_idx: 0u16,
+                    visibility: SymbolVisibility.global_export,
+                    offset: 0u32,
+                    size: 8u32,
+                    align: 8u32,
+                },
+            );
+        var secs = Vec<SectionBlob<>>.new();
+        secs.push(SectionBlob<> { toc: toc, bytes: Vec<u8>.new() });
+        CguProduct<> {
+            header: hdr,
+            payload: ProductPayload<>
+                .native_sections {
+                sections: secs,
+                relocs: Vec<CompactReloc>.new(),
+                debug_bytes: Vec<u8>.new(),
+            },
+        }
+    }
+    let prod_bss_a = make_bss_cgu(912u32, bss_a_sym);
+    let prod_bss_b = make_bss_cgu(913u32, bss_b_sym);
+
+    -- 3. `.data_rw` pointer cell holding an `R_X86_64_64` relocation pointing to `bss_a`!
+    var dp_bytes = Vec<u8>.new();
+    for _ in 0usize..8usize {
+        dp_bytes.push(0u8);
+    }
+    var dp_relocs = Vec<CompactReloc>.new();
+    dp_relocs
+        .push(
+            CompactReloc {
+                section_idx: 0u16,
+                kind: R_X86_64_64,
+                _pad0: 0u8,
+                offset: 0u32,
+                target: DiskHandle.imported_at(0u32).unwrap(),
+                addend: 0i32,
+            },
+        );
+    let dp_hash =
+        compute_canonical_section_hash(
+            SectionKind.data_rw,
+            3u8,
+            SECTION_FLAG_WRITABLE,
+            dp_bytes.as_slice(),
+            dp_relocs.as_slice(),
+        );
+    let dp_toc = SectionToc {
+        kind: SectionKind.data_rw,
+        align_log2: 3u8,
+        icf_flags: SECTION_FLAG_WRITABLE,
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: 0u32,
+        byte_len: 8u32,
+        reloc_start: 0u32,
+        reloc_count: 1u32,
+        canonical_content_hash: dp_hash,
+    }
+    var dp_hdr =
+        CguProductHeader<>
+            .new(make_atom_key(914u32), HydrateGroupId.primary, ProductPayloadKind.native_sections);
+    dp_hdr.wire.cgu_digest = dp_hash;
+    dp_hdr.wire.section_count = 1u16;
+    dp_hdr.wire.export_count = 1u16;
+    dp_hdr.wire.import_count = 1u16;
+    dp_hdr.section_tocs.push(dp_toc);
+    dp_hdr.section_names.push(data_sec_sym);
+    dp_hdr
+        .exports
+        .push(
+            ExportedSymbol {
+                name: data_ptr_sym,
+                section_idx: 0u16,
+                visibility: SymbolVisibility.global_export,
+                offset: 0u32,
+                size: 8u32,
+                align: 8u32,
+            },
+        );
+    dp_hdr
+        .imports
+        .push(
+            ImportedRef {
+                symbol: bss_a_sym,
+                expected_interface: null,
+                is_extern_c: false,
+                is_weak_extern: false,
+            },
+        );
+    var dp_secs = Vec<SectionBlob<>>.new();
+    dp_secs.push(SectionBlob<> { toc: dp_toc, bytes: dp_bytes });
+    let prod_data_ptr = CguProduct<> {
+        header: dp_hdr,
+        payload: ProductPayload<>
+            .native_sections { sections: dp_secs, relocs: dp_relocs, debug_bytes: Vec<u8>.new() },
+    }
+
+    -- 4. `_start` verifying initial `.data_rw` == 19, mutating `data_a` -> 20, asserting `data_b` == 19,
+    --    verifying `.bss_zero` `bss_a` == 0, mutating `bss_a` -> 3, asserting `bss_b` == 0,
+    --    dereferencing `R_X86_64_64` `data_ptr` -> `bss_a` (3), and exiting `3 + 20 + 19 == 42`!
+    let start_raw =
+        [
+            0x4Cu8,
+            0x8Du8,
+            0x05u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x49u8,
+            0x83u8,
+            0x38u8,
+            0x13u8,
+            0x75u8,
+            0x4Fu8,
+            0x49u8,
+            0xC7u8,
+            0x00u8,
+            0x14u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x4Cu8,
+            0x8Du8,
+            0x0Du8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x49u8,
+            0x83u8,
+            0x39u8,
+            0x13u8,
+            0x75u8,
+            0x42u8,
+            0x4Cu8,
+            0x8Du8,
+            0x15u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x49u8,
+            0x83u8,
+            0x3Au8,
+            0x00u8,
+            0x75u8,
+            0x3Cu8,
+            0x49u8,
+            0xC7u8,
+            0x02u8,
+            0x03u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x4Cu8,
+            0x8Du8,
+            0x1Du8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x49u8,
+            0x83u8,
+            0x3Bu8,
+            0x00u8,
+            0x75u8,
+            0x2Fu8,
+            0x48u8,
+            0x8Du8,
+            0x05u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x48u8,
+            0x8Bu8,
+            0x08u8,
+            0x48u8,
+            0x8Bu8,
+            0x39u8,
+            0x49u8,
+            0x03u8,
+            0x38u8,
+            0x49u8,
+            0x03u8,
+            0x39u8,
+            0xB8u8,
+            0xE7u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x0Fu8,
+            0x05u8,
+            0xBFu8,
+            0x0Au8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0xEBu8,
+            0x13u8,
+            0xBFu8,
+            0x0Bu8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0xEBu8,
+            0x0Cu8,
+            0xBFu8,
+            0x0Cu8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0xEBu8,
+            0x05u8,
+            0xBFu8,
+            0x0Du8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0xB8u8,
+            0xE7u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            0x0Fu8,
+            0x05u8,
+        ];
+    var start_bytes = Vec<u8>.new();
+    start_bytes.extend_from_slice(start_raw.as_slice());
+
+    var start_relocs = Vec<CompactReloc>.new();
+    let reloc_offs = [0x03u32, 0x17u32, 0x24u32, 0x38u32, 0x45u32];
+    for i in 0usize..5usize {
+        start_relocs
+            .push(
+                CompactReloc {
+                    section_idx: 0u16,
+                    kind: R_X86_64_PC32,
+                    _pad0: 0u8,
+                    offset: reloc_offs[i].*,
+                    target: DiskHandle.imported_at(i.as(u32)).unwrap(),
+                    addend: -4i32,
+                },
+            );
+    }
+    let st_hash =
+        compute_canonical_section_hash(
+            SectionKind.text_normal,
+            4u8,
+            SECTION_FLAG_EXECUTABLE,
+            start_bytes.as_slice(),
+            start_relocs.as_slice(),
+        );
+    let st_toc = SectionToc {
+        kind: SectionKind.text_normal,
+        align_log2: 4u8,
+        icf_flags: SECTION_FLAG_EXECUTABLE,
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: 0u32,
+        byte_len: start_bytes.len().as(u32),
+        reloc_start: 0u32,
+        reloc_count: 5u32,
+        canonical_content_hash: st_hash,
+    }
+    var st_hdr =
+        CguProductHeader<>
+            .new(make_atom_key(915u32), HydrateGroupId.primary, ProductPayloadKind.native_sections);
+    st_hdr.wire.cgu_digest = st_hash;
+    st_hdr.wire.section_count = 1u16;
+    st_hdr.wire.export_count = 1u16;
+    st_hdr.wire.import_count = 5u16;
+    st_hdr.section_tocs.push(st_toc);
+    st_hdr.section_names.push(text_sec_sym);
+    st_hdr
+        .exports
+        .push(
+            ExportedSymbol {
+                name: start_sym,
+                section_idx: 0u16,
+                visibility: SymbolVisibility.global_export,
+                offset: 0u32,
+                size: start_bytes.len().as(u32),
+                align: 16u32,
+            },
+        );
+    let imp_syms = [data_a_sym, data_b_sym, bss_a_sym, bss_b_sym, data_ptr_sym];
+    for i in 0usize..5usize {
+        st_hdr
+            .imports
+            .push(
+                ImportedRef {
+                    symbol: imp_syms[i].*,
+                    expected_interface: null,
+                    is_extern_c: false,
+                    is_weak_extern: false,
+                },
+            );
+    }
+    var st_secs = Vec<SectionBlob<>>.new();
+    st_secs.push(SectionBlob<> { toc: st_toc, bytes: start_bytes });
+    let prod_start = CguProduct<> {
+        header: st_hdr,
+        payload: ProductPayload<>
+            .native_sections { sections: st_secs, relocs: start_relocs, debug_bytes: Vec<u8>.new() },
+    }
+
+    let raw_da = encode_flprod(prod_data_a.ref, strings.ref).unwrap();
+    let raw_db = encode_flprod(prod_data_b.ref, strings.ref).unwrap();
+    let raw_ba = encode_flprod(prod_bss_a.ref, strings.ref).unwrap();
+    let raw_bb = encode_flprod(prod_bss_b.ref, strings.ref).unwrap();
+    let raw_dp = encode_flprod(prod_data_ptr.ref, strings.ref).unwrap();
+    let raw_st = encode_flprod(prod_start.ref, strings.ref).unwrap();
+
+    let cfg = LinkConfig.default_exec_with_got();
+    let out_direct = do {
+        let ptrs =
+            [
+                prod_start.ref,
+                prod_data_ptr.ref,
+                prod_bss_b.ref,
+                prod_bss_a.ref,
+                prod_data_b.ref,
+                prod_data_a.ref,
+            ];
+        unwrap_ok(link_path_parallel_products(ptrs.as_slice(), strings.ref, cfg))
+    }
+    let slices =
+        [
+            raw_st.as_slice(),
+            raw_dp.as_slice(),
+            raw_bb.as_slice(),
+            raw_ba.as_slice(),
+            raw_db.as_slice(),
+            raw_da.as_slice(),
+        ];
+    let out_p2 = unwrap_ok(link_path_parallel(slices.as_slice(), strings.ref, cfg));
+    let scfg = StreamingLinkConfig {
+        link: cfg,
+        mem_budget_bytes: 16384usize,
+        max_chunk_bytes: 4096usize,
+        separate_debug: false,
+    }
+    let out_p3_mem = unwrap_ok(link_path_streaming(slices.as_slice(), strings.ref, scfg));
+
+    let pid = std.process.id();
+    let bin_path = std.fmt.format("/tmp/luna_hydrate_w8_rw_bss_{}", pid);
+    let out_p3_file =
+        unwrap_ok(link_path_streaming_to_file(slices.as_slice(), strings.ref, bin_path.as_str(), scfg));
+
+    -- Safe ICF MUST fold 0 writable `.data_rw`/`.bss_zero` sections!
+    std.panic.assert_eq(out_p2.icf_folded_count, 0usize);
+    std.panic.assert_eq(out_p2.layout.bss_size, 16u64);
+    std.panic.assert(out_p2.layout.data_size >= 24u64);
+
+    -- Verify 4-way bit-for-bit identity across Path 2 & Path 3 (including file-backed streaming + GOT)!
+    var disk_bytes = Vec<u8>.with_capacity(out_p3_file.bytes_written.as(usize));
+    for _ in 0usize..out_p3_file.bytes_written.as(usize) {
+        disk_bytes.push(0u8);
+    }
+    let rfd = linux.open_str(bin_path.as_str(), linux.read_only, 0u32);
+    std.panic.assert(not linux.is_syscall_err(rfd));
+    pread_exact_at(rfd.as(i32), 0u64, disk_bytes.as_slice()).unwrap();
+    let _ = unsafe { linux.close(rfd.as(i32)) }
+
+    std.panic.assert_eq(out_direct.build_id, out_p2.build_id);
+    std.panic.assert_eq(out_p3_mem.elf.build_id, out_p2.build_id);
+    std.panic.assert_eq(out_p3_file.build_id, out_p2.build_id);
+    std.panic.assert_eq(disk_bytes.len(), out_p2.bytes.len());
+    for i in 0usize..out_p2.bytes.len() {
+        let want = out_p2.bytes.get(i).unwrap();
+        std.panic.assert_eq(out_direct.bytes.get(i).unwrap(), want);
+        std.panic.assert_eq(out_p3_mem.elf.bytes.get(i).unwrap(), want);
+        std.panic.assert_eq(disk_bytes.get(i).unwrap(), want);
+    }
+
+    -- Execute the Path-3 file-streamed ELF64 binary directly on Linux x86-64 and assert exit code 42!
+    var cmd = Command<>.new(bin_path.as_str());
+    let run_res = cmd.output();
+    let _ = linux.unlink_str(bin_path.as_str());
+    let output = run_res.unwrap();
+    std.panic.assert_eq(output.status.code().unwrap(), 42i32);
 }

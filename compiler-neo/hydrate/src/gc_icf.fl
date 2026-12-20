@@ -11,7 +11,7 @@
 -}
 use ids.{GlobalSecId, InputCguId}
 use luna_base.{Blake3Hasher, Digest256}
-use luna_pipeline.{SECTION_FLAG_ADDRESS_TAKEN, SECTION_FLAG_ICF_ELIGIBLE}
+use luna_pipeline.{SECTION_FLAG_ADDRESS_TAKEN, SECTION_FLAG_ICF_ELIGIBLE, SECTION_FLAG_WRITABLE}
 use std.mem.AllocErr;
 use std.prelude.*;
 
@@ -155,7 +155,8 @@ pub fn run_safe_icf(
         let can_fold =
             s.alive
                 and builtin.math.bit_and(s.icf_flags, SECTION_FLAG_ICF_ELIGIBLE) != 0u8
-                and builtin.math.bit_and(s.icf_flags, SECTION_FLAG_ADDRESS_TAKEN) == 0u8;
+                and builtin.math.bit_and(s.icf_flags, SECTION_FLAG_ADDRESS_TAKEN) == 0u8
+                and builtin.math.bit_and(s.icf_flags, SECTION_FLAG_WRITABLE) == 0u8;
         eligible.try_push(can_fold)!;
         let h0 = if can_fold { s.canonical_content_hash } else { hash_unique_section(s.sec_id) }
         cur_hash.try_push(h0)!;

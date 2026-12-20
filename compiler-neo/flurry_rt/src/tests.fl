@@ -67,6 +67,17 @@ use osdc_lifecycle.{
 use osdc_stack.{
     CertifiedSlabPool,
     LockFreeStackCache,
+    SLAB_POOL_OFF_ACTIVE_COUNT,
+    SLAB_POOL_OFF_BUMP_PTR,
+    SLAB_POOL_OFF_BUMP_REMAINING,
+    SLAB_POOL_OFF_FREE_HEAD,
+    SLAB_POOL_OFF_SLAB_BYTES,
+    SLAB_POOL_OFF_SLAB_COUNT,
+    SLAB_POOL_OFF_SLAB_HEAD,
+    SLAB_POOL_OFF_SLOTS_PER_SLAB,
+    SLAB_POOL_OFF_SLOT_BYTES,
+    flurry_certified_slab_acquire_x86_64_bytes,
+    flurry_certified_slab_release_x86_64_bytes,
     flurry_cont_swap_pool,
     flurry_current_thread_id,
     flurry_system_stack_acquire,
@@ -85,6 +96,7 @@ use osdc_switch.{
     flurry_ctx_switch_x86_64_bytes,
     flurry_ctx_trampoline_x86_64_bytes,
     flurry_osdc_drop_noop_x86_64_bytes,
+    flurry_osdc_unwind_x86_64_bytes,
 }
 use osdc_unwind.{
     flurry_c_barrier_pop,
@@ -830,4 +842,55 @@ test wave6_certified_slab_pool_o1_vma_and_alloc_parametric_stubs {
     std.panic.assert_eq(mm_a.len(), flurry_memmove_avx2_x86_64_bytes().len());
     std.panic.assert_eq(ms_a.len(), flurry_memset_avx2_x86_64_bytes().len());
     std.panic.assert_eq(cmp_a.len(), flurry_memcmp_avx2_x86_64_bytes().len());
+}
+
+test wave8_osdc_unwind_and_certified_slab_fast_stubs_verified {
+    -- 1. Verify `TaskContext` & `DropNode` exact byte offsets match `flurry_osdc_unwind_x86_64_bytes`!
+    var ctx = TaskContext.zeroed();
+    let ctx_ptr = ctx.ref;
+    let ctx_base = unsafe { builtin.mem.ptr_addr(ctx_ptr) }
+    std.panic.assert_eq(unsafe { builtin.mem.ptr_addr(ctx_ptr.cleanup_head) } - ctx_base, 0x00usize);
+
+    var node = DropNode.zeroed();
+    let node_ptr = node.ref;
+    let node_base = unsafe { builtin.mem.ptr_addr(node_ptr) }
+    std.panic.assert_eq(unsafe { builtin.mem.ptr_addr(node_ptr.prev) } - node_base, 0x00usize);
+    std.panic.assert_eq(unsafe { builtin.mem.ptr_addr(node_ptr.thunk) } - node_base, 0x08usize);
+    std.panic.assert_eq(unsafe { builtin.mem.ptr_addr(node_ptr.frame) } - node_base, 0x10usize);
+    std.panic.assert_eq(unsafe { builtin.mem.ptr_addr(node_ptr.live_mask) } - node_base, 0x18usize);
+    std.panic.assert_eq(unsafe { builtin.mem.ptr_addr(node_ptr.kind) } - node_base, 0x1Cusize);
+
+    -- 2. Verify `flurry_osdc_unwind_x86_64_bytes` (107B, 5 callee-saved pushes = 48B aligned frame, ud2 barrier trap)
+    let unw = flurry_osdc_unwind_x86_64_bytes();
+    std.panic.assert_eq(unw.len(), 107usize);
+    std.panic.assert_eq(unw[0usize].*, 0x53u8); -- push rbx
+    std.panic.assert_eq(unw[92usize].*, 0x0Fu8); -- ud2 (barrier trap)
+    std.panic.assert_eq(unw[93usize].*, 0x0Bu8);
+    std.panic.assert_eq(unw[106usize].*, 0xC3u8); -- ret
+
+    -- 3. Verify `CertifiedSlabPool` exact 9-field ABI offsets + fast acquire/release leaf stubs!
+    var pool = unsafe { CertifiedSlabPool.new(1024usize, .slab_bytes = 65536usize) }.unwrap();
+    let offs = pool.ref.abi_field_offsets();
+    std.panic.assert_eq(Type.size_of(CertifiedSlabPool), 72usize);
+    std.panic.assert_eq(offs[0usize].*, SLAB_POOL_OFF_SLOT_BYTES);
+    std.panic.assert_eq(offs[1usize].*, SLAB_POOL_OFF_SLAB_BYTES);
+    std.panic.assert_eq(offs[2usize].*, SLAB_POOL_OFF_SLOTS_PER_SLAB);
+    std.panic.assert_eq(offs[3usize].*, SLAB_POOL_OFF_SLAB_HEAD);
+    std.panic.assert_eq(offs[4usize].*, SLAB_POOL_OFF_SLAB_COUNT);
+    std.panic.assert_eq(offs[5usize].*, SLAB_POOL_OFF_FREE_HEAD);
+    std.panic.assert_eq(offs[6usize].*, SLAB_POOL_OFF_BUMP_PTR);
+    std.panic.assert_eq(offs[7usize].*, SLAB_POOL_OFF_BUMP_REMAINING);
+    std.panic.assert_eq(offs[8usize].*, SLAB_POOL_OFF_ACTIVE_COUNT);
+
+    let acq = flurry_certified_slab_acquire_x86_64_bytes();
+    std.panic.assert_eq(acq.len(), 67usize);
+    std.panic.assert_eq(acq[0usize].*, 0x4Cu8); -- mov r8, [rdi+0x00]
+    std.panic.assert_eq(acq[30usize].*, 0xC3u8); -- free-list pop ret
+    std.panic.assert_eq(acq[63usize].*, 0xC3u8); -- bump ret
+    std.panic.assert_eq(acq[66usize].*, 0xC3u8); -- slow-path 0 ret
+
+    let rel = flurry_certified_slab_release_x86_64_bytes();
+    std.panic.assert_eq(rel.len(), 38usize);
+    std.panic.assert_eq(rel[0usize].*, 0x48u8); -- test rsi, rsi
+    std.panic.assert_eq(rel[37usize].*, 0xC3u8); -- ret
 }
