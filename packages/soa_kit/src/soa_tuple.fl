@@ -278,10 +278,13 @@ where
         deliver_alloc<alloc>(Self.try_with_capacity(capacity))
     }
 
+    ^attrs.compilation.inline_always
     pub fn len(*self) -> usize = self.raw_len.*;
 
+    ^attrs.compilation.inline_always
     pub fn is_empty(*self) -> bool = self.raw_len.* == 0usize;
 
+    ^attrs.compilation.inline_always
     pub fn capacity(*self) -> usize {
         if tuple_is_all_zst<Tup>() {
             return builtin.mem.usize_max();
@@ -289,6 +292,7 @@ where
         self.raw_cap.*
     }
 
+    ^attrs.compilation.inline_always
     fn data_ptr(*self) -> ?*u8 {
         non_null_to_opt_ptr(self.data.*)
     }
@@ -413,6 +417,7 @@ where
 
     pub fn clear(*self) = self.truncate(0usize);
 
+    ^attrs.compilation.inline_always
     pub fn col_base_ptr(*self, comptime index: usize) -> &self.buffer() *Tup.ElementType(index)
     where
         requires index < Tup.arity(),
@@ -421,6 +426,7 @@ where
         layout_col_base_ptr<Tup.ElementType(index)>(self.data_ptr(), off)
     }
 
+    ^attrs.compilation.inline_always
     pub fn col(*self, comptime index: usize) -> &self.buffer() Slice<Tup.ElementType(index)>
     where
         requires index < Tup.arity(),
@@ -429,6 +435,7 @@ where
         col_slice_at<Tup.ElementType(index)>(self.data_ptr(), off, self.raw_len.*)
     }
 
+    ^attrs.compilation.inline_always
     pub fn col_ptr(*self, comptime index: usize, row: usize) -> &self.buffer() ?*Tup.ElementType(index)
     where
         requires index < Tup.arity(),
@@ -438,6 +445,7 @@ where
         col_ptr_at<Tup.ElementType(index)>(self.data_ptr(), off, row)
     }
 
+    ^attrs.compilation.inline_always
     pub fn col_get(*self, comptime index: usize, row: usize) -> ?Tup.ElementType(index)
     where
         requires index < Tup.arity(),
@@ -446,6 +454,7 @@ where
         self.col(index).get(row)
     }
 
+    ^attrs.compilation.inline_always
     pub fn col_set(*self, comptime index: usize, row: usize, value: Tup.ElementType(index)) -> bool
     where
         requires index < Tup.arity(),

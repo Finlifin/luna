@@ -401,3 +401,52 @@ test blake3_segmented_reads_across_block_and_chunk_boundaries {
     std.panic.assert(ct_eq(output.ref.slice(0usize, 63usize).unwrap(), prefix.ref.as_slice()));
     std.panic.assert(ct_eq(output.ref.slice(63usize, 137usize).unwrap(), tail.ref.as_slice()));
 }
+
+test blake3_reset_non_destructive_finalize_and_fast_path_parity {
+    let lengths = [0usize, 1usize, 7usize, 63usize, 64usize, 65usize, 1023usize, 1024usize, 1025usize, 2500usize, 3500usize];
+    var reused = Blake3.new();
+    let big = make_blake3_input(3500usize);
+    reused.ref.update(big.ref.as_slice());
+    var big_clone = Blake3.new();
+    big_clone.ref.update(big.ref.as_slice());
+    std.panic.assert_eq(reused, big_clone);
+    reused.ref.reset();
+    std.panic.assert_eq(reused, Blake3.new());
+
+    for i in 0usize..lengths.len() {
+        let n = lengths[i].*;
+        let input = make_blake3_input(n);
+        let bytes = input.ref.as_slice();
+        let oneshot = blake3(bytes);
+
+        -- Single-call update on reset state matches one-shot.
+        reused.ref.reset();
+        reused.ref.update(bytes);
+        let first_fin = reused.ref.finalize();
+        let second_fin = reused.ref.finalize();
+        std.panic.assert(ct_eq_array(oneshot.ref, first_fin.ref));
+        std.panic.assert(ct_eq_array(oneshot.ref, second_fin.ref));
+
+        -- Tiny 3-byte incremental chunks exercising the fast path & boundary rollover.
+        var inc = Blake3.new();
+        var pos = 0usize;
+        while pos < n {
+            let end = if n - pos > 3usize { pos + 3usize } else { n }
+            inc.ref.update(bytes.ref.slice(pos, end).unwrap());
+            pos = end;
+        }
+        let inc_fin = inc.ref.finalize();
+        std.panic.assert(ct_eq_array(oneshot.ref, inc_fin.ref));
+    }
+
+    -- Non-destructive mid-stream finalize followed by additional updates matches full digest.
+    let full = make_blake3_input(130usize);
+    let full_bytes = full.ref.as_slice();
+    var h = Blake3.new();
+    h.ref.update(full_bytes.ref.slice(0usize, 40usize).unwrap());
+    let mid = h.ref.finalize();
+    std.panic.assert(ct_eq_array(mid.ref, blake3(full_bytes.ref.slice(0usize, 40usize).unwrap()).ref));
+    h.ref.update(full_bytes.ref.slice(40usize, 130usize).unwrap());
+    let done = h.ref.finalize();
+    std.panic.assert(ct_eq_array(done.ref, blake3(full_bytes).ref));
+}

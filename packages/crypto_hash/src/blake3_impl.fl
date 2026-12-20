@@ -1,6 +1,7 @@
+use builtin.mem.MaybeUninit;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
-use util.{and64, load_u32_le, or32, str_as_bytes, xor32}
+use util.{and64, load_u32_le, load_u32_le_raw, or32, store_u32_le_raw, str_as_bytes, xor32}
 
 pub const BLAKE3_BLOCK_LEN: usize = 64;
 pub const BLAKE3_CHUNK_LEN: usize = 1024;
@@ -21,10 +22,12 @@ const IV5: u32 = 0x9B05688Cu32;
 const IV6: u32 = 0x1F83D9ABu32;
 const IV7: u32 = 0x5BE0CD19u32;
 
+^attrs.compilation.inline_always
 pure fn blake3_iv() -> Array<u32, 8> {
     [IV0, IV1, IV2, IV3, IV4, IV5, IV6, IV7]
 }
 
+^attrs.compilation.inline_always
 fn g_ref(a: *u32, b: *u32, c: *u32, d: *u32, mx: u32, my: u32) {
     let a1 = a.*.wrapping_add(b.*).wrapping_add(mx);
     let d1 = xor32(d.*, a1).rotate_right(16u32);
@@ -166,21 +169,76 @@ fn blake3_compress(cv: Array<u32, 8>, m: Array<u32, 16>, counter: u64, block_len
     ]
 }
 
+^attrs.compilation.inline_always
 fn first_8_words(s: Array<u32, 16>) -> Array<u32, 8> {
-    var out = Array<u32, 8>.from_repeat(0u32);
-    for i in 0usize..8usize {
-        out[i].* = s[i].*;
-    }
-    out
+    [s[0].*, s[1].*, s[2].*, s[3].*, s[4].*, s[5].*, s[6].*, s[7].*]
 }
 
-fn load_block_words(block: Slice<u8>) -> Array<u32, 16> {
-    assumes block.len() == BLAKE3_BLOCK_LEN;
-    var words = Array<u32, 16>.from_repeat(0u32);
-    for i in 0usize..16usize {
-        words[i].* = load_u32_le(block, i * 4usize);
+^attrs.compilation.inline_always
+unsafe fn load_block_words_ptr(ptr: *u8) -> Array<u32, 16>
+where
+    outcomes read(ptr),
+{
+    [
+        load_u32_le_raw(ptr),
+        load_u32_le_raw(ptr.padding_add(4usize)),
+        load_u32_le_raw(ptr.padding_add(8usize)),
+        load_u32_le_raw(ptr.padding_add(12usize)),
+        load_u32_le_raw(ptr.padding_add(16usize)),
+        load_u32_le_raw(ptr.padding_add(20usize)),
+        load_u32_le_raw(ptr.padding_add(24usize)),
+        load_u32_le_raw(ptr.padding_add(28usize)),
+        load_u32_le_raw(ptr.padding_add(32usize)),
+        load_u32_le_raw(ptr.padding_add(36usize)),
+        load_u32_le_raw(ptr.padding_add(40usize)),
+        load_u32_le_raw(ptr.padding_add(44usize)),
+        load_u32_le_raw(ptr.padding_add(48usize)),
+        load_u32_le_raw(ptr.padding_add(52usize)),
+        load_u32_le_raw(ptr.padding_add(56usize)),
+        load_u32_le_raw(ptr.padding_add(60usize)),
+    ]
+}
+
+^attrs.compilation.inline_always
+fn words_to_bytes_32(words: Array<u32, 16>) -> Array<u8, 32> {
+    var out = unsafe { MaybeUninit<Array<u8, 32>>.uninit() }
+    unsafe {
+        let dst = out.as_mut_ptr().cast_ptr(u8);
+        store_u32_le_raw(dst, words[0].*);
+        store_u32_le_raw(dst.padding_add(4usize), words[1].*);
+        store_u32_le_raw(dst.padding_add(8usize), words[2].*);
+        store_u32_le_raw(dst.padding_add(12usize), words[3].*);
+        store_u32_le_raw(dst.padding_add(16usize), words[4].*);
+        store_u32_le_raw(dst.padding_add(20usize), words[5].*);
+        store_u32_le_raw(dst.padding_add(24usize), words[6].*);
+        store_u32_le_raw(dst.padding_add(28usize), words[7].*);
+        out.assume_init()
     }
-    words
+}
+
+^attrs.compilation.inline_always
+fn words_to_bytes_64(words: Array<u32, 16>) -> Array<u8, 64> {
+    var out = unsafe { MaybeUninit<Array<u8, 64>>.uninit() }
+    unsafe {
+        let dst = out.as_mut_ptr().cast_ptr(u8);
+        store_u32_le_raw(dst, words[0].*);
+        store_u32_le_raw(dst.padding_add(4usize), words[1].*);
+        store_u32_le_raw(dst.padding_add(8usize), words[2].*);
+        store_u32_le_raw(dst.padding_add(12usize), words[3].*);
+        store_u32_le_raw(dst.padding_add(16usize), words[4].*);
+        store_u32_le_raw(dst.padding_add(20usize), words[5].*);
+        store_u32_le_raw(dst.padding_add(24usize), words[6].*);
+        store_u32_le_raw(dst.padding_add(28usize), words[7].*);
+        store_u32_le_raw(dst.padding_add(32usize), words[8].*);
+        store_u32_le_raw(dst.padding_add(36usize), words[9].*);
+        store_u32_le_raw(dst.padding_add(40usize), words[10].*);
+        store_u32_le_raw(dst.padding_add(44usize), words[11].*);
+        store_u32_le_raw(dst.padding_add(48usize), words[12].*);
+        store_u32_le_raw(dst.padding_add(52usize), words[13].*);
+        store_u32_le_raw(dst.padding_add(56usize), words[14].*);
+        store_u32_le_raw(dst.padding_add(60usize), words[15].*);
+        out.assume_init()
+    }
 }
 
 pub struct Blake3Output {
@@ -194,9 +252,44 @@ pub struct Blake3Output {
     out_block_pos: usize,
 }
 
-derive Clone, Copy, Eq, Debug for Blake3Output;
+derive Clone, Copy for Blake3Output;
+
+impl Eq for Blake3Output {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool {
+        return false while self.input_cv.* != other.input_cv.*
+            or self.block_words.* != other.block_words.*
+            or self.counter.* != other.counter.*
+            or self.block_len.* != other.block_len.*
+            or self.flags.* != other.flags.*
+            or self.out_block_counter.* != other.out_block_counter.*
+            or self.out_block_pos.* != other.out_block_pos.*;
+        let pos = self.out_block_pos.*;
+        return true while pos >= BLAKE3_BLOCK_LEN;
+        let rem = BLAKE3_BLOCK_LEN - pos;
+        unsafe {
+            let a = self.out_block_buf.as_ptr().padding_add(pos);
+            let b = other.out_block_buf.as_ptr().padding_add(pos);
+            builtin.mem.compare_bytes(a.addr(), b.addr(), rem) == 0i32
+        }
+    }
+}
+
+impl Debug for Blake3Output {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("Blake3Output { counter: ")!;
+        self.counter.as(Debug).write_debug(output)!;
+        output.write_str(", block_len: ")!;
+        self.block_len.as(Debug).write_debug(output)!;
+        output.write_str(", flags: ")!;
+        self.flags.as(Debug).write_debug(output)!;
+        output.write_str(" }")
+    }
+}
 
 impl Blake3Output {
+    ^attrs.compilation.inline_always
     fn new(input_cv: Array<u32, 8>, block_words: Array<u32, 16>, counter: u64, block_len: u32, flags: u32) -> Self {
         Blake3Output {
             input_cv: input_cv,
@@ -205,11 +298,12 @@ impl Blake3Output {
             block_len: block_len,
             flags: flags,
             out_block_counter: 0u64,
-            out_block_buf: Array<u8, 64>.from_repeat(0u8),
+            out_block_buf: unsafe { MaybeUninit<Array<u8, 64>>.uninit().assume_init() },
             out_block_pos: 64usize,
         }
     }
 
+    ^attrs.compilation.inline_always
     fn chaining_value(*self) -> Array<u32, 8> {
         let compressed = blake3_compress(self.input_cv.*, self.block_words.*, self.counter.*, self.block_len.*, self.flags.*);
         first_8_words(compressed)
@@ -217,14 +311,7 @@ impl Blake3Output {
 
     fn root_output_bytes(*self, block_counter: u64) -> Array<u8, 64> {
         let words = blake3_compress(self.input_cv.*, self.block_words.*, block_counter, self.block_len.*, or32(self.flags.*, FLAG_ROOT));
-        var out = Array<u8, 64>.from_repeat(0u8);
-        for i in 0usize..16usize {
-            let bytes = words[i].*.to_le_bytes();
-            for j in 0usize..4usize {
-                out[4usize * i + j].* = bytes[j].*;
-            }
-        }
-        out
+        words_to_bytes_64(words)
     }
 
     -- Only advance the cursor by the portion consumed by this read.
@@ -238,8 +325,8 @@ impl Blake3Output {
         let available = BLAKE3_BLOCK_LEN - pos;
         let take = if remaining < available { remaining } else { available }
         self.out_block_pos.* += take;
-        let out_slice = self.out_block_buf.as_slice();
-        out_slice.slice(pos, pos + take).unwrap()
+        let base = unsafe { self.out_block_buf.as_ptr().padding_add(pos) }
+        unsafe { Slice<u8>.from_raw_parts(base.addr(), take) }
     }
 
     pub fn fill(*self, dest: Slice<u8>)
@@ -289,24 +376,55 @@ struct ChunkState {
     flags: u32,
 }
 
-derive Clone, Copy, Eq, Debug for ChunkState;
+derive Clone, Copy for ChunkState;
+
+impl Eq for ChunkState {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool {
+        return false while self.cv.* != other.cv.*
+            or self.chunk_counter.* != other.chunk_counter.*
+            or self.block_len.* != other.block_len.*
+            or self.blocks_compressed.* != other.blocks_compressed.*
+            or self.flags.* != other.flags.*;
+        let len = self.block_len.*;
+        return true while len == 0usize;
+        unsafe {
+            let a = self.block.as_ptr();
+            let b = other.block.as_ptr();
+            builtin.mem.compare_bytes(a.addr(), b.addr(), len) == 0i32
+        }
+    }
+}
 
 impl ChunkState {
+    ^attrs.compilation.inline_always
     fn new(key_words: Array<u32, 8>, chunk_counter: u64, flags: u32) -> Self {
         ChunkState {
             cv: key_words,
             chunk_counter: chunk_counter,
-            block: Array<u8, 64>.from_repeat(0u8),
+            block: unsafe { MaybeUninit<Array<u8, 64>>.uninit().assume_init() },
             block_len: 0usize,
             blocks_compressed: 0usize,
             flags: flags,
         }
     }
 
+    ^attrs.compilation.inline_always
+    fn reset(*self, key_words: Array<u32, 8>, chunk_counter: u64, flags: u32) {
+        self.cv.* = key_words;
+        self.chunk_counter.* = chunk_counter;
+        self.block_len.* = 0usize;
+        self.blocks_compressed.* = 0usize;
+        self.flags.* = flags;
+    }
+
+    ^attrs.compilation.inline_always
     fn len(*self) -> usize {
         self.blocks_compressed.* * BLAKE3_BLOCK_LEN + self.block_len.*
     }
 
+    ^attrs.compilation.inline_always
     fn start_flag(*self) -> u32 {
         if self.blocks_compressed.* == 0usize { FLAG_CHUNK_START } else { 0u32 }
     }
@@ -317,55 +435,87 @@ impl ChunkState {
         self.blocks_compressed.* = self.blocks_compressed.* + 1usize;
     }
 
-    fn update(*self, input: Slice<u8>) {
+    fn update(*self, input: Slice<u8>)
+    where
+        outcomes modify(self) and read(input) and read(.heap) and write(.heap) and kill(self'cell) and system(),
+    {
+        let total = input.len();
+        return while total == 0usize;
+        let src_base = unsafe { input.ref.as_ptr() }
         var pos = 0usize;
-        while pos < input.len() {
+        while pos < total {
             if self.block_len.* == BLAKE3_BLOCK_LEN {
-                let words = load_block_words(self.block.as_slice());
+                let words = unsafe { load_block_words_ptr(self.block.as_ptr()) }
                 self.compress_loaded(words);
                 self.block_len.* = 0usize;
             }
-            let remaining = input.len() - pos;
+            let remaining = total - pos;
 
             -- Keep the last block buffered, even if full, for CHUNK_END.
             if self.block_len.* == 0usize and remaining > BLAKE3_BLOCK_LEN {
-                let block = input.ref.slice(pos, pos + BLAKE3_BLOCK_LEN).unwrap();
-                self.compress_loaded(load_block_words(block));
+                let words = unsafe { load_block_words_ptr(src_base.padding_add(pos)) }
+                self.compress_loaded(words);
                 pos += BLAKE3_BLOCK_LEN;
                 continue;
             }
             let start = self.block_len.*;
             let room = BLAKE3_BLOCK_LEN - start;
             let take = if room < remaining { room } else { remaining }
-            let block_slice = self.block.as_slice();
-            let dst = block_slice.slice(start, start + take).unwrap();
-            dst.ref.copy_from_slice(input.ref.slice(pos, pos + take).unwrap()).unwrap();
-            self.block_len.* += take;
+            unsafe {
+                let dst = self.block.as_mut_ptr().padding_add(start);
+                builtin.mem.copy_bytes_nonoverlapping(dst.addr(), src_base.padding_add(pos).addr(), take);
+            }
+            self.block_len.* = start + take;
             pos += take;
         }
     }
 
-    fn output(*self) -> Blake3Output {
+    fn padded_words(*self) -> Array<u32, 16>
+    where
+        outcomes read(self) and read(.heap) and write(.heap) and system(),
+    {
         let len = self.block_len.*;
-        var padded = self.block.*;
-        for i in len..BLAKE3_BLOCK_LEN {
-            padded[i].* = 0u8;
+        return [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32] while len == 0usize;
+        if len == BLAKE3_BLOCK_LEN {
+            return unsafe { load_block_words_ptr(self.block.as_ptr()) }
         }
-        let words = load_block_words(padded.ref.as_slice());
-        let bl_u32 = len'bitvec[0..32].as(u32);
+        var padded = unsafe { MaybeUninit<Array<u8, 64>>.uninit() }
+        unsafe {
+            let dst = padded.as_mut_ptr().cast_ptr(u8);
+            builtin.mem.copy_bytes_nonoverlapping(dst.addr(), self.block.as_ptr().addr(), len);
+            builtin.mem.set_bytes(dst.padding_add(len).addr(), 0u8, BLAKE3_BLOCK_LEN - len);
+            load_block_words_ptr(dst)
+        }
+    }
+
+    fn output(*self) -> Blake3Output {
+        let words = self.padded_words();
+        let bl_u32 = self.block_len.*'bitvec[0..32].as(u32);
         let fl = or32(or32(self.flags.*, self.start_flag()), FLAG_CHUNK_END);
         Blake3Output.new(self.cv.*, words, self.chunk_counter.*, bl_u32, fl)
     }
 }
 
 fn parent_output(left_cv: Array<u32, 8>, right_cv: Array<u32, 8>, key_words: Array<u32, 8>, flags: u32) -> Blake3Output {
-    var words = Array<u32, 16>.from_repeat(0u32);
-    var i: usize = 0usize;
-    while i < 8usize {
-        words[i].* = left_cv[i].*;
-        words[i + 8usize].* = right_cv[i].*;
-        i = i.wrapping_add(1usize);
-    }
+    let words =
+        [
+            left_cv[0].*,
+            left_cv[1].*,
+            left_cv[2].*,
+            left_cv[3].*,
+            left_cv[4].*,
+            left_cv[5].*,
+            left_cv[6].*,
+            left_cv[7].*,
+            right_cv[0].*,
+            right_cv[1].*,
+            right_cv[2].*,
+            right_cv[3].*,
+            right_cv[4].*,
+            right_cv[5].*,
+            right_cv[6].*,
+            right_cv[7].*,
+        ];
     Blake3Output.new(key_words, words, 0u64, 64u32, or32(flags, FLAG_PARENT))
 }
 
@@ -377,40 +527,83 @@ pub struct Blake3 {
     flags: u32,
 }
 
-derive Clone, Copy, Eq, Debug for Blake3;
+derive Clone, Copy for Blake3;
+
+impl Eq for Blake3 {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool {
+        return false while self.chunk_state.* != other.chunk_state.*
+            or self.key_words.* != other.key_words.*
+            or self.cv_stack_len.* != other.cv_stack_len.*
+            or self.flags.* != other.flags.*;
+        let n = self.cv_stack_len.*;
+        for i in 0usize..n {
+            return false while self.cv_stack[i].* != other.cv_stack[i].*;
+        }
+        true
+    }
+}
+
+impl Debug for Blake3 {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("Blake3 { blocks_compressed: ")!;
+        self.chunk_state.blocks_compressed.as(Debug).write_debug(output)!;
+        output.write_str(", block_len: ")!;
+        self.chunk_state.block_len.as(Debug).write_debug(output)!;
+        output.write_str(", cv_stack_len: ")!;
+        self.cv_stack_len.as(Debug).write_debug(output)!;
+        output.write_str(", flags: ")!;
+        self.flags.as(Debug).write_debug(output)!;
+        output.write_str(" }")
+    }
+}
 
 impl Blake3 {
+    ^attrs.compilation.inline_always
     pub fn new() -> Self {
         let iv = blake3_iv();
         Blake3 {
             chunk_state: ChunkState.new(iv, 0u64, 0u32),
             key_words: iv,
-            cv_stack: Array<Array<u32, 8>, 54>.from_repeat(Array<u32, 8>.from_repeat(0u32)),
+            cv_stack: unsafe { MaybeUninit<Array<Array<u32, 8>, 54>>.uninit().assume_init() },
             cv_stack_len: 0usize,
             flags: 0u32,
         }
     }
 
     pub fn new_keyed(key: Array<u8, 32>) -> Self {
-        var kw = Array<u32, 8>.from_repeat(0u32);
-        for i in 0usize..8usize {
-            kw[i].* = load_u32_le(key.ref.as_slice(), i * 4usize);
-        }
+        let ks = key.ref.as_slice();
+        let kw =
+            [
+                load_u32_le(ks, 0usize),
+                load_u32_le(ks, 4usize),
+                load_u32_le(ks, 8usize),
+                load_u32_le(ks, 12usize),
+                load_u32_le(ks, 16usize),
+                load_u32_le(ks, 20usize),
+                load_u32_le(ks, 24usize),
+                load_u32_le(ks, 28usize),
+            ];
         Blake3 {
             chunk_state: ChunkState.new(kw, 0u64, FLAG_KEYED_HASH),
             key_words: kw,
-            cv_stack: Array<Array<u32, 8>, 54>.from_repeat(Array<u32, 8>.from_repeat(0u32)),
+            cv_stack: unsafe { MaybeUninit<Array<Array<u32, 8>, 54>>.uninit().assume_init() },
             cv_stack_len: 0usize,
             flags: FLAG_KEYED_HASH,
         }
     }
 
+    ^attrs.compilation.inline_always
     pub fn reset(*self) {
-        self.chunk_state.* = ChunkState.new(self.key_words.*, 0u64, self.flags.*);
+        self.chunk_state.reset(self.key_words.*, 0u64, self.flags.*);
         self.cv_stack_len.* = 0usize;
     }
 
-    fn push_cv(*self, cv: Array<u32, 8>) {
+    fn push_cv(*self, cv: Array<u32, 8>)
+    where
+        outcomes modify(self) and read(.heap) and write(.heap),
+    {
         let idx = self.cv_stack_len.*;
         assumes idx < 54usize;
         self.cv_stack[idx].* = cv;
@@ -437,13 +630,11 @@ impl Blake3 {
         self.push_cv(cv);
     }
 
-    pub fn update(*self, input: Slice<u8>)
+    fn update_slow(*self, input: Slice<u8>)
     where
         outcomes modify(self) and read(input) and read(.heap) and write(.heap) and kill(self.chunk_state'cell) and system(),
     {
         let len = input.len();
-        return while len == 0usize;
-
         var pos: usize = 0usize;
         while pos < len {
             if self.chunk_state.len() == BLAKE3_CHUNK_LEN {
@@ -451,7 +642,7 @@ impl Blake3 {
                 let chunk_cv = chunk_out.ref.chaining_value();
                 let total_chunks = self.chunk_state.chunk_counter.*.wrapping_add(1u64);
                 self.add_chunk_cv(chunk_cv, total_chunks);
-                self.chunk_state.* = ChunkState.new(self.key_words.*, total_chunks, self.flags.*);
+                self.chunk_state.reset(self.key_words.*, total_chunks, self.flags.*);
             }
             let want = BLAKE3_CHUNK_LEN - self.chunk_state.len();
             let rem = len - pos;
@@ -461,6 +652,26 @@ impl Blake3 {
         }
     }
 
+    ^attrs.compilation.inline_always
+    pub fn update(*self, input: Slice<u8>)
+    where
+        outcomes modify(self) and read(input) and read(.heap) and write(.heap) and kill(self.chunk_state'cell) and system(),
+    {
+        let len = input.len();
+        return while len == 0usize;
+        let start = self.chunk_state.block_len.*;
+        if self.chunk_state.blocks_compressed.* < 16usize and len <= BLAKE3_BLOCK_LEN - start {
+            unsafe {
+                let dst = self.chunk_state.block.as_mut_ptr().padding_add(start);
+                builtin.mem.copy_bytes_nonoverlapping(dst.addr(), input.ref.as_ptr().addr(), len);
+            }
+            self.chunk_state.block_len.* = start + len;
+            return;
+        }
+        self.update_slow(input);
+    }
+
+    ^attrs.compilation.inline_always
     pub fn update_str(*self, text: str)
     where
         outcomes modify(self) and read(text) and read(.heap) and write(.heap) and kill(self.chunk_state'cell) and system(),
@@ -481,14 +692,40 @@ impl Blake3 {
     }
 
     pub fn finalize(*self) -> Array<u8, 32> {
-        var xof = self.finalize_xof();
-        var out = Array<u8, 32>.from_repeat(0u8);
-        xof.ref.fill(out.as_slice());
-        out
+        if self.cv_stack_len.* == 0usize {
+            let words = self.chunk_state.padded_words();
+            let bl_u32 = self.chunk_state.block_len.*'bitvec[0..32].as(u32);
+            let fl = or32(or32(or32(self.chunk_state.flags.*, self.chunk_state.start_flag()), FLAG_CHUNK_END), FLAG_ROOT);
+            let compressed = blake3_compress(self.chunk_state.cv.*, words, 0u64, bl_u32, fl);
+            return words_to_bytes_32(compressed);
+        }
+        let xof = self.finalize_xof();
+        let compressed = blake3_compress(xof.input_cv, xof.block_words, 0u64, xof.block_len, or32(xof.flags, FLAG_ROOT));
+        words_to_bytes_32(compressed)
     }
 }
 
 pub fn blake3(data: Slice<u8>) -> Array<u8, 32> {
+    let len = data.len();
+    if len <= BLAKE3_BLOCK_LEN {
+        let words = if len == 0usize {
+            [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+        } else if len == BLAKE3_BLOCK_LEN {
+            unsafe { load_block_words_ptr(data.ref.as_ptr()) }
+        } else {
+            var padded = unsafe { MaybeUninit<Array<u8, 64>>.uninit() }
+            unsafe {
+                let dst = padded.as_mut_ptr().cast_ptr(u8);
+                builtin.mem.copy_bytes_nonoverlapping(dst.addr(), data.ref.as_ptr().addr(), len);
+                builtin.mem.set_bytes(dst.padding_add(len).addr(), 0u8, BLAKE3_BLOCK_LEN - len);
+                load_block_words_ptr(dst)
+            }
+        }
+        let bl_u32 = len'bitvec[0..32].as(u32);
+        let fl = or32(or32(FLAG_CHUNK_START, FLAG_CHUNK_END), FLAG_ROOT);
+        let compressed = blake3_compress(blake3_iv(), words, 0u64, bl_u32, fl);
+        return words_to_bytes_32(compressed);
+    }
     var h = Blake3.new();
     h.ref.update(data);
     h.ref.finalize()

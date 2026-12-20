@@ -40,11 +40,13 @@ pub derive fn by_fields for SoaRecord
 where
     requires Type.predicates.is_struct(Self),
 {
+    ^attrs.compilation.inline_always
     fn soa_field_count() -> usize {
         const count: usize = meta.reflection.struct_field_names(Self).len().as(usize);
         count
     }
 
+    ^attrs.compilation.inline_always
     fn soa_is_all_zst() -> bool {
         const fields = meta.reflection.struct_field_types(Self);
         inline for i in 0..fields.len() {
@@ -67,6 +69,7 @@ where
         make_layout(total, max_align)
     }
 
+    ^attrs.compilation.inline_always
     fn soa_col_offset_by_name(cap: usize, field_name: str) -> usize {
         const names = meta.reflection.struct_field_names(Self);
         const fields = meta.reflection.struct_field_types(Self);
