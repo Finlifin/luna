@@ -47,10 +47,14 @@ use luna_fcu.{Fcu, FrozenImplIndex, PerThread, compiler_abi_hash}
 use luna_hir.HirOwnerRecord;
 use luna_hydrate.{
     DirtyCguPatch,
+    FLPATCH_MAGIC,
+    FLPATCH_VERSION,
     HOTPATCH_MAX_DIRTY_PCT,
     HotpatchState,
+    X86_INT3_BYTE,
     deserialize_hotpatch_state,
     patch_elf_file_in_place,
+    pwrite_all_at,
     serialize_hotpatch_state,
     sort_indices_by_cgu_key,
 }
@@ -68,7 +72,40 @@ const SNAP_MAGIC_0: u8 = 70u8; -- 'F'
 const SNAP_MAGIC_1: u8 = 76u8; -- 'L'
 const SNAP_MAGIC_2: u8 = 72u8; -- 'H'
 const SNAP_MAGIC_3: u8 = 80u8; -- 'P'
-const SNAP_VERSION: u32 = 4u32;
+const SNAP_VERSION: u32 = 5u32;
+
+const SNAP_OFF_FLPATCH_DIGEST: usize = 40usize;
+const SNAP_OFF_SAVED_SEC: usize = 56usize;
+const SNAP_OFF_SAVED_NSEC: usize = 64usize;
+const SNAP_HEADER_PATCH_BYTES: usize = 32usize;
+const SNAP_FILE_STAT_OFF: usize = 16usize;
+const SNAP_FILE_META_BYTES: usize = 72usize;
+
+const SNAP_OWNER_BYTES: usize = 117usize;
+const SNAP_OWNER_OFF_CGU_IDX: usize = 0usize;
+const SNAP_OWNER_OFF_FLAGS: usize = 4usize;
+const SNAP_OWNER_OFF_META_DIGEST: usize = 5usize;
+const SNAP_OWNER_OFF_BODY_HASH: usize = 21usize;
+const SNAP_OWNER_OFF_INTERFACE_HASH: usize = 37usize;
+const SNAP_OWNER_OFF_POS_INDEP_ABI: usize = 53usize;
+const SNAP_OWNER_OFF_AUGMENT_HASH: usize = 69usize;
+const SNAP_OWNER_OFF_CGU_DIGEST: usize = 85usize;
+const SNAP_OWNER_PATCH_BYTES: usize = 96usize;
+
+const FLPATCH_HEADER_BYTES: usize = 76usize;
+const FLPATCH_ENTRY_BYTES: usize = 156usize;
+const FLPATCH_FREE_BYTES: usize = 24usize;
+const FLPATCH_OFF_GEN: usize = 64usize;
+const FLPATCH_OFF_ENTRY_COUNT: usize = 68usize;
+const FLPATCH_OFF_FREE_COUNT: usize = 72usize;
+const FLPATCH_ENTRY_OFF_HAS_BOUND: usize = 5usize;
+const FLPATCH_ENTRY_OFF_BOUND_VAL: usize = 24usize;
+const FLPATCH_ENTRY_OFF_INTERFACE_HASH: usize = 76usize;
+const FLPATCH_ENTRY_OFF_DIGEST: usize = 92usize;
+const FLPATCH_ENTRY_OFF_FILE_OFF: usize = 132usize;
+const FLPATCH_ENTRY_OFF_ALLOC_CAP: usize = 140usize;
+const FLPATCH_ENTRY_OFF_TEXT_LEN: usize = 148usize;
+const FLPATCH_ENTRY_PATCH_BYTES: usize = 64usize;
 
 const LINUX_STAT_MTIME_NSEC_OFF: usize = 96usize;
 const LINUX_STAT_CTIME_NSEC_OFF: usize = 112usize;
@@ -131,6 +168,7 @@ struct WatchDirStamp {
 
 struct SnapFile {
     path: String,
+    blob_meta_off: usize,
     text_hash: Digest128,
     stat: FileStatStamp,
     is_primary_pkg: bool,
@@ -167,12 +205,63 @@ struct HotpatchSnapshot {
     manifest_stat: FileStatStamp,
     watch_dirs: Vec<WatchDirStamp>,
     files: Vec<SnapFile>,
-    owners: Vec<SnapOwner>,
+    owners_off: usize,
+    n_owners: usize,
 }
+
+struct FlpatchHeaderView {
+    patch_generation: u32,
+    entry_count: usize,
+}
+
+derive Clone, Copy, Eq for FlpatchHeaderView;
+
+struct FlpatchEntryView {
+    interface_hash: Digest128,
+    digest: Digest256,
+    file_off: u64,
+    alloc_cap: u64,
+    certified_max_frame: ?u32,
+}
+
+derive Clone, Copy, Eq for FlpatchEntryView;
+
+struct ChangedLeafMeta {
+    ord: usize,
+    snap_owner_idx: usize,
+    cgu_idx: usize,
+    new_body_hash: Digest128,
+    interface_hash: Digest128,
+    pos_indep_abi_hash: Digest128,
+    augment_hash: Digest128,
+    entry_digest: Digest256,
+    file_off: u64,
+    alloc_cap: u64,
+    certified_max_frame: ?u32,
+}
+
+derive Clone, Copy, Eq for ChangedLeafMeta;
+
+struct DirtyFileMetaUpdate {
+    file_idx: usize,
+    text_hash: Digest128,
+    stat: FileStatStamp,
+}
+
+derive Clone, Copy, Eq for DirtyFileMetaUpdate;
+
+struct BodyHashOnlyUpdate {
+    snap_owner_idx: usize,
+    new_body_hash: Digest128,
+}
+
+derive Clone, Copy, Eq for BodyHashOnlyUpdate;
 
 struct PendingLeafPatch {
     cgu_idx: usize,
     snap_owner_idx: usize,
+    file_off: u64,
+    alloc_cap: u64,
     interface_hash: Digest128,
     new_digest: Digest256,
     new_body_hash: Digest128,
@@ -305,12 +394,13 @@ fn compute_config_digest(
     opts: SessionOptions,
     req: SemanticRequest,
     output_path: str,
+    abi_hash: Digest128,
 ) -> Digest128 {
     var h = FastHasher128.new();
     h.write_str("flhp-config/v2");
     let cfg = proj.configuration.*.bytes;
     h.write_bytes(cfg.as_slice());
-    let abi = compiler_abi_hash(opts.target).bytes;
+    let abi = abi_hash.bytes;
     h.write_bytes(abi.as_slice());
     h.write_str(opts.backend'tag_name);
     h.write_u32(opts.opt_level.as(u32));
@@ -336,10 +426,16 @@ fn digest128_hex(d: Digest128) -> String {
     out
 }
 
-fn snapshot_path(cache_dir: str, opts: SessionOptions, req: SemanticRequest, output_path: str) -> String {
+fn snapshot_path(
+    cache_dir: str,
+    opts: SessionOptions,
+    req: SemanticRequest,
+    output_path: str,
+    abi_hash: Digest128,
+) -> String {
     var h = FastHasher128.new();
     h.write_str("flhp-snap-path/v2");
-    let abi = compiler_abi_hash(opts.target).bytes;
+    let abi = abi_hash.bytes;
     h.write_bytes(abi.as_slice());
     h.write_str(opts.backend'tag_name);
     h.write_u32(opts.opt_level.as(u32));
@@ -358,13 +454,14 @@ fn compute_req_env_digest(
     req: SemanticRequest,
     opts: SessionOptions,
     output_path: str,
+    abi_hash: Digest128,
 ) -> ?Digest128 {
     let abs_in = project.absolute(req.path)! {
         _ => return null,
     }
     var h = FastHasher128.new();
     h.write_str("flhp-req-env/v2");
-    let abi = compiler_abi_hash(opts.target).bytes;
+    let abi = abi_hash.bytes;
     h.write_bytes(abi.as_slice());
     h.write_str(cmd'tag_name);
     h.write_str(opts.backend'tag_name);
@@ -454,8 +551,61 @@ fn stat_dir_meta(dir_path: str) -> ?WatchDirMeta {
     }
 }
 
-fn read_file_text_opt(path: str) -> ?String {
-    std.fs.read_to_string(path)! {
+fn read_file_exact_bytes(path: str) -> ?Vec<u8> {
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        let flags = bit_or(std.os.linux.read_only, std.os.linux.close_on_exec);
+        let fd_res = std.os.linux.open_str(path, flags, 0u32);
+        return null while std.os.linux.is_syscall_err(fd_res);
+        let fd = fd_res.as(i32);
+
+        var st = std.os.linux.LinuxStat.zeroed();
+        let st_rc = unsafe { std.os.linux.fstat(fd, st.ref) }
+        if std.os.linux.is_syscall_err(st_rc) {
+            let _ = unsafe { std.os.linux.close(fd) }
+            return null;
+        }
+        let sz_i64 = st.size();
+        if sz_i64 < 0i64 or bit_and(st.mode(), std.os.linux.S_IFMT) != std.os.linux.S_IFREG {
+            let _ = unsafe { std.os.linux.close(fd) }
+            return null;
+        }
+        let size = sz_i64'bitvec.as(u64).as(usize);
+        var buf = Vec<u8>.try_with_capacity(size)! {
+            _ => {
+                let _ = unsafe { std.os.linux.close(fd) }
+                return null;
+            },
+        }
+        if size > 0usize {
+            var got = 0usize;
+            let base_addr = buf.ref.as_addr();
+            while got < size {
+                let rem = (size - got).as(u64);
+                let n = unsafe { std.os.linux.read_raw(fd, builtin.math.wrapping_add(base_addr, got), rem) }
+                continue while n == std.os.linux.interrupted;
+                if n <= 0i64 {
+                    let _ = unsafe { std.os.linux.close(fd) }
+                    return null;
+                }
+                got += n.as(usize);
+            }
+            unsafe {
+                buf.ref.set_len(size);
+            }
+        }
+        let close_rc = unsafe { std.os.linux.close(fd) }
+        return null while std.os.linux.is_syscall_err(close_rc);
+        return buf;
+    } else {
+        std.fs.read_str(path)! {
+            _ => return null,
+        }
+    }
+}
+
+fn read_file_exact_text(path: str) -> ?String {
+    let bytes = read_file_exact_bytes(path)?;
+    String.from_utf8_vec(bytes)! {
         _ => return null,
     }
 }
@@ -672,23 +822,190 @@ fn read_d128_cur(cur: *Cursor) -> ?Digest128 {
     Digest128 { bytes: arr }
 }
 
-fn read_d256_cur(cur: *Cursor) -> ?Digest256 {
-    let slice = cur.take(32usize)! {
-        _ => return null,
+fn read_u32_le_at(buf: Slice<u8>, off: usize) -> ?u32 {
+    return null while off > buf.len() or buf.len() - off < 4usize;
+    let b0 = buf[off].*.as(u32);
+    let b1 = buf[off + 1usize].*.as(u32).wrapping_shl(8u32);
+    let b2 = buf[off + 2usize].*.as(u32).wrapping_shl(16u32);
+    let b3 = buf[off + 3usize].*.as(u32).wrapping_shl(24u32);
+    bit_or(bit_or(b0, b1), bit_or(b2, b3))
+}
+
+fn read_u64_le_at(buf: Slice<u8>, off: usize) -> ?u64 {
+    return null while off > buf.len() or buf.len() - off < 8usize;
+    let lo = read_u32_le_at(buf, off)?.as(u64);
+    let hi = read_u32_le_at(buf, off + 4usize)?.as(u64);
+    bit_or(lo, hi.wrapping_shl(32u32))
+}
+
+fn write_u32_le_at(buf: Slice<u8>, off: usize, v: u32) -> bool {
+    return false while off > buf.len() or buf.len() - off < 4usize;
+    buf[off].* = bit_and(v, 0xFFu32).as(u8);
+    buf[off + 1usize].* = bit_and(v.wrapping_shr(8u32), 0xFFu32).as(u8);
+    buf[off + 2usize].* = bit_and(v.wrapping_shr(16u32), 0xFFu32).as(u8);
+    buf[off + 3usize].* = bit_and(v.wrapping_shr(24u32), 0xFFu32).as(u8);
+    true
+}
+
+fn write_u64_le_at(buf: Slice<u8>, off: usize, v: u64) -> bool {
+    return false while off > buf.len() or buf.len() - off < 8usize;
+    let lo = bit_and(v, 0xFFFF_FFFFu64).as(u32);
+    let hi = v.wrapping_shr(32u32).as(u32);
+    write_u32_le_at(buf, off, lo) and write_u32_le_at(buf, off + 4usize, hi)
+}
+
+fn write_i64_le_at(buf: Slice<u8>, off: usize, v: i64) -> bool {
+    write_u64_le_at(buf, off, v'bitvec.as(u64))
+}
+
+fn write_d128_at(buf: Slice<u8>, off: usize, d: Digest128) -> bool {
+    return false while off > buf.len() or buf.len() - off < 16usize;
+    let bytes = d.bytes;
+    for i in 0usize..16usize {
+        buf[off + i].* = bytes[i].*;
     }
+    true
+}
+
+fn write_d256_at(buf: Slice<u8>, off: usize, d: Digest256) -> bool {
+    return false while off > buf.len() or buf.len() - off < 32usize;
+    let bytes = d.bytes;
+    for i in 0usize..32usize {
+        buf[off + i].* = bytes[i].*;
+    }
+    true
+}
+
+fn write_file_stat_at(buf: Slice<u8>, off: usize, st: FileStatStamp) -> bool {
+    return false while off > buf.len() or buf.len() - off < 56usize;
+    write_u64_le_at(buf, off, st.dev)
+        and write_u64_le_at(buf, off + 8usize, st.ino)
+        and write_u64_le_at(buf, off + 16usize, st.size)
+        and write_i64_le_at(buf, off + 24usize, st.mtime_sec)
+        and write_i64_le_at(buf, off + 32usize, st.mtime_nsec)
+        and write_i64_le_at(buf, off + 40usize, st.ctime_sec)
+        and write_i64_le_at(buf, off + 48usize, st.ctime_nsec)
+}
+
+fn d128_eq_slice_at(buf: Slice<u8>, off: usize, d: Digest128) -> bool {
+    return false while off > buf.len() or buf.len() - off < 16usize;
+    let bytes = d.bytes;
+    for i in 0usize..16usize {
+        return false while buf[off + i].* != bytes[i].*;
+    }
+    true
+}
+
+fn read_d128_slice_at(buf: Slice<u8>, off: usize) -> ?Digest128 {
+    return null while off > buf.len() or buf.len() - off < 16usize;
+    var arr = Array<u8, 16usize>.from_repeat(0u8);
+    for i in 0usize..16usize {
+        arr[i].* = buf[off + i].*;
+    }
+    Digest128 { bytes: arr }
+}
+
+fn read_d256_slice_at(buf: Slice<u8>, off: usize) -> ?Digest256 {
+    return null while off > buf.len() or buf.len() - off < 32usize;
     var arr = Array<u8, 32usize>.from_repeat(0u8);
     for i in 0usize..32usize {
-        arr[i].* = slice[i].*;
+        arr[i].* = buf[off + i].*;
     }
     Digest256 { bytes: arr }
 }
 
-fn serialize_snapshot(snap: *HotpatchSnapshot) -> Vec<u8> {
+fn read_snap_owner_at(buf: Slice<u8>, ooff: usize) -> ?SnapOwner {
+    return null while ooff > buf.len() or buf.len() - ooff < SNAP_OWNER_BYTES;
+    let cgu_idx = read_u32_le_at(buf, ooff + SNAP_OWNER_OFF_CGU_IDX)?;
+    let flags = buf[ooff + SNAP_OWNER_OFF_FLAGS].*;
+    let meta_digest = read_d128_slice_at(buf, ooff + SNAP_OWNER_OFF_META_DIGEST)?;
+    let body_hash = read_d128_slice_at(buf, ooff + SNAP_OWNER_OFF_BODY_HASH)?;
+    let interface_hash = read_d128_slice_at(buf, ooff + SNAP_OWNER_OFF_INTERFACE_HASH)?;
+    let pos_indep_abi_hash = read_d128_slice_at(buf, ooff + SNAP_OWNER_OFF_POS_INDEP_ABI)?;
+    let augment_hash = read_d128_slice_at(buf, ooff + SNAP_OWNER_OFF_AUGMENT_HASH)?;
+    let cgu_digest = read_d256_slice_at(buf, ooff + SNAP_OWNER_OFF_CGU_DIGEST)?;
+    SnapOwner {
+        cgu_idx: cgu_idx,
+        flags: flags,
+        meta_digest: meta_digest,
+        body_hash: body_hash,
+        interface_hash: interface_hash,
+        pos_indep_abi_hash: pos_indep_abi_hash,
+        augment_hash: augment_hash,
+        cgu_digest: cgu_digest,
+    }
+}
+
+fn parse_flpatch_header(buf: Slice<u8>) -> ?FlpatchHeaderView {
+    return null while buf.len() < FLPATCH_HEADER_BYTES;
+    let magic = read_u32_le_at(buf, 0usize)?;
+    let version = read_u32_le_at(buf, 4usize)?;
+    return null while magic != FLPATCH_MAGIC or version != FLPATCH_VERSION;
+    let patch_generation = read_u32_le_at(buf, FLPATCH_OFF_GEN)?;
+    let entry_count = read_u32_le_at(buf, FLPATCH_OFF_ENTRY_COUNT)?.as(usize);
+    let free_count = read_u32_le_at(buf, FLPATCH_OFF_FREE_COUNT)?.as(usize);
+    let entries_bytes = entry_count.checked_mul(FLPATCH_ENTRY_BYTES)?;
+    let free_bytes = free_count.checked_mul(FLPATCH_FREE_BYTES)?;
+    let body_bytes = entries_bytes.checked_add(free_bytes)?;
+    let total_expected = FLPATCH_HEADER_BYTES.checked_add(body_bytes)?;
+    return null while total_expected != buf.len();
+    FlpatchHeaderView { patch_generation: patch_generation, entry_count: entry_count }
+}
+
+fn read_flpatch_entry_view(buf: Slice<u8>, hdr: FlpatchHeaderView, si: usize) -> ?FlpatchEntryView {
+    return null while si >= hdr.entry_count;
+    let eoff = FLPATCH_HEADER_BYTES + si * FLPATCH_ENTRY_BYTES;
+    return null while eoff > buf.len() or buf.len() - eoff < FLPATCH_ENTRY_BYTES;
+    let has_bound = buf[eoff + FLPATCH_ENTRY_OFF_HAS_BOUND].*;
+    let bound_val = read_u32_le_at(buf, eoff + FLPATCH_ENTRY_OFF_BOUND_VAL)?;
+    let interface_hash = read_d128_slice_at(buf, eoff + FLPATCH_ENTRY_OFF_INTERFACE_HASH)?;
+    let digest = read_d256_slice_at(buf, eoff + FLPATCH_ENTRY_OFF_DIGEST)?;
+    let file_off = read_u64_le_at(buf, eoff + FLPATCH_ENTRY_OFF_FILE_OFF)?;
+    let alloc_cap = read_u64_le_at(buf, eoff + FLPATCH_ENTRY_OFF_ALLOC_CAP)?;
+    let bound: ?u32 = if has_bound != 0u8 { bound_val } else { null }
+    FlpatchEntryView {
+        interface_hash: interface_hash,
+        digest: digest,
+        file_off: file_off,
+        alloc_cap: alloc_cap,
+        certified_max_frame: bound,
+    }
+}
+
+fn pwrite_slice_range(fd: i32, buf: Slice<u8>, off: usize, len: usize) -> bool {
+    return true while len == 0usize;
+    return false while off > buf.len() or buf.len() - off < len;
+    let sub? = buf.slice(off, off + len) else { return false; }
+    pwrite_all_at(fd, off.as(u64), sub)! {
+        _ => return false,
+    }
+    true
+}
+
+fn fill_int3_padded_slot(dst: *Vec<u8>, code: Slice<u8>, slot_cap: usize) -> bool {
+    dst.clear();
+    let code_len = code.len();
+    return false while slot_cap == 0usize or code_len > slot_cap or slot_cap > dst.capacity();
+    unsafe {
+        let base = dst.as_addr();
+        if code_len > 0usize {
+            builtin.mem.copy_bytes_nonoverlapping(base, code.as_addr(), code_len);
+        }
+        let pad = slot_cap - code_len;
+        if pad > 0usize {
+            builtin.mem.set_bytes(builtin.math.wrapping_add(base, code_len), X86_INT3_BYTE, pad);
+        }
+        dst.set_len(slot_cap);
+    }
+    true
+}
+
+fn serialize_snapshot(snap: *HotpatchSnapshot, owners: Slice<SnapOwner>) -> Vec<u8> {
     let est_cap =
         256usize
             + snap.watch_dirs.len() * 144usize
             + snap.files.len() * 160usize
-            + snap.owners.len() * 117usize;
+            + owners.len() * SNAP_OWNER_BYTES;
     var buf = Vec<u8>.with_capacity(est_cap);
     buf.push(SNAP_MAGIC_0);
     buf.push(SNAP_MAGIC_1);
@@ -709,7 +1026,7 @@ fn serialize_snapshot(snap: *HotpatchSnapshot) -> Vec<u8> {
     push_file_stat(buf.ref, snap.manifest_stat.*);
     push_u32_le(buf.ref, snap.watch_dirs.len().as(u32));
     push_u32_le(buf.ref, snap.files.len().as(u32));
-    push_u32_le(buf.ref, snap.owners.len().as(u32));
+    push_u32_le(buf.ref, owners.len().as(u32));
 
     for i in 0usize..snap.watch_dirs.len() {
         let wd = snap.watch_dirs[i];
@@ -737,8 +1054,8 @@ fn serialize_snapshot(snap: *HotpatchSnapshot) -> Vec<u8> {
         push_u32_le(buf.ref, f.owner_count.*);
     }
 
-    for i in 0usize..snap.owners.len() {
-        let o = snap.owners.get(i).unwrap();
+    for i in 0usize..owners.len() {
+        let o = owners[i].*;
         push_u32_le(buf.ref, o.cgu_idx);
         buf.push(o.flags);
         push_d128(buf.ref, o.meta_digest);
@@ -814,6 +1131,7 @@ fn deserialize_snapshot(buf: Slice<u8>) -> ?HotpatchSnapshot {
     var files = Vec<SnapFile>.with_capacity(n_files);
     for _ in 0usize..n_files {
         let path = read_str_cur(cur.ref)?;
+        let blob_meta_off = cur.position();
         let text_hash = read_d128_cur(cur.ref)?;
         let stat = read_file_stat_cur(cur.ref)?;
         let is_primary_pkg = read_u8_cur(cur.ref)? != 0u8;
@@ -824,6 +1142,7 @@ fn deserialize_snapshot(buf: Slice<u8>) -> ?HotpatchSnapshot {
             .push(
                 SnapFile {
                     path: path,
+                    blob_meta_off: blob_meta_off,
                     text_hash: text_hash,
                     stat: stat,
                     is_primary_pkg: is_primary_pkg,
@@ -834,32 +1153,13 @@ fn deserialize_snapshot(buf: Slice<u8>) -> ?HotpatchSnapshot {
             );
     }
 
-    var owners = Vec<SnapOwner>.with_capacity(n_owners);
-    for _ in 0usize..n_owners {
-        let cgu_idx = read_u32_cur(cur.ref)?;
-        let flags = read_u8_cur(cur.ref)?;
-        let meta_digest = read_d128_cur(cur.ref)?;
-        let body_hash = read_d128_cur(cur.ref)?;
-        let interface_hash = read_d128_cur(cur.ref)?;
-        let pos_indep_abi_hash = read_d128_cur(cur.ref)?;
-        let augment_hash = read_d128_cur(cur.ref)?;
-        let cgu_digest = read_d256_cur(cur.ref)?;
-        owners
-            .push(
-                SnapOwner {
-                    cgu_idx: cgu_idx,
-                    flags: flags,
-                    meta_digest: meta_digest,
-                    body_hash: body_hash,
-                    interface_hash: interface_hash,
-                    pos_indep_abi_hash: pos_indep_abi_hash,
-                    augment_hash: augment_hash,
-                    cgu_digest: cgu_digest,
-                },
-            );
-    }
+    -- Zero-copy O(1) validation of the packed `SnapOwner` table; owners are read directly
+    -- from `snap_bytes` only for dirty modules without deserializing untouched CGUs.
+    let owners_off = cur.position();
+    let owners_bytes = n_owners.checked_mul(SNAP_OWNER_BYTES)?;
+    let expected_end = owners_off.checked_add(owners_bytes)?;
+    return null while expected_end != buf.len();
 
-    return null while cur.remaining() != 0usize;
     HotpatchSnapshot {
         config_digest: config_digest,
         req_env_digest: req_env_digest,
@@ -875,7 +1175,8 @@ fn deserialize_snapshot(buf: Slice<u8>) -> ?HotpatchSnapshot {
         manifest_stat: manifest_stat,
         watch_dirs: watch_dirs,
         files: files,
-        owners: owners,
+        owners_off: owners_off,
+        n_owners: n_owners,
     }
 }
 
@@ -982,10 +1283,9 @@ fn persist_hotpatch_snapshot(
     return while not is_eligible_hotpatch_build(cmd, req, opts, proj);
     let hp_path = std.fmt.format("{}.flpatch", output_path);
     return while not std.fs.path_exists(output_path) or not std.fs.path_exists(hp_path.as_str());
-    let hp_bytes = std.fs.read_str(hp_path.as_str())! {
-        _ => return,
-    }
+    let hp_bytes? = read_file_exact_bytes(hp_path.as_str()) else { return; }
     let flpatch_digest = Digest128.fast_hash_bytes(hp_bytes.as_slice());
+    let abi_hash = compiler_abi_hash(opts.target);
 
     var keys = Vec<CguAtomKey>.with_capacity(products.len());
     for i in 0usize..products.len() {
@@ -1066,7 +1366,8 @@ fn persist_hotpatch_snapshot(
 
     let single_no_sysroot =
         proj.sysroot_count.* == 0usize and proj.packages.len() == 1usize and proj.roots.len() == 1usize;
-    let req_env_digest = compute_req_env_digest(cmd, req, opts, output_path).unwrap_or(Digest128.ZERO);
+    let req_env_digest =
+        compute_req_env_digest(cmd, req, opts, output_path, abi_hash).unwrap_or(Digest128.ZERO);
     let (saved_sec, saved_nsec) = if stat_file_stamp(hp_path.as_str()) is hp_st? do {
         (hp_st.mtime_sec, hp_st.mtime_nsec)
     } else {
@@ -1077,7 +1378,7 @@ fn persist_hotpatch_snapshot(
     var manifest_stat = FileStatStamp.ZERO;
     if not manifest_path.is_empty() {
         if stat_file_stamp(manifest_path.as_str()) is mst? do {
-            if read_file_text_opt(manifest_path.as_str()) is mtxt? do {
+            if read_file_exact_text(manifest_path.as_str()) is mtxt? do {
                 manifest_hash = Digest128.fast_hash_str(mtxt.as_str());
                 manifest_stat = mst;
             }
@@ -1142,6 +1443,7 @@ fn persist_hotpatch_snapshot(
             .push(
                 SnapFile {
                     path: String.from_str(path_str),
+                    blob_meta_off: 0usize,
                     text_hash: Digest128.fast_hash_str(text_str),
                     stat: fstat,
                     is_primary_pkg: saw_primary,
@@ -1153,7 +1455,7 @@ fn persist_hotpatch_snapshot(
     }
 
     let snap = HotpatchSnapshot {
-        config_digest: compute_config_digest(proj, opts, req, output_path),
+        config_digest: compute_config_digest(proj, opts, req, output_path, abi_hash),
         req_env_digest: req_env_digest,
         flpatch_digest: flpatch_digest,
         saved_sec: saved_sec,
@@ -1167,13 +1469,14 @@ fn persist_hotpatch_snapshot(
         manifest_stat: manifest_stat,
         watch_dirs: watch_dirs,
         files: snap_files,
-        owners: snap_owners,
+        owners_off: 0usize,
+        n_owners: snap_owners.len(),
     }
-    let blob = serialize_snapshot(snap.ref);
+    let blob = serialize_snapshot(snap.ref, snap_owners.as_slice());
     std.fs.create_dir_all(req.cache_dir)! {
         _ => return,
     }
-    let spath = snapshot_path(req.cache_dir, opts, req, output_path);
+    let spath = snapshot_path(req.cache_dir, opts, req, output_path, abi_hash);
     let _ = native_pipeline_hydrate
         .publish_file_atomic(spath.as_str(), blob.as_slice(), false, .durability_fsync = false)! {
         _ => return,
@@ -1513,7 +1816,9 @@ fn surgical_elaborate_leaf_subset(
 
 fn compile_dirty_file_patches(
     snap: *HotpatchSnapshot,
-    state: *HotpatchState,
+    snap_bytes: Slice<u8>,
+    hp_bytes: Slice<u8>,
+    hp_hdr: FlpatchHeaderView,
     pkg_id: PackageId,
     fi: usize,
     file_path: str,
@@ -1521,6 +1826,7 @@ fn compile_dirty_file_patches(
     opts: SessionOptions,
     req: SemanticRequest,
     pending: *Vec<PendingLeafPatch>,
+    body_updates: *Vec<BodyHashOnlyUpdate>,
 ) -> bool {
     var mini_opts = opts;
     mini_opts.no_sysroot = true;
@@ -1528,8 +1834,8 @@ fn compile_dirty_file_patches(
     mini_opts.jobs = 1u16;
 
     var mini_sources = SourceMap.new();
+    var mini_strings = StringPool.new();
     var mini_diags = Vec<CompilerDiag>.new();
-    var mini_fc = Fcu.new(opts.target);
     let built? = build_dirty_module_project(
         snap.primary_entry_path.as_str(),
         snap.primary_pkg_name.as_str(),
@@ -1538,21 +1844,21 @@ fn compile_dirty_file_patches(
         file_text,
         mini_opts,
         mini_sources.ref,
-        mini_fc.ref.strings,
+        mini_strings.ref,
     ) else {
         return false;
     }
     let mini_proj = built.proj;
     let target_fid = built.target_fid;
 
-    let scope = resolve_inputs(mini_proj.ref, mini_sources.ref, mini_fc.ref.strings, mini_diags.ref)! {
+    let scope = resolve_inputs(mini_proj.ref, mini_sources.ref, mini_strings.ref, mini_diags.ref)! {
         _ => return false,
     }
     let lowered = lower_inputs(
         mini_proj.ref,
         scope.ref,
         mini_sources.ref,
-        mini_fc.ref.strings,
+        mini_strings.ref,
         mini_diags.ref,
     )! {
         _ => return false,
@@ -1572,29 +1878,32 @@ fn compile_dirty_file_patches(
     let o_start = sf.owner_start.*.as(usize);
     let o_count = sf.owner_count.*.as(usize);
     let target_owners = lowered[target_file_idx].owners_slice();
-    return false while target_owners.len() != o_count or o_start + o_count > snap.owners.len();
+    return false while target_owners.len() != o_count
+        or o_start > snap.n_owners.*
+        or o_count > snap.n_owners.* - o_start;
 
-    -- Diff ALL HIR owners BEFORE elaboration: detect structural/signature changes and collect
-    -- the exact subset of dirty leaf ordinals with zero wasted elaboration on unchanged siblings.
+    -- Diff ALL HIR owners BEFORE constructing `Fcu` or elaborating: compare packed bytes in
+    -- `snap_bytes` directly and decode `SnapOwner` + `FlpatchEntryView` ONLY for changed owners.
     var changed_ords = Vec<usize>.new();
-    var changed_body_hashes = Vec<Digest128>.new();
+    var changed_meta = Vec<ChangedLeafMeta>.new();
     var all_plain_top_fns = true;
 
     for ord in 0usize..o_count {
         let snap_oi = o_start + ord;
-        let so = snap.owners.get(snap_oi).unwrap();
+        let ooff = snap.owners_off.* + snap_oi * SNAP_OWNER_BYTES;
         let mowner = target_owners[ord].*;
-        let mname = mini_fc.strings.get(mowner.name).unwrap_or("");
+        let mname = mini_strings.get(mowner.name).unwrap_or("");
         let mmeta = compute_owner_meta_digest(mowner, mname);
 
         -- Any structural/signature/modifier/visibility/attribute/order drift -> full compile!
-        return false while mmeta != so.meta_digest;
+        return false while not d128_eq_slice_at(snap_bytes, ooff + SNAP_OWNER_OFF_META_DIGEST, mmeta);
         if not is_plain_patchable_owner(mowner) {
             all_plain_top_fns = false;
         }
-        continue while mowner.body_hash == so.body_hash;
+        continue while d128_eq_slice_at(snap_bytes, ooff + SNAP_OWNER_OFF_BODY_HASH, mowner.body_hash);
 
         -- Body changed: MUST be a plain, non-entry, self-contained patchable leaf `fn_def`!
+        let so? = read_snap_owner_at(snap_bytes, ooff) else { return false; }
         let is_plain = bit_and(so.flags, OWNER_FLAG_IS_PLAIN_FN) != 0u8;
         let is_leaf = bit_and(so.flags, OWNER_FLAG_PATCHABLE_LEAF) != 0u8;
         let is_entry = bit_and(so.flags, OWNER_FLAG_IS_ENTRY) != 0u8;
@@ -1605,18 +1914,36 @@ fn compile_dirty_file_patches(
             or so.cgu_idx == u32.MAX;
 
         let si = so.cgu_idx.as(usize);
-        return false while si >= state.entries.len();
-        let entry = state.entries.get(si).unwrap();
+        let entry? = read_flpatch_entry_view(hp_bytes, hp_hdr, si) else { return false; }
         return false while entry.interface_hash != so.interface_hash
             or entry.file_off == 0u64
             or entry.alloc_cap == 0u64;
 
         changed_ords.push(ord);
-        changed_body_hashes.push(mowner.body_hash);
+        changed_meta
+            .push(
+                ChangedLeafMeta {
+                    ord: ord,
+                    snap_owner_idx: snap_oi,
+                    cgu_idx: si,
+                    new_body_hash: mowner.body_hash,
+                    interface_hash: so.interface_hash,
+                    pos_indep_abi_hash: so.pos_indep_abi_hash,
+                    augment_hash: so.augment_hash,
+                    entry_digest: entry.digest,
+                    file_off: entry.file_off,
+                    alloc_cap: entry.alloc_cap,
+                    certified_max_frame: entry.certified_max_frame,
+                },
+            );
     }
 
-    -- Comment / whitespace-only edit inside the dirty file: zero elaboration or ELF writes needed!
+    -- Comment / whitespace-only edit inside the dirty file: zero `Fcu.new`, elaboration, or ELF writes!
     return true while changed_ords.is_empty();
+
+    -- Defer `Fcu.new` (`SemanticPool` 128 lanes / 64 shards) until a real code body changed!
+    var mini_fc = Fcu.new(opts.target);
+    mini_fc.strings = mini_strings;
 
     var mini_bindings = codegen.Bindings {}
     var changed_decls = Vec<DeclId>.with_capacity(changed_ords.len());
@@ -1670,14 +1997,9 @@ fn compile_dirty_file_patches(
     let fc_diags = mini_fc.ref.take_diagnostics().sorted(mini_sources.ref);
     return false while not fc_diags.is_empty();
 
-    for ci in 0usize..changed_ords.len() {
-        let ord = changed_ords.get(ci).unwrap();
-        let snap_oi = o_start + ord;
-        let so = snap.owners.get(snap_oi).unwrap();
-        let si = so.cgu_idx.as(usize);
-        let entry = state.entries.get(si).unwrap();
+    for ci in 0usize..changed_meta.len() {
+        let cm = changed_meta.get(ci).unwrap();
         let mdecl = changed_decls.get(ci).unwrap();
-        let new_body_hash = changed_body_hashes.get(ci).unwrap();
 
         let compiled_opt = native_pipeline_lower
             .compile_single_leaf_for_hotpatch<
@@ -1687,28 +2009,34 @@ fn compile_dirty_file_patches(
         let compiled? = compiled_opt else { return false; }
 
         -- Prove exact ABI, AugmentPlan, code-slot capacity, and CertifiedBound headroom!
-        return false while compiled.pos_indep_abi_hash != so.pos_indep_abi_hash
-            or compiled.augment_hash != so.augment_hash
-            or compiled.code_bytes.len().as(u64) > entry.alloc_cap;
-        if entry.certified_max_frame is bound? do {
+        return false while compiled.pos_indep_abi_hash != cm.pos_indep_abi_hash
+            or compiled.augment_hash != cm.augment_hash
+            or compiled.code_bytes.len().as(u64) > cm.alloc_cap;
+        if cm.certified_max_frame is bound? do {
             return false while compiled.frame_bytes > bound;
         }
 
-        if compiled.digest == entry.digest {
-            var upd_same = snap.owners.get(snap_oi).unwrap();
-            upd_same.body_hash = new_body_hash;
-            snap.owners.set(snap_oi, upd_same);
+        if compiled.digest == cm.entry_digest {
+            body_updates
+                .push(
+                    BodyHashOnlyUpdate {
+                        snap_owner_idx: cm.snap_owner_idx,
+                        new_body_hash: cm.new_body_hash,
+                    },
+                );
             continue;
         }
 
         pending
             .push(
                 PendingLeafPatch {
-                    cgu_idx: si,
-                    snap_owner_idx: snap_oi,
-                    interface_hash: so.interface_hash,
+                    cgu_idx: cm.cgu_idx,
+                    snap_owner_idx: cm.snap_owner_idx,
+                    file_off: cm.file_off,
+                    alloc_cap: cm.alloc_cap,
+                    interface_hash: cm.interface_hash,
                     new_digest: compiled.digest,
-                    new_body_hash: new_body_hash,
+                    new_body_hash: cm.new_body_hash,
                     new_code: compiled.code_bytes,
                     new_frame_bytes: compiled.frame_bytes,
                 },
@@ -1717,50 +2045,306 @@ fn compile_dirty_file_patches(
     true
 }
 
-fn apply_pending_hotpatches(
-    output_path: str,
-    state: *HotpatchState,
+fn mutate_snap_bytes_in_memory(
     snap: *HotpatchSnapshot,
+    snap_slice: Slice<u8>,
+    dirty_updates: Slice<DirtyFileMetaUpdate>,
+    body_updates: Slice<BodyHashOnlyUpdate>,
+    pending: *Vec<PendingLeafPatch>,
+) -> bool {
+    var ok =
+        write_d128_at(snap_slice, SNAP_OFF_FLPATCH_DIGEST, snap.flpatch_digest.*)
+            and write_i64_le_at(snap_slice, SNAP_OFF_SAVED_SEC, snap.saved_sec.*)
+            and write_i64_le_at(snap_slice, SNAP_OFF_SAVED_NSEC, snap.saved_nsec.*);
+    for di in 0usize..dirty_updates.len() {
+        return false while not ok;
+        let du = dirty_updates[di].*;
+        let meta_off = snap.files[du.file_idx].blob_meta_off.*;
+        ok =
+            write_d128_at(snap_slice, meta_off, du.text_hash)
+                and write_file_stat_at(snap_slice, meta_off + SNAP_FILE_STAT_OFF, du.stat);
+    }
+    for bi in 0usize..body_updates.len() {
+        return false while not ok;
+        let bu = body_updates[bi].*;
+        let ooff = snap.owners_off.* + bu.snap_owner_idx * SNAP_OWNER_BYTES;
+        ok = write_d128_at(snap_slice, ooff + SNAP_OWNER_OFF_BODY_HASH, bu.new_body_hash);
+    }
+    for pi in 0usize..pending.len() {
+        return false while not ok;
+        let p = pending[pi];
+        let ooff = snap.owners_off.* + p.snap_owner_idx.* * SNAP_OWNER_BYTES;
+        let bh = p.new_body_hash.*;
+        let dg = p.new_digest.*;
+        ok =
+            write_d128_at(snap_slice, ooff + SNAP_OWNER_OFF_BODY_HASH, bh)
+                and write_d256_at(snap_slice, ooff + SNAP_OWNER_OFF_CGU_DIGEST, dg);
+    }
+    ok
+}
+
+fn apply_pending_hotpatches_fallback(
+    output_path: str,
+    hp_path: str,
+    spath: str,
+    snap: *HotpatchSnapshot,
+    snap_bytes: *Vec<u8>,
+    hp_bytes: *Vec<u8>,
+    dirty_updates: Slice<DirtyFileMetaUpdate>,
+    body_updates: Slice<BodyHashOnlyUpdate>,
     pending: *Vec<PendingLeafPatch>,
 ) -> bool {
     let dirty_count = pending.len();
-    let total_cgus = state.entries.len();
+    if dirty_count > 0usize {
+        var state = deserialize_hotpatch_state(hp_bytes.as_slice())! {
+            _ => return false,
+        }
+        var empty_relocs = Vec<CompactReloc>.new();
+        var empty_slots = Vec<u32>.new();
+        for pi in 0usize..dirty_count {
+            let p = pending[pi];
+            let out = patch_elf_file_in_place(
+                output_path,
+                state.ref,
+                DirtyCguPatch {
+                    cgu_idx: p.cgu_idx.*,
+                    new_interface_hash: p.interface_hash.*,
+                    new_digest: p.new_digest.*,
+                    new_code: p.new_code.as_slice(),
+                    new_frame_bytes: p.new_frame_bytes.*,
+                    outbound_relocs: empty_relocs.as_slice(),
+                    outbound_target_plt_slots: empty_slots.as_slice(),
+                },
+                dirty_count,
+            )! {
+                _ => return false,
+            }
+            let ok = out match {
+                .patched_in_place { cgu_idx: _, bytes_written: _ } => true,
+                _ => false,
+            }
+            return false while not ok;
+        }
+        let next_hp = serialize_hotpatch_state(state.ref)! {
+            _ => return false,
+        }
+        snap.flpatch_digest.* = Digest128.fast_hash_bytes(next_hp.as_slice());
+        native_pipeline_hydrate
+            .publish_file_atomic(hp_path, next_hp.as_slice(), false, .durability_fsync = false)! {
+            _ => return false,
+        }
+    }
+
+    if stat_file_stamp(hp_path) is hp_st? do {
+        snap.saved_sec.* = hp_st.mtime_sec;
+        snap.saved_nsec.* = hp_st.mtime_nsec;
+    }
+    let snap_slice = snap_bytes.as_slice();
+    if mutate_snap_bytes_in_memory(snap, snap_slice, dirty_updates, body_updates, pending) {
+        let _ = native_pipeline_hydrate
+            .publish_file_atomic(spath, snap_slice, false, .durability_fsync = false)! {
+            _ => return true,
+        }
+    }
+    true
+}
+
+fn apply_and_persist_leaf_patches(
+    output_path: str,
+    hp_path: str,
+    spath: str,
+    snap: *HotpatchSnapshot,
+    snap_bytes: *Vec<u8>,
+    hp_bytes: *Vec<u8>,
+    hp_hdr: FlpatchHeaderView,
+    dirty_updates: Slice<DirtyFileMetaUpdate>,
+    body_updates: Slice<BodyHashOnlyUpdate>,
+    pending: *Vec<PendingLeafPatch>,
+) -> bool {
+    let dirty_count = pending.len();
+    let total_cgus = hp_hdr.entry_count;
     return false while total_cgus >= 10usize
         and dirty_count * 100usize > total_cgus * HOTPATCH_MAX_DIRTY_PCT;
 
-    var empty_relocs = Vec<CompactReloc>.new();
-    var empty_slots = Vec<u32>.new();
+    for di in 0usize..dirty_updates.len() {
+        return false while dirty_updates[di].*.file_idx >= snap.files.len();
+    }
+    for bi in 0usize..body_updates.len() {
+        return false while body_updates[bi].*.snap_owner_idx >= snap.n_owners.*;
+    }
+    var max_cap = 0usize;
     for pi in 0usize..dirty_count {
         let p = pending[pi];
-        let out = patch_elf_file_in_place(
-            output_path,
-            state,
-            DirtyCguPatch {
-                cgu_idx: p.cgu_idx.*,
-                new_interface_hash: p.interface_hash.*,
-                new_digest: p.new_digest.*,
-                new_code: p.new_code.as_slice(),
-                new_frame_bytes: p.new_frame_bytes.*,
-                outbound_relocs: empty_relocs.as_slice(),
-                outbound_target_plt_slots: empty_slots.as_slice(),
-            },
-            dirty_count,
-        )! {
-            _ => return false,
+        let cap_u64 = p.alloc_cap.*;
+        return false while p.cgu_idx.* >= total_cgus
+            or p.snap_owner_idx.* >= snap.n_owners.*
+            or p.file_off.* == 0u64
+            or cap_u64 == 0u64
+            or p.new_code.len().as(u64) > cap_u64;
+        let cap_sz = cap_u64.as(usize);
+        if cap_sz > max_cap {
+            max_cap = cap_sz;
         }
-        let ok = out match {
-            .patched_in_place { cgu_idx: _, bytes_written: _ } => true,
-            _ => false,
-        }
-        return false while not ok;
-
-        let soi = p.snap_owner_idx.*;
-        var upd_o = snap.owners.get(soi).unwrap();
-        upd_o.body_hash = p.new_body_hash.*;
-        upd_o.cgu_digest = p.new_digest.*;
-        snap.owners.set(soi, upd_o);
     }
-    true
+
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        let rw_flags = bit_or(std.os.linux.read_write, std.os.linux.close_on_exec);
+
+        -- 1. In-place `pwrite` dirty INT3-padded code slots directly into `output_path` (single fd).
+        if dirty_count > 0usize {
+            var slot_buf = Vec<u8>.with_capacity(max_cap);
+            let elf_fd_res = std.os.linux.open_str(output_path, rw_flags, 0u32);
+            return false while std.os.linux.is_syscall_err(elf_fd_res);
+            let elf_fd = elf_fd_res.as(i32);
+            var elf_ok = true;
+            for pi in 0usize..dirty_count {
+                let p = pending[pi];
+                let file_off = p.file_off.*;
+                let cap = p.alloc_cap.*.as(usize);
+                if not fill_int3_padded_slot(slot_buf.ref, p.new_code.as_slice(), cap) {
+                    elf_ok = false;
+                    break;
+                }
+                if pwrite_all_at(elf_fd, file_off, slot_buf.as_slice()) is error _ do {
+                    elf_ok = false;
+                    break;
+                }
+            }
+            let elf_close_rc = unsafe { std.os.linux.close(elf_fd) }
+            return false while not elf_ok or std.os.linux.is_syscall_err(elf_close_rc);
+
+            -- 2. In-place `pwrite` ONLY `patch_generation` (4B) + dirty entries' `digest`..`text_len` (64B)
+            --    into `.flpatch` (zero `HotpatchState` decode/encode, zero temp file, zero `rename()`).
+            let hp_slice = hp_bytes.as_slice();
+            let next_gen = hp_hdr.patch_generation.wrapping_add(dirty_count.as(u32));
+            return false while not write_u32_le_at(hp_slice, FLPATCH_OFF_GEN, next_gen);
+            for pi in 0usize..dirty_count {
+                let p = pending[pi];
+                let eoff = FLPATCH_HEADER_BYTES + p.cgu_idx.* * FLPATCH_ENTRY_BYTES;
+                let dg = p.new_digest.*;
+                let code_len = p.new_code.len().as(u64);
+                return false while not write_d256_at(hp_slice, eoff + FLPATCH_ENTRY_OFF_DIGEST, dg);
+                return false while not write_u64_le_at(
+                    hp_slice,
+                    eoff + FLPATCH_ENTRY_OFF_TEXT_LEN,
+                    code_len,
+                );
+            }
+            let next_hp_digest = Digest128.fast_hash_bytes(hp_slice);
+
+            let hp_fd_res = std.os.linux.open_str(hp_path, rw_flags, 0u32);
+            return false while std.os.linux.is_syscall_err(hp_fd_res);
+            let hp_fd = hp_fd_res.as(i32);
+            var hp_ok = pwrite_slice_range(hp_fd, hp_slice, FLPATCH_OFF_GEN, 4usize);
+            if hp_ok {
+                for pi in 0usize..dirty_count {
+                    let eoff = FLPATCH_HEADER_BYTES + pending[pi].cgu_idx.* * FLPATCH_ENTRY_BYTES;
+                    if
+                        not pwrite_slice_range(
+                            hp_fd,
+                            hp_slice,
+                            eoff + FLPATCH_ENTRY_OFF_DIGEST,
+                            FLPATCH_ENTRY_PATCH_BYTES,
+                        )
+                    {
+                        hp_ok = false;
+                        break;
+                    }
+                }
+            }
+            let hp_close_rc = unsafe { std.os.linux.close(hp_fd) }
+            return false while not hp_ok or std.os.linux.is_syscall_err(hp_close_rc);
+            snap.flpatch_digest.* = next_hp_digest;
+        }
+
+        -- 3. In-place `pwrite` ONLY modified header (32B), dirty file metadata (72B/file), and
+        --    dirty owner records (16B/96B per owner) into `.snap` (zero full re-serialization).
+        if stat_file_stamp(hp_path) is hp_st? do {
+            snap.saved_sec.* = hp_st.mtime_sec;
+            snap.saved_nsec.* = hp_st.mtime_nsec;
+        }
+        let snap_slice = snap_bytes.as_slice();
+        if mutate_snap_bytes_in_memory(snap, snap_slice, dirty_updates, body_updates, pending) {
+            var snap_io_ok = false;
+            let snap_fd_res = std.os.linux.open_str(spath, rw_flags, 0u32);
+            if not std.os.linux.is_syscall_err(snap_fd_res) {
+                let snap_fd = snap_fd_res.as(i32);
+                snap_io_ok =
+                    pwrite_slice_range(
+                        snap_fd,
+                        snap_slice,
+                        SNAP_OFF_FLPATCH_DIGEST,
+                        SNAP_HEADER_PATCH_BYTES,
+                    );
+                if snap_io_ok {
+                    for di in 0usize..dirty_updates.len() {
+                        let du = dirty_updates[di].*;
+                        let meta_off = snap.files[du.file_idx].blob_meta_off.*;
+                        if not pwrite_slice_range(snap_fd, snap_slice, meta_off, SNAP_FILE_META_BYTES) {
+                            snap_io_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if snap_io_ok {
+                    for bi in 0usize..body_updates.len() {
+                        let bu = body_updates[bi].*;
+                        let ooff = snap.owners_off.* + bu.snap_owner_idx * SNAP_OWNER_BYTES;
+                        if
+                            not pwrite_slice_range(
+                                snap_fd,
+                                snap_slice,
+                                ooff + SNAP_OWNER_OFF_BODY_HASH,
+                                16usize,
+                            )
+                        {
+                            snap_io_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if snap_io_ok {
+                    for pi in 0usize..dirty_count {
+                        let ooff = snap.owners_off.* + pending[pi].snap_owner_idx.* * SNAP_OWNER_BYTES;
+                        if
+                            not pwrite_slice_range(
+                                snap_fd,
+                                snap_slice,
+                                ooff + SNAP_OWNER_OFF_BODY_HASH,
+                                SNAP_OWNER_PATCH_BYTES,
+                            )
+                        {
+                            snap_io_ok = false;
+                            break;
+                        }
+                    }
+                }
+                let snap_close_rc = unsafe { std.os.linux.close(snap_fd) }
+                if std.os.linux.is_syscall_err(snap_close_rc) {
+                    snap_io_ok = false;
+                }
+            }
+            if not snap_io_ok {
+                let _ = native_pipeline_hydrate
+                    .publish_file_atomic(spath, snap_slice, false, .durability_fsync = false)! {
+                    _ => return true,
+                }
+            }
+        }
+        return true;
+    } else {
+        apply_pending_hotpatches_fallback(
+            output_path,
+            hp_path,
+            spath,
+            snap,
+            snap_bytes,
+            hp_bytes,
+            dirty_updates,
+            body_updates,
+            pending,
+        )
+    }
 }
 
 struct PreReadDirtyFile {
@@ -1782,9 +2366,7 @@ fn verify_manifest_and_dirs_unchanged(snap: *HotpatchSnapshot) -> bool {
                     snap.saved_nsec.*,
                 )
         {
-            let mtext = std.fs.read_to_string(snap.manifest_path.as_str())! {
-                _ => return false,
-            }
+            let mtext? = read_file_exact_text(snap.manifest_path.as_str()) else { return false; }
             return false while Digest128.fast_hash_str(mtext.as_str()) != snap.manifest_hash.*;
         }
     } else if snap.watch_dirs.is_empty() and not snap.primary_entry_path.is_empty() {
@@ -1830,22 +2412,21 @@ fn try_pre_read_fast_hotpatch(cmd: DriverCommand, req: SemanticRequest, opts: Se
     let output_path = native_build.destination(req, "")! {
         _ => return false,
     }
+    let abi_hash = compiler_abi_hash(opts.target);
     let hp_path = std.fmt.format("{}.flpatch", output_path.as_str());
-    let spath = snapshot_path(req.cache_dir, opts, req, output_path.as_str());
+    let spath = snapshot_path(req.cache_dir, opts, req, output_path.as_str(), abi_hash);
     return false while not std.fs.path_exists(output_path.as_str());
 
-    let snap_bytes = std.fs.read_str(spath.as_str())! {
-        _ => return false,
-    }
+    var snap_bytes? = read_file_exact_bytes(spath.as_str()) else { return false; }
     var snap? = deserialize_snapshot(snap_bytes.as_slice()) else { return false; }
     return false while not snap.single_no_sysroot or snap.files.is_empty();
 
-    let cur_env? = compute_req_env_digest(cmd, req, opts, output_path.as_str()) else { return false; }
+    let cur_env? = compute_req_env_digest(cmd, req, opts, output_path.as_str(), abi_hash) else {
+        return false;
+    }
     return false while snap.req_env_digest != cur_env;
 
-    let hp_bytes = std.fs.read_str(hp_path.as_str())! {
-        _ => return false,
-    }
+    var hp_bytes? = read_file_exact_bytes(hp_path.as_str()) else { return false; }
     return false while Digest128.fast_hash_bytes(hp_bytes.as_slice()) != snap.flpatch_digest;
     return false while not verify_manifest_and_dirs_unchanged(snap.ref);
 
@@ -1858,9 +2439,7 @@ fn try_pre_read_fast_hotpatch(cmd: DriverCommand, req: SemanticRequest, opts: Se
         continue while cur_stat == sf.stat.*
             and stamp_older_than(cur_stat.mtime_sec, cur_stat.mtime_nsec, snap.saved_sec, snap.saved_nsec);
 
-        let cur_text = std.fs.read_to_string(sf.path.as_str())! {
-            _ => return false,
-        }
+        let cur_text? = read_file_exact_text(sf.path.as_str()) else { return false; }
         let h = Digest128.fast_hash_str(cur_text.as_str());
         if h != sf.text_hash.* {
             return false while dirty.len() >= MAX_INCREMENTAL_DIRTY_FILES
@@ -1875,58 +2454,51 @@ fn try_pre_read_fast_hotpatch(cmd: DriverCommand, req: SemanticRequest, opts: Se
     return true while dirty.is_empty();
 
     let pkg_id? = PackageId.new(snap.primary_pkg_raw) else { return false; }
-    var state = deserialize_hotpatch_state(hp_bytes.as_slice())! {
-        _ => return false,
-    }
+    let hp_hdr? = parse_flpatch_header(hp_bytes.as_slice()) else { return false; }
 
     -- Pass 1: Compile & strictly validate EVERY dirty file BEFORE touching `output_path`!
-    var pending = Vec<PendingLeafPatch>.new();
+    var dirty_updates = Vec<DirtyFileMetaUpdate>.with_capacity(dirty.len());
     for di in 0usize..dirty.len() {
         let d = dirty[di];
         let fi = d.file_idx.*;
+        let th = d.text_hash.*;
+        let st = d.stat.*;
+        dirty_updates.push(DirtyFileMetaUpdate { file_idx: fi, text_hash: th, stat: st });
+    }
+    var pending = Vec<PendingLeafPatch>.new();
+    var body_updates = Vec<BodyHashOnlyUpdate>.new();
+    for di in 0usize..dirty.len() {
+        let fi = dirty[di].file_idx.*;
         let file_path = String.from_str(snap.files[fi].path.as_str());
         return false while not compile_dirty_file_patches(
             snap.ref,
-            state.ref,
+            snap_bytes.as_slice(),
+            hp_bytes.as_slice(),
+            hp_hdr,
             pkg_id,
             fi,
             file_path.as_str(),
-            d.text.as_str(),
+            dirty[di].text.as_str(),
             opts,
             req,
             pending.ref,
+            body_updates.ref,
         );
     }
 
-    -- Pass 2: Apply true sub-ms in-place `pwrite` via `patch_elf_file_in_place`!
-    return false while not apply_pending_hotpatches(output_path.as_str(), state.ref, snap.ref, pending.ref);
-
-    if not pending.is_empty() {
-        let next_hp = serialize_hotpatch_state(state.ref)! {
-            _ => return false,
-        }
-        snap.flpatch_digest = Digest128.fast_hash_bytes(next_hp.as_slice());
-        native_pipeline_hydrate
-            .publish_file_atomic(hp_path.as_str(), next_hp.as_slice(), false, .durability_fsync = false)! {
-            _ => return false,
-        }
-    }
-    if stat_file_stamp(hp_path.as_str()) is hp_st? do {
-        snap.saved_sec = hp_st.mtime_sec;
-        snap.saved_nsec = hp_st.mtime_nsec;
-    }
-    for di in 0usize..dirty.len() {
-        let d = dirty[di];
-        let fi = d.file_idx.*;
-        snap.files[fi].text_hash.* = d.text_hash.*;
-        snap.files[fi].stat.* = d.stat.*;
-    }
-    let next_snap = serialize_snapshot(snap.ref);
-    let _ = native_pipeline_hydrate
-        .publish_file_atomic(spath.as_str(), next_snap.as_slice(), false, .durability_fsync = false)! {
-        _ => return true,
-    }
-    true
+    -- Pass 2: Apply true sub-ms in-place `pwrite` updates to ELF64, `.flpatch`, and `.snap`!
+    apply_and_persist_leaf_patches(
+        output_path.as_str(),
+        hp_path.as_str(),
+        spath.as_str(),
+        snap.ref,
+        snap_bytes.ref,
+        hp_bytes.ref,
+        hp_hdr,
+        dirty_updates.as_slice(),
+        body_updates.as_slice(),
+        pending.ref,
+    )
 }
 
 {-
@@ -1934,8 +2506,8 @@ fn try_pre_read_fast_hotpatch(cmd: DriverCommand, req: SemanticRequest, opts: Se
     lexing/parsing/elaboration. Returns `true` iff the output ELF64 is guaranteed 100%
     up-to-date (either 0 files changed, or all dirty leaf functions in 1..4 non-entry
     files compiled cleanly, passed every ABI/owner/attribute/bounds check, and were
-    patched in place via `patch_elf_file_in_place`). Returns `false` with ZERO writes
-    to `output_path` on any incompatibility, cleanly falling back to full compile.
+    patched in place via `pwrite_all_at`). Returns `false` with ZERO writes to
+    `output_path` on any incompatibility, cleanly falling back to full compile.
 -}
 fn try_fast_incremental_hotpatch(
     proj: *Project,
@@ -1949,21 +2521,18 @@ fn try_fast_incremental_hotpatch(
     let output_path = native_build.destination(req, "")! {
         _ => return false,
     }
+    let abi_hash = compiler_abi_hash(opts.target);
     let hp_path = std.fmt.format("{}.flpatch", output_path.as_str());
-    let spath = snapshot_path(req.cache_dir, opts, req, output_path.as_str());
+    let spath = snapshot_path(req.cache_dir, opts, req, output_path.as_str(), abi_hash);
     return false while not std.fs.path_exists(output_path.as_str());
 
-    let snap_bytes = std.fs.read_str(spath.as_str())! {
-        _ => return false,
-    }
+    var snap_bytes? = read_file_exact_bytes(spath.as_str()) else { return false; }
     var snap? = deserialize_snapshot(snap_bytes.as_slice()) else { return false; }
 
-    let cur_cfg = compute_config_digest(proj, opts, req, output_path.as_str());
+    let cur_cfg = compute_config_digest(proj, opts, req, output_path.as_str(), abi_hash);
     return false while snap.config_digest != cur_cfg;
 
-    let hp_bytes = std.fs.read_str(hp_path.as_str())! {
-        _ => return false,
-    }
+    var hp_bytes? = read_file_exact_bytes(hp_path.as_str()) else { return false; }
     return false while Digest128.fast_hash_bytes(hp_bytes.as_slice()) != snap.flpatch_digest;
 
     var dirty_files = Vec<usize>.new();
@@ -1976,12 +2545,20 @@ fn try_fast_incremental_hotpatch(
         or dirty_files.len() > MAX_INCREMENTAL_DIRTY_FILES
         or not dirty_files_are_patchable_modules(snap.ref, dirty_files.as_slice());
 
-    var state = deserialize_hotpatch_state(hp_bytes.as_slice())! {
-        _ => return false,
-    }
+    let hp_hdr? = parse_flpatch_header(hp_bytes.as_slice()) else { return false; }
 
     -- Pass 1: Compile & strictly validate EVERY dirty file BEFORE touching `output_path`!
+    var dirty_updates = Vec<DirtyFileMetaUpdate>.with_capacity(dirty_files.len());
+    for di in 0usize..dirty_files.len() {
+        let fi = dirty_files.get(di).unwrap();
+        let fstat = stat_file_stamp(snap.files[fi].path.as_str()).unwrap_or(snap.files[fi].stat.*);
+        dirty_updates
+            .push(
+                DirtyFileMetaUpdate { file_idx: fi, text_hash: dirty_hashes.get(di).unwrap(), stat: fstat },
+            );
+    }
     var pending = Vec<PendingLeafPatch>.new();
+    var body_updates = Vec<BodyHashOnlyUpdate>.new();
     let pkg_id = proj.primary.*;
     for di in 0usize..dirty_files.len() {
         let fi = dirty_files.get(di).unwrap();
@@ -1990,7 +2567,9 @@ fn try_fast_incremental_hotpatch(
         let file_text = sources.text(fid).unwrap_or("");
         return false while not compile_dirty_file_patches(
             snap.ref,
-            state.ref,
+            snap_bytes.as_slice(),
+            hp_bytes.as_slice(),
+            hp_hdr,
             pkg_id,
             fi,
             file_path,
@@ -1998,37 +2577,21 @@ fn try_fast_incremental_hotpatch(
             opts,
             req,
             pending.ref,
+            body_updates.ref,
         );
     }
 
-    -- Pass 2: Apply true sub-ms in-place `pwrite` via `patch_elf_file_in_place`!
-    return false while not apply_pending_hotpatches(output_path.as_str(), state.ref, snap.ref, pending.ref);
-
-    if not pending.is_empty() {
-        let next_hp = serialize_hotpatch_state(state.ref)! {
-            _ => return false,
-        }
-        snap.flpatch_digest = Digest128.fast_hash_bytes(next_hp.as_slice());
-        native_pipeline_hydrate
-            .publish_file_atomic(hp_path.as_str(), next_hp.as_slice(), false, .durability_fsync = false)! {
-            _ => return false,
-        }
-    }
-    if stat_file_stamp(hp_path.as_str()) is hp_st? do {
-        snap.saved_sec = hp_st.mtime_sec;
-        snap.saved_nsec = hp_st.mtime_nsec;
-    }
-    for di in 0usize..dirty_files.len() {
-        let fi = dirty_files.get(di).unwrap();
-        snap.files[fi].text_hash.* = dirty_hashes.get(di).unwrap();
-        if stat_file_stamp(snap.files[fi].path.as_str()) is fst? do {
-            snap.files[fi].stat.* = fst;
-        }
-    }
-    let next_snap = serialize_snapshot(snap.ref);
-    let _ = native_pipeline_hydrate
-        .publish_file_atomic(spath.as_str(), next_snap.as_slice(), false, .durability_fsync = false)! {
-        _ => return true,
-    }
-    true
+    -- Pass 2: Apply true sub-ms in-place `pwrite` updates to ELF64, `.flpatch`, and `.snap`!
+    apply_and_persist_leaf_patches(
+        output_path.as_str(),
+        hp_path.as_str(),
+        spath.as_str(),
+        snap.ref,
+        snap_bytes.ref,
+        hp_bytes.ref,
+        hp_hdr,
+        dirty_updates.as_slice(),
+        body_updates.as_slice(),
+        pending.ref,
+    )
 }
