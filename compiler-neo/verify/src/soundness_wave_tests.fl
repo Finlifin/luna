@@ -1320,3 +1320,112 @@ test wave4_variant_renewal_accepts_disjoint_arm_paths_while_disjoint_rejects_der
     draft.add_returns(sig.ref);
     std.panic.assert_eq(draft.renewed_results.len(), 2usize);
 }
+
+test continuation_intrinsics_enforce_effects_escape_and_read_only_metadata {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    var pt = PerThread<fc>.new(0u8);
+    var ov = ImplOverlay.new();
+    let cont_decl = fc.decls.add();
+    let ptr_cont = ptr_of(fc, TermId.ty_continuation);
+    let ptr_usize = ptr_of(fc, TermId.ty_usize);
+
+    -- 1. `cont_crosses_c_frame(*Continuation)` only reads `*self` (never records write).
+    let f_meta = fc.decls.add();
+    var b1 = BodyIrBuilder.new(f_meta);
+    let p_cont = b1.push_local(param_meta(ptr_cont)).unwrap();
+    let r_cont = b1.local_read(p_cont).unwrap();
+    let pkt1 = [BodyOperand.decl(cont_decl), .word(2u32), .word(1u32), .expr(r_cont)];
+    let meta_op =
+        b1
+            .packet_expr(
+                RawOp.intrinsic_op,
+                .word(IntrinsicOperation.cont_crosses_c_frame.code()),
+                pkt1.as_slice(),
+                ty(TermId.ty_bool),
+            )
+            .unwrap();
+    let u1 = b1.push_expr(RawOp.unsafe_scope, meta_op.raw_u32().as(u64), ty(TermId.ty_bool));
+    let body1 = b1.finish(u1).unwrap();
+    let cfg1 = build_cfg(body1.ref).unwrap();
+    let mem1 = verify_memory_effects(fc, body1.ref, cfg1.ref, Slice<CleanupSite>.empty()).unwrap();
+    var saw_read = false;
+    var saw_write = false;
+    for i in 0usize..mem1.resources.facts.len() {
+        let f = mem1.resources.facts.get(i).unwrap();
+        if f.action == .read and f.place.root == .param and f.place.ordinal == 0u32 {
+            saw_read = true;
+        }
+        if f.action == .write and f.place.root == .param and f.place.ordinal == 0u32 {
+            saw_write = true;
+        }
+    }
+    std.panic.assert(saw_read);
+    std.panic.assert(not saw_write);
+
+    -- 2. `cont_ev_capture_slice(*usize, *usize)` records writes to BOTH pointer parameters.
+    let f_cap = fc.decls.add();
+    var b2 = BodyIrBuilder.new(f_cap);
+    let p0 = b2.push_local(param_meta(ptr_usize)).unwrap();
+    let p1 = b2.push_local(param_meta(ptr_usize)).unwrap();
+    let r0 = b2.local_read(p0).unwrap();
+    let r1 = b2.local_read(p1).unwrap();
+    let pkt2 = [BodyOperand.decl(cont_decl), .word(4u32), .word(2u32), .expr(r0), .expr(r1)];
+    let cap_op =
+        b2
+            .packet_expr(
+                RawOp.intrinsic_op,
+                .word(IntrinsicOperation.cont_ev_capture_slice.code()),
+                pkt2.as_slice(),
+                ty(TermId.ty_void),
+            )
+            .unwrap();
+    let u2 = b2.push_expr(RawOp.unsafe_scope, cap_op.raw_u32().as(u64), ty(TermId.ty_void));
+    let body2 = b2.finish(u2).unwrap();
+    let cfg2 = build_cfg(body2.ref).unwrap();
+    let mem2 = verify_memory_effects(fc, body2.ref, cfg2.ref, Slice<CleanupSite>.empty()).unwrap();
+    var wrote0 = false;
+    var wrote1 = false;
+    for i in 0usize..mem2.resources.facts.len() {
+        let f = mem2.resources.facts.get(i).unwrap();
+        if f.action == .write and f.place.root == .param and f.place.ordinal == 0u32 {
+            wrote0 = true;
+        }
+        if f.action == .write and f.place.root == .param and f.place.ordinal == 1u32 {
+            wrote1 = true;
+        }
+    }
+    std.panic.assert(wrote0);
+    std.panic.assert(wrote1);
+
+    -- 3. `cont_resume_raw` sets `has_non_direct_effect`, Unknown memory effect, and revokes purity.
+    let f_res = fc.decls.add();
+    var b3 = BodyIrBuilder.new(f_res);
+    let pk = b3.push_local(param_meta(ty(TermId.ty_continuation))).unwrap();
+    let pa = b3.push_local(param_meta(ty(TermId.ty_usize))).unwrap();
+    let po = b3.push_local(param_meta(ty(TermId.ty_usize))).unwrap();
+    let rk = b3.local_read(pk).unwrap();
+    let ra = b3.local_read(pa).unwrap();
+    let ro = b3.local_read(po).unwrap();
+    let pkt3 = [BodyOperand.decl(cont_decl), .word(0u32), .word(3u32), .expr(rk), .expr(ra), .expr(ro)];
+    let res_op =
+        b3
+            .packet_expr(
+                RawOp.intrinsic_op,
+                .word(IntrinsicOperation.cont_resume_raw.code()),
+                pkt3.as_slice(),
+                ty(TermId.ty_usize),
+            )
+            .unwrap();
+    let u3 = b3.push_expr(RawOp.unsafe_scope, res_op.raw_u32().as(u64), ty(TermId.ty_usize));
+    let body3 = b3.finish(u3).unwrap();
+    let out3 =
+        verify_fn_unit(pt.ref, f_res, body3.ref, ov.ref)# {
+            emit_diag(_) => std.panic.panic("unexpected diagnostic"),
+        }
+            .unwrap();
+    std.panic.assert(out3.summary.flags.has_non_direct_effect);
+    std.panic.assert_eq(out3.summary.purity, 0u8);
+    std.panic.assert_eq(out3.summary.memory_effect, 4u8);
+    std.panic.assert(not out3.summary.flags.terminates);
+}

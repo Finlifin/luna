@@ -156,7 +156,74 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 or (view.output.is_some() and out != ty(TermId.ty_u8));
             out = ty(TermId.ty_u8);
         }
+        if op is known? do {
+            if known.is_continuation() or known == .control_panic {
+                self
+                    .check_continuation_or_control_intrinsic(
+                        known,
+                        args.as_slice(),
+                        out,
+                        view.output.is_some(),
+                    )!;
+            }
+        }
         self.intrinsic_packet(n, decl, ordinal, op, args.as_slice(), out)
+    }
+
+    fn check_continuation_or_control_intrinsic(
+        *self,
+        op: IntrinsicOperation,
+        args: Slice<ExprId>,
+        out: TypeRef,
+        has_output: bool,
+    ) -> !ElabErr void {
+        let a0 = self.value_operand(self.value_type(args[0usize].*)).ok_or(ElabErr.TypeMismatch)!;
+        op match {
+            .cont_resume_raw => {
+                let a1 = self.value_operand(self.value_type(args[1usize].*)).ok_or(ElabErr.TypeMismatch)!;
+                let a2 = self.value_operand(self.value_type(args[2usize].*)).ok_or(ElabErr.TypeMismatch)!;
+                return error ElabErr.TypeMismatch while a0.core != TermId.ty_continuation
+                    or a1.core != TermId.ty_usize
+                    or a2.core != TermId.ty_usize
+                    or not has_output
+                    or out.core != TermId.ty_usize;
+            },
+            .cont_abort_raw => {
+                return error ElabErr.TypeMismatch while a0.core != TermId.ty_continuation
+                    or out.core != TermId.ty_void;
+            },
+            .cont_crosses_c_frame => {
+                return error ElabErr.TypeMismatch while fc.pool.tag_of(a0.core) != RawTermTag.pointer
+                    or fc.pool.data_of(a0.core) != TermId.ty_continuation.raw_u32()
+                    or not has_output
+                    or out.core != TermId.ty_bool;
+            },
+            .cont_origin_thread_id => {
+                return error ElabErr.TypeMismatch while fc.pool.tag_of(a0.core) != RawTermTag.pointer
+                    or fc.pool.data_of(a0.core) != TermId.ty_continuation.raw_u32()
+                    or not has_output
+                    or out.core != TermId.ty_u64;
+            },
+            .cont_ev_capture_slice => {
+                let a1 = self.value_operand(self.value_type(args[1usize].*)).ok_or(ElabErr.TypeMismatch)!;
+                return error ElabErr.TypeMismatch while fc.pool.tag_of(a0.core) != RawTermTag.pointer
+                    or fc.pool.data_of(a0.core) != TermId.ty_usize.raw_u32()
+                    or fc.pool.tag_of(a1.core) != RawTermTag.pointer
+                    or fc.pool.data_of(a1.core) != TermId.ty_usize.raw_u32()
+                    or out.core != TermId.ty_void;
+            },
+            .cont_ev_swap_ancestor => {
+                return error ElabErr.TypeMismatch while a0.core != TermId.ty_usize
+                    or not has_output
+                    or out.core != TermId.ty_usize;
+            },
+            .control_panic => {
+                return error ElabErr.TypeMismatch while a0.core != TermId.ty_str
+                    or not has_output
+                    or out.core != TermId.ty_noreturn;
+            },
+            _ => {},
+        }
     }
 
     fn direct_target(*self, id: HirNodeId) -> ?DeclId {
@@ -1335,4 +1402,81 @@ test host_invocations_require_impure_wrappers_and_exact_arity {
         let value = expr_tests.program(source.*, code.ref, .builtin_protocols = true);
         std.panic.assert(value matches error ElabErr.InvalidCall);
     }
+}
+
+test continuation_and_control_panic_intrinsics_resolve_checked_ops_and_validate_types {
+    var code = 0u16;
+    let header =
+        "pub const mark = { __flurry_intrinsic_enum: true } "
+        "pub typealias Cont = .Continuation'builtin; "
+        "^attrs.mark enum Continuation { "
+        "resume_raw, abort_raw, crosses_c_frame, origin_thread_id, ev_capture_slice, ev_swap_ancestor, } "
+        "^attrs.mark enum Control { panic, abort, } ";
+    let cases =
+        [
+            "fn run(k:Cont, a:usize, o:usize) -> usize { unsafe { Continuation.resume_raw'intrinsic(k,a,o).as(usize) } }",
+            "fn run(k:Cont) { unsafe { Continuation.abort_raw'intrinsic(k); } }",
+            "fn run(k:*Cont) -> bool { unsafe { Continuation.crosses_c_frame'intrinsic(k).as(bool) } }",
+            "fn run(k:*Cont) -> u64 { unsafe { Continuation.origin_thread_id'intrinsic(k).as(u64) } }",
+            "fn run(c:*usize, h:*usize) { unsafe { Continuation.ev_capture_slice'intrinsic(c,h); } }",
+            "fn run(n:usize) -> usize { unsafe { Continuation.ev_swap_ancestor'intrinsic(n).as(usize) } }",
+            "fn run(m:str) -> NoReturn { unsafe { Control.panic'intrinsic(m).as(NoReturn) } }",
+        ];
+    let expected =
+        [
+            IntrinsicOperation.cont_resume_raw,
+            .cont_abort_raw,
+            .cont_crosses_c_frame,
+            .cont_origin_thread_id,
+            .cont_ev_capture_slice,
+            .cont_ev_swap_ancestor,
+            .control_panic,
+        ];
+    for i in 0usize..cases.len() {
+        let src = std.fmt.format("{}{}", header, cases[i].*);
+        let body =
+            expr_tests
+                .program(src.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
+                .unwrap();
+        var found = false;
+        for j in 0usize..body.expr_count() {
+            let view = luna_body_ir.BodyExprView<.body = body.ref> { id: ExprId.new(j.as(u32)).unwrap() }
+            if view is .call(.intrinsic { checked_op, inputs, ... }) do {
+                std.panic.assert_eq(checked_op, expected[i].*.code());
+                std.panic.assert_eq(inputs.len_usize(), expected[i].*.arity());
+                found = true;
+            }
+        }
+        std.panic.assert(found);
+    }
+
+    -- Wrong operand type and wrong return type must be rejected with TypeMismatch.
+    let bad_arg =
+        std
+            .fmt
+            .format(
+                "{}fn run(k:usize, a:usize, o:usize) -> usize {{ unsafe {{ Continuation.resume_raw'intrinsic(k,a,o).as(usize) }} }}",
+                header,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(bad_arg.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
+    let bad_ret =
+        std
+            .fmt
+            .format(
+                "{}fn run(k:*Cont) -> u32 {{ unsafe {{ Continuation.origin_thread_id'intrinsic(k).as(u32) }} }}",
+                header,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(bad_ret.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
+                matches error ElabErr.TypeMismatch,
+        );
 }

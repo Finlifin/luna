@@ -262,6 +262,13 @@ fn controls(body: *BodyIr, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavior
             .call(.dyn_call { ... }) => flags.has_dynamic_call = true,
             .call(.intrinsic { variant, checked_op, inputs, ... }) => {
                 continue while safe_intrinsic_binding(checked_op, variant, inputs.len_usize());
+                if checked_op is raw? do {
+                    if luna_body_ir.IntrinsicOperation.from_code(raw) is op? do {
+                        if op matches .cont_resume_raw or .cont_abort_raw or .cont_ev_swap_ancestor {
+                            flags.has_non_direct_effect = true;
+                        }
+                    }
+                }
                 flags.no_sync = false;
                 flags.no_free = false;
                 flags.no_trap_or_unwind = false;

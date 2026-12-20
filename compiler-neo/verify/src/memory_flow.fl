@@ -466,6 +466,65 @@ impl:origins Analysis {
             return true;
         }
 
+        if op.is_continuation() or op == .control_panic {
+            return error VerifyErr.CfgMalformed while inputs.len_usize() != op.arity();
+            let body = self.body.*;
+            op match {
+                .cont_crosses_c_frame or .cont_origin_thread_id => {
+                    let base = extra_expr(body, inputs, 0usize)!;
+                    let ptr = body.ty_of(base).ok_or(VerifyErr.CfgMalformed)!;
+                    return error VerifyErr.CfgMalformed while self.fc.*.pool.tag_of(ptr.core)
+                        != RawTermTag.pointer;
+                    self.pointers(graph, id, base, null, false)!;
+                },
+                .cont_ev_capture_slice => {
+                    let out_cont = extra_expr(body, inputs, 0usize)!;
+                    let out_head = extra_expr(body, inputs, 1usize)!;
+                    let p0 = body.ty_of(out_cont).ok_or(VerifyErr.CfgMalformed)!;
+                    let p1 = body.ty_of(out_head).ok_or(VerifyErr.CfgMalformed)!;
+                    return error VerifyErr.CfgMalformed while self.fc.*.pool.tag_of(p0.core)
+                        != RawTermTag.pointer
+                        or self.fc.*.pool.tag_of(p1.core) != RawTermTag.pointer;
+                    self.pointers(graph, id, out_cont, null, true)!;
+                    self.pointers(graph, id, out_head, null, true)!;
+                    self
+                        .output
+                        .resources
+                        .record(Fact { action: .read, place: Place.EXTERNAL }, id, .fc = self.fc.*)!;
+                },
+                .cont_resume_raw or .cont_abort_raw or .cont_ev_swap_ancestor => {
+                    self
+                        .output
+                        .resources
+                        .record(Fact { action: .read, place: Place.EXTERNAL }, id, .fc = self.fc.*)!;
+                    self
+                        .output
+                        .resources
+                        .record(Fact { action: .write, place: Place.EXTERNAL }, id, .fc = self.fc.*)!;
+                    self
+                        .output
+                        .resources
+                        .record(
+                            Fact { action: .system_event, place: Place.EXTERNAL },
+                            id,
+                            .fc = self.fc.*,
+                        )!;
+                },
+                .control_panic => {
+                    self
+                        .output
+                        .resources
+                        .record(
+                            Fact { action: .system_event, place: Place.EXTERNAL },
+                            id,
+                            .fc = self.fc.*,
+                        )!;
+                },
+                _ => {},
+            }
+            return true;
+        }
+
         return false while not (op
             matches .mem_ptr_addr or .mem_ptr_read or .mem_borrow_str or .mem_representation_byte);
         return error VerifyErr.CfgMalformed while inputs.len_usize() != op.arity();

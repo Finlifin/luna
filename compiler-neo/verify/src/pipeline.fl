@@ -150,6 +150,9 @@ fn body_has_effect_or_ptr_capture(body: *BodyIr) -> Tuple<bool, bool> {
     var has_effect_request = false;
     var has_ptr_addr = false;
     let ptr_addr_code = luna_body_ir.IntrinsicOperation.mem_ptr_addr.code();
+    let cont_resume_code = luna_body_ir.IntrinsicOperation.cont_resume_raw.code();
+    let cont_abort_code = luna_body_ir.IntrinsicOperation.cont_abort_raw.code();
+    let cont_swap_code = luna_body_ir.IntrinsicOperation.cont_ev_swap_ancestor.code();
     for i in 0usize..body.expr_count() {
         let op = body.ops_slice()[i].*;
         if op == luna_body_ir.RawOp.effect_request {
@@ -160,6 +163,12 @@ fn body_has_effect_or_ptr_capture(body: *BodyIr) -> Tuple<bool, bool> {
             if v is .call(.intrinsic { checked_op, ... }) do {
                 if checked_op == ptr_addr_code {
                     has_ptr_addr = true;
+                } else if
+                    checked_op == cont_resume_code
+                        or checked_op == cont_abort_code
+                        or checked_op == cont_swap_code
+                {
+                    has_effect_request = true;
                 }
             }
         }

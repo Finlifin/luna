@@ -318,6 +318,13 @@ pub enum IntrinsicOperation {
     invoke_fn,
     invoke_pipeline,
     invoke_pipeline_tool,
+    cont_resume_raw,
+    cont_abort_raw,
+    cont_crosses_c_frame,
+    cont_origin_thread_id,
+    cont_ev_capture_slice,
+    cont_ev_swap_ancestor,
+    control_panic,
 }
 
 derive Clone, Copy, Eq, Debug for IntrinsicOperation;
@@ -334,7 +341,7 @@ unsafe impl Send for Binding {}
 
 unsafe impl Sync for Binding {}
 
-static BINDINGS: Array<Binding, 310usize> =
+static BINDINGS: Array<Binding, 317usize> =
     [
         Binding { family: "Scalar", member: "ctpop", op: .count_ones },
         Binding { family: "Scalar", member: "ctlz", op: .leading_zeros },
@@ -646,6 +653,13 @@ static BINDINGS: Array<Binding, 310usize> =
         Binding { family: "meta", member: "meta_runtime_invoke_fn", op: .invoke_fn },
         Binding { family: "meta", member: "meta_runtime_invoke_pipeline", op: .invoke_pipeline },
         Binding { family: "meta", member: "meta_runtime_invoke_pipeline_tool", op: .invoke_pipeline_tool },
+        Binding { family: "Continuation", member: "resume_raw", op: .cont_resume_raw },
+        Binding { family: "Continuation", member: "abort_raw", op: .cont_abort_raw },
+        Binding { family: "Continuation", member: "crosses_c_frame", op: .cont_crosses_c_frame },
+        Binding { family: "Continuation", member: "origin_thread_id", op: .cont_origin_thread_id },
+        Binding { family: "Continuation", member: "ev_capture_slice", op: .cont_ev_capture_slice },
+        Binding { family: "Continuation", member: "ev_swap_ancestor", op: .cont_ev_swap_ancestor },
+        Binding { family: "Control", member: "panic", op: .control_panic },
     ];
 
 impl IntrinsicOperation {
@@ -665,6 +679,16 @@ impl IntrinsicOperation {
     -- Keep them distinct from the intrinsic whitelist for native IIR.
     pub fn invokes_host(self) -> bool {
         self matches .invoke_command or .invoke_fn or .invoke_pipeline or .invoke_pipeline_tool
+    }
+
+    pub fn is_continuation(self) -> bool {
+        self
+            matches .cont_resume_raw
+            or .cont_abort_raw
+            or .cont_crosses_c_frame
+            or .cont_origin_thread_id
+            or .cont_ev_capture_slice
+            or .cont_ev_swap_ancestor
     }
 
     pub fn permits_meta_call(self, inputs: usize, pure_call: bool) -> bool {
@@ -865,14 +889,15 @@ impl IntrinsicOperation {
             or .atomic_fetch_max
             or .atomic_fetch_min => 3usize,
             .atomic_load => 2usize,
-            .scalar_fshl
+            .cont_resume_raw
+            or .scalar_fshl
             or .scalar_fshr
             or .str_slice
             or .float_fma
             or .copy_memory
             or .move_memory
             or .fill_memory => 3usize,
-            .str_concat or .symbol_byte => 2usize,
+            .cont_ev_capture_slice or .str_concat or .symbol_byte => 2usize,
             .str_byte
             or .scalar_powi
             or .scalar_ldexp
@@ -962,4 +987,53 @@ test runtime_invocations_are_not_pure_meta_observations {
         std.panic.assert(not op.permits_meta_call(n - 1usize, false));
     }
     std.panic.assert_eq(IntrinsicOperation.flat_cache_key.code(), 305u32);
+}
+
+test continuation_and_control_panic_intrinsics_preserve_wire_ids_and_arities {
+    let ops =
+        [
+            IntrinsicOperation.cont_resume_raw,
+            .cont_abort_raw,
+            .cont_crosses_c_frame,
+            .cont_origin_thread_id,
+            .cont_ev_capture_slice,
+            .cont_ev_swap_ancestor,
+            .control_panic,
+        ];
+    let families =
+        [
+            "Continuation",
+            "Continuation",
+            "Continuation",
+            "Continuation",
+            "Continuation",
+            "Continuation",
+            "Control",
+        ];
+    let members =
+        [
+            "resume_raw",
+            "abort_raw",
+            "crosses_c_frame",
+            "origin_thread_id",
+            "ev_capture_slice",
+            "ev_swap_ancestor",
+            "panic",
+        ];
+    let arities = [3usize, 1usize, 1usize, 1usize, 2usize, 1usize, 1usize];
+    for i in 0usize..ops.len() {
+        let op = ops[i].*;
+        let code = 310u32 + i.as(u32);
+        std.panic.assert_eq(op.code(), code);
+        std.panic.assert_eq(IntrinsicOperation.from_code(code).unwrap(), op);
+        std.panic.assert_eq(IntrinsicOperation.from_names(families[i].*, members[i].*).unwrap(), op);
+        std.panic.assert_eq(op.family(), families[i].*);
+        std.panic.assert_eq(op.member(), members[i].*);
+        std.panic.assert_eq(op.arity(), arities[i].*);
+        std.panic.assert_eq(op.is_continuation(), i < 6usize);
+        std.panic.assert(not op.invokes_host());
+        std.panic.assert(not op.register_operation());
+        std.panic.assert(op.simd_signature().is_none());
+        std.panic.assert(not op.permits_meta_call(arities[i].*, false));
+    }
 }

@@ -354,3 +354,46 @@ test compact_index_layouts {
     std.panic.assert_eq(Type.size_of(IirInstId), 4usize);
     std.panic.assert_eq(IirInstId.INVALID, IirInstId.invalid);
 }
+
+test continuation_and_control_panic_intrinsics_verify_arity_and_unsafe {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let env = RuntimeEnvId.empty;
+    let ops =
+        [
+            luna_body_ir.IntrinsicOperation.cont_resume_raw,
+            .cont_abort_raw,
+            .cont_crosses_c_frame,
+            .cont_origin_thread_id,
+            .cont_ev_capture_slice,
+            .cont_ev_swap_ancestor,
+            .control_panic,
+        ];
+    for i in 0usize..ops.len() {
+        let op = ops[i].*;
+        var ir = empty(ty);
+        var vals = Vec<IirInstId>.new();
+        for _ in 0usize..op.arity() {
+            vals.push(ir.append(RawIirOp.lit_u64, 0u64, ty, env, origin()));
+        }
+        let binding = [1u32, i.as(u32), op.code(), 0u32];
+        let packet = ir.encode(vals.as_slice(), binding.as_slice());
+        let call = ir.append(RawIirOp.intrinsic_op, packet, ty, env, origin());
+
+        -- Outside `unsafe_scope`: must be rejected with E8111.
+        ir.root = call;
+        reject_code(ir.ref, pool.ref, diag_codes.E8111, .located = true);
+
+        -- Inside `unsafe_scope` with exact arity: must pass.
+        let block = ir.encode([call].as_slice(), Slice<u32>.empty());
+        ir.root = ir.append(RawIirOp.unsafe_scope, block, ty, env, origin());
+        verify_iir_unit(ir.ref, pool.ref).unwrap();
+
+        -- Inside `unsafe_scope` with wrong arity (missing one arg): must be rejected with E8111.
+        let vals_slice = vals.as_slice();
+        let short_vals = vals_slice.slice(0usize, op.arity() - 1usize).unwrap();
+        let bad_packet = ir.encode(short_vals, binding.as_slice());
+        ir.rewrite(call, RawIirOp.intrinsic_op, bad_packet);
+        reject_code(ir.ref, pool.ref, diag_codes.E8111, .located = true);
+    }
+}
