@@ -11,7 +11,7 @@
       validated by `verify_flow_graph` prior to `tx.commit` (rolling back cleanly on failure).
     - All `try_*` calls handle their error rows explicitly (zero discarded errors).
 -}
-use luna_base.{Digest128, ItemRelSpan, SymId}
+use luna_base.{Digest128, ExtraSlice, ItemRelSpan, SymId}
 use luna_egraph.{
     SaturationBudget,
     StatewalkExtractorConfig,
@@ -26,7 +26,9 @@ use luna_flow_ir.{
     FlowNodeFlags,
     FlowNodeHotRow,
     FlowNodeId,
+    FlowOpKind,
     FlowRegionId,
+    FlowRegionRow,
     FlowValId,
     FrameBudget,
     InlineGateConfig,
@@ -191,28 +193,769 @@ fn rewrite_val_uses(
     }
 }
 
--- Check whether a frozen callee slice is a clean single-region leaf body safe for direct SSA remapping.
+-- Pre-inline FlowIR cleanup (`Mem2Reg` + branchless `Gamma -> cmov_select`) so callee
+-- `InlineSummary` costs reflect real post-SSA sizes before cross-CGU inlining runs.
+fn pre_inline_clean_flow(graph: *FlowGraph<>, profile: OptProfile) -> !DriverErr void {
+    return while profile == .debug;
+    let _m2r = promote_stack_slots_to_ssa(graph)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    let _ifc = if_convert_pure_gammas(graph)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+}
+
+-- Ops that carry callee-local `import_syms` indices (unremapped during cross-CGU splicing)
+-- or non-spliceable call/effect/closure boundaries. Shared by both leaf and multi-region gates.
+pure fn is_unspliceable_op(op: FlowOpKind) -> bool {
+    op match {
+        .apply_direct
+        or .apply_indirect
+        or .apply_dyn
+        or .intrinsic_call
+        or .const_str
+        or .fn_addr
+        or .static_addr
+        or .const_addr
+        or .eff_request
+        or .eff_resume
+        or .eff_stack_pool
+        or .osdc_drop_node
+        or .osdc_drop_call
+        or .lambda_fn
+        or .dialect_ext => true,
+        _ => false,
+    }
+}
+
+-- Check whether a frozen callee slice is a clean flat leaf body safe for direct SSA remapping.
+-- Note: `region_count` is append-only in `FlowGraph`, so emptied regions after `if_convert`
+-- leave `region_count > 1` even when zero live structural ops remain; inspect live ops directly.
 fn is_spliceable_leaf_summary(callee: *InlineSummary<>) -> bool {
     return false while not callee.has_body_slice.*;
-    return false while callee.body_slice.region_count.* != 1u32;
     let nodes = callee.body_slice.nodes;
     return false while nodes.is_empty();
     for i in 0usize..nodes.len() {
         let fn_row = nodes[i].*;
-        if fn_row.op.is_structural() {
-            return false;
-        }
-        if
-            fn_row.op == .apply_direct
-                or fn_row.op == .apply_indirect
-                or fn_row.op == .apply_dyn
-                or fn_row.op == .eff_request
-                or fn_row.op == .eff_resume
-        {
+        if fn_row.op.is_structural() or fn_row.op == .err_elim or is_unspliceable_op(fn_row.op) {
             return false;
         }
     }
     true
+}
+
+-- Check whether a full callee `FlowGraph` (1-region leaf OR multi-region structured
+-- `gamma_branch`/`gamma_switch`/`theta_loop`/`seq_node`/`handle_scope`) is safe to splice
+-- directly into a caller region without invalidating early-return control flow.
+fn is_spliceable_callee_graph(callee: *FlowGraph<>) -> bool {
+    let root_rid? = callee.root_region.* else { return false; }
+    let root_row? = callee.region_row(root_rid) else { return false; }
+    var last_live_root_nid: ?FlowNodeId = null;
+    var root_exit_count = 0u32;
+
+    for k in 0usize..root_row.nodes.len_usize() {
+        if callee.extra_word(root_row.nodes.start_usize() + k) is raw_n? do {
+            if FlowNodeId.new(raw_n) is nid? do {
+                if callee.hot_row(nid) is hot? do {
+                    if not hot.flags.is_dead {
+                        last_live_root_nid = nid;
+                        if hot.op == .early_exit {
+                            root_exit_count += 1u32;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return false while root_exit_count > 1u32;
+
+    for i in 0usize..callee.node_count() {
+        let nid = FlowNodeId.from_index(i).unwrap();
+        let hot? = callee.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+        return false while is_unspliceable_op(hot.op);
+        if hot.op == .early_exit {
+            -- Only a single trailing root-level `early_exit` (callee's return value) is spliceable;
+            -- an interior `early_exit` inside a `gamma`/`theta` would prematurely return from caller!
+            return false while hot.region != root_rid;
+            if last_live_root_nid is last_n? do {
+                return false while last_n != nid;
+            } else {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn get_arg_map(arg_map: Slice<?FlowValId>, slot: usize) -> ?FlowValId {
+    return null while slot >= arg_map.len();
+    arg_map[slot].*
+}
+
+fn set_arg_map(arg_map: *Vec<?FlowValId>, slot: usize, val: ?FlowValId) {
+    while arg_map.len() <= slot {
+        arg_map.push(null);
+    }
+    arg_map.set(slot, val);
+}
+
+fn restore_arg_map(arg_map: *Vec<?FlowValId>, saved_slots: Slice<usize>, saved_prev: Slice<?FlowValId>) {
+    var i = saved_slots.len();
+    while i > 0usize {
+        i -= 1usize;
+        let slot = saved_slots[i].*;
+        if slot < arg_map.len() {
+            arg_map.set(slot, saved_prev[i].*);
+        }
+    }
+}
+
+fn remap_graph_val(
+    raw_fv: FlowValId,
+    arg_map: Slice<?FlowValId>,
+    val_map: Slice<?FlowValId>,
+) -> ?FlowValId {
+    if raw_fv.is_region_arg() {
+        return get_arg_map(arg_map, raw_fv.slot_index());
+    }
+    let idx = raw_fv.slot_index();
+    return null while idx >= val_map.len();
+    val_map[idx].*
+}
+
+fn clamp_callee_state_slice(
+    caller: *FlowGraph<>,
+    callee: *FlowGraph<>,
+    src_slice: ExtraSlice,
+) -> ExtraSlice {
+    return ExtraSlice.EMPTY while src_slice.is_empty();
+    var words = Vec<u32>.new();
+    for i in 0usize..src_slice.len_usize() {
+        if callee.extra_word(src_slice.start_usize() + i) is raw_s? do {
+            if StateChainId.new(raw_s) is cid? do {
+                if cid.index() < caller.state_chain_count() {
+                    words.push(cid.raw_u32());
+                } else {
+                    words.push(StateChainId.root_io.raw_u32());
+                }
+            }
+        }
+    }
+    caller.push_extra_words(words.as_slice())
+}
+
+struct CloneRegionResult {
+    ok: bool,
+    root_exit: ?FlowValId,
+    last_val: ?FlowValId,
+}
+
+derive Clone, Copy for CloneRegionResult;
+
+impl CloneRegionResult {
+    pure fn failed() -> Self = Self { ok: false, root_exit: null, last_val: null }
+}
+
+fn clone_child_region_for_splice(
+    pool: *SemanticPool<>,
+    caller: *FlowGraph<>,
+    caller_root: FlowRegionId,
+    callee: *FlowGraph<>,
+    src_child_rid: FlowRegionId,
+    src_root_rid: FlowRegionId,
+    dst_parent_rid: FlowRegionId,
+    caller_has_drop: bool,
+    arg_map: *Vec<?FlowValId>,
+    val_map: *Vec<?FlowValId>,
+    hoisted_root_nids: *Vec<u32>,
+    depth: u32,
+) -> !DriverErr ?FlowRegionId
+where
+    requires separated(caller, callee),
+    requires separated(pool, caller),
+    requires separated(pool, callee),
+    requires separated(arg_map, val_map),
+{
+    return null while depth >= 32u32;
+    let src_row? = callee.region_row(src_child_rid) else { return null; }
+
+    var arg_words = Vec<u32>.new();
+    var saved_slots = Vec<usize>.new();
+    var saved_prev = Vec<?FlowValId>.new();
+    for ai in 0usize..src_row.args.len_usize() {
+        let aw? = callee.extra_word(src_row.args.start_usize() + ai) else {
+            restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.as_slice());
+            return null;
+        }
+        let src_afv? = FlowValId.new(aw) else {
+            restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.as_slice());
+            return null;
+        }
+        if not src_afv.is_region_arg() {
+            restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.as_slice());
+            return null;
+        }
+        let fresh? = caller.alloc_region_arg_val() else {
+            restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.as_slice());
+            return null;
+        }
+        let slot = src_afv.slot_index();
+        let prev = get_arg_map(arg_map.as_slice(), slot);
+        saved_slots.push(slot);
+        saved_prev.push(prev);
+        set_arg_map(arg_map, slot, fresh);
+        arg_words.push(fresh.raw_u32());
+    }
+    let dst_args = caller.push_extra_words(arg_words.as_slice());
+    let dst_sin = clamp_callee_state_slice(caller, callee, src_row.state_in);
+    let dst_sout = clamp_callee_state_slice(caller, callee, src_row.state_out);
+
+    let dst_child_rid =
+        caller
+            .append_region(
+                FlowRegionRow {
+                    kind: src_row.kind,
+                    purity_bound: src_row.purity_bound,
+                    owner_node: null,
+                    parent: dst_parent_rid,
+                    args: dst_args,
+                    results: ExtraSlice.EMPTY,
+                    state_in: dst_sin,
+                    state_out: dst_sout,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+
+    var child_nids = Vec<u32>.new();
+    let cloned_res =
+        clone_callee_region_recursive(
+            pool,
+            caller,
+            caller_root,
+            callee,
+            src_child_rid,
+            src_root_rid,
+            dst_child_rid,
+            caller_has_drop,
+            arg_map,
+            val_map,
+            hoisted_root_nids,
+            child_nids.ref,
+            depth + 1u32,
+        )!;
+    if not cloned_res.ok {
+        restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.as_slice());
+        return null;
+    }
+
+    var res_words = Vec<u32>.new();
+    for ri in 0usize..src_row.results.len_usize() {
+        let raw_r = callee.extra_word(src_row.results.start_usize() + ri).unwrap();
+        let fv? = FlowValId.new(raw_r) else {
+            restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.as_slice());
+            return null;
+        }
+        let mapped? = remap_graph_val(fv, arg_map.as_slice(), val_map.as_slice()) else {
+            restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.as_slice());
+            return null;
+        }
+        res_words.push(mapped.raw_u32());
+    }
+    restore_arg_map(arg_map, saved_slots.as_slice(), saved_prev.as_slice());
+
+    let nodes_slice = caller.push_extra_words(child_nids.as_slice());
+    let res_slice = caller.push_extra_words(res_words.as_slice());
+    let cur_row? = caller.region_row(dst_child_rid) else { return null; }
+    var next_row = cur_row;
+    next_row.nodes = nodes_slice;
+    next_row.results = res_slice;
+    caller.try_update_region_row(dst_child_rid, next_row)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    dst_child_rid
+}
+
+fn clone_callee_region_recursive(
+    pool: *SemanticPool<>,
+    caller: *FlowGraph<>,
+    caller_root: FlowRegionId,
+    callee: *FlowGraph<>,
+    src_rid: FlowRegionId,
+    src_root_rid: FlowRegionId,
+    dst_rid: FlowRegionId,
+    caller_has_drop: bool,
+    arg_map: *Vec<?FlowValId>,
+    val_map: *Vec<?FlowValId>,
+    hoisted_root_nids: *Vec<u32>,
+    out_cloned_nids: *Vec<u32>,
+    depth: u32,
+) -> !DriverErr CloneRegionResult
+where
+    requires separated(caller, callee),
+    requires separated(pool, caller),
+    requires separated(pool, callee),
+    requires separated(arg_map, val_map),
+    requires separated(hoisted_root_nids, out_cloned_nids),
+{
+    return CloneRegionResult.failed() while depth >= 32u32;
+    let src_row? = callee.region_row(src_rid) else { return CloneRegionResult.failed(); }
+    var root_exit_opt: ?FlowValId = null;
+    var last_val_opt: ?FlowValId = null;
+
+    for k in 0usize..src_row.nodes.len_usize() {
+        let raw_n = callee.extra_word(src_row.nodes.start_usize() + k).unwrap();
+        let src_nid? = FlowNodeId.new(raw_n) else { return CloneRegionResult.failed(); }
+        let hot? = callee.hot_row(src_nid) else { return CloneRegionResult.failed(); }
+        continue while hot.flags.is_dead;
+        if hot.op == .osdc_drop_node and caller_has_drop {
+            continue;
+        }
+
+        if hot.op == .early_exit {
+            return CloneRegionResult.failed() while src_rid != src_root_rid;
+            if hot.flags.is_packet {
+                if callee.decode_packet(src_nid) is epkt? do {
+                    if callee.packet_val_in(epkt, 0usize) is ev? do {
+                        root_exit_opt = remap_graph_val(ev, arg_map.as_slice(), val_map.as_slice());
+                    }
+                }
+            }
+            continue;
+        }
+
+        var mapped_data = hot.data;
+        var owned_children = Vec<FlowRegionId>.new();
+
+        if hot.flags.is_packet {
+            let pkt? = callee.decode_packet(src_nid) else { return CloneRegionResult.failed(); }
+
+            var vin = Vec<FlowValId>.new();
+            for vi in 0usize..pkt.val_in.len_usize() {
+                let fv? = callee.packet_val_in(pkt, vi) else { return CloneRegionResult.failed(); }
+                let mapped? = remap_graph_val(fv, arg_map.as_slice(), val_map.as_slice()) else {
+                    return CloneRegionResult.failed();
+                }
+                vin.push(mapped);
+            }
+
+            var sin = Vec<StateChainId>.new();
+            for si in 0usize..pkt.state_in.len_usize() {
+                let cid? = callee.packet_state_in(pkt, si) else { return CloneRegionResult.failed(); }
+                if cid.index() < caller.state_chain_count() {
+                    sin.push(cid);
+                } else {
+                    sin.push(StateChainId.root_io);
+                }
+            }
+
+            var vout = Vec<TypeId>.new();
+            for ti in 0usize..pkt.val_out_tys.len_usize() {
+                if callee.extra_word(pkt.val_out_tys.start_usize() + ti) is raw_t? do {
+                    if TermId.from_raw(raw_t) is term? do {
+                        if TypeId.from_term(pool, term) is tid? do {
+                            vout.push(tid);
+                        }
+                    }
+                }
+            }
+
+            var sout = Vec<StateChainId>.new();
+            for si in 0usize..pkt.state_out.len_usize() {
+                let cid? = callee.packet_state_out(pkt, si) else { return CloneRegionResult.failed(); }
+                if cid.index() < caller.state_chain_count() {
+                    sout.push(cid);
+                } else {
+                    sout.push(StateChainId.root_io);
+                }
+            }
+
+            var aux = Vec<u32>.new();
+            for ai in 0usize..pkt.aux.len_usize() {
+                aux.push(callee.packet_aux(pkt, ai).unwrap());
+            }
+
+            -- Recursively clone child regions owned by structured RVSDG ops & remap their `FlowRegionId`s!
+            hot.op match {
+                .gamma_branch => {
+                    return CloneRegionResult.failed() while aux.len() < 2usize;
+                    for ci in 0usize..2usize {
+                        let crid? = FlowRegionId.new(aux.get(ci).unwrap()) else {
+                            return CloneRegionResult.failed();
+                        }
+                        let cloned? = clone_child_region_for_splice(
+                            pool,
+                            caller,
+                            caller_root,
+                            callee,
+                            crid,
+                            src_root_rid,
+                            dst_rid,
+                            caller_has_drop,
+                            arg_map,
+                            val_map,
+                            hoisted_root_nids,
+                            depth,
+                        )! else {
+                            return CloneRegionResult.failed();
+                        }
+                        aux.set(ci, cloned.raw_u32());
+                        owned_children.push(cloned);
+                    }
+                },
+                .gamma_switch => {
+                    return CloneRegionResult.failed() while aux.len() < 2usize;
+                    let num_cases = aux.get(0usize).unwrap().as(usize);
+                    return CloneRegionResult.failed() while aux.len() < 2usize + 2usize * num_cases;
+                    let def_raw = aux.get(1usize).unwrap();
+                    if def_raw != 0u32 {
+                        let drid? = FlowRegionId.new(def_raw) else { return CloneRegionResult.failed(); }
+                        let cloned? = clone_child_region_for_splice(
+                            pool,
+                            caller,
+                            caller_root,
+                            callee,
+                            drid,
+                            src_root_rid,
+                            dst_rid,
+                            caller_has_drop,
+                            arg_map,
+                            val_map,
+                            hoisted_root_nids,
+                            depth,
+                        )! else {
+                            return CloneRegionResult.failed();
+                        }
+                        aux.set(1usize, cloned.raw_u32());
+                        owned_children.push(cloned);
+                    }
+                    for ci in 0usize..num_cases {
+                        let slot_i = 3usize + 2usize * ci;
+                        let arid? = FlowRegionId.new(aux.get(slot_i).unwrap()) else {
+                            return CloneRegionResult.failed();
+                        }
+                        let cloned? = clone_child_region_for_splice(
+                            pool,
+                            caller,
+                            caller_root,
+                            callee,
+                            arid,
+                            src_root_rid,
+                            dst_rid,
+                            caller_has_drop,
+                            arg_map,
+                            val_map,
+                            hoisted_root_nids,
+                            depth,
+                        )! else {
+                            return CloneRegionResult.failed();
+                        }
+                        aux.set(slot_i, cloned.raw_u32());
+                        owned_children.push(cloned);
+                    }
+                },
+                .theta_loop or .seq_node or .handle_scope => {
+                    return CloneRegionResult.failed() while aux.is_empty();
+                    let crid? = FlowRegionId.new(aux.get(0usize).unwrap()) else {
+                        return CloneRegionResult.failed();
+                    }
+                    let cloned? = clone_child_region_for_splice(
+                        pool,
+                        caller,
+                        caller_root,
+                        callee,
+                        crid,
+                        src_root_rid,
+                        dst_rid,
+                        caller_has_drop,
+                        arg_map,
+                        val_map,
+                        hoisted_root_nids,
+                        depth,
+                    )! else {
+                        return CloneRegionResult.failed();
+                    }
+                    aux.set(0usize, cloned.raw_u32());
+                    owned_children.push(cloned);
+                },
+                .err_elim => {
+                    if aux.len() >= 2usize {
+                        let catch_raw = aux.get(1usize).unwrap();
+                        if catch_raw != 0u32 {
+                            let crid? = FlowRegionId.new(catch_raw) else {
+                                return CloneRegionResult.failed();
+                            }
+                            let cloned? = clone_child_region_for_splice(
+                                pool,
+                                caller,
+                                caller_root,
+                                callee,
+                                crid,
+                                src_root_rid,
+                                dst_rid,
+                                caller_has_drop,
+                                arg_map,
+                                val_map,
+                                hoisted_root_nids,
+                                depth,
+                            )! else {
+                                return CloneRegionResult.failed();
+                            }
+                            aux.set(1usize, cloned.raw_u32());
+                            owned_children.push(cloned);
+                        }
+                    }
+                },
+                _ => {},
+            }
+
+            mapped_data =
+                caller
+                    .encode_packet(
+                        vin.as_slice(),
+                        sin.as_slice(),
+                        vout.as_slice(),
+                        sout.as_slice(),
+                        aux.as_slice(),
+                    );
+        }
+
+        -- Hoist callee `stack_slot`s to `caller_root` when splicing inside a loop/gamma so
+        -- post-inline Mem2Reg sees every stack slot dominating its uses.
+        let hoist_slot = hot.op == .stack_slot and dst_rid != caller_root;
+        let placed_rid = if hoist_slot { caller_root } else { dst_rid }
+
+        let pushed =
+            caller
+                .append_node(
+                    FlowNodeHotRow {
+                        op: hot.op,
+                        flags: hot.flags.with_dead(false),
+                        region: placed_rid,
+                        result_ty: hot.result_ty,
+                        data: mapped_data,
+                    },
+                    FlowNodeColdRow {
+                        span: ItemRelSpan.SYNTHETIC,
+                        origin_inst: null,
+                        dialect_op: null,
+                        proof_tag: 0u32,
+                    },
+                    RuntimeEnvId.empty,
+                );
+
+        for oi in 0usize..owned_children.len() {
+            let crid = owned_children.get(oi).unwrap();
+            if caller.region_row(crid) is crow? do {
+                var upd = crow;
+                upd.owner_node = pushed;
+                caller.try_update_region_row(crid, upd)! {
+                    _ => return error DriverErr.CompilationFailed,
+                }
+            }
+        }
+
+        let out_fv = FlowValId.out_at(pushed.raw_u32()).unwrap();
+        let slot_i = src_nid.raw_u32().as(usize);
+        if slot_i < val_map.len() {
+            val_map.set(slot_i, out_fv);
+        }
+        if hoist_slot {
+            hoisted_root_nids.push(pushed.raw_u32());
+        } else {
+            out_cloned_nids.push(pushed.raw_u32());
+        }
+        if src_rid == src_root_rid {
+            last_val_opt = out_fv;
+        }
+    }
+    CloneRegionResult { ok: true, root_exit: root_exit_opt, last_val: last_val_opt }
+}
+
+fn splice_callee_graph_inside_tx(
+    pool: *SemanticPool<>,
+    caller: *FlowGraph<>,
+    apply_nid: FlowNodeId,
+    apply_hot: FlowNodeHotRow,
+    target_region: FlowRegionId,
+    call_args: Slice<FlowValId>,
+    callee: *FlowGraph<>,
+    caller_has_drop: bool,
+) -> !DriverErr bool
+where
+    requires separated(caller, callee),
+    requires separated(pool, caller),
+    requires separated(pool, callee),
+{
+    let caller_root? = caller.root_region.* else { return false; }
+    let src_root? = callee.root_region.* else { return false; }
+    let src_root_row? = callee.region_row(src_root) else { return false; }
+    return false while call_args.len() < src_root_row.args.len_usize();
+
+    var arg_map = Vec<?FlowValId>.new();
+    for p in 0usize..src_root_row.args.len_usize() {
+        let aw? = callee.extra_word(src_root_row.args.start_usize() + p) else { return false; }
+        let afv? = FlowValId.new(aw) else { return false; }
+        return false while not afv.is_region_arg();
+        set_arg_map(arg_map.ref, afv.slot_index(), call_args[p].*);
+    }
+
+    var val_map = Vec<?FlowValId>.new();
+    let map_len = callee.node_count() + 1usize;
+    for _ in 0usize..map_len {
+        val_map.push(null);
+    }
+
+    var hoisted_root_nids = Vec<u32>.new();
+    var root_cloned_nids = Vec<u32>.new();
+
+    let clone_res =
+        clone_callee_region_recursive(
+            pool,
+            caller,
+            caller_root,
+            callee,
+            src_root,
+            src_root,
+            target_region,
+            caller_has_drop,
+            arg_map.ref,
+            val_map.ref,
+            hoisted_root_nids.ref,
+            root_cloned_nids.ref,
+            0u32,
+        )!;
+    return false while not clone_res.ok;
+    let root_exit_opt = clone_res.root_exit;
+    let last_val_opt = clone_res.last_val;
+
+    -- Prepend any hoisted callee `stack_slot`s into `caller_root.nodes` (distinct from `target_region`).
+    if not hoisted_root_nids.is_empty() and target_region != caller_root {
+        if caller.region_row(caller_root) is cr_row? do {
+            var next_root = Vec<u32>.new();
+            for hi in 0usize..hoisted_root_nids.len() {
+                next_root.push(hoisted_root_nids.get(hi).unwrap());
+            }
+            for k in 0usize..cr_row.nodes.len_usize() {
+                next_root.push(caller.extra_word(cr_row.nodes.start_usize() + k).unwrap());
+            }
+            let slice = caller.push_extra_words(next_root.as_slice());
+            var upd = cr_row;
+            upd.nodes = slice;
+            caller.try_update_region_row(caller_root, upd)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+        }
+    }
+
+    -- Insert spliced root nodes strictly at `apply_nid`'s position in `target_region.nodes`.
+    if caller.region_row(target_region) is rrow? do {
+        var next_nodes = Vec<u32>.new();
+        for k in 0usize..rrow.nodes.len_usize() {
+            let w = caller.extra_word(rrow.nodes.start_usize() + k).unwrap();
+            if w == apply_nid.raw_u32() {
+                for ci in 0usize..root_cloned_nids.len() {
+                    next_nodes.push(root_cloned_nids.get(ci).unwrap());
+                }
+            } else {
+                next_nodes.push(w);
+            }
+        }
+        let slice = caller.push_extra_words(next_nodes.as_slice());
+        var updated_row = rrow;
+        updated_row.nodes = slice;
+        caller.try_update_region_row(target_region, updated_row)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+    }
+
+    var spliced_result = root_exit_opt;
+    if spliced_result.is_none() {
+        if callee.region_row(src_root) is srow? do {
+            if srow.results.len_usize() >= 1usize {
+                if callee.extra_word(srow.results.start_usize()) is rw? do {
+                    if FlowValId.new(rw) is rfv? do {
+                        spliced_result = remap_graph_val(rfv, arg_map.as_slice(), val_map.as_slice());
+                    }
+                }
+            }
+        }
+    }
+    if spliced_result.is_none() {
+        spliced_result = last_val_opt;
+    }
+    if spliced_result is rv? do {
+        rewrite_val_uses(pool, caller, FlowValId.out_at(apply_nid.raw_u32()).unwrap(), rv)!;
+    }
+
+    var dead_apply = apply_hot;
+    dead_apply.flags = dead_apply.flags.with_dead(true);
+    caller.try_update_hot_row(apply_nid, dead_apply)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    true
+}
+
+fn try_splice_callee_graph(
+    pool: *SemanticPool<>,
+    caller: *FlowGraph<>,
+    apply_nid: FlowNodeId,
+    callee_graph: *FlowGraph<>,
+    callee_summary: *InlineSummary<>,
+    gate_cfg: InlineGateConfig,
+    call_in_loop: bool,
+) -> !DriverErr bool
+where
+    requires separated(caller, callee_graph),
+    requires separated(pool, caller),
+    requires separated(pool, callee_graph),
+{
+    return false while not is_hot_inline_profitable(callee_summary, gate_cfg, call_in_loop);
+    return false while not is_spliceable_callee_graph(callee_graph);
+
+    let apply_hot? = caller.hot_row(apply_nid) else { return false; }
+    return false while apply_hot.flags.is_dead or apply_hot.op != .apply_direct;
+    let apply_pkt? = caller.decode_packet(apply_nid) else { return false; }
+
+    var call_args = Vec<FlowValId>.new();
+    for ai in 0usize..apply_pkt.val_in.len_usize() {
+        if caller.packet_val_in(apply_pkt, ai) is av? do {
+            call_args.push(av);
+        }
+    }
+
+    let target_region = apply_hot.region;
+    let caller_has_drop = graph_has_drop_node(caller);
+    let tx = caller.begin_tx();
+
+    let res =
+        splice_callee_graph_inside_tx(
+            pool,
+            caller,
+            apply_nid,
+            apply_hot,
+            target_region,
+            call_args.as_slice(),
+            callee_graph,
+            caller_has_drop,
+        );
+    res match {
+        spliced! => {
+            if spliced {
+                let vres = verify_flow_graph(caller);
+                if vres is _! do {
+                    tx.commit(caller);
+                    return true;
+                }
+            }
+            tx.rollback(caller);
+            false
+        },
+        error _ => {
+            tx.rollback(caller);
+            false
+        },
+    }
 }
 
 fn remap_callee_val(
@@ -467,7 +1210,14 @@ fn splice_body_inside_tx(
     true
 }
 
-fn run_cross_cgu_inlining_for_caller(
+struct InlineRoundResult {
+    inlined: u32,
+    frame_est: u32,
+}
+
+derive Clone, Copy for InlineRoundResult;
+
+fn run_cross_cgu_inlining_round(
     pool: *SemanticPool<>,
     caller: *FlowGraph<>,
     caller_imports: Slice<SymId>,
@@ -476,56 +1226,82 @@ fn run_cross_cgu_inlining_for_caller(
     caller_is_cold: bool,
     caller_frame_est: u32,
     all_syms: Slice<SymId>,
+    callee_graphs: *Vec<?FlowGraph<>>,
     summaries: *Vec<InlineSummary<>>,
     dep_hashes: *Vec<Digest128>,
-) -> !DriverErr u32 {
+    round: u32,
+) -> !DriverErr InlineRoundResult
+where
+    requires separated(caller, callee_graphs),
+    requires separated(pool, caller),
+    requires separated(pool, callee_graphs),
+{
     let profile = caller_plan.profile.*.unwrap_or(.debug);
-    return 0u32 while profile == .debug;
+    return InlineRoundResult { inlined: 0u32, frame_est: caller_frame_est } while profile == .debug;
 
-    var inlined_count: u32 = 0u32;
-    var cur_frame_est = caller_frame_est;
+    var round_inlined: u32 = 0u32;
+    var frame_est = caller_frame_est;
+    let scan_nodes = caller.node_count();
+    for i in 0usize..scan_nodes {
+        let nid = FlowNodeId.from_index(i).unwrap();
+        let hot? = caller.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead or hot.op != .apply_direct;
+        let pkt? = caller.decode_packet(nid) else { continue; }
+        let imp_idx = caller.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+        continue while imp_idx >= caller_imports.len();
+        let callee_sym = caller_imports[imp_idx].*;
+        let in_loop = region_is_inside_loop(caller, hot.region);
 
-    -- 2-round bottom-up cross-CGU inlining with `is_hot_inline_profitable` (4x loop boost).
-    for round in 0u32..MAX_INLINE_ROUNDS {
-        var round_inlined: u32 = 0u32;
-        let scan_nodes = caller.node_count();
-        for i in 0usize..scan_nodes {
-            let nid = FlowNodeId.from_index(i).unwrap();
-            let hot? = caller.hot_row(nid) else { continue; }
-            continue while hot.flags.is_dead or hot.op != .apply_direct;
-            let pkt? = caller.decode_packet(nid) else { continue; }
-            let imp_idx = caller.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
-            continue while imp_idx >= caller_imports.len();
-            let callee_sym = caller_imports[imp_idx].*;
-            let in_loop = region_is_inside_loop(caller, hot.region);
-
-            for si in 0usize..all_syms.len() {
-                continue while all_syms[si].* != callee_sym;
-                let callee_sum = summaries[si];
-                continue while callee_sum.callee_key.* == caller.physical_key.*;
-                let cfg = InlineGateConfig {
-                    caller_features: caller_features,
-                    caller_budget: FrameBudget {
-                        current_est_bytes: cur_frame_est,
-                        certified_max_bytes: caller_plan.max_frame_bytes.*,
-                    },
-                    caller_is_cold: caller_is_cold,
-                    current_depth: round,
-                    cost_budget: DEFAULT_INLINE_COST_BUDGET,
-                }
-                let did_splice = try_splice_single_call(pool, caller, nid, callee_sum, cfg, in_loop)!;
-                if did_splice {
-                    inlined_count += 1u32;
-                    round_inlined += 1u32;
-                    cur_frame_est = cur_frame_est.saturating_add(callee_sum.est_frame_delta_bytes.*);
-                    dep_hashes.push(callee_sum.summary_hash.*);
-                }
-                break;
+        for si in 0usize..all_syms.len() {
+            continue while all_syms[si].* != callee_sym;
+            let callee_sum = summaries.get_ref(si).unwrap();
+            continue while callee_sum.callee_key.* == caller.physical_key.*;
+            let cfg = InlineGateConfig {
+                caller_features: caller_features,
+                caller_budget: FrameBudget {
+                    current_est_bytes: frame_est,
+                    certified_max_bytes: caller_plan.max_frame_bytes.*,
+                },
+                caller_is_cold: caller_is_cold,
+                current_depth: round,
+                cost_budget: DEFAULT_INLINE_COST_BUDGET,
             }
+            var did_splice = false;
+            if si < callee_graphs.len() {
+                callee_graphs.push(null);
+                let _ = callee_graphs.swap(si, callee_graphs.len() - 1usize);
+                if callee_graphs.pop() is cg_slot? do {
+                    if cg_slot is cg_val? do {
+                        var callee_flow = cg_val;
+                        let splice_res =
+                            try_splice_callee_graph(
+                                pool,
+                                caller,
+                                nid,
+                                callee_flow.ref,
+                                callee_sum,
+                                cfg,
+                                in_loop,
+                            );
+                        callee_graphs.push(callee_flow);
+                        let _ = callee_graphs.swap(si, callee_graphs.len() - 1usize);
+                        let _ = callee_graphs.pop();
+                        did_splice = splice_res!;
+                    }
+                }
+            }
+            if not did_splice {
+                did_splice = try_splice_single_call(pool, caller, nid, callee_sum, cfg, in_loop)!;
+            }
+            if did_splice {
+                round_inlined += 1u32;
+                frame_est = frame_est.saturating_add(callee_sum.est_frame_delta_bytes.*);
+                dep_hashes.push(callee_sum.summary_hash.*);
+            }
+            break;
         }
-        break while round_inlined == 0u32;
     }
-    inlined_count
+    InlineRoundResult { inlined: round_inlined, frame_est: frame_est }
 }
 
 {-

@@ -68,6 +68,8 @@ use luna_mach_ir.{
     allocate_chordal,
     allocate_hybrid_3tier,
     apply_post_ra_schedule,
+    elide_redundant_post_ra_moves,
+    eliminate_dead_mach_insts,
     materialize_spills_and_remats,
     schedule_post_ra,
     schedule_pre_ra,
@@ -127,10 +129,12 @@ use native_attrs.{
     x86_features_for,
 }
 use native_inline.{
+    MAX_INLINE_ROUNDS,
     build_unit_summary,
     optimize_flow_midend,
+    pre_inline_clean_flow,
     prepare_phase1_rule_pool,
-    run_cross_cgu_inlining_for_caller,
+    run_cross_cgu_inlining_round,
 }
 use native_lower.{LoweredCallFacts, lookup_unit_symbol, lower_unit_structured, populate_layout_world}
 use native_rodata.RodataTable;
@@ -154,6 +158,19 @@ use std.path.{Path, join_paths}
 use std.prelude.*;
 use std.process.Command;
 use std.time.Instant;
+
+struct LoweredFlowMeta {
+    unit_idx: usize,
+    atom_id: CguAtomId,
+    atom_key: CguAtomKey,
+    sym: SymId,
+    plan: AugmentPlan<>,
+    inline_hint: InlineHint,
+    import_syms: Vec<SymId>,
+    call_facts: LoweredCallFacts,
+    dep_summary_hashes: Vec<Digest128>,
+    frame_est_bytes: u32,
+}
 
 struct LoweredFlowUnit {
     unit_idx: usize,
@@ -346,7 +363,7 @@ fn x86_pre_ra_latency(raw_op: u16) -> u16 {
         or .mov_rm32_sib
         or .movzx_r64_m8_sib
         or .movzx_r64_m16_sib => 5u16,
-        .mov_rm64 or .mov_rm32 or .movzx_r64_m8 or .movzx_r64_m16 => 4u16,
+        .mov_rm64 or .mov_rm32 or .movzx_r64_m8 or .movzx_r64_m16 or .mulhi_u64 or .mulhi_s64 => 4u16,
         .imul_rr64
         or .imul_rri32
         or .popcnt_rr64
@@ -402,6 +419,7 @@ fn x86_post_ra_desc(raw_op: u16) -> SchedInstDesc {
         or .vmovdqa_my
         or .vmovdqu_mx
         or .vmovdqa_mx => SchedInstDesc { latency: 1u8, uops: 2u8, port_mask: 0x001Cu16'bitvec },
+        .mulhi_u64 or .mulhi_s64 => SchedInstDesc { latency: 4u8, uops: 2u8, port_mask: 0x0002u16'bitvec },
         .imul_rr64
         or .imul_rri32
         or .popcnt_rr64
@@ -514,6 +532,9 @@ fn compile_flow_to_allocated_mach(
         RegTargetConfig.x86_64_flurry_fast()
     }
 
+    -- Wave-4 Pre-RA DCE: collapse dead pure defs (e.g. unused `xor` / `cmp; setcc; movzx`).
+    let _dce_pre = eliminate_dead_mach_insts(mfunc.ref);
+
     -- Pre-RA CC '22 DDG + register-pressure-aware list scheduling.
     for bi in 0usize..mfunc.block_count() {
         let bid = MachBlockId.from_index(bi).unwrap();
@@ -563,7 +584,10 @@ fn compile_flow_to_allocated_mach(
         }
     }
 
-    -- Re-verify after Post-RA scheduling to guarantee schedule/edit soundness (fixes P1-2)!
+    -- Wave-4 Post-RA redundant move & dead-overwrite elision prior to final symbolic verification!
+    let _dce_post = elide_redundant_post_ra_moves(mfunc.ref, .target = reg_target);
+
+    -- Re-verify after Post-RA scheduling and move elision to guarantee full soundness (fixes P1-2)!
     verify_allocation(mfunc.ref, reg_target)! {
         _ => return error DriverErr.CompilationFailed,
     }
@@ -830,11 +854,10 @@ where
         m => m,
     }
 
-    var link_cfg = LinkConfig.default_exec();
-    if backend == .tpde or eff_mode == .hotpatch {
-        link_cfg.enable_icf = false;
-        link_cfg.enable_ipra = false;
-        link_cfg.enable_ext_tsp = false;
+    let link_cfg = if backend == .tpde or eff_mode == .hotpatch {
+        LinkConfig.default_debug()
+    } else {
+        LinkConfig.default_exec()
     }
 
     -- Path 3: True file-backed bounded-memory streaming ELF64 linker (`--hydrate-mem-budget`).
@@ -964,8 +987,10 @@ where
     let flow_features = FlowIsaMask { bits: req_features.bits() }
     var groups = HydrateGroupTable.new();
 
-    -- Phase 1: Lower every IirUnit -> structured RVSDG FlowGraph & build frozen InlineSummary.
-    var lowered = Vec<LoweredFlowUnit>.new();
+    -- Phase 1: Lower every IirUnit -> structured RVSDG FlowGraph, run pre-inline Mem2Reg/if-convert
+    -- cleanup on non-debug units, and build accurate post-SSA `InlineSummary` snapshots.
+    var metas = Vec<LoweredFlowMeta>.new();
+    var flows = Vec<?FlowGraph<>>.new();
     var unit_syms = Vec<SymId>.new();
     var summaries = Vec<InlineSummary<>>.new();
 
@@ -1027,7 +1052,7 @@ where
             }
         }
 
-        let low =
+        var low =
             lower_unit_structured(
                 fc,
                 u,
@@ -1041,6 +1066,9 @@ where
                 is_entry_or_test,
             )!;
 
+        let profile = plan.profile.unwrap_or(.debug);
+        pre_inline_clean_flow(low.graph.ref, profile)!;
+
         let inline_sum =
             build_unit_summary(
                 u,
@@ -1052,45 +1080,105 @@ where
 
         unit_syms.push(sym);
         summaries.push(inline_sum);
-        lowered
+        flows.push(low.graph);
+        metas
             .push(
-                LoweredFlowUnit {
+                LoweredFlowMeta {
                     unit_idx: i,
                     atom_id: atom_id,
                     atom_key: atom_key,
                     sym: sym,
                     plan: plan,
                     inline_hint: resolved_attrs.inline_hint,
-                    flow: low.graph,
                     import_syms: low.import_syms,
                     call_facts: low.call_facts,
                     dep_summary_hashes: Vec<Digest128>.new(),
+                    frame_est_bytes: low.call_facts.local_frame_est_bytes,
                 },
             );
     }
 
-    -- Phase 2: Verify Phase-1 certified Tier-0 rule pool once, then run cross-CGU RVSDG
-    -- inlining + canonical `luna_egraph` `FlowTx` writeback + HO-DOSL/LOSPRE LICM!
+    -- Phase 2A: Verify Phase-1 certified Tier-0 rule pool once, then run 2-round bottom-up
+    -- multi-region cross-CGU RVSDG inlining (refreshing `InlineSummary` between rounds).
     if backend != .tpde or opts.opt_level > 0u8 {
         let _admitted_rules = prepare_phase1_rule_pool(req_features)!;
+        for round in 0u32..MAX_INLINE_ROUNDS {
+            var any_inlined = false;
+            for i in 0usize..metas.len() {
+                flows.push(null);
+                let _ = flows.swap(i, flows.len() - 1usize);
+                let slot_opt? = flows.pop() else { return error DriverErr.CompilationFailed; }
+                let caller_val? = slot_opt else { return error DriverErr.CompilationFailed; }
+                var caller_flow = caller_val;
+                let m = metas[i];
+                let u = units[m.unit_idx.*];
+                let round_res =
+                    run_cross_cgu_inlining_round(
+                        fc.pool,
+                        caller_flow.ref,
+                        m.import_syms.as_slice(),
+                        m.plan,
+                        flow_features,
+                        u.link_attrs.is_cold.*,
+                        m.frame_est_bytes.*,
+                        unit_syms.as_slice(),
+                        flows.ref,
+                        summaries.ref,
+                        m.dep_summary_hashes,
+                        round,
+                    )!;
+                m.frame_est_bytes.* = round_res.frame_est;
+                if round_res.inlined > 0u32 {
+                    any_inlined = true;
+                    let prof = m.plan.profile.*.unwrap_or(.debug);
+                    pre_inline_clean_flow(caller_flow.ref, prof)!;
+                    let refreshed =
+                        build_unit_summary(
+                            u,
+                            caller_flow.ref,
+                            m.inline_hint.*,
+                            flow_features,
+                            m.frame_est_bytes.*,
+                        );
+                    summaries.push(refreshed);
+                    let _ = summaries.swap(i, summaries.len() - 1usize);
+                    let _ = summaries.pop();
+                }
+                flows.push(caller_flow);
+                let _ = flows.swap(i, flows.len() - 1usize);
+                let _ = flows.pop();
+            }
+            break while not any_inlined;
+        }
     }
-    for i in 0usize..lowered.len() {
-        let item = lowered[i];
-        let u = units[item.unit_idx.*];
-        let _inlined =
-            run_cross_cgu_inlining_for_caller(
-                fc.pool,
-                item.flow,
-                item.import_syms.as_slice(),
-                item.plan,
-                flow_features,
-                u.link_attrs.is_cold.*,
-                item.call_facts.local_frame_est_bytes.*,
-                unit_syms.as_slice(),
-                summaries.ref,
-                item.dep_summary_hashes,
-            )!;
-        optimize_flow_midend(item.flow, item.plan, item.plan.profile.*.unwrap_or(.debug), req_features)!;
+
+    -- Phase 2B: Post-inline full mid-end optimization (Mem2Reg + if-convert + SPL liveness +
+    -- canonical `luna_egraph` `FlowTx` writeback + HO-DOSL/LOSPRE LICM) in deterministic order.
+    metas.reverse();
+    flows.reverse();
+    var lowered = Vec<LoweredFlowUnit>.new();
+    while metas.pop() is m? do {
+        let f_slot? = flows.pop() else { return error DriverErr.CompilationFailed; }
+        let f_val? = f_slot else { return error DriverErr.CompilationFailed; }
+        var flow = f_val;
+        var plan = m.plan;
+        let prof = plan.profile.unwrap_or(.debug);
+        optimize_flow_midend(flow.ref, plan.ref, prof, req_features)!;
+        lowered
+            .push(
+                LoweredFlowUnit {
+                    unit_idx: m.unit_idx,
+                    atom_id: m.atom_id,
+                    atom_key: m.atom_key,
+                    sym: m.sym,
+                    plan: plan,
+                    inline_hint: m.inline_hint,
+                    flow: flow,
+                    import_syms: m.import_syms,
+                    call_facts: m.call_facts,
+                    dep_summary_hashes: m.dep_summary_hashes,
+                },
+            );
     }
 
     atom_set.canonicalize();

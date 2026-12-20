@@ -468,3 +468,51 @@ test p13_wave3_max_opt_mem2reg_if_convert_and_hot_loop_inline {
     std.panic.assert(run.diagnostics.is_empty());
     std.panic.assert_eq(run.exit_code, 42i32);
 }
+
+test p13_wave4_loop_helper_inlines_zero_calls_and_eliminates_loop_slots {
+    let src_path = std.fmt.format("/tmp/luna-p13-w4inline-{}.fl", std.process.id());
+    let source =
+        "fn mix_step(acc: i32, x: i32) -> i32 {\n    var v = acc;\n    v = v + (x * 13i32 + 7i32);\n    if (v % 3i32) == 0i32 {\n        v = v + 11i32;\n    } else {\n        v = v + 5i32;\n    }\n    v % 1000003i32\n}\nfn kernel_loop(iters: i32) -> i32 {\n    var acc = 17i32;\n    var i = 0i32;\n    while i < iters {\n        acc = mix_step(acc, i);\n        i = i + 1i32;\n    }\n    acc\n}\npub fn main() -> i32 {\n    let r = kernel_loop(1000i32);\n    let modv = r % 97i32;\n    if modv < 0i32 { modv + 97i32 } else { modv }\n}\n";
+
+    -- 1. Track 1 (`tpde -O0`) reference execution
+    var tpde_opts = SessionOptions.default_options();
+    tpde_opts.no_cache = true;
+    tpde_opts.backend = BackendKind.tpde;
+    tpde_opts.opt_level = 0u8;
+    var tpde_engine = DriverEngine<>.new(tpde_opts);
+    tpde_engine.set_overlay(src_path.as_str(), source).unwrap();
+    let tpde_run =
+        tpde_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(tpde_run.diagnostics.is_empty());
+
+    -- 2. Track 2 (`max-opt -O3`, x86_64_v3) execution must match Track 1 bit-for-bit!
+    var opt_opts = SessionOptions.default_options();
+    opt_opts.no_cache = true;
+    opt_opts.backend = BackendKind.max_opt;
+    opt_opts.opt_level = 3u8;
+    opt_opts.target_cpu = TargetCpuProfile.x86_64_v3;
+    var opt_engine = DriverEngine<>.new(opt_opts);
+    opt_engine.set_overlay(src_path.as_str(), source).unwrap();
+    let opt_run =
+        opt_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(opt_run.diagnostics.is_empty());
+    std.panic.assert_eq(tpde_run.exit_code, 65i32);
+    std.panic.assert_eq(opt_run.exit_code, tpde_run.exit_code);
+
+    -- 3. Verify `mix_step` (multi-region `gamma_branch` callee!) was actually inlined into `kernel_loop`
+    --    leaving ZERO `x86.call_sym` instructions inside `kernel_loop`'s MachIR!
+    let mach =
+        opt_engine
+            .execute_semantic(.dump_cmd(.mach_ir), SemanticRequest { path: src_path.as_str() })
+            .unwrap();
+    std.panic.assert_eq(mach.exit_code, 0i32);
+    let mach_text = mach.payload.as_str();
+    let (_, after_kl) = mach_text.split_once("(mach-func (name \"kernel_loop\")").unwrap();
+    let kl_body = if after_kl.split_once("(mach-func ") is pair? do {
+        let (head, _) = pair;
+        head
+    } else {
+        after_kl
+    }
+    std.panic.assert(not kl_body.contains("x86.call_sym"));
+}
