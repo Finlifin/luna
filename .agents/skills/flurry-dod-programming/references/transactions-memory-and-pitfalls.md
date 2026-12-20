@@ -182,7 +182,7 @@ pub struct LocalScheduler {
 
 大型 DOD 容器（如 `BodyIr`、`IirUnit`、`FileHir`、`InferenceArena`、`ComptimeArena`）通常有构建、列访问、事务回滚、序列化、校验与哈希多个维度。避免千行巨文件：
 - 各子职责模块内编写包私有 `impl:columns BodyIr<...>`、`impl:transaction BodyIr<...>`、`impl:wire BodyIr<...>`；
-- 在 `struct BodyIr` 定义体内用 `impl use @columns.columns;` 集中挂载（只暴露稳定头，保护 Stage-5 增量早停）；
+- 在 `struct BodyIr` 定义体内用 `impl use columns.columns;`（被字段名遮蔽时用前导 `.`）集中挂载（只暴露稳定头，保护 Stage-5 增量早停）；
 - 只读环境配置（`TargetSpec`、`BuildMode`）走 `^attrs.effects.direct_passing`，跨层诊断与燃料计费走 `effect emit_diag` / `effect spend_fuel`，告别在每个 DOD 遍历函数签名上透传 10+ 个指针参数。
 
 ---

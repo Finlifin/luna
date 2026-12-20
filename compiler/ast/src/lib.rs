@@ -315,18 +315,18 @@ pub enum NodeKind {
     Wildcard, // _
 
     // exprs
-    LiteralExtension,      // a, b
-    Defer,                 // a: expression retained for instantiation
-    RefinedType,           // a: requirement, b: base type
-    QuoteExpr,             // a: runtime body, N: context substitutions
-    QuotePattern,          // a: runtime pattern, N: output substitutions
-    SpliceExpr,            // a: comptime operand, N: context substitutions
-    SplicePattern,         // a: comptime operand, N: output substitutions
-    CodeSubstitution,      // a: interface name, b: source binding name
+    LiteralExtension,         // a, b
+    Defer,                    // a: expression retained for instantiation
+    RefinedType,              // a: requirement, b: base type
+    QuoteExpr,                // a: runtime body, N: context substitutions
+    QuotePattern,             // a: runtime pattern, N: output substitutions
+    SpliceExpr,               // a: comptime operand, N: context substitutions
+    SplicePattern,            // a: comptime operand, N: output substitutions
+    CodeSubstitution,         // a: interface name, b: source binding name
     ContextualExprType,       // a: result type, N: ordered runtime bindings
     UnsafeContextualExprType, // a: result type, N: ordered runtime bindings (`unsafe < ... |- ... >`)
-    ContextualPatternType, // a: subject type, N: ordered success bindings
-    CodeContextBinding,    // a: name, b: type
+    ContextualPatternType,    // a: subject type, N: ordered success bindings
+    CodeContextBinding,       // a: name, b: type
 
     ListOf,
     Tuple,
@@ -565,7 +565,7 @@ pub enum NodeKind {
     // impl:id expr clauses? { (definition | statement)* }
     NamedImplDef, // a, b, N, c (name, type, clauses, body)
     // impl expr for expr clauses? { (assoc_decl | definition | statement)* }
-    ImplTraitDef, // a, b, N, c
+    ImplTraitDef,    // a, b, N, c
     NegImplTraitDef, // a, b, N, c (`impl not Trait for Type`)
     // impl:id expr for expr clauses? { (assoc_decl | definition | statement)* }
     NamedImplTraitDef, // a, b, c, N, d (name, trait, type, clauses, body)
@@ -590,7 +590,7 @@ pub enum NodeKind {
     // const id (: expr)? = expr
     ConstDef, // a, b, c
     // static id : expr (= expr)?
-    StaticDef, // a, b, c (`static id: T = init`)
+    StaticDef,    // a, b, c (`static id: T = init`)
     StaticVarDef, // a, b, c (`static var id: T (= init)?`, DR-0016)
 
     // mod id { (definition | statement)* }
@@ -623,8 +623,6 @@ pub enum NodeKind {
     ProjectionAllPath, // a
     // . path
     SuperPath, // a
-    // @ path
-    PackagePath, // a
     // path as id
     PathAsBind,
 
@@ -1085,7 +1083,6 @@ impl NodeKind {
             ProjectionMultiPath,
             ProjectionAllPath,
             SuperPath,
-            PackagePath,
             PathAsBind,
             Asserts,
             Assumes,
@@ -1145,8 +1142,8 @@ impl NodeKind {
         match self {
             // No children
             Invalid | Id | Str | Int | Real | Char | Bool | Unit | Symbol | Wildcard
-            | SelfLower | SelfCap | ItselfLower | Null | Undefined | SelfParam | SelfRefParam | ItselfParam
-            | ItselfRefParam | RangeFull | StructRestPattern | TokenBufferToken
+            | SelfLower | SelfCap | ItselfLower | Null | Undefined | SelfParam | SelfRefParam
+            | ItselfParam | ItselfRefParam | RangeFull | StructRestPattern | TokenBufferToken
             | TokenBufferDollar => NodeType::NoChild,
 
             // Single child (a)
@@ -1203,7 +1200,6 @@ impl NodeKind {
             | ImplUse
             | ProjectionAllPath
             | SuperPath
-            | PackagePath
             | Pub
             | Private
             | ExpandArg
@@ -1356,7 +1352,7 @@ impl NodeKind {
             StructDef | EnumDef | EffectEnumDef | UnionDef | ImplDef | ExtendDef
             | TestTemplateDef => NodeType::TypeDefChildren, // a, N, b
             TraitDef => NodeType::TraitDefChildren,                             // a, b, N, c
-            ImplTraitDef | NegImplTraitDef => NodeType::ImplTraitDefChildren, // a, b, N, c
+            ImplTraitDef | NegImplTraitDef => NodeType::ImplTraitDefChildren,   // a, b, N, c
             NamedImplDef => NodeType::NamedImplDefChildren,                     // a, b, N, c
             NamedImplTraitDef => NodeType::NamedImplTraitDefChildren,           // a, b, c, N, d
             ExtendTraitDef => NodeType::ExtendTraitDefChildren,                 // a, b, N, c

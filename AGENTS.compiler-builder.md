@@ -116,7 +116,7 @@ Flurry 的 elaboration 算法（见 `docs/compilation/elaboration.md`、`local-d
   - **大规模 `match` 分发函数**（如 AST/HIR/Term/Expr/IIR 节点分派、指令降码表、词法分派等）：**不机械卡死函数总行数**，但必须保持高度可扫读性——每个分支 arm 保持简洁直白，凡超过十余行或含独立子逻辑的分支应抽离为命名精准的私有辅助函数，禁止在 `match` arm 内嵌套深层 `if`/`match`/`while` 金字塔。
 - **模块与文件拆分纪律**：
   - 每个 `.fl` 文件对应单一清晰职责，禁止 `utils.fl` / `misc.fl` 大杂烩，杜绝把不相关的编译阶段揉进同一个巨型文件。
-  - 大型核心类型（如 `Elaborator`、`SemanticPool`、`IrLowerer`）按子职责拆到独立子模块，使用包私有 `impl:name` + `impl use @submod.name;` 挂载，既保持源码可审查性，又利于 Stage 5 增量早停。
+  - 大型核心类型（如 `Elaborator`、`SemanticPool`、`IrLowerer`）按子职责拆到独立子模块，使用包私有 `impl:name` + `impl use submod.name;`（被字段或局部名遮蔽时用前导 `.`）挂载，既保持源码可审查性，又利于 Stage 5 增量早停。
   - `lib.fl` 只做模块声明与显式 `pub use`（**严禁 `pub use m.*;`**）；遵循最小可见性（默认包内可见，仅稳定跨包契约标 `pub`，内部实现细节标 `private`）。
 - **模块契约头注释**：每个非平凡模块顶部必须有一段简短的 `{- ... -}` 契约说明，写清**输入、输出、核心不变量、以及明确不负责的内容**，让人工审查者能快速建立心智模型。
 - **拒绝「假反射」与用例特判**：反射/属性处理须静态拒绝未知键或错类型输入；所有规则必须基于语言通用机制，严禁针对某个测试或库名写特判。

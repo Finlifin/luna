@@ -102,7 +102,6 @@ impl<'hir> fmt::Display for Path<'hir> {
                     f.write_str(".")?;
                 }
             }
-            PathAnchor::Package => f.write_str("@")?,
         }
         for (i, seg) in self.segments.iter().enumerate() {
             if i > 0 {

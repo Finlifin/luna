@@ -1709,12 +1709,7 @@ impl<'a> Formatter<'a> {
         let ty_doc = self.format_expr(ty, ty_slot);
 
         if init == 0 {
-            let doc = Doc::concat([
-                Doc::str(prefix),
-                Doc::text(id_str),
-                Doc::str(": "),
-                ty_doc,
-            ]);
+            let doc = Doc::concat([Doc::str(prefix), Doc::text(id_str), Doc::str(": "), ty_doc]);
             return (doc, false);
         }
 
@@ -2137,15 +2132,6 @@ impl<'a> Formatter<'a> {
                     Doc::concat([Doc::str("."), sub_doc]),
                     eb,
                     format!(".{sub_key}"),
-                )
-            }
-            NodeKind::PackagePath => {
-                let sub_slot = TokenSlot::new(slot.first + 1, slot.last);
-                let (sub_doc, eb, sub_key) = self.format_use_path(ch[0], sub_slot, reorder);
-                (
-                    Doc::concat([Doc::str("@"), sub_doc]),
-                    eb,
-                    format!("@{sub_key}"),
                 )
             }
             NodeKind::ProjectionPath => {

@@ -226,7 +226,7 @@ fn populates_hir_module_provenance_for_multifile_and_inline_submodules() {
                 "vec/iter.fl",
                 r#"
                     use .VecTy;
-                    use @RootTy;
+                    use ..RootTy;
                     impl VecTy {
                         fn iter_method() {}
                     }
@@ -241,7 +241,7 @@ fn populates_hir_module_provenance_for_multifile_and_inline_submodules() {
             (
                 "map/mod.fl",
                 r#"
-                    use @vec.VecTy;
+                    use vec.VecTy;
                     impl VecTy {
                         fn sibling_method() {}
                     }

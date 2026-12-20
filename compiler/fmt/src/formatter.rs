@@ -1135,7 +1135,7 @@ fn declaration_requires_semicolon_without_brace(kind: Option<NodeKind>) -> bool 
                 | NodeKind::ConstDecl
                 | NodeKind::ConstDef
                 | NodeKind::StaticDef
-            | NodeKind::StaticVarDef
+                | NodeKind::StaticVarDef
                 | NodeKind::TypealiasDef
                 | NodeKind::NewtypeDef
                 | NodeKind::UseStatement
@@ -1263,7 +1263,7 @@ fn use_group_partition_key(parsed: &ParsedSource, mut node: NodeIndex) -> (u8, b
     (vis, is_at_use)
 }
 
-/// Lexicographical comparison for Flurry `use` paths (`@` package paths, `.` super paths, identifiers, `*`).
+/// Lexicographical comparison for Flurry `use` paths (`.` super paths, identifiers, `*`).
 pub fn compare_import_keys(a: &str, b: &str) -> Ordering {
     a.cmp(b)
 }

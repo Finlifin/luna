@@ -57,7 +57,7 @@ Inherent implementation 属于主体名义类型的定义包。Trait implementat
 
 ### 具名实现的显式挂载（`impl use`）
 
-同包内可将不带 `pub` 的包私有具名实现（`impl:name`、`comptime impl:name`、`derive:name`）通过 `impl use path;`（支持 `@`、`.` 相对路径及分组 `impl use @m.{a, b}`）显式挂载到合法的规范实现位置（模块作用域，或直接写在 `struct` / `enum` 定义体内）：
+同包内可将不带 `pub` 的包私有具名实现（`impl:name`、`comptime impl:name`、`derive:name`）通过 `impl use path;`（支持普通词法路径、前导 `.` 父级相对路径及分组 `impl use m.{a, b}`）显式挂载到合法的规范实现位置（模块作用域，或直接写在 `struct` / `enum` 定义体内）：
 
 1. **只挂载不绑定名称**：`impl use` 不在挂载作用域引入任何词法名称，不支持通配符 `*`、别名 `as`、可见性修饰（`pub` / `private`）或 `comptime` 前缀，且不得出现在函数体或 `trait`/`impl` 体内。
 2. **不再单独导出**：被挂载的目标必须来自同一包且不可声明为 `pub`，防止同一份实现既随类型/trait 规范导出又以具名视图单独对外导出；挂载后的实现不可再通过 `.as(name)` 显式选中。

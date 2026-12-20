@@ -109,7 +109,7 @@ pub struct MyRecord {
     id: u64,
     name: String,
 
-    impl use @codec_impl.json_encode;
+    impl use codec_impl.json_encode;
 }
 ```
 

@@ -186,8 +186,8 @@ fn fragment_item_accepts_named_impl_and_derive() {
         "impl:ops Foo { fn x() -> i32 { 1 } }",
         "impl:ord Order for Foo {}",
         "derive:dbg Debug for Foo;",
-        "impl use @sorts.sort_impl;",
-        "impl use @sorts.{a, b};",
+        "impl use sorts.sort_impl;",
+        "impl use sorts.{a, b};",
     ] {
         let sm = SourceMap::new(FilePathMapping::empty());
         let sf = sm.new_source_file(FileName::Custom("frag.fl".into()), src.to_string());
@@ -204,18 +204,18 @@ fn fragment_item_accepts_named_impl_and_derive() {
 #[test]
 fn parses_impl_use_paths_grouped_and_inside_adts() {
     let src = r#"
-impl use @sorts.sort_impl;
+impl use sorts.sort_impl;
 impl use .helper.{first, second};
 impl use local_mod.ops;
 
 struct Boxed {
     x: i32,
-    impl use @sorts.boxed_ops;
+    impl use sorts.boxed_ops;
 }
 
 enum Choice {
     empty,
-    impl use @sorts.choice_impl;
+    impl use sorts.choice_impl;
 }
 "#;
     let (ast, _sm, ok) = parse_file(src);
@@ -251,4 +251,23 @@ enum Choice {
 fn named_derive_rejects_multiple_traits() {
     let (_ast, _sm, ok) = parse_file("derive:bad Copy, Clone for Point;");
     assert!(!ok, "named derive must reject multiple traits");
+}
+
+#[test]
+fn rejects_at_package_path_in_use_and_impl_use() {
+    for src in [
+        "use @foo.bar;",
+        "use @.a.A;",
+        "use .@foo.bar;",
+        "use a.{@b};",
+        "impl use @sorts.sort_impl;",
+        "impl use @sorts.{a, b};",
+        "struct S { impl use @sorts.ops; }",
+    ] {
+        let (_ast, _sm, ok) = parse_file(src);
+        assert!(
+            !ok,
+            "`@` is reserved for macros; parser must reject `{src}`"
+        );
+    }
 }

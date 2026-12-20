@@ -123,7 +123,7 @@ description: >-
       ├── <core>.fl    -- 按职责单一拆分的子模块（拒绝 `utils.fl` 大杂烩）
       └── tests.fl     -- 独立行为/契约/边界测试（含自定义分配器与拒绝/错误路径）
   ```
-- **用 `impl use` 解耦大实现并保护增量早停**：将大型 trait/固有实现写成子模块内**不带 `pub`** 的 `impl:name` / `derive:name`，在 `types.fl` 的 `struct`/`enum` 体内或定义模块挂载 `impl use @codec_impl.json_encode;`。
+- **用 `impl use` 解耦大实现并保护增量早停**：将大型 trait/固有实现写成子模块内**不带 `pub`** 的 `impl:name` / `derive:name`，在 `types.fl` 的 `struct`/`enum` 体内或定义模块挂载 `impl use codec_impl.json_encode;`（若模块名被字段遮蔽则写 `.codec_impl.json_encode;`）。
 - **最小可见性**：默认无修饰为**包内可见**（非私有），仅对外稳定契约标 `pub`，模块内部辅助标 `private`。
 - **三层生态纪律（`Tier 3 -> Tier 2 -> Tier 1` 单向无环）**：
   - **Tier 1（`library/` 6 个内置包）**：仅放与编译器耦合的原语、`builtin.math`、`meta`、`attrs`、`build`、`std` 核心基础设施与 `verification`。

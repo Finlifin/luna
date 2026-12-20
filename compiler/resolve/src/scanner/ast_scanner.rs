@@ -958,11 +958,10 @@ impl<'a> AstScanner<'a> {
         Ok(())
     }
 
-    /// Strip leading `SuperPath` / `PackagePath` nodes and return the anchor
-    /// plus the innermost path node.
+    /// Strip leading `SuperPath` nodes and return the anchor plus the
+    /// innermost path node.
     ///
     /// `..a.b` → `(Super(2), projection_path(a, b))`
-    /// `@a.b`  → `(Package,  projection_path(a, b))`
     /// `a.b`   → `(Local,    projection_path(a, b))`
     fn extract_path_anchor(&self, node: NodeIndex) -> ResolveResult<(PathAnchor, NodeIndex)> {
         let Some((kind, _span, children)) = self.ast.get_node(node) else {
@@ -975,16 +974,9 @@ impl<'a> AstScanner<'a> {
                 let depth = match inner_anchor {
                     PathAnchor::Local => 1,
                     PathAnchor::Super(n) => n + 1,
-                    PathAnchor::Package => {
-                        return Err(ResolveError::InvalidNodeType {
-                            message: "Cannot nest `@` inside `.` path prefix".into(),
-                            span: self.ast.get_span(node).unwrap_or_default(),
-                        });
-                    }
                 };
                 Ok((PathAnchor::Super(depth), inner_node))
             }
-            NodeKind::PackagePath => Ok((PathAnchor::Package, children[0])),
             _ => Ok((PathAnchor::Local, node)),
         }
     }

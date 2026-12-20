@@ -506,10 +506,6 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                     };
                     cursor = self.ast.get_children(cursor)[0];
                 }
-                Some(NodeKind::PackagePath) => {
-                    anchor = hir::common::PathAnchor::Package;
-                    cursor = self.ast.get_children(cursor)[0];
-                }
                 _ => break,
             }
         }
@@ -1734,7 +1730,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                     | NodeKind::ConstDef
                                     | NodeKind::ConstDecl
                                     | NodeKind::StaticDef
-                    | NodeKind::StaticVarDef
+                                    | NodeKind::StaticVarDef
                                     | NodeKind::NamedImplDef
                                     | NodeKind::NamedImplTraitDef
                                     | NodeKind::NamedDeriveDef
@@ -1760,7 +1756,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                     | NodeKind::ConstDef
                                     | NodeKind::ConstDecl
                                     | NodeKind::StaticDef
-                    | NodeKind::StaticVarDef
+                                    | NodeKind::StaticVarDef
                                     | NodeKind::ImplDef
                                     | NodeKind::NamedImplDef
                                     | NodeKind::ImplTraitDef
@@ -2193,7 +2189,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                     | NodeKind::ConstDef
                                     | NodeKind::ConstDecl
                                     | NodeKind::StaticDef
-                    | NodeKind::StaticVarDef
+                                    | NodeKind::StaticVarDef
                             )
                         )
                     }) =>
@@ -2215,7 +2211,7 @@ impl<'hir, 'ast, 'resolver: 'ast> LoweringContext<'hir, 'ast, 'resolver> {
                                     | NodeKind::ConstDef
                                     | NodeKind::ConstDecl
                                     | NodeKind::StaticDef
-                    | NodeKind::StaticVarDef
+                                    | NodeKind::StaticVarDef
                             )
                         )
                     }) =>

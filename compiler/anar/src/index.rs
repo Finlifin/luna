@@ -1691,15 +1691,6 @@ impl<'a> IndexBuilder<'a> {
                     }
                     (sid, false)
                 }
-                hir::common::PathAnchor::Package => {
-                    let pkg_scope = self
-                        .module_tree
-                        .scope_tree
-                        .ancestors(s)
-                        .find(|sc| sc.kind == resolve::scope::ScopeKind::Package)
-                        .map(|sc| sc.id);
-                    (pkg_scope, false)
-                }
             },
             None => (None, false),
         };

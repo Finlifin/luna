@@ -1487,3 +1487,51 @@ pub fn main() -> i32 {
         "expected runtime trap when constructing ByteClass.high_odd(0x80u8) at -O2"
     );
 }
+
+#[test]
+fn bug11_at_package_path_rejected_while_at_macros_intact() {
+    let dir = fresh_temp_dir("s0-bug11-no-at-path");
+    let sysroot = repo_root().join("library");
+    let cache_dir = common::shared_cache_dir();
+
+    for (name, bad_src) in [
+        ("use_at_path", "use @foo.bar;\npub fn main() -> i32 { 0 }\n"),
+        (
+            "impl_use_at_path",
+            "mod m { impl:part S {} }\nstruct S { impl use @m.part; }\n",
+        ),
+    ] {
+        let path = dir.join(format!("{name}.fl"));
+        fs::write(&path, bad_src).unwrap();
+        let err = check_path_fcu(&path, &sysroot, cache_dir, 2)
+            .expect_err(&format!("expected parse failure for `{name}`"));
+        assert!(
+            err.contains("reserved for macros"),
+            "expected parser rejection mentioning `@` reserved for macros for `{name}`, got:\n{err}"
+        );
+    }
+
+    let ok_src = r#"
+mod m {
+    pub struct Boxed { pub v: i32 }
+    impl:ops Boxed {
+        pub fn get(*self) -> i32 = self.v.*;
+    }
+}
+
+struct Holder {
+    pub x: i32,
+}
+
+const RAW_TEXT: str = @builtin.str.raw { hello @not_a_path };
+
+pub fn main() -> i32 {
+    if RAW_TEXT.len() > 0usize { 0 } else { 1 }
+}
+"#;
+    let (errs, diags) = check_case(&dir, "at_macro_still_ok", ok_src);
+    assert_eq!(
+        errs, 0,
+        "expected `@builtin.str.raw` macro to remain intact, got:\n{diags}"
+    );
+}

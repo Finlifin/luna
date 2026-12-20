@@ -722,7 +722,6 @@ impl Display for QualifiedPath<'_, '_> {
                 match self.0 {
                     PathAnchor::Local => form!(f, "local"),
                     PathAnchor::Super(levels) => form!(f, "super", "levels" => levels),
-                    PathAnchor::Package => form!(f, "package"),
                 }
             }
         }

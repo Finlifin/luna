@@ -1337,7 +1337,6 @@ impl<'a> HashCtx<'a> {
                     self.u8(1);
                     self.u32(n);
                 }
-                PathAnchor::Package => self.u8(2),
             }
             self.slice(path.segments, HashCtx::hash_path_segment);
         }

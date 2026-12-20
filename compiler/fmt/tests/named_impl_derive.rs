@@ -57,19 +57,19 @@ derive Debug for Plain;
 #[test]
 fn formats_impl_use_cleanly_and_idempotently() {
     let src = "\
-use @sorts;
+use sorts;
 
-impl use @sorts.sort_impl;
-impl use @sorts.{alpha, beta};
+impl use sorts.sort_impl;
+impl use sorts.{alpha, beta};
 
 struct Boxed {
     value: i32,
-    impl use @sorts.boxed_ops;
+    impl use .sorts.boxed_ops;
 }
 
 enum Flag {
     off,
-    impl use @sorts.flag_ops;
+    impl use sorts.flag_ops;
 }
 ";
 
@@ -78,19 +78,19 @@ enum Flag {
         .expect("formatting `impl use` should succeed")
         .formatted;
     assert!(
-        formatted.contains("impl use @sorts.sort_impl;"),
+        formatted.contains("impl use sorts.sort_impl;"),
         "{formatted}"
     );
     assert!(
-        formatted.contains("impl use @sorts.{alpha, beta}"),
+        formatted.contains("impl use sorts.{alpha, beta}"),
         "{formatted}"
     );
     assert!(
-        formatted.contains("    impl use @sorts.boxed_ops;"),
+        formatted.contains("    impl use .sorts.boxed_ops;"),
         "{formatted}"
     );
     assert!(
-        formatted.contains("    impl use @sorts.flag_ops;"),
+        formatted.contains("    impl use sorts.flag_ops;"),
         "{formatted}"
     );
 
