@@ -23,10 +23,10 @@ import argparse
 import fcntl
 import os
 from pathlib import Path
-import resource
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -220,33 +220,69 @@ def main(argv: list[str]) -> int:
             return 99
 
         cmd = [str(ns.luna_bin)] + clamp_jobs_args(luna_args, max(1, ns.max_jobs))
-        t0 = time.monotonic()
-        proc = subprocess.Popen(cmd, start_new_session=True)
+        state_lock = threading.Lock()
+        stop_event = threading.Event()
         peak_rss = 0
         kill_reason: str | None = None
-        try:
-            while proc.poll() is None:
-                elapsed = time.monotonic() - t0
+        t0 = time.perf_counter()
+        proc = subprocess.Popen(cmd, start_new_session=True)
+
+        def _kill_group(reason: str) -> None:
+            nonlocal kill_reason
+            with state_lock:
+                if stop_event.is_set():
+                    return
+                if kill_reason is None:
+                    kill_reason = reason
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except OSError:
+                    pass
+
+        def _timeout_watchdog() -> None:
+            if not stop_event.is_set():
+                _kill_group(f"timeout {ns.timeout:.1f}s exceeded")
+
+        def _mem_watchdog() -> None:
+            nonlocal peak_rss
+            while not stop_event.wait(POLL_INTERVAL_S):
                 rss = tree_rss_mib(proc.pid)
-                avail = mem_available_mib()
-                if rss > peak_rss:
-                    peak_rss = rss
+                avail_now = mem_available_mib()
+                with state_lock:
+                    if rss > peak_rss:
+                        peak_rss = rss
                 if rss > ns.max_rss_mib:
-                    kill_reason = (
+                    _kill_group(
                         f"process-tree RSS {rss} MiB exceeded cap {ns.max_rss_mib} MiB"
                     )
-                    break
-                if avail < ns.kill_avail_mib:
-                    kill_reason = (
-                        f"host MemAvailable {avail} MiB dropped below {ns.kill_avail_mib} MiB"
+                    return
+                if avail_now < ns.kill_avail_mib:
+                    _kill_group(
+                        f"host MemAvailable {avail_now} MiB dropped below {ns.kill_avail_mib} MiB"
                     )
-                    break
-                if elapsed > ns.timeout:
-                    kill_reason = f"timeout {ns.timeout:.1f}s exceeded"
-                    break
-                time.sleep(POLL_INTERVAL_S)
+                    return
+
+        timer = threading.Timer(ns.timeout, _timeout_watchdog)
+        timer.daemon = True
+        timer.start()
+        mem_thread = threading.Thread(target=_mem_watchdog, daemon=True)
+        mem_thread.start()
+
+        ru = None
+        try:
+            _, status, ru = os.wait4(proc.pid, 0)
+            t1 = time.perf_counter()
+            if os.WIFEXITED(status):
+                proc.returncode = os.WEXITSTATUS(status)
+            elif os.WIFSIGNALED(status):
+                proc.returncode = -os.WTERMSIG(status)
+            else:
+                proc.returncode = 1
         finally:
-            if proc.poll() is None:
+            with state_lock:
+                stop_event.set()
+            timer.cancel()
+            if proc.returncode is None:
                 try:
                     os.killpg(proc.pid, signal.SIGKILL)
                 except OSError:
@@ -255,20 +291,30 @@ def main(argv: list[str]) -> int:
                     proc.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     pass
+            mem_thread.join(timeout=1.0)
 
-        elapsed = time.monotonic() - t0
-        child_ru_mib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss // 1024
-        if child_ru_mib > peak_rss:
-            peak_rss = child_ru_mib
-        if kill_reason is not None:
+        elapsed = t1 - t0
+        if ru is not None:
+            child_ru_mib = (
+                ru.ru_maxrss // 1024
+                if sys.platform.startswith("linux")
+                else ru.ru_maxrss // (1024 * 1024)
+            )
+            with state_lock:
+                if child_ru_mib > peak_rss:
+                    peak_rss = child_ru_mib
+        with state_lock:
+            final_kill_reason = kill_reason
+            final_peak_rss = peak_rss
+        if final_kill_reason is not None:
             print(
-                f"[luna-safe] KILLED after {elapsed:.2f}s (peak_rss={peak_rss} MiB): {kill_reason}",
+                f"[luna-safe] KILLED after {elapsed:.3f}s (peak_rss={final_peak_rss} MiB): {final_kill_reason}",
                 file=sys.stderr,
             )
-            return 137 if "RSS" in kill_reason or "MemAvailable" in kill_reason else 124
+            return 137 if "RSS" in final_kill_reason or "MemAvailable" in final_kill_reason else 124
         if not ns.quiet_summary:
             print(
-                f"[luna-safe] exit={proc.returncode} elapsed={elapsed:.2f}s peak_rss={peak_rss} MiB",
+                f"[luna-safe] exit={proc.returncode} elapsed={elapsed:.3f}s peak_rss={final_peak_rss} MiB",
                 file=sys.stderr,
             )
         return proc.returncode
