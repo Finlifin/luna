@@ -6550,7 +6550,10 @@
       "c_sources": {},
       "entry": "main.fl",
       "sysroot": true,
-      "extra_args": [],
+      "extra_args": [
+        "--target-cpu",
+        "x86-64"
+      ],
       "cli_args": [],
       "opt_levels": [],
       "expect": {
@@ -6583,7 +6586,10 @@
       "c_sources": {},
       "entry": "main.fl",
       "sysroot": true,
-      "extra_args": [],
+      "extra_args": [
+        "--target-cpu",
+        "x86-64"
+      ],
       "cli_args": [],
       "opt_levels": [],
       "expect": {
@@ -6616,7 +6622,10 @@
       "c_sources": {},
       "entry": "main.fl",
       "sysroot": true,
-      "extra_args": [],
+      "extra_args": [
+        "--target-cpu",
+        "x86-64"
+      ],
       "cli_args": [],
       "opt_levels": [],
       "expect": {

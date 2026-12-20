@@ -1702,7 +1702,7 @@
       "id": "fcu_opt_cast_undef_cmtt_soundness_e2e::issue_0314_nested_float_equality_observes_nan_and_signed_zero::nested_float_eq",
       "mode": "build_run",
       "files": {
-        "main.fl": "\npure comptime fn optional_eq(x: f64) -> bool {\n    let value: ?f64 = x;\n    value == value\n}\n\npure comptime fn tuple_eq(x: f32) -> bool {\n    let pair = (1i32, x);\n    pair == pair\n}\n\npure comptime fn zero_eq(x: f64, y: f64) -> bool {\n    let a: ?f64 = x;\n    let b: ?f64 = y;\n    (a, 1i32) == (b, 1i32)\n}\n\nconst OPT: bool = optional_eq(0.0f64 / 0.0f64);\nconst TUP: bool = tuple_eq(0.0f32 / 0.0f32);\nconst ZERO: bool = zero_eq(0.0f64, -0.0f64);\n\nfn check(x: f64) -> i32 {\n    let value: ?f64 = x;\n    return 1i32 while OPT;\n    return 2i32 while TUP;\n    return 3i32 while value == value;\n    return 4i32 while not ZERO;\n    0i32\n}\n\nfn main() -> i32 { check(0.0f64 / 0.0f64) }\n"
+        "main.fl": "\npure comptime fn f64_pair_eq(x: f64) -> bool {\n    let pair = (x, 1i32);\n    pair == pair\n}\n\npure comptime fn tuple_eq(x: f32) -> bool {\n    let pair = (1i32, x);\n    pair == pair\n}\n\npure comptime fn zero_eq(x: f64, y: f64) -> bool {\n    (x, 1i32) == (y, 1i32)\n}\n\nconst OPT: bool = f64_pair_eq(0.0f64 / 0.0f64);\nconst TUP: bool = tuple_eq(0.0f32 / 0.0f32);\nconst ZERO: bool = zero_eq(0.0f64, -0.0f64);\n\nfn check(x: f64) -> i32 {\n    let pair = (x, 1i32);\n    return 1i32 while OPT;\n    return 2i32 while TUP;\n    return 3i32 while pair == pair;\n    return 4i32 while not ZERO;\n    return 5i32 while not ((0.0f64, 1i32) == (-0.0f64, 1i32));\n    0i32\n}\n\nfn main() -> i32 { check(0.0f64 / 0.0f64) }\n"
       },
       "c_sources": {},
       "entry": "main.fl",

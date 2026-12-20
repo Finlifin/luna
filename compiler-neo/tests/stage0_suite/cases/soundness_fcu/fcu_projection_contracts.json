@@ -563,7 +563,7 @@
       "id": "fcu_projection_contracts::projection_contracts_preserve_the_root_and_every_field::generic_view",
       "mode": "check_ok",
       "files": {
-        "main.fl": "pub fn f(x: T) where T :- AsCell, outcomes read(x) {}"
+        "main.fl": "pub fn f(x: T) where T :- AsCell, outcomes read(x) and x'drop_outcomes {}"
       },
       "c_sources": {},
       "entry": "main.fl",
