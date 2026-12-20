@@ -132,6 +132,22 @@ pub struct PostRaSchedResult {
     pub loop_align_bytes: u8,
 }
 
+-- Collect macro-fusion terminator partner for each local instruction node in `ddg`.
+fn collect_macro_fuse_targets(ddg: *MachDdg<>, n: usize) -> Vec<?usize> {
+    var fuse_target = Vec<?usize>.new();
+    for u in 0usize..n {
+        var partner: ?usize = null;
+        let out = ddg.outgoing(u);
+        for j in 0usize..out.len() {
+            if out[j].*.kind == .macro_fuse {
+                partner = out[j].*.to_local.as(usize);
+            }
+        }
+        fuse_target.push(partner);
+    }
+    fuse_target
+}
+
 -- Register-pressure-aware Pre-RA list scheduler with CC '22 DDG reductions.
 pub fn schedule_pre_ra(
     func: *MachFunc<.A = A, .allocator = alloc>,
@@ -179,17 +195,7 @@ pub fn schedule_pre_ra(
 
     -- Identify macro-fusion partners so Pre-RA scheduling keeps `cmp`/`test` + `jcc` adjacent
     -- even in blocks that later receive RA `EditMove`s (where Post-RA preserves Pre-RA order).
-    var fuse_target = Vec<?usize>.new();
-    for u in 0usize..n {
-        var partner: ?usize = null;
-        let out = ddg.outgoing(u);
-        for j in 0usize..out.len() {
-            if out[j].*.kind == .macro_fuse {
-                partner = out[j].*.to_local.as(usize);
-            }
-        }
-        fuse_target.push(partner);
-    }
+    let fuse_target = collect_macro_fuse_targets(ddg.ref, n);
 
     var live_cnt = Array<usize, 4usize>.from_repeat(0usize);
     var peak_excess = Array<u32, 4usize>.from_repeat(0u32);
@@ -440,17 +446,7 @@ pub fn schedule_post_ra(
 
     -- Identify macro-fusion partner: if instruction u has a `macro_fuse` edge to terminator t,
     -- defer u until it can be emitted immediately before t.
-    var fuse_target = Vec<?usize>.new();
-    for u in 0usize..n {
-        var partner: ?usize = null;
-        let out = ddg.outgoing(u);
-        for j in 0usize..out.len() {
-            if out[j].*.kind == .macro_fuse {
-                partner = out[j].*.to_local.as(usize);
-            }
-        }
-        fuse_target.push(partner);
-    }
+    let fuse_target = collect_macro_fuse_targets(ddg.ref, n);
 
     var rem_in = Vec<u16>.new();
     var ready = Vec<usize>.new();

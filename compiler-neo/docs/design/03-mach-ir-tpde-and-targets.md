@@ -343,9 +343,9 @@ pub struct TpdeClockRa {
 
 ## 四、Track 2（`max-opt`）：全程 SSA 的扁平 DOD `MachIR` 架构
 
-### 4.1 `discrete_tag` 零开销 Niche 句柄体系（`luna_mach_ir/src/ids.fl`）
+### 4.1 `discrete_tag` 紧凑密集句柄体系（`luna_mach_ir/src/ids.fl`）
 
-严格遵循 `flurry-dod-programming` §1：`Type.size_of(?Id) == Type.size_of(Id)`，绝不向任何公开 API 泄露裸 `u32` 下标或 `-1`/`u32.MAX` 哨兵：
+严格遵循 `flurry-dod-programming` §1 与三路 pattern variant 规范：所有密集表句柄使用 `invalid: 0xFFFF_FFFF, at: 0..0xFFFF_FFFF`（4B 紧凑哨兵编码，热 SoA 列直接存 `Id` 并以 `.invalid` 表示空缺），多变体位标签联合体（`PReg` 1B、`PhysLoc` 4B）保留位模式零开销 niche（`Type.size_of(?PReg) == 1`、`Type.size_of(?PhysLoc) == 4`），绝不向任何公开 API 泄露裸 `u32` 下标或裸 `-1`/`u32.MAX` 魔数：
 
 ```flurry
 use builtin.fmt.{ByteWriter, Debug}
@@ -353,12 +353,13 @@ use std.hash.{Hash, Hasher}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
--- 虚拟寄存器：31-bit 密集索引，最高位留作 ?VReg 的 4B niche
+-- 虚拟寄存器：4B 密集句柄（0..0xFFFF_FFFF，invalid 哨兵为 0xFFFF_FFFF）
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum VReg {
-    at: 0b0 (index: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 derive Clone, Copy for VReg;
@@ -368,7 +369,12 @@ impl Eq for VReg {
 }
 
 impl VReg {
-    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+    pub pure fn new(raw: u32) -> ?Self {
+        return null while raw == u32.MAX;
+        Self.at(raw)
+    }
+    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
+    pub pure fn is_invalid(self) -> bool = self matches .invalid;
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
 }
@@ -397,18 +403,19 @@ impl PReg {
     pub pure fn bank_bits(self) -> u8 = self'bitvec[5..8].as(u8);
 }
 
--- 共享 DenseU31 + 幻影标签，零样板派生互不兼容的指令/块/槽/SPL 节点句柄（全部维持 4B niche）
+-- 共享 DenseU32 + 幻影标签，零样板派生互不兼容的指令/块/槽/SPL 节点句柄（4B 紧凑哨兵布局）
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
-enum MachDenseU31 {
-    at: 0b0 (index: BitVec<31>),
+enum MachDenseU32 {
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
-derive Clone, Copy for MachDenseU31;
+derive Clone, Copy for MachDenseU32;
 
 pub struct MachId where Tag {
-    raw: MachDenseU31,
+    raw: MachDenseU32,
 }
 
 derive Clone, Copy for MachId<Tag> where Tag;
@@ -426,9 +433,17 @@ pub typealias SplNodeId = MachId<SplNodeTag>;
 pub typealias MachSymId = MachId<MachSymTag>;
 
 impl MachId<Tag> where Tag {
+    pub const INVALID: Self = Self { raw: .invalid };
+
+    pub pure fn invalid() -> Self = Self { raw: .invalid };
+
+    pub pure fn is_valid(self) -> bool = not (self.raw matches .invalid);
+
+    pub pure fn is_invalid(self) -> bool = self.raw matches .invalid;
+
     pub pure fn new(raw: u32) -> ?Self {
-        let dense = MachDenseU31.try_from(raw)?;
-        Self { raw: dense }
+        return null while raw == u32.MAX;
+        Self { raw: MachDenseU32.at(raw) }
     }
 
     pub pure fn raw_u32(self) -> u32 = self.raw'bitvec.as(u32);
@@ -781,12 +796,13 @@ impl X86Gpr {
     pub pure fn hi1(self) -> BitVec<1> = self'bitvec[3..4];
 }
 
--- 5-bit 向量寄存器编码（0..31，覆盖 SSE2/AVX2 0..15 及 AVX-512 zmm0..zmm31）
+-- 5-bit 向量寄存器编码（0..32，覆盖 SSE2/AVX2 0..15 及 AVX-512 zmm0..zmm31，0xFF 为 invalid 哨兵）
 ^attrs.layout.base_type(u8)
 ^attrs.layout.width(8)
 ^attrs.layout.discrete_tag
 pub enum X86VecReg {
-    at: 0b000 (idx: BitVec<5>),
+    invalid: 0xFF,
+    at: 0..32,
 }
 
 derive Clone, Copy, Eq, Debug for X86VecReg;

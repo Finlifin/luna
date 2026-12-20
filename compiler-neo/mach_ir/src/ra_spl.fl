@@ -19,6 +19,7 @@ use ra_chordal.{
     compute_liveness_and_next_use,
     compute_vreg_affinities,
     compute_vreg_forbidden_masks,
+    fill_block_last_use_inst,
     find_fixed_constraint,
     lower_all_edge_copies,
     materialize_spills_and_remats,
@@ -336,10 +337,11 @@ where
     let tx = MachTx.begin(func);
 
     var bank_used = Array<u32, 4usize>.from_repeat(0u32);
+    var last_use = Vec<i32>.new();
     for ord_i in 0usize..dom_order.len() {
         let bi = dom_order.get(ord_i).unwrap();
         let bid = MachBlockId.from_index(bi).unwrap();
-        let last_use = compute_block_last_use_inst(func, live.ref, bid);
+        fill_block_last_use_inst(func, live.ref, bid, last_use.ref);
 
         bank_used = Array<u32, 4usize>.from_repeat(0u32);
         for vi in 0usize..vc {

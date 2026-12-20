@@ -1,0 +1,399 @@
+{-
+    `luna_mach_ir.ra_affinity` — Loop-depth spill cost weights, bidirectional
+    coalescing affinities, transitive PReg lookup, peer edge-target anti-affinity
+    (`EdgePeerAvoid`), and soft-avoid physical register selection.
+-}
+use ids.{MachBlockId, PReg, VReg}
+use ir.{MachFunc, RegTargetConfig}
+use std.mem.Allocator;
+use std.prelude.*;
+
+-- Capped loop-depth multiplier `10^min(depth, 6)` for hot-loop spill & coalescing weighting.
+pub pure fn loop_depth_weight(depth: u16) -> u64 {
+    let d = if depth > 6u16 { 6u16 } else { depth }
+    var w = 1u64;
+    for _ in 0u16..d {
+        w = w *% 10u64;
+    }
+    w
+}
+
+-- Compute loop-depth-weighted spill cost per VReg (higher = keep in register!).
+-- SIMD vectors receive a 2x spill penalty; rematerializable constants receive a 4x discount.
+pub fn compute_vreg_spill_weights(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+) -> Vec<u64> where A :- Allocator, quote alloc: lift *A {
+    let vc = func.vreg_count();
+    let nb = func.block_count();
+    var weights = Vec<u64>.new();
+    for _ in 0usize..vc {
+        weights.push(0u64);
+    }
+    const CAP: u64 = 1_000_000_000_000u64;
+
+    for bi in 0usize..nb {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        let blk = func.blocks.get(bi).unwrap();
+        let exec_w = if blk.exec_weight == 0u32 { 1u64 } else { blk.exec_weight.as(u64) }
+        let base_w = loop_depth_weight(blk.loop_depth) *% exec_w;
+        let block_w = if base_w > CAP { CAP } else { base_w }
+
+        let params = func.block_param_slice(bid);
+        for pi in 0usize..params.len() {
+            let vi = params[pi].*.index();
+            let cur = weights.get(vi).unwrap();
+            weights.set(vi, if cur + block_w > CAP { CAP } else { cur + block_w });
+        }
+
+        let insts = func.block_inst_slice(bid);
+        for ii in 0usize..insts.len() {
+            let ops = func.inst_operands(insts[ii].*);
+            for oi in 0usize..ops.len() {
+                let op = ops[oi].*;
+                if op.is_use() or op.is_def() {
+                    if op.as_vreg() is v? do {
+                        let vi = v.index();
+                        let cur = weights.get(vi).unwrap();
+                        weights.set(vi, if cur + block_w > CAP { CAP } else { cur + block_w });
+                    }
+                }
+            }
+        }
+
+        let succs = func.block_succ_slice(bid);
+        for si in 0usize..succs.len() {
+            let args = func.block_edge_args_for_succ(bid, si);
+            for ai in 0usize..args.len() {
+                let vi = args[ai].*.index();
+                let cur = weights.get(vi).unwrap();
+                weights.set(vi, if cur + block_w > CAP { CAP } else { cur + block_w });
+            }
+        }
+    }
+
+    for vi in 0usize..vc {
+        var w = weights.get(vi).unwrap();
+        let cls = func.vreg_class(VReg.from_index(vi).unwrap()).unwrap_or(.gpr64);
+        if cls.bank_index() == 1usize {
+            w = if w > CAP / 2u64 { CAP } else { w *% 2u64 }
+        }
+        if func.vreg_remat_const.get(vi).unwrap().is_some() {
+            w = if w >= 4u64 { w / 4u64 } else { 1u64 }
+        }
+        weights.set(vi, w);
+    }
+    weights
+}
+
+-- Compute highest-weight bidirectional coalescing affinity partner per VReg:
+-- covers copy def<->use, directional tied def/use, AND hot loop back-edge/join arg<->param pairs
+-- so loop-carried accumulators and SIMD registers coalesce to zero-copy PRegs!
+pub fn compute_vreg_affinities(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+) -> Vec<?VReg> where A :- Allocator, quote alloc: lift *A {
+    let vc = func.vreg_count();
+    let nb = func.block_count();
+    var partner = Vec<?VReg>.new();
+    var best_w = Vec<u64>.new();
+    for _ in 0usize..vc {
+        partner.push(null);
+        best_w.push(0u64);
+    }
+
+    for bi in 0usize..nb {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        let blk = func.blocks.get(bi).unwrap();
+        let exec_w = if blk.exec_weight == 0u32 { 1u64 } else { blk.exec_weight.as(u64) }
+        let w_edge = loop_depth_weight(blk.loop_depth) *% exec_w;
+
+        -- 1. Copy & directional tied-operand affinities within instructions.
+        let insts = func.block_inst_slice(bid);
+        for ii in 0usize..insts.len() {
+            let iid = insts[ii].*;
+            let row = func.inst_row(iid).unwrap();
+            let ops = func.inst_operands(iid);
+            if row.flags.is_copy {
+                var def_v: ?VReg = null;
+                var use_v: ?VReg = null;
+                for oi in 0usize..ops.len() {
+                    let op = ops[oi].*;
+                    if op.is_def() {
+                        def_v = op.as_vreg();
+                    }
+                    if op.is_use() {
+                        use_v = op.as_vreg();
+                    }
+                }
+                if def_v is dv? do {
+                    if use_v is uv? do {
+                        if dv != uv {
+                            if w_edge > best_w.get(dv.index()).unwrap() {
+                                best_w.set(dv.index(), w_edge);
+                                partner.set(dv.index(), uv);
+                            }
+                            if w_edge > best_w.get(uv.index()).unwrap() {
+                                best_w.set(uv.index(), w_edge);
+                                partner.set(uv.index(), dv);
+                            }
+                        }
+                    }
+                }
+            }
+            for oi in 0usize..ops.len() {
+                let op = ops[oi].*;
+                if op.role == .tied_use_vreg {
+                    let def_idx = op.aux_u8.as(usize);
+                    if def_idx < ops.len() {
+                        if op.as_vreg() is tv? do {
+                            if ops[def_idx].*.as_vreg() is dv? do {
+                                -- Direct `tv -> dv` forward (4x) so temp chains reach outgoing loop
+                                -- edge-arg targets without forming 2-cycles `dv <-> tv` (2x back).
+                                let tw_fwd = w_edge *% 4u64;
+                                let tw_back = w_edge *% 2u64;
+                                if tw_back > best_w.get(dv.index()).unwrap() {
+                                    best_w.set(dv.index(), tw_back);
+                                    partner.set(dv.index(), tv);
+                                }
+                                if tw_fwd > best_w.get(tv.index()).unwrap() {
+                                    best_w.set(tv.index(), tw_fwd);
+                                    partner.set(tv.index(), dv);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        -- 2. Bidirectional CFG edge-arg <-> block-param affinities (prioritizing loop back-edges
+        --    and loop-internal join edges so multi-block loop chains resolve straight to header regs!).
+        let succs = func.block_succ_slice(bid);
+        for si in 0usize..succs.len() {
+            let sid = succs[si].*;
+            let sblk = func.blocks.get(sid.index()).unwrap();
+            let loop_boost = if sblk.is_loop_header and bi >= sid.index() {
+                16u64
+            } else if blk.loop_depth > 0u16 or sblk.loop_depth > 0u16 {
+                8u64
+            } else {
+                2u64
+            }
+            let phi_w = w_edge *% loop_boost;
+            let params = func.block_param_slice(sid);
+            let args = func.block_edge_args_for_succ(bid, si);
+            for pi in 0usize..params.len() {
+                if pi < args.len() {
+                    let pv = params[pi].*;
+                    let av = args[pi].*;
+                    if pv != av {
+                        if phi_w > best_w.get(av.index()).unwrap() {
+                            best_w.set(av.index(), phi_w);
+                            partner.set(av.index(), pv);
+                        }
+                        if phi_w > best_w.get(pv.index()).unwrap() {
+                            best_w.set(pv.index(), phi_w);
+                            partner.set(pv.index(), av);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    partner
+}
+
+pub fn pick_free_preg_with_avoid(
+    bank: usize,
+    alloc_mask: u32,
+    used_mask: u32,
+    preferred: ?PReg,
+    fallback_pref: ?PReg,
+    avoid_mask: u32,
+) -> ?PReg {
+    let free = builtin.math.bit_and(alloc_mask, builtin.math.bit_xor(used_mask, u32.MAX));
+    return null while free == 0u32;
+    if preferred is pref? do {
+        if pref.bank_bits().as(usize) == bank {
+            let bit = 1u32.wrapping_shl(pref.hw_index().as(u32));
+            if builtin.math.bit_and(free, bit) != 0u32 {
+                return pref;
+            }
+        }
+    }
+    if fallback_pref is fb? do {
+        if fb.bank_bits().as(usize) == bank {
+            let bit = 1u32.wrapping_shl(fb.hw_index().as(u32));
+            if builtin.math.bit_and(free, bit) != 0u32 {
+                return fb;
+            }
+        }
+    }
+    let non_avoid = builtin.math.bit_and(free, builtin.math.bit_xor(avoid_mask, u32.MAX));
+    let chosen_mask = if non_avoid != 0u32 { non_avoid } else { free }
+    let lowest = chosen_mask.trailing_zeros().as(u8);
+    RegTargetConfig.preg_for_bit(bank, lowest)
+}
+
+pub fn pick_free_preg(bank: usize, alloc_mask: u32, used_mask: u32, preferred: ?PReg) -> ?PReg =
+    pick_free_preg_with_avoid(bank, alloc_mask, used_mask, preferred, null, 0u32);
+
+-- Chase coalescing affinity partners transitively (up to 8 hops) to find the first
+-- already-assigned PReg in `bank` (bridges `v_tmp -> acc_next -> acc_join -> loop_hdr_param`).
+pub fn resolve_affinity_preg(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    affinity: *Vec<?VReg>,
+    start_v: VReg,
+    bank: usize,
+) -> ?PReg where A :- Allocator, quote alloc: lift *A {
+    var cur = start_v;
+    for _ in 0usize..8usize {
+        let ci = cur.index();
+        break while ci >= affinity.len();
+        let next? = affinity.get(ci).unwrap() else { break; }
+        break while next == cur or next == start_v;
+        if func.assigned_loc(next) is loc? do {
+            if loc.as_reg() is pr? do {
+                if pr.bank_bits().as(usize) == bank {
+                    return pr;
+                }
+            }
+        }
+        cur = next;
+    }
+    null
+}
+
+-- Resolve an already-assigned PReg from incoming predecessor edge arguments for block param `pi`.
+pub fn resolve_incoming_edge_arg_preg(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    bid: MachBlockId,
+    pi: usize,
+    bank: usize,
+) -> ?PReg where A :- Allocator, quote alloc: lift *A {
+    let preds = func.block_pred_slice(bid);
+    for pri in 0usize..preds.len() {
+        let pred_id = preds[pri].*;
+        let p_succs = func.block_succ_slice(pred_id);
+        for psi in 0usize..p_succs.len() {
+            if p_succs[psi].* == bid {
+                let args = func.block_edge_args_for_succ(pred_id, psi);
+                if pi < args.len() {
+                    if func.assigned_loc(args[pi].*) is aloc? do {
+                        if aloc.as_reg() is pr? do {
+                            if pr.bank_bits().as(usize) == bank {
+                                return pr;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    null
+}
+
+-- Precomputed per-VReg peer edge-target anti-affinity CSR table: prevents parallel
+-- loop-backedge arguments/parameters from stealing a peer's target register and
+-- forcing a 3-move `r11` scratch cycle-break swap.
+pub struct EdgePeerAvoid {
+    pub offsets: Vec<usize>,
+    pub peers: Vec<VReg>,
+}
+
+impl EdgePeerAvoid {
+    pub fn build(
+        func: *MachFunc<.A = A, .allocator = alloc>,
+    ) -> Self where A :- Allocator, quote alloc: lift *A {
+        let vc = func.vreg_count();
+        let nb = func.block_count();
+        var buckets = Vec<Vec<VReg>>.new();
+        for _ in 0usize..vc {
+            buckets.push(Vec<VReg>.new());
+        }
+
+        for bi in 0usize..nb {
+            let bid = MachBlockId.from_index(bi).unwrap();
+            let succs = func.block_succ_slice(bid);
+            for si in 0usize..succs.len() {
+                let sid = succs[si].*;
+                let params = func.block_param_slice(sid);
+                let args = func.block_edge_args_for_succ(bid, si);
+                let k = if params.len() < args.len() { params.len() } else { args.len() }
+                continue while k < 2usize;
+
+                for j in 0usize..k {
+                    let aj = args[j].*;
+                    let pj = params[j].*;
+                    for m in 0usize..k {
+                        continue while m == j;
+                        let am = args[m].*;
+                        let pm = params[m].*;
+                        continue while am == aj;
+
+                        if buckets.get_ref(aj.index()) is bj? do {
+                            push_unique_vreg(bj, pm);
+                            push_unique_vreg(bj, am);
+                        }
+                        if buckets.get_ref(pj.index()) is bpj? do {
+                            push_unique_vreg(bpj, pm);
+                            push_unique_vreg(bpj, am);
+                        }
+                    }
+                }
+            }
+        }
+
+        var offsets = Vec<usize>.new();
+        var peers = Vec<VReg>.new();
+        offsets.push(0usize);
+        for vi in 0usize..vc {
+            if buckets.get_ref(vi) is b? do {
+                for j in 0usize..b.len() {
+                    peers.push(b.get(j).unwrap());
+                }
+            }
+            offsets.push(peers.len());
+        }
+        Self { offsets: offsets, peers: peers }
+    }
+
+    pub fn avoid_mask_for(
+        *self,
+        func: *MachFunc<.A = A, .allocator = alloc>,
+        affinity: *Vec<?VReg>,
+        v: VReg,
+        bank: usize,
+    ) -> u32 where A :- Allocator, quote alloc: lift *A {
+        let vi = v.index();
+        return 0u32 while vi + 1usize >= self.offsets.len();
+        let s = self.offsets.get(vi).unwrap();
+        let e = self.offsets.get(vi + 1usize).unwrap();
+        var mask = 0u32;
+        for i in s..e {
+            let peer = self.peers.get(i).unwrap();
+            var pr_opt: ?PReg = null;
+            if func.assigned_loc(peer) is ploc? do {
+                if ploc.as_reg() is pr? do {
+                    if pr.bank_bits().as(usize) == bank {
+                        pr_opt = pr;
+                    }
+                }
+            }
+            if pr_opt.is_none() {
+                pr_opt = resolve_affinity_preg(func, affinity, peer, bank);
+            }
+            if pr_opt is pr? do {
+                mask = builtin.math.bit_or(mask, 1u32.wrapping_shl(pr.hw_index().as(u32)));
+            }
+        }
+        mask
+    }
+}
+
+fn push_unique_vreg(vec: *Vec<VReg>, v: VReg) {
+    for i in 0usize..vec.len() {
+        return while vec.get(i).unwrap() == v;
+    }
+    vec.push(v);
+}

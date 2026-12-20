@@ -275,6 +275,33 @@ fn record_preg_write(
     preg_last_def[pf].* = i.as(u16);
 }
 
+fn record_call_caller_saved_clobbers(
+    arcs: *Vec<RawArc>,
+    preg_last_def: *Array<?u16, 73usize>,
+    preg_readers: *Vec<Vec<u16>>,
+    target: RegTargetConfig,
+    i: usize,
+) {
+    for hw in 0u8..32u8 {
+        let bit = 1u32.wrapping_shl(hw.as(u32));
+        if builtin.math.bit_and(target.gpr_caller_saved_mask, bit) != 0u32 {
+            if PReg.gp(hw) is p? do {
+                record_preg_write(arcs, preg_last_def, preg_readers, p.flat_index(), i);
+            }
+        }
+        if builtin.math.bit_and(target.vec_caller_saved_mask, bit) != 0u32 {
+            if PReg.vec_reg(hw) is p? do {
+                record_preg_write(arcs, preg_last_def, preg_readers, p.flat_index(), i);
+            }
+        }
+    }
+    for hw in 0u8..8u8 {
+        if PReg.kmask_reg(hw) is p? do {
+            record_preg_write(arcs, preg_last_def, preg_readers, p.flat_index(), i);
+        }
+    }
+}
+
 -- Build CSR DDG for a single basic block using precomputed per-instruction latencies.
 -- Disjoint HO-DOSL `mem_chain` values emit ZERO memory dependence edges.
 pub fn build_block_ddg_latencies(
@@ -549,28 +576,9 @@ pub fn build_block_ddg_latencies(
             record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, flags_pf, i);
         }
 
-        -- Implicit ABI caller-saved physical-register clobbers on `is_call` (matching `ra_verify`):
-        -- emits WAR from prior readers and WAW to/from writers so neither Pre-RA fixed constraints
-        -- nor Post-RA scheduling can ever hoist or sink caller-saved register ops across a call.
+        -- Implicit ABI caller-saved physical-register clobbers on `is_call` (matching `ra_verify`).
         if row.flags.is_call {
-            for hw in 0u8..32u8 {
-                let bit = 1u32.wrapping_shl(hw.as(u32));
-                if builtin.math.bit_and(target.gpr_caller_saved_mask, bit) != 0u32 {
-                    if PReg.gp(hw) is p? do {
-                        record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, p.flat_index(), i);
-                    }
-                }
-                if builtin.math.bit_and(target.vec_caller_saved_mask, bit) != 0u32 {
-                    if PReg.vec_reg(hw) is p? do {
-                        record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, p.flat_index(), i);
-                    }
-                }
-            }
-            for hw in 0u8..8u8 {
-                if PReg.kmask_reg(hw) is p? do {
-                    record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, p.flat_index(), i);
-                }
-            }
+            record_call_caller_saved_clobbers(arcs.ref, preg_last_def.ref, preg_readers.ref, target, i);
         }
 
         -- 4. Pin terminator at the very end of the block.

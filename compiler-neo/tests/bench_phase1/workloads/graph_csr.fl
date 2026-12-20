@@ -2,9 +2,9 @@
     Phase 1 Benchmark Workload: `graph_csr`
 
     Data-Oriented Design (DOD) Compressed Sparse Row (CSR) graph engine with
-    zero-niche `discrete_tag` handles (`?NodeId == 4B`), two-pass counting-sort
-    CSR construction, Kahn topological sort + longest-path DP, and bounded
-    weighted relaxation sweeps over 4,096 nodes / ~32,768 directed edges.
+    compact dense sentinel `discrete_tag` handles (`NodeId == 4B`, `invalid: 0xFFFF_FFFF`),
+    two-pass counting-sort CSR construction, Kahn topological sort + longest-path DP,
+    and bounded weighted relaxation sweeps over 4,096 nodes / ~32,768 directed edges.
 
     Creates sustained loop-carried register pressure, indirect CSR memory
     accesses, and hot/cold branches to exercise SPL-DP/Chordal RA, Pre/Post-RA
@@ -20,13 +20,14 @@ const NODE_COUNT: usize = 4096usize;
 const OUT_DEGREE_AVG: usize = 8usize;
 
 {-
-    Zero-niche 4-byte node handle (`?NodeId` fits in 4 bytes, zero tag overhead).
+    Compact 4-byte dense node handle with explicit `invalid` sentinel (`0xFFFF_FFFF`).
 -}
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 enum NodeId {
-    id: 0b0 (raw: BitVec<31>),
+    invalid: 0xFFFF_FFFF,
+    at: 0..0xFFFF_FFFF,
 }
 
 derive Clone, Copy, Eq for NodeId;
@@ -34,13 +35,14 @@ derive Clone, Copy, Eq for NodeId;
 impl NodeId {
     ^inline_always
     pure fn from_usize(idx: usize) -> Self {
-        NodeId.id { raw: idx.as(u32)'bitvec[0..31] }
+        NodeId.at(idx.as(u32))
     }
 
     ^inline_always
     pure fn index(self) -> usize {
         self match {
-            .id { raw } => raw.as(u32).as(usize),
+            .at(raw) => raw.as(usize),
+            .invalid => 0usize,
         }
     }
 }
@@ -171,7 +173,7 @@ fn kahn_longest_path(g: *CsrGraph, seed_bias: u32) -> ?u64 {
     let n = g.node_count.*;
     var rem_in = Vec<u32>.with_capacity(n);
     var dist = Vec<u32>.with_capacity(n);
-    var parent = Vec<?NodeId>.with_capacity(n);
+    var parent = Vec<NodeId>.with_capacity(n);
     var queue = Vec<NodeId>.with_capacity(n);
 
     var i: usize = 0usize;
@@ -179,7 +181,7 @@ fn kahn_longest_path(g: *CsrGraph, seed_bias: u32) -> ?u64 {
         let deg = g.in_degree[i].*;
         rem_in.ref.push(deg);
         dist.ref.push(if deg == 0u32 { seed_bias +% i.as(u32) } else { 0u32 });
-        parent.ref.push(null);
+        parent.ref.push(.invalid);
         if deg == 0u32 {
             queue.ref.push(NodeId.from_usize(i));
         }
@@ -233,8 +235,8 @@ fn kahn_longest_path(g: *CsrGraph, seed_bias: u32) -> ?u64 {
     var j: usize = 0usize;
     while j < n {
         let pid = parent[j].* match {
-            p? => p.index().as(u64),
-            null => 0xFFFFu64,
+            .at(p) => p.as(u64),
+            .invalid => 0xFFFFu64,
         }
         p_sum = p_sum +% pid *% (dist[j].*.as(u64) +% 1u64);
         j += 1usize;

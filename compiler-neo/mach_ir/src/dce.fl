@@ -228,12 +228,14 @@ where
 
     var total_removed = 0u32;
     var progress = true;
-    var round = 0usize;
+    var insts = Vec<MachInstId>.new();
+    var keep = Vec<bool>.new();
+    var dead_defs = Vec<VReg>.new();
     let max_rounds = func.inst_count() + 1usize;
 
-    while progress and round < max_rounds {
+    for _ in 0usize..max_rounds {
+        break while not progress;
         progress = false;
-        round += 1usize;
 
         let vreg_uses = count_vreg_uses(func);
         let rflags_live_out = compute_rflags_live_out(func);
@@ -244,8 +246,8 @@ where
             let n = raw_insts.len();
             continue while n == 0usize;
 
-            var insts = Vec<MachInstId>.new();
-            var keep = Vec<bool>.new();
+            insts.clear();
+            keep.clear();
             for i in 0usize..n {
                 insts.push(raw_insts[i].*);
                 keep.push(true);
@@ -253,9 +255,8 @@ where
 
             var rflags_live = rflags_live_out.get(bi).unwrap();
             var removed_in_block = 0u32;
-            var ii = n;
-            while ii > 0usize {
-                ii -= 1usize;
+            for rev_ii in 0usize..n {
+                let ii = n - 1usize - rev_ii;
                 let iid = insts.get(ii).unwrap();
                 let row = func.inst_row(iid).unwrap();
                 let ops = func.inst_operands(iid);
@@ -295,7 +296,7 @@ where
                 if can_remove {
                     keep.set(ii, false);
                     removed_in_block += 1u32;
-                    var dead_defs = Vec<VReg>.new();
+                    dead_defs.clear();
                     for oi in 0usize..ops.len() {
                         let op = ops[oi].*;
                         if op.is_def() {
@@ -419,6 +420,10 @@ where
 
     let vreg_uses = count_vreg_uses(func);
     let rflags_live_out = compute_rflags_live_out(func);
+    var insts = Vec<MachInstId>.new();
+    var keep = Vec<bool>.new();
+    var has_edit = Vec<bool>.new();
+    var old_to_new = Vec<?u32>.new();
 
     for bi in 0usize..n_blocks {
         let bid = MachBlockId.from_index(bi).unwrap();
@@ -426,9 +431,9 @@ where
         let n = raw_insts.len();
         continue while n == 0usize;
 
-        var insts = Vec<MachInstId>.new();
-        var keep = Vec<bool>.new();
-        var has_edit = Vec<bool>.new();
+        insts.clear();
+        keep.clear();
+        has_edit.clear();
         for i in 0usize..n {
             insts.push(raw_insts[i].*);
             keep.push(true);
@@ -672,7 +677,7 @@ where
         }
 
         if removed_in_block > 0u32 {
-            var old_to_new = Vec<?u32>.new();
+            old_to_new.clear();
             var next_pos = 0u32;
             for i in 0usize..n {
                 if keep.get(i).unwrap() {

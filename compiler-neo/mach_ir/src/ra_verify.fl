@@ -211,9 +211,12 @@ pub fn verify_allocation(
     worklist.push(0usize);
 
     var cur_state = Vec<SymVal>.new();
+    var edge_state = Vec<SymVal>.new();
     for _ in 0usize..total_locs {
         cur_state.push(.unvisited);
+        edge_state.push(.unvisited);
     }
+    var renamed_locs = Vec<Tuple<usize, VReg>>.new();
 
     var head = 0usize;
     while head < worklist.len() {
@@ -406,9 +409,8 @@ pub fn verify_allocation(
             let succ_id = succs[si].*;
             let succ_i = succ_id.index();
 
-            var edge_state = Vec<SymVal>.new();
             for li in 0usize..total_locs {
-                edge_state.push(cur_state.get(li).unwrap());
+                edge_state.set(li, cur_state.get(li).unwrap());
             }
 
             -- Execute explicit parallel copy sequence recorded for this edge.
@@ -438,7 +440,7 @@ pub fn verify_allocation(
                     expected_vreg: missing_v.raw_u32(),
                 }
             }
-            var renamed_locs = Vec<Tuple<usize, VReg>>.new();
+            renamed_locs.clear();
             for pi in 0usize..succ_params.len() {
                 let param_v = succ_params[pi].*;
                 let arg_v = args[pi].*;
