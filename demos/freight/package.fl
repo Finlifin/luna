@@ -1,0 +1,8 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.demos",
+    name: "freight",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: { std: { namespace: "lang.flurry" }, ecs_path: { path: "../../packages/ecs_path" }, ecs_grid: { path: "../../packages/ecs_grid" } },
+}
