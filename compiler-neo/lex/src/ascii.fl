@@ -3,7 +3,6 @@
     Stop before any non-ASCII byte for scalar UTF-8 classification. A short
     suffix always uses the same scalar predicate as a short input.
 -}
-use bytes.is_ascii_ident_continue;
 use luna_base.str_as_bytes;
 use std.prelude.*;
 use std.simd.{Mask, Simd}
@@ -18,16 +17,130 @@ derive Clone, Copy for Run;
 
 typealias Block = Simd<u8, 16>;
 
+^attrs.compilation.inline_always
+pure fn is_ident_continue_byte(b: u8) -> bool {
+    let lo = builtin.math.bit_or(b, 0x20u8);
+    (lo >= 0x61u8 and lo <= 0x7Au8) or (b >= 0x30u8 and b <= 0x39u8) or b == 0x5Fu8
+}
+
+^attrs.compilation.inline_always
+pure fn is_string_text_byte(b: u8) -> bool {
+    b < 0x80u8 and b != 0x22u8 and b != 0x24u8 and b != 0x5Cu8 and b != 0x0Au8 and b != 0x0Du8
+}
+
+fn end_horizontal(bytes: Slice<u8>, start: usize) -> usize {
+    let n = bytes.len();
+    return n while start >= n;
+    var pos = start;
+    let fast_end = if n - pos > 8usize { pos + 8usize } else { n }
+    while pos < fast_end {
+        let b = bytes[pos].*;
+        return pos while b != 0x20u8 and b != 0x09u8;
+        pos += 1usize;
+    }
+    if n - pos >= 16usize {
+        let base = bytes.as_addr();
+        let sp = Block.splat(0x20u8);
+        let tab = Block.splat(0x09u8);
+        while n - pos >= 16usize {
+            -- In-bounds by loop guard: `pos <= n` and `n - pos >= 16`.
+            let chunk = unsafe { Block.load_unaligned_addr(base + pos) }
+            if chunk.eq(sp).bit_or(chunk.eq(tab)).invert().first_set() is stop? do {
+                return pos + stop;
+            }
+            pos += 16usize;
+        }
+    }
+    while pos < n {
+        let b = bytes[pos].*;
+        return pos while b != 0x20u8 and b != 0x09u8;
+        pos += 1usize;
+    }
+    n
+}
+
+fn end_ident(bytes: Slice<u8>, start: usize) -> usize {
+    let n = bytes.len();
+    return n while start >= n;
+    var pos = start;
+    let fast_end = if n - pos > 12usize { pos + 12usize } else { n }
+    while pos < fast_end {
+        return pos while not is_ident_continue_byte(bytes[pos].*);
+        pos += 1usize;
+    }
+    if n - pos >= 16usize {
+        let base = bytes.as_addr();
+        let case_bit = Block.splat(0x20u8);
+        let lo_a = Block.splat(0x61u8);
+        let lo_z = Block.splat(0x7Au8);
+        let d0 = Block.splat(0x30u8);
+        let d9 = Block.splat(0x39u8);
+        let under = Block.splat(0x5Fu8);
+        while n - pos >= 16usize {
+            -- In-bounds by loop guard: `pos <= n` and `n - pos >= 16`.
+            let chunk = unsafe { Block.load_unaligned_addr(base + pos) }
+            let letters = chunk.bit_or(case_bit);
+            let alpha = letters.ge(lo_a).bit_and(letters.le(lo_z));
+            let digit = chunk.ge(d0).bit_and(chunk.le(d9));
+            let ok = alpha.bit_or(digit).bit_or(chunk.eq(under));
+            if ok.invert().first_set() is stop? do {
+                return pos + stop;
+            }
+            pos += 16usize;
+        }
+    }
+    while pos < n {
+        return pos while not is_ident_continue_byte(bytes[pos].*);
+        pos += 1usize;
+    }
+    n
+}
+
+fn end_string_text(bytes: Slice<u8>, start: usize) -> usize {
+    let n = bytes.len();
+    return n while start >= n;
+    var pos = start;
+    let fast_end = if n - pos > 4usize { pos + 4usize } else { n }
+    while pos < fast_end {
+        return pos while not is_string_text_byte(bytes[pos].*);
+        pos += 1usize;
+    }
+    if n - pos >= 16usize {
+        let base = bytes.as_addr();
+        let dquote = Block.splat(0x22u8);
+        let bslash = Block.splat(0x5Cu8);
+        let dollar = Block.splat(0x24u8);
+        let lf = Block.splat(0x0Au8);
+        let cr = Block.splat(0x0Du8);
+        while n - pos >= 16usize {
+            -- In-bounds by loop guard: `pos <= n` and `n - pos >= 16`.
+            let chunk = unsafe { Block.load_unaligned_addr(base + pos) }
+            let quotes = chunk.eq(dquote).bit_or(chunk.eq(bslash)).bit_or(chunk.eq(dollar));
+            let lines = chunk.eq(lf).bit_or(chunk.eq(cr));
+            if quotes.bit_or(lines).bit_or(chunk.msb_mask()).first_set() is stop? do {
+                return pos + stop;
+            }
+            pos += 16usize;
+        }
+    }
+    while pos < n {
+        return pos while not is_string_text_byte(bytes[pos].*);
+        pos += 1usize;
+    }
+    n
+}
+
 impl Run {
+    ^attrs.compilation.inline_always
     fn accepts(self, b: u8) -> bool {
         self match {
             .horizontal => b == 0x20u8 or b == 0x09u8,
-            .ident => is_ascii_ident_continue(b),
-            .string_text =>
-                b < 0x80u8 and b != 0x22u8 and b != 0x24u8 and b != 0x5Cu8 and b != 0x0Au8 and b != 0x0Du8,
+            .ident => is_ident_continue_byte(b),
+            .string_text => is_string_text_byte(b),
         }
     }
 
+    ^attrs.compilation.inline_always
     fn lanes(self, v: Block) -> Mask<16> {
         self match {
             .horizontal => v.eq(Block.splat(0x20u8)).bit_or(v.eq(Block.splat(0x09u8))),
@@ -49,20 +162,13 @@ impl Run {
         }
     }
 
+    ^attrs.compilation.inline_always
     fn end(self, text: str, start: usize) -> usize {
         let bytes = str_as_bytes(text);
-        let n = bytes.len();
-        var pos = start;
-        while n - pos >= 16usize {
-            let chunk = Block.from_slice(bytes.slice(pos, n).unwrap()).unwrap();
-            if self.lanes(chunk).invert().first_set() is stop? do {
-                return pos + stop;
-            }
-            pos += 16usize;
+        self match {
+            .horizontal => end_horizontal(bytes, start),
+            .ident => end_ident(bytes, start),
+            .string_text => end_string_text(bytes, start),
         }
-        for i in pos..n {
-            return i while not self.accepts(bytes[i].*);
-        }
-        n
     }
 }

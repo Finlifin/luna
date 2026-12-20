@@ -4,17 +4,18 @@ use layout.{
     align_up_validated,
     col_base_ptr as layout_col_base_ptr,
     col_ptr_at,
-    col_read_at,
+    col_read_aligned,
     col_replace_at,
     col_slice_at,
+    col_write_aligned,
     compute_growth_cap,
     copy_one_col,
     make_layout,
     move_one_col,
+    raw_base_or_dangling,
     step_checked,
     step_offset,
     swap_one_col,
-    write_one_col,
 }
 use meta;
 use std.collections.Slice;
@@ -48,6 +49,7 @@ where
     raw_cap: usize,
 }
 
+^attrs.compilation.inline_always
 fn non_null_to_opt_ptr(data: ?NonNull<u8>) -> ?*u8 {
     data match {
         nn? => unsafe { nn.as_ptr() },
@@ -63,6 +65,7 @@ pub comptime fn SoaTuple() -> Type where ...Ts: meta.List<Type> {
     SoaTupleVec<Tuple<.Es = Ts>, .A = DefaultAllocator, .allocator = DefaultAllocator.default>
 }
 
+^attrs.compilation.inline_always
 fn tuple_is_all_zst() -> bool
 where
     Tup: Type,
@@ -91,6 +94,7 @@ where
     make_layout(total, max_align)
 }
 
+^attrs.compilation.inline_always
 fn tuple_col_offset(comptime index: usize, cap: usize) -> usize
 where
     Tup: Type,
@@ -121,6 +125,7 @@ where
     }
 }
 
+^attrs.compilation.inline_always
 fn tuple_scatter_row(base: ?*u8, cap: usize, row: usize, value: Tup)
 where
     Tup: Type,
@@ -130,6 +135,7 @@ where
 
     -- MaybeUninit suppresses aggregate destruction while each tuple element moves out.
     let src_ptr = unsafe { wrapped.ref.as_ptr() }
+    let raw_base = raw_base_or_dangling(base);
     var off: usize = 0usize;
     inline for i in 0usize..Tup.arity() {
         const F = Tup.ElementType(i);
@@ -137,11 +143,17 @@ where
 
         -- This element moves exactly once into its new column.
         let elem = unsafe { builtin.mem.read(fp) }
-        write_one_col<F>(base, off, row, elem);
-        off = step_offset<F>(off, cap);
+        if Type.size_of(F) == 0usize {
+            col_write_aligned<F>(raw_base, 0usize, row, elem);
+        } else {
+            let aligned = align_up_validated(off, Type.align_of(F));
+            col_write_aligned<F>(raw_base, aligned, row, elem);
+            off = aligned + cap * builtin.mem.stride_of(F);
+        }
     }
 }
 
+^attrs.compilation.inline_always
 fn tuple_gather_row(base: ?*u8, cap: usize, row: usize) -> Tup
 where
     Tup: Type,
@@ -150,17 +162,23 @@ where
     -- The destination starts uninitialized. Each tuple slot receives one value from row.
     var out = unsafe { MaybeUninit<Tup>.uninit() }
     let dst_ptr = unsafe { out.ref.as_mut_ptr() }
+    let raw_base = raw_base_or_dangling(base);
     var off: usize = 0usize;
     inline for i in 0usize..Tup.arity() {
         const F = Tup.ElementType(i);
         let fp = dst_ptr.elem_ptr(i);
-        let elem = col_read_at<F>(base, off, row);
+        let elem = if Type.size_of(F) == 0usize {
+            col_read_aligned<F>(raw_base, 0usize, row)
+        } else {
+            let aligned = align_up_validated(off, Type.align_of(F));
+            off = aligned + cap * builtin.mem.stride_of(F);
+            col_read_aligned<F>(raw_base, aligned, row)
+        }
 
         -- The element slot was uninitialized before this write.
         unsafe {
             builtin.mem.write(fp, elem);
         }
-        off = step_offset<F>(off, cap);
     }
 
     -- All tuple slots have been written.
@@ -351,7 +369,11 @@ where
 
     pub fn push_raw(*self, value: Tup) -> !AllocErr void {
         let len = self.raw_len.*;
-        self.try_reserve(1usize)!;
+        if tuple_is_all_zst<Tup>() {
+            return error AllocErr.InvalidLayout while len == usize.MAX;
+        } else if len >= self.raw_cap.* {
+            self.try_reserve(1usize)!;
+        }
         tuple_scatter_row<Tup>(self.data_ptr(), self.raw_cap.*, len, value);
         self.raw_len.* = len + 1usize;
     }

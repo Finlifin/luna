@@ -4,19 +4,19 @@
     expression body's "=" and terminator, goes to the body digest even
     inside an impl. No source coordinates or interner indices are hashed.
 -}
-use ast.{AstId, AstTree}
-use luna_base.{FastHasher128, StringPool}
+use ast.{AstLinks, AstTag, AstTree, Atom, TopLevelEntry}
+use luna_base.{Digest128, FastHasher128, StringPool, str_as_bytes}
 use luna_lex.TokenId;
 use source_map.{FileId, SourceMap}
 use std.mem.Allocator;
 use std.prelude.*;
 
 ^attrs.compilation.inline_always
-fn write_atom(h: *FastHasher128, kind: str, spelling: str) {
+fn write_atom_bytes(h: *FastHasher128, kind: str, spelling: Slice<u8>) {
     h.write_u32(kind.len().as(u32));
     h.write_str(kind);
     h.write_u32(spelling.len().as(u32));
-    h.write_str(spelling);
+    h.write_bytes(spelling);
 }
 
 ^attrs.compilation.inline_always
@@ -24,6 +24,69 @@ fn write_shape(h: *FastHasher128, tag: str, count: usize) {
     h.write_u32(tag.len().as(u32));
     h.write_str(tag);
     h.write_u32(count.as(u32));
+}
+
+^attrs.compilation.inline_always
+fn is_utf8_boundary(bytes: Slice<u8>, pos: usize) -> bool {
+    return true while pos == bytes.len();
+    let b = bytes[pos].*;
+    b < 0x80u8 or b >= 0xC0u8
+}
+
+fn hash_entry_slices(
+    atoms: Slice<Atom>,
+    tags: Slice<AstTag>,
+    bounds: Slice<u64>,
+    links: Slice<AstLinks>,
+    src_bytes: Slice<u8>,
+    first_node: usize,
+    entry: TopLevelEntry,
+    header: *FastHasher128,
+    body: *FastHasher128,
+) -> Tuple<Digest128, Digest128> {
+    header.write_str("luna.ast.header");
+    body.write_str("luna.ast.body");
+
+    let atoms_len = atoms.len();
+    let src_len = src_bytes.len();
+    let tok_start = entry.token_start.index();
+    let tok_end = entry.token_end.index() + 1usize;
+    let tok_lim = if tok_end < atoms_len { tok_end } else { atoms_len }
+
+    if tok_start < tok_lim {
+        for idx in tok_start..tok_lim {
+            let atom = atoms[idx].*;
+            let start = atom.start.as(usize);
+            let end = start + atom.len.as(usize);
+            let bytes = if
+                end <= src_len and is_utf8_boundary(src_bytes, start) and is_utf8_boundary(src_bytes, end)
+            {
+                src_bytes.slice(start, end).unwrap()
+            } else {
+                Slice<u8>.empty()
+            }
+            let dst = if atom.in_body { body } else { header }
+            write_atom_bytes(dst, atom.kind'tag_name, bytes);
+        }
+    }
+
+    let node_end = entry.node.index() + 1usize;
+    if first_node < node_end {
+        for idx in first_node..node_end {
+            let tag = tags[idx].*;
+            let first_tok_idx = TokenId.new(bounds[idx].*'bitvec[0..32].as(u32)).unwrap().index();
+            continue while first_tok_idx >= atoms_len;
+            let count = tag match {
+                .expr_binary or .expr_sep_binary => 2usize,
+                .expr_paren or .pat_paren => 1usize,
+                _ => links[idx].children.len_usize(),
+            }
+            let dst = if atoms[first_tok_idx].in_body.* { body } else { header }
+            write_shape(dst, tag'tag_name, count);
+        }
+    }
+
+    (header.finish_128(), body.finish_128())
 }
 
 pub fn compute_top_level_hashes(
@@ -40,10 +103,44 @@ where
     requires SA :- Allocator,
     quote salloc: lift *SA,
 {
+    let count = tree.top_levels.len();
+    return while count == 0usize;
+
+    let atoms = tree.atoms.as_slice();
+    let tags = tree.hot.col(.tag);
+    let bounds = tree.cold.col(.token_bounds);
+    let links = tree.cold.col(.links);
+    let src_bytes = map.text(file) match {
+        s? => str_as_bytes(s),
+        null => Slice<u8>.empty(),
+    }
+
     var header = FastHasher128.new();
     var body = FastHasher128.new();
-    for i in 0usize..tree.top_levels.len() {
-        hash_entry_with(tree, i, header.ref, body.ref);
+    var first_node = 0usize;
+
+    for i in 0usize..count {
+        if i > 0usize {
+            header.reset();
+            body.reset();
+        }
+        let entry = tree.top_levels[i].*;
+        let (hh, bh) =
+            hash_entry_slices(
+                atoms,
+                tags,
+                bounds,
+                links,
+                src_bytes,
+                first_node,
+                entry,
+                header.ref,
+                body.ref,
+            );
+        let slot = tree.top_levels[i];
+        slot.header_hash.* = hh;
+        slot.body_hash.* = bh;
+        first_node = entry.node.index() + 1usize;
     }
 }
 
@@ -55,62 +152,22 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    let first_node = if i == 0usize { 0usize } else { tree.top_levels[i - 1usize].node.*.index() + 1usize }
+    let entry = tree.top_levels[i].*;
+    let atoms = tree.atoms.as_slice();
+    let tags = tree.hot.col(.tag);
+    let bounds = tree.cold.col(.token_bounds);
+    let links = tree.cold.col(.links);
+    let src_bytes = map.text(file) match {
+        s? => str_as_bytes(s),
+        null => Slice<u8>.empty(),
+    }
+
     var header = FastHasher128.new();
     var body = FastHasher128.new();
-    hash_entry_with(tree, i, header.ref, body.ref);
-}
-
-fn hash_entry_with(
-    tree: *AstTree<map, file, .A = A, .allocator = alloc>,
-    i: usize,
-    header: *FastHasher128,
-    body: *FastHasher128,
-)
-where
-    quote map: *SourceMap,
-    quote file: FileId,
-    A: Type,
-    requires A :- Allocator,
-    quote alloc: lift *A,
-{
-    let first_node = if i == 0usize {
-        0usize
-    } else {
-        tree.top_levels.get(i - 1usize).unwrap().node.index() + 1usize
-    }
-
-    var entry = tree.top_levels.get(i).unwrap();
-    header.reset();
-    body.reset();
-    header.write_str("luna.ast.header");
-    body.write_str("luna.ast.body");
-
-    for idx in entry.token_start.index()..entry.token_end.index() + 1usize {
-        let tok = TokenId.new(idx.as(u32)).unwrap();
-        let atom? = tree.atoms.get(idx) else { continue; }
-        let text = tree.token_text(tok).unwrap_or("");
-        let kind = atom.kind'tag_name;
-
-        if atom.in_body {
-            write_atom(body, kind, text);
-        } else {
-            write_atom(header, kind, text);
-        }
-    }
-
-    for idx in first_node..entry.node.index() + 1usize {
-        let id = AstId.new(idx.as(u32)).unwrap();
-        let tag = tree.tag(id).unwrap();
-        let atom? = tree.atoms.get(tree.first_token(id).unwrap().index()) else { continue; }
-
-        if atom.in_body {
-            write_shape(body, tag'tag_name, tree.child_count(id));
-        } else {
-            write_shape(header, tag'tag_name, tree.child_count(id));
-        }
-    }
-
-    entry.header_hash = header.finish_128();
-    entry.body_hash = body.finish_128();
-    tree.top_levels[i].* = entry;
+    let (hh, bh) =
+        hash_entry_slices(atoms, tags, bounds, links, src_bytes, first_node, entry, header.ref, body.ref);
+    let slot = tree.top_levels[i];
+    slot.header_hash.* = hh;
+    slot.body_hash.* = bh;
 }

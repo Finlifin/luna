@@ -184,7 +184,11 @@ where
 
     pub fn push_raw(*self, value: T) -> !AllocErr void {
         let len = self.raw_len.*;
-        self.try_reserve(1usize)!;
+        if T.soa_is_all_zst() {
+            return error AllocErr.InvalidLayout while len == usize.MAX;
+        } else if len >= self.raw_cap.* {
+            self.try_reserve(1usize)!;
+        }
         T.soa_scatter_row(self.data_ptr(), self.raw_cap.*, len, value);
         self.raw_len.* = len + 1usize;
     }
