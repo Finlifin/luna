@@ -397,6 +397,84 @@ where
     eg.try_add_node(.int_binary, sub, ty, lhs, rhs, null, 0u64, 0u32, .p5, false, false, Digest128.ZERO)
 }
 
+-- 严格全类校验：仅当等价类中全部节点均数学保证为 32 位符号扩展到 64 位时返回 true（对任意提取选择 100% 健全！）
+fn is_class_sign_extended_i32(eg: *SlottedEGraph<.A = A, .allocator = alloc>, cid: EClassId) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let root = eg.find(cid);
+    let crow? = eg.class_row(root) else { return false; }
+    var cur = crow.node_head;
+    var count: u32 = 0u32;
+    while cur is nid? do {
+        let row? = eg.node_row(nid) else { return false; }
+        count += 1u32;
+        var ok = false;
+        if row.op.code() == FlowOpKind.const_int.code() {
+            let sext_v = row.imm.as(u32)'bitvec.as(i32).as(i64)'bitvec.as(u64);
+            ok = row.imm == sext_v;
+        } else if row.sub_op.code() == AeSubOp.int_mulhi_s32.code() {
+            ok = true;
+        } else if row.sub_op.code() == AeSubOp.bit_sar.code() {
+            if row.rhs_class is rc? do {
+                if class_const_val(eg, eg.find(rc)) is sh? do {
+                    ok = sh >= 32u64 and sh < 64u64;
+                }
+            }
+        }
+        return false while not ok;
+        cur = row.next_in_class;
+    }
+    count > 0u32
+}
+
+-- 严格全类校验：仅当等价类中全部节点均数学保证为 32 位零扩展到 64 位时返回 true（对任意提取选择 100% 健全！）
+fn is_class_zero_extended_u32(eg: *SlottedEGraph<.A = A, .allocator = alloc>, cid: EClassId) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let root = eg.find(cid);
+    let crow? = eg.class_row(root) else { return false; }
+    var cur = crow.node_head;
+    var count: u32 = 0u32;
+    while cur is nid? do {
+        let row? = eg.node_row(nid) else { return false; }
+        count += 1u32;
+        var ok = false;
+        if row.op.code() == FlowOpKind.const_int.code() {
+            ok = row.imm <= 0xFFFF_FFFFu64;
+        } else if row.sub_op.code() == AeSubOp.int_mulhi_u32.code() {
+            ok = true;
+        } else if row.sub_op.code() == AeSubOp.bit_shr.code() {
+            if row.rhs_class is rc? do {
+                if class_const_val(eg, eg.find(rc)) is sh? do {
+                    ok = sh >= 32u64 and sh < 64u64;
+                }
+            }
+        } else if row.sub_op.code() == AeSubOp.bit_and.code() {
+            if row.rhs_class is rc? do {
+                if class_const_val(eg, eg.find(rc)) is mask? do {
+                    ok = mask <= 0xFFFF_FFFFu64;
+                }
+            }
+            if not ok {
+                if row.lhs_class is lc? do {
+                    if class_const_val(eg, eg.find(lc)) is mask? do {
+                        ok = mask <= 0xFFFF_FFFFu64;
+                    }
+                }
+            }
+        }
+        return false while not ok;
+        cur = row.next_in_class;
+    }
+    count > 0u32
+}
+
 -- 构造 Granlund-Montgomery 无符号商表达式（同时支持 add_indicator == false 与 true，32位用 int_mulhi_u32 零固定寄存器压力）
 fn try_build_unsigned_magic_quotient(
     eg: *SlottedEGraph<.A = A, .allocator = alloc>,
@@ -466,7 +544,7 @@ where
     }
 
     -- add_indicator == true: t = mulhi(x, M); q = (((x_zext - t) >> 1) + t) >> (s - 1)
-    let x_base = if bw == 32u32 {
+    let x_base = if bw == 32u32 and not is_class_zero_extended_u32(eg, l_app.class_id) {
         let m32 = eg.try_add_const(ty, 0xFFFF_FFFFu64)!;
         try_add_pure_bin(eg, .bit_and, ty, l_app, m32)!
     } else {
@@ -515,7 +593,9 @@ where
         let d32 = rv.as(u32)'bitvec.as(i32);
         let cfg? = compute_magic_i32(d32) else { return null; }
         return null while not verify_magic_i32_edges(d32, cfg);
-        let m_bits = cfg.multiplier'bitvec.as(u32).as(u64);
+
+        -- 预符号扩展 32 位魔数乘子至 64 位，令负乘子（如 1000003 的 -2043167482）直接落入 i32 立即数范围！
+        let m_bits = cfg.multiplier.as(i64)'bitvec.as(u64);
         let m_app = eg.try_add_const(ty, m_bits)!;
         let hi_app = try_add_pure_bin(eg, .int_mulhi_s32, ty, l_app, m_app)!;
         let c63 = eg.try_add_const(ty, 63u64)!;
@@ -535,11 +615,18 @@ where
         } else {
             try_add_pure_bin(eg, .int_sub, ty, hi_app, l_app)!
         }
+
+        -- 共享 t_sext = (t << 32) >>s 32，精确对齐后端单指令 movsxd 融合（shift==0 时省掉整条 sar 指令！）
         let c32 = eg.try_add_const(ty, 32u64)!;
         let t_sh = try_add_pure_bin(eg, .bit_shl, ty, t_app, c32)!;
-        let sh_total = eg.try_add_const(ty, 32u64 + cfg.shift.as(u64))!;
-        let q0 = try_add_pure_bin(eg, .bit_sar, ty, t_sh, sh_total)!;
-        let sign = try_add_pure_bin(eg, .bit_shr, ty, t_sh, c63)!;
+        let t_sext = try_add_pure_bin(eg, .bit_sar, ty, t_sh, c32)!;
+        let q0 = if cfg.shift == 0u8 {
+            t_sext
+        } else {
+            let s_app = eg.try_add_const(ty, cfg.shift.as(u64))!;
+            try_add_pure_bin(eg, .bit_sar, ty, t_sext, s_app)!
+        }
+        let sign = try_add_pure_bin(eg, .bit_shr, ty, t_sext, c63)!;
         return try_add_pure_bin(eg, .int_add, ty, q0, sign)!;
     }
 
@@ -978,7 +1065,9 @@ where
                                 if q_opt is q_app? do {
                                     let d_app = eg.try_add_const(row.ty, rv)!;
                                     let prod_app = try_add_pure_bin(eg, .int_mul, row.ty, q_app, d_app)!;
-                                    let x_base = if bw == 32u32 {
+                                    let x_base = if
+                                        bw == 32u32 and not is_class_zero_extended_u32(eg, l_root)
+                                    {
                                         let m32 = eg.try_add_const(row.ty, 0xFFFF_FFFFu64)!;
                                         try_add_pure_bin(eg, .bit_and, row.ty, l_app, m32)!
                                     } else {
@@ -1036,8 +1125,8 @@ where
                                 let d_app = eg.try_add_const(row.ty, d_norm)!;
                                 let prod_app = try_add_pure_bin(eg, .int_mul, row.ty, q_app, d_app)!;
 
-                                -- 32 位有符号取余对 x 做 (x << 32) >>s 32 符号扩展，彻底阻断 GPR64 高 32 位脏位泄漏！
-                                let x_base = if bw == 32u32 {
+                                -- 32 位有符号取余对 x 做 (x << 32) >>s 32 符号扩展（若 l_root 全类已证符号扩展则直接跳过冗余扩展！）
+                                let x_base = if bw == 32u32 and not is_class_sign_extended_i32(eg, l_root) {
                                     let c32 = eg.try_add_const(row.ty, 32u64)!;
                                     let x_sh = try_add_pure_bin(eg, .bit_shl, row.ty, l_app, c32)!;
                                     try_add_pure_bin(eg, .bit_sar, row.ty, x_sh, c32)!

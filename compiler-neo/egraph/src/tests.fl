@@ -2811,3 +2811,325 @@ test wave4_flow_bridge_ancestor_const_dominance_post_owner_guard {
         }
     }
 }
+
+test wave5_egglog_magic_div_movsxd_sext_and_redundant_ext_elision {
+    var pool = SemanticPool<>.new();
+    let i32_ty = TypeId.from_term(pool.ref, TermId.ty_i32).unwrap();
+    let u32_ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+
+    var g = FlowGraph<>.new(test_bridge_phys_key(99u32), SymId.empty);
+    let xs = g.alloc_region_arg_val().unwrap();
+    let xu = g.alloc_region_arg_val().unwrap();
+    let r =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([xs.raw_u32(), xu.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = r;
+
+    let c32 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r,
+                    result_ty: i32_ty,
+                    data: 32u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let c3 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r,
+                    result_ty: i32_ty,
+                    data: 3u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let c1m3 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r,
+                    result_ty: i32_ty,
+                    data: 1000003u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let cffff =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r,
+                    result_ty: u32_ty,
+                    data: 0xFFFFu64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let c97u =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r,
+                    result_ty: u32_ty,
+                    data: 97u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+
+    -- 1. 已符号扩展值 x_sext = xs >>s 32，再做 x_sext % 3 -> 必跳过冗余 (x << 32) >>s 32，直接复用 x_sext 作 int_sub 左操作数！
+    let n_x_sext =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r,
+                    result_ty: i32_ty,
+                    data: g
+                        .encode_packet(
+                            [xs, FlowValId.out_at(c32.raw_u32()).unwrap()].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [i32_ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [8u32, OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let n_srem_sext =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r,
+                    result_ty: i32_ty,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(n_x_sext.raw_u32()).unwrap(),
+                                FlowValId.out_at(c3.raw_u32()).unwrap(),
+                            ]
+                                .as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [i32_ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [11u32, OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+
+    -- 2. 未扩展 xs % 1000003 (add_fixup == true)：校验负魔数乘子预符号扩展至 0xFFFF_FFFF_8637_BD06 且 t_sext 共享 (t<<32)>>s32！
+    let n_srem_1m3 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r,
+                    result_ty: i32_ty,
+                    data: g
+                        .encode_packet(
+                            [xs, FlowValId.out_at(c1m3.raw_u32()).unwrap()].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [i32_ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [11u32, OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+
+    -- 3. 已零扩展值 x_zext = xu & 0xFFFF，再做 x_zext % 97 (add_indicator == true) -> 必跳过冗余 bit_and(_, 0xFFFF_FFFF)！
+    let n_x_zext =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r,
+                    result_ty: u32_ty,
+                    data: g
+                        .encode_packet(
+                            [xu, FlowValId.out_at(cffff.raw_u32()).unwrap()].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [u32_ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [3u32, OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let n_urem_zext =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r,
+                    result_ty: u32_ty,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(n_x_zext.raw_u32()).unwrap(),
+                                FlowValId.out_at(c97u.raw_u32()).unwrap(),
+                            ]
+                                .as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [u32_ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [12u32, OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+
+    var rr = g.region_row(r).unwrap();
+    rr.nodes =
+        g
+            .push_extra_words(
+                [
+                    c32.raw_u32(),
+                    c3.raw_u32(),
+                    c1m3.raw_u32(),
+                    cffff.raw_u32(),
+                    c97u.raw_u32(),
+                    n_x_sext.raw_u32(),
+                    n_srem_sext.raw_u32(),
+                    n_srem_1m3.raw_u32(),
+                    n_x_zext.raw_u32(),
+                    n_urem_zext.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    rr.results =
+        g.push_extra_words([FlowValId.out_at(n_urem_zext.raw_u32()).unwrap().raw_u32()].as_slice());
+    g.try_update_region_row(r, rr) match {
+        _! => {},
+        error _ => std.panic.panic("update r failed"),
+    }
+
+    let st = apply_statewalk_extraction_to_flow(g.ref).unwrap();
+    verify_flow_graph(g.ref).unwrap();
+    std.panic.assert(st.nodes_rewritten >= 3u32);
+
+    -- 1. n_srem_sext (aux0=1 int_sub) 直接以 n_x_sext 作为左操作数（0 冗余 movsxd！）
+    let p_srem_sext = g.decode_packet(n_srem_sext).unwrap();
+    std.panic.assert_eq(g.packet_aux(p_srem_sext, 0usize).unwrap(), 1u32);
+    std
+        .panic
+        .assert_eq(
+            g.packet_val_in(p_srem_sext, 0usize).unwrap().raw_u32(),
+            FlowValId.out_at(n_x_sext.raw_u32()).unwrap().raw_u32(),
+        );
+
+    -- 2. n_urem_zext (aux0=1 int_sub) 直接以 n_x_zext 作为左操作数（0 冗余 bit_and 0xFFFF_FFFF！）
+    let p_urem_zext = g.decode_packet(n_urem_zext).unwrap();
+    std.panic.assert_eq(g.packet_aux(p_urem_zext, 0usize).unwrap(), 1u32);
+    std
+        .panic
+        .assert_eq(
+            g.packet_val_in(p_urem_zext, 0usize).unwrap().raw_u32(),
+            FlowValId.out_at(n_x_zext.raw_u32()).unwrap().raw_u32(),
+        );
+
+    -- 3. n_srem_1m3 已重写为 int_sub，且图中存在预符号扩展负魔数乘子 (m >= 0xFFFF_FFFF_8000_0000)！
+    let p_srem_1m3 = g.decode_packet(n_srem_1m3).unwrap();
+    std.panic.assert_eq(g.packet_aux(p_srem_1m3, 0usize).unwrap(), 1u32);
+    let m1m3_expected = compute_magic_i32(1000003i32).unwrap().multiplier.as(i64)'bitvec.as(u64);
+    std.panic.assert(m1m3_expected >= 0xFFFF_FFFF_8000_0000u64);
+    var saw_sext_magic = false;
+    let r_after = g.region_row(r).unwrap();
+    for k in 0usize..r_after.nodes.len_usize() {
+        let nid = FlowNodeId.new(g.extra_word(r_after.nodes.start_usize() + k).unwrap()).unwrap();
+        let h = g.hot_row(nid).unwrap();
+        if h.op.code() == FlowOpKind.const_int.code() and h.data == m1m3_expected {
+            saw_sext_magic = true;
+            break;
+        }
+    }
+    std.panic.assert(saw_sext_magic);
+}

@@ -4957,3 +4957,344 @@ test wave4_mem2reg_region_out_multi_post_live_theta_and_dead_writeonly_slot {
         error e => std.panic.assert_eq(e, FlowErr.MalformedPacket),
     }
 }
+
+test wave5_hoist_large_and_multiuse_const_int_with_gpr_headroom_gate {
+    var pool = SemanticPool<>.new();
+    let ty_i32 = test_type_i32(pool.ref);
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    var g = FlowGraph<>.new(test_phys_key(93u32), SymId.empty);
+    let arg0 = g.alloc_region_arg_val().unwrap();
+
+    let r_root =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([arg0.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = r_root;
+
+    let r_loop =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .theta,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: r_root,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    let theta_nid =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .theta_loop,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r_root,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [arg0].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_u64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [r_loop.raw_u32()].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+
+    -- 1. 大常量魔数乘子（0x8007_8071 > 0x7FFF_FFFF，需 movabs）-> 低压必外提！
+    let c_magic_large =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r_loop,
+                    result_ty: ty_u64,
+                    data: 0x8007_8071u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+
+    -- 2. 64 位 int_mulhi_u (aux0=27，无立即数编码) 的魔数乘子 -> 低压必外提！
+    let c_mulhi64 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r_loop,
+                    result_ty: ty_u64,
+                    data: 0x5555_5556u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+
+    -- 3. 循环内多用小常量（uses == 2）-> 低压必外提！
+    let c_multi =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r_loop,
+                    result_ty: ty_u64,
+                    data: 32u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+
+    -- 4. 单用小常量（1，<= 0x7FFF_FFFF 且 uses == 1 且非 mulhi64）-> 保守留在循环内（不占 GPR）！
+    let c_small_single =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: r_loop,
+                    result_ty: ty_u64,
+                    data: 1u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+
+    let loop_arg = g.alloc_region_arg_val().unwrap();
+    let n_use_large =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r_loop,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [loop_arg, FlowValId.out_at(c_magic_large.raw_u32()).unwrap()].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_u64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [29u32, OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let n_use_mulhi64 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r_loop,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(n_use_large.raw_u32()).unwrap(),
+                                FlowValId.out_at(c_mulhi64.raw_u32()).unwrap(),
+                            ]
+                                .as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_u64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [27u32, OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let n_shl =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r_loop,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(n_use_mulhi64.raw_u32()).unwrap(),
+                                FlowValId.out_at(c_multi.raw_u32()).unwrap(),
+                            ]
+                                .as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_u64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [6u32, OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let n_sar =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r_loop,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(n_shl.raw_u32()).unwrap(),
+                                FlowValId.out_at(c_multi.raw_u32()).unwrap(),
+                            ]
+                                .as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_u64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [8u32, OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let n_add1 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r_loop,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(n_sar.raw_u32()).unwrap(),
+                                FlowValId.out_at(c_small_single.raw_u32()).unwrap(),
+                            ]
+                                .as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_u64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32, OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+
+    var lr = g.region_row(r_loop).unwrap();
+    lr.owner_node = theta_nid;
+    lr.args = g.push_extra_words([loop_arg.raw_u32()].as_slice());
+    lr.nodes =
+        g
+            .push_extra_words(
+                [
+                    c_magic_large.raw_u32(),
+                    c_mulhi64.raw_u32(),
+                    c_multi.raw_u32(),
+                    c_small_single.raw_u32(),
+                    n_use_large.raw_u32(),
+                    n_use_mulhi64.raw_u32(),
+                    n_shl.raw_u32(),
+                    n_sar.raw_u32(),
+                    n_add1.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    lr.results =
+        g
+            .push_extra_words(
+                [arg0.raw_u32(), FlowValId.out_at(n_add1.raw_u32()).unwrap().raw_u32()].as_slice(),
+            );
+    expect_flow_void(g.try_update_region_row(r_loop, lr));
+
+    var rr = g.region_row(r_root).unwrap();
+    rr.nodes = g.push_extra_words([theta_nid.raw_u32()].as_slice());
+    rr.results = g.push_extra_words([FlowValId.out_at(theta_nid.raw_u32()).unwrap().raw_u32()].as_slice());
+    expect_flow_void(g.try_update_region_row(r_root, rr));
+    let _ = ty_i32;
+
+    -- 场景 A：GPR 压力饱和（base=9 >= const_pressure_cap=9）-> 3 个候选常量全部拒提，0 外提防 spill！
+    let rep_sat = hoist_loop_invariants_with_lospre(g.ref, LospreConfig.X86_64_DEFAULT, 9u16).unwrap();
+    std.panic.assert_eq(rep_sat.pure_hoisted, 0u32);
+    std.panic.assert_eq(rep_sat.skipped_high_pressure, 3u32);
+    std.panic.assert_eq(g.region_of(c_magic_large).unwrap().raw_u32(), r_loop.raw_u32());
+
+    -- 场景 B：GPR 裕度充足（base=2 < 9）-> 大常量 + mulhi64 乘子 + 多用常量全部外提到 theta_nid 之前，单用小常量保留！
+    let rep_ok = hoist_loop_invariants_with_lospre(g.ref, LospreConfig.X86_64_DEFAULT, 2u16).unwrap();
+    verify_flow_graph(g.ref).unwrap();
+    std.panic.assert_eq(rep_ok.pure_hoisted, 3u32);
+    std.panic.assert_eq(g.region_of(c_magic_large).unwrap().raw_u32(), r_root.raw_u32());
+    std.panic.assert_eq(g.region_of(c_mulhi64).unwrap().raw_u32(), r_root.raw_u32());
+    std.panic.assert_eq(g.region_of(c_multi).unwrap().raw_u32(), r_root.raw_u32());
+    std.panic.assert_eq(g.region_of(c_small_single).unwrap().raw_u32(), r_loop.raw_u32());
+
+    -- 确认 3 个外提常量均严格排在 r_root 中 theta_nid 之前！
+    let rr_after = g.region_row(r_root).unwrap();
+    std.panic.assert_eq(rr_after.nodes.len_usize(), 4usize);
+    std.panic.assert_eq(g.extra_word(rr_after.nodes.start_usize() + 3usize).unwrap(), theta_nid.raw_u32());
+}
