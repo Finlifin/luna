@@ -16,6 +16,7 @@ where
     quote a: lift *A,
     quote b: lift *B,
     c: Type.vars.Closure,
+    requires repeatable(system_fn),
     requires separated(entities, column),
     outcomes
         modify(entities, column)
@@ -26,19 +27,38 @@ where
             and kill(.external)
             and system(),
 {
-    let invoke = system_fn.ref;
-    let entries = column.entries_slice();
-    for i in 0usize..entries.len() {
+    let count = column.len();
+    for i in 0usize..count {
+        let entries = column.entries_slice();
         let entry = entries[i];
         let key = entry.key();
-        let component = entry.value_ptr();
-        let _ =
-            entities
-                .with_ref(
-                    key,
-                    |row| {
-                        invoke.*(key, row, component);
-                    },
-                );
+        let row? = entities.get_ref(key) else { continue; }
+        system_fn(key, row, entry.value_ptr());
     }
+}
+
+test join_skips_recycled_generations {
+    var entities = SlotMap<usize>.new();
+    var column = SecondaryMap<usize>.new();
+    let old = entities.insert(1usize);
+    let live = entities.insert(2usize);
+    std.panic.assert(column.insert(old, 10usize).is_none());
+    std.panic.assert(column.insert(live, 20usize).is_none());
+    std.panic.assert(entities.remove(old).is_some());
+    let fresh = entities.insert(3usize);
+    let other = entities.insert(4usize);
+    std.panic.assert(column.insert(other, 40usize).is_none());
+    join(
+        entities.ref,
+        column.ref,
+        |key, row, amount| {
+            row.* += amount.*;
+            amount.* += 1usize;
+        },
+    );
+    std.panic.assert(entities.get(live).unwrap() == 22usize);
+    std.panic.assert(entities.get(other).unwrap() == 44usize);
+    std.panic.assert(entities.get(fresh).unwrap() == 3usize);
+    std.panic.assert(column.get(old).unwrap() == 10usize);
+    std.panic.assert(column.get(live).unwrap() == 21usize);
 }

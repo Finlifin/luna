@@ -66,7 +66,8 @@ pub struct SvgIcon {
     size: u16,
 }
 
-derive Clone, Copy, Eq, Debug for SvgIcon;
+derive Clone, Copy, Debug for SvgIcon;
+derive Eq.use(silver_layout.visual_eq) for SvgIcon;
 
 struct IconAsset {
     source: String,

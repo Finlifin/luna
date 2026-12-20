@@ -9,7 +9,21 @@ enum Policy {
     modal(u32),
 }
 
-derive Clone, Copy, Eq, Debug for Policy;
+derive Clone, Copy, Debug for Policy;
+
+impl Eq for Policy {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .passive => other.* matches .passive,
+            .modal(tag) => {
+                let .modal(id) = other.* else { return false; }
+                tag == id
+            },
+        }
+    }
+}
 
 -- The anchor and viewport use content coordinates, independent of window DPI.
 pub struct Overlay {

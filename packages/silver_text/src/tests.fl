@@ -686,3 +686,14 @@ test bounded_single_line_and_digit_metrics {
     }
     check(empty.glyph_count() == 0usize);
 }
+
+test style_key_compares_optional_width_and_packed_flags {
+    let base = TextStyle.new(16u16);
+    let narrow = base.ellipsize(20.0f32);
+    check(base != narrow);
+    check(narrow == base.ellipsize(20.0f32));
+    check(narrow != base.ellipsize(21.0f32));
+    var bold = narrow;
+    bold.flags.bold = true;
+    check(bold != narrow);
+}

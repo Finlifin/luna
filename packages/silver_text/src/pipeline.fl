@@ -35,7 +35,22 @@ pub struct TextRunFlags {
     italic: bool,
 }
 
-derive Clone, Copy, Eq for TextRunFlags;
+derive Clone, Copy for TextRunFlags;
+
+impl Eq for TextRunFlags {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool {
+        let a = self.*;
+        let b = other.*;
+        a.is_rtl == b.is_rtl
+            and a.has_combining == b.has_combining
+            and a.cjk_kinsoku == b.cjk_kinsoku
+            and a.monospace == b.monospace
+            and a.bold == b.bold
+            and a.italic == b.italic
+    }
+}
 
 pub struct TextStyle {
     tabular: bool = false,
@@ -47,7 +62,8 @@ pub struct TextStyle {
     flags: TextRunFlags,
 }
 
-derive Clone, Copy, Eq, Debug for TextStyle;
+derive Clone, Copy, Debug for TextStyle;
+derive Eq.use(silver_layout.visual_eq) for TextStyle;
 
 impl TextStyle {
     pub pure fn new(font_px: u16) -> Self {

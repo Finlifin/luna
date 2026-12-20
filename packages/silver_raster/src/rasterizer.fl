@@ -18,7 +18,8 @@ pub struct BackdropFilter {
     pub refraction: f32 = 0.0f32,
 }
 
-derive Clone, Copy, Eq, Debug for BackdropFilter;
+derive Clone, Copy, Debug for BackdropFilter;
+derive Eq.use(silver_layout.visual_eq) for BackdropFilter;
 
 impl BackdropFilter {
     pub fn scaled(self, scale: f32) -> Self {

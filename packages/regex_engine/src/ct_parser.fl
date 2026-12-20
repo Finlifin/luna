@@ -678,6 +678,9 @@ pure comptime fn CtCaptureTypes(pattern: str) -> List<Type> {
     out
 }
 
-pub pure comptime fn RegexCaptureType(pattern: str) -> Type {
+pub pure comptime fn RegexCaptureType(pattern: str) -> R: Type
+where
+    ensures Type.predicates.is_tuple(R),
+{
     Tuple<.Es = CtCaptureTypes(pattern)>
 }

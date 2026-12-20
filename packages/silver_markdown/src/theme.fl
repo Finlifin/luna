@@ -53,7 +53,8 @@ pub struct MarkdownMetrics {
     pub show_line_numbers: bool,
 }
 
-derive Clone, Copy, Eq, Debug for MarkdownMetrics;
+derive Clone, Copy, Debug for MarkdownMetrics;
+derive Eq.use(silver_layout.visual_eq) for MarkdownMetrics;
 
 impl MarkdownMetrics {
     pub pure fn standard() -> Self {

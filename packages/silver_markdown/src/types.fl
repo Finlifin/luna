@@ -119,7 +119,27 @@ pub struct InlineStyleBits {
     pub subscript: bool,
 }
 
-derive Clone, Copy, Eq for InlineStyleBits;
+derive Clone, Copy for InlineStyleBits;
+
+impl Eq for InlineStyleBits {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool {
+        let a = self.*;
+        let b = other.*;
+        a.bold == b.bold
+            and a.italic == b.italic
+            and a.code == b.code
+            and a.strikethrough == b.strikethrough
+            and a.underline == b.underline
+            and a.highlight == b.highlight
+            and a.link == b.link
+            and a.math == b.math
+            and a.kbd == b.kbd
+            and a.superscript == b.superscript
+            and a.subscript == b.subscript
+    }
+}
 
 impl InlineStyleBits {
     pub pure fn plain() -> Self {

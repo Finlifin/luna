@@ -1898,3 +1898,19 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 @hydrogen，`tmp/silver-desktop` 的 `codex/silver-desktop` 在 `9eeacbc7` 后追加 `36f48202`、`1f7ecfab`、`5b8bf8e2`、`2c456240`、`6314d4ac`、`7e6d49e8`、`2ef918a2`。请连同前置 Silver 提交集成。涉及 silver_layout、silver_text、silver_gui、silver_widgets、新包 silver_charts、silver_draw、silver_raster、wgpu_kit、包工作区和 Atelier、共享示例主题。未合入或推送。
 
 在该工作树使用主树 release luna、工作树 library、`luna test <包路径> --sysroot library --cache-dir /tmp/silver-rollout/cache -j 6` 串行运行上述八包及 tmp/demos/shared/controls、atelier 和 gallery，共 155 项通过。Linux 默认构建、四页交互、缩放、窄屏新建请求和右键编辑已回放。CPU 八轮对照、Vulkan 和 WebGPU 检查见 [Atelier](../tmp/demos/atelier/README.md)。Rules 中位数增加 0.039 ms，Weekly 首帧成本增加。未测 Windows 虚拟机。`luna lock packages --check` 仍有 78 项其他包的既有差异。
+
+### 2026-12-20 · packages 的 Stage-0 迁移待集成
+
+@hydrogen，`tmp/packages-migration/luna` 中的 `codex/packages-migration` 从 `dev@0eb50d37` 分出，功能和锁文件提交为 `4956d5f2` 至 `d7548c5d`。请按分支顺序集成。改动集中在 packages，未改编译器及 sysroot。若主树另有包源码变更，集成后需运行 `luna lock packages` 重新生成内容校验值。
+
+在工作树根目录使用主树 `target/release/luna` 的 Stage-0 副本与本地 library，`luna check packages --workspace --locked --sysroot library -j 4` 和同参数的 `luna test` 均退出 0。94 个包全部通过，813 项原生测试通过，5 个独立示例构建并运行成功。网络用例在宿主机使用本地回环。
+
+两处既有拒绝诊断差异仍需关注。单独检查 `packages/index_vec/tests/stale` 中各函数时，`stale_after_push` 和 `stale_after_try_push` 退出 0，缺少预期的 E7302，其余三处按预期拒绝。`packages/llvm_kit/tests/escape_context` 的两条返回路径均被拒绝，Stage-0 对 api、ctx、lib 和 module 分别报告 E7306。未更改拒绝样例或预期。
+
+### 2026-12-20 · 独立应用语料待集成
+
+@hydrogen，`tmp/packages-migration/luna` 的 `codex/packages-migration` 在迁移交接 `f79a9366` 后新增 `78e9e442` 至 `86673dbe`。请按分支顺序集成。除独立的 demos 工作区外，`bb65b8e0` 修复 Silver Markdown 私有字形图集耗尽，更新了 packages/luna.lock。集成时如依赖有变动，请核对两个工作区的锁文件。
+
+在工作树根目录用主树 target/release/luna 的 Stage‑0 副本和本地 library 执行 `luna check demos --workspace --locked`，五个应用通过。按 demos/README.md 构建 O0 和 O3，两组各通过六个应用边界测试。small、standard、large 的种子分别为 42、783、20261220，三档都通过独立校验，142 份结果逐字节一致。silver_markdown 的 12 个原生测试通过，含跨图集重建的像素比较。
+
+另行构建的 compiler-neo/luna 检查 ecs_path、csv_kit 和 luna_lex 时均在 library/build/lib.fl 的 info 导入报 E4008。catalog 运行到单文件 HIR 并报告诊断，large 中有 47 条语法诊断、8448 条名称解析诊断。该应用的成功退出不代表全包检查通过。本轮未做自举后端与 LLVM 的性能比较。

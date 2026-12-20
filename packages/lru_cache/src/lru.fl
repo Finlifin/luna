@@ -256,9 +256,13 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn peek_entry_at(*self, slot: ?NodeId) -> ?Tuple<K, V> {
+    fn peek_entry_at(*self, slot: ?NodeId) -> ?Tuple<K, V>
+    where
+        outcomes read(self),
+    {
         let id? = slot else { return null; }
-        let p? = self.nodes[id.index].payload else { return null; }
+        let node? = self.nodes.get_ref(id.index) else { return null; }
+        let p? = node.payload else { return null; }
         (p.key.*, p.value.*)
     }
 

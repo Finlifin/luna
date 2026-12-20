@@ -1,0 +1,249 @@
+use ecs_grid.{Cell, Grid}
+use ecs_path.FlowField;
+use std.prelude.*;
+
+const LOAD: usize = 128usize;
+
+struct Depot {
+    field: FlowField,
+    stock: usize,
+    reservations: usize,
+}
+
+enum Trip {
+    idle,
+    outbound(usize),
+    returning,
+}
+
+derive Copy, Clone for Trip;
+
+struct Store {
+    position: Cell,
+    demand: usize,
+    stock: usize,
+    trip: Trip,
+    trail: Vec<Cell>,
+}
+
+struct City {
+    grid: Grid,
+    depots: Vec<Depot>,
+    stores: Vec<Store>,
+
+    -- Each road admits a bounded number of arrivals per tick.
+    capacity: Vec<usize>,
+    arrivals: Vec<usize>,
+}
+
+struct Ledger {
+    produced: usize,
+    consumed: usize,
+    unmet: usize,
+    delivered: usize,
+    blocked: usize,
+}
+
+impl City {
+    fn load(source: str) -> ?Self {
+        var width = 0usize;
+        var height = 0usize;
+        var capacity = Vec<usize>.new();
+        var arrivals = Vec<usize>.new();
+        var stores = Vec<Store>.new();
+        var sites = Vec<Cell>.new();
+        for line in source.lines() {
+            if height == 0usize {
+                width = line.len();
+            }
+            return null while line.len() != width;
+            var x = 0usize;
+            for tile in line.chars() {
+                let here = Cell { x: x, y: height, z: 0usize }
+                var lanes = 1usize;
+                if tile == '#' {
+                    lanes = 0usize;
+                } else if tile == '=' {
+                    lanes = 4usize;
+                } else if tile == 'D' {
+                    sites.push(here);
+                    lanes = 2usize;
+                } else if tile >= '1' and tile <= '9' {
+                    stores
+                        .push(Store { position: here, demand: tile.as(u32).as(usize) - 48usize, stock: 0usize, trip: .idle, trail: Vec<Cell>.new() });
+                } else if tile != '.' {
+                    return null;
+                }
+                capacity.push(lanes);
+                arrivals.push(0usize);
+                x += 1usize;
+            }
+            height += 1usize;
+        }
+        return null while sites.is_empty() or stores.is_empty();
+        let grid = Grid.new(width, height, 1usize)?;
+        var depots = Vec<Depot>.new();
+        for i in 0usize..sites.len() {
+            var field = FlowField.new(grid);
+            let roads = capacity.as_slice();
+            let _ = field.rebuild(sites[i].*, |cell| roads[grid.index_of(cell).unwrap()].* > 0usize, |a, b| true);
+            depots.push(Depot { field: field, stock: 0usize, reservations: 0usize });
+        }
+        Self { grid: grid, depots: depots, stores: stores, capacity: capacity, arrivals: arrivals }
+    }
+
+    fn admit(*self, target: Cell) -> bool {
+        let index = self.grid.*.index_of(target).unwrap();
+        return false while self.arrivals[index].* >= self.capacity[index].*;
+        self.arrivals[index].* += 1usize;
+        true
+    }
+
+    -- Choose by round-trip distance plus the expected wait for production.
+    -- Reservations include trucks already travelling to this depot.
+    fn dispatch(*self, index: usize, rate: usize) {
+        let store = self.stores[index];
+        var best: ?usize = null;
+        var cost = 0usize;
+        for j in 0usize..self.depots.len() {
+            let depot = self.depots[j];
+            let route? = depot.field.route(store.position.*) else { continue; }
+            let need = (depot.reservations.* + 1usize) * LOAD;
+            let deficit = if need > depot.stock.* { need - depot.stock.* } else { 0usize }
+            let ready = (deficit + rate - 1usize) / rate;
+            let travel = route.distance;
+            let eta = travel + (if ready > travel { ready } else { travel }) + 1usize;
+            if best.is_none() or eta < cost {
+                cost = eta;
+                best = j;
+            }
+        }
+        let j? = best else { return; }
+        return while store.stock.* > cost * store.demand.*;
+        self.depots[j].reservations.* += 1usize;
+        store.trip.* = Trip.outbound(j);
+    }
+
+    fn advance(*self, index: usize, rate: usize, ledger: *Ledger) {
+        let store = self.stores[index];
+        let demand = store.demand.*;
+        let used = if demand < store.stock.* { demand } else { store.stock.* }
+        store.stock.* -= used;
+        ledger.consumed.* += used;
+        ledger.unmet.* += demand - used;
+        store.trip.* match {
+            .idle => self.dispatch(index, rate),
+            .outbound(j) => {
+                let depot = self.depots[j];
+                let route = depot.field.route(store.position.*).unwrap();
+                if route.distance == 0usize {
+                    return while depot.stock.* < LOAD;
+                    depot.stock.* -= LOAD;
+                    depot.reservations.* -= 1usize;
+                    store.trip.* = Trip.returning;
+                } else if self.admit(route.next) {
+                    store.trail.push(store.position.*);
+                    store.position.* = route.next;
+                } else {
+                    ledger.blocked.* += 1usize;
+                }
+            },
+            .returning => {
+                let target = store.trail.last().unwrap();
+                if not self.admit(target) {
+                    ledger.blocked.* += 1usize;
+                    return;
+                }
+                store.position.* = store.trail.pop().unwrap();
+                if store.trail.is_empty() {
+                    store.stock.* += LOAD;
+                    ledger.delivered.* += LOAD;
+                    store.trip.* = Trip.idle;
+                }
+            },
+        }
+    }
+
+    fn tick(*self, time: usize, rate: usize, ledger: *Ledger) {
+        for j in 0usize..self.depots.len() {
+            self.depots[j].stock.* += rate;
+            ledger.produced.* += rate;
+        }
+        for i in 0usize..self.arrivals.len() {
+            self.arrivals[i].* = 0usize;
+        }
+
+        -- Rotate contention priority independently of map scan order.
+        for i in 0usize..self.stores.len() {
+            self.advance((i + time) % self.stores.len(), rate, ledger);
+        }
+    }
+
+    fn snapshot(*self, tick: usize, ledger: *Ledger, report: *String) -> bool {
+        var available = 0usize;
+        var transit = 0usize;
+        var inventory = 0usize;
+        for j in 0usize..self.depots.len() {
+            available += self.depots[j].stock.*;
+        }
+        for i in 0usize..self.stores.len() {
+            let store = self.stores[i];
+            inventory += store.stock.*;
+            if store.trip.* matches .returning {
+                transit += LOAD;
+            }
+        }
+        return false while ledger.produced.* != available + transit + ledger.delivered.*;
+        return false while ledger.delivered.* != inventory + ledger.consumed.*;
+        report
+            .push_str(
+                std
+                    .fmt
+                    .format(
+                        "{},{},{},{},{},{},{},{},{}\n",
+                        tick,
+                        ledger.produced.*,
+                        available,
+                        transit,
+                        ledger.delivered.*,
+                        inventory,
+                        ledger.consumed.*,
+                        ledger.unmet.*,
+                        ledger.blocked.*,
+                    )
+                    .as_str(),
+            );
+        true
+    }
+}
+
+fn positive(text: str) -> ?usize {
+    let n = builtin.text.parse_u128_radix(text, 10u32)! {
+        _ => return null,
+    }
+    return null while n == 0u128 or n > 1000000u128;
+    n.as(usize)
+}
+
+pub fn main() -> i32 {
+    let args = std.env.args()! {
+        _ => return 1i32,
+    }
+    return 2i32 while args.len() != 5usize;
+    let ticks? = positive(args[2].as_str()) else { return 2i32; }
+    let rate? = positive(args[3].as_str()) else { return 2i32; }
+    let source = std.fs.read_to_string(args[1].as_str())! {
+        _ => return 3i32,
+    }
+    let city? = City.load(source.as_str()) else { return 4i32; }
+    var ledger = Ledger { produced: 0usize, consumed: 0usize, unmet: 0usize, delivered: 0usize, blocked: 0usize }
+    var report = String.from_str("tick,produced,depot,transit,delivered,inventory,consumed,unmet,blocked\n");
+    for t in 0usize..ticks {
+        city.tick(t, rate, ledger.ref);
+        return 5i32 while not city.snapshot(t + 1usize, ledger.ref, report.ref);
+    }
+    std.fs.write_str(args[4].as_str(), report.as_str())! {
+        _ => return 6i32,
+    }
+    0i32
+}

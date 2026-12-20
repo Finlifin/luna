@@ -1,0 +1,80 @@
+use silver_markdown.{MarkdownGpuRenderer, MarkdownTheme, parse_markdown}
+use std.prelude.*;
+
+fn dimension(text: str) -> ?u32 {
+    let n = builtin.text.parse_u128_radix(text, 10u32)! {
+        _ => return null,
+    }
+    return null while n < 128u128 or n > 4096u128;
+    n.as(u32)
+}
+
+-- Capture a document in viewport-sized steps. Silver clamps the last viewport
+-- to the bottom of the document, so record its actual position in the index.
+fn capture(source: str, prefix: str, width: u32, height: u32, theme: MarkdownTheme) -> i32 {
+    let doc = parse_markdown(source)! {
+        _ => return 4i32,
+    }
+    var view = MarkdownGpuRenderer.new_offscreen(width, height, .theme = theme)! {
+        _ => return 5i32,
+    }
+    view.prepare(doc.ref)! {
+        _ => return 5i32,
+    }
+    let extent = view.scene().total_height();
+    var index = String.from_str("frame,scroll_y,visible_blocks,text_runs,instances\n");
+    var frame = 0usize;
+    while true {
+        let y = frame.as(f32) * height.as(f32);
+        view.set_scroll_y(y);
+        view.render_frame() match {
+            error err => {
+                eprintln("folio frame {} failed with {format: .debug}", frame, err)! {
+                    _ => return 5i32,
+                }
+                return 5i32;
+            },
+            _! => {},
+        }
+        let pixels = view.encode_ppm_rgb();
+        let path = std.fmt.format("{}-{}.ppm", prefix, frame);
+        std.fs.write_bytes(path.as_str(), pixels.ref)! {
+            _ => return 6i32,
+        }
+        let stats = view.last_stats();
+        index
+            .push_str(
+                std
+                    .fmt
+                    .format("{},{},{},{},{}\n", frame, view.scroll_y(), stats.visible_blocks, stats.emitted_text_runs, stats.sdf_instances)
+                    .as_str(),
+            );
+        frame += 1usize;
+        if y + height.as(f32) >= extent {
+            break;
+        }
+    }
+    let manifest = std.fmt.format("{}.csv", prefix);
+    std.fs.write_str(manifest.as_str(), index.as_str())! {
+        _ => return 6i32,
+    }
+    0i32
+}
+
+pub fn main() -> i32 {
+    let args = std.env.args()! {
+        _ => return 1i32,
+    }
+    return 2i32 while args.len() != 6usize;
+    let width? = dimension(args[3].as_str()) else { return 2i32; }
+    let height? = dimension(args[4].as_str()) else { return 2i32; }
+    let theme = args[5].as_str() match {
+        "light" => MarkdownTheme.light(),
+        "dark" => MarkdownTheme.dark(),
+        _ => return 2i32,
+    }
+    let source = std.fs.read_to_string(args[1].as_str())! {
+        _ => return 3i32,
+    }
+    capture(source.as_str(), args[2].as_str(), width, height, theme)
+}

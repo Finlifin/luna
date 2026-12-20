@@ -220,6 +220,16 @@ pub typealias VkSurfaceKHR = VkHandle<SurfaceKhrTag>;
 pub typealias VkSwapchainKHR = VkHandle<SwapchainKhrTag>;
 
 -- ── C-ABI Structure Types, Formats, Image Layouts & Pass Ops ─────────────────
+-- Vulkan discriminants are sparse ABI codes, independent of declaration order.
+derive fn by_vk_code for Eq
+where
+    requires Type.predicates.is_enum(Self),
+{
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool = self.*.as(u32) == other.*.as(u32)
+}
+
 ^attrs.layout.base_type(u32)
 pub enum VkStructureType {
     application_info = 0,
@@ -243,7 +253,8 @@ pub enum VkStructureType {
     submit_info_2 = 1000314004,
 }
 
-derive Clone, Copy, Eq, Debug for VkStructureType;
+derive Clone, Copy, Debug for VkStructureType;
+derive Eq.use(by_vk_code) for VkStructureType;
 
 ^attrs.layout.base_type(u32)
 pub enum VkFormat {
@@ -257,7 +268,8 @@ pub enum VkFormat {
     d32_sfloat = 126,
 }
 
-derive Clone, Copy, Eq, Debug for VkFormat;
+derive Clone, Copy, Debug for VkFormat;
+derive Eq.use(by_vk_code) for VkFormat;
 
 ^attrs.layout.base_type(u32)
 pub enum VkImageLayout {
@@ -270,7 +282,8 @@ pub enum VkImageLayout {
     present_src_khr = 1000001002,
 }
 
-derive Clone, Copy, Eq, Debug for VkImageLayout;
+derive Clone, Copy, Debug for VkImageLayout;
+derive Eq.use(by_vk_code) for VkImageLayout;
 
 ^attrs.layout.base_type(u32)
 pub enum VkSharingMode {
@@ -278,14 +291,16 @@ pub enum VkSharingMode {
     concurrent = 1,
 }
 
-derive Clone, Copy, Eq, Debug for VkSharingMode;
+derive Clone, Copy, Debug for VkSharingMode;
+derive Eq.use(by_vk_code) for VkSharingMode;
 
 ^attrs.layout.base_type(u32)
 pub enum VkResolveMode {
     none = 0,
 }
 
-derive Clone, Copy, Eq, Debug for VkResolveMode;
+derive Clone, Copy, Debug for VkResolveMode;
+derive Eq.use(by_vk_code) for VkResolveMode;
 
 ^attrs.layout.base_type(u32)
 pub enum VkAttachmentLoadOp {
@@ -294,7 +309,8 @@ pub enum VkAttachmentLoadOp {
     dont_care = 2,
 }
 
-derive Clone, Copy, Eq, Debug for VkAttachmentLoadOp;
+derive Clone, Copy, Debug for VkAttachmentLoadOp;
+derive Eq.use(by_vk_code) for VkAttachmentLoadOp;
 
 ^attrs.layout.base_type(u32)
 pub enum VkAttachmentStoreOp {
@@ -302,7 +318,8 @@ pub enum VkAttachmentStoreOp {
     dont_care = 1,
 }
 
-derive Clone, Copy, Eq, Debug for VkAttachmentStoreOp;
+derive Clone, Copy, Debug for VkAttachmentStoreOp;
+derive Eq.use(by_vk_code) for VkAttachmentStoreOp;
 
 -- ── Type-Safe Bitflags (`VkFlags32<Tag>` & `VkFlags64<Tag>`) ─────────────────
 pure comptime fn ct_bit32(shift: u32) -> u32 {

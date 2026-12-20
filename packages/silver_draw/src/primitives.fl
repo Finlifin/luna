@@ -335,7 +335,8 @@ struct ShapeKey {
     scale: f32,
 }
 
-derive Clone, Copy, Eq for ShapeKey;
+derive Clone, Copy for ShapeKey;
+derive Eq.use(silver_layout.visual_eq) for ShapeKey;
 
 struct PositionedRun {
     shape: ?ShapeKey,

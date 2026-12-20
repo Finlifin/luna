@@ -133,7 +133,7 @@ where
     if len == 0usize {
         return error WireErr.IncompleteFrame;
     }
-    let base = unsafe { input.ptr() };
+    let base = unsafe { input.ptr() }
     let line_end = unsafe { scan_crlf_line(base, 0usize, len) }!;
     let sp1 = unsafe { find_byte_range_raw(base, 0usize, line_end, 32u8) }
     if sp1 >= line_end {
@@ -189,7 +189,7 @@ where
     if len == 0usize {
         return error WireErr.IncompleteFrame;
     }
-    let base = unsafe { input.ptr() };
+    let base = unsafe { input.ptr() }
     let line_end = unsafe { scan_crlf_line(base, 0usize, len) }!;
     let sp1 = unsafe { find_byte_range_raw(base, 0usize, line_end, 32u8) }
     if sp1 >= line_end {
@@ -219,7 +219,7 @@ where
     quote alloc: lift *A,
 {
     let buf = headers.storage_str();
-    let base = unsafe { buf.ptr() };
+    let base = unsafe { buf.ptr() }
     let hcount = headers.len();
     var i: usize = 0usize;
     while i < hcount {
@@ -347,7 +347,7 @@ fn parse_content_length_decimal(raw: str) -> !WireErr usize {
     if n == 0usize {
         return error WireErr.ProtocolViolation;
     }
-    let base = unsafe { raw.ptr() };
+    let base = unsafe { raw.ptr() }
     var acc: usize = 0usize;
     var i: usize = 0usize;
     while i < n {
@@ -428,8 +428,12 @@ impl ResponseIovec {
         self.total_bytes.*
     }
 
-    pub fn as_slices(*self) -> &self Slice<IoSlice> {
-        unsafe { Slice<IoSlice>.from_raw_parts(self.slices.as_ptr().addr(), self.count.*) }
+    pub fn as_slices(*self) -> &self Slice<IoSlice>
+    where
+        outcomes read(self) and system(),
+    {
+        let all = self.slices.as_slice();
+        all.slice(0usize, self.count.*).unwrap()
     }
 }
 

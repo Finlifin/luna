@@ -669,5 +669,6 @@ test http1_streaming_split_packets_keepalive_pipelining_and_writev_iovec {
     }
     assert_true(empty.count() == 1usize);
     assert_true(empty.total_bytes() == head_buf2.len() - prefix);
-    assert_true(empty.as_slices()[0].*.as_addr() == head_buf2.as_addr() + prefix);
+    let headers = empty.as_slices();
+    assert_true(headers[0].*.as_addr() == head_buf2.as_addr() + prefix);
 }
