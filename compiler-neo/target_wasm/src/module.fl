@@ -123,7 +123,7 @@ where
     memories: Vec<Limits, .A = A, .allocator = allocator>,
     globals: Vec<WasmGlobalDesc, .A = A, .allocator = allocator>,
     exports: Vec<WasmExport, .A = A, .allocator = allocator>,
-    start_func: WasmFuncId,
+    start_func: ?WasmFuncId,
     elements: Vec<WasmElemSegment, .A = A, .allocator = allocator>,
     codes: Vec<WasmFuncBody<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
     data_segments: Vec<WasmDataSegment, .A = A, .allocator = allocator>,
@@ -217,7 +217,7 @@ where
             memories: Vec<Limits, .A = A, .allocator = alloc>.new(),
             globals: Vec<WasmGlobalDesc, .A = A, .allocator = alloc>.new(),
             exports: Vec<WasmExport, .A = A, .allocator = alloc>.new(),
-            start_func: WasmFuncId.invalid(),
+            start_func: null,
             elements: Vec<WasmElemSegment, .A = A, .allocator = alloc>.new(),
             codes: Vec<WasmFuncBody<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
             data_segments: Vec<WasmDataSegment, .A = A, .allocator = alloc>.new(),
@@ -248,10 +248,7 @@ where
 
     pub fn custom_count(*self) -> usize = self.custom_sections.len();
 
-    pub fn start_func_id(*self) -> ?WasmFuncId {
-        return null while self.start_func.*.is_invalid();
-        self.start_func.*
-    }
+    pub fn start_func_id(*self) -> ?WasmFuncId = self.start_func.*;
 
     pub fn type_at(*self, idx: usize) -> ?FuncType = self.types.get(idx);
 
@@ -665,9 +662,8 @@ where
     -}
     pub fn validate_tier1_sandbox(*self) -> !WasmErr void {
         return error WasmErr.SandboxViolation while not self.imports.is_empty();
-        if self.start_func.*.is_valid() {
-            return error WasmErr.InvalidFuncIndex while self.start_func.*.index()
-                >= self.total_func_count();
+        if self.start_func.* is sf? do {
+            return error WasmErr.InvalidFuncIndex while sf.index() >= self.total_func_count();
         }
     }
 
@@ -827,9 +823,9 @@ where
             }
             try_emit_section<.A = A, .alloc = alloc>(out, SectionId.export_sec, payload.as_slice())!;
         }
-        if self.start_func.*.is_valid() {
+        if self.start_func.* is sf? do {
             payload.clear();
-            try_encode_uleb32<.A = A, .alloc = alloc>(payload, self.start_func.*.raw_u32())!;
+            try_encode_uleb32<.A = A, .alloc = alloc>(payload, sf.raw_u32())!;
             try_emit_section<.A = A, .alloc = alloc>(out, SectionId.start_sec, payload.as_slice())!;
         }
         if not self.elements.is_empty() {

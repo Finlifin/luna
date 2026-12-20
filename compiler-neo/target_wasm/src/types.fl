@@ -9,12 +9,11 @@ use std.hash.{Hash, Hasher}
 use std.prelude.*;
 use std.sync.{Send, Sync}
 
--- Uniform dense 32-bit handle (`invalid: 0xFFFF_FFFF, at: 0..0xFFFF_FFFF`, 4B compact).
+-- Strictly valid dense 32-bit handle (`at: 0..0xFFFF_FFFF`; `0xFFFF_FFFF` reserved as automatic `?WasmId` niche, 4B compact).
 ^attrs.layout.base_type(u32)
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 enum WasmDenseU32 {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -70,10 +69,6 @@ unsafe impl Send for WasmId<Tag> where Tag {}
 unsafe impl Sync for WasmId<Tag> where Tag {}
 
 impl WasmId<Tag> where Tag {
-    pub const INVALID: Self = Self { raw: WasmDenseU32.invalid }
-
-    pub pure fn invalid() -> Self = Self { raw: WasmDenseU32.invalid }
-
     pub pure fn new(raw: u32) -> ?Self {
         return null while raw == 0xFFFF_FFFFu32;
         Self { raw: WasmDenseU32.at(raw) }
@@ -83,10 +78,6 @@ impl WasmId<Tag> where Tag {
         return null while i >= 0xFFFF_FFFFusize;
         Self { raw: WasmDenseU32.at(i.as(u32)) }
     }
-
-    pub pure fn is_valid(self) -> bool = self.raw != WasmDenseU32.invalid;
-
-    pub pure fn is_invalid(self) -> bool = self.raw == WasmDenseU32.invalid;
 
     pub pure fn raw_u32(self) -> u32 = self.raw'bitvec.as(u32);
 

@@ -1,11 +1,11 @@
 {-
-    `luna_egraph.ids` — `discrete_tag` 紧凑密集句柄家族（作者规范三路模式变体）。
+    `luna_egraph.ids` — `discrete_tag` 紧凑密集有效句柄家族（零开销自动 niche `?Id`）。
 
     核心不变量（`flurry-dod-programming` §1）：
-    - `Type.size_of(AeNodeId) == 4usize`（`invalid: 0xFFFF_FFFF, at: 0..0xFFFF_FFFF`）
-    - `Type.size_of(EClassId) == 4usize`（`invalid: 0xFFFF_FFFF, at: 0..0xFFFF_FFFF`）
-    - `Type.size_of(ENodeId) == 4usize`（`invalid: 0xFFFF_FFFF, at: 0..0xFFFF_FFFF`）
-    - `Type.size_of(SlotId) == 2usize`（`invalid: 0xFFFF, at: 0..0xFFFF`，直接替代 SoA 中的 `?SlotId`！）
+    - `Type.size_of(AeNodeId) == Type.size_of(?AeNodeId) == 4usize`（`at: 0..0xFFFF_FFFF`，`0xFFFF_FFFF` 自动作为 `?AeNodeId` 的 `null` niche）
+    - `Type.size_of(EClassId) == Type.size_of(?EClassId) == 4usize`（`at: 0..0xFFFF_FFFF`）
+    - `Type.size_of(ENodeId) == Type.size_of(?ENodeId) == 4usize`（`at: 0..0xFFFF_FFFF`）
+    - `Type.size_of(SlotId) == Type.size_of(?SlotId) == 2usize`（`at: 0..0xFFFF`，`0xFFFF` 自动作为 `?SlotId` 的 `null` niche）
 -}
 use builtin.fmt.{ByteWriter, Debug}
 use std.hash.{Hash, Hasher}
@@ -16,7 +16,6 @@ use std.sync.{Send, Sync}
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum AeNodeId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -68,14 +67,6 @@ impl AeNodeId {
         Self.at(i.as(u32))
     }
 
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
-
-    pub pure fn is_invalid(self) -> bool = self matches .invalid;
-
-    pub pure fn to_opt(self) -> ?Self = if self matches .invalid { null } else { self }
-
-    pub pure fn from_opt(opt: ?Self) -> Self = if opt is id? do { id } else { Self.invalid }
-
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
@@ -85,7 +76,6 @@ impl AeNodeId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum EClassId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -137,14 +127,6 @@ impl EClassId {
         Self.at(i.as(u32))
     }
 
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
-
-    pub pure fn is_invalid(self) -> bool = self matches .invalid;
-
-    pub pure fn to_opt(self) -> ?Self = if self matches .invalid { null } else { self }
-
-    pub pure fn from_opt(opt: ?Self) -> Self = if opt is id? do { id } else { Self.invalid }
-
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
@@ -154,7 +136,6 @@ impl EClassId {
 ^attrs.layout.width(32)
 ^attrs.layout.discrete_tag
 pub enum ENodeId {
-    invalid: 0xFFFF_FFFF,
     at: 0..0xFFFF_FFFF,
 }
 
@@ -206,14 +187,6 @@ impl ENodeId {
         Self.at(i.as(u32))
     }
 
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
-
-    pub pure fn is_invalid(self) -> bool = self matches .invalid;
-
-    pub pure fn to_opt(self) -> ?Self = if self matches .invalid { null } else { self }
-
-    pub pure fn from_opt(opt: ?Self) -> Self = if opt is id? do { id } else { Self.invalid }
-
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
@@ -223,7 +196,6 @@ impl ENodeId {
 ^attrs.layout.width(16)
 ^attrs.layout.discrete_tag
 pub enum SlotId {
-    invalid: 0xFFFF,
     at: 0..0xFFFF,
 }
 
@@ -274,14 +246,6 @@ impl SlotId {
         return null while i >= 0xFFFFusize;
         Self.at(i.as(u16))
     }
-
-    pub pure fn is_valid(self) -> bool = not (self matches .invalid);
-
-    pub pure fn is_invalid(self) -> bool = self matches .invalid;
-
-    pub pure fn to_opt(self) -> ?Self = if self matches .invalid { null } else { self }
-
-    pub pure fn from_opt(opt: ?Self) -> Self = if opt is id? do { id } else { Self.invalid }
 
     pub pure fn raw_u16(self) -> u16 = self'bitvec.as(u16);
 

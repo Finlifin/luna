@@ -60,9 +60,9 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    -- Compact 4B dense tables using `WasmLocalId.INVALID` sentinel (zero `?Id` tag overhead).
-    arg_to_local: Vec<WasmLocalId, .A = A, .allocator = allocator>,
-    node_to_local: Vec<WasmLocalId, .A = A, .allocator = allocator>,
+    -- Compact 4B zero-cost optional tables (`Type.size_of(?WasmLocalId) == 4usize`).
+    arg_to_local: Vec<?WasmLocalId, .A = A, .allocator = allocator>,
+    node_to_local: Vec<?WasmLocalId, .A = A, .allocator = allocator>,
     ret_local: WasmLocalId,
     last_written: WasmLocalId,
     enable_simd128: bool,
@@ -70,9 +70,9 @@ where
     loop_break_depth: ?u32,
 
     -- Dynamic shadow-stack frame state (call/recursion-safe `$sp` global).
-    sp_global: WasmGlobalId,
-    saved_sp_local: WasmLocalId,
-    frame_base_local: WasmLocalId,
+    sp_global: ?WasmGlobalId,
+    saved_sp_local: ?WasmLocalId,
+    frame_base_local: ?WasmLocalId,
     frame_cursor: u32,
 
     -- Multi-output `region_out` local table `(owner_slot, out_idx >= 1) -> WasmLocalId`.
@@ -102,11 +102,7 @@ where
     }
 
     fn try_emit_frame_base(*self, body: *WasmFuncBody<.A = A, .allocator = alloc>) -> !AllocErr void {
-        if self.frame_base_local.*.is_valid() {
-            body.try_local_get(self.frame_base_local.*)
-        } else {
-            body.try_i32_const(16i32)
-        }
+        if self.frame_base_local.* is fb? do { body.try_local_get(fb) } else { body.try_i32_const(16i32) }
     }
 
     fn try_emit_slot_addr_i32(
@@ -131,14 +127,16 @@ where
     }
 
     fn try_emit_restore_sp(*self, body: *WasmFuncBody<.A = A, .allocator = alloc>) -> !AllocErr void {
-        if self.sp_global.*.is_valid() and self.saved_sp_local.*.is_valid() {
-            body.try_local_get(self.saved_sp_local.*)!;
-            body.try_global_set(self.sp_global.*)!;
+        if self.sp_global.* is sp_g? do {
+            if self.saved_sp_local.* is saved? do {
+                body.try_local_get(saved)!;
+                body.try_global_set(sp_g)!;
+            }
         }
     }
 
     fn try_ensure_in_table_ty(
-        table: *Vec<WasmLocalId, .A = A, .allocator = alloc>,
+        table: *Vec<?WasmLocalId, .A = A, .allocator = alloc>,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
         slot: usize,
         ty: ValType,
@@ -147,25 +145,26 @@ where
             let need = slot + 1usize - table.len();
             table.try_reserve(need)!;
             for _ in 0usize..need {
-                table.try_push(WasmLocalId.invalid())!;
+                table.try_push(null)!;
             }
         }
-        let existing = table.get(slot).unwrap();
-        return existing while existing.is_valid();
+        if table.get(slot).unwrap() is existing? do {
+            return existing;
+        }
         let local = body.try_alloc_local(ty)!;
         table.set(slot, local);
         local
     }
 
     fn try_ensure_in_table(
-        table: *Vec<WasmLocalId, .A = A, .allocator = alloc>,
+        table: *Vec<?WasmLocalId, .A = A, .allocator = alloc>,
         body: *WasmFuncBody<.A = A, .allocator = alloc>,
         slot: usize,
     ) -> ![AllocErr, WasmErr] WasmLocalId =
         Self.try_ensure_in_table_ty(table, body, slot, ValType.i64);
 
     fn try_bind_in_table(
-        table: *Vec<WasmLocalId, .A = A, .allocator = alloc>,
+        table: *Vec<?WasmLocalId, .A = A, .allocator = alloc>,
         slot: usize,
         local: WasmLocalId,
     ) -> !AllocErr void {
@@ -173,7 +172,7 @@ where
             let need = slot + 1usize - table.len();
             table.try_reserve(need)!;
             for _ in 0usize..need {
-                table.try_push(WasmLocalId.invalid())!;
+                table.try_push(null)!;
             }
         }
         table.set(slot, local);
@@ -420,9 +419,9 @@ where
 
     -- Call/recursion-safe dynamic shadow-stack `$sp` prologue when frame slots are needed.
     let frame_bytes = compute_wasm_frame_bytes(graph);
-    var sp_global = WasmGlobalId.invalid();
-    var saved_sp_local = WasmLocalId.invalid();
-    var frame_base_local = WasmLocalId.invalid();
+    var sp_global: ?WasmGlobalId = null;
+    var saved_sp_local: ?WasmLocalId = null;
+    var frame_base_local: ?WasmLocalId = null;
     if frame_bytes > 0u32 {
         let init_pages = if config.initial_mem_pages == 0u32 { 1u32 } else { config.initial_mem_pages }
         let sp_g = module.try_add_global(ValType.i32, true, init_pages.as(i64) * 65536i64)!;
@@ -440,8 +439,8 @@ where
     }
 
     var ctx = WasmLowerCtx<.A = A, .allocator = alloc> {
-        arg_to_local: Vec<WasmLocalId, .A = A, .allocator = alloc>.new(),
-        node_to_local: Vec<WasmLocalId, .A = A, .allocator = alloc>.new(),
+        arg_to_local: Vec<?WasmLocalId, .A = A, .allocator = alloc>.new(),
+        node_to_local: Vec<?WasmLocalId, .A = A, .allocator = alloc>.new(),
         ret_local: ret_local,
         last_written: ret_local,
         enable_simd128: config.enable_simd128,

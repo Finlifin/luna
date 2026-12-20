@@ -110,14 +110,18 @@ fn assert_balanced_parens(text: str) {
 
 test wasm_zero_niche_handles {
     std.panic.assert_eq(Type.size_of(WasmTypeId), 4usize);
+    std.panic.assert_eq(Type.size_of(?WasmTypeId), 4usize);
     std.panic.assert_eq(Type.size_of(WasmFuncId), 4usize);
+    std.panic.assert_eq(Type.size_of(?WasmFuncId), 4usize);
     std.panic.assert_eq(Type.size_of(WasmLocalId), 4usize);
+    std.panic.assert_eq(Type.size_of(?WasmLocalId), 4usize);
     std.panic.assert_eq(Type.size_of(WasmGlobalId), 4usize);
+    std.panic.assert_eq(Type.size_of(?WasmGlobalId), 4usize);
     std.panic.assert_eq(Type.size_of(WasmMemoryId), 4usize);
-    std.panic.assert(WasmFuncId.invalid().is_invalid());
+    std.panic.assert_eq(Type.size_of(?WasmMemoryId), 4usize);
     std.panic.assert(WasmFuncId.new(0xFFFF_FFFFu32).is_none());
     std.panic.assert(WasmFuncId.new(0x8000_0000u32).is_some());
-    std.panic.assert(WasmLocalId.new(42u32).unwrap().is_valid());
+    std.panic.assert_eq(WasmLocalId.new(42u32).unwrap().index(), 42usize);
 
     std.panic.assert_eq(Type.size_of(ValType), 1usize);
     std.panic.assert_eq(Type.size_of(?ValType), 1usize);
