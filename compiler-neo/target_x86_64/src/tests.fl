@@ -70,7 +70,11 @@ use luna_mach_ir.{
     VReg,
     allocate_chordal,
     allocate_hybrid_3tier,
+    apply_post_ra_schedule,
+    materialize_spills_and_remats,
     propagate_ssa_mach_copies,
+    schedule_post_ra,
+    schedule_pre_ra,
     verify_allocation,
 }
 use luna_pipeline.{
@@ -11624,4 +11628,247 @@ test fixed_def_live_across_consecutive_calls_and_div_rem_hybrid_ra_e2e {
         _ => std.panic.panic("div_rem live-across-call emit failed"),
     }
     std.panic.assert(out_div.code_bytes >= 24usize);
+}
+
+fn test_default_pre_ra_latency(_raw_op: u16) -> u16 = 1u16;
+
+test entry_abi_args_contiguous_prefix_pinned_across_sched_and_hybrid_ra_e2e {
+    -- Reproduces `#874` (`flurry_arm_1` 5-arg shape): `arg0=frame, arg1=ctx (UNUSED!), arg2=args, arg3=cont, arg4=out`.
+    -- Verifies two-pass ISel emits all 5 `nop [fixed_def]` contiguously at `b0[0..5]` BEFORE `mov_rr64 [is_copy]`,
+    -- and that `schedule_pre_ra` + `allocate_hybrid_3tier` + `verify_allocation` + `schedule_post_ra` keep
+    -- all 5 pinned at `b0[0..5]` with zero clobbered incoming args!
+    var pool = SemanticPool.new();
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let key = make_test_cgu_key();
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    let st = [StateChainId.root_io];
+
+    var g = FlowGraph.new(key.physical, SymId.empty);
+    let a0 = g.alloc_region_arg_val().unwrap();
+    let a1_unused = g.alloc_region_arg_val().unwrap();
+    let a2 = g.alloc_region_arg_val().unwrap();
+    let a3 = g.alloc_region_arg_val().unwrap();
+    let a4 = g.alloc_region_arg_val().unwrap();
+    let root_rid =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: PurityTier.p1,
+                    owner_node: null,
+                    parent: null,
+                    args: g
+                        .push_extra_words(
+                            [a0.raw_u32(), a1_unused.raw_u32(), a2.raw_u32(), a3.raw_u32(), a4.raw_u32()]
+                                .as_slice(),
+                        ),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root_rid;
+
+    let n_ld =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_load,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: root_rid,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [a0].as_slice(),
+                            st.as_slice(),
+                            [ty_u64].as_slice(),
+                            st.as_slice(),
+                            [112u32, 8u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_ld = FlowValId.out_at(n_ld.raw_u32()).unwrap();
+    let n_add =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [v_ld, a2].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_u64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.int_add.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_add = FlowValId.out_at(n_add.raw_u32()).unwrap();
+    let n_call =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .apply_direct,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: root_rid,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [a3, v_add, a4].as_slice(),
+                            st.as_slice(),
+                            [ty_u64].as_slice(),
+                            st.as_slice(),
+                            [5u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_call = FlowValId.out_at(n_call.raw_u32()).unwrap();
+    let n_sum =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [v_call, a3].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_u64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [FlowIntBinOp.int_add.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_sum = FlowValId.out_at(n_sum.raw_u32()).unwrap();
+    let n_ret =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [v_sum].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            Slice<TypeId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            Slice<u32>.empty(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var rrow = g.region_row(root_rid).unwrap();
+    rrow.nodes =
+        g
+            .push_extra_words(
+                [n_ld.raw_u32(), n_add.raw_u32(), n_call.raw_u32(), n_sum.raw_u32(), n_ret.raw_u32()]
+                    .as_slice(),
+            );
+    g.try_update_region_row(root_rid, rrow)! {
+        _ => std.panic.panic("update 5-arg root failed"),
+    }
+
+    var mfunc = lower_flow_to_mach_x86(g.ref, IselConfig { certified_max_frame: 256u32 })! {
+        _ => std.panic.panic("5-arg ISel failed"),
+    }
+    let b0 = MachBlockId.from_index(0usize).unwrap();
+    let init_insts = mfunc.block_inst_slice(b0);
+    std.panic.assert(init_insts.len() >= 10usize);
+
+    -- Verify all 5 `nop [fixed_def]` are contiguous at `b0[0..5]` BEFORE all 5 `mov_rr64 [is_copy]` at `b0[5..10]`!
+    for i in 0usize..5usize {
+        let row = mfunc.inst_row(init_insts[i].*).unwrap();
+        std.panic.assert_eq(row.opcode, X86MachOp.nop.code());
+        let ops = mfunc.inst_operands(init_insts[i].*);
+        std.panic.assert_eq(ops.len(), 1usize);
+        std.panic.assert(ops[0usize].*.as_fixed_preg().is_some());
+    }
+    for i in 5usize..10usize {
+        let row = mfunc.inst_row(init_insts[i].*).unwrap();
+        std.panic.assert_eq(row.opcode, X86MachOp.mov_rr64.code());
+        std.panic.assert(row.flags.is_copy);
+    }
+
+    let _cp = propagate_ssa_mach_copies(mfunc.ref)! {
+        _ => std.panic.panic("5-arg copy_prop failed"),
+    }
+    let pre = schedule_pre_ra(mfunc.ref, b0, target, test_default_pre_ra_latency)! {
+        _ => std.panic.panic("5-arg schedule_pre_ra failed"),
+    }
+    let blk0 = mfunc.blocks.get(0usize).unwrap();
+    let b0_start = blk0.insts.start_usize();
+    for i in 0usize..pre.order.len() {
+        mfunc.block_insts.set(b0_start + i, pre.order.get(i).unwrap());
+    }
+
+    -- After `schedule_pre_ra`, all 5 `nop [fixed_def]` MUST remain at `b0[0..5]`!
+    let pre_insts = mfunc.block_inst_slice(b0);
+    for i in 0usize..5usize {
+        let row = mfunc.inst_row(pre_insts[i].*).unwrap();
+        std.panic.assert_eq(row.opcode, X86MachOp.nop.code());
+    }
+
+    let _ra = allocate_hybrid_3tier(
+        mfunc.ref,
+        target,
+        MicroArchProfile.zen4_5,
+        test_default_sched_desc,
+        .spl_cfg = SplDpConfig {},
+    )! {
+        _ => std.panic.panic("5-arg hybrid_ra failed"),
+    }
+    let _mat = materialize_spills_and_remats(mfunc.ref, target)! {
+        _ => std.panic.panic("5-arg materialize_spills failed"),
+    }
+    verify_allocation(mfunc.ref, target)! {
+        _ => std.panic.panic("5-arg verify_allocation pre-post_sched failed"),
+    }
+    let post = schedule_post_ra(
+        mfunc.ref,
+        b0,
+        MicroArchProfile.zen4_5,
+        test_default_sched_desc,
+        .target = target,
+    )! {
+        _ => std.panic.panic("5-arg schedule_post_ra failed"),
+    }
+    apply_post_ra_schedule(mfunc.ref, b0, post.ref);
+    verify_allocation(mfunc.ref, target)! {
+        _ => std.panic.panic("5-arg verify_allocation post-post_sched failed"),
+    }
+    let post_insts = mfunc.block_inst_slice(b0);
+    for i in 0usize..5usize {
+        let row = mfunc.inst_row(post_insts[i].*).unwrap();
+        std.panic.assert_eq(row.opcode, X86MachOp.nop.code());
+    }
+    let out = emit_mach_func_x86(
+        mfunc.ref,
+        EmitMachConfig { key: key, hydrate_group: HydrateGroupId.primary, target: target },
+    )! {
+        _ => std.panic.panic("5-arg emit_mach failed"),
+    }
+    std.panic.assert(out.code_bytes >= 20usize);
 }
