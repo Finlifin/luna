@@ -2121,3 +2121,121 @@ test wave11_unsafe_ffi_indirect_call_allows_local_ptr_only_in_unsafe_and_rejects
                 matches error VerifyErr.StackEscape(_),
         );
 }
+
+-- ── Wave 14 (Optional-pointer view calls & indexed trait_effect witness) ─────
+test wave14_contracts_accept_optional_pointer_calls_and_indexed_trait_effect_witness {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let ptr_u32 = ptr_of(fc, TermId.ty_u32);
+    let opt_ptr_u32 = fc.pool.alloc_term(RawTermTag.optional, ptr_u32.core.raw_u32());
+    let opt_u32 = fc.pool.alloc_term(RawTermTag.optional, TermId.ty_u32.raw_u32());
+    let formal0 = fc.pool.try_bound(0u32, 0u32, 2u32).unwrap();
+    let reach_opt_words = [opt_ptr_u32.raw_u32(), TermId.ty_reachability.raw_u32(), formal0.raw_u32()];
+    let reach_opt_ptr = ty(fc.pool.intern(RawTermTag.refinement, 0u32, reach_opt_words.as_slice()));
+    let eff_ty = ty(TermId.ty_memory_effect);
+
+    -- 1. `let lopt: &self ?*u32 = observe_variant_field_ptr(Self, self, 0, 0); read(lopt)` succeeds.
+    let eq_decl = fc.decls.add(.exported = true);
+    let obs_decl = fc.decls.add(.exported = true);
+    var b1 = BodyIrBuilder.new(eq_decl);
+    let p_self = b1.push_local(param_meta(ptr_u32)).unwrap();
+    let lopt = b1.push_local(local_meta(reach_opt_ptr, .mutable = false)).unwrap();
+    let r_self = b1.local_read(p_self).unwrap();
+    let t_arg = b1.push_expr(RawOp.type_value, TermId.ty_u32.raw_u32().as(u64), ty(TermId.ty_type));
+    let v_arg = b1.push_expr(RawOp.lit_u64, 0u64, ty(TermId.ty_usize));
+    let f_arg = b1.push_expr(RawOp.lit_u64, 0u64, ty(TermId.ty_usize));
+    let fn_obs = b1.push_expr(RawOp.function, obs_decl.raw_u32().as(u64), ty(TermId.ty_unit));
+    let obs_args = [t_arg, r_self, v_arg, f_arg];
+    let obs_call = b1.call(fn_obs, obs_args.as_slice(), reach_opt_ptr).unwrap();
+    let st_lopt = b1.push_expr(RawOp.let_op, pack2(lopt.raw_u32(), obs_call.raw_u32()), ty(TermId.ty_unit));
+    let r_lopt = b1.local_read(lopt).unwrap();
+    let rd_pkt = [BodyOperand.expr(r_lopt), .word(u32.MAX)];
+    let rd_eff = b1.packet_expr(RawOp.mem_effect_atomic, .word(0u32), rd_pkt.as_slice(), eff_ty).unwrap();
+    let sm1 = [st_lopt];
+    let blk1 = b1.block(sm1.as_slice(), rd_eff, eff_ty).unwrap();
+    let ret1 = b1.push_expr(RawOp.unit, 0u64, ty(TermId.ty_unit));
+    let out1 = [blk1];
+    var c1 = BodyContracts.EMPTY;
+    c1.outcomes_exprs = b1.push_exprs(out1.as_slice()).unwrap();
+    b1.set_contracts(c1).unwrap();
+    let body1 = b1.finish(ret1).unwrap();
+    let words1 = contracts.public_contract(body1.ref, .pool = fc.pool).unwrap();
+    var dec1 = oracle.Draft.seed();
+    dec1.decode(words1.as_slice()).unwrap();
+    std
+        .panic
+        .assert(
+            Fact { action: .read, place: Place { root: .param, ordinal: 0u32 } }
+                .permits(dec1.facts.as_slice()),
+        );
+
+    -- 2. Negative control: call returning `?u32` (optional scalar, not pointer) STILL fails `CfgMalformed`.
+    let bad_decl = fc.decls.add(.exported = true);
+    var b2 = BodyIrBuilder.new(bad_decl);
+    let p_self2 = b2.push_local(param_meta(ptr_u32)).unwrap();
+    let lbad = b2.push_local(local_meta(ty(opt_u32), .mutable = false)).unwrap();
+    let r_self2 = b2.local_read(p_self2).unwrap();
+    let fn_bad = b2.push_expr(RawOp.function, obs_decl.raw_u32().as(u64), ty(TermId.ty_unit));
+    let bad_args = [r_self2];
+    let bad_call = b2.call(fn_bad, bad_args.as_slice(), ty(opt_u32)).unwrap();
+    let st_bad = b2.push_expr(RawOp.let_op, pack2(lbad.raw_u32(), bad_call.raw_u32()), ty(TermId.ty_unit));
+    let r_bad = b2.local_read(lbad).unwrap();
+    let rd_bad_pkt = [BodyOperand.expr(r_bad), .word(u32.MAX)];
+    let rd_bad =
+        b2.packet_expr(RawOp.mem_effect_atomic, .word(0u32), rd_bad_pkt.as_slice(), eff_ty).unwrap();
+    let sm2 = [st_bad];
+    let blk2 = b2.block(sm2.as_slice(), rd_bad, eff_ty).unwrap();
+    let ret2 = b2.push_expr(RawOp.unit, 0u64, ty(TermId.ty_unit));
+    let out2 = [blk2];
+    var c2 = BodyContracts.EMPTY;
+    c2.outcomes_exprs = b2.push_exprs(out2.as_slice()).unwrap();
+    b2.set_contracts(c2).unwrap();
+    let body2 = b2.finish(ret2).unwrap();
+    std
+        .panic
+        .assert(contracts.public_contract(body2.ref, .pool = fc.pool) matches error VerifyErr.CfgMalformed);
+
+    -- 3. Bodyless trait method (`Eq.eq`) with BOTH positional and indexed `.call_witness` decodes `.trait_effect`.
+    let iface = fc.decls.add();
+    let eq_eff_decl = fc.decls.add(.exported = true);
+    let trait_eq_decl = fc.decls.add(.exported = true);
+    var b3 = BodyIrBuilder.new(trait_eq_decl);
+    let p0 = b3.push_local(param_meta(ptr_u32)).unwrap();
+    let p1 = b3.push_local(param_meta(ptr_u32)).unwrap();
+    let w_slot = b3.push_witness(witness_rec(ty(TermId.ty_u32), iface)).unwrap();
+    let head3 = b3.push_expr(RawOp.function, eq_eff_decl.raw_u32().as(u64), ty(TermId.ty_unit));
+    let r0 = b3.local_read(p0).unwrap();
+    let r1 = b3.local_read(p1).unwrap();
+    let idx_pkt =
+        [
+            BodyOperand.absent,
+            .word(2u32),
+            .word(0u32),
+            .env(luna_pool.RuntimeEnvId.empty),
+            .expr(head3),
+            .word(256u32),
+            .expr(r1),
+            .word(0u32),
+            .expr(r0),
+        ];
+    let w_call =
+        b3.packet_expr(RawOp.call_trait_witness, .witness(w_slot), idx_pkt.as_slice(), eff_ty).unwrap();
+    let ret3 = b3.push_expr(RawOp.unit, 0u64, ty(TermId.ty_unit));
+    let out3 = [w_call];
+    var c3 = BodyContracts.EMPTY;
+    c3.outcomes_exprs = b3.push_exprs(out3.as_slice()).unwrap();
+    b3.set_contracts(c3).unwrap();
+    let body3 = b3.finish(ret3).unwrap();
+    let words3 = contracts.public_contract(body3.ref, .pool = fc.pool).unwrap();
+    var dec3 = oracle.Draft.seed();
+    dec3.decode(words3.as_slice()).unwrap();
+    std.panic.assert_eq(dec3.facts.len(), 1usize);
+    std.panic.assert_eq(dec3.facts.get(0usize).unwrap().action, places.Action.trait_effect);
+    std.panic.assert_eq(dec3.facts.get(0usize).unwrap().place, Place { root: .param, ordinal: 0u32 });
+    std
+        .panic
+        .assert_eq(
+            dec3.facts.get(0usize).unwrap().target,
+            Place { root: .global, ordinal: eq_eff_decl.raw_u32() },
+        );
+}

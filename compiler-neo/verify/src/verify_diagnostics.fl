@@ -540,11 +540,18 @@ fn operation(ctx: Context, e: VerifyErr) -> CompilerDiag {
                 "text view escapes its backing region",
                 "return owned text or keep its backing storage alive in the caller",
             ),
-        _ =>
+        .CfgMalformed =>
             (
                 diag_codes.E2901,
                 null,
                 "elaboration produced an invalid function body",
+                "include this function when reporting the verification failure",
+            ),
+        _ =>
+            (
+                diag_codes.E2901,
+                null,
+                "internal verification error",
                 "include this function when reporting the verification failure",
             ),
     }

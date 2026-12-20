@@ -227,6 +227,15 @@ fn view_step(
     }
 }
 
+fn is_pointer_carrier(store: *SemanticPool, ty: TermId) -> !VerifyErr bool {
+    var current = memory_flow.argument_carrier(store, ty)!;
+    if store.tag_of(current) == luna_pool.RawTermTag.optional {
+        let inner = TermId.from_raw(store.data_of(current)).ok_or(VerifyErr.CfgMalformed)!;
+        current = memory_flow.argument_carrier(store, inner)!;
+    }
+    store.tag_of(current) == luna_pool.RawTermTag.pointer
+}
+
 fn views(
     pool: ?*SemanticPool,
     body: *BodyIr,
@@ -248,12 +257,7 @@ fn views(
         .call(.simple { ... }) or .call(.general { ... }) or .call(.planned { ... })
             if symbolic.is_none() => {
             let out_ty = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core;
-            let out_is_pointer = if pool is store? do {
-                let carrier = memory_flow.argument_carrier(store, out_ty)!;
-                store.tag_of(carrier) == luna_pool.RawTermTag.pointer
-            } else {
-                false
-            }
+            let out_is_pointer = if pool is store? do { is_pointer_carrier(store, out_ty)! } else { false }
             return error VerifyErr.CfgMalformed while out_ty != TermId.ty_memory_view
                 and not out_is_pointer;
             let call = (calls.Call.read(body, id)!).ok_or(VerifyErr.CfgMalformed)!;
@@ -262,12 +266,7 @@ fn views(
             for i in 0usize..call.count() {
                 let arg = call.argument(body, i)!;
                 let arg_ty = body.ty_of(arg).ok_or(VerifyErr.CfgMalformed)!.core;
-                let is_pointer = if pool is store? do {
-                    let carrier = memory_flow.argument_carrier(store, arg_ty)!;
-                    store.tag_of(carrier) == luna_pool.RawTermTag.pointer
-                } else {
-                    false
-                }
+                let is_pointer = if pool is store? do { is_pointer_carrier(store, arg_ty)! } else { false }
                 if
                     arg_ty == TermId.ty_memory_view
                         or arg_ty == TermId.ty_str
@@ -628,6 +627,9 @@ fn effect_step(
     let node = BodyExprView<.body = body> { id: id }
     node match {
         .unit_val => {},
+        .control_flow(
+            .scope { op: .unsafe_scope, child },
+        ) => effect_step(pool, body, child, scope, depth + 1u32, bindings, choices)!,
         .control_flow(.block { statements, result, ... }) => {
             for i in 0usize..statements.len_usize() {
                 effect_step(
@@ -824,18 +826,29 @@ fn collect(
                 out.push(Fact { action: .call_argument, place: function, target: path });
             }
         },
+        .control_flow(.scope { op: .unsafe_scope, child }) if not requirement => {
+            collect(
+                pool,
+                body,
+                child,
+                out,
+                depth + 1u32,
+                false,
+                .bindings = bindings,
+                .choices = choices,
+                .effect_bindings = effect_bindings,
+            )!;
+        },
         .call_witness(w) if not requirement => {
             let ty? = body.ty_of(id) else { return error VerifyErr.CfgMalformed; }
             return error VerifyErr.CfgMalformed while ty.core != luna_pool.TermId.ty_memory_effect;
             let record = body.witness_of(w.witness).ok_or(VerifyErr.MissingWitness)!;
-            let head = extra_expr(body, w.arguments, 0usize)!;
-            let member = calls.target(body, head).ok_or(VerifyErr.CfgMalformed)!;
+            let site = (calls.Call.read(body, id)!).ok_or(VerifyErr.CfgMalformed)!;
+            let member = site.callee.ok_or(VerifyErr.CfgMalformed)!;
             var place = Place { root: .global, ordinal: record.trait_decl.raw_u32() }
-            if w.actuals() is actuals? do {
-                if not actuals.is_empty() {
-                    let first = extra_expr(body, actuals, 0usize)!;
-                    place = formal_path(pool, body, first, bindings)!;
-                }
+            if site.count() > 0usize {
+                let first = site.argument(body, 0usize)!;
+                place = formal_path(pool, body, first, bindings)!;
             }
             out
                 .push(
