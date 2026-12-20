@@ -2526,3 +2526,288 @@ test wave4_flow_bridge_compound_writeback_magic_div_and_small_mul {
     std.panic.assert_eq(mulhi_u32_cnt, 2u32);
     std.panic.assert_eq(mulhi_s32_cnt, 3u32);
 }
+
+test wave4_flow_bridge_ancestor_const_dominance_post_owner_guard {
+    var pool = SemanticPool<>.new();
+    let i32_ty = TypeId.from_term(pool.ref, TermId.ty_i32).unwrap();
+
+    -- 精确复现 #342 场景：root_r 中 theta_nid 之后存在 % 97（重写时在 root_r 尾部插入 const_int(32)/const_int(63)）
+    -- 以及显式后置 const_int(63)；循环体 body_r 内的 % 3 与 * 7 绝不可跨区引用 theta_nid 之后的任何节点！
+    var g = FlowGraph<>.new(test_bridge_phys_key(98u32), SymId.empty);
+    let x_arg = g.alloc_region_arg_val().unwrap();
+    let root_r =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([x_arg.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root_r;
+
+    let body_r =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .theta,
+                    purity_bound: .p5,
+                    owner_node: null,
+                    parent: root_r,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    let c3_body =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: body_r,
+                    result_ty: i32_ty,
+                    data: 3u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let c7_body =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: body_r,
+                    result_ty: i32_ty,
+                    data: 7u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let n_body_srem3 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: body_r,
+                    result_ty: i32_ty,
+                    data: g
+                        .encode_packet(
+                            [x_arg, FlowValId.out_at(c3_body.raw_u32()).unwrap()].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [i32_ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [11u32, OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let n_body_mul7 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: body_r,
+                    result_ty: i32_ty,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(n_body_srem3.raw_u32()).unwrap(),
+                                FlowValId.out_at(c7_body.raw_u32()).unwrap(),
+                            ]
+                                .as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [i32_ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [2u32, OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let theta_nid =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .theta_loop,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_r,
+                    result_ty: i32_ty,
+                    data: g
+                        .encode_packet(
+                            Slice<FlowValId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            [i32_ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [body_r.raw_u32()].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let c97_after =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_r,
+                    result_ty: i32_ty,
+                    data: 97u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let c3_after =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root_r,
+                    result_ty: i32_ty,
+                    data: 3u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let n_root_srem97 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_r,
+                    result_ty: i32_ty,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(theta_nid.raw_u32()).unwrap(),
+                                FlowValId.out_at(c97_after.raw_u32()).unwrap(),
+                            ]
+                                .as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [i32_ty].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [11u32, OverflowMode.wrapping.code()].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+
+    var brow = g.region_row(body_r).unwrap();
+    brow.owner_node = theta_nid;
+    brow.nodes =
+        g
+            .push_extra_words(
+                [c3_body.raw_u32(), c7_body.raw_u32(), n_body_srem3.raw_u32(), n_body_mul7.raw_u32()]
+                    .as_slice(),
+            );
+    brow.results =
+        g.push_extra_words([FlowValId.out_at(n_body_mul7.raw_u32()).unwrap().raw_u32()].as_slice());
+    g.try_update_region_row(body_r, brow) match {
+        _! => {},
+        error _ => std.panic.panic("update body_r failed"),
+    }
+
+    var rrow = g.region_row(root_r).unwrap();
+    rrow.nodes =
+        g
+            .push_extra_words(
+                [theta_nid.raw_u32(), c97_after.raw_u32(), c3_after.raw_u32(), n_root_srem97.raw_u32()]
+                    .as_slice(),
+            );
+    rrow.results =
+        g.push_extra_words([FlowValId.out_at(n_root_srem97.raw_u32()).unwrap().raw_u32()].as_slice());
+    g.try_update_region_row(root_r, rrow) match {
+        _! => {},
+        error _ => std.panic.panic("update root_r failed"),
+    }
+
+    -- 先跑 -O1 AeGraph（会重写 body_r 内的 * 7，需 const 3，绝不可引用 root_r 中后置的 c3_after！）
+    let _st1 = apply_aegraph_to_flow(g.ref).unwrap();
+    verify_flow_graph(g.ref).unwrap();
+
+    -- 再跑 max-opt Statewalk（先在 root_r 中 theta_nid 之后插入 const 32/63，再重写 body_r 内 % 3！）
+    let _st2 = apply_statewalk_extraction_to_flow(g.ref).unwrap();
+    verify_flow_graph(g.ref).unwrap();
+
+    -- 严格校验：body_r 中每个节点的每个 node_out 输入必须定义于 body_r 内部前方，绝不可引用 root_r 中 theta_nid 之后的节点！
+    let b_after = g.region_row(body_r).unwrap();
+    for k in 0usize..b_after.nodes.len_usize() {
+        let nid = FlowNodeId.new(g.extra_word(b_after.nodes.start_usize() + k).unwrap()).unwrap();
+        let h = g.hot_row(nid).unwrap();
+        if h.flags.is_packet {
+            let pkt = g.decode_packet(nid).unwrap();
+            for vi in 0usize..pkt.val_in.len_usize() {
+                let inv = g.packet_val_in(pkt, vi).unwrap();
+                if inv.is_node_out() {
+                    let def_nid = FlowNodeId.from_index(inv.slot_index()).unwrap();
+                    let def_raw = def_nid.raw_u32();
+                    std.panic.assert_eq(g.region_of(def_nid).unwrap().raw_u32(), body_r.raw_u32());
+                    var seen_before = false;
+                    for p in 0usize..k {
+                        if g.extra_word(b_after.nodes.start_usize() + p).unwrap() == def_raw {
+                            seen_before = true;
+                            break;
+                        }
+                    }
+                    std.panic.assert(seen_before);
+                }
+            }
+        }
+    }
+}

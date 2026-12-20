@@ -797,14 +797,24 @@ where
         var val_to_const = Vec<Tuple<u32, u64>, .A = A, .allocator = alloc>.new();
         var cands = Vec<AeCandidate, .A = A, .allocator = alloc>.new();
 
-        -- 0. 跨区域祖先 const_int 种子注入（使循环体/分支臂内可见外层已提升常量）
+        -- 0. 跨区域祖先 const_int 种子注入（严格止步于 cur_row.owner_node 之前，100% 保证跨区域支配！）
+        var cur_row = rrow;
         var anc = rrow.parent;
         var anc_hops: usize = 0usize;
         while anc is arid? do {
             break while anc_hops >= graph.region_count();
             anc_hops += 1usize;
+            let owner_nid? = cur_row.owner_node else { break; }
             let arow? = graph.region_row(arid) else { break; }
+            var limit_opt: ?usize = null;
             for ai in 0usize..arow.nodes.len_usize() {
+                if graph.extra_word(arow.nodes.start_usize() + ai) == owner_nid.raw_u32() {
+                    limit_opt = ai;
+                    break;
+                }
+            }
+            let limit? = limit_opt else { break; }
+            for ai in 0usize..limit {
                 let raw_anid? = graph.extra_word(arow.nodes.start_usize() + ai) else { continue; }
                 let anid? = FlowNodeId.new(raw_anid) else { continue; }
                 let ahot? = graph.hot_row(anid) else { continue; }
@@ -817,6 +827,7 @@ where
                     val_to_const.try_push((aout.raw_u32(), ahot.data))!;
                 }
             }
+            cur_row = arow;
             anc = arow.parent;
         }
 
@@ -1424,14 +1435,24 @@ where
         var val_to_const = Vec<Tuple<u32, u64>, .A = A, .allocator = alloc>.new();
         var cands = Vec<SwCandidate, .A = A, .allocator = alloc>.new();
 
-        -- 0. 跨区域祖先 const_int 种子注入（使循环体/分支臂内可见外层常量）
+        -- 0. 跨区域祖先 const_int 种子注入（严格止步于 cur_row.owner_node 之前，100% 保证跨区域支配！）
+        var cur_row = rrow;
         var anc = rrow.parent;
         var anc_hops: usize = 0usize;
         while anc is arid? do {
             break while anc_hops >= graph.region_count();
             anc_hops += 1usize;
+            let owner_nid? = cur_row.owner_node else { break; }
             let arow? = graph.region_row(arid) else { break; }
+            var limit_opt: ?usize = null;
             for ai in 0usize..arow.nodes.len_usize() {
+                if graph.extra_word(arow.nodes.start_usize() + ai) == owner_nid.raw_u32() {
+                    limit_opt = ai;
+                    break;
+                }
+            }
+            let limit? = limit_opt else { break; }
+            for ai in 0usize..limit {
                 let raw_anid? = graph.extra_word(arow.nodes.start_usize() + ai) else { continue; }
                 let anid? = FlowNodeId.new(raw_anid) else { continue; }
                 let ahot? = graph.hot_row(anid) else { continue; }
@@ -1444,6 +1465,7 @@ where
                     val_to_const.try_push((aout.raw_u32(), ahot.data))!;
                 }
             }
+            cur_row = arow;
             anc = arow.parent;
         }
 
