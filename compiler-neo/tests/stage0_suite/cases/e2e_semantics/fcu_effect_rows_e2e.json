@@ -369,7 +369,7 @@
       "id": "fcu_effect_rows_e2e::issue_0015_dual_label_generic_error_dispatch_o0_and_o2::swap_list",
       "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\nenum AlphaErr { Bad }\nenum BetaErr { Missing }\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\nenum AlphaErr { Bad }\nenum BetaErr { Missing }\ntypealias Left = fn() -> #[alpha, beta] i32;\ntypealias Right = fn() -> #[beta, alpha] i32;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
       },
       "c_sources": {},
       "entry": "main.fl",
@@ -398,7 +398,7 @@
       "id": "fcu_effect_rows_e2e::issue_0015_dual_label_generic_error_dispatch_o0_and_o2::prefix_vs_list",
       "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\nenum AlphaErr { Bad }\nenum BetaErr { Missing }\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\nenum AlphaErr { Bad }\nenum BetaErr { Missing }\ntypealias Left = fn() -> #alpha #beta i32;\ntypealias Right = fn() -> #[alpha, beta] i32;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
       },
       "c_sources": {},
       "entry": "main.fl",
@@ -427,7 +427,7 @@
       "id": "fcu_effect_rows_e2e::issue_0015_dual_label_generic_error_dispatch_o0_and_o2::dup_prefix_vs_list",
       "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\nenum AlphaErr { Bad }\nenum BetaErr { Missing }\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\nenum AlphaErr { Bad }\nenum BetaErr { Missing }\ntypealias Left = fn() -> #alpha #alpha i32;\ntypealias Right = fn() -> #[alpha, alpha] i32;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
       },
       "c_sources": {},
       "entry": "main.fl",
@@ -456,7 +456,7 @@
       "id": "fcu_effect_rows_e2e::issue_0015_dual_label_generic_error_dispatch_o0_and_o2::swap_across_dup",
       "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\nenum AlphaErr { Bad }\nenum BetaErr { Missing }\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\nenum AlphaErr { Bad }\nenum BetaErr { Missing }\ntypealias Left = fn() -> #[alpha, beta, alpha] i32;\ntypealias Right = fn() -> #[beta, alpha, alpha] i32;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
       },
       "c_sources": {},
       "entry": "main.fl",
@@ -485,7 +485,7 @@
       "id": "fcu_effect_rows_e2e::issue_0015_dual_label_generic_error_dispatch_o0_and_o2::empty_row_elim",
       "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\nenum AlphaErr { Bad }\nenum BetaErr { Missing }\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\nenum AlphaErr { Bad }\nenum BetaErr { Missing }\ntypealias Left = fn() -> #[] i32;\ntypealias Right = fn() -> i32;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
       },
       "c_sources": {},
       "entry": "main.fl",
@@ -514,7 +514,7 @@
       "id": "fcu_effect_rows_e2e::issue_0015_dual_label_generic_error_dispatch_o0_and_o2::single_vs_list",
       "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\nenum AlphaErr { Bad }\nenum BetaErr { Missing }\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\nenum AlphaErr { Bad }\nenum BetaErr { Missing }\ntypealias Left = fn() -> #alpha i32;\ntypealias Right = fn() -> #[alpha] i32;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
       },
       "c_sources": {},
       "entry": "main.fl",
@@ -543,7 +543,7 @@
       "id": "fcu_effect_rows_e2e::issue_0015_dual_label_generic_error_dispatch_o0_and_o2::neg_dup_vs_single",
       "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\nenum AlphaErr { Bad }\nenum BetaErr { Missing }\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\nenum AlphaErr { Bad }\nenum BetaErr { Missing }\ntypealias Left = fn() -> #[alpha, alpha] i32;\ntypealias Right = fn() -> #alpha i32;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
       },
       "c_sources": {},
       "entry": "main.fl",
@@ -572,7 +572,7 @@
       "id": "fcu_effect_rows_e2e::issue_0015_dual_label_generic_error_dispatch_o0_and_o2::neg_alpha_vs_beta",
       "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\nenum AlphaErr { Bad }\nenum BetaErr { Missing }\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\nenum AlphaErr { Bad }\nenum BetaErr { Missing }\ntypealias Left = fn() -> #alpha i32;\ntypealias Right = fn() -> #beta i32;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
       },
       "c_sources": {},
       "entry": "main.fl",
@@ -601,7 +601,7 @@
       "id": "fcu_effect_rows_e2e::issue_0015_dual_label_generic_error_dispatch_o0_and_o2::ctrl_error_swap",
       "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\nenum AlphaErr { Bad }\nenum BetaErr { Missing }\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\nenum AlphaErr { Bad }\nenum BetaErr { Missing }\ntypealias Left = fn() -> ![AlphaErr, BetaErr] i32;\ntypealias Right = fn() -> ![BetaErr, AlphaErr] i32;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make(b: bool) -> ![LabelErr<Left>, LabelErr<Right>] i32 {\n    if b { return error LabelErr<Left>.Hit; }\n    error LabelErr<Right>.Hit\n}\nfn tag(b: bool) -> i32 {\n    make(b)! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\nfn main() -> i32 { tag(true) * 10i32 + tag(false) }\n"
       },
       "c_sources": {},
       "entry": "main.fl",
@@ -628,21 +628,23 @@
     },
     {
       "id": "fcu_effect_rows_e2e::issue_0015_type_eq_transfer_and_single_label_coverage::eq_swap_list",
-      "mode": "check_ok",
+      "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\npure comptime fn same(a: Type, b: Type) -> bool = a == b;\nconst SAME: bool = same(Left, Right);\nfn main() -> i32 {\n    if SAME { 1i32 } else { 0i32 }\n}\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> #[alpha, beta] i32;\ntypealias Right = fn() -> #[beta, alpha] i32;\npure comptime fn same(a: Type, b: Type) -> bool = a == b;\nconst SAME: bool = same(Left, Right);\nfn main() -> i32 {\n    if SAME { 1i32 } else { 0i32 }\n}\n"
       },
       "c_sources": {},
       "entry": "main.fl",
       "sysroot": true,
       "extra_args": [],
       "cli_args": [],
-      "opt_levels": [],
+      "opt_levels": [
+        0
+      ],
       "expect": {
         "diag_codes": [],
         "diag_substrings": [],
         "forbid_diag_codes": [],
-        "exit_code": 0,
+        "exit_code": 1,
         "stdout_contains": [],
         "stderr_contains": [],
         "stdout_exact": null,
@@ -656,7 +658,7 @@
       "id": "fcu_effect_rows_e2e::issue_0015_type_eq_transfer_and_single_label_coverage::cov_swap_list",
       "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\nfn transfer(f: Left) -> Right { f }\nfn main() -> i32 { 0i32 }\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> #[alpha, beta] i32;\ntypealias Right = fn() -> #[beta, alpha] i32;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make() -> !LabelErr<Left> i32 {\n    error LabelErr<Left>.Hit\n}\nfn main() -> i32 {\n    make()! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\n"
       },
       "c_sources": {},
       "entry": "main.fl",
@@ -683,21 +685,23 @@
     },
     {
       "id": "fcu_effect_rows_e2e::issue_0015_type_eq_transfer_and_single_label_coverage::eq_prefix_vs_list",
-      "mode": "check_ok",
+      "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\npure comptime fn same(a: Type, b: Type) -> bool = a == b;\nconst SAME: bool = same(Left, Right);\nfn main() -> i32 {\n    if SAME { 1i32 } else { 0i32 }\n}\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> #alpha #beta i32;\ntypealias Right = fn() -> #[alpha, beta] i32;\npure comptime fn same(a: Type, b: Type) -> bool = a == b;\nconst SAME: bool = same(Left, Right);\nfn main() -> i32 {\n    if SAME { 1i32 } else { 0i32 }\n}\n"
       },
       "c_sources": {},
       "entry": "main.fl",
       "sysroot": true,
       "extra_args": [],
       "cli_args": [],
-      "opt_levels": [],
+      "opt_levels": [
+        0
+      ],
       "expect": {
         "diag_codes": [],
         "diag_substrings": [],
         "forbid_diag_codes": [],
-        "exit_code": 0,
+        "exit_code": 1,
         "stdout_contains": [],
         "stderr_contains": [],
         "stdout_exact": null,
@@ -711,7 +715,7 @@
       "id": "fcu_effect_rows_e2e::issue_0015_type_eq_transfer_and_single_label_coverage::cov_prefix_vs_list",
       "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\nfn transfer(f: Left) -> Right { f }\nfn main() -> i32 { 0i32 }\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> #alpha #beta i32;\ntypealias Right = fn() -> #[alpha, beta] i32;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make() -> !LabelErr<Left> i32 {\n    error LabelErr<Left>.Hit\n}\nfn main() -> i32 {\n    make()! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\n"
       },
       "c_sources": {},
       "entry": "main.fl",
@@ -738,21 +742,23 @@
     },
     {
       "id": "fcu_effect_rows_e2e::issue_0015_type_eq_transfer_and_single_label_coverage::eq_dup_prefix_vs_list",
-      "mode": "check_ok",
+      "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\npure comptime fn same(a: Type, b: Type) -> bool = a == b;\nconst SAME: bool = same(Left, Right);\nfn main() -> i32 {\n    if SAME { 1i32 } else { 0i32 }\n}\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> #alpha #alpha i32;\ntypealias Right = fn() -> #[alpha, alpha] i32;\npure comptime fn same(a: Type, b: Type) -> bool = a == b;\nconst SAME: bool = same(Left, Right);\nfn main() -> i32 {\n    if SAME { 1i32 } else { 0i32 }\n}\n"
       },
       "c_sources": {},
       "entry": "main.fl",
       "sysroot": true,
       "extra_args": [],
       "cli_args": [],
-      "opt_levels": [],
+      "opt_levels": [
+        0
+      ],
       "expect": {
         "diag_codes": [],
         "diag_substrings": [],
         "forbid_diag_codes": [],
-        "exit_code": 0,
+        "exit_code": 1,
         "stdout_contains": [],
         "stderr_contains": [],
         "stdout_exact": null,
@@ -766,7 +772,7 @@
       "id": "fcu_effect_rows_e2e::issue_0015_type_eq_transfer_and_single_label_coverage::cov_dup_prefix_vs_list",
       "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\nfn transfer(f: Left) -> Right { f }\nfn main() -> i32 { 0i32 }\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> #alpha #alpha i32;\ntypealias Right = fn() -> #[alpha, alpha] i32;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make() -> !LabelErr<Left> i32 {\n    error LabelErr<Left>.Hit\n}\nfn main() -> i32 {\n    make()! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\n"
       },
       "c_sources": {},
       "entry": "main.fl",
@@ -793,21 +799,23 @@
     },
     {
       "id": "fcu_effect_rows_e2e::issue_0015_type_eq_transfer_and_single_label_coverage::eq_swap_across_dup",
-      "mode": "check_ok",
+      "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\npure comptime fn same(a: Type, b: Type) -> bool = a == b;\nconst SAME: bool = same(Left, Right);\nfn main() -> i32 {\n    if SAME { 1i32 } else { 0i32 }\n}\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> #[alpha, beta, alpha] i32;\ntypealias Right = fn() -> #[beta, alpha, alpha] i32;\npure comptime fn same(a: Type, b: Type) -> bool = a == b;\nconst SAME: bool = same(Left, Right);\nfn main() -> i32 {\n    if SAME { 1i32 } else { 0i32 }\n}\n"
       },
       "c_sources": {},
       "entry": "main.fl",
       "sysroot": true,
       "extra_args": [],
       "cli_args": [],
-      "opt_levels": [],
+      "opt_levels": [
+        0
+      ],
       "expect": {
         "diag_codes": [],
         "diag_substrings": [],
         "forbid_diag_codes": [],
-        "exit_code": 0,
+        "exit_code": 1,
         "stdout_contains": [],
         "stderr_contains": [],
         "stdout_exact": null,
@@ -821,7 +829,7 @@
       "id": "fcu_effect_rows_e2e::issue_0015_type_eq_transfer_and_single_label_coverage::cov_swap_across_dup",
       "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\nfn transfer(f: Left) -> Right { f }\nfn main() -> i32 { 0i32 }\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> #[alpha, beta, alpha] i32;\ntypealias Right = fn() -> #[beta, alpha, alpha] i32;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make() -> !LabelErr<Left> i32 {\n    error LabelErr<Left>.Hit\n}\nfn main() -> i32 {\n    make()! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\n"
       },
       "c_sources": {},
       "entry": "main.fl",
@@ -848,21 +856,23 @@
     },
     {
       "id": "fcu_effect_rows_e2e::issue_0015_type_eq_transfer_and_single_label_coverage::eq_empty_row_elim",
-      "mode": "check_ok",
+      "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\npure comptime fn same(a: Type, b: Type) -> bool = a == b;\nconst SAME: bool = same(Left, Right);\nfn main() -> i32 {\n    if SAME { 1i32 } else { 0i32 }\n}\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> #[] i32;\ntypealias Right = fn() -> i32;\npure comptime fn same(a: Type, b: Type) -> bool = a == b;\nconst SAME: bool = same(Left, Right);\nfn main() -> i32 {\n    if SAME { 1i32 } else { 0i32 }\n}\n"
       },
       "c_sources": {},
       "entry": "main.fl",
       "sysroot": true,
       "extra_args": [],
       "cli_args": [],
-      "opt_levels": [],
+      "opt_levels": [
+        0
+      ],
       "expect": {
         "diag_codes": [],
         "diag_substrings": [],
         "forbid_diag_codes": [],
-        "exit_code": 0,
+        "exit_code": 1,
         "stdout_contains": [],
         "stderr_contains": [],
         "stdout_exact": null,
@@ -876,7 +886,7 @@
       "id": "fcu_effect_rows_e2e::issue_0015_type_eq_transfer_and_single_label_coverage::cov_empty_row_elim",
       "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\nfn transfer(f: Left) -> Right { f }\nfn main() -> i32 { 0i32 }\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> #[] i32;\ntypealias Right = fn() -> i32;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make() -> !LabelErr<Left> i32 {\n    error LabelErr<Left>.Hit\n}\nfn main() -> i32 {\n    make()! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\n"
       },
       "c_sources": {},
       "entry": "main.fl",
@@ -903,21 +913,23 @@
     },
     {
       "id": "fcu_effect_rows_e2e::issue_0015_type_eq_transfer_and_single_label_coverage::eq_single_vs_list",
-      "mode": "check_ok",
+      "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\npure comptime fn same(a: Type, b: Type) -> bool = a == b;\nconst SAME: bool = same(Left, Right);\nfn main() -> i32 {\n    if SAME { 1i32 } else { 0i32 }\n}\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> #alpha i32;\ntypealias Right = fn() -> #[alpha] i32;\npure comptime fn same(a: Type, b: Type) -> bool = a == b;\nconst SAME: bool = same(Left, Right);\nfn main() -> i32 {\n    if SAME { 1i32 } else { 0i32 }\n}\n"
       },
       "c_sources": {},
       "entry": "main.fl",
       "sysroot": true,
       "extra_args": [],
       "cli_args": [],
-      "opt_levels": [],
+      "opt_levels": [
+        0
+      ],
       "expect": {
         "diag_codes": [],
         "diag_substrings": [],
         "forbid_diag_codes": [],
-        "exit_code": 0,
+        "exit_code": 1,
         "stdout_contains": [],
         "stderr_contains": [],
         "stdout_exact": null,
@@ -931,7 +943,7 @@
       "id": "fcu_effect_rows_e2e::issue_0015_type_eq_transfer_and_single_label_coverage::cov_single_vs_list",
       "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\nfn transfer(f: Left) -> Right { f }\nfn main() -> i32 { 0i32 }\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> #alpha i32;\ntypealias Right = fn() -> #[alpha] i32;\nenum LabelErr\nwhere T: Type\n{\n    Hit,\n}\nfn make() -> !LabelErr<Left> i32 {\n    error LabelErr<Left>.Hit\n}\nfn main() -> i32 {\n    make()! {\n        LabelErr<Right>.Hit => 2i32,\n        _ => 1i32,\n    }\n}\n"
       },
       "c_sources": {},
       "entry": "main.fl",
@@ -958,16 +970,18 @@
     },
     {
       "id": "fcu_effect_rows_e2e::issue_0015_type_eq_transfer_and_single_label_coverage::eq_neg_dup_vs_single",
-      "mode": "check_reject",
+      "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\npure comptime fn same(a: Type, b: Type) -> bool = a == b;\nconst SAME: bool = same(Left, Right);\nfn main() -> i32 {\n    if SAME { 1i32 } else { 0i32 }\n}\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> #[alpha, alpha] i32;\ntypealias Right = fn() -> #alpha i32;\npure comptime fn same(a: Type, b: Type) -> bool = a == b;\nconst SAME: bool = same(Left, Right);\nfn main() -> i32 {\n    if SAME { 1i32 } else { 0i32 }\n}\n"
       },
       "c_sources": {},
       "entry": "main.fl",
       "sysroot": true,
       "extra_args": [],
       "cli_args": [],
-      "opt_levels": [],
+      "opt_levels": [
+        0
+      ],
       "expect": {
         "diag_codes": [],
         "diag_substrings": [],
@@ -984,16 +998,18 @@
     },
     {
       "id": "fcu_effect_rows_e2e::issue_0015_type_eq_transfer_and_single_label_coverage::eq_neg_alpha_vs_beta",
-      "mode": "check_reject",
+      "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\npure comptime fn same(a: Type, b: Type) -> bool = a == b;\nconst SAME: bool = same(Left, Right);\nfn main() -> i32 {\n    if SAME { 1i32 } else { 0i32 }\n}\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> #alpha i32;\ntypealias Right = fn() -> #beta i32;\npure comptime fn same(a: Type, b: Type) -> bool = a == b;\nconst SAME: bool = same(Left, Right);\nfn main() -> i32 {\n    if SAME { 1i32 } else { 0i32 }\n}\n"
       },
       "c_sources": {},
       "entry": "main.fl",
       "sysroot": true,
       "extra_args": [],
       "cli_args": [],
-      "opt_levels": [],
+      "opt_levels": [
+        0
+      ],
       "expect": {
         "diag_codes": [],
         "diag_substrings": [],
@@ -1010,16 +1026,18 @@
     },
     {
       "id": "fcu_effect_rows_e2e::issue_0015_type_eq_transfer_and_single_label_coverage::eq_neg_prefix_dup_vs_single",
-      "mode": "check_reject",
+      "mode": "build_run",
       "files": {
-        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> {left_ret};\ntypealias Right = fn() -> {right_ret};\npure comptime fn same(a: Type, b: Type) -> bool = a == b;\nconst SAME: bool = same(Left, Right);\nfn main() -> i32 {\n    if SAME { 1i32 } else { 0i32 }\n}\n"
+        "main.fl": "\neffect alpha() -> i32;\neffect beta() -> i32;\ntypealias Left = fn() -> #alpha #alpha i32;\ntypealias Right = fn() -> #alpha i32;\npure comptime fn same(a: Type, b: Type) -> bool = a == b;\nconst SAME: bool = same(Left, Right);\nfn main() -> i32 {\n    if SAME { 1i32 } else { 0i32 }\n}\n"
       },
       "c_sources": {},
       "entry": "main.fl",
       "sysroot": true,
       "extra_args": [],
       "cli_args": [],
-      "opt_levels": [],
+      "opt_levels": [
+        0
+      ],
       "expect": {
         "diag_codes": [],
         "diag_substrings": [],

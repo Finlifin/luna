@@ -4,7 +4,7 @@
   "cases": [
     {
       "id": "fcu_gap_wave1_lib_soundness_e2e::snd_09_01_allocator_containers_require_sync_allocator_for_send::neg_vec_nonsync_send",
-      "mode": "check_ok",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\nuse std.mem.{AllocErr, Allocator, Layout, RawBlock};\nuse std.sync.Send;\n\nstruct NonSyncAlloc {}\n\nunsafe impl Send for NonSyncAlloc {}\n\nunsafe impl Allocator for NonSyncAlloc {\n    fn allocate(*self, _layout: Layout) -> !AllocErr RawBlock {\n        error AllocErr.OutOfMemory\n    }\n\n    fn allocate_zeroed(*self, _layout: Layout) -> !AllocErr RawBlock {\n        error AllocErr.OutOfMemory\n    }\n\n    unsafe fn deallocate(*self, _block: RawBlock) {}\n\n    unsafe fn reallocate(*self, _block: RawBlock, _new_layout: Layout) -> !AllocErr RawBlock {\n        error AllocErr.OutOfMemory\n    }\n}\n\nstatic NON_SYNC_ALLOC: NonSyncAlloc = NonSyncAlloc {};\n\nfn require_send(v: T) where T :- Send {\n    let _ = v;\n}\n\nuse std.collections.Vec;\n\npub fn main() -> i32 {\n    let v = Vec<i32, .A = NonSyncAlloc, .allocator = NON_SYNC_ALLOC.ref>.new();\n    require_send(v);\n    0\n}\n"
       },
@@ -16,7 +16,9 @@
       "opt_levels": [],
       "expect": {
         "diag_codes": [],
-        "diag_substrings": [],
+        "diag_substrings": [
+          "Sync"
+        ],
         "forbid_diag_codes": [],
         "exit_code": 0,
         "stdout_contains": [],
@@ -30,7 +32,7 @@
     },
     {
       "id": "fcu_gap_wave1_lib_soundness_e2e::snd_09_01_allocator_containers_require_sync_allocator_for_send::neg_box_nonsync_send",
-      "mode": "check_ok",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\nuse std.mem.{AllocErr, Allocator, Layout, RawBlock};\nuse std.sync.Send;\n\nstruct NonSyncAlloc {}\n\nunsafe impl Send for NonSyncAlloc {}\n\nunsafe impl Allocator for NonSyncAlloc {\n    fn allocate(*self, _layout: Layout) -> !AllocErr RawBlock {\n        error AllocErr.OutOfMemory\n    }\n\n    fn allocate_zeroed(*self, _layout: Layout) -> !AllocErr RawBlock {\n        error AllocErr.OutOfMemory\n    }\n\n    unsafe fn deallocate(*self, _block: RawBlock) {}\n\n    unsafe fn reallocate(*self, _block: RawBlock, _new_layout: Layout) -> !AllocErr RawBlock {\n        error AllocErr.OutOfMemory\n    }\n}\n\nstatic NON_SYNC_ALLOC: NonSyncAlloc = NonSyncAlloc {};\n\nfn require_send(v: T) where T :- Send {\n    let _ = v;\n}\n\nuse std.mem.Box;\n\npub fn main() -> i32 {\n    let b = Box<i32, .A = NonSyncAlloc, .allocator = NON_SYNC_ALLOC.ref>.new(7)! {\n        _ => return 1,\n    };\n    require_send(b);\n    0\n}\n"
       },
@@ -42,7 +44,9 @@
       "opt_levels": [],
       "expect": {
         "diag_codes": [],
-        "diag_substrings": [],
+        "diag_substrings": [
+          "Sync"
+        ],
         "forbid_diag_codes": [],
         "exit_code": 0,
         "stdout_contains": [],
@@ -56,7 +60,7 @@
     },
     {
       "id": "fcu_gap_wave1_lib_soundness_e2e::snd_09_01_allocator_containers_require_sync_allocator_for_send::neg_str_nonsync_send",
-      "mode": "check_ok",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\nuse std.mem.{AllocErr, Allocator, Layout, RawBlock};\nuse std.sync.Send;\n\nstruct NonSyncAlloc {}\n\nunsafe impl Send for NonSyncAlloc {}\n\nunsafe impl Allocator for NonSyncAlloc {\n    fn allocate(*self, _layout: Layout) -> !AllocErr RawBlock {\n        error AllocErr.OutOfMemory\n    }\n\n    fn allocate_zeroed(*self, _layout: Layout) -> !AllocErr RawBlock {\n        error AllocErr.OutOfMemory\n    }\n\n    unsafe fn deallocate(*self, _block: RawBlock) {}\n\n    unsafe fn reallocate(*self, _block: RawBlock, _new_layout: Layout) -> !AllocErr RawBlock {\n        error AllocErr.OutOfMemory\n    }\n}\n\nstatic NON_SYNC_ALLOC: NonSyncAlloc = NonSyncAlloc {};\n\nfn require_send(v: T) where T :- Send {\n    let _ = v;\n}\n\nuse std.string.String;\n\npub fn main() -> i32 {\n    let s = String<.A = NonSyncAlloc, .allocator = NON_SYNC_ALLOC.ref>.new();\n    require_send(s);\n    0\n}\n"
       },
@@ -68,7 +72,9 @@
       "opt_levels": [],
       "expect": {
         "diag_codes": [],
-        "diag_substrings": [],
+        "diag_substrings": [
+          "Sync"
+        ],
         "forbid_diag_codes": [],
         "exit_code": 0,
         "stdout_contains": [],
@@ -82,7 +88,7 @@
     },
     {
       "id": "fcu_gap_wave1_lib_soundness_e2e::snd_09_01_allocator_containers_require_sync_allocator_for_send::neg_fba_sync",
-      "mode": "check_ok",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\nuse std.mem.{FixedBufferAllocator, Layout, RawBlock};\nuse std.sync.Sync;\n\nfn require_sync(v: *T) where T :- Sync {\n    let _ = v;\n}\n\npub fn main() -> i32 {\n    var backing = Array<u64, 32>.from_repeat(0u64);\n    let layout = Layout.new(256, 8).unwrap();\n    let block = unsafe { RawBlock.from_raw_parts(backing.as_ptr().addr(), layout) };\n    var fba = unsafe { FixedBufferAllocator.from_raw_block(block) };\n    require_sync(fba.ref);\n    0\n}\n"
       },
@@ -93,8 +99,12 @@
       "cli_args": [],
       "opt_levels": [],
       "expect": {
-        "diag_codes": [],
-        "diag_substrings": [],
+        "diag_codes": [
+          "E2237"
+        ],
+        "diag_substrings": [
+          "Sync"
+        ],
         "forbid_diag_codes": [],
         "exit_code": 0,
         "stdout_contains": [],
@@ -136,7 +146,7 @@
     },
     {
       "id": "fcu_gap_wave1_lib_soundness_e2e::snd_09_02_thread_spawn_send_enforcement_and_futex_park_unpark::neg_spawn_rc",
-      "mode": "check_ok",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\nuse std.mem.Rc;\nuse std.sync.thread;\n\npub fn main() -> i32 {\n    let rc = Rc<i32>.new(5);\n    let h = thread.spawn(|| -> i32 {\n        rc.get()\n    })! {\n        _ => return 1,\n    };\n    let _ = h.join();\n    0\n}\n"
       },
@@ -147,8 +157,12 @@
       "cli_args": [],
       "opt_levels": [],
       "expect": {
-        "diag_codes": [],
-        "diag_substrings": [],
+        "diag_codes": [
+          "E2237"
+        ],
+        "diag_substrings": [
+          "Send"
+        ],
         "forbid_diag_codes": [],
         "exit_code": 0,
         "stdout_contains": [],
@@ -162,7 +176,7 @@
     },
     {
       "id": "fcu_gap_wave1_lib_soundness_e2e::snd_09_02_thread_spawn_send_enforcement_and_futex_park_unpark::neg_spawn_with_rc",
-      "mode": "check_ok",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\nuse std.mem.Rc;\nuse std.sync.thread;\n\nfn worker(r: Rc<i32>) -> i32 {\n    r.get()\n}\n\npub fn main() -> i32 {\n    let rc = Rc<i32>.new(5);\n    let h = thread.spawn_with(rc, worker)! {\n        _ => return 1,\n    };\n    let _ = h.join();\n    0\n}\n"
       },
@@ -173,8 +187,12 @@
       "cli_args": [],
       "opt_levels": [],
       "expect": {
-        "diag_codes": [],
-        "diag_substrings": [],
+        "diag_codes": [
+          "E2237"
+        ],
+        "diag_substrings": [
+          "Send"
+        ],
         "forbid_diag_codes": [],
         "exit_code": 0,
         "stdout_contains": [],
@@ -216,7 +234,7 @@
     },
     {
       "id": "fcu_gap_wave1_lib_soundness_e2e::snd_09_03_arc_blocks_safe_mutable_ptr_escape_and_provides_safe_views::neg_arc_as_ptr_safe",
-      "mode": "check_ok",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\nuse std.mem.Arc;\n\npub fn main() -> i32 {\n    let a = Arc<i32>.new(10);\n    let p = a.as_ptr();\n    p.* = 20;\n    0\n}\n"
       },
@@ -227,8 +245,12 @@
       "cli_args": [],
       "opt_levels": [],
       "expect": {
-        "diag_codes": [],
-        "diag_substrings": [],
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [
+          "unsafe"
+        ],
         "forbid_diag_codes": [],
         "exit_code": 0,
         "stdout_contains": [],
@@ -242,7 +264,7 @@
     },
     {
       "id": "fcu_gap_wave1_lib_soundness_e2e::snd_09_03_arc_blocks_safe_mutable_ptr_escape_and_provides_safe_views::neg_arc_with_ref_safe",
-      "mode": "check_ok",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\nuse std.mem.Arc;\n\npub fn main() -> i32 {\n    let a = Arc<i32>.new(10);\n    let v = a.with_ref(|p: *i32| -> i32 {\n        p.* = 99;\n        p.*\n    });\n    v\n}\n"
       },
@@ -253,8 +275,12 @@
       "cli_args": [],
       "opt_levels": [],
       "expect": {
-        "diag_codes": [],
-        "diag_substrings": [],
+        "diag_codes": [
+          "E2262"
+        ],
+        "diag_substrings": [
+          "unsafe"
+        ],
         "forbid_diag_codes": [],
         "exit_code": 0,
         "stdout_contains": [],
@@ -436,7 +462,7 @@
     },
     {
       "id": "fcu_gap_wave1_lib_soundness_e2e::gap_09_07_std_fmt_comptime_debug_and_zero_alloc_err_paradigm::neg_fmt_custom_alloc_bare",
-      "mode": "check_ok",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\nuse std.fmt;\nuse std.mem.{FixedBufferAllocator, Layout, RawBlock};\nuse std.string.String;\n\npub fn main() -> i32 {\n    var backing = Array<u64, 16>.from_repeat(0u64);\n    let layout = Layout.new(128, 8).unwrap();\n    let block = unsafe { RawBlock.from_raw_parts(backing.as_ptr().addr(), layout) };\n    var fba = unsafe { FixedBufferAllocator.from_raw_block(block) };\n    let s: String<.A = FixedBufferAllocator, .allocator = fba.ref> =\n        fmt.format<.A = FixedBufferAllocator, .allocator = fba.ref>(\"x={}\", 1u32);\n    let _ = s;\n    0\n}\n"
       },
@@ -447,8 +473,12 @@
       "cli_args": [],
       "opt_levels": [],
       "expect": {
-        "diag_codes": [],
-        "diag_substrings": [],
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "AllocErr"
+        ],
         "forbid_diag_codes": [],
         "exit_code": 0,
         "stdout_contains": [],

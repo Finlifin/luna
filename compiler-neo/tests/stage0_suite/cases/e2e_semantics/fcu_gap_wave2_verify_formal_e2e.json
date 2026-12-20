@@ -2798,7 +2798,7 @@
     },
     {
       "id": "fcu_gap_wave2_verify_formal_e2e::issue_0329_snapshot_is_not_a_result_binding",
-      "mode": "check_ok",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\nverified fn wrong(x: i32) -> answer: i32\nwhere ensures answer == x'old\n{\n    42i32\n}\ntrait Keep {\n    verified fn keep(*self, x: i32) -> answer: i32\n    where ensures answer == x'old;\n}\nstruct Bad {}\nimpl Keep for Bad {\n    verified fn keep(*self, x: i32) -> i32 { 42i32 }\n}\n"
       },
@@ -2809,7 +2809,9 @@
       "cli_args": [],
       "opt_levels": [],
       "expect": {
-        "diag_codes": [],
+        "diag_codes": [
+          "E7504"
+        ],
         "diag_substrings": [],
         "forbid_diag_codes": [],
         "exit_code": 0,
@@ -2854,7 +2856,7 @@
     },
     {
       "id": "fcu_gap_wave2_verify_formal_e2e::issue_0329_runtime_guard_reads_entry_value_without_named_return::old_guard_2",
-      "mode": "build_run",
+      "mode": "build_trap",
       "files": {
         "main.fl": "\n^attrs.compilation.inline_never\nfn check_input(x: i32) -> i32\nwhere ensures x'old > 0i32\n{\n    42i32\n}\nfn main() -> i32 { check_input(0i32) }\n"
       },
@@ -2870,11 +2872,11 @@
         "diag_codes": [],
         "diag_substrings": [],
         "forbid_diag_codes": [],
-        "exit_code": 0,
+        "exit_code": null,
         "stdout_contains": [],
         "stderr_contains": [],
         "stdout_exact": null,
-        "signal_trap": false,
+        "signal_trap": true,
         "ir_contains": [],
         "ir_absent": []
       },
@@ -3168,7 +3170,7 @@
     },
     {
       "id": "fcu_gap_wave2_verify_formal_e2e::issue_0351_contract_predicates_require_boolean_values::contract_types",
-      "mode": "check_ok",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\npub fn check(x: u64) -> result: u64\nwhere requires x, ensures result\n{\n    x\n}\n"
       },
@@ -3179,8 +3181,12 @@
       "cli_args": [],
       "opt_levels": [],
       "expect": {
-        "diag_codes": [],
-        "diag_substrings": [],
+        "diag_codes": [
+          "E2202"
+        ],
+        "diag_substrings": [
+          "expected `bool`, found `u64`"
+        ],
         "forbid_diag_codes": [],
         "exit_code": 0,
         "stdout_contains": [],

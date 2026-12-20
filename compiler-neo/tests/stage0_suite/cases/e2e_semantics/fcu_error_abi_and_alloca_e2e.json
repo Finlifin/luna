@@ -100,7 +100,7 @@
         "diag_codes": [],
         "diag_substrings": [],
         "forbid_diag_codes": [],
-        "exit_code": 0,
+        "exit_code": 1,
         "stdout_contains": [],
         "stderr_contains": [],
         "stdout_exact": null,
@@ -314,7 +314,7 @@
     },
     {
       "id": "fcu_error_abi_and_alloca_e2e::struct_error_patterns_select_a_nominal_member_of_a_mixed_row",
-      "mode": "check_reject",
+      "mode": "check_ok",
       "files": {
         "main.fl": "struct RejectErr {}\nstruct OtherErr {}\nstruct ForeignErr {}\nfn make(flag: bool) -> ![OtherErr, RejectErr] void {\n    if flag { return error RejectErr {}; }\n    error OtherErr {}\n}\nfn main() -> i32 {\n    make(true) match {\n        error RejectErr {} => 1i32,\n        _ => 0i32,\n    }\n}\n"
       },
@@ -325,9 +325,7 @@
       "cli_args": [],
       "opt_levels": [],
       "expect": {
-        "diag_codes": [
-          "E2243"
-        ],
+        "diag_codes": [],
         "diag_substrings": [],
         "forbid_diag_codes": [],
         "exit_code": 0,
@@ -342,7 +340,7 @@
     },
     {
       "id": "fcu_error_abi_and_alloca_e2e::struct_error_patterns_select_a_nominal_member_of_a_mixed_row::sub2",
-      "mode": "check_reject",
+      "mode": "check_ok",
       "files": {
         "main.fl": "struct RejectErr {}\nstruct OtherErr {}\nstruct ForeignErr {}\nfn make(flag: bool) -> ![OtherErr, RejectErr] void {\n    if flag { return error RejectErr {}; }\n    error OtherErr {}\n}\nfn main() -> i32 {\n    make(true) match {\n        error OtherErr {} => 1i32,\n        _ => 0i32,\n    }\n}\n"
       },
@@ -353,9 +351,7 @@
       "cli_args": [],
       "opt_levels": [],
       "expect": {
-        "diag_codes": [
-          "E2243"
-        ],
+        "diag_codes": [],
         "diag_substrings": [],
         "forbid_diag_codes": [],
         "exit_code": 0,

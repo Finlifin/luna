@@ -33,7 +33,7 @@
     },
     {
       "id": "fcu_gap_wave1_reflection_e2e::type_id_invalid_stable_since_rejected_e2e",
-      "mode": "check_ok",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\nuse attrs.version;\nuse builtin.{u32, u128};\nuse meta;\n\n^version.stable_since(\"not-a-semver\")\npub struct BrokenVersion {\n    x: u32,\n}\n\nconst BAD_ID: u128 = meta.type_id(BrokenVersion);\n\npub fn main() -> i32 {\n    if BAD_ID == 0u128 { 1i32 } else { 0i32 }\n}\n"
       },
@@ -45,7 +45,9 @@
       "opt_levels": [],
       "expect": {
         "diag_codes": [],
-        "diag_substrings": [],
+        "diag_substrings": [
+          "invalid-stable-since"
+        ],
         "forbid_diag_codes": [],
         "exit_code": 0,
         "stdout_contains": [],

@@ -95,11 +95,10 @@
       "id": "fcu_gap_wave3_pipeline_proj_e2e::pipeline_projection_read_only_iir_access_and_artifact_emission_e2e::sub2",
       "mode": "check_reject",
       "files": {
-        "positive.fl": "\nuse meta.ComptimeTextBytes;\nuse meta.compilation.{CompileErr, IIR};\nuse meta.runtime;\n\n-- Ordinary runtime Flurry backend function invoked across `meta.runtime.invoke` Tier-1 sandbox.\nstruct BackendIrPacket {\n    name: str,\n    symbol: str,\n    param_count: usize,\n    return_type: str,\n    op_count: usize,\n    block_count: usize,\n    body_sexpr: str,\n}\n\nfn compile_custom_backend(snap: BackendIrPacket) -> str {\n    snap.body_sexpr\n}\n\n^attrs.compilation.pipeline\npub comptime fn emit_custom_ir(ir: IIR.Func) -> !CompileErr void {\n    let tok = IIR.access(ir)!;\n    let sym = tok.symbol()!;\n    let pnames = tok.param_names()!;\n    let ptypes = tok.param_types()!;\n    let ret_ty = tok.return_type()!;\n    let ops = tok.op_count()!;\n    let blocks = tok.block_count()!;\n    let sexpr = tok.body_sexpr()!;\n\n    if tok.func_name() != \"vector_step\" or pnames.len() != 2 or ptypes.len() != 2 {\n        meta.compilation.err(\"unexpected projected function signature\");\n    }\n    if ops == 0usize or blocks == 0usize {\n        meta.compilation.err(\"projected IIR unit must contain blocks and operations\");\n    }\n    if not sexpr.as(ComptimeTextBytes).contains(\"vector_step\") {\n        meta.compilation.err(\"IIR body S-expr missing projected symbol\");\n    }\n    if sym == \"\" or ret_ty == \"\" {\n        meta.compilation.err(\"empty symbol or return type\");\n    }\n\n    let backend_out = runtime.invoke(compile_custom_backend, tok)! {\n        _ => return error CompileErr.Failed,\n    };\n    tok.emit_artifact(\"custom-ir\", \"vector_step.cir\", backend_out.stdout())!;\n}\n\nconst custom_target = { __flurry_pipeline_projection: emit_custom_ir };\n\n^custom_target\nfn vector_step(lhs: f32, rhs: f32) -> f32 {\n    lhs + rhs\n}\n\npub fn main() -> i32 {\n    let v = vector_step(1.5f32, 2.5f32);\n    if v > 3.5f32 { 0i32 } else { 1i32 }\n}\n",
         "forge.fl": "\ncomptime fn forge_handle() -> meta.compilation.IIR.Func {\n    meta.compilation.IIR.Func {\n        raw_id: 1usize,\n        raw_name: \"forged\",\n        raw_param_count: 0usize,\n        raw_is_frozen: true,\n    }\n}\npub fn main() -> i32 { 0i32 }\n"
       },
       "c_sources": {},
-      "entry": "positive.fl",
+      "entry": "forge.fl",
       "sysroot": true,
       "extra_args": [],
       "cli_args": [],

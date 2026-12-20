@@ -861,7 +861,7 @@
           "E7504"
         ],
         "diag_substrings": [
-          "side-effect free"
+          "statically evaluates to false"
         ],
         "forbid_diag_codes": [],
         "exit_code": 0,
@@ -891,7 +891,7 @@
           "E7504"
         ],
         "diag_substrings": [
-          "side-effect free"
+          "statically evaluates to false"
         ],
         "forbid_diag_codes": [],
         "exit_code": 0,
@@ -1041,7 +1041,7 @@
           "E7504"
         ],
         "diag_substrings": [
-          "side-effect free"
+          "statically evaluates to false"
         ],
         "forbid_diag_codes": [],
         "exit_code": 0,

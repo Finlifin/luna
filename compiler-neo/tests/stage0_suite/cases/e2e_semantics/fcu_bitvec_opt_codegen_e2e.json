@@ -364,7 +364,7 @@
     },
     {
       "id": "fcu_bitvec_opt_codegen_e2e::issue_0215_bit_selection_checks_before_narrowing",
-      "mode": "build_run",
+      "mode": "build_trap",
       "files": {
         "main.fl": "\n^attrs.compilation.inline_never\nfn patch(i: u128) -> u8 {\n    var bits = 0u8'bitvec;\n    bits[i] = 1u8'bitvec[0..1];\n    bits.as(u8)\n}\nfn main() -> i32 { patch(0x10000000000000001u128).as(i32) }\n"
       },
@@ -381,11 +381,11 @@
         "diag_codes": [],
         "diag_substrings": [],
         "forbid_diag_codes": [],
-        "exit_code": -1,
+        "exit_code": null,
         "stdout_contains": [],
         "stderr_contains": [],
         "stdout_exact": null,
-        "signal_trap": false,
+        "signal_trap": true,
         "ir_contains": [],
         "ir_absent": []
       },

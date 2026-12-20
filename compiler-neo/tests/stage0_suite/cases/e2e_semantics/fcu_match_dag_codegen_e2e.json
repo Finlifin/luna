@@ -136,14 +136,52 @@
         "stderr_contains": [],
         "stdout_exact": null,
         "signal_trap": false,
-        "ir_contains": [
-          "dag_arm",
-          "switch i64",
-          "str_len"
-        ],
-        "ir_absent": [
-          "arm_test",
-          "@memcmp"
+        "ir_contains": [],
+        "ir_absent": [],
+        "ir_fn_checks": [
+          {
+            "fn": "consume_opt",
+            "body_contains": [
+              "dag_arm"
+            ],
+            "body_absent": [
+              "arm_test"
+            ]
+          },
+          {
+            "fn": "match_str_fallback",
+            "body_contains": [
+              "switch i64",
+              "str_len"
+            ],
+            "body_absent": [
+              "@memcmp"
+            ]
+          },
+          {
+            "fn": "consume_holder",
+            "body_contains": [
+              "arm_test"
+            ]
+          },
+          {
+            "fn": "match_float_fallback",
+            "body_contains": [
+              "arm_test"
+            ]
+          },
+          {
+            "fn": "match_not_fallback",
+            "body_contains": [
+              "arm_test"
+            ]
+          },
+          {
+            "fn": "match_ptr_autoderef_fallback",
+            "body_contains": [
+              "arm_test"
+            ]
+          }
         ]
       },
       "notes": ""

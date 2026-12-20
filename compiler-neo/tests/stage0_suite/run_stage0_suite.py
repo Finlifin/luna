@@ -281,6 +281,8 @@ def discover_suites(
 def materialize_workspace(case: dict[str, Any], tmpdir: Path) -> tuple[Path, list[Path]]:
     files: dict[str, str] = case.get("files", {})
     for rel, content in files.items():
+        if rel == "package.fl" or rel.endswith("/package.fl"):
+            content = content.replace("{repo_root}", str(ROOT))
         dest = tmpdir / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(content, encoding="utf-8")

@@ -288,7 +288,7 @@
     },
     {
       "id": "fcu_continuations_e2e::bounded_stack_bytes_reflection_and_compile_time_gate_e2e::sub3",
-      "mode": "build_run",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\nuse std.prelude.*;\nuse std.runtime.require_bounded_stack_bytes;\n\neffect yield_val(v: u32, catch k: builtin.Continuation) -> u32;\n\nstruct Chunk64 {\n    x0: u64, x1: u64, x2: u64, x3: u64,\n    x4: u64, x5: u64, x6: u64, x7: u64,\n}\n\nstruct Chunk256 {\n    c0: Chunk64, c1: Chunk64, c2: Chunk64, c3: Chunk64,\n}\n\nstruct BigBuf {\n    a: Chunk256,\n    b: Chunk256,\n    c: Chunk256,\n}\n\nfn make_chunk64(s: u64) -> Chunk64 {\n    Chunk64 { x0: s, x1: s, x2: s, x3: s, x4: s, x5: s, x6: s, x7: s }\n}\n\nfn make_chunk256(s: u64) -> Chunk256 {\n    Chunk256 {\n        c0: make_chunk64(s),\n        c1: make_chunk64(s),\n        c2: make_chunk64(s),\n        c3: make_chunk64(s),\n    }\n}\n\nfn big_coro(seed: u64) -> #[yield_val] u32 {\n    let buf = BigBuf {\n        a: make_chunk256(seed),\n        b: make_chunk256(seed),\n        c: make_chunk256(seed),\n    };\n    let v = yield_val(buf.a.c0.x0.as(u32))#;\n    v + buf.b.c0.x0.as(u32) + buf.c.c0.x0.as(u32)\n}\n\nconst BAD: usize = require_bounded_stack_bytes(big_coro, 512usize);\n\npub fn main() -> i32 {\n    BAD.as(i32)\n}\n"
       },
@@ -297,12 +297,12 @@
       "sysroot": true,
       "extra_args": [],
       "cli_args": [],
-      "opt_levels": [
-        0
-      ],
+      "opt_levels": [],
       "expect": {
         "diag_codes": [],
-        "diag_substrings": [],
+        "diag_substrings": [
+          "smaller than statically bounded"
+        ],
         "forbid_diag_codes": [],
         "exit_code": 0,
         "stdout_contains": [],
@@ -316,7 +316,7 @@
     },
     {
       "id": "fcu_continuations_e2e::bounded_stack_bytes_reflection_and_compile_time_gate_e2e::sub4",
-      "mode": "build_run",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\nuse std.prelude.*;\nuse std.runtime.require_bounded_stack_bytes;\n\neffect yield_val(v: u32, catch k: builtin.Continuation) -> u32;\n\nfn rec_coro(n: u32) -> #[yield_val] u32 {\n    if n == 0u32 {\n        yield_val(0u32)#\n    } else {\n        rec_coro(n - 1u32)# + 1u32\n    }\n}\n\nconst BAD: usize = require_bounded_stack_bytes(rec_coro, 65536usize);\n\npub fn main() -> i32 {\n    BAD.as(i32)\n}\n"
       },
@@ -325,12 +325,12 @@
       "sysroot": true,
       "extra_args": [],
       "cli_args": [],
-      "opt_levels": [
-        0
-      ],
+      "opt_levels": [],
       "expect": {
         "diag_codes": [],
-        "diag_substrings": [],
+        "diag_substrings": [
+          "unbounded"
+        ],
         "forbid_diag_codes": [],
         "exit_code": 0,
         "stdout_contains": [],
@@ -468,7 +468,7 @@
     },
     {
       "id": "fcu_continuations_e2e::issue_0330_stack_pool_safety_and_guarded_pool_custom_alloc",
-      "mode": "build_run",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\nuse std.runtime.BoundedStackPool;\n\npub fn main() -> i32 {\n    let _pool = BoundedStackPool<128usize>.new(1usize)! {\n        _ => return 1i32,\n    };\n    0i32\n}\n"
       },
@@ -477,12 +477,12 @@
       "sysroot": true,
       "extra_args": [],
       "cli_args": [],
-      "opt_levels": [
-        0
-      ],
+      "opt_levels": [],
       "expect": {
         "diag_codes": [],
-        "diag_substrings": [],
+        "diag_substrings": [
+          "unsafe"
+        ],
         "forbid_diag_codes": [],
         "exit_code": 0,
         "stdout_contains": [],
@@ -496,7 +496,7 @@
     },
     {
       "id": "fcu_continuations_e2e::issue_0330_stack_pool_safety_and_guarded_pool_custom_alloc::sub2",
-      "mode": "build_run",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\nuse std.runtime.BoundedStackPool;\n\npub fn main() -> i32 {\n    let _pool = BoundedStackPool<1024usize>.new_default_slab()! {\n        _ => return 1i32,\n    };\n    0i32\n}\n"
       },
@@ -505,12 +505,12 @@
       "sysroot": true,
       "extra_args": [],
       "cli_args": [],
-      "opt_levels": [
-        0
-      ],
+      "opt_levels": [],
       "expect": {
         "diag_codes": [],
-        "diag_substrings": [],
+        "diag_substrings": [
+          "unsafe"
+        ],
         "forbid_diag_codes": [],
         "exit_code": 0,
         "stdout_contains": [],
@@ -524,7 +524,7 @@
     },
     {
       "id": "fcu_continuations_e2e::issue_0330_stack_pool_safety_and_guarded_pool_custom_alloc::sub3",
-      "mode": "build_run",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\nuse std.runtime.{StackPool, StackPoolErr, StackSlot};\n\nstruct BogusPool {}\n\nimpl StackPool for BogusPool {\n    fn acquire_stack(*self, _min_bytes: usize) -> &self !StackPoolErr StackSlot {\n        error StackPoolErr.PoolExhausted\n    }\n    unsafe fn release_stack(*self, _slot: StackSlot) {}\n    fn pool_id(*self) -> u64 { 1u64 }\n    fn slot_capacity_bytes(*self) -> ?usize { null }\n}\n\npub fn main() -> i32 { 0i32 }\n"
       },
@@ -533,12 +533,12 @@
       "sysroot": true,
       "extra_args": [],
       "cli_args": [],
-      "opt_levels": [
-        0
-      ],
+      "opt_levels": [],
       "expect": {
         "diag_codes": [],
-        "diag_substrings": [],
+        "diag_substrings": [
+          "unsafe"
+        ],
         "forbid_diag_codes": [],
         "exit_code": 0,
         "stdout_contains": [],

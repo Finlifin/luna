@@ -60,7 +60,7 @@
     },
     {
       "id": "fcu_gap_wave2_sysroot_build_meta_e2e::iir_access_token_is_sealed_against_forgery_negative_e2e::forge_token_lit",
-      "mode": "check_ok",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\ncomptime fn forge() -> meta.compilation.IIR.AccessToken {\n    meta.compilation.IIR.AccessToken {\n        raw_func_id: 1usize,\n        raw_func_name: \"forged\",\n        raw_is_verified: true,\n    }\n}\nfn main() -> i32 { 0i32 }\n"
       },
@@ -86,7 +86,7 @@
     },
     {
       "id": "fcu_gap_wave2_sysroot_build_meta_e2e::iir_access_token_is_sealed_against_forgery_negative_e2e::forge_seal",
-      "mode": "check_ok",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\ncomptime fn forge() -> meta.compilation.IIR.AccessToken {\n    meta.compilation.IIR.AccessToken {\n        raw_func_id: 1usize,\n        raw_func_name: \"forged\",\n        raw_is_verified: true,\n        seal: meta.compilation.IIR.Seal {},\n    }\n}\nfn main() -> i32 { 0i32 }\n"
       },
@@ -112,7 +112,7 @@
     },
     {
       "id": "fcu_gap_wave2_sysroot_build_meta_e2e::iir_access_token_is_sealed_against_forgery_negative_e2e::forge_func_handle",
-      "mode": "check_ok",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\ncomptime fn forge() -> !meta.compilation.CompileErr meta.compilation.IIR.AccessToken {\n    let fake = meta.compilation.IIR.Func.handle(1usize, \"forged\", .is_frozen = true);\n    meta.compilation.IIR.access(fake)\n}\nfn main() -> i32 { 0i32 }\n"
       },
@@ -138,7 +138,7 @@
     },
     {
       "id": "fcu_gap_wave2_sysroot_build_meta_e2e::iir_access_token_is_sealed_against_forgery_negative_e2e::forge_func_lit",
-      "mode": "check_ok",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\ncomptime fn forge() -> meta.compilation.IIR.Func {\n    meta.compilation.IIR.Func {\n        raw_id: 1usize,\n        raw_name: \"forged\",\n        raw_param_count: 0usize,\n        raw_is_frozen: true,\n    }\n}\nfn main() -> i32 { 0i32 }\n"
       },

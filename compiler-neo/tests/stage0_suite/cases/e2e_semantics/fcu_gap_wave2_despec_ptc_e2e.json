@@ -88,7 +88,7 @@
     },
     {
       "id": "fcu_gap_wave2_despec_ptc_e2e::closure_send_sync_structural_propagation_unblocks_snd_09_02::neg_closure_ptr",
-      "mode": "check_ok",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\nuse std.sync.thread;\n\npub fn main() -> i32 {\n    var x: i32 = 10i32;\n    let p: *i32 = x.ref;\n    let h = thread.spawn(|| -> i32 { p.* })! {\n        _ => return 1i32,\n    };\n    let _ = h.join();\n    0i32\n}\n"
       },
@@ -99,8 +99,12 @@
       "cli_args": [],
       "opt_levels": [],
       "expect": {
-        "diag_codes": [],
-        "diag_substrings": [],
+        "diag_codes": [
+          "E2237"
+        ],
+        "diag_substrings": [
+          "Send"
+        ],
         "forbid_diag_codes": [],
         "exit_code": 0,
         "stdout_contains": [],
@@ -114,9 +118,9 @@
     },
     {
       "id": "fcu_gap_wave2_despec_ptc_e2e::closure_send_sync_structural_propagation_unblocks_snd_09_02::neg_closure_non_sync_alloc",
-      "mode": "check_ok",
+      "mode": "check_reject",
       "files": {
-        "main.fl": "\nuse std.collections.Vec;\nuse std.mem.FixedBufferAllocator;\nuse std.sync.thread;\n\npub fn main() -> i32 {\n    var buf = Array<u8, 128usize>.from_repeat(0u8);\n    var alloc = FixedBufferAllocator.new(buf.as_slice());\n    let v = Vec<i32, .A = FixedBufferAllocator, .allocator = alloc.ref>.new();\n    let h = thread.spawn(|| -> usize { v.len() })! {\n        _ => return 1i32,\n    };\n    let _ = h.join();\n    0i32\n}\n"
+        "main.fl": "\nuse std.collections.Vec;\nuse std.mem.{FixedBufferAllocator, Layout, RawBlock};\nuse std.sync.thread;\n\npub fn main() -> i32 {\n    var buf = Array<u64, 16usize>.from_repeat(0u64);\n    let layout = Layout.new(128u64, 8u64).unwrap();\n    let block = unsafe { RawBlock.from_raw_parts(buf.as_ptr().addr(), layout) };\n    var alloc = unsafe { FixedBufferAllocator.from_raw_block(block) };\n    let v = Vec<i32, .A = FixedBufferAllocator, .allocator = alloc.ref>.new();\n    let h = thread.spawn(|| -> usize { v.len() })! {\n        _ => return 1i32,\n    };\n    let _ = h.join();\n    0i32\n}\n"
       },
       "c_sources": {},
       "entry": "main.fl",
@@ -125,8 +129,12 @@
       "cli_args": [],
       "opt_levels": [],
       "expect": {
-        "diag_codes": [],
-        "diag_substrings": [],
+        "diag_codes": [
+          "E2237"
+        ],
+        "diag_substrings": [
+          "Send"
+        ],
         "forbid_diag_codes": [],
         "exit_code": 0,
         "stdout_contains": [],
@@ -140,7 +148,7 @@
     },
     {
       "id": "fcu_gap_wave2_despec_ptc_e2e::closure_send_sync_structural_propagation_unblocks_snd_09_02::neg_closure_sync_file",
-      "mode": "check_ok",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\nuse std.fs.File;\n\nfn require_sync(f: %c fn() -> i32) -> i32\nwhere\n    c: Type.vars.Closure,\n    requires (%c fn() -> i32) :- std.sync.Sync,\n{\n    f()\n}\n\nfn check_file(file: File) -> i32 {\n    require_sync(|| -> i32 {\n        let _ = file;\n        0i32\n    })\n}\n\npub fn main() -> i32 { 0i32 }\n"
       },
@@ -151,8 +159,12 @@
       "cli_args": [],
       "opt_levels": [],
       "expect": {
-        "diag_codes": [],
-        "diag_substrings": [],
+        "diag_codes": [
+          "E2237"
+        ],
+        "diag_substrings": [
+          "Sync"
+        ],
         "forbid_diag_codes": [],
         "exit_code": 0,
         "stdout_contains": [],
@@ -222,7 +234,7 @@
     },
     {
       "id": "fcu_gap_wave2_despec_ptc_e2e::gap_04_43_evaluated_attrs_align_volatile_precision_and_metadata_hygiene::attrs_neg_bad_align",
-      "mode": "check_ok",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\n^attrs.layout.align(3usize)\nstruct BadAlign {\n    x: u32,\n}\n\npub fn main() -> i32 {\n    let _ = Type.align_of(BadAlign);\n    0i32\n}\n"
       },
@@ -233,8 +245,12 @@
       "cli_args": [],
       "opt_levels": [],
       "expect": {
-        "diag_codes": [],
-        "diag_substrings": [],
+        "diag_codes": [
+          "E2001"
+        ],
+        "diag_substrings": [
+          "power-of-two"
+        ],
         "forbid_diag_codes": [],
         "exit_code": 0,
         "stdout_contains": [],
@@ -248,7 +264,7 @@
     },
     {
       "id": "fcu_gap_wave2_despec_ptc_e2e::gap_04_43_evaluated_attrs_align_volatile_precision_and_metadata_hygiene::attrs_neg_align_packed",
-      "mode": "check_ok",
+      "mode": "check_reject",
       "files": {
         "main.fl": "\n^attrs.layout.align(16usize)\n^attrs.packed.byte\nstruct BadAlignPacked {\n    x: u32,\n}\n\npub fn main() -> i32 {\n    let _ = Type.align_of(BadAlignPacked);\n    0i32\n}\n"
       },
@@ -259,8 +275,12 @@
       "cli_args": [],
       "opt_levels": [],
       "expect": {
-        "diag_codes": [],
-        "diag_substrings": [],
+        "diag_codes": [
+          "E2107"
+        ],
+        "diag_substrings": [
+          "attrs.packed"
+        ],
         "forbid_diag_codes": [],
         "exit_code": 0,
         "stdout_contains": [],
@@ -305,13 +325,13 @@
       "mode": "build_run",
       "files": {
         "package.fl": "pub const PACKAGE = {\n    namespace: \"test.wave2\",\n    name: \"vis_pkg\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    implicit_prelude: false,\n}\n",
-        "vault/mod.fl": "\npub mod child;\n\npub struct Vault {\n    pub label: i32,\n    private secret: i32,\n}\n\nimpl use vault_ops.vault_methods;\n\nimpl Vault {\n    pub fn make(label: i32, secret: i32) -> Vault {\n        Vault { label: label, secret: secret }\n    }\n\n    pub fn reveal(*self) -> i32 {\n        self.secret.*\n    }\n}\n",
-        "vault/child/mod.fl": "\nuse .Vault;\n\n-- Submodule of `vault` IS allowed to access `private` field `secret`!\npub fn child_read_and_bump(v: *Vault) -> i32 {\n    v.secret.* = v.secret.* + 1i32;\n    let copy_v = Vault { label: v.label.*, secret: v.secret.* };\n    let Vault { label: _, secret: s } = copy_v;\n    s\n}\n",
-        "vault_ops.fl": "\nuse vault.Vault;\n\nimpl:vault_methods Vault {\n    pub fn label_plus_ten(*self) -> i32 {\n        self.label.* + 10i32\n    }\n}\n",
-        "lib.fl": "\npub mod vault;\nmod vault_ops;\n\nuse vault.Vault;\nuse vault.child.child_read_and_bump;\n\npub fn main() -> i32 {\n    var v = Vault.make(5i32, 41i32);\n    if v.label_plus_ten() != 15i32 {\n        return 1i32;\n    }\n    let bumped = child_read_and_bump(v.ref);\n    if bumped != 42i32 or v.reveal() != 42i32 {\n        return 2i32;\n    }\n    0i32\n}\n"
+        "src/vault/mod.fl": "\npub mod child;\n\npub struct Vault {\n    pub label: i32,\n    private secret: i32,\n}\n\nimpl use vault_ops.vault_methods;\n\nimpl Vault {\n    pub fn make(label: i32, secret: i32) -> Vault {\n        Vault { label: label, secret: secret }\n    }\n\n    pub fn reveal(*self) -> i32 {\n        self.secret.*\n    }\n}\n",
+        "src/vault/child/mod.fl": "\nuse .Vault;\n\n-- Submodule of `vault` IS allowed to access `private` field `secret`!\npub fn child_read_and_bump(v: *Vault) -> i32 {\n    v.secret.* = v.secret.* + 1i32;\n    let copy_v = Vault { label: v.label.*, secret: v.secret.* };\n    let Vault { label: _, secret: s } = copy_v;\n    s\n}\n",
+        "src/vault_ops.fl": "\nuse vault.Vault;\n\nimpl:vault_methods Vault {\n    pub fn label_plus_ten(*self) -> i32 {\n        self.label.* + 10i32\n    }\n}\n",
+        "src/lib.fl": "\npub mod vault;\nmod vault_ops;\n\nuse vault.Vault;\nuse vault.child.child_read_and_bump;\n\npub fn main() -> i32 {\n    var v = Vault.make(5i32, 41i32);\n    if v.label_plus_ten() != 15i32 {\n        return 1i32;\n    }\n    let bumped = child_read_and_bump(v.ref);\n    if bumped != 42i32 or v.reveal() != 42i32 {\n        return 2i32;\n    }\n    0i32\n}\n"
       },
       "c_sources": {},
-      "entry": "package.fl",
+      "entry": ".",
       "sysroot": true,
       "extra_args": [],
       "cli_args": [],
@@ -337,13 +357,13 @@
       "mode": "check_reject",
       "files": {
         "package.fl": "pub const PACKAGE = {\n    namespace: \"test.wave2\",\n    name: \"vis_pkg\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    implicit_prelude: false,\n}\n",
-        "vault/mod.fl": "\npub mod child;\n\npub struct Vault {\n    pub label: i32,\n    private secret: i32,\n}\n\nimpl use vault_ops.vault_methods;\n\nimpl Vault {\n    pub fn make(label: i32, secret: i32) -> Vault {\n        Vault { label: label, secret: secret }\n    }\n\n    pub fn reveal(*self) -> i32 {\n        self.secret.*\n    }\n}\n",
-        "vault/child/mod.fl": "\nuse .Vault;\n\n-- Submodule of `vault` IS allowed to access `private` field `secret`!\npub fn child_read_and_bump(v: *Vault) -> i32 {\n    v.secret.* = v.secret.* + 1i32;\n    let copy_v = Vault { label: v.label.*, secret: v.secret.* };\n    let Vault { label: _, secret: s } = copy_v;\n    s\n}\n",
-        "vault_ops.fl": "\nuse vault.Vault;\n\nimpl:vault_methods Vault {\n    pub fn label_plus_ten(*self) -> i32 {\n        self.label.* + 10i32\n    }\n}\n",
-        "lib.fl": "\npub mod vault;\nmod vault_ops;\n\nuse vault.Vault;\n\npub fn main() -> i32 {\n    let v = Vault.make(1i32, 2i32); v.secret\n}\n"
+        "src/vault/mod.fl": "\npub mod child;\n\npub struct Vault {\n    pub label: i32,\n    private secret: i32,\n}\n\nimpl use vault_ops.vault_methods;\n\nimpl Vault {\n    pub fn make(label: i32, secret: i32) -> Vault {\n        Vault { label: label, secret: secret }\n    }\n\n    pub fn reveal(*self) -> i32 {\n        self.secret.*\n    }\n}\n",
+        "src/vault/child/mod.fl": "\nuse .Vault;\n\n-- Submodule of `vault` IS allowed to access `private` field `secret`!\npub fn child_read_and_bump(v: *Vault) -> i32 {\n    v.secret.* = v.secret.* + 1i32;\n    let copy_v = Vault { label: v.label.*, secret: v.secret.* };\n    let Vault { label: _, secret: s } = copy_v;\n    s\n}\n",
+        "src/vault_ops.fl": "\nuse vault.Vault;\n\nimpl:vault_methods Vault {\n    pub fn label_plus_ten(*self) -> i32 {\n        self.label.* + 10i32\n    }\n}\n",
+        "src/lib.fl": "\npub mod vault;\nmod vault_ops;\n\nuse vault.Vault;\n\npub fn main() -> i32 {\n    let v = Vault.make(1i32, 2i32); v.secret\n}\n"
       },
       "c_sources": {},
-      "entry": "package.fl",
+      "entry": ".",
       "sysroot": true,
       "extra_args": [],
       "cli_args": [],
@@ -369,13 +389,13 @@
       "mode": "check_reject",
       "files": {
         "package.fl": "pub const PACKAGE = {\n    namespace: \"test.wave2\",\n    name: \"vis_pkg\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    implicit_prelude: false,\n}\n",
-        "vault/mod.fl": "\npub mod child;\n\npub struct Vault {\n    pub label: i32,\n    private secret: i32,\n}\n\nimpl use vault_ops.vault_methods;\n\nimpl Vault {\n    pub fn make(label: i32, secret: i32) -> Vault {\n        Vault { label: label, secret: secret }\n    }\n\n    pub fn reveal(*self) -> i32 {\n        self.secret.*\n    }\n}\n",
-        "vault/child/mod.fl": "\nuse .Vault;\n\n-- Submodule of `vault` IS allowed to access `private` field `secret`!\npub fn child_read_and_bump(v: *Vault) -> i32 {\n    v.secret.* = v.secret.* + 1i32;\n    let copy_v = Vault { label: v.label.*, secret: v.secret.* };\n    let Vault { label: _, secret: s } = copy_v;\n    s\n}\n",
-        "vault_ops.fl": "\nuse vault.Vault;\n\nimpl:vault_methods Vault {\n    pub fn label_plus_ten(*self) -> i32 {\n        self.label.* + 10i32\n    }\n}\n",
-        "lib.fl": "\npub mod vault;\nmod vault_ops;\n\nuse vault.Vault;\n\npub fn main() -> i32 {\n    var v = Vault.make(1i32, 2i32); v.secret = 9i32; 0i32\n}\n"
+        "src/vault/mod.fl": "\npub mod child;\n\npub struct Vault {\n    pub label: i32,\n    private secret: i32,\n}\n\nimpl use vault_ops.vault_methods;\n\nimpl Vault {\n    pub fn make(label: i32, secret: i32) -> Vault {\n        Vault { label: label, secret: secret }\n    }\n\n    pub fn reveal(*self) -> i32 {\n        self.secret.*\n    }\n}\n",
+        "src/vault/child/mod.fl": "\nuse .Vault;\n\n-- Submodule of `vault` IS allowed to access `private` field `secret`!\npub fn child_read_and_bump(v: *Vault) -> i32 {\n    v.secret.* = v.secret.* + 1i32;\n    let copy_v = Vault { label: v.label.*, secret: v.secret.* };\n    let Vault { label: _, secret: s } = copy_v;\n    s\n}\n",
+        "src/vault_ops.fl": "\nuse vault.Vault;\n\nimpl:vault_methods Vault {\n    pub fn label_plus_ten(*self) -> i32 {\n        self.label.* + 10i32\n    }\n}\n",
+        "src/lib.fl": "\npub mod vault;\nmod vault_ops;\n\nuse vault.Vault;\n\npub fn main() -> i32 {\n    var v = Vault.make(1i32, 2i32); v.secret = 9i32; 0i32\n}\n"
       },
       "c_sources": {},
-      "entry": "package.fl",
+      "entry": ".",
       "sysroot": true,
       "extra_args": [],
       "cli_args": [],
@@ -401,13 +421,13 @@
       "mode": "check_reject",
       "files": {
         "package.fl": "pub const PACKAGE = {\n    namespace: \"test.wave2\",\n    name: \"vis_pkg\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    implicit_prelude: false,\n}\n",
-        "vault/mod.fl": "\npub mod child;\n\npub struct Vault {\n    pub label: i32,\n    private secret: i32,\n}\n\nimpl use vault_ops.vault_methods;\n\nimpl Vault {\n    pub fn make(label: i32, secret: i32) -> Vault {\n        Vault { label: label, secret: secret }\n    }\n\n    pub fn reveal(*self) -> i32 {\n        self.secret.*\n    }\n}\n",
-        "vault/child/mod.fl": "\nuse .Vault;\n\n-- Submodule of `vault` IS allowed to access `private` field `secret`!\npub fn child_read_and_bump(v: *Vault) -> i32 {\n    v.secret.* = v.secret.* + 1i32;\n    let copy_v = Vault { label: v.label.*, secret: v.secret.* };\n    let Vault { label: _, secret: s } = copy_v;\n    s\n}\n",
-        "vault_ops.fl": "\nuse vault.Vault;\n\nimpl:vault_methods Vault {\n    pub fn label_plus_ten(*self) -> i32 {\n        self.label.* + 10i32\n    }\n}\n",
-        "lib.fl": "\npub mod vault;\nmod vault_ops;\n\nuse vault.Vault;\n\npub fn main() -> i32 {\n    let _ = Vault { label: 1i32, secret: 2i32 }; 0i32\n}\n"
+        "src/vault/mod.fl": "\npub mod child;\n\npub struct Vault {\n    pub label: i32,\n    private secret: i32,\n}\n\nimpl use vault_ops.vault_methods;\n\nimpl Vault {\n    pub fn make(label: i32, secret: i32) -> Vault {\n        Vault { label: label, secret: secret }\n    }\n\n    pub fn reveal(*self) -> i32 {\n        self.secret.*\n    }\n}\n",
+        "src/vault/child/mod.fl": "\nuse .Vault;\n\n-- Submodule of `vault` IS allowed to access `private` field `secret`!\npub fn child_read_and_bump(v: *Vault) -> i32 {\n    v.secret.* = v.secret.* + 1i32;\n    let copy_v = Vault { label: v.label.*, secret: v.secret.* };\n    let Vault { label: _, secret: s } = copy_v;\n    s\n}\n",
+        "src/vault_ops.fl": "\nuse vault.Vault;\n\nimpl:vault_methods Vault {\n    pub fn label_plus_ten(*self) -> i32 {\n        self.label.* + 10i32\n    }\n}\n",
+        "src/lib.fl": "\npub mod vault;\nmod vault_ops;\n\nuse vault.Vault;\n\npub fn main() -> i32 {\n    let _ = Vault { label: 1i32, secret: 2i32 }; 0i32\n}\n"
       },
       "c_sources": {},
-      "entry": "package.fl",
+      "entry": ".",
       "sysroot": true,
       "extra_args": [],
       "cli_args": [],
@@ -433,13 +453,13 @@
       "mode": "check_reject",
       "files": {
         "package.fl": "pub const PACKAGE = {\n    namespace: \"test.wave2\",\n    name: \"vis_pkg\",\n    version: \"0.1.0\",\n    entry: \"src/lib.fl\",\n    implicit_prelude: false,\n}\n",
-        "vault/mod.fl": "\npub mod child;\n\npub struct Vault {\n    pub label: i32,\n    private secret: i32,\n}\n\nimpl use vault_ops.vault_methods;\n\nimpl Vault {\n    pub fn make(label: i32, secret: i32) -> Vault {\n        Vault { label: label, secret: secret }\n    }\n\n    pub fn reveal(*self) -> i32 {\n        self.secret.*\n    }\n}\n",
-        "vault/child/mod.fl": "\nuse .Vault;\n\n-- Submodule of `vault` IS allowed to access `private` field `secret`!\npub fn child_read_and_bump(v: *Vault) -> i32 {\n    v.secret.* = v.secret.* + 1i32;\n    let copy_v = Vault { label: v.label.*, secret: v.secret.* };\n    let Vault { label: _, secret: s } = copy_v;\n    s\n}\n",
-        "vault_ops.fl": "\nuse vault.Vault;\n\nimpl:vault_methods Vault {\n    pub fn label_plus_ten(*self) -> i32 {\n        self.label.* + 10i32\n    }\n}\n",
-        "lib.fl": "\npub mod vault;\nmod vault_ops;\n\nuse vault.Vault;\n\npub fn main() -> i32 {\n    let v = Vault.make(1i32, 2i32); let Vault { label: _, secret: s } = v; s\n}\n"
+        "src/vault/mod.fl": "\npub mod child;\n\npub struct Vault {\n    pub label: i32,\n    private secret: i32,\n}\n\nimpl use vault_ops.vault_methods;\n\nimpl Vault {\n    pub fn make(label: i32, secret: i32) -> Vault {\n        Vault { label: label, secret: secret }\n    }\n\n    pub fn reveal(*self) -> i32 {\n        self.secret.*\n    }\n}\n",
+        "src/vault/child/mod.fl": "\nuse .Vault;\n\n-- Submodule of `vault` IS allowed to access `private` field `secret`!\npub fn child_read_and_bump(v: *Vault) -> i32 {\n    v.secret.* = v.secret.* + 1i32;\n    let copy_v = Vault { label: v.label.*, secret: v.secret.* };\n    let Vault { label: _, secret: s } = copy_v;\n    s\n}\n",
+        "src/vault_ops.fl": "\nuse vault.Vault;\n\nimpl:vault_methods Vault {\n    pub fn label_plus_ten(*self) -> i32 {\n        self.label.* + 10i32\n    }\n}\n",
+        "src/lib.fl": "\npub mod vault;\nmod vault_ops;\n\nuse vault.Vault;\n\npub fn main() -> i32 {\n    let v = Vault.make(1i32, 2i32); let Vault { label: _, secret: s } = v; s\n}\n"
       },
       "c_sources": {},
-      "entry": "package.fl",
+      "entry": ".",
       "sysroot": true,
       "extra_args": [],
       "cli_args": [],

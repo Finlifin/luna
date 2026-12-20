@@ -61,10 +61,41 @@
       "notes": ""
     },
     {
+      "id": "fcu_abi_traps_bitvec_index_e2e::checked_assumes_guard_the_success_path_at_every_optimization_level::checked_assumes_ok",
+      "mode": "build_run",
+      "files": {
+        "main.fl": "\nfn guarded(x: i32) -> i32 {\n    assumes x == 7i32;\n    assumes x == 7i32;\n    0i32\n}\npub fn main() -> i32 { guarded(7i32) }\n"
+      },
+      "c_sources": {},
+      "entry": "main.fl",
+      "sysroot": true,
+      "extra_args": [],
+      "cli_args": [],
+      "opt_levels": [
+        0,
+        1,
+        2,
+        3
+      ],
+      "expect": {
+        "diag_codes": [],
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [],
+        "stderr_contains": [],
+        "stdout_exact": null,
+        "signal_trap": false,
+        "ir_contains": [],
+        "ir_absent": []
+      },
+      "notes": ""
+    },
+    {
       "id": "fcu_abi_traps_bitvec_index_e2e::checked_assumes_guard_the_success_path_at_every_optimization_level::checked_assumes",
       "mode": "build_trap",
       "files": {
-        "main.fl": "\nfn guarded(x: i32) -> i32 {\n    assumes x == 7i32;\n    assumes x == 7i32;\n    0i32\n}\npub fn main() -> i32 { guarded(7i32) }\n"
+        "main.fl": "\nfn guarded(x: i32) -> i32 {\n    assumes x == 7i32;\n    assumes x == 7i32;\n    0i32\n}\npub fn main() -> i32 { guarded(9i32) }\n"
       },
       "c_sources": {},
       "entry": "main.fl",

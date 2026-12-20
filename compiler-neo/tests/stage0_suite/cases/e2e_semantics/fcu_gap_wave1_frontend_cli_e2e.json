@@ -4,7 +4,7 @@
   "cases": [
     {
       "id": "fcu_gap_wave1_frontend_cli_e2e::visibility_preservation_and_escaped_ast_sexpr_dump_e2e",
-      "mode": "check_reject",
+      "mode": "cli",
       "files": {
         "main.fl": "\npub struct Record {\n    pub public_id: i32,\n    private secret_id: i32,\n    internal_id: i32,\n}\n\nprivate fn hidden_helper() -> i32 {\n    1i32\n}\n\nfn package_helper() -> i32 {\n    2i32\n}\n\npub fn main() -> i32 {\n    let s = \"paren ) and quote \\\" inside\";\n    let c = ')';\n    let r = Record { public_id: 1i32, secret_id: 2i32, internal_id: 3i32 };\n    let _ = s;\n    let _ = c;\n    r.public_id + hidden_helper() + package_helper()\n}\n"
       },
@@ -12,17 +12,22 @@
       "entry": "main.fl",
       "sysroot": true,
       "extra_args": [],
-      "cli_args": [],
+      "cli_args": [
+        "dump",
+        "{entry}",
+        "--emit",
+        "ast"
+      ],
       "opt_levels": [],
       "expect": {
         "diag_codes": [],
-        "diag_substrings": [
+        "diag_substrings": [],
+        "forbid_diag_codes": [],
+        "exit_code": 0,
+        "stdout_contains": [
           "(FileScope",
           "(Char \"')'\")"
         ],
-        "forbid_diag_codes": [],
-        "exit_code": 0,
-        "stdout_contains": [],
         "stderr_contains": [],
         "stdout_exact": null,
         "signal_trap": false,
