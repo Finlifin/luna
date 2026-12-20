@@ -247,11 +247,52 @@ impl Place {
 
     fn overlaps(self, other: Self) -> bool = self.covers(other) or other.covers(self);
 
+    fn direct_private(self) -> bool = self.private_storage() and self.indirect == 0u32;
+
+    fn direct_constant(self) -> bool = self.root == .constant and self.indirect == 0u32;
+
+    fn direct_global(self) -> bool = self.root == .global and self.indirect == 0u32;
+
     fn disjoint(self, other: Self) -> bool {
         return false while self.overlaps(other);
-        return true while self.private_storage() or other.private_storage();
-        return true while self.root == .constant or other.root == .constant;
-        self.root == other.root and self.ordinal == other.ordinal
+
+        -- A direct stack/temporary allocation cannot alias another distinct
+        -- direct stack/global/constant allocation or a caller-owned formal.
+        -- It must fail closed against Place.EXTERNAL, .heap, .tls, and
+        -- loaded pointers (`indirect != 0`).
+        if self.direct_private() {
+            return true while other.direct_private()
+                or other.direct_global()
+                or other.direct_constant()
+                or (other.root matches .param or .env_param or .impl_quote);
+        }
+        if other.direct_private() {
+            return true while self.direct_private()
+                or self.direct_global()
+                or self.direct_constant()
+                or (self.root matches .param or .env_param or .impl_quote);
+        }
+        return true while self.direct_global() and other.direct_global() and self.ordinal != other.ordinal;
+        return false while self.root != other.root or self.ordinal != other.ordinal;
+        let common = self.depth.min(other.depth);
+        var diverge = common;
+        for i in 0u32..common {
+            let si = builtin.math.bit_and(self.indirect.wrapping_shr(self.depth - 1u32 - i), 1u32);
+            let oi = builtin.math.bit_and(other.indirect.wrapping_shr(other.depth - 1u32 - i), 1u32);
+            let sf = self.field_from_end(self.depth - 1u32 - i);
+            let of = other.field_from_end(other.depth - 1u32 - i);
+            if si != oi or sf != of {
+                diverge = i;
+                break;
+            }
+        }
+        return false while diverge == common;
+        let self_tail = self.depth - diverge;
+        let other_tail = other.depth - diverge;
+        let self_mask = 1u32.wrapping_shl(self_tail) - 1u32;
+        let other_mask = 1u32.wrapping_shl(other_tail) - 1u32;
+        builtin.math.bit_and(self.indirect, self_mask) == 0u32
+            and builtin.math.bit_and(other.indirect, other_mask) == 0u32
     }
 
     fn encode(self, out: *Vec<u32>) {

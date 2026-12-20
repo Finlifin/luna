@@ -76,6 +76,7 @@ struct Draft {
     transports_elements: bool = false,
     renewed_results: Vec<Place> = Vec<Place>.new(),
     required_callbacks: Vec<callbacks.Requirement> = Vec<callbacks.Requirement>.new(),
+    captured_params: Vec<u32> = Vec<u32>.new(),
 }
 
 impl Draft {
@@ -95,6 +96,18 @@ impl Draft {
             continue while item.permits(self.facts.as_slice());
             self.facts.push(item);
             changed = true;
+        }
+        for i in 0usize..next.captured_params.len() {
+            let bits = builtin.math.bit_and(next.captured_params.get(i).unwrap(), 12u32);
+            while self.captured_params.len() <= i {
+                self.captured_params.push(0u32);
+            }
+            let prev = self.captured_params.get(i).unwrap();
+            let merged = builtin.math.bit_or(prev, bits);
+            if merged != prev {
+                self.captured_params.set(i, merged);
+                changed = true;
+            }
         }
         changed
     }
