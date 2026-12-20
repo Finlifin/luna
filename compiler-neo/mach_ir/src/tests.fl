@@ -3856,3 +3856,144 @@ test pre_ra_copy_prop_trivial_and_loop_invariant_block_params {
     let bad_res = try_propagate_ssa_mach_copies(d.ref);
     std.panic.assert(bad_res matches error MachErr.InvalidSsaForm);
 }
+
+test chordal_spills_fixed_def_only_vreg_across_call_and_protects_fixed_use {
+    -- Defense-in-depth regression (#850 / #851): active `fixed_def`-only VRegs live across a
+    -- clobbering call or conflicting fixed constraint spill cleanly via `ra_spill.fl`, while
+    -- VRegs with a `.fixed_use` remain protected.
+    var strings = StringPool.new();
+    let sym = strings.intern("demo.fixed_def_spill").unwrap();
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let rax = PReg.gp(0u8).unwrap();
+
+    var call_f = MachInstFlags.empty();
+    call_f.is_call = true;
+    var ret_f = MachInstFlags.empty();
+    ret_f.is_terminator = true;
+
+    -- Case 1: Consecutive calls both defining `rax` (`v1` live across call 2 clobber + fixed_def rax).
+    var f1 = MachFunc.new(sym);
+    let b0 = f1.add_block().unwrap();
+    let v1 = f1.new_vreg(.gpr64).unwrap();
+    let v2 = f1.new_vreg(.gpr64).unwrap();
+    let v_sum = f1.new_vreg(.gpr64).unwrap();
+
+    let i0 =
+        f1
+            .push_inst(9u16, [MachOperand.fixed_def_reg(v1, .gpr64, rax)].as_slice(), .flags = call_f)
+            .unwrap();
+    let i1 =
+        f1
+            .push_inst(9u16, [MachOperand.fixed_def_reg(v2, .gpr64, rax)].as_slice(), .flags = call_f)
+            .unwrap();
+    let i2 =
+        f1
+            .push_inst(
+                1u16,
+                [
+                    MachOperand.def_reg(v_sum, .gpr64),
+                    MachOperand.use_reg(v1, .gpr64),
+                    MachOperand.use_reg(v2, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let i3 =
+        f1
+            .push_inst(8u16, [MachOperand.fixed_use_reg(v_sum, .gpr64, rax)].as_slice(), .flags = ret_f)
+            .unwrap();
+    f1
+        .set_block_contents(
+            b0,
+            [i0, i1, i2, i3].as_slice(),
+            Slice<VReg>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+
+    let res1 = allocate_chordal(f1.ref, target).unwrap();
+    std.panic.assert(res1.spilled_vregs >= 1u32);
+    std.panic.assert(f1.assigned_loc(v1).unwrap().is_stack());
+    std.panic.assert_eq(f1.assigned_loc(v2).unwrap(), PhysLoc.from_reg(rax));
+    std.panic.assert_eq(f1.assigned_loc(v_sum).unwrap(), PhysLoc.from_reg(rax));
+    verify_allocation(f1.ref, target).unwrap();
+
+    -- Case 2: Active `fixed_def`-only `u1` in `rax` evicted by `def_reg(u2)` whose later use
+    -- requires `fixed_use_reg(u2, rax)` (exercises `evict_fixed_active_conflict`).
+    var f2 = MachFunc.new(sym);
+    let c0 = f2.add_block().unwrap();
+    let u1 = f2.new_vreg(.gpr64).unwrap();
+    let u2 = f2.new_vreg(.gpr64).unwrap();
+    let u_out = f2.new_vreg(.gpr64).unwrap();
+
+    let j0 = f2.push_inst(3u16, [MachOperand.fixed_def_reg(u1, .gpr64, rax)].as_slice()).unwrap();
+    let j1 = f2.push_inst(3u16, [MachOperand.def_reg(u2, .gpr64)].as_slice()).unwrap();
+    let j2 =
+        f2
+            .push_inst(9u16, [MachOperand.fixed_use_reg(u2, .gpr64, rax)].as_slice(), .flags = call_f)
+            .unwrap();
+    let j3 =
+        f2
+            .push_inst(
+                1u16,
+                [MachOperand.def_reg(u_out, .gpr64), MachOperand.use_reg(u1, .gpr64)].as_slice(),
+            )
+            .unwrap();
+    let j4 =
+        f2
+            .push_inst(8u16, [MachOperand.fixed_use_reg(u_out, .gpr64, rax)].as_slice(), .flags = ret_f)
+            .unwrap();
+    f2
+        .set_block_contents(
+            c0,
+            [j0, j1, j2, j3, j4].as_slice(),
+            Slice<VReg>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+
+    let res2 = allocate_chordal(f2.ref, target).unwrap();
+    std.panic.assert(res2.spilled_vregs >= 1u32);
+    std.panic.assert(f2.assigned_loc(u1).unwrap().is_stack());
+    std.panic.assert_eq(f2.assigned_loc(u2).unwrap(), PhysLoc.from_reg(rax));
+    verify_allocation(f2.ref, target).unwrap();
+
+    -- Case 3 (Negative control): VReg with BOTH `fixed_def(rax)` AND `fixed_use(rax)` remains
+    -- spill-protected and is never silently evicted on a conflicting `fixed_def(rax)`.
+    var f3 = MachFunc.new(sym);
+    let d0 = f3.add_block().unwrap();
+    let w_prot = f3.new_vreg(.gpr64).unwrap();
+    let w_new = f3.new_vreg(.gpr64).unwrap();
+
+    let k0 = f3.push_inst(3u16, [MachOperand.fixed_def_reg(w_prot, .gpr64, rax)].as_slice()).unwrap();
+    let k1 =
+        f3
+            .push_inst(9u16, [MachOperand.fixed_def_reg(w_new, .gpr64, rax)].as_slice(), .flags = call_f)
+            .unwrap();
+    let k2 =
+        f3
+            .push_inst(
+                8u16,
+                [MachOperand.fixed_use_reg(w_prot, .gpr64, rax), MachOperand.use_reg(w_new, .gpr64)]
+                    .as_slice(),
+                .flags = ret_f,
+            )
+            .unwrap();
+    f3
+        .set_block_contents(
+            d0,
+            [k0, k1, k2].as_slice(),
+            Slice<VReg>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+
+    let res3 = allocate_chordal(f3.ref, target);
+    std.panic.assert(res3 matches error RegAllocErr.NoAllocatableRegister);
+}
