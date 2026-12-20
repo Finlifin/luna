@@ -132,7 +132,8 @@ pub struct LumaPaint {
     pub light: u32,
 }
 
-derive Clone, Copy, Eq, Debug for LumaPaint;
+derive Clone, Copy, Debug for LumaPaint;
+derive Eq.use(silver_layout.visual_eq) for LumaPaint;
 
 impl LumaPaint {
     -- Validate the complete sampling range, including the second blur level.

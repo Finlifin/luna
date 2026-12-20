@@ -128,7 +128,8 @@ pub struct Interaction {
     pub scope: bool = false,
 }
 
-derive Clone, Copy, Eq for Interaction;
+derive Clone, Copy for Interaction;
+derive Eq.use(silver_layout.visual_eq) for Interaction;
 
 pub struct SemanticNode {
     pub id: NodeId,

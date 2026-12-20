@@ -121,7 +121,8 @@ pub struct MeshGradient {
     pub halo_color: u32 = 0xFFFFFFu32,
 }
 
-derive Clone, Copy, Eq, Debug for MeshGradient;
+derive Clone, Copy, Debug for MeshGradient;
+derive Eq.use(silver_layout.visual_eq) for MeshGradient;
 
 pure fn blend(a: LinearColor, b: LinearColor, t: f32) -> LinearColor {
     LinearColor.new(a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t, 1.0f32)

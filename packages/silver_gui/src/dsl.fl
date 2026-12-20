@@ -158,7 +158,8 @@ struct Editing {
     multiline: bool = false,
 }
 
-derive Clone, Copy, Debug, Eq for Editing;
+derive Clone, Copy, Debug for Editing;
+derive Eq.use(silver_layout.visual_eq) for Editing;
 
 -- The track and its labels share one control, focus target and hit area.
 pub struct WideTrack {
@@ -169,7 +170,8 @@ pub struct WideTrack {
     pub grip: bool = true,
 }
 
-derive Clone, Copy, Debug, Eq for WideTrack;
+derive Clone, Copy, Debug for WideTrack;
+derive Eq.use(silver_layout.visual_eq) for WideTrack;
 
 pub struct UiProps {
     monochrome: ?silver_raster.LumaPaint = null,
@@ -408,18 +410,19 @@ impl UiNode {
         }
     }
 
-    fn decorate(*self) -> &self.decoration *Decoration {
-        if self.decoration matches null {
-            self.decoration.* = Box<Decoration>.new(Decoration { identity: Identity.position, animation: null, inks: InkSpans.new() });
+    -- Mutate the owned box without retaining a view into the optional
+    -- while its payload or the buffers it owns are being replaced.
+    fn take_decoration(*self) -> Box<Decoration> {
+        let item? = self.decoration.take() else {
+            return Box<Decoration>.new(Decoration { identity: Identity.position, animation: null, inks: InkSpans.new() });
         }
-        self.decoration match {
-            item? => item.as_ptr(),
-            null => builtin.control.runtime_abort(),
-        }
+        item
     }
 
     fn identify(*self, id: Identity) {
-        self.decorate().identity.* = id;
+        let decoration = self.take_decoration();
+        decoration.as_ptr().identity.* = id;
+        self.decoration.* = decoration;
     }
 
     pub fn interactive(self, behavior: interaction.Interaction) -> &self Self {
@@ -430,7 +433,10 @@ impl UiNode {
 
     pub fn named(self, title: str) -> &self Self {
         var node = self;
-        node.decorate().accessible_name.* = Box<String>.new(String.from_str(title));
+        let name = Box<String>.new(String.from_str(title));
+        let decoration = node.take_decoration();
+        decoration.as_ptr().accessible_name.* = name;
+        node.decoration = decoration;
         node
     }
 
@@ -447,7 +453,10 @@ impl UiNode {
     -- painted between its background and children, with one hit target.
     pub fn strokes(self, paths: Vec<silver_draw.BezierPrimitive>) -> &self &paths Self {
         var node = self;
-        node.decorate().strokes.* = Box<Vec<silver_draw.BezierPrimitive>>.new(paths);
+        let strokes = Box<Vec<silver_draw.BezierPrimitive>>.new(paths);
+        let decoration = node.take_decoration();
+        decoration.as_ptr().strokes.* = strokes;
+        node.decoration = decoration;
         node
     }
 
@@ -479,7 +488,9 @@ impl UiNode {
 
     pub fn motion(self, config: Motion) -> &self Self {
         var node = self;
-        node.decorate().animation.* = config;
+        let decoration = node.take_decoration();
+        decoration.as_ptr().animation.* = config;
+        node.decoration = decoration;
         node
     }
 
@@ -489,7 +500,10 @@ impl UiNode {
         outcomes modify(self) and read(.heap) and write(.heap) and kill(self.decoration) and kill(.heap) and system(),
     {
         return false while start >= end or end > self.text.len() or not self.text.is_char_boundary(start) or not self.text.is_char_boundary(end);
-        self.decorate().inks.push(start, end, rgb)
+        let decoration = self.take_decoration();
+        let added = decoration.as_ptr().inks.push(start, end, rgb);
+        self.decoration.* = decoration;
+        added
     }
 
     pub fn editable(

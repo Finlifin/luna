@@ -8,11 +8,13 @@
     - Implements constraint models based on W3C CSS Flexible Box Layout and
       W3C CSS Grid Layout specifications. See `THIRD_PARTY_NOTICES.md`.
 -}
+mod equality;
 pub mod geometry;
 pub mod scene;
 pub mod style;
 mod tests;
 
+pub use equality.visual_eq;
 pub use geometry.{
     Affine2D,
     CornerRadii,

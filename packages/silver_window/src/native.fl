@@ -44,7 +44,25 @@ pub enum DesktopKey {
     unknown,
 }
 
-derive Clone, Copy, Eq, Debug for DesktopKey;
+derive Clone, Copy, Debug for DesktopKey;
+
+impl Eq for DesktopKey {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool {
+        self.* match {
+            .char(a) => {
+                let .char(b) = other.* else { return false; }
+                a == b
+            },
+            .fn_key(a) => {
+                let .fn_key(b) = other.* else { return false; }
+                a == b
+            },
+            _ => meta.enums.enum_variant_index(self) == meta.enums.enum_variant_index(other),
+        }
+    }
+}
 
 impl DesktopKey {
     pub pure fn to_xkb(self) -> i32 {

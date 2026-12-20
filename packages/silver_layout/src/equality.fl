@@ -1,0 +1,37 @@
+-- Retained rendering keys use total equality for pixel measurements.
+-- Signed zero and distinct NaN payloads remain distinct, and a cached
+-- value always compares equal to itself.
+use std.prelude.*;
+
+pub derive fn visual_eq for Eq
+where
+    requires Type.predicates.is_struct(Self),
+{
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
+
+    fn eq(*self, other: *Self) -> bool {
+        const names = meta.reflection.struct_field_names(Self);
+        inline for i in 0..names.len() {
+            const name: Symbol = names[i];
+            const F = meta.structs.FieldType(Self, name);
+            let a = meta.structs.field_ptr(self, name);
+            let b = meta.structs.field_ptr(other, name);
+            inline if F == f32 {
+                return false while not (a.*.total_cmp(b.*) matches .equal);
+            } else {
+                inline if F == ?f32 {
+                    a.* match {
+                        x? => {
+                            let y? = b.* else { return false; }
+                            return false while not (x.total_cmp(y) matches .equal);
+                        },
+                        null => return false while b.*.is_some(),
+                    }
+                } else {
+                    return false while not a.as(Eq).eq(b);
+                }
+            }
+        }
+        true
+    }
+}
