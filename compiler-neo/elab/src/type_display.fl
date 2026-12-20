@@ -613,6 +613,9 @@ impl TypePrinter {
 
     fn contextual_code(self, out: *String<>, children: Children, pattern: bool) {
         let pool = self.fc.pool;
+        if not pattern and pool.code_expr_is_unsafe(children.parent) {
+            out.push_str("unsafe ");
+        }
         out.push_str("<");
 
         if pattern {

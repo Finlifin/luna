@@ -80,6 +80,7 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
         if extra is param? do {
             inputs.push(param);
         }
+        let nested = if extra.is_some() { false } else { self.member_binder(d)! }
         let sig =
             infra_methods
                 .specialize_ref(
@@ -88,7 +89,7 @@ impl:protocol_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase
                     record.trait_decl,
                     record.subject,
                     inputs.as_slice(),
-                    false,
+                    nested,
                 )!;
         let words =
             [

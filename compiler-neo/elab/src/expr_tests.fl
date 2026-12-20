@@ -116,6 +116,7 @@ fn program(
     .attrs_protocols: bool = false,
     .standard_runtime: bool = false,
     .load_bindings: bool = false,
+    .eval_consts: bool = false,
     .resumed: ?*u64 = null,
     .nested_owner: bool = false,
 ) -> !ElabErr BodyIr<> {
@@ -199,6 +200,17 @@ fn program(
             }
 
             published!;
+        } else if
+            eval_consts and row.item_tag == .const_def and ingest.compiler_symbol(input, decl).is_none()
+        {
+            let evaluated = infra_eval.elaborate_const_val(pt.ref, input, decl)# {
+                emit_diag(d) => {
+                    code.* = d.code.number;
+                },
+            }
+            let term = evaluated!;
+            let value = luna_pool.FrozenConstant.from_term(fc.ref.pool, term).ok_or(ElabErr.InvalidType)!;
+            std.panic.assert(fc.ref.decls.set_const_value(decl, value));
         }
     }
 

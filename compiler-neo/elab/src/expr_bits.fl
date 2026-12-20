@@ -240,6 +240,18 @@ impl:bits Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let value = self.check(self.child(self.node(root), 0usize)!, null)!;
             pointer = value;
             self.pointee(self.value_type(value)).ok_or(ElabErr.InvalidExpression)!
+        } else if self.static_target(root) is decl? do {
+            let sig = self.signature(decl)!;
+            let target = ty(sig);
+            pointer =
+                self
+                    .emit(
+                        self.node(root),
+                        RawOp.static_address,
+                        decl.raw_u32().as(u64),
+                        self.pointer_to(target),
+                    );
+            target
         } else {
             let (
                 slot,

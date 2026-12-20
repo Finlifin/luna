@@ -625,8 +625,10 @@ fn static_cell(
     let name = state.node(target).name?;
     return null while state.local(name).is_some();
     let decl = sigs.reference(fc, state.input.*, target, name)?;
-    let source = fc.decls.source(decl)?;
-    return decl while source.owner.item_tag == .static_def;
+    let meta = fc.metadata(decl)! {
+        _ => return null,
+    }
+    return decl while meta.is_static;
     null
 }
 

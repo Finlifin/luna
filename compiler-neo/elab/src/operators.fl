@@ -64,8 +64,10 @@ derive Copy, Clone for InlineStore;
 
 impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn unsafe_access(*self) -> bool {
+        return true while self.unsafe_scope.* == self.frames.len();
+        return false while self.quote_scope.*.is_some();
         let owner? = self.input.*.owner(self.source_owner()) else { return false; }
-        self.unsafe_scope.* == self.frames.len() or (owner.modifiers.is_unsafe and self.frames.is_empty())
+        owner.modifiers.is_unsafe and self.frames.is_empty()
     }
 
     fn check_place(*self, id: HirNodeId) -> !ElabErr ExprId {
@@ -656,6 +658,50 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.store_address(n, tag, place, address)
     }
 
+    fn expr_is_immutable_static_ptr(*self, expr: ExprId) -> bool {
+        let body = self.unit.*.body.body;
+        var current = expr;
+        for _ in 0usize..64usize {
+            let view = luna_body_ir.BodyExprView<.body = body> { id: current }
+            view match {
+                .memory(.address(d)) => {
+                    if fc.decls.source(d) is src? do {
+                        return true while src.owner.item_tag == .const_def;
+                        return src.owner.item_tag == .static_def and not src.owner.modifiers.is_mutable;
+                    }
+                    let meta = fc.metadata(d)! {
+                        _ => return false,
+                    }
+                    return true while meta.is_static and not meta.is_mutable_static;
+                    let val = fc.const_value(d)! {
+                        _ => return false,
+                    }
+                    return val.is_some();
+                },
+                .memory(.unary { op: .address_of, value }) => {
+                    let inner = luna_body_ir.BodyExprView<.body = body> { id: value }
+                    inner match {
+                        .memory(.unary { op: .read_ptr, value: p })
+                        or .memory(.index { value: p, index: _ })
+                        or .aggregate(.field { op: _, value: p, index: _ }) => current = p,
+                        _ => return false,
+                    }
+                },
+                .memory(.field { op: _, pointer: p, index: _ }) => current = p,
+                .local_read(slot) => {
+                    let meta? = body.locals_slice().get(slot.index()) else { return false; }
+                    return false while meta.is_mutable or meta.is_param;
+                    let (_, init)? = expr_stage.local_binding(body, slot, current.index()) else {
+                        return false;
+                    }
+                    current = init;
+                },
+                _ => return false,
+            }
+        }
+        false
+    }
+
     fn store_address(
         *self,
         n: HirNode,
@@ -663,6 +709,15 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         place: HirNode,
         source: ExprId,
     ) -> !ElabErr ExprId {
+        if not self.unsafe_access() and self.expr_is_immutable_static_ptr(source) {
+            return error self
+                .reject(
+                    .InvalidExpression,
+                    luna_base.diag_codes.E2262,
+                    "cannot write through a pointer to immutable `static` storage in safe code",
+                    .hint = "declare the global with `static var` or use interior mutability",
+                );
+        }
         var address = source;
         let target = self.pointee(self.value_type(address)).ok_or(ElabErr.TypeMismatch)!;
         var steps = Vec<ExprId>.new();
@@ -687,8 +742,93 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         self.finish_steps(n, steps.as_slice(), store)
     }
 
+    fn static_target(*self, root: HirNodeId) -> ?luna_base.DeclId {
+        let node = self.node(root);
+        if not node.children.is_empty() {
+            if self.child(node, 0usize) is first! do {
+                if self.kind(first) == .resolved_module {
+                    let d = self.module_decl(root, node)! {
+                        _ => return null,
+                    }
+                    let meta = fc.metadata(d)! {
+                        _ => return null,
+                    }
+                    return d while meta.is_static;
+                    return null;
+                }
+            }
+        }
+        let name = node.name?;
+        return null while self.local(name).is_some();
+        let d = sigs.reference(fc, self.input.*, root, name)?;
+        let meta = fc.metadata(d)! {
+            _ => return null,
+        }
+        return d while meta.is_static;
+        null
+    }
+
+    fn check_static_write(*self, decl: luna_base.DeclId) -> !ElabErr void {
+        let meta = fc.metadata(decl)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
+        return error self
+            .reject(
+                .ComptimeFailed,
+                luna_base.diag_codes.E2503,
+                "a static storage location cannot be modified at comptime",
+                .hint = "use a local var inside comptime evaluation",
+            ) while self.phase() == .comptime_phase or owner.item_tag == .static_def;
+        if not meta.is_mutable_static {
+            return error self
+                .reject(
+                    .InvalidExpression,
+                    luna_base.diag_codes.E2262,
+                    "cannot assign to immutable `static` storage",
+                    .hint = "declare the global with `static var` or use interior mutability",
+                );
+        }
+        if not self.unsafe_access() {
+            return error self
+                .reject(
+                    .InvalidExpression,
+                    luna_base.diag_codes.E2262,
+                    "mutating a `static var` requires an `unsafe` context",
+                    .hint = "wrap the write in an `unsafe` block after ensuring synchronized access",
+                );
+        }
+    }
+
     fn assign(*self, n: HirNode, tag: HirExprTag) -> !ElabErr ExprId {
         let id = self.child(n, 0usize)!;
+        var root = id;
+        var indexed = false;
+        while true {
+            self.unit.*.budgets.spend(1u64)!;
+            let k = self.kind(root);
+            if k == .take_view {
+                let operand = self.node(root);
+                if operand.view is view? do {
+                    if view.kind == .take_bitvec {
+                        root = self.child(operand, 0usize)!;
+                        continue;
+                    }
+                }
+                break;
+            }
+            break while not (k matches .index_expr or .projection);
+            let base = self.child(self.node(root), 0usize)!;
+            break while k == .projection and self.kind(base) == .resolved_module;
+            indexed = indexed or k == .index_expr;
+            root = base;
+        }
+
+        let static_root = self.static_target(root);
+        if static_root is decl? do {
+            self.check_static_write(decl)!;
+        }
+
         if self.kind(id) == .index_expr {
             let access = self.node(id);
             let base = self.child(access, 0usize)!;
@@ -716,15 +856,23 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
         }
 
-        var root = id;
-        var indexed = false;
-        while self.kind(root) matches .index_expr or .projection {
-            self.unit.*.budgets.spend(1u64)!;
-            indexed = indexed or self.kind(root) == .index_expr;
-            root = self.child(self.node(root), 0usize)!;
+        if self.kind(root) == .deref {
+            return self.assign_address(n, tag);
         }
 
-        if self.kind(root) == .deref {
+        if static_root is decl? do {
+            if root == id {
+                let sig = self.signature(decl)!;
+                let addr =
+                    self
+                        .emit(
+                            self.node(id),
+                            RawOp.static_address,
+                            decl.raw_u32().as(u64),
+                            self.pointer_to(ty(sig)),
+                        );
+                return self.store_address(n, tag, self.node(id), addr);
+            }
             return self.assign_address(n, tag);
         }
 
@@ -944,4 +1092,86 @@ test inline_receiver_assignment_refines_only_its_direct_pointer_target {
                 "self.* = inline when { Self == char => true, else => 5u8, } } }",
             );
     std.panic.assert(not wrong);
+}
+
+test static_var_and_immutable_static_enforce_dr0016_safety {
+    var code = 0u16;
+
+    -- Reading/taking ref of immutable static is safe; assigning even in unsafe is E2262.
+    let immut_ok =
+        expr_tests
+            .program(
+                "static LIMIT: u32 = 10u32; fn read_it() -> u32 { let p = LIMIT.ref; p.* + LIMIT }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(immut_ok.ref, RawOp.static_address));
+
+    code = 0u16;
+    let immut_write =
+        expr_tests.program("static LIMIT: u32 = 10u32; fn bad() { unsafe { LIMIT = 20u32; } }", code.ref);
+    std.panic.assert(immut_write.is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2262.number);
+
+    -- static var requires unsafe for read, ref, and write; succeeds inside unsafe.
+    let mut_ok =
+        expr_tests
+            .program(
+                "static var COUNT: u32 = 0u32; fn bump() -> u32 { unsafe { COUNT += 1u32; let p = COUNT.ref; p.* } }",
+                code.ref,
+            )
+            .unwrap();
+    std.panic.assert(expr_tests.contains(mut_ok.ref, RawOp.write_ptr));
+
+    code = 0u16;
+    let mut_read_safe =
+        expr_tests.program("static var COUNT: u32 = 0u32; fn bad() -> u32 { COUNT }", code.ref);
+    std.panic.assert(mut_read_safe.is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2262.number);
+
+    code = 0u16;
+    let mut_ref_safe =
+        expr_tests.program("static var COUNT: u32 = 0u32; fn bad() -> *u32 { COUNT.ref }", code.ref);
+    std.panic.assert(mut_ref_safe.is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2262.number);
+
+    code = 0u16;
+    let mut_write_safe =
+        expr_tests.program("static var COUNT: u32 = 0u32; fn bad() { COUNT = 1u32; }", code.ref);
+    std.panic.assert(mut_write_safe.is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2262.number);
+
+    -- Uninitialized immutable static rejects assignment even inside unsafe (E2262).
+    code = 0u16;
+    let extern_write =
+        expr_tests.program("static EXTERN_VAL: u32; fn bad() { unsafe { EXTERN_VAL = 1u32; } }", code.ref);
+    std.panic.assert(extern_write.is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2262.number);
+
+    -- Safe write through immutable static pointer (direct or via local) rejects with E2262.
+    code = 0u16;
+    let ptr_write_direct =
+        expr_tests.program("static LIMIT: u32 = 10u32; fn bad() { LIMIT.ref.* = 20u32; }", code.ref);
+    std.panic.assert(ptr_write_direct.is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2262.number);
+
+    code = 0u16;
+    let ptr_write_local =
+        expr_tests
+            .program("static LIMIT: u32 = 10u32; fn bad() { let p = LIMIT.ref; p.* = 20u32; }", code.ref);
+    std.panic.assert(ptr_write_local.is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2262.number);
+
+    -- BitVec write on static var works inside unsafe and rejects on immutable static.
+    let bv_mut =
+        expr_tests
+            .program("static var MASK: u8 = 0u8; fn set() { unsafe { MASK'bitvec[0] = 1; } }", code.ref)
+            .unwrap();
+    std.panic.assert(expr_tests.contains(bv_mut.ref, RawOp.bit_write_ptr));
+
+    code = 0u16;
+    let bv_immut =
+        expr_tests.program("static MASK: u8 = 0u8; fn bad() { unsafe { MASK'bitvec[0] = 1; } }", code.ref);
+    std.panic.assert(bv_immut.is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2262.number);
 }

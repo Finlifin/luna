@@ -229,8 +229,10 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     -- Read its place at runtime so address formation (including an implicit
     -- method borrow) can recover that identity through the dereference.
     fn runtime_static(*self, n: HirNode, d: DeclId, sig: TermId) -> !ElabErr ?ExprId {
-        let source? = fc.decls.source(d) else { return null; }
-        return null while source.owner.item_tag != .static_def;
+        let meta = fc.metadata(d)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        return null while not meta.is_static;
         let owner = self.input.*.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
         return error self
             .reject(
@@ -239,6 +241,15 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 "a static storage location cannot be read at comptime",
                 .hint = "use a const binding for a compile-time value",
             ) while self.phase() == .comptime_phase or owner.item_tag == .static_def;
+        if (meta.is_mutable_static or meta.is_uninit_static) and not self.unsafe_access() {
+            return error self
+                .reject(
+                    .InvalidExpression,
+                    luna_base.diag_codes.E2262,
+                    "accessing a mutable or uninitialized `static` requires an `unsafe` context",
+                    .hint = "wrap the access in an `unsafe` block after ensuring synchronized access",
+                );
+        }
         let addr = self.emit(n, RawOp.static_address, d.raw_u32().as(u64), self.pointer_to(ty(sig)));
         self.emit(n, RawOp.read_ptr, addr.raw_u32().as(u64), ty(sig))
     }

@@ -218,11 +218,28 @@ fn ordinal(state: *Expressions<fc, Phase>, id: ExprId) -> ?usize where quote fc:
 -- operations that must be replayed when the fragment is copied.
 fn deferred(body: *luna_body_ir.BodyIr<>, id: ExprId) -> bool {
     return false while body.ty_of(id) != ty(TermId.ty_any);
-    let view = BodyExprView<.body = body> { id: id }
-    view match {
-        .splice(_) or .reflection(.binary { op: .tuple_append, ... }) => true,
-        _ => false,
+    var current = id;
+    for _ in 0usize..64usize {
+        if body.op_of(current) == RawOp.unsafe_scope {
+            if body.raw_data_of(current) is raw? do {
+                if ExprId.new(raw.as(u32)) is inner? do {
+                    current = inner;
+                    continue;
+                }
+            }
+            return false;
+        }
+        let view = BodyExprView<.body = body> { id: current }
+        view match {
+            .splice(_) or .reflection(.binary { op: .tuple_append, ... }) => return true,
+            .control_flow(.block { op: _, statements: _, result }) => {
+                let tail? = result else { return false; }
+                current = tail;
+            },
+            _ => return false,
+        }
     }
+    false
 }
 
 fn defer_inputs(

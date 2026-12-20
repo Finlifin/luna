@@ -463,4 +463,58 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
     ) -> !DecideAllocErr(alloc) TermId {
         deliver_alloc<alloc>(self.try_application(tag, head, args))
     }
+
+    pub fn code_expr_is_unsafe(*self, id: TermId) -> bool {
+        return false while self.tag_of(id) != RawTermTag.contextual_code;
+        let word = self.extra_word(id, 1usize).unwrap_or(0u32);
+        builtin.math.bit_and(word, CODE_EXPR_UNSAFE_BIT) != 0u32
+    }
+
+    pub fn code_port_count(*self, id: TermId) -> usize {
+        let word = self.extra_word(id, 1usize).unwrap_or(0u32);
+        if self.tag_of(id) == RawTermTag.contextual_code {
+            word'bitvec[0..31].as(usize)
+        } else {
+            word.as(usize)
+        }
+    }
+
+    pub fn code_expr_assignable(*self, actual: TermId, expected: TermId) -> bool {
+        return true while actual == expected;
+        return false while self.tag_of(actual) != RawTermTag.contextual_code
+            or self.tag_of(expected) != RawTermTag.contextual_code;
+        return false while self.code_expr_is_unsafe(actual) and not self.code_expr_is_unsafe(expected);
+        let n = self.extra_slice(actual).len_usize();
+        return false while n != self.extra_slice(expected).len_usize()
+            or self.code_port_count(actual) != self.code_port_count(expected);
+        for i in 0usize..n {
+            continue while i == 1usize;
+            return false while self.extra_word(actual, i) != self.extra_word(expected, i);
+        }
+        true
+    }
+
+    pub fn try_code_expr_with_safety(*self, id: TermId, is_unsafe: bool) -> !AllocErr TermId {
+        return id while self.tag_of(id) != RawTermTag.contextual_code
+            or self.code_expr_is_unsafe(id) == is_unsafe;
+        let n = self.extra_slice(id).len_usize();
+        var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            let raw = self.extra_word(id, i).unwrap_or(0u32);
+            let w = if i == 1usize {
+                let count = raw'bitvec[0..31].as(u32);
+                if is_unsafe { builtin.math.bit_or(count, CODE_EXPR_UNSAFE_BIT) } else { count }
+            } else {
+                raw
+            }
+            words.try_push(w)!;
+        }
+        self.try_intern(RawTermTag.contextual_code, 0u32, words.as_slice())
+    }
+
+    pub fn code_expr_with_safety(*self, id: TermId, is_unsafe: bool) -> !DecideAllocErr(alloc) TermId {
+        deliver_alloc<alloc>(self.try_code_expr_with_safety(id, is_unsafe))
+    }
 }
+
+pub const CODE_EXPR_UNSAFE_BIT: u32 = 0x8000_0000u32;

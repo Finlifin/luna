@@ -64,6 +64,7 @@ test real_source_files {
     check_file("library/std/sync/locks.fl");
     check_file("library/std/sync/stm.fl");
     check_file("library/std/sync/thread.fl");
+    check_file("library/meta/deriving/runtime/clone.fl");
 }
 
 fn reparse(
@@ -545,4 +546,31 @@ test optional_arms_preserve_the_outer_control_block {
         "fn run(a:?u32, b:?bool) -> ?u32 { let n=a? { x? => x, null => 0u32, } if b? { return n; } null }",
         expected.as_slice(),
     );
+}
+
+test unsafe_contextual_code_types_preserve_unsafe_modifier {
+    let source =
+        "comptime fn demo(a: unsafe < src: *u32 |- u32 >, b: < src: *u32 |- u32 >) -> unsafe <|- u32> { '(unsafe { 1u32 }) }";
+    var map = SourceMap<>.new();
+    let file = map.add("unsafe_code.fl", source)! {
+        _ => std.panic.panic("source"),
+    }
+    var strings = StringPool<>.new();
+    var tokens = scan<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    let tree = parse(tokens.ref, strings.ref);
+    var unsafe_count = 0usize;
+    var safe_count = 0usize;
+    for i in 0usize..tree.len() {
+        let id = AstId.new(i.as(u32)).unwrap();
+        continue while tree.tag(id) != AstTag.expr_ty_ctx_expr;
+        if tree.fn_modifiers(id).is_unsafe {
+            unsafe_count += 1usize;
+        } else {
+            safe_count += 1usize;
+        }
+    }
+    std.panic.assert_eq(unsafe_count, 2usize);
+    std.panic.assert_eq(safe_count, 1usize);
 }

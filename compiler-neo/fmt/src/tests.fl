@@ -476,3 +476,18 @@ test aligned_run_is_independent_of_the_preceding_comment {
     let code = formatted(source);
     std.panic.assert_eq(code.as_str(), source);
 }
+
+test unsafe_contextual_code_type_marks_angle_delimiter {
+    let spaced =
+        "comptime fn emit() -> unsafe < src: *u32 |- u32 > {\n"
+        "    const code: unsafe < src: *u32 |- u32 > = '(unsafe { src.* });\n"
+        "    code\n"
+        "}\n";
+    let unspaced =
+        "comptime fn emit() -> unsafe <src: *u32 |- u32> {\n"
+        "    const code: unsafe <src: *u32 |- u32> = '(unsafe { src.* });\n"
+        "    code\n"
+        "}\n";
+    std.panic.assert_eq(formatted(spaced).as_str(), spaced);
+    std.panic.assert_eq(formatted(unspaced).as_str(), unspaced);
+}

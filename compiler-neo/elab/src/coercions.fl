@@ -287,6 +287,26 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if actual.env == target.env and fc.pool.callback_base(actual.core) == target.core {
             return e;
         }
+        if
+            actual.env == target.env
+                and fc.pool.tag_of(actual.core) == RawTermTag.contextual_code
+                and fc.pool.tag_of(target.core) == RawTermTag.contextual_code
+        {
+            return e while fc.pool.code_expr_assignable(actual.core, target.core);
+            if fc.pool.code_expr_is_unsafe(actual.core) and not fc.pool.code_expr_is_unsafe(target.core) {
+                let exp_str = self.printer().format(target);
+                let fnd_str = self.printer().format(actual);
+                let msg =
+                    std
+                        .fmt
+                        .format(
+                            "type mismatch: expected safe code type `{}`, found `unsafe` code type `{}`",
+                            exp_str.as_str(),
+                            fnd_str.as_str(),
+                        );
+                return error self.reject(ElabErr.TypeMismatch, luna_base.diag_codes.E2202, msg.as_str());
+            }
+        }
         if self.equal_operand(n, e, actual, target)! is equal? do {
             return equal;
         }
@@ -343,6 +363,14 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let y = self.value_operand(self.value_type(b)).ok_or(ElabErr.InvalidType)!;
         return y while x.core == TermId.ty_noreturn;
         return x while y.core == TermId.ty_noreturn or x == y;
+        if
+            x.env == y.env
+                and fc.pool.tag_of(x.core) == RawTermTag.contextual_code
+                and fc.pool.tag_of(y.core) == RawTermTag.contextual_code
+        {
+            return y while fc.pool.code_expr_assignable(x.core, y.core);
+            return x while fc.pool.code_expr_assignable(y.core, x.core);
+        }
         error ElabErr.TypeMismatch
     }
 }

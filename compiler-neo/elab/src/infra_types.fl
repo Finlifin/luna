@@ -601,8 +601,8 @@ impl:types Binder {
 
         -- A static retains its identity even after its initial contents
         -- have been evaluated by the constant provider.
-        if fc.decls.source(id) is item? do {
-            if item.owner.item_tag == .static_def {
+        if fc.metadata(id) is meta! do {
+            if meta.is_static {
                 return fc.pool.alloc_term(RawTermTag.runtime_global, id.raw_u32());
             }
         }

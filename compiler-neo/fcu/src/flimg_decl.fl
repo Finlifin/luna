@@ -36,9 +36,22 @@ const INTRINSIC_ENUM: u32 = 1024u32;
 -- v4 interpretation of both the nominal role and all declaration flags.
 const MODULE: u32 = 2048u32;
 
+-- Bits twelve through fourteen persist static storage identity, mutability,
+-- and uninitialized/extern status across package boundaries.
+const STATIC_STORAGE: u32 = 4096u32;
+const MUTABLE_STATIC: u32 = 8192u32;
+const UNINIT_STATIC: u32 = 16384u32;
+
 fn check_roles(attributes: u32, flags: u32, fields: u32) -> !FlimgErr void {
-    return error FlimgErr.InvalidRecord while attributes >= 2u32 * MODULE;
-    if attributes >= MODULE {
+    return error FlimgErr.InvalidRecord while attributes >= 2u32 * UNINIT_STATIC;
+    if attributes >= STATIC_STORAGE {
+        let has_static = attributes % MUTABLE_STATIC >= STATIC_STORAGE;
+        let other = attributes % STATIC_STORAGE;
+        return error FlimgErr.InvalidRecord while not has_static
+            or (other != 0u32 and other != PACKAGE_SOURCE)
+            or flags % 64u32 > 1u32
+            or fields != 0u32;
+    } else if attributes >= MODULE {
         -- A module may carry package provenance, but never a storage
         -- role, an operation ABI or any runtime fields.
         let other = attributes % MODULE;
@@ -208,6 +221,17 @@ fn declarations(
 
         if row.is_module {
             kind += MODULE;
+        }
+        if row.is_static {
+            kind += STATIC_STORAGE;
+            if row.is_mutable_static {
+                kind += MUTABLE_STATIC;
+            }
+            if row.is_uninit_static {
+                kind += UNINIT_STATIC;
+            }
+        } else {
+            return error FlimgErr.InvalidRecord while row.is_mutable_static or row.is_uninit_static;
         }
         check_roles(kind, flags, row.fields.len)!;
         out.word(kind);
@@ -445,15 +469,19 @@ impl:decl_access MappedFlimg {
             _ => return error FlimgErr.InvalidRecord,
         }
 
+        let attrs = col(v, 4usize);
         DeclMeta {
             name: pool.mapped_symbol(self.lane.*, col(v, 0usize)).ok_or(FlimgErr.InvalidHandle)!,
             module: col(v, 1usize),
             exported: flags % 2u32 == 1u32,
             transparent: flags % 4u32 >= 2u32,
             abi: abi,
-            c_variadic: col(v, 4usize) % INTRINSIC_ENUM >= C_VARIADIC,
-            intrinsic_enum: col(v, 4usize) % MODULE >= INTRINSIC_ENUM,
-            is_module: col(v, 4usize) >= MODULE,
+            c_variadic: attrs % INTRINSIC_ENUM >= C_VARIADIC,
+            intrinsic_enum: attrs % MODULE >= INTRINSIC_ENUM,
+            is_module: attrs % STATIC_STORAGE >= MODULE,
+            is_static: attrs % MUTABLE_STATIC >= STATIC_STORAGE,
+            is_mutable_static: attrs % UNINIT_STATIC >= MUTABLE_STATIC,
+            is_uninit_static: attrs >= UNINIT_STATIC,
             value_receiver: op == 5u8,
             has_quote_params: op == 6u8,
             operation_abi: if op == 0u8 or op >= 5u8 { null } else { op - 1u8 },
@@ -603,6 +631,23 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
                     .decls
                     .set_fields(packet, [payload].as_slice(), .kind = .enumeration, .encoding = repr),
             );
+        let imm_static =
+            upstream
+                .ref
+                .decls
+                .add(.name = upstream.ref.strings.intern("imm_static").unwrap(), .exported = true);
+        std.panic.assert(upstream.ref.decls.set_static_storage(imm_static));
+        let mut_static =
+            upstream
+                .ref
+                .decls
+                .add(.name = upstream.ref.strings.intern("mut_static").unwrap(), .exported = true);
+        std
+            .panic
+            .assert(
+                upstream.ref.decls.set_static_storage(mut_static, .mutable = true, .uninitialized = true),
+            );
+        std.panic.assert(upstream.ref.decls.set_call_attributes(mut_static, c, false));
         upstream.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap()
     }
     var fc = fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
@@ -639,18 +684,51 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
     std.panic.assert_eq(fc.ref.strings.get(foreign.abi.unwrap()), "c");
     std.panic.assert(not fc.upstream(imported).unwrap().owns_source(imported).unwrap());
     std.panic.assert(not fc.ref.decls.set_c_variadic(DeclId.new(2u32).unwrap()));
+    let imm_s = fc.metadata(DeclId.new(7u32).unwrap()).unwrap();
+    std
+        .panic
+        .assert(
+            imm_s.is_static
+                and not imm_s.is_mutable_static
+                and not imm_s.is_uninit_static
+                and not imm_s.is_module,
+        );
+    let mut_s = fc.metadata(DeclId.new(8u32).unwrap()).unwrap();
+    std
+        .panic
+        .assert(
+            mut_s.is_static and mut_s.is_mutable_static and mut_s.is_uninit_static and not mut_s.is_module,
+        );
+    std.panic.assert_eq(fc.ref.strings.get(mut_s.abi.unwrap()), "c");
     std.fs.remove_file(path.as_str()).unwrap();
 }
 
 test module_predicate_preserves_v4_reserved_bit_checks {
     check_roles(PACKAGE_SOURCE, 1u32, 0u32).unwrap();
     check_roles(MODULE + PACKAGE_SOURCE, 1u32, 0u32).unwrap();
-    let invalid = [MODULE * 2u32, MODULE + role(.vector), MODULE + C_VARIADIC, MODULE + INTRINSIC_ENUM];
+    check_roles(STATIC_STORAGE + PACKAGE_SOURCE, 1u32, 0u32).unwrap();
+    check_roles(STATIC_STORAGE + MUTABLE_STATIC + UNINIT_STATIC, 65u32, 0u32).unwrap();
+    let invalid =
+        [
+            UNINIT_STATIC * 2u32,
+            MUTABLE_STATIC,
+            UNINIT_STATIC,
+            MUTABLE_STATIC + UNINIT_STATIC,
+            STATIC_STORAGE + MODULE,
+            STATIC_STORAGE + role(.vector),
+            STATIC_STORAGE + C_VARIADIC,
+            STATIC_STORAGE + INTRINSIC_ENUM,
+            MODULE + role(.vector),
+            MODULE + C_VARIADIC,
+            MODULE + INTRINSIC_ENUM,
+        ];
     for i in 0usize..invalid.len() {
         std.panic.assert(check_roles(invalid[i].*, 0u32, 0u32) matches error FlimgErr.InvalidRecord);
     }
     std.panic.assert(check_roles(MODULE, 0u32, 1u32) matches error FlimgErr.InvalidRecord);
     std.panic.assert(check_roles(MODULE, 64u32, 0u32) matches error FlimgErr.InvalidRecord);
+    std.panic.assert(check_roles(STATIC_STORAGE, 0u32, 1u32) matches error FlimgErr.InvalidRecord);
+    std.panic.assert(check_roles(STATIC_STORAGE, 2u32, 0u32) matches error FlimgErr.InvalidRecord);
 }
 
 test indexed_vector_is_unique_even_with_valid_image_checksums {

@@ -168,6 +168,11 @@ impl DeclColumns {
                     );
             let index = self.local_index(id).unwrap();
             self.meta[index].is_module.* = owner.item_tag matches .mod_def or .mod_decl;
+            if owner.item_tag == .static_def {
+                self.meta[index].is_static.* = true;
+                self.meta[index].is_mutable_static.* = owner.modifiers.is_mutable;
+                self.meta[index].is_uninit_static.* = owner.body.is_none();
+            }
             let start = hir.diag_span(owner.node).unwrap().start;
             let rel = hir.node(owner.node).unwrap().span;
             let origin = if rel.is_expansion() { start } else { start - rel.rel_start }

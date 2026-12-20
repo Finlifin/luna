@@ -1,7 +1,7 @@
 use inference.InferTermId;
 use inference.{InferTerm, InferenceArena, MetaId}
 use luna_base.ItemRelSpan;
-use pool.SemanticPool;
+use pool.{CODE_EXPR_UNSAFE_BIT, SemanticPool}
 use std.prelude.*;
 use term_ids.{RawTermTag, RuntimeEnvId, Sort, TermId, TypeRef}
 use views.TermView;
@@ -1179,4 +1179,27 @@ test an_enclosing_runtime_binder_survives_call_environment_composition {
     let opened = pool.try_instantiate(hole, Slice<TypeRef>.empty()).unwrap();
     std.panic.assert(opened.env.is_empty());
     std.panic.assert_eq(opened.core, pool.try_bound(1u32, 0u32, 2u32).unwrap());
+}
+
+test unsafe_contextual_code_terms_preserve_port_count_and_widening {
+    var pool = SemanticPool<>.new();
+    let sym = luna_base.SymId.new(7u32).unwrap();
+    let safe_words = [TermId.ty_u32.raw_u32(), 1u32, sym.raw_u32(), TermId.ty_u32.raw_u32()];
+    let unsafe_words =
+        [
+            TermId.ty_u32.raw_u32(),
+            builtin.math.bit_or(1u32, CODE_EXPR_UNSAFE_BIT),
+            sym.raw_u32(),
+            TermId.ty_u32.raw_u32(),
+        ];
+    let safe_ty = pool.intern(RawTermTag.contextual_code, 0u32, safe_words.as_slice());
+    let unsafe_ty = pool.intern(RawTermTag.contextual_code, 0u32, unsafe_words.as_slice());
+    std.panic.assert(not pool.code_expr_is_unsafe(safe_ty));
+    std.panic.assert(pool.code_expr_is_unsafe(unsafe_ty));
+    std.panic.assert_eq(pool.code_port_count(safe_ty), 1usize);
+    std.panic.assert_eq(pool.code_port_count(unsafe_ty), 1usize);
+    std.panic.assert(pool.code_expr_assignable(safe_ty, unsafe_ty));
+    std.panic.assert(not pool.code_expr_assignable(unsafe_ty, safe_ty));
+    std.panic.assert_eq(pool.code_expr_with_safety(safe_ty, true), unsafe_ty);
+    std.panic.assert_eq(pool.code_expr_with_safety(unsafe_ty, false), safe_ty);
 }

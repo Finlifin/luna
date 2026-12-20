@@ -510,7 +510,8 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         mark: luna_body_ir.BodyMark,
     ) -> !ElabErr ExprId {
         var proof = self.generator(n, value, mark)!;
-        return error ElabErr.TypeMismatch while proof.ty != t.core or t.has_runtime_env();
+        return error ElabErr.TypeMismatch while not fc.pool.code_expr_assignable(proof.ty, t.core)
+            or t.has_runtime_env();
         let fragment = self.materialize_fragment(n, proof.ref)!;
         self.unit.*.body.rollback(mark);
         let local = self.declare(name, t, false, true)!;
@@ -960,7 +961,14 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         fields.push(.word(statements.len));
                         self.append_children(statements, fields.ref)!;
 
-                        return self.packet(op, .word(self.maybe(result)!), fields.as_slice(), t);
+                        let tail = self.maybe(result)!;
+                        var out = t;
+                        if out.core == TermId.ty_any and tail != u32.MAX {
+                            if ExprId.new(tail) is tid? do {
+                                out = self.dest.*.body.ty_of(tid).unwrap_or(out);
+                            }
+                        }
+                        return self.packet(op, .word(tail), fields.as_slice(), out);
                     },
                     .branch { condition, yes, no } => {
                         let check = self.copy_node(condition.raw_u32())!;
@@ -981,7 +989,15 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
                     .repeat(label) => self.local(label.raw_u32())!.as(u64),
                     .ret(value) => self.maybe(value)!.as(u64),
-                    .scope { op: _, child } => self.moved(child)!.as(u64),
+                    .scope { op: scope_op, child } => {
+                        let inner = self.copy_node(child.raw_u32())!;
+                        let out = if t.core == TermId.ty_any and scope_op != RawOp.discard_op {
+                            self.dest.*.body.ty_of(inner).unwrap_or(t)
+                        } else {
+                            t
+                        }
+                        return self.dest.*.push_expr(op, inner.raw_u32().as(u64), out, .span = self.span.*);
+                    },
                 },
 
             .arithmetic(

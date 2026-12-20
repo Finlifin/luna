@@ -281,7 +281,14 @@ fn delimiter_plan(
     -- Contextual types can start and end with separated angle tokens.
     -- Delimiter ownership comes from the node, independently of spacing.
     if tag == AstTag.expr_ty_ctx_expr or tag == AstTag.expr_ty_ctx_pat {
-        mark.context_open.* = true;
+        let open_index = if tag == AstTag.expr_ty_ctx_expr and mark.kind.* == TokenKind.kw_unsafe {
+            start.index() + 1usize
+        } else {
+            start.index()
+        }
+        let open_mark = marks.get_ref(open_index).unwrap();
+        open_mark.context_open.* = true;
+        open_mark.prefix.* = true;
 
         if tag == AstTag.expr_ty_ctx_expr and tree.child_count(id) > 0usize {
             let tail = tree.child(id, tree.child_count(id) - 1usize).unwrap();

@@ -218,9 +218,22 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     }
 
     fn member_binder(*self, id: DeclId) -> !ElabErr bool {
-        let file? = self.input.*.for_decl(id) else { return false; }
-        var signature = Binder.open(fc, file, id)!;
-        signature.ref.has_method_frame()
+        if self.input.*.for_decl(id) is file? do {
+            var signature = Binder.open(fc, file, id)!;
+            return signature.ref.has_method_frame();
+        }
+        let saved = fc.signature(id)! {
+            _ => return false,
+        }
+        let core? = saved else { return false; }
+        let sig? = sigs.function_core(fc, core.term()) else { return false; }
+        let count = fc.pool.extra_word(sig, 1usize).unwrap_or(0u32).as(usize);
+        for j in 0usize..count {
+            let word? = fc.pool.extra_word(sig, 2usize + count + j / 16usize) else { break; }
+            let sort = word.wrapping_shr((j % 16usize * 2usize).as(u32))'bitvec[0..2].as(u32);
+            return true while sort != 2u32;
+        }
+        false
     }
 
     fn member_signature(
@@ -713,10 +726,30 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         } else {
             target
         }
-        let name? = self.node(head).name else { return null; }
-        let iface? = sigs.reference(fc, self.input.*, head, name) else { return null; }
-        let declaration? = fc.decls.source(iface) else { return null; }
-        return null while declaration.owner.item_tag != .trait_def;
+        let hnode = self.node(head);
+        let name? = hnode.name else { return null; }
+        var found = sigs.reference(fc, self.input.*, head, name);
+        if found.is_none() and not hnode.children.is_empty() {
+            if self.child(hnode, 0usize) is first! do {
+                if self.kind(first) == .resolved_module {
+                    if self.module_decl(head, hnode) is d! do {
+                        found = d;
+                    }
+                }
+            }
+        }
+        let iface? = found else { return null; }
+        if fc.decls.source(iface) is declaration? do {
+            return null while declaration.owner.item_tag != .trait_def;
+            return iface;
+        }
+        let meta = fc.metadata(iface)! {
+            _ => return null,
+        }
+        return null while meta.is_module
+            or meta.is_static
+            or not meta.fields.is_empty()
+            or meta.associated.is_empty();
         iface
     }
 
@@ -1206,4 +1239,82 @@ test method_lookup_uses_an_active_associated_type_equation {
     let missing = expr_tests.program(scalar.as_str(), code.ref, .nested_owner = true);
     std.panic.assert(missing.is_err());
     std.panic.assert_eq(code, 2201u16);
+}
+
+test mounted_upstream_metadata_preserves_traits_nominals_statics_and_comptime_method_binders {
+    let path = std.fmt.format("/tmp/luna-upstream-meta-{}.flimg", std.process.id());
+    let target = luna_base.TargetSpec.host_x86_64_linux();
+    let (key, builder, tag, imm_s, mut_s, len_m, elem_m) = do {
+        var upstream = Fcu<>.new(target);
+        let file =
+            expr_tests
+                .frontend(
+                    "pub struct Builder {} "
+                    "pub trait Tag { fn tag(self) -> u32; } "
+                    "pub static LIMIT: u32 = 10u32; "
+                    "pub static var COUNTER: u32 = 0u32; "
+                    "impl Builder { "
+                    "pub fn len(*self) -> usize { 0usize } "
+                    "pub unsafe fn get(*self, comptime index: usize) -> u32 { 0u32 } }",
+                    upstream.ref.strings,
+                );
+        let unit_in = input.UnitInput.new(file.ref, ingest.ingest_file(upstream.ref, file.ref)).unwrap();
+        var pt = luna_fcu.PerThread<upstream.ref>.new(0u8);
+        infra_tests.register(unit_in, pt.ref);
+        let b = infra_tests.find(upstream.ref, unit_in, "Builder");
+        let t = infra_tests.find(upstream.ref, unit_in, "Tag");
+        let s1 = infra_tests.find(upstream.ref, unit_in, "LIMIT");
+        let s2 = infra_tests.find(upstream.ref, unit_in, "COUNTER");
+        let len_sym = upstream.ref.strings.intern("len").unwrap();
+        let get_sym = upstream.ref.strings.intern("get").unwrap();
+        var m1 = b;
+        var m2 = b;
+        for i in 0usize..unit_in.range.len_usize() {
+            let d = unit_in.decl(i).unwrap();
+            let o = unit_in.owner(d).unwrap();
+            if o.name == len_sym {
+                m1 = d;
+            }
+            if o.name == get_sym {
+                m2 = d;
+            }
+        }
+        let digest = upstream.export_flimg(file.pkg, path.as_str()).unwrap();
+        (digest, b, t, s1, s2, m1, m2)
+    }
+    var mounted = Fcu<>.new(target);
+    mounted.mount_upstream_flimg(path.as_str(), key).unwrap();
+    std.panic.assert(mounted.ref.decls.source(builder).is_none());
+    let b_sig = mounted.signature(builder).unwrap().unwrap().term();
+    std.panic.assert(mounted.ref.pool.sort(b_sig) == .ty);
+    let t_meta = mounted.metadata(tag).unwrap();
+    std
+        .panic
+        .assert(
+            not t_meta.is_module
+                and not t_meta.is_static
+                and t_meta.fields.is_empty()
+                and not t_meta.associated.is_empty(),
+        );
+    let s1_meta = mounted.metadata(imm_s).unwrap();
+    std.panic.assert(s1_meta.is_static and not s1_meta.is_mutable_static and not s1_meta.is_uninit_static);
+    let s2_meta = mounted.metadata(mut_s).unwrap();
+    std.panic.assert(s2_meta.is_static and s2_meta.is_mutable_static and not s2_meta.is_uninit_static);
+    let local_file = expr_tests.frontend("fn dummy() -> u32 { 0u32 }", mounted.ref.strings);
+    let local_in =
+        input.UnitInput.new(local_file.ref, ingest.ingest_file(mounted.ref, local_file.ref)).unwrap();
+    var pt = luna_fcu.PerThread<mounted.ref>.new(0u8);
+    let dummy_decl = local_in.decl(0usize).unwrap();
+    var unit = unit_elab.UnitElab<>.new(dummy_decl);
+    var state = Expressions<mounted.ref, exprs.RuntimeOwner> {
+        pt: pt.ref,
+        input: local_in,
+        unit: unit.ref,
+        returns: ty(TermId.ty_u32),
+        site: local_in.owner(dummy_decl).unwrap().node,
+        frames: Vec<exprs.Frame>.new(),
+    }
+    std.panic.assert(not state.ref.member_binder(len_m).unwrap());
+    std.panic.assert(state.ref.member_binder(elem_m).unwrap());
+    std.fs.remove_file(path.as_str()).unwrap();
 }

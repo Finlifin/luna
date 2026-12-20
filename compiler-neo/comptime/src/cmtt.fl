@@ -10,7 +10,7 @@ use engine.{ComptimeErr, VmBudget, compile_body_to_bc, comptime_host_observe, co
 use kernel.{Frame, Vm}
 use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyIr, ExprId, LocalIdx}
-use luna_pool.{RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeRef}
+use luna_pool.{CODE_EXPR_UNSAFE_BIT, RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeRef}
 use std.mem.Allocator;
 use std.prelude.*;
 use tier0.Walk;
@@ -219,9 +219,11 @@ fn composition(pool: *SemanticPool<>, children: Vec<CodeWitness>) -> !ComptimeEr
     let count = children.len();
     return error ComptimeErr.InvalidQuote while count != 2usize and count != 3usize;
     var ports = Vec<CodePort>.new();
+    var any_unsafe = false;
     for i in 0usize..count {
         let part = children.get_ref(i).unwrap();
         return error ComptimeErr.InvalidQuote while part.is_pattern.*;
+        any_unsafe = any_unsafe or pool.code_expr_is_unsafe(part.ty.*);
         for j in 0usize..part.ports.len() {
             let port = part.ports.get(j).unwrap();
             var shared = false;
@@ -253,7 +255,12 @@ fn composition(pool: *SemanticPool<>, children: Vec<CodeWitness>) -> !ComptimeEr
 
     var words = Vec<u32>.new();
     words.push(result.raw_u32());
-    words.push(ports.len().as(u32));
+    let count_word = if any_unsafe {
+        builtin.math.bit_or(ports.len().as(u32), CODE_EXPR_UNSAFE_BIT)
+    } else {
+        ports.len().as(u32)
+    }
+    words.push(count_word);
     for j in 0usize..ports.len() {
         let port = ports.get(j).unwrap();
         words.push(port.name.raw_u32());
@@ -353,7 +360,8 @@ impl:code Vm {
             pool.extra_word(ty, 0usize).ok_or(ComptimeErr.InvalidQuote)!
         }
         let result = TermId.from_raw(raw).ok_or(ComptimeErr.InvalidQuote)!;
-        let exposed = pool.extra_word(ty, 1usize).ok_or(ComptimeErr.InvalidQuote)!.as(usize);
+        let _ = pool.extra_word(ty, 1usize).ok_or(ComptimeErr.InvalidQuote)!;
+        let exposed = pool.code_port_count(ty);
         return error ComptimeErr.InvalidQuote while exposed > (row.width - 5usize) / 4usize;
 
         var ports = Vec<CodePort>.new();
@@ -384,7 +392,8 @@ impl:code Vm {
                 if pool.tag_of(core) == RawTermTag.contextual_code {
                     return error ComptimeErr.InvalidQuote while splice_slot.is_some() or last >= index;
                     let child = self.read_witness(ComptimeVal.from_code(last), depth + 1usize, remaining)!;
-                    return error ComptimeErr.InvalidQuote while child.is_pattern or child.ty != core;
+                    return error ComptimeErr.InvalidQuote while child.is_pattern
+                        or not pool.code_expr_assignable(child.ty, core);
                     splice_slot = local;
                     nested.push(child);
                     continue;
@@ -439,7 +448,8 @@ impl:code Vm {
         let pattern = pool.tag_of(ty) == RawTermTag.code_pattern;
         return error ComptimeErr.InvalidQuote while not pattern
             and pool.tag_of(ty) != RawTermTag.contextual_code;
-        let exposed = pool.extra_word(ty, 1usize).ok_or(ComptimeErr.InvalidQuote)!.as(usize);
+        let _ = pool.extra_word(ty, 1usize).ok_or(ComptimeErr.InvalidQuote)!;
+        let exposed = pool.code_port_count(ty);
         return error ComptimeErr.InvalidQuote while exposed > count
             or ((not quoted or pattern) and exposed != count);
         if quoted {
@@ -504,7 +514,7 @@ impl:code Vm {
             let cell = self.slots.cells.get(slot).ok_or(ComptimeErr.InvalidQuote)!;
             let declared = TermId.from_raw(tail[at + 2usize].*).ok_or(ComptimeErr.InvalidQuote)!;
             let actual = self.specialize(f, declared)!;
-            return error ComptimeErr.InvalidQuote while cell.ty != actual
+            return error ComptimeErr.InvalidQuote while not pool.code_expr_assignable(cell.ty, actual)
                 or cell.frame_depth.as(u32) != self.depth.*;
             self.check_phase(actual, actual)!;
 
