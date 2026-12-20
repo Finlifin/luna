@@ -4,7 +4,7 @@
     sees an executable function body for a compiler-provided binding.
 -}
 use exprs.{Expressions, ty}
-use luna_base.DeclId;
+use luna_base.{DeclId, emit_diag}
 use luna_body_ir.{BodyOperand, ExprId, IntrinsicOperation, RawOp}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId}
@@ -66,8 +66,8 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
     fn intrinsic_application(*self, n: HirNode) -> !ElabErr ExprId {
         let scope = self.input.*;
         let view = n.view.ok_or(ElabErr.InvalidCall)!;
-        return error ElabErr.InvalidCall while not view.called
-            or not ingest.trusted(scope, scope.hir.pkg.*);
+        let origin = scope.hir.strategy_pkg.*.unwrap_or(scope.hir.pkg.*);
+        return error ElabErr.InvalidCall while not view.called or not ingest.trusted(scope, origin);
         let owner = scope.owner(self.source_owner()).ok_or(ElabErr.InvalidDeclaration)!;
         return error ElabErr.InvalidCall while self.unsafe_scope.* != self.frames.len()
             and not (owner.modifiers.is_unsafe and self.frames.is_empty());
@@ -1550,4 +1550,151 @@ test continuation_and_control_panic_intrinsics_resolve_checked_ops_and_validate_
                 .program(bad_ret.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
                 matches error ElabErr.TypeMismatch,
         );
+}
+
+test trusted_derivation_strategy_permits_intrinsics_in_user_package {
+    let check_with_strategy = |origin_kind: u8| -> !ElabErr luna_body_ir.BodyIr {
+        var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+        var map = source_map.SourceMap.new();
+        let p_sys = luna_base.PackageId.new(0u16).unwrap();
+        let p_app = luna_base.PackageId.new(1u16).unwrap();
+        let sys_src =
+            "pub const mark = { __flurry_intrinsic_enum: true } "
+            "^attrs.mark pub enum Memory { representation_byte, }";
+        let app_src =
+            "use attrs.Memory; "
+            "pub fn inspect(p: *u32) -> bool { "
+            "unsafe { Memory.representation_byte'intrinsic(p, 0usize) } != 0u8 }";
+        let f_sys = map.add("attrs/lib.fl", sys_src)! {
+            _ => std.panic.panic("sys source"),
+        }
+        let f_app = map.add("app/lib.fl", app_src)! {
+            _ => std.panic.panic("app source"),
+        }
+        let s_sys = luna_resolve.PackageSources.new(p_sys, fc.ref.strings.intern("attrs").unwrap(), f_sys);
+        var s_app = luna_resolve.PackageSources.new(p_app, fc.ref.strings.intern("app").unwrap(), f_app);
+        s_app.add_dependency(fc.ref.strings.intern("attrs").unwrap(), p_sys);
+        let pkgs = [s_sys, s_app];
+        let base = luna_resolve.build_package_set_base(pkgs.as_slice(), map.ref, fc.ref.strings)# {
+            emit_diag(_) => std.panic.panic("resolve failed"),
+        }! {
+            _ => std.panic.panic("resolve err"),
+        }
+        var resolved = luna_resolve.ResolvedPackageSet { tree: base.tree, upstream_decl_end: 0u32 }
+        let m_sys = resolved.tree.module_for_file(f_sys).unwrap();
+        let m_app = resolved.tree.module_for_file(f_app).unwrap();
+        var t_sys =
+            luna_lex.tokenize_file<map.ref, f_sys>(fc.ref.strings)# {
+                emit_diag(_) => std.panic.panic("lex sys"),
+            }
+                .unwrap();
+        var a_sys = luna_syntax.parse_file(t_sys.ref, fc.ref.strings)# {
+            emit_diag(_) => std.panic.panic("parse sys"),
+        }
+        let h_sys = luna_hir.lower_file_to_hir(a_sys.ref, resolved.ref, fc.ref.strings, p_sys, m_sys)# {
+            emit_diag(_) => std.panic.panic("hir sys"),
+        }
+        var t_app =
+            luna_lex.tokenize_file<map.ref, f_app>(fc.ref.strings)# {
+                emit_diag(_) => std.panic.panic("lex app"),
+            }
+                .unwrap();
+        var a_app = luna_syntax.parse_file(t_app.ref, fc.ref.strings)# {
+            emit_diag(_) => std.panic.panic("parse app"),
+        }
+        var h_app = luna_hir.lower_file_to_hir(a_app.ref, resolved.ref, fc.ref.strings, p_app, m_app)# {
+            emit_diag(_) => std.panic.panic("hir app"),
+        }
+        origin_kind match {
+            1u8 => h_app.strategy_pkg = p_app,
+            2u8 => h_app.strategy_pkg = p_sys,
+            _ => {},
+        }
+        let r_sys = ingest.ingest_file(fc.ref, h_sys.ref);
+        let r_app = ingest.ingest_file(fc.ref, h_app.ref);
+        let all_files = [h_sys, h_app];
+        let all_ranges = [r_sys, r_app];
+        var max_decl_idx = 0usize;
+        for fi in 0usize..all_files.len() {
+            let owners = all_files[fi].owners_slice();
+            for i in 0usize..owners.len() {
+                let di = owners[i].decl_id.*.index();
+                if di + 1usize > max_decl_idx {
+                    max_decl_idx = di + 1usize;
+                }
+            }
+        }
+        var links = Vec<?DeclId>.new();
+        for _ in 0usize..max_decl_idx {
+            links.push(null);
+        }
+        for fi in 0usize..all_files.len() {
+            let owners = all_files[fi].owners_slice();
+            let range = all_ranges[fi].*;
+            for i in 0usize..owners.len() {
+                let src_idx = owners[i].decl_id.*.index();
+                let dst = DeclId.from_index(range.start_usize() + i).unwrap();
+                links[src_idx].* = dst;
+            }
+        }
+        var in_sys = input.UnitInput.new(all_files[0usize], r_sys).unwrap();
+        in_sys.files = all_files.as_slice();
+        in_sys.ranges = all_ranges.as_slice();
+        in_sys.links = links.ref;
+        in_sys.attrs_root = m_sys;
+        in_sys.sysroot_count = 1usize;
+        var in_app = input.UnitInput.new(all_files[1usize], r_app).unwrap();
+        in_app.files = all_files.as_slice();
+        in_app.ranges = all_ranges.as_slice();
+        in_app.links = links.ref;
+        in_app.attrs_root = m_sys;
+        in_app.sysroot_count = 1usize;
+        literals.prepare_literals(fc.ref, in_sys);
+        do {
+            var decls = luna_fcu.PerThread<fc.ref>.new(0u8);
+            for inp in [in_sys, in_app] {
+                let owners = inp.hir.owners_slice();
+                for i in 0usize..owners.len() {
+                    continue while owners[i].item_tag.* == .use_stmt;
+                    let id = inp.decl(i).unwrap();
+                    let sig = infra_headers.elaborate_decl_sig(decls.ref, inp, id)# {
+                        emit_diag(
+                            d,
+                        ) => std.panic.panic("sig diag {} {}", d.code.number, d.message.as_str()),
+                    }
+                    std
+                        .panic
+                        .assert(
+                            fc
+                                .ref
+                                .decls
+                                .set_signature(
+                                    id,
+                                    luna_pool.TypeId.from_term(fc.ref.pool, sig.unwrap()).unwrap(),
+                                ),
+                        );
+                }
+            }
+        }
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var target: ?DeclId = null;
+        let app_owners = in_app.hir.owners_slice();
+        for i in 0usize..app_owners.len() {
+            if app_owners[i].item_tag.* == .fn_def {
+                target = in_app.decl(i).unwrap();
+                break;
+            }
+        }
+        freeze.elaborate_fn_body(pt.ref, in_app, target.unwrap())# {
+            emit_diag(_) => {},
+        }
+    }
+
+    -- Direct user code and untrusted user derivers must still be rejected.
+    std.panic.assert(check_with_strategy(0u8) matches error ElabErr.InvalidCall);
+    std.panic.assert(check_with_strategy(1u8) matches error ElabErr.InvalidCall);
+
+    -- A derivation expanded from a trusted sysroot strategy is permitted.
+    let body = check_with_strategy(2u8).unwrap();
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.intrinsic_op));
 }

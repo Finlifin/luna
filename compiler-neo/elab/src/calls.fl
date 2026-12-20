@@ -1411,18 +1411,91 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
         }
 
-        let region = self.unit.*.scheduler.checkpoint();
-        self.gather(sig, metas, env, clauses.input, target_decl, args.ref, delayed)! {
-            err => {
-                self.unit.*.scheduler.rollback(region);
-
-                return error err;
-            },
+        var has_ext_protocol = false;
+        for i in 0usize..args.len() {
+            let arg = args.get(i).unwrap();
+            if arg.via_protocol and arg.extended {
+                has_ext_protocol = true;
+                break;
+            }
+        }
+        var saved_values = Vec<?ExprId>.new();
+        if has_ext_protocol {
+            for i in 0usize..args.len() {
+                saved_values.push(args.get(i).unwrap().value);
+            }
         }
 
-        -- These metas and their publications are owned by this call.
-        -- The checked arguments have already left the drained region.
-        self.unit.*.scheduler.rollback(region);
+        let region = self.unit.*.scheduler.checkpoint();
+        let body_mark = self.unit.*.body.checkpoint();
+        let inf_mark = self.unit.*.inf.checkpoint();
+        let overlay_mark = self.unit.*.overlay.checkpoint();
+        let staged_mark = self.unit.*.staged.checkpoint();
+        let slots_mark = self.unit.*.slots.len();
+        let uninit_mark = self.unit.*.uninitialized.len();
+        let issues_mark = self.issues.len();
+
+        let gathered = self.gather(sig, metas, env, clauses.input, target_decl, args.ref, delayed);
+        gathered match {
+            error err => {
+                var unsolved_ext = Vec<usize>.new();
+                if has_ext_protocol and err == ElabErr.UnresolvedMandatoryObligation {
+                    for i in 0usize..args.len() {
+                        let arg = args.get(i).unwrap();
+                        continue while not arg.via_protocol or not arg.extended;
+
+                        let formal = self.signature_term(sig, 2usize + arg.index)!;
+                        continue while not (fc.pool.tag_of(formal) matches .bound or .bound_large)
+                            or self.apply_type(formal, metas, env).is_some();
+
+                        unsolved_ext.push(i);
+                    }
+                }
+
+                self.unit.*.scheduler.rollback(region);
+                return error err while unsolved_ext.is_empty();
+
+                -- Unconstrained extended variadic arguments default to the
+                -- structural record (or comptime Object) formed by their
+                -- properties when no other argument or expectation solved
+                -- their type parameter.
+                self.unit.*.body.rollback(body_mark);
+                self.unit.*.inf.rollback(inf_mark);
+                self.unit.*.overlay.rollback(overlay_mark);
+                self.unit.*.staged.rollback(staged_mark);
+                self.unit.*.slots.truncate(slots_mark);
+                self.unit.*.uninitialized.truncate(uninit_mark);
+                self.issues.truncate(issues_mark);
+                for i in 0usize..args.len() {
+                    args[i].value.* = saved_values.get(i).unwrap();
+                }
+
+                for k in 0usize..unsolved_ext.len() {
+                    let idx = unsolved_ext.get(k).unwrap();
+                    let arg = args.get(idx).unwrap();
+                    let formal = self.signature_term(sig, 2usize + arg.index)!;
+                    let source = self.record_items(n, ext_items.as_slice(), null, self.site.*)!;
+                    let inferred = self.value_type(source);
+                    self.infer_argument(formal, inferred, metas, env)!;
+                    args[idx].value.* = source;
+                }
+
+                let retry_region = self.unit.*.scheduler.checkpoint();
+                self.gather(sig, metas, env, clauses.input, target_decl, args.ref, delayed)! {
+                    retry_err => {
+                        self.unit.*.scheduler.rollback(retry_region);
+
+                        return error retry_err;
+                    },
+                }
+                self.unit.*.scheduler.rollback(retry_region);
+            },
+            _! => {
+                -- These metas and their publications are owned by this call.
+                -- The checked arguments have already left the drained region.
+                self.unit.*.scheduler.rollback(region);
+            },
+        }
 
         if target_decl is d? do {
             requirements
@@ -1441,7 +1514,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- Let ordinary arguments solve the collector and implicit target types first.
         for i in 0usize..args.len() {
             let arg = args.get(i).unwrap();
-            continue while not arg.via_protocol;
+            continue while not arg.via_protocol or arg.value.is_some();
 
             let formal = self.signature_term(sig, 2usize + arg.index)!;
             let applied? = self.apply_type(formal, metas, env) else {
@@ -1451,7 +1524,12 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             let param = clauses.input.hir.node(params[arg.index].*).unwrap();
             let value = if arg.extended {
-                self.collect_extended(n, target_type, ext_items.as_slice())!
+                if fc.pool.tag_of(target_type.core) == RawTermTag.record {
+                    let source = self.record_items(n, ext_items.as_slice(), target_type, self.site.*)!;
+                    self.coerce(n, source, target_type)!
+                } else {
+                    self.collect_extended(n, target_type, ext_items.as_slice())!
+                }
             } else if has(param.flags, 256u16) {
                 self.collect_spread(n, target_type, items.as_slice())!
             } else {
@@ -1978,4 +2056,33 @@ test closed_guards_see_the_selected_type_and_value_arguments {
     let _ = expr_tests.program(valid, code.ref).unwrap();
     let rejected = expr_tests.program(invalid, code.ref);
     std.panic.assert(rejected matches error ElabErr.TypeMismatch);
+}
+
+test unconstrained_extended_variadic_argument_infers_structural_record {
+    var code = 0u16;
+    let nested =
+        "fn build(...properties: T) -> T where T { properties } "
+        "fn run() -> bool { "
+        "    let { flag, nested: { value } } = build { flag: true, nested: build { value: false } } "
+        "    flag and not value "
+        "}";
+    let body = expr_tests.program(nested, code.ref)! {
+        err => std.panic.panic("nested failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(body.ref, RawOp.anon_record));
+
+    let typed =
+        "fn build(...properties: T) -> T where T { properties } "
+        "fn expect(a: T, b: T) -> T where T { b } "
+        "fn run() -> bool { let b = { flag: true }; expect(b, build { flag: false }).flag }";
+    let typed_body = expr_tests.program(typed, code.ref)! {
+        err => std.panic.panic("typed failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(expr_tests.contains(typed_body.ref, RawOp.anon_record));
+
+    let mismatched =
+        "fn build(...properties: T) -> T where T { properties } "
+        "fn expect(a: T, b: T) -> T where T { b } "
+        "fn run() -> bool { let b = { flag: true }; expect(b, build { flag: 1u32 }).flag }";
+    std.panic.assert(expr_tests.program(mismatched, code.ref) matches error ElabErr.TypeMismatch);
 }

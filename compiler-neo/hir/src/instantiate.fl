@@ -218,8 +218,10 @@ impl Derivation {
         }
 
         -- Synthetic spans are anchored at the derive application.
-        -- Keep one position instead of copying the file's line table.
+        -- Keep one position instead of copying the file's line table, and
+        -- preserve the defining package of the strategy template.
         instance.out.generated_at = site.source_position(origin.start);
+        instance.out.strategy_pkg = strategy_source.pkg.*;
         let key = instance.ref.fresh()!;
         var children = Vec<HirNodeId>.new();
         children.push(instance.ref.copy_node(site, self.trait_head, key, 0u32)!);
@@ -305,14 +307,11 @@ impl Derivation {
 
 test derive_instantiation_relocates_owners_and_typed_edges {
     var strings = luna_base.StringPool.new();
-    let file =
-        regression
-            .build(
-                "trait Bits { fn read(value:u8) -> u8; } derive fn produce for Bits { fn "
-                "read(value:u8) -> u8 { let x = value; x'bitvec.as(u8) } } struct Key {}\nderive "
-                "Bits.use(produce) for Key;",
-                strings.ref,
-            );
+    let src =
+        "trait Bits { fn read(value:u8) -> u8; } derive fn produce for Bits { fn "
+        "read(value:u8) -> u8 { let x = value; x'bitvec.as(u8) } } struct Key {}\nderive "
+        "Bits.use(produce) for Key;";
+    let file = regression.build(src, strings.ref);
     var original: ?HirOwnerRecord = null;
     var application: ?HirOwnerRecord = null;
     for i in 0usize..file.owner_count() {
@@ -361,4 +360,27 @@ test derive_instantiation_relocates_owners_and_typed_edges {
     std.panic.assert_eq(views, 1usize);
     let other = selected.instantiate(file.ref, file.ref, 400u32).unwrap();
     std.panic.assert_eq(instance.header_hash, other.ref.owners_slice()[1usize].header_hash.*);
+    std.panic.assert_eq(out.strategy_pkg, file.pkg);
+
+    var consumer = regression.build(src, strings.ref);
+    consumer.pkg = luna_base.PackageId.new(7u16).unwrap();
+    var consumer_app: ?HirOwnerRecord = null;
+    for i in 0usize..consumer.owner_count() {
+        let owner = consumer.owners_slice()[i].*;
+        if owner.item_tag == .derive_def {
+            consumer_app = owner;
+        }
+    }
+    let consumer_site = consumer_app.unwrap();
+    let consumer_req = consumer.ref.child(consumer_site.node, 0usize).unwrap();
+    let cross_selected = Derivation {
+        application: consumer_site,
+        trait_head: consumer.ref.child(consumer_req, 0usize).unwrap(),
+        subject: consumer.ref.child(consumer_site.node, 1usize).unwrap(),
+        ordinal: 0u32,
+        strategy: original.unwrap(),
+    }
+    let cross = cross_selected.instantiate(consumer.ref, file.ref, 500u32).unwrap();
+    std.panic.assert_eq(cross.pkg, consumer.pkg);
+    std.panic.assert_eq(cross.strategy_pkg, file.pkg);
 }

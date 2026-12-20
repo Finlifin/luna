@@ -367,6 +367,7 @@ where
     -- cold column for line-sensitive call metadata, including CRLF.
     source_name: ?SymId = null,
     generated_at: ?Tuple<SymId, u32> = null,
+    pub strategy_pkg: ?PackageId = null,
     line_starts: Vec<u32, .A = A, .allocator = allocator>,
 
     -- Candidate spellings are cold metadata for unresolved references.
