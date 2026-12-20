@@ -22,6 +22,7 @@ struct ResourceGraph {
     requirement: ?luna_base.DeclId = null,
     value_receiver: bool = false,
     indirect_read: bool = false,
+    clone_trait: ?luna_base.DeclId = null,
     result_views: Vec<luna_pool.TermId> = Vec<luna_pool.TermId>.new(),
 }
 
@@ -104,7 +105,22 @@ impl ResourceGraph {
                 and (self.interface.* or self.explicit_return.*)
                 and (p.root matches .param or .env_param or .impl_quote)
         {
-            if not fact.permits(self.obligations.as_slice()) {
+            var permitted = fact.permits(self.obligations.as_slice());
+            if not permitted {
+                if self.clone_trait.* is ct? do {
+                    if p.projection is member? do {
+                        if fc is unit? do {
+                            if pipeline.trait_owns_member(unit, ct, member) {
+                                if p.pointee(id) is deref! do {
+                                    let deref_fact = Fact { action: .returned, place: deref }
+                                    permitted = deref_fact.permits(self.obligations.as_slice());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if not permitted {
                 return error VerifyErr.UndeclaredReachability(issue) while not self.collect_returns.*;
 
                 if self.missing_return.*.is_none() {
@@ -121,7 +137,7 @@ impl ResourceGraph {
             self.explicit.*
                 and not (verified_drop and fact.action == .drop_outcomes)
                 and not (fact.action matches .returned or .separated or .empty)
-                and not fact.permits(self.obligations.as_slice())
+                and not fact.permits_bound(self.obligations.as_slice())
         {
             return error VerifyErr.TraitContract(issue) while self.requirement.*.is_some();
 
@@ -521,6 +537,8 @@ impl DependencyGraph {
         at: ExprId,
         .layout_only: bool = false,
         .resources: ?*ResourceGraph = null,
+        .fc: ?*luna_fcu.Fcu<> = null,
+        .body: ?*luna_body_ir.BodyIr<> = null,
     ) {
         for i in 0usize..self.edges.len() {
             var link = self.edges.get(i).unwrap();
@@ -533,6 +551,12 @@ impl DependencyGraph {
                     or not (p.root matches .param or .env_param)
                     or not (link.place.root matches .param or .env_param)
                     or proof.separated(p, link.place);
+                if fc is unit? do {
+                    if body is ir? do {
+                        continue while not param_is_pointer(unit, ir, p)
+                            or not param_is_pointer(unit, ir, link.place);
+                    }
+                }
                 link.alias = p;
             }
             if layout_only {
@@ -547,9 +571,16 @@ impl DependencyGraph {
         }
     }
 
-    fn apply(*self, fact: Fact, at: ExprId, resources: *ResourceGraph) -> !VerifyErr void {
+    fn apply(
+        *self,
+        fact: Fact,
+        at: ExprId,
+        resources: *ResourceGraph,
+        .fc: ?*luna_fcu.Fcu<> = null,
+        .body: ?*luna_body_ir.BodyIr<> = null,
+    ) -> !VerifyErr void {
         fact.action match {
-            .kill => self.invalidate(fact.place, at, .resources = resources),
+            .kill => self.invalidate(fact.place, at, .resources = resources, .fc = fc, .body = body),
             .move => self.invalidate(fact.place, at),
             .write => self.invalidate(fact.place, at, .layout_only = true),
             .connect if fact.target.root == .stack => {
@@ -559,6 +590,54 @@ impl DependencyGraph {
             _ => {},
         }
     }
+}
+
+fn param_is_pointer(fc: *luna_fcu.Fcu<>, body: *luna_body_ir.BodyIr<>, place: Place) -> bool {
+    let locals = body.locals_slice();
+    var ty: ?luna_pool.TermId = null;
+    if place.root == .env_param {
+        let envs = body.env_params_slice();
+        for i in 0usize..envs.len() {
+            if envs[i].hole_index.*.as(u32) == place.ordinal {
+                let local = envs[i].local.*;
+                if local.index() < locals.len() {
+                    ty = locals[local.index()].ty.core.*;
+                }
+                break;
+            }
+        }
+    } else if place.root == .param {
+        var ordinal = 0u32;
+        for i in 0usize..locals.len() {
+            if locals[i].is_param.* and not locals[i].is_env_param.* {
+                if ordinal == place.ordinal {
+                    ty = locals[i].ty.core.*;
+                    break;
+                }
+                ordinal += 1u32;
+            }
+        }
+    }
+    let init? = ty else { return false; }
+    var cur = init;
+    let pool = fc.pool;
+    for _ in 0usize..16usize {
+        let tag = pool.tag_of(cur);
+        return true while tag == luna_pool.RawTermTag.pointer;
+        if tag == luna_pool.RawTermTag.lift_op {
+            let next? = luna_pool.TermId.from_raw(pool.data_of(cur)) else { return false; }
+            cur = next;
+            continue;
+        }
+        if tag == luna_pool.RawTermTag.refinement {
+            let word? = pool.extra_word(cur, 0usize) else { return false; }
+            let next? = luna_pool.TermId.from_raw(word) else { return false; }
+            cur = next;
+            continue;
+        }
+        return false;
+    }
+    false
 }
 
 test two_graph_contract_diagnostics_distinguish_footprint_escape_and_alias {

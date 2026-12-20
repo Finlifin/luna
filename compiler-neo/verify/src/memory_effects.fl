@@ -46,6 +46,7 @@ struct Analysis {
     captures: ExtraSlice = ExtraSlice.EMPTY,
     escaping_exit: bool = false,
     empty_views: ?*pipeline.EmptyViews = null,
+    ptc: ?*luna_resolution.PtcSolver<> = null,
 }
 
 fn borrowed(pool: *SemanticPool<>, ty: TermId) -> bool {
@@ -67,9 +68,22 @@ fn borrowed(pool: *SemanticPool<>, ty: TermId) -> bool {
     true
 }
 
+fn proven_scalar(pool: *SemanticPool<>, ty: TermId, ptc: ?*luna_resolution.PtcSolver<>) -> bool {
+    let solver? = ptc else { return false; }
+    return false while not element_origins.open_parameter(pool, ty);
+
+    -- `Type.predicates.is_integer` (19, implied by signed/unsigned 20/21) and `is_float` (22).
+    solver.proven_type_pred(pool, ty, 19u32) or solver.proven_type_pred(pool, ty, 22u32)
+}
+
 -- A parameter may carry a borrow through any number of owned fields.
 -- Retain its root until the actual projection chooses a field.
-fn carries_view(fc: *Fcu<>, ty: luna_pool.TypeRef, depth: u32) -> bool
+fn carries_view(
+    fc: *Fcu<>,
+    ty: luna_pool.TypeRef,
+    depth: u32,
+    .ptc: ?*luna_resolution.PtcSolver<> = null,
+) -> bool
 where
     outcomes
         modify(fc)
@@ -78,6 +92,7 @@ where
             and write(.heap, .external)
             and system(),
 {
+    return false while proven_scalar(fc.pool, ty.core, ptc);
     return true while borrowed(fc.pool, ty.core)
         or element_origins.open_parameter(fc.pool, ty.core)
         or depth >= 64u32;
@@ -85,14 +100,19 @@ where
     if (tag matches .optional or .lift_op) {
         let child = TermId.from_raw(fc.pool.data_of(ty.core)).unwrap();
 
-        return carries_view(fc, luna_pool.TypeRef.with_env(child, ty.env), depth + 1u32);
+        return carries_view(fc, luna_pool.TypeRef.with_env(child, ty.env), depth + 1u32, .ptc = ptc);
     }
     if (tag matches .error_qualified or .effect_qualified or .refinement) {
         for i in 0usize..fc.pool.extra_slice(ty.core).len_usize() {
             continue while not fc.pool.extra_is_term(ty.core, i);
 
             let item = TermId.from_raw(fc.pool.extra_word(ty.core, i).unwrap()).unwrap();
-            return true while carries_view(fc, luna_pool.TypeRef.with_env(item, ty.env), depth + 1u32);
+            return true while carries_view(
+                fc,
+                luna_pool.TypeRef.with_env(item, ty.env),
+                depth + 1u32,
+                .ptc = ptc,
+            );
         }
 
         return false;
@@ -101,7 +121,12 @@ where
         for i in 0usize..fc.pool.extra_word(ty.core, 0usize).unwrap().as(usize) {
             let member =
                 TermId.from_raw(fc.pool.extra_word(ty.core, i * 2usize + 2usize).unwrap()).unwrap();
-            return true while carries_view(fc, luna_pool.TypeRef.with_env(member, ty.env), depth + 1u32);
+            return true while carries_view(
+                fc,
+                luna_pool.TypeRef.with_env(member, ty.env),
+                depth + 1u32,
+                .ptc = ptc,
+            );
         }
 
         return false;
@@ -114,7 +139,7 @@ where
     }
 
     for i in 0usize..fields.len() {
-        return true while carries_view(fc, fields.get(i).unwrap(), depth + 1u32);
+        return true while carries_view(fc, fields.get(i).unwrap(), depth + 1u32, .ptc = ptc);
     }
     false
 }
@@ -252,7 +277,9 @@ impl Analysis {
         let body = self.body.*;
         let targets = graph.origins(.register(pointer), id)!;
         let read_view =
-            not write and not discriminant and carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32);
+            not write
+                and not discriminant
+                and carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32, .ptc = self.ptc.*);
 
         for i in 0usize..targets.len() {
             let p = targets.get(i).unwrap();
@@ -409,7 +436,14 @@ impl Analysis {
             },
 
             .arithmetic(.convert { value, ... }) => {
-                if carries_view(self.fc.*, body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!, 0u32) {
+                if
+                    carries_view(
+                        self.fc.*,
+                        body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!,
+                        0u32,
+                        .ptc = self.ptc.*,
+                    )
+                {
                     graph.transfer(.register(value), reg, id)!;
                 }
             },
@@ -464,7 +498,7 @@ impl Analysis {
             ) => graph.depend(reg, Place { root: .constant, ordinal: 0u32 }),
             .memory(.index { value, index: _ }) => self.pointers(graph, id, value, null, false)!,
             .aggregate(.field { op: _, value, index }) => {
-                if carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32) {
+                if carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32, .ptc = self.ptc.*) {
                     graph.transfer(.register(value), reg, id, .project = index)!;
                 }
             },
@@ -1275,7 +1309,14 @@ impl Analysis {
         for pass in 0usize..2usize {
             if pass == 1usize {
                 for i in 0usize..previous.len() {
-                    graph.apply(previous.get(i).unwrap(), id, self.output.resources)!;
+                    graph
+                        .apply(
+                            previous.get(i).unwrap(),
+                            id,
+                            self.output.resources,
+                            .fc = fc,
+                            .body = body,
+                        )!;
                 }
                 for i in 0usize..results.len() {
                     self.return_path(graph, id, results.get(i).unwrap(), 4u32)!;
@@ -1284,7 +1325,7 @@ impl Analysis {
             for i in 0usize..pending.len() {
                 let f = pending.get(i).unwrap();
                 continue while pass == 1usize != (f.action matches .kill or .move);
-                graph.apply(f, id, self.output.resources)!;
+                graph.apply(f, id, self.output.resources, .fc = fc, .body = body)!;
             }
         }
     }
@@ -1311,7 +1352,7 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
             return error VerifyErr.CfgMalformed while slot.index() >= body.locals_slice().len();
 
             let local = body.locals_slice()[slot.index()].*;
-            if not local.is_comptime and carries_view(fc, local.ty, 0u32) {
+            if not local.is_comptime and carries_view(fc, local.ty, 0u32, .ptc = ctx.ptc.*) {
                 start.depend(.local(slot), Place { root: .param, ordinal: i.as(u32) });
             }
         }
@@ -1321,7 +1362,7 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
             return error VerifyErr.CfgMalformed while slot.index() >= body.locals_slice().len();
 
             let local = body.locals_slice()[slot.index()].*;
-            if not local.is_comptime and carries_view(fc, local.ty, 0u32) {
+            if not local.is_comptime and carries_view(fc, local.ty, 0u32, .ptc = ctx.ptc.*) {
                 start.depend(.local(slot), Place { root: .env_param, ordinal: i.as(u32) });
             }
         }
@@ -1335,7 +1376,7 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
         -- runtime carriers are distinct environment slots and retain roots.
         continue while slot.is_comptime;
         continue while not slot.is_param and not slot.is_env_param;
-        continue while not carries_view(fc, slot.ty, 0u32);
+        continue while not carries_view(fc, slot.ty, 0u32, .ptc = ctx.ptc.*);
 
         let l = LocalIdx.new(i.as(u32)).unwrap();
         start.depend(.local(l), Place.local(body, l)!, .structural = true);
@@ -1512,6 +1553,8 @@ fn analyze(
     .projected_drops: Slice<Fact> = Slice<Fact>.empty(),
     .drop_calls: ?*drop_effects.DropCalls = null,
     .empty_views: ?*pipeline.EmptyViews = null,
+    .ptc: ?*luna_resolution.PtcSolver<> = null,
+    .clone_trait: ?DeclId = null,
 ) -> !VerifyErr MemoryEffects {
     let bounds = declared(body, .pool = fc.pool)!;
     let id = body.owner.*;
@@ -1526,6 +1569,7 @@ fn analyze(
         pure_call: sig.pure_call.*,
         requirement: requirement,
         collect_returns: true,
+        clone_trait: clone_trait,
     }
 
     -- Inferred private footprints still carry their preconditions.
@@ -1557,6 +1601,7 @@ fn analyze(
         output: output,
         root: cfg.entry.*,
         empty_views: empty_views,
+        ptc: ptc,
     }
     ctx.drop_calls = drop_calls;
     let count = body.expr_count();

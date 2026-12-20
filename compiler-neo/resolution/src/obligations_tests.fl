@@ -924,3 +924,133 @@ test comptime_clone_for_integer_never_shadows_runtime_integer_clone_blanket {
             .unwrap();
     std.panic.assert(not ty_flags.is_copy and not ty_flags.is_clone);
 }
+
+test error_qualified_fn_pointer_classifies_copy_and_clone_without_allowing_clone_dispatch {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let p = unit.ref.pool;
+    let copy_trait = unit.ref.decls.add();
+    let clone_trait = unit.ref.decls.add();
+    let err_copy_impl = unit.ref.decls.add();
+    let err_clone_impl = unit.ref.decls.add();
+    let err_ty = unit.ref.decls.add();
+    let bound_e = p.try_bound(0u32, 0u32, 0u32).unwrap();
+    let bound_t = p.try_bound(0u32, 1u32, 0u32).unwrap();
+    let err_qual_gen =
+        p.intern(RawTermTag.error_qualified, 0u32, [bound_t.raw_u32(), 1u32, bound_e.raw_u32()].as_slice());
+
+    var index = ImplIndexBuilder.new();
+    let req_copy =
+        index
+            .requirements(
+                [
+                    ImplRequirement.satisfies(bound_t, copy_trait),
+                    ImplRequirement.satisfies(bound_e, copy_trait),
+                ]
+                    .as_slice(),
+            );
+    let req_clone =
+        index
+            .requirements(
+                [
+                    ImplRequirement.satisfies(bound_t, clone_trait),
+                    ImplRequirement.satisfies(bound_e, clone_trait),
+                ]
+                    .as_slice(),
+            );
+    let err_nom = p.alloc_term(RawTermTag.nominal_nullary, err_ty.raw_u32());
+    std.panic.assert(unit.ref.decls.set_fields(err_ty, Slice<TermId>.empty()));
+    let err_copy_conc = unit.ref.decls.add();
+    let err_clone_conc = unit.ref.decls.add();
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: err_copy_impl,
+                        trait_decl: copy_trait,
+                        subject: err_qual_gen,
+                        params: 2u32,
+                        constraints: req_copy,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: err_clone_impl,
+                        trait_decl: clone_trait,
+                        subject: err_qual_gen,
+                        params: 2u32,
+                        constraints: req_clone,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: err_copy_conc,
+                        trait_decl: copy_trait,
+                        subject: err_nom,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: err_clone_conc,
+                        trait_decl: clone_trait,
+                        subject: err_nom,
+                        phase: .runtime,
+                    },
+                ),
+        );
+    unit.ref.impl_index.* = index.freeze();
+
+    var pt = PerThread<unit.ref>.new(0u8);
+    var scope = ImplOverlay<>.new();
+    scope.ref.register(.resource(.copy), copy_trait);
+    scope.ref.register(.resource(.clone), clone_trait);
+    var inf = InferenceArena<>.new();
+    var ptc = PtcSolver<>.new();
+    let empty = Slice<TypeRef>.empty();
+
+    let fn_ty = p.intern(RawTermTag.function, 0u32, [TermId.ty_usize.raw_u32(), 0u32].as_slice());
+    let err_fn =
+        p.intern(RawTermTag.error_qualified, 0u32, [fn_ty.raw_u32(), 1u32, err_nom.raw_u32()].as_slice());
+
+    -- Classification sees !Err fn() -> usize as both Copy and Clone.
+    let flags =
+        resources.classify_resource_traits(pt.ref, ty(err_fn), scope.ref, inf.ref, ptc.ref).unwrap();
+    std.panic.assert(flags.is_copy and flags.is_clone and not flags.needs_drop);
+
+    -- Ordinary method selection for Clone on fn() -> usize still has no impl.
+    let direct =
+        select_trait_impl(
+            pt.ref,
+            ty(fn_ty),
+            clone_trait,
+            empty,
+            .runtime_phase,
+            scope.ref,
+            inf.ref,
+            ptc.ref,
+        );
+    std.panic.assert_eq(direct, SelectOutcome.no_matching_impl);
+}

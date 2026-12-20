@@ -1070,3 +1070,86 @@ test enum_variant_index_reads_only_the_discriminant {
     }
     std.panic.assert(observed);
 }
+
+test integer_type_pred_eliminates_view_carrying_for_open_parameter {
+    let unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let t_param = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let u_param = fc.pool.try_bound(0u32, 1u32, 0u32).unwrap();
+    var ptc = luna_resolution.PtcSolver<>.new();
+    std
+        .panic
+        .assert(ptc.assume_guard(fc.pool, [luna_fcu.ImplRequirement.test_type(t_param, 19u32)].as_slice()));
+    std.panic.assert(memory_effects.carries_view(fc, TypeRef.pure_core(t_param), 0u32));
+    std.panic.assert(not memory_effects.carries_view(fc, TypeRef.pure_core(t_param), 0u32, .ptc = ptc.ref));
+    std.panic.assert(memory_effects.carries_view(fc, TypeRef.pure_core(u_param), 0u32, .ptc = ptc.ref));
+}
+
+test kill_on_pointer_param_does_not_alias_by_value_generic_parameter {
+    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let destroy = fc.decls.add(.exported = true);
+    let t_param = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let ptr_u32 = TypeRef.pure_core(fc.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32()));
+    let by_val_t = TypeRef.pure_core(t_param);
+    var words = Vec<u32>.new();
+    let kill = Fact { action: .kill, place: Place { root: .param, ordinal: 0u32 } }
+    kill.encode(words.ref);
+    std.panic.assert(fc.decls.set_contract(destroy, words.as_slice()));
+
+    var b = BodyIrBuilder<>.new(fc.decls.add());
+    let self_p = b.push_local(param(ptr_u32)).unwrap();
+    let val_p = b.push_local(param(by_val_t)).unwrap();
+    let target = b.push_expr(RawOp.function, destroy.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_u32));
+    let arg = b.local_read(self_p).unwrap();
+    let call = b.call(target, [arg].as_slice(), TypeRef.pure_core(TermId.ty_unit)).unwrap();
+    let ret = b.local_read(val_p).unwrap();
+    let root = b.block([call].as_slice(), ret, by_val_t).unwrap();
+    let body = b.finish(root).unwrap();
+    let graph = build_cfg(body.ref).unwrap();
+    verify_memory_effects(fc, body.ref, graph.ref, Slice<CleanupSite>.empty()).unwrap();
+}
+
+test element_transport_follows_pointer_fields_with_cycle_guard {
+    let unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fc = unit.ref;
+    let p = fc.pool;
+    let t_param = p.try_bound(0u32, 0u32, 0u32).unwrap();
+    let lock_decl = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(lock_decl, [TermId.ty_u32, t_param].as_slice()));
+    let lock_ty = p.application(.nominal, lock_decl, [t_param].as_slice());
+    let lock_ptr = p.alloc_term(RawTermTag.pointer, lock_ty.raw_u32());
+
+    let guard_decl = fc.decls.add();
+    std.panic.assert(fc.decls.set_fields(guard_decl, [lock_ptr].as_slice()));
+    let guard_ty = p.application(.nominal, guard_decl, [t_param].as_slice());
+    let self_ptr = p.alloc_term(RawTermTag.pointer, guard_ty.raw_u32());
+    let fn_ty =
+        p.intern(RawTermTag.function, 0u32, [t_param.raw_u32(), 1u32, self_ptr.raw_u32()].as_slice());
+
+    let roots = element_origins.transport(fc, t_param, fn_ty).unwrap();
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+    let expected =
+        Place { root: .param, ordinal: 0u32 }
+            .project(0u32, site)
+            .unwrap()
+            .pointee(site)
+            .unwrap()
+            .project(1u32, site)
+            .unwrap()
+            .pointee(site)
+            .unwrap();
+    std.panic.assert(roots.as_slice().contains(expected.ref));
+
+    -- Recursive pointer field terminates cleanly without looping.
+    let node_decl = fc.decls.add();
+    let node_ty = p.application(.nominal, node_decl, [t_param].as_slice());
+    let node_ptr = p.alloc_term(RawTermTag.pointer, node_ty.raw_u32());
+    std.panic.assert(fc.decls.set_fields(node_decl, [node_ptr, t_param].as_slice()));
+    let node_fn =
+        p.intern(RawTermTag.function, 0u32, [t_param.raw_u32(), 1u32, node_ptr.raw_u32()].as_slice());
+    let node_roots = element_origins.transport(fc, t_param, node_fn).unwrap();
+    let direct_data =
+        Place { root: .param, ordinal: 0u32 }.project(1u32, site).unwrap().pointee(site).unwrap();
+    std.panic.assert(node_roots.as_slice().contains(direct_data.ref));
+}

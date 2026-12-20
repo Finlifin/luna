@@ -188,7 +188,7 @@ impl:origins Analysis {
                 graph.payload_view(storage, field, source)!;
             }
             let t = body.locals_slice()[local.index()].ty.*;
-            if carries_view(self.fc.*, t, 0u32) {
+            if carries_view(self.fc.*, t, 0u32, .ptc = self.ptc.*) {
                 graph.reset(.local(local));
                 if address is path? do {
                     self.payload_origin(graph, source, path, Slot.local(local))!;
@@ -349,7 +349,7 @@ impl:origins Analysis {
     ) -> !VerifyErr void {
         let body = self.body.*;
         let t = body.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
-        return while not carries_view(self.fc.*, t, 0u32);
+        return while not carries_view(self.fc.*, t, 0u32, .ptc = self.ptc.*);
 
         -- Moving an aggregate transfers its dependencies to the callee,
         -- not to an external sink. A verified signature must disclose
@@ -361,10 +361,16 @@ impl:origins Analysis {
 
         for i in 0usize..paths.len() {
             let p = paths.get(i).unwrap();
-            self
-                .output
-                .resources
-                .record(Fact { action: .read, place: p }, id, .projected = projected, .fc = self.fc.*)!;
+
+            -- An unannotated by-value `str` call already records `system()` at
+            -- the call site and validates `paths` liveness above; it does not
+            -- publish a separate per-parameter read obligation.
+            if observe or pointer or carrier != TermId.ty_str {
+                self
+                    .output
+                    .resources
+                    .record(Fact { action: .read, place: p }, id, .projected = projected, .fc = self.fc.*)!;
+            }
 
             -- The default bound follows the view's capability even when
             -- its origin is still a parameter. Forwarding a read-only
@@ -394,7 +400,7 @@ impl:origins Analysis {
                     )!;
             }
 
-            if infer_result and carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32) {
+            if infer_result and carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32, .ptc = self.ptc.*) {
                 graph.depend(.register(id), p, .projected_result = result_view);
             }
         }
@@ -405,7 +411,7 @@ impl:origins Analysis {
     fn copy_links(*self, graph: *DependencyGraph, id: ExprId, source: ExprId) -> !VerifyErr Vec<Link> {
         let ty = self.body.*.ty_of(source).ok_or(VerifyErr.CfgMalformed)!;
         let core = TermId.from_raw(self.fc.*.pool.data_of(ty.core)).ok_or(VerifyErr.CfgMalformed)!;
-        let views = carries_view(self.fc.*, TypeRef.with_env(core, ty.env), 0u32);
+        let views = carries_view(self.fc.*, TypeRef.with_env(core, ty.env), 0u32, .ptc = self.ptc.*);
         let sources = graph.origins(.register(source), id)!;
         var snapshot = Vec<Link>.new();
 

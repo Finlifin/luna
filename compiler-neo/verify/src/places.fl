@@ -425,9 +425,25 @@ impl Fact {
         self.action == other.action and self.place.covers(other.place) and self.target.covers(other.target)
     }
 
+    fn covers_bound(self, other: Self) -> bool {
+        return true while self.covers(other);
+        return true while self.action == .system_event and other.action == .trait_effect;
+        self.action == other.action
+            and (self.action matches .read or .write or .kill)
+            and self.place.root == .external
+            and not other.place.private_storage()
+    }
+
     fn permits(self, set: Slice<Fact>) -> bool {
         for i in 0usize..set.len() {
             return true while set[i].*.covers(self);
+        }
+        false
+    }
+
+    fn permits_bound(self, set: Slice<Fact>) -> bool {
+        for i in 0usize..set.len() {
+            return true while set[i].*.covers_bound(self);
         }
         false
     }
@@ -549,4 +565,34 @@ test dense_projection_steps_roundtrip_without_aliasing_dereferences {
     let first = words.get(0usize).unwrap();
     words.set(0usize, first + 512u32);
     std.panic.assert(Place.decode(words.as_slice(), 0usize).is_none());
+}
+
+test obligation_bounds_allow_external_and_system_without_weakening_exact_covers {
+    let param = Place { root: .param, ordinal: 0u32 }
+    let stack = Place { root: .stack, ordinal: 0u32 }
+    let read_ext = Fact { action: .read, place: Place.EXTERNAL }
+    let write_ext = Fact { action: .write, place: Place.EXTERNAL }
+    let kill_ext = Fact { action: .kill, place: Place.EXTERNAL }
+    let sys = Fact { action: .system_event, place: Place.EXTERNAL }
+    let te = Fact { action: .trait_effect, place: param, target: Place { root: .global, ordinal: 7u32 } }
+    let drop_eff = Fact { action: .drop_outcomes, place: param }
+    let read_p = Fact { action: .read, place: param }
+    let write_p = Fact { action: .write, place: param }
+    let read_stack = Fact { action: .read, place: stack }
+    let ret_ext = Fact { action: .returned, place: Place.EXTERNAL }
+    let ret_p = Fact { action: .returned, place: param }
+
+    -- Exact covers stays strict for deduplication and summary emission.
+    std.panic.assert(not read_ext.covers(read_p));
+    std.panic.assert(not sys.covers(te));
+
+    -- Bound checking permits .external over non-stack read/write/kill and system() over trait_effect.
+    std.panic.assert(read_ext.covers_bound(read_p));
+    std.panic.assert(not read_ext.covers_bound(write_p));
+    std.panic.assert(not read_ext.covers_bound(read_stack));
+    std.panic.assert(write_ext.covers_bound(write_p));
+    std.panic.assert(kill_ext.covers_bound(Fact { action: .kill, place: param }));
+    std.panic.assert(not ret_ext.covers_bound(ret_p));
+    std.panic.assert(sys.covers_bound(te));
+    std.panic.assert(not sys.covers_bound(drop_eff));
 }

@@ -960,7 +960,13 @@ fn applied_spec(
             or body.extra_slice()[at + 1usize].* != luna_pool.RuntimeEnvId.empty.raw_u32();
     }
 
-    let selected? = binder.ref.member(implementation, required.name) else { return (resolved, true); }
+    let selected? = binder.ref.member(implementation, required.name) else {
+        if required.body.is_some() {
+            state.unit.*.used_spec_override.* = true;
+            return (resolved, true);
+        }
+        return (resolved, false);
+    }
     let file = state.input.*.for_decl(selected).ok_or(ElabErr.InvalidDeclaration)!;
     let supplied = file.owner(selected).ok_or(ElabErr.InvalidDeclaration)!;
     return error ElabErr.InvalidDeclaration while not supplied.modifiers.is_spec or supplied.body.is_none();
@@ -1834,4 +1840,46 @@ test cell_spec_views_expand_and_trait_default_outcomes_substitute_trait_params {
     if not unit.used_spec_override {
         std.panic.panic("eq contract did not set used_spec_override");
     }
+}
+
+test unoverridden_default_spec_fn_marks_used_spec_override_and_expands {
+    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    let src =
+        "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
+        "pub trait Eq where .Rhs: Type = Self { "
+        "    spec fn eq_effect(*self, other: *Rhs) -> MemoryEffect = read(self'refcell, other'refcell); "
+        "    fn eq(*self, other: *Rhs) -> bool where outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other); "
+        "} "
+        "struct Pair { a: u32, } "
+        "impl Eq for Pair { "
+        "    fn eq(*self, other: *Self) -> bool { self.a.* == other.a.* } "
+        "}";
+    let file = expr_tests.frontend(src, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, declarations.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected impl diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let iface = infra_tests.find(fc.ref, input, "Eq");
+    let impl_decl = fc.ref.impl_index.entry(0usize).unwrap().impl_decl;
+    let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
+    var unit = unit_elab.UnitElab<>.new(eq_method);
+    unit.spec_instance = (iface, impl_decl);
+    let checked = exprs.elaborate_contract(pt.ref, input, unit.ref)# {
+        emit_diag(
+            d,
+        ) => std.panic.panic("default eq contract failed {} {}", d.code.number, d.message.as_str()),
+    }
+    checked.unwrap();
+    std.panic.assert(unit.used_spec_override);
+    std.panic.assert(expr_tests.contains(unit.ref.body.body, RawOp.mem_ref_cell_view));
 }

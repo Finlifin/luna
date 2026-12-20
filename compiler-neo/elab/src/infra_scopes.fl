@@ -257,6 +257,7 @@ impl:scopes Binder {
             let tag = pool.tag_of(root);
             if
                 tag == RawTermTag.hole
+                    or tag == RawTermTag.rigid_runtime
                     or (h.expr_tag(e) == .resolved_clause_param and pool.sort(root) == .runtime_val)
             {
                 let name = row.name.ok_or(ElabErr.InvalidType)!;
@@ -690,7 +691,15 @@ impl:scopes Binder {
                 index += 1u32;
             }
         }
-        self.resolve(id)
+        let resolved = self.resolve(id)!;
+        if
+            (fc.pool.tag_of(resolved) matches .bound or .bound_large)
+                and fc.pool.sort(resolved) == .runtime_val
+        {
+            let (_, slot, _) = fc.pool.bound_parts(resolved);
+            return fc.pool.alloc_term(RawTermTag.rigid_runtime, slot);
+        }
+        resolved
     }
 }
 

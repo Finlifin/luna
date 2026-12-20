@@ -41,6 +41,16 @@ fn return_root(pool: *SemanticPool<>, path: TermId, .offset: u32 = 0u32) -> !Ver
         let (_, index, _) = pool.bound_parts(path);
         return Place { root: .param, ordinal: index, depth: offset }
     }
+    if tag == RawTermTag.rigid_runtime {
+        return Place { root: .impl_quote, ordinal: pool.data_of(path), depth: offset }
+    }
+    if tag == RawTermTag.hole {
+        let slot = pool.data_of(path)'bitvec[0..16].as(u32);
+        return Place { root: .env_param, ordinal: slot, depth: offset }
+    }
+    if tag == RawTermTag.runtime_global {
+        return Place { root: .global, ordinal: pool.data_of(path), depth: offset }
+    }
     return null while tag != RawTermTag.runtime_field;
     return error VerifyErr.CfgMalformed while offset >= Place.MAX_DEPTH;
     let ordinal = pool.extra_word(path, 1usize).ok_or(VerifyErr.CfgMalformed)!;
@@ -706,6 +716,36 @@ test result_paths_use_the_same_slot_width_as_summary_places {
         term_id = p.intern(RawTermTag.runtime_field, 0u32, [term_id.raw_u32(), 0u32].as_slice());
     }
     std.panic.assert(return_root(p, term_id) matches error VerifyErr.CfgMalformed);
+}
+
+test return_root_decodes_impl_quote_env_and_global_roots {
+    var pool = SemanticPool<>.new();
+    let p = pool.ref;
+    let site = luna_body_ir.ExprId.new(0u32).unwrap();
+    let impl_quote = p.alloc_term(RawTermTag.rigid_runtime, 2u32);
+    let env_hole = p.alloc_term(RawTermTag.hole, 3u32);
+    let global_ref = p.alloc_term(RawTermTag.runtime_global, 11u32);
+
+    std
+        .panic
+        .assert_eq(
+            return_root(p, impl_quote).unwrap().unwrap(),
+            Place { root: .impl_quote, ordinal: 2u32 },
+        );
+    std
+        .panic
+        .assert_eq(return_root(p, env_hole).unwrap().unwrap(), Place { root: .env_param, ordinal: 3u32 });
+    std
+        .panic
+        .assert_eq(return_root(p, global_ref).unwrap().unwrap(), Place { root: .global, ordinal: 11u32 });
+
+    let deref_quote = p.intern(RawTermTag.runtime_field, 0u32, [impl_quote.raw_u32(), u32.MAX].as_slice());
+    std
+        .panic
+        .assert_eq(
+            return_root(p, deref_quote).unwrap().unwrap(),
+            Place { root: .impl_quote, ordinal: 2u32 }.pointee(site).unwrap(),
+        );
 }
 
 -- Only by-value storage can carry the opaque environment back out.

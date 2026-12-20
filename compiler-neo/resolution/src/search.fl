@@ -45,6 +45,10 @@ where
     -- Counterexample candidate for resource case analysis, never evidence.
     open_qualifier: ?ImplRequirement = null,
 
+    -- Bitwise clone classification for copyable scalars (`fn(...)`, `*T`, etc.)
+    -- inside recursive `Clone` requirements, never for method dispatch.
+    bitwise_clone_ok: bool = false,
+
     impl use matching.matching;
     impl use pending.pending;
     impl use requirements.requirements;
@@ -355,13 +359,17 @@ where
         let chosen = rank.finish(query);
 
         -- Scalar resource classification and marker constraints must agree.
-        -- Only the rooted Copy marker is methodless. Explicit candidates,
-        -- pending facts and missing phases keep the ordinary ranking result.
+        -- Only the rooted Copy marker is methodless (and bitwise Clone during
+        -- resource classification). Explicit candidates, pending facts and
+        -- missing phases keep the ordinary ranking result.
+        let canonical_marker =
+            self.world.*.lookup(.resource(.copy)) == query.trait_decl
+                or (self.bitwise_clone_ok.* and self.world.*.lookup(.resource(.clone)) == query.trait_decl);
         return chosen while not (chosen.outcome matches .no_matching_impl)
             or not (query.phase matches .runtime_phase)
             or query.args.len() != 0usize
             or self.world.*.standalone.*
-            or self.world.*.lookup(.resource(.copy)) != query.trait_decl
+            or not canonical_marker
             or not resources.copyable_scalar(self.unit.*.pool, head);
 
         let record = BodyWitnessRecord {

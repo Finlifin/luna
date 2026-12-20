@@ -344,8 +344,9 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 .push(VariantDomain { decl: decl, tag_count: count, witness: witness, stable: stable });
         }
 
+        let bare = kind == .symbol;
         let named = kind == .app_struct;
-        return error ElabErr.InvalidPattern while named != v.named;
+        return error ElabErr.InvalidPattern while not bare and named != v.named;
         var fields = Vec<?PatId>.new();
 
         for i in 0usize..v.children.len() {
@@ -380,7 +381,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             if fields.get(i).unwrap() is item? do {
                 args.push(item);
             } else {
-                return error ElabErr.InvalidPattern while not named;
+                return error ElabErr.InvalidPattern while not named and not bare;
                 args.push(self.unit.*.body.push_pattern(RawPatOp.wild, 0u64, .span = n.span));
             }
         }
@@ -2680,4 +2681,24 @@ test list_patterns_desugar_finite_and_endless_views_with_rest_and_reject_non_lis
             );
     std.panic.assert(no_view.is_err());
     std.panic.assert_eq(code, luna_base.diag_codes.E2236.number);
+}
+
+test bare_variant_symbol_matches_unnamed_payload_with_implicit_wildcards {
+    var code = 0u16;
+    let src =
+        "enum Tag { pair(u32, u8), empty, } "
+        "fn run(t: Tag) -> u32 { t match { .pair => 10u32, .empty => 0u32, } }";
+    let ok = expr_tests.program(src, code.ref).unwrap();
+    std.panic.assert(expr_tests.contains(ok.ref, RawOp.match_op));
+
+    code = 0u16;
+    let bad_arity =
+        expr_tests
+            .program(
+                "enum Tag { pair(u32, u8), empty, } "
+                "fn run(t: Tag) -> u32 { t match { .pair(a) => a, .empty => 0u32, } }",
+                code.ref,
+            );
+    std.panic.assert(bad_arity.is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
 }

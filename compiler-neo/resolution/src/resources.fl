@@ -161,7 +161,10 @@ where
         }
 
         self.search.open_qualifier.* = null;
+        let saved_bitwise_clone = self.search.bitwise_clone_ok.*;
+        self.search.bitwise_clone_ok.* = key matches .clone;
         let result = self.search.choose(query, 0u32);
+        self.search.bitwise_clone_ok.* = saved_bitwise_clone;
         result.outcome match {
             .selected(w) => {
                 if caller is slot? do {

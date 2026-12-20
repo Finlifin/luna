@@ -186,6 +186,7 @@ fn parameters(fc: *Fcu<>, result: TermId, .proof: ?*PtcSolver<> = null) -> !Veri
 struct Input {
     ty: TermId,
     path: Place,
+    indirect: bool = false,
 }
 
 derive Clone, Copy for Input;
@@ -239,14 +240,16 @@ fn transport(
             formal
         }
         let p = Place { root: .param, ordinal: i.as(u32) }
-        paths.push(Input { ty: input, path: p });
+        var seen_ptrs = Vec<TermId>.new();
+        seen_ptrs.push(input);
+        paths.push(Input { ty: input, path: p, indirect: indirect });
         while paths.pop() is current? do {
             return error VerifyErr.MemoryBudgetExceeded(site) while fuel == 0usize;
             fuel -= 1usize;
             let t = current.ty;
             let exact = keys.as_slice().contains(t.ref);
             if exact or (carries_element(fc, t, keys.as_slice(), proof)!) {
-                let origin = if indirect { current.path.pointee(site)! } else { current.path }
+                let origin = if current.indirect { current.path.pointee(site)! } else { current.path }
                 if not roots.as_slice().contains(origin.ref) {
                     roots.push(origin);
                 }
@@ -262,14 +265,37 @@ fn transport(
                         if pool.tag_of(concrete) == RawTermTag.pointer {
                             let child =
                                 TermId.from_raw(pool.data_of(concrete)).ok_or(VerifyErr.CfgMalformed)!;
-                            paths.push(Input { ty: child, path: current.path.pointee(site)! });
+                            paths
+                                .push(
+                                    Input {
+                                        ty: child,
+                                        path: current.path.pointee(site)!,
+                                        indirect: current.indirect,
+                                    },
+                                );
                         } else if concrete != t and not open_parameter(pool, concrete) {
-                            paths.push(Input { ty: concrete, path: current.path });
+                            paths
+                                .push(
+                                    Input { ty: concrete, path: current.path, indirect: current.indirect },
+                                );
                         }
                     }
                 }
             }
             let tag = pool.tag_of(t);
+            if tag == RawTermTag.pointer {
+                let child = TermId.from_raw(pool.data_of(t)).ok_or(VerifyErr.CfgMalformed)!;
+                if not seen_ptrs.as_slice().contains(child.ref) and current.path.depth < Place.MAX_DEPTH {
+                    seen_ptrs.push(child);
+                    let next_path = if current.indirect {
+                        current.path.pointee(site)!
+                    } else {
+                        current.path
+                    }
+                    paths.push(Input { ty: child, path: next_path, indirect: true });
+                }
+                continue;
+            }
             let field = tag matches .nominal or .normal_form_type or .record;
             let children = fields(fc, t)!;
             for j in 0usize..children.len() {
@@ -287,7 +313,7 @@ fn transport(
                     continue;
                 }
                 let next = if field { current.path.project(j.as(u32), site)! } else { current.path }
-                paths.push(Input { ty: child, path: next });
+                paths.push(Input { ty: child, path: next, indirect: current.indirect });
             }
         }
     }
