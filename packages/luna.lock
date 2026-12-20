@@ -215,7 +215,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "crypto_hash"
 entry = "src/lib.fl"
-checksum = "sha256:12d32d09fbbfeda677ad02d617f5e44574c27976a26068517cffb100cfccaee4"
+checksum = "sha256:4522070e4bdd5eb640be32c0e23a68afce4699b661dd3279e1f76b0a4abd758a"
 dependencies = [
   "std = std (sysroot)",
 ]
@@ -461,7 +461,7 @@ namespace = "lang.flurry.packages"
 version = "0.1.0"
 path = "hash_kit"
 entry = "src/lib.fl"
-checksum = "sha256:69ff9f7f5762672f87a14a15194f00a839982027d0282b9e18e701c9501011dc"
+checksum = "sha256:81570cfa79284cd0375425aba27f0a60a282bc2637de36ff91fea795fa656045"
 dependencies = [
   "std = std (sysroot)",
 ]
