@@ -70,3 +70,35 @@ python3 -B compiler-neo/mml/tests/reference.py task.mmt proof.mmp
 [Flurry 派生例](src/deduction_tests.fl) 用假设消解得到自反性，用分情况和消解得到共同上界，再重建阶段 A 的两条定理。这是规则的语义论证，未对实现进行机器证明。
 
 [GlobalTask.check_import](src/imports.fl) 从消费方取得独立解析的非空签名快照，检查版本、完整公式表、前提、根，再重放并逐项核对有序去重的实际前提。版本 1 的类型化导入仅允许相同签名与内联证明。签名快照必须包含包、理论版本和符号映射。调用者仍负责从授权来源取得这些数据。尚无 .flimg 持久化或任意跨签名替换。
+
+## C · 封闭单槽实例
+
+通过 [DriverEngine.execute_semantic](../driver/src/engine.fl) 请求 `.dump_cmd(.iir)`，在 `SemanticRequest` 指定 `entry` 和 `slot_commit: 7u8`。这是一条显式、进程内的实验入口。每次都重新遍历单态队列，至少要遇到一个 `verified` 实例。每个这样的实例都要在通过 IIR 结构检查后、优化前重放。未标记的调用方没有获得证明。失败丢弃整个报告。普通构建不启用此路径。
+
+```flurry
+enum UpdateErr { Rejected, }
+
+pub verified fn publish(p: *u8, ok: bool) -> !UpdateErr void
+where outcomes case ok => write(p), case else => empty_effect(),
+{
+    if ok { p.* = 7u8; } else { return error UpdateErr.Rejected; }
+}
+```
+
+[编码器](../driver/src/slot.fl) 要求两个不可变形参和上面的入口效果分支。额外请求明确指定写入字节，源码的效果上界本身不要求写入。入口假设是槽位存活且有完整写权限。错误只观察是否错误，不观察具体构造器。成功恰好写一次，失败不产生事件。两者都保持代际。无读操作，故旧值保持符号化。写后版本递增，失败保留原版本。
+
+| 输入 | 处理 |
+|---|---|
+| block、if_op、return_op | 顺序写前缀和尾表达式，按第二个参数选择，显式返回不得有未执行的后缀 |
+| local、lit_u64、write_ptr | 只允许参数零指向的 u8 与范围内的 u8 字面量，守卫只能读取参数一 |
+| error_wrap、variant_unit | 无载荷错误或 void 成功注入，拒绝其他转换 |
+| 其余操作、环境、依赖或清理 | 拒绝。最多 128 条指令，每条必须被编码恰好一次 |
+
+[验证条件](../driver/src/slot_vc.fl) 用互斥原子表示入口、出口和有序写入历史的组合。写两次以上统一归入不允许的类。令 S 为请求允许的成功类，F 为允许的失败类，Q 为规范。只引入 S → Q 和 F → Q 两个定义性前提。对编码求得的两类 A、B，重放五行推导，分别引用前提、假设 A ∨ B、分情况、消解，得到 (A ∨ B) → Q。信任队列发现、类型和结构检查、契约投影、编码及这两条轨迹的计算。没有复用物理键或成功标志的缓存。
+
+[Lean 参考例](../../formal/Flurry/Slot.lean) 用已有的 `run` 对每个入口和任意初始单槽堆证明精确观察。原生测试比对同一个四节点程序及两个入口的轨迹。两侧使用共同的预期值，未证明 Flurry 编码器的正确性。输出将 `source_iir_proof` 和 `backend_transform_trust` 分栏，后者始终为 `unclaimed`。不涉及机器码、通用实例规格表、递归 SCC、动态调用闭包、合法清理或对自定义分配器的正向支持。
+
+```sh
+python3 -B development/reproduce.py --timeout 420 --binary "$LUNA" -- test compiler-neo/driver --sysroot library --cache-dir /tmp/luna-mml-c --engine native --no-ansi -j 6 --filter mml_slot
+(cd formal && lake build Flurry.Slot)
+```

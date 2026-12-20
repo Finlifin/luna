@@ -2,7 +2,7 @@
 
 `compiler-neo/` 是纯 Flurry（`.fl`）实现的自举编译器 **`luna`** 工作区，当前由 Stage-0 Rust `luna` 构建与验证。所有核心包拓扑、DOD 数据结构、Trait / 代数效应 / Pattern View / Allocator 契约与公开 API 已直接沉淀在各包源码与头部 `{- ... -}` 契约注释中，并经 Stage-0 `luna` 静态类型检查与原生测试验证。
 
-[luna_mml](mml/README.md) 提供 Proposal 0014 阶段 A 的独立重放。它可单独核验带全局前提的推导，尚未接入 host IIR 的任务签发与程序交付。
+[luna_mml](mml/README.md) 提供 Proposal 0014 的独立重放与单域推导。驱动可显式请求优化前封闭单槽实例的检查，普通构建尚无此保证。
 
 ## 前端及编译器基础包依赖图（DAG）
 
