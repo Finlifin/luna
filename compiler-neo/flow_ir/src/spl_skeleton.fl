@@ -1269,7 +1269,7 @@ where
 }
 
 pub struct SplSkeletonDisplay {
-    pub skel: *SplSkeleton<>,
+    pub skel: *SplSkeleton,
 }
 
 impl Display for SplSkeletonDisplay {

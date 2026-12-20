@@ -52,7 +52,7 @@ pub trait FlowDialect {
         out_tys: Slice<TypeId>,
     ) -> !FlowErr void;
 
-    fn lower_to_core(*self, graph: *FlowGraph<>, node: FlowNodeId) -> !FlowErr void;
+    fn lower_to_core(*self, graph: *FlowGraph, node: FlowNodeId) -> !FlowErr void;
 }
 
 -- 扁平只追加方言操作元数据注册表（供核心校验器 O(1)/O(k) 核验方言节点）

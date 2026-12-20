@@ -18,9 +18,9 @@ use slotted.{SlottedEGraph, SmallSlotMap}
 use std.prelude.*;
 
 pub struct EGraphDisplay {
-    pub egraph: *SlottedEGraph<>,
-    pub pool: *SemanticPool<>,
-    pub strings: *StringPool<>,
+    pub egraph: *SlottedEGraph,
+    pub pool: *SemanticPool,
+    pub strings: *StringPool,
 }
 
 fn write_slot_map_sexpr(output: *W, smap: SmallSlotMap) -> !W.Err void where W :- ByteWriter {
@@ -35,8 +35,8 @@ fn write_slot_map_sexpr(output: *W, smap: SmallSlotMap) -> !W.Err void where W :
 }
 
 pub fn write_slotted_egraph_sexpr(
-    eg: *SlottedEGraph<>,
-    pool: *SemanticPool<>,
+    eg: *SlottedEGraph,
+    pool: *SemanticPool,
     output: *W,
 ) -> !W.Err void where W :- ByteWriter {
     let head =
@@ -115,20 +115,20 @@ impl Display for EGraphDisplay {
     }
 }
 
-pub fn dump_slotted_egraph(eg: *SlottedEGraph<>, pool: *SemanticPool<>) -> String<> {
-    var out = String<>.new();
+pub fn dump_slotted_egraph(eg: *SlottedEGraph, pool: *SemanticPool) -> String {
+    var out = String.new();
     let _ = write_slotted_egraph_sexpr(eg, pool, out.ref);
     out
 }
 
 pub struct AeGraphDisplay {
-    pub aegraph: *AeGraph<>,
-    pub pool: *SemanticPool<>,
+    pub aegraph: *AeGraph,
+    pub pool: *SemanticPool,
 }
 
 pub fn write_aegraph_sexpr(
-    ae: *AeGraph<>,
-    pool: *SemanticPool<>,
+    ae: *AeGraph,
+    pool: *SemanticPool,
     output: *W,
 ) -> !W.Err void where W :- ByteWriter {
     let head =
@@ -173,15 +173,15 @@ impl Display for AeGraphDisplay {
     }
 }
 
-pub fn dump_aegraph(ae: *AeGraph<>, pool: *SemanticPool<>) -> String<> {
-    var out = String<>.new();
+pub fn dump_aegraph(ae: *AeGraph, pool: *SemanticPool) -> String {
+    var out = String.new();
     let _ = write_aegraph_sexpr(ae, pool, out.ref);
     out
 }
 
 pub struct ProofCertDisplay {
     pub cert: *ProofCert,
-    pub strings: *StringPool<>,
+    pub strings: *StringPool,
 }
 
 impl Display for ProofCertDisplay {

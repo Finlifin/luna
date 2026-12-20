@@ -25,7 +25,7 @@ use std.prelude.*;
 pub use verify.verify_flow_graph;
 
 pub fn try_lower_iir_to_flow(
-    unit: *IirUnit<>,
+    unit: *IirUnit,
     summary: ?FnVerificationSummary,
     summary_extra: Slice<u32>,
 ) -> ![AllocErr, FlowErr] LowerResult<.A = A, .allocator = alloc>
@@ -249,7 +249,7 @@ where
 }
 
 pub fn lower_iir_to_flow(
-    unit: *IirUnit<>,
+    unit: *IirUnit,
     summary: ?FnVerificationSummary,
     summary_extra: Slice<u32>,
 ) -> !DecideAllocErr(alloc) !FlowErr LowerResult<.A = A, .allocator = alloc>

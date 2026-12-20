@@ -310,7 +310,7 @@ where
 }
 
 pub struct NestingTreeDisplay {
-    pub tree: *NestingTree<>,
+    pub tree: *NestingTree,
 }
 
 impl Display for NestingTreeDisplay {
@@ -324,7 +324,7 @@ impl Display for NestingTreeDisplay {
             let p_str = if row.parent is p? do {
                 std.fmt.format("n{}", p.index())
             } else {
-                String<>.from_str("none")
+                String.from_str("none")
             }
             let line =
                 std

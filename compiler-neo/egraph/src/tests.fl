@@ -66,9 +66,9 @@ use superopt_rules.{
     phase1_rule_label,
 }
 
-fn ty_i32(pool: *SemanticPool<>) -> TypeId = TypeId.from_term(pool, TermId.ty_i32).unwrap();
+fn ty_i32(pool: *SemanticPool) -> TypeId = TypeId.from_term(pool, TermId.ty_i32).unwrap();
 
-fn ty_u8(pool: *SemanticPool<>) -> TypeId = TypeId.from_term(pool, TermId.ty_u8).unwrap();
+fn ty_u8(pool: *SemanticPool) -> TypeId = TypeId.from_term(pool, TermId.ty_u8).unwrap();
 
 fn ok_eg(res: ![AllocErr, EGraphErr] T) -> T where T: Type {
     res match {
@@ -132,10 +132,10 @@ test zero_niche_handles_and_2b_slot_id {
 }
 
 test aegraph_algebraic_rewrites_gvn_budget_and_elaborator {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let i32_ty = ty_i32(pool.ref);
     let u8_ty = ty_u8(pool.ref);
-    var ae = AeGraph<>.new(.max_nodes = 64u32);
+    var ae = AeGraph.new(.max_nodes = 64u32);
     ae.try_push_scope().unwrap();
     let x = ok_eg(ae.try_add_param(i32_ty, 0u64));
     let c0 = ok_eg(ae.try_add_const(i32_ty, 0u64));
@@ -171,7 +171,7 @@ test aegraph_algebraic_rewrites_gvn_budget_and_elaborator {
     ae.pop_scope();
 
     -- 6. 硬节点上限测试
-    var tiny = AeGraph<>.new(.max_nodes = 2u32);
+    var tiny = AeGraph.new(.max_nodes = 2u32);
     let _a = ok_eg(tiny.try_add_const(i32_ty, 1u64));
     let _b = ok_eg(tiny.try_add_const(i32_ty, 2u64));
     let over_hit = tiny.try_add_const(i32_ty, 3u64) match {
@@ -183,10 +183,10 @@ test aegraph_algebraic_rewrites_gvn_budget_and_elaborator {
 }
 
 test slotted_egraph_alpha_equivalence_redundant_pruning_and_tx_rollback {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let i32_ty = ty_i32(pool.ref);
     let u8_ty = ty_u8(pool.ref);
-    var eg = SlottedEGraph<>.new();
+    var eg = SlottedEGraph.new();
     let c1 = ok_eg(eg.try_add_const(i32_ty, 1u64));
     let c1_u8 = ok_eg(eg.try_add_const(u8_ty, 1u64));
 
@@ -238,7 +238,7 @@ test slotted_egraph_alpha_equivalence_redundant_pruning_and_tx_rollback {
 
     -- 2. 无捕获替换（闭合常量替换移除 target_slot，绝不误捕获 $s0！）
     let pair_app = AppliedId { class_id: e_a.class_id, slots: SmallSlotMap.from_pair(3u8, 7u8) }
-    let subst_closed = SlottedEGraph<>.substitute_slot(pair_app, 3u8, c1);
+    let subst_closed = SlottedEGraph.substitute_slot(pair_app, 3u8, c1);
     std.panic.assert_eq(subst_closed.slots.len, 1u8);
     std.panic.assert_eq(subst_closed.slots.get(0usize).unwrap(), 7u8);
 
@@ -279,10 +279,10 @@ test slotted_egraph_alpha_equivalence_redundant_pruning_and_tx_rollback {
 }
 
 test egglog_lattice_merge_bounded_saturation_and_fuel_exhaustion {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let i32_ty = ty_i32(pool.ref);
-    var eg = SlottedEGraph<>.new();
-    var db = EgglogRelDb<>.new();
+    var eg = SlottedEGraph.new();
+    var db = EgglogRelDb.new();
     let s0 = ok_eg(eg.try_add_slot_var(i32_ty, 0u8));
     let c2 = ok_eg(eg.try_add_const(i32_ty, 2u64));
     let c0 = ok_eg(eg.try_add_const(i32_ty, 0u64));
@@ -395,9 +395,9 @@ test egglog_lattice_merge_bounded_saturation_and_fuel_exhaustion {
 }
 
 test statewalk_dp_extraction_interleaving_rejection_and_certified_bound {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let i32_ty = ty_i32(pool.ref);
-    var eg = SlottedEGraph<>.new();
+    var eg = SlottedEGraph.new();
     let s0 = ok_eg(eg.try_add_slot_var(i32_ty, 0u8));
     let c2 = ok_eg(eg.try_add_const(i32_ty, 2u64));
     let c1 = ok_eg(eg.try_add_const(i32_ty, 1u64));
@@ -447,7 +447,7 @@ test statewalk_dp_extraction_interleaving_rejection_and_certified_bound {
     std.panic.assert_eq(eg.node_row(chosen_nid).unwrap().sub_op.code(), AeSubOp.bit_shl.code());
 
     -- 2. 非法状态交错拦截：两个有副作用节点同时消费同一线性状态类 st_init（状态分叉！）必被拦截
-    var eff_eg = SlottedEGraph<>.new();
+    var eff_eg = SlottedEGraph.new();
     let st_init =
         ok_eg(
             eff_eg
@@ -536,7 +536,7 @@ test statewalk_dp_extraction_interleaving_rejection_and_certified_bound {
     std.panic.assert(check_rejected);
 
     -- 3. CertifiedBound 硬过滤：32B osdc_drop_node 在 headroom=16B 下必被拒绝（含超宽 Reference Fallback 路径！）
-    var drop_eg = SlottedEGraph<>.new();
+    var drop_eg = SlottedEGraph.new();
     let dn =
         ok_eg(
             drop_eg
@@ -563,7 +563,7 @@ test statewalk_dp_extraction_interleaving_rejection_and_certified_bound {
     }
     std.panic.assert(bound_rejected);
 
-    var wide_drop_eg = SlottedEGraph<>.new();
+    var wide_drop_eg = SlottedEGraph.new();
     let wide_dn =
         ok_eg(
             wide_drop_eg
@@ -593,7 +593,7 @@ test statewalk_dp_extraction_interleaving_rejection_and_certified_bound {
     std.panic.assert(wide_bound_rejected);
 
     -- 4. statewalk width 超阈值 -> 无缝回退 Reference Lowering（100% 合法！）
-    var wide_eg = SlottedEGraph<>.new();
+    var wide_eg = SlottedEGraph.new();
     let wide_node =
         ok_eg(
             wide_eg
@@ -629,7 +629,7 @@ test proof_cert_tier0_json_byte_rule_and_rule_pool_gates {
     tbl[2usize].* = 34u8;  -- 34 & 15 == 2  ('"')
     tbl[12usize].* = 92u8; -- 92 & 15 == 12 ('\\')
 
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let rname = strings.intern("json_stop_vpmaxub_vpshufb").unwrap();
     let cert =
         verify_bv8_predicate_rule(
@@ -673,14 +673,13 @@ test proof_cert_tier0_json_byte_rule_and_rule_pool_gates {
     std.panic.assert(smt.contains("(set-logic QF_BV)"));
 
     -- ProofCert Lisp S-expr 输出平衡验证
-    var cert_s = String<>.new();
+    var cert_s = String.new();
     let disp = ProofCertDisplay { cert: cert.ref, strings: strings.ref }
     std.fmt.format_into(cert_s.ref, "{}", disp);
     check_balanced_lisp(cert_s.as_str());
 
     -- RulePool 三层安全门禁测试
-    var pool_avx2 =
-        RulePool<>.new(avx2_features(), .tier2_authorized = false, .require_constant_time = true);
+    var pool_avx2 = RulePool.new(avx2_features(), .tier2_authorized = false, .require_constant_time = true);
 
     -- 1. 无 ProofCert 规则必拒
     let uncertified = DeclarativeRule {
@@ -743,10 +742,10 @@ test proof_cert_tier0_json_byte_rule_and_rule_pool_gates {
 }
 
 test custom_arena_allocator_path {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let i32_ty = ty_i32(pool.ref);
-    var arena = ArenaAllocator<>.with_chunk_size(65_536usize);
-    var eg = SlottedEGraph<.A = ArenaAllocator<>, .allocator = arena.ref>.new();
+    var arena = ArenaAllocator.with_chunk_size(65_536usize);
+    var eg = SlottedEGraph<.A = ArenaAllocator, .allocator = arena.ref>.new();
     let c10 = ok_eg(eg.try_add_const(i32_ty, 10u64));
     let c20 = ok_eg(eg.try_add_const(i32_ty, 20u64));
     let sum =
@@ -767,7 +766,7 @@ test custom_arena_allocator_path {
                     Digest128.ZERO,
                 ),
         );
-    var db = EgglogRelDb<.A = ArenaAllocator<>, .allocator = arena.ref>.new();
+    var db = EgglogRelDb<.A = ArenaAllocator, .allocator = arena.ref>.new();
     let _rep = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
     let plan = ok_eg(try_extract_statewalk_dp(eg.ref, sum.class_id, StatewalkExtractorConfig.DEFAULT));
     let chosen = plan.chosen_nodes.get(eg.find(sum.class_id).index()).unwrap().unwrap();
@@ -784,14 +783,14 @@ fn test_bridge_phys_key(decl_raw: u32) -> PhysicalCodegenKey {
 }
 
 test phase1_bmi_bitvec_and_pow2_superopt_rewrites {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     let i32_ty = ty_i32(pool.ref);
     var bmi1_mask = IsaFeatureMask.X86_64_BASELINE;
     bmi1_mask.bmi1 = true;
 
     -- 1. -O1 AeGraph (启用 BMI1): pow2 mul/udiv/urem, BMI1 blsr/andn/bextr, 64-bit rotl
-    var ae = AeGraph<>.new(.max_nodes = 256u32, .active_features = bmi1_mask);
+    var ae = AeGraph.new(.max_nodes = 256u32, .active_features = bmi1_mask);
     ae.try_push_scope().unwrap();
     let x = ok_eg(ae.try_add_param(u64_ty, 1u64));
     let y = ok_eg(ae.try_add_param(u64_ty, 2u64));
@@ -844,7 +843,7 @@ test phase1_bmi_bitvec_and_pow2_superopt_rewrites {
     ae.pop_scope();
 
     -- 1b. DR-0017 基线目标（bmi1 = false）绝不发射 BMI1 blsr！
-    var ae_base = AeGraph<>.new(.max_nodes = 64u32, .active_features = IsaFeatureMask.X86_64_BASELINE);
+    var ae_base = AeGraph.new(.max_nodes = 64u32, .active_features = IsaFeatureMask.X86_64_BASELINE);
     ae_base.try_push_scope().unwrap();
     let bx = ok_eg(ae_base.try_add_param(u64_ty, 1u64));
     let bc1 = ok_eg(ae_base.try_add_const(u64_ty, 1u64));
@@ -859,7 +858,7 @@ test phase1_bmi_bitvec_and_pow2_superopt_rewrites {
     ae_base.pop_scope();
 
     -- 2. max-opt SlottedEGraph + egglog + Statewalk DP: urem64 -> bit_and + BitRange redundant mask elim
-    var eg = SlottedEGraph<>.new();
+    var eg = SlottedEGraph.new();
     let vx =
         ok_eg(
             eg
@@ -958,7 +957,7 @@ test phase1_bmi_bitvec_and_pow2_superopt_rewrites {
                 ),
         );
 
-    var db = EgglogRelDb<>.new();
+    var db = EgglogRelDb.new();
     let _rep = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
     std.panic.assert_eq(eg.find(m_outer.class_id).raw_u32(), eg.find(m_inner.class_id).raw_u32());
 
@@ -996,7 +995,7 @@ test phase1_tier0_certified_rule_pool_and_feature_gating {
 }
 
 test flow_bridge_inplace_aegraph_and_statewalk_writeback {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     let i32_ty = ty_i32(pool.ref);
     var bmi1_mask = IsaFeatureMask.X86_64_BASELINE;
@@ -1010,7 +1009,7 @@ test flow_bridge_inplace_aegraph_and_statewalk_writeback {
     std.panic.assert_eq(ae_subop_to_flow_aux(.bit_blsr).unwrap(), 17u32);
 
     -- 1. 构造真实 FlowGraph 测试 -O1 apply_aegraph_to_flow 原地回写
-    var g1 = FlowGraph<>.new(test_bridge_phys_key(80u32), SymId.empty);
+    var g1 = FlowGraph.new(test_bridge_phys_key(80u32), SymId.empty);
     let x_arg = g1.alloc_region_arg_val().unwrap();
     let r1 =
         g1
@@ -1335,7 +1334,7 @@ test flow_bridge_inplace_aegraph_and_statewalk_writeback {
     std.panic.assert_eq(g1.extra_word(r1_after.results.start_usize()).unwrap(), v_mul8.raw_u32());
 
     -- 2. 构造真实 FlowGraph 测试 max-opt apply_statewalk_extraction_to_flow 原地回写
-    var g2 = FlowGraph<>.new(test_bridge_phys_key(81u32), SymId.empty);
+    var g2 = FlowGraph.new(test_bridge_phys_key(81u32), SymId.empty);
     let x2 = g2.alloc_region_arg_val().unwrap();
     let r2 =
         g2
@@ -1610,7 +1609,7 @@ test wave3_granlund_montgomery_magic_u32_and_u64_exactness {
 }
 
 test wave3_egglog_magic_div_small_const_mul_and_pdep {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let u32_ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
 
     -- 校验 #300 统一 0..=30 规范表含 bit_pdep(26) 与 int_mulhi_*(27..=30)，内部 bit_not 仍绝不暴露为 flow_aux
@@ -1642,7 +1641,7 @@ test wave3_egglog_magic_div_small_const_mul_and_pdep {
     std.panic.assert(small_const_mul_decomp(11u64).is_none());
 
     -- 在 SlottedEGraph 中同时饱和 udiv(x, 65521)、urem(x, 65521)、mul(x, 7)
-    var eg = SlottedEGraph<>.new();
+    var eg = SlottedEGraph.new();
     let x_app =
         ok_eg(
             eg
@@ -1719,7 +1718,7 @@ test wave3_egglog_magic_div_small_const_mul_and_pdep {
                 ),
         );
 
-    var db = EgglogRelDb<>.new();
+    var db = EgglogRelDb.new();
     let _rep = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
 
     let plan_div =
@@ -1743,13 +1742,13 @@ test wave3_egglog_magic_div_small_const_mul_and_pdep {
 }
 
 test wave3_flow_bridge_ancestor_const_checked_urem_and_not_to_andn {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     var bmi1_mask = IsaFeatureMask.X86_64_BASELINE;
     bmi1_mask.bmi1 = true;
 
     -- 构造 2 层区域（root_r 定义 const 64，子区域 body_r 内执行 checked_trap urem(x, c64) 与 x & ~y）
-    var g = FlowGraph<>.new(test_bridge_phys_key(95u32), SymId.empty);
+    var g = FlowGraph.new(test_bridge_phys_key(95u32), SymId.empty);
     let x_arg = g.alloc_region_arg_val().unwrap();
     let y_arg = g.alloc_region_arg_val().unwrap();
     let root_r =
@@ -2000,12 +1999,12 @@ test wave4_signed_magic_i32_and_i64_exactness {
 }
 
 test wave4_flow_bridge_compound_writeback_magic_div_and_small_mul {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let u32_ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
     let i32_ty = TypeId.from_term(pool.ref, TermId.ty_i32).unwrap();
 
     -- 1. -O1 AeGraph 复合回写：x * 7 -> bit_shl(x, 3) + int_sub(_, x)
-    var g_mul = FlowGraph<>.new(test_bridge_phys_key(96u32), SymId.empty);
+    var g_mul = FlowGraph.new(test_bridge_phys_key(96u32), SymId.empty);
     let xm = g_mul.alloc_region_arg_val().unwrap();
     let rm =
         g_mul
@@ -2110,7 +2109,7 @@ test wave4_flow_bridge_compound_writeback_magic_div_and_small_mul {
     -- 2. max-opt Statewalk 复合 DAG 记忆化回写：
     --    u32 % 65521 (no add_ind), u32 % 97 (add_ind!), i32 % 3, i32 % 1000003 (add_fixup!), i32 / 97,
     --    同时验证 checked_trap sdiv(x, -1) 与 sdiv(x, 0) 绝不被非法改写！
-    var g = FlowGraph<>.new(test_bridge_phys_key(97u32), SymId.empty);
+    var g = FlowGraph.new(test_bridge_phys_key(97u32), SymId.empty);
     let xu = g.alloc_region_arg_val().unwrap();
     let xs = g.alloc_region_arg_val().unwrap();
     let r =
@@ -2532,12 +2531,12 @@ test wave4_flow_bridge_compound_writeback_magic_div_and_small_mul {
 }
 
 test wave4_flow_bridge_ancestor_const_dominance_post_owner_guard {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let i32_ty = TypeId.from_term(pool.ref, TermId.ty_i32).unwrap();
 
     -- 精确复现 #342 场景：root_r 中 theta_nid 之后存在 % 97（重写时在 root_r 尾部插入 const_int(32)/const_int(63)）
     -- 以及显式后置 const_int(63)；循环体 body_r 内的 % 3 与 * 7 绝不可跨区引用 theta_nid 之后的任何节点！
-    var g = FlowGraph<>.new(test_bridge_phys_key(98u32), SymId.empty);
+    var g = FlowGraph.new(test_bridge_phys_key(98u32), SymId.empty);
     let x_arg = g.alloc_region_arg_val().unwrap();
     let root_r =
         g
@@ -2817,11 +2816,11 @@ test wave4_flow_bridge_ancestor_const_dominance_post_owner_guard {
 }
 
 test wave5_egglog_magic_div_movsxd_sext_and_redundant_ext_elision {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let i32_ty = TypeId.from_term(pool.ref, TermId.ty_i32).unwrap();
     let u32_ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
 
-    var g = FlowGraph<>.new(test_bridge_phys_key(99u32), SymId.empty);
+    var g = FlowGraph.new(test_bridge_phys_key(99u32), SymId.empty);
     let xs = g.alloc_region_arg_val().unwrap();
     let xu = g.alloc_region_arg_val().unwrap();
     let r =

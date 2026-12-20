@@ -134,7 +134,7 @@ pub fn export_rule_smtlib2(
     precond_smt: str,
     lhs_smt: str,
     rhs_smt: str,
-) -> String<> {
+) -> String {
     std
         .fmt
         .format(

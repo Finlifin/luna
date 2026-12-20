@@ -28,7 +28,7 @@ use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 use verify.verify_flow_graph;
 
-fn unit_needs_structured_lowering(unit: *IirUnit<>) -> bool {
+fn unit_needs_structured_lowering(unit: *IirUnit) -> bool {
     return false while unit.root.*.is_none();
     for i in 0usize..unit.inst_count() {
         let iid? = IirInstId.from_index(i) else { continue; }
@@ -42,7 +42,7 @@ fn unit_needs_structured_lowering(unit: *IirUnit<>) -> bool {
 }
 
 -- 扫描全部局部槽：仅被 address_of 取址的局部落为 stack_slot；其余全部提升为纯 SSA FlowValId！
-fn scan_escaped_locals(unit: *IirUnit<>) -> !AllocErr Vec<bool, .A = A, .allocator = alloc>
+fn scan_escaped_locals(unit: *IirUnit) -> !AllocErr Vec<bool, .A = A, .allocator = alloc>
 where
     A: Type,
     requires A :- Allocator,
@@ -114,7 +114,7 @@ where
 
 -- 迭代工作表扫描某 IirInstId 子树内全部被 assign_local 修改的非逃逸局部槽（用于 Gamma/Theta SSA 穿透）
 fn collect_mutated_locals(
-    unit: *IirUnit<>,
+    unit: *IirUnit,
     root_inst: IirInstId,
     escaped: Slice<bool>,
     out_locals: *Vec<usize, .A = A, .allocator = alloc>,
@@ -281,7 +281,7 @@ fn lookup_region_memo(memo: Slice<Tuple<u32, FlowValId, ?u32>>, inst_raw: u32) -
 
 -- 在给定 RVSDG 区域内递归降级任意 IirInstId，精准穿透非逃逸 var 局部跨 Gamma / Theta 边界！
 fn lower_inst_in_region(
-    unit: *IirUnit<>,
+    unit: *IirUnit,
     inst_id: IirInstId,
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     plan: *StatePartitionPlan<.A = A, .allocator = alloc>,
@@ -980,7 +980,7 @@ where
 
 -- 完整结构化 RVSDG 降级入口：原生支持嵌套 Gamma/Theta 与跨区域可变 var SSA 穿透！
 pub fn try_lower_iir_to_flow_structured(
-    unit: *IirUnit<>,
+    unit: *IirUnit,
     summary: ?FnVerificationSummary,
     summary_extra: Slice<u32>,
 ) -> ![AllocErr, FlowErr] LowerResult<.A = A, .allocator = alloc>
@@ -1074,7 +1074,7 @@ where
 }
 
 pub fn lower_iir_to_flow_structured(
-    unit: *IirUnit<>,
+    unit: *IirUnit,
     summary: ?FnVerificationSummary,
     summary_extra: Slice<u32>,
 ) -> !DecideAllocErr(alloc) !FlowErr LowerResult<.A = A, .allocator = alloc>

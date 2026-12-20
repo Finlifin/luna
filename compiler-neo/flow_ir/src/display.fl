@@ -77,9 +77,9 @@ fn write_state_chain_entry(
 }
 
 pub struct FlowDisplay {
-    pub graph: *FlowGraph<>,
-    pub pool: *SemanticPool<>,
-    pub strings: *StringPool<>,
+    pub graph: *FlowGraph,
+    pub pool: *SemanticPool,
+    pub strings: *StringPool,
 }
 
 impl Display for FlowDisplay {
@@ -89,9 +89,9 @@ impl Display for FlowDisplay {
 }
 
 pub fn write_flow_graph_sexpr(
-    graph: *FlowGraph<>,
-    pool: *SemanticPool<>,
-    strings: *StringPool<>,
+    graph: *FlowGraph,
+    pool: *SemanticPool,
+    strings: *StringPool,
     output: *W,
 ) -> !W.Err void where W :- ByteWriter {
     output.write_str("(flow-graph (symbol ")!;
@@ -113,8 +113,8 @@ pub fn write_flow_graph_sexpr(
 }
 
 fn write_region_sexpr(
-    graph: *FlowGraph<>,
-    pool: *SemanticPool<>,
+    graph: *FlowGraph,
+    pool: *SemanticPool,
     rid: FlowRegionId,
     indent: usize,
     output: *W,
@@ -212,8 +212,8 @@ fn write_region_sexpr(
 }
 
 fn write_node_sexpr(
-    graph: *FlowGraph<>,
-    pool: *SemanticPool<>,
+    graph: *FlowGraph,
+    pool: *SemanticPool,
     nid: FlowNodeId,
     indent: usize,
     output: *W,
@@ -380,8 +380,8 @@ fn write_node_sexpr(
     output.write_str(")")
 }
 
-pub fn dump_flow_graph(graph: *FlowGraph<>, pool: *SemanticPool<>, strings: *StringPool<>) -> String<> {
-    var out = String<>.new();
+pub fn dump_flow_graph(graph: *FlowGraph, pool: *SemanticPool, strings: *StringPool) -> String {
+    var out = String.new();
     let _ = write_flow_graph_sexpr(graph, pool, strings, out.ref);
     out
 }
@@ -392,7 +392,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn dump_sexpr_summary(*self) -> String<> {
+    pub fn dump_sexpr_summary(*self) -> String {
         std
             .fmt
             .format(

@@ -96,11 +96,11 @@ fn make_test_cgu_key() -> CguAtomKey {
 }
 
 {- Build a tiny valid `FlowGraph`: `fn add_const(x: i64) -> i64 { return x + 42 }` -}
-fn build_sample_add42_flow() -> FlowGraph<> {
+fn build_sample_add42_flow() -> FlowGraph {
     let key = make_test_cgu_key().physical;
     let sym = SymId.new(1u32).unwrap();
-    var g = FlowGraph<>.new(key, sym);
-    var pool = SemanticPool<>.new();
+    var g = FlowGraph.new(key, sym);
+    var pool = SemanticPool.new();
     let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
 
     let arg0 = g.alloc_region_arg_val().unwrap();
@@ -259,7 +259,7 @@ test zero_niche_handles_and_packed_prefix_sizes {
 }
 
 test baseline_rex_and_alu_byte_exact {
-    var code = CodeBuffer<>.new();
+    var code = CodeBuffer.new();
 
     -- mov rax, rbx -> 48 89 D8
     code.mov_rr64(Gpr64.rax, Gpr64.rbx);
@@ -316,7 +316,7 @@ test baseline_rex_and_alu_byte_exact {
 }
 
 test memory_sib_rbp_r12_r13_and_rip_quirks {
-    var code = CodeBuffer<>.new();
+    var code = CodeBuffer.new();
 
     -- mov rax, [rsp] -> 48 8B 04 24 (mandatory SIB 0x24)
     code.mov_rm64(Gpr64.rax, MemAddr.base(Gpr64.rsp))! {
@@ -387,7 +387,7 @@ test memory_sib_rbp_r12_r13_and_rip_quirks {
 }
 
 test bit_manip_bmi1_bmi2_byte_exact {
-    var code = CodeBuffer<>.new();
+    var code = CodeBuffer.new();
 
     -- popcnt rax, rbx -> F3 48 0F B8 C3
     code.popcnt_rr64(Gpr64.rax, Gpr64.rbx);
@@ -420,7 +420,7 @@ test bit_manip_bmi1_bmi2_byte_exact {
 }
 
 test sse2_avx2_vex2_vex3_and_avx512_evex_byte_exact {
-    var code = CodeBuffer<>.new();
+    var code = CodeBuffer.new();
 
     let xmm0 = XmmReg.from_u8(0u8).unwrap();
     let xmm1 = XmmReg.from_u8(1u8).unwrap();
@@ -494,7 +494,7 @@ test sse2_avx2_vex2_vex3_and_avx512_evex_byte_exact {
 }
 
 test forward_and_backward_branch_fixups_and_errors {
-    var code = CodeBuffer<>.new();
+    var code = CodeBuffer.new();
     let loop_head = code.alloc_label()! {
         _ => std.panic.panic("alloc_label failed"),
     }
@@ -546,7 +546,7 @@ test forward_and_backward_branch_fixups_and_errors {
         ];
     assert_bytes_eq(code.as_bytes(), expected.as_slice());
 
-    var bad1 = CodeBuffer<>.new();
+    var bad1 = CodeBuffer.new();
     let unbound = bad1.alloc_label()! {
         _ => std.panic.panic("alloc failed"),
     }
@@ -555,7 +555,7 @@ test forward_and_backward_branch_fixups_and_errors {
     }
     std.panic.assert(bad1.resolve_fixups() matches error X86EncodeErr.UnboundLabel);
 
-    var bad2 = CodeBuffer<>.new();
+    var bad2 = CodeBuffer.new();
     let far = bad2.alloc_label()! {
         _ => std.panic.panic("alloc failed"),
     }
@@ -665,7 +665,7 @@ test crocus_rules_smtlib2_and_abi_display_arena {
     std.panic.assert_eq(count_enabled_rules(rules.as_slice(), base), 4usize);
     std.panic.assert_eq(count_enabled_rules(rules.as_slice(), v3), 8usize);
 
-    var smt = String<>.new();
+    var smt = String.new();
     rules[0usize].write_smtlib2(smt.ref)! {
         _ => std.panic.panic("write_smtlib2 failed"),
     }
@@ -685,8 +685,8 @@ test crocus_rules_smtlib2_and_abi_display_arena {
     std.panic.assert(cold.is_gp_callee_saved(Gpr64.rax));
     std.panic.assert_eq(osdc.frame_bytes, 64u32);
 
-    var arena = ArenaAllocator<>.new();
-    var code = CodeBuffer<.A = ArenaAllocator<>, .allocator = arena.ref>.new();
+    var arena = ArenaAllocator.new();
+    var code = CodeBuffer<.A = ArenaAllocator, .allocator = arena.ref>.new();
     code.call_sym(7u32)! {
         _ => std.panic.panic("arena call_sym failed"),
     }
@@ -698,7 +698,7 @@ test crocus_rules_smtlib2_and_abi_display_arena {
             .fmt
             .format(
                 "{}",
-                CodeBufferDisplay<.A = ArenaAllocator<>, .allocator = arena.ref> { code: code.ref },
+                CodeBufferDisplay<.A = ArenaAllocator, .allocator = arena.ref> { code: code.ref },
             );
     std.panic.assert(rendered.as_str().starts_with("(x86-code (len 6) (bytes \"e8 00 00 00 00 c3\")"));
     std.panic.assert(rendered.as_str().contains("R_X86_64_PLT32"));
@@ -713,7 +713,7 @@ test crocus_rules_smtlib2_and_abi_display_arena {
 }
 
 test phase1_rip_rel_alignment_and_bit_ops_byte_exact {
-    var code = CodeBuffer<>.new();
+    var code = CodeBuffer.new();
 
     -- 1. RIP-relative symbol addressing (`rodata` / `fn_addr`): `lea rax, [rip + sym7]`
     code.lea_rip_sym(Gpr64.rax, 7u32, 0i32)! {
@@ -800,7 +800,7 @@ test phase1_rip_rel_alignment_and_bit_ops_byte_exact {
     std.panic.assert_eq(relocs[2usize].*.symbol_idx, 9u32);
 
     -- 2. 32B hot-loop alignment via Intel SDM multi-byte NOPs
-    var aligned = CodeBuffer<>.new();
+    var aligned = CodeBuffer.new();
     aligned.nop();
     aligned.align_to(32usize);
     std.panic.assert_eq(aligned.len(), 32usize);
@@ -811,8 +811,8 @@ test phase1_rip_rel_alignment_and_bit_ops_byte_exact {
 test phase1_max_opt_cmovcc_lea_sib_and_32b_loop_align_e2e {
     let key = make_test_cgu_key();
     let sym = SymId.new(2u32).unwrap();
-    var g = FlowGraph<>.new(key.physical, sym);
-    var pool = SemanticPool<>.new();
+    var g = FlowGraph.new(key.physical, sym);
+    var pool = SemanticPool.new();
     let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
 
     let arg0 = g.alloc_region_arg_val().unwrap();
@@ -1158,11 +1158,11 @@ test phase1_max_opt_cmovcc_lea_sib_and_32b_loop_align_e2e {
 }
 
 test canonical_subops_and_bit_ops_track1_track2_e2e {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
     let key = make_test_cgu_key();
     let sym = SymId.new(91u32).unwrap();
-    var g = FlowGraph<>.new(key.physical, sym);
+    var g = FlowGraph.new(key.physical, sym);
 
     let arg0 = g.alloc_region_arg_val().unwrap();
     let arg1 = g.alloc_region_arg_val().unwrap();
@@ -1605,7 +1605,7 @@ test canonical_subops_and_bit_ops_track1_track2_e2e {
 }
 
 test wave3_new_encoders_intel_sdm_byte_exact {
-    var code = CodeBuffer<>.new();
+    var code = CodeBuffer.new();
     let xmm0 = XmmReg.from_u8(0u8).unwrap();
     let xmm1 = XmmReg.from_u8(1u8).unwrap();
     let xmm2 = XmmReg.from_u8(2u8).unwrap();
@@ -1764,11 +1764,11 @@ test wave3_new_encoders_intel_sdm_byte_exact {
 }
 
 test wave3_gamma_switch_simd_pclmul_sib_and_cmp_jcc_fusion_e2e {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
     let key = make_test_cgu_key();
     let sym = SymId.new(101u32).unwrap();
-    var g = FlowGraph<>.new(key.physical, sym);
+    var g = FlowGraph.new(key.physical, sym);
 
     let arg_ptr = g.alloc_region_arg_val().unwrap();
     let arg_idx = g.alloc_region_arg_val().unwrap();
@@ -2405,11 +2405,11 @@ test wave3_gamma_switch_simd_pclmul_sib_and_cmp_jcc_fusion_e2e {
 }
 
 test wave3_aggregates_const_str_err_runtime_bitops_and_7arg_tpde_e2e {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
     let key = make_test_cgu_key();
     let sym = SymId.new(102u32).unwrap();
-    var g = FlowGraph<>.new(key.physical, sym);
+    var g = FlowGraph.new(key.physical, sym);
 
     let a0 = g.alloc_region_arg_val().unwrap();
     let a1 = g.alloc_region_arg_val().unwrap();
@@ -2928,7 +2928,7 @@ test wave3_aggregates_const_str_err_runtime_bitops_and_7arg_tpde_e2e {
 
 test wave4_mulhi_region_out_fused_branch_and_zero_jmp0_e2e {
     -- 1. Byte-exact Intel SDM verification for Wave-4 encoders (`mov_rr32`, `mul_r64`, `imul_r64`).
-    var enc = CodeBuffer<>.new();
+    var enc = CodeBuffer.new();
     enc.mov_rr32(Gpr64.rax, Gpr64.rdi);
     enc.mov_rr32(Gpr64.r8, Gpr64.r9);
     enc.mul_r64(Gpr64.rbx);
@@ -2961,11 +2961,11 @@ test wave4_mulhi_region_out_fused_branch_and_zero_jmp0_e2e {
 
     -- 2. Build FlowGraph exercising: `int_mulhi_{u,s,u32,s32}` (`27..=30`), single-use branch-only
     --    `scalar_cmp` (ZERO `setcc`!), 2-output `theta_loop` + `region_out(1)`, and 2-output `gamma_branch` + `region_out(1)`.
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
     let key = make_test_cgu_key();
     let sym = SymId.new(104u32).unwrap();
-    var g = FlowGraph<>.new(key.physical, sym);
+    var g = FlowGraph.new(key.physical, sym);
 
     let a0 = g.alloc_region_arg_val().unwrap();
     let a1 = g.alloc_region_arg_val().unwrap();
@@ -3552,11 +3552,11 @@ test wave4_mulhi_region_out_fused_branch_and_zero_jmp0_e2e {
 }
 
 test wave5_movsxd_mov32_and_mulhi32_const_fusion_e2e {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
     let key = make_test_cgu_key();
     let sym = SymId.new(105u32).unwrap();
-    var g = FlowGraph<>.new(key.physical, sym);
+    var g = FlowGraph.new(key.physical, sym);
 
     let a0 = g.alloc_region_arg_val().unwrap();
     let a1 = g.alloc_region_arg_val().unwrap();
@@ -4157,7 +4157,7 @@ test wave5_movsxd_mov32_and_mulhi32_const_fusion_e2e {
 
 test wave7_narrow32_vex_and_bmi_encoders {
     -- Verify exact Intel SDM Vol. 2 byte encodings for new 32-bit ALU/IMUL/LEA/shift + VEX `vpcmpeqd`.
-    var code = CodeBuffer<>.new();
+    var code = CodeBuffer.new();
     code.try_imul_rr32(Gpr64.rax, Gpr64.rcx)! {
         _ => std.panic.panic("imul_rr32"),
     }
@@ -4226,10 +4226,10 @@ test wave7_narrow32_vex_and_bmi_encoders {
 }
 
 test wave7_mul_strength_reduction_and_mask32_narrow_isel {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
     let key = make_test_cgu_key();
-    var g = FlowGraph<>.new(key.physical, SymId.new(901u32).unwrap());
+    var g = FlowGraph.new(key.physical, SymId.new(901u32).unwrap());
     let cold = FlowNodeColdRow {
         span: ItemRelSpan.SYNTHETIC,
         origin_inst: null,
@@ -4678,10 +4678,10 @@ test wave7_mul_strength_reduction_and_mask32_narrow_isel {
 }
 
 test wave7_theta_loop_ext32_fixpoint_elides_redundant_movsxd {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
     let key = make_test_cgu_key();
-    var g = FlowGraph<>.new(key.physical, SymId.new(902u32).unwrap());
+    var g = FlowGraph.new(key.physical, SymId.new(902u32).unwrap());
     let cold = FlowNodeColdRow {
         span: ItemRelSpan.SYNTHETIC,
         origin_inst: null,
@@ -5064,10 +5064,10 @@ test wave7_theta_loop_ext32_fixpoint_elides_redundant_movsxd {
 }
 
 test wave7_scaled_index_sib_simd_and_vex_pclmul_e2e {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
     let key = make_test_cgu_key();
-    var g = FlowGraph<>.new(key.physical, SymId.new(903u32).unwrap());
+    var g = FlowGraph.new(key.physical, SymId.new(903u32).unwrap());
     let cold = FlowNodeColdRow {
         span: ItemRelSpan.SYNTHETIC,
         origin_inst: null,
@@ -5516,7 +5516,7 @@ test wave7_scaled_index_sib_simd_and_vex_pclmul_e2e {
 }
 
 test wave8_intel_sdm_atomics_hints_and_32bit_bitops_encoding {
-    var b = CodeBuffer<>.new();
+    var b = CodeBuffer.new();
     b.popcnt_rr32(Gpr64.rax, Gpr64.rcx);
     assert_bytes_eq(b.as_bytes(), [0xF3u8, 0x0Fu8, 0xB8u8, 0xC1u8].as_slice());
 
@@ -5613,10 +5613,10 @@ test wave8_intel_sdm_atomics_hints_and_32bit_bitops_encoding {
 }
 
 test wave8_stack_args_unified_err_abi_atomics_agg_pack_and_narrow_bitops_e2e {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     let key = make_test_cgu_key();
-    var g = FlowGraph<>.new(key.physical, SymId.empty);
+    var g = FlowGraph.new(key.physical, SymId.empty);
 
     -- 10 parameters (`FlurryFast` uses 8 reg args + 2 overflow stack args `[rbp+16]`, `[rbp+24]`)!
     var params = Vec<FlowValId>.with_capacity(10usize);
@@ -6210,10 +6210,10 @@ test wave8_stack_args_unified_err_abi_atomics_agg_pack_and_narrow_bitops_e2e {
 }
 
 test wave8_simd_masks_masked_load_reductions_vec_slot_coherence_and_tpde_baseline_e2e {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     let key = make_test_cgu_key();
-    var g = FlowGraph<>.new(key.physical, SymId.empty);
+    var g = FlowGraph.new(key.physical, SymId.empty);
 
     let p_in = g.alloc_region_arg_val().unwrap();
     let p_out = g.alloc_region_arg_val().unwrap();
