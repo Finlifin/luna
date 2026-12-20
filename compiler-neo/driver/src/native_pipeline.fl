@@ -190,6 +190,7 @@ fn execute(
     log: *String<>,
     .proj: ?*Project = null,
     .sources: ?*SourceMap<> = null,
+    .prof: ?*timings.PhaseTimings = null,
 ) -> !DriverErr i32
 where
     quote fc: *Fcu,
@@ -203,7 +204,9 @@ where
 
     let dag = build_track_pass_dag(fc, backend)!;
     var atom_set = AtomicCguSet<>.new();
-    var session = lower_all_units<fc>(pkg, selected, entry_decl, backend, opts, bindings, atom_set.ref)!;
+    var session =
+        lower_all_units<
+            fc>(pkg, selected, entry_decl, backend, opts, bindings, atom_set.ref, .prof = prof)!;
 
     if cmd matches .dump_cmd(.flow_ir) or .build_cmd(.flow_ir_text) {
         return dump_or_emit_flow_ir(fc, dag.ref, atom_set.ref, session.ref, cmd, req, log);
@@ -227,7 +230,16 @@ where
 
     var facts = CguFactsTable<>.new();
     var products =
-        compile_x86_products(fc, session.ref, atom_set.ref, facts.ref, backend, opts, entry_sym)!;
+        compile_x86_products(
+            fc,
+            session.ref,
+            atom_set.ref,
+            facts.ref,
+            backend,
+            opts,
+            entry_sym,
+            .prof = prof,
+        )!;
     let hgraph = build_hydration_graph(fc, DomainId.HOST_NATIVE, .elf_executable, "a.out", opts)!;
 
     if cmd == .dump_cmd(.flprod) {
@@ -236,14 +248,18 @@ where
     }
     if cmd == .build_cmd(.flprod_artifact) or req.emit_only {
         let out_path = native_build.destination(req, ".flprod")!;
+        let t_hyd = timings.mark_opt(prof);
         emit_all_flprod_artifacts(fc, products.ref, out_path.as_str())!;
+        timings.add_hydrate_us(prof, t_hyd);
         return 0i32;
     }
     if cmd == .run_cmd {
         let base = std.env.temp_dir();
         let scratch = Scratch.create(base.as_str())!;
         let bin_path = join_paths(scratch.path.as_str(), "program");
+        let t_hyd = timings.mark_opt(prof);
         hydrate_and_publish_elf64(fc, products.ref, backend, opts, bin_path.as_str())!;
+        timings.add_hydrate_us(prof, t_hyd);
         var command = Command<>.new(bin_path.as_str());
         if req.run_args is args? do {
             let _ = command.args(args);
@@ -255,9 +271,12 @@ where
     }
 
     let output = native_build.destination(req, "")!;
+    let t_hyd = timings.mark_opt(prof);
     hydrate_and_publish_elf64(fc, products.ref, backend, opts, output.as_str())!;
+    timings.add_hydrate_us(prof, t_hyd);
     if proj is p? do {
         if sources is srcs? do {
+            let t_pers = timings.mark_opt(prof);
             native_hotpatch
                 .persist_hotpatch_snapshot(
                     fc,
@@ -270,6 +289,7 @@ where
                     opts,
                     output.as_str(),
                 );
+            timings.add_hotpatch_persist_us(prof, t_pers);
         }
     }
     0i32

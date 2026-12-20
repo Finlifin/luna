@@ -909,9 +909,14 @@ fn persist_hotpatch_snapshot(
 
     var watch_dirs = Vec<WatchDirStamp>.new();
     var watch_source_dirs = false;
+    let entry_leaf = Path.new(primary_entry_path).file_name().unwrap_or("");
+    let is_standalone_root_entry =
+        manifest_path.is_empty() and (entry_leaf == "main.fl" or entry_leaf == "lib.fl");
     if not manifest_path.is_empty() {
         let mdir = Path.new(manifest_path.as_str()).parent().unwrap_or(Path.new(""));
         push_unique_watch_dir(watch_dirs.ref, mdir.as_str());
+        watch_source_dirs = true;
+    } else if is_standalone_root_entry {
         watch_source_dirs = true;
     } else if not req.path.is_empty() {
         let abs_req = project.absolute(req.path)! {

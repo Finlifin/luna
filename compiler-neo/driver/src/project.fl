@@ -57,11 +57,36 @@ fn absolute(path: str) -> !DriverErr String<> {
     cwd.join(path).normalize().into_string()
 }
 
+fn is_excluded_path(path: str, exclusions: Slice<str>) -> bool {
+    for i in 0usize..exclusions.len() {
+        return true while exclusions[i].* == path;
+    }
+    false
+}
+
+fn is_package_root_entry_name(path: str) -> bool {
+    let leaf = Path.new(path).file_name().unwrap_or("");
+    leaf == "main.fl" or leaf == "lib.fl"
+}
+
+fn should_exclude_bin_dir(entry_path: str) -> bool {
+    return false while not is_package_root_entry_name(entry_path);
+    let src_dir? = Path.new(entry_path).parent() else { return false; }
+    return false while src_dir.file_name().unwrap_or("") != "src";
+    let pkg_root? = src_dir.parent() else { return false; }
+    let manifest = join_paths(pkg_root.as_str(), "package.fl");
+    std.fs.path_exists(manifest.as_str())
+}
+
 fn directory(
     root: str,
     paths: *Vec<String<>>,
     depth: usize,
     .include_manifests: bool = false,
+    .exclude_scripts: bool = false,
+    .exclude_bin: bool = false,
+    .exclude_subpackages: bool = false,
+    .exclusions: Slice<str> = Slice<str>.empty(),
 ) -> !DriverErr void {
     return error DriverErr.ManifestError while depth > 128usize;
     let entries = std.fs.read_dir(root)! {
@@ -73,8 +98,26 @@ fn directory(
         continue while entry.is_symlink() or name.starts_with(".");
         let path = join_paths(root, name);
         if entry.is_dir() {
-            directory(path.as_str(), paths, depth + 1usize, .include_manifests = include_manifests)!;
+            continue while exclude_scripts and depth == 0usize and name == "scripts";
+            continue while exclude_bin and depth == 0usize and name == "bin";
+            continue while is_excluded_path(path.as_str(), exclusions);
+            if exclude_subpackages {
+                let sub_pkg = join_paths(path.as_str(), "package.fl");
+                let sub_umb = join_paths(path.as_str(), "umbrella.fl");
+                continue while std.fs.path_exists(sub_pkg.as_str()) or std.fs.path_exists(sub_umb.as_str());
+            }
+            directory(
+                path.as_str(),
+                paths,
+                depth + 1usize,
+                .include_manifests = include_manifests,
+                .exclude_scripts = exclude_scripts,
+                .exclude_bin = exclude_bin,
+                .exclude_subpackages = exclude_subpackages,
+                .exclusions = exclusions,
+            )!;
         } else {
+            continue while is_excluded_path(path.as_str(), exclusions);
             if
                 name.ends_with(".fl")
                     and (include_manifests
@@ -123,6 +166,7 @@ fn load_package(
     strings: *StringPool<>,
     hash: *Blake3Hasher,
     vfs: ?*Vfs<>,
+    exclusions: Slice<str>,
 ) -> !DriverErr PackageSources {
     var scratch = Vfs<>.new();
     var disk = Vfs<>.new();
@@ -134,12 +178,44 @@ fn load_package(
     }
 
     var owned = Vec<String<>>.new();
-    if single {
+
+    -- Match Stage-0 (`discover_and_hash_package_sources`): standalone `main.fl` or
+    -- `lib.fl` acts as a manifest-less package root and discovers sibling `.fl` modules
+    -- in its parent directory tree (excluding `scripts/`, nested packages, and other
+    -- package roots). Arbitrary bare `.fl` filenames remain single-file inputs.
+    let discover_standalone_siblings =
+        single
+            and entry.as_str() != "<eval>"
+            and is_package_root_entry_name(entry.as_str())
+            and std.fs.path_exists(entry.as_str());
+    if single and not discover_standalone_siblings {
         owned.push(String<>.from_str(entry.as_str()));
     } else {
         let root? = Path.new(entry.as_str()).parent() else { return error DriverErr.ManifestError; }
-        let include_manifests = root.as_str() != pkg.root_dir.as_str();
-        directory(root.as_str(), owned.ref, 0usize, .include_manifests = include_manifests)!;
+        let include_manifests = not single and root.as_str() != pkg.root_dir.as_str();
+        let exclude_bin = should_exclude_bin_dir(entry.as_str());
+        directory(
+            root.as_str(),
+            owned.ref,
+            0usize,
+            .include_manifests = include_manifests,
+            .exclude_scripts = true,
+            .exclude_bin = exclude_bin,
+            .exclude_subpackages = true,
+            .exclusions = exclusions,
+        )!;
+        if discover_standalone_siblings {
+            var has_entry = false;
+            for oi in 0usize..owned.len() {
+                if owned[oi].as_str() == entry.as_str() {
+                    has_entry = true;
+                    break;
+                }
+            }
+            if not has_entry {
+                owned.push(String<>.from_str(entry.as_str()));
+            }
+        }
         owned.as_slice().sort_unstable_by(|a, b| a.cmp_ref(b));
     }
 
@@ -331,6 +407,7 @@ fn read_project(
     var inputs = Vec<PackageSources>.new();
     var name = String<>.new();
 
+    var other_boundaries = Vec<String<>>.new();
     for i in 0usize..graph.packages.len() {
         let selected = i == graph.primary_index;
         let expr = if selected { req.expression } else { "" }
@@ -340,8 +417,39 @@ fn read_project(
             roots.push(pkg.id.*);
         }
 
+        other_boundaries.clear();
+        for j in 0usize..graph.packages.len() {
+            continue while i == j;
+            let other = graph.packages.get_ref(j).unwrap();
+            let other_entry = other.entry_file.as_str();
+            if is_package_root_entry_name(other_entry) {
+                if Path.new(other_entry).parent() is p? do {
+                    if not p.is_empty() {
+                        other_boundaries.push(String<>.from_str(p.as_str()));
+                    }
+                }
+            }
+            if not other.root_dir.is_empty() {
+                other_boundaries.push(String<>.from_str(other.root_dir.as_str()));
+            }
+        }
+        var excl_slices = Vec<str>.with_capacity(other_boundaries.len());
+        for bi in 0usize..other_boundaries.len() {
+            excl_slices.push(other_boundaries[bi].as_str());
+        }
+
         hash.write_u32(pkg.selected_root.*.select(1u32, 0u32));
-        var input = load_package(pkg, single and selected, expr, name.ref, map, strings, hash.ref, vfs)! {
+        var input = load_package(
+            pkg,
+            single and selected,
+            expr,
+            name.ref,
+            map,
+            strings,
+            hash.ref,
+            vfs,
+            excl_slices.as_slice(),
+        )! {
             .IoFailed or .ManifestError => {
                 let messages? = diagnostics else { return error DriverErr.IoFailed; }
                 let file = map.add(pkg.entry_file.as_str(), "");
@@ -661,5 +769,64 @@ test source_subdirectory_loads_umbrella_module_file {
     let _ = std.fs.remove_file(lib.as_str());
     let _ = std.fs.remove_file(manifest.as_str());
     let _ = std.fs.remove_dir(src.as_str());
+    let _ = std.fs.remove_dir(root.as_str());
+}
+
+test standalone_main_discovers_sibling_modules_and_excludes_subpackages {
+    let root = std.fmt.format("/tmp/luna-driver-standalone-main-{}", std.process.id());
+    let scripts_dir = join_paths(root.as_str(), "scripts");
+    let nested_dir = join_paths(root.as_str(), "nested_pkg");
+    std.fs.create_dir_all(scripts_dir.as_str()).unwrap();
+    std.fs.create_dir_all(nested_dir.as_str()).unwrap();
+
+    let main_path = join_paths(root.as_str(), "main.fl");
+    let fixtures_path = join_paths(root.as_str(), "fixtures.fl");
+    let bare_path = join_paths(root.as_str(), "bare_script.fl");
+    let script_file = join_paths(scripts_dir.as_str(), "tool.fl");
+    let nested_manifest = join_paths(nested_dir.as_str(), "package.fl");
+    let nested_bad = join_paths(nested_dir.as_str(), "broken.fl");
+
+    std.fs.write_str(fixtures_path.as_str(), "pub fn answer() -> u32 { 42u32 }\n").unwrap();
+    std
+        .fs
+        .write_str(main_path.as_str(), "use fixtures.answer;\npub fn main() -> u32 { answer() }\n")
+        .unwrap();
+    std.fs.write_str(bare_path.as_str(), "pub fn main() -> u32 { 7u32 }\n").unwrap();
+
+    -- Invalid syntax inside excluded `scripts/` and nested subpackage must never be scanned.
+    std.fs.write_str(script_file.as_str(), "this is not valid flurry ;;;").unwrap();
+    std
+        .fs
+        .write_str(
+            nested_manifest.as_str(),
+            "pub const PACKAGE = { name: \"nested\", version: \"0.1.0\", entry: \"broken.fl\" }\n",
+        )
+        .unwrap();
+    std.fs.write_str(nested_bad.as_str(), "this is not valid flurry ;;;").unwrap();
+
+    var opts = SessionOptions.default_options();
+    opts.no_sysroot = true;
+
+    -- 1. Standalone `main.fl` discovers sibling `fixtures.fl` and checks cleanly!
+    let checked = semantic.process(.check_cmd, SemanticRequest { path: main_path.as_str() }, opts).unwrap();
+    std.panic.assert_eq(checked.exit_code, 0i32);
+    std.panic.assert(checked.diagnostics.is_empty());
+
+    -- 2. Arbitrary bare filename `bare_script.fl` loads ONLY itself (never sibling files).
+    var bare_map = SourceMap<>.new();
+    var bare_strings = StringPool<>.new();
+    let _bare_proj =
+        read_project(SemanticRequest { path: bare_path.as_str() }, opts, bare_map.ref, bare_strings.ref)
+            .unwrap();
+    std.panic.assert_eq(bare_map.len(), 1usize);
+
+    let _ = std.fs.remove_file(nested_bad.as_str());
+    let _ = std.fs.remove_file(nested_manifest.as_str());
+    let _ = std.fs.remove_file(script_file.as_str());
+    let _ = std.fs.remove_file(bare_path.as_str());
+    let _ = std.fs.remove_file(main_path.as_str());
+    let _ = std.fs.remove_file(fixtures_path.as_str());
+    let _ = std.fs.remove_dir(nested_dir.as_str());
+    let _ = std.fs.remove_dir(scripts_dir.as_str());
     let _ = std.fs.remove_dir(root.as_str());
 }

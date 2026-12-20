@@ -61,3 +61,4 @@ use native_tests;
 use negative_tests;
 use overlay_tests;
 use semantic;
+use timings;

@@ -26,17 +26,6 @@ fn applied_bound(
     let owner? = input.relocate(local) else { return Vec<u32>.new(); }
     let parent = input.owner(owner).ok_or(DriverErr.CompilationFailed)!;
     return Vec<u32>.new() while parent.item_tag != .impl_trait_def;
-    var overrides = false;
-    let h = input.hir;
-    for i in 0usize..h.node(parent.node).unwrap().children.len_usize() {
-        let child = h.child(parent.node, i).unwrap();
-        let .item(d) = h.node(child).unwrap().element else { continue; }
-        if h.owner(d).unwrap().modifiers.is_spec {
-            overrides = true;
-            break;
-        }
-    }
-    return Vec<u32>.new() while not overrides;
     let matched = luna_verify.requirement(fc, id)! {
         _ => return error DriverErr.CompilationFailed,
     }
@@ -44,6 +33,18 @@ fn applied_bound(
     let file? = input.for_decl(required) else { return Vec<u32>.new(); }
     let declaration = file.owner(required).ok_or(DriverErr.CompilationFailed)!;
     let iface = file.relocate(declaration.lexical_parent.unwrap()).ok_or(DriverErr.CompilationFailed)!;
+    let trait_owner = file.owner(iface).ok_or(DriverErr.CompilationFailed)!;
+    var has_spec = false;
+    let fh = file.hir;
+    for i in 0usize..fh.node(trait_owner.node).unwrap().children.len_usize() {
+        let child = fh.child(trait_owner.node, i).unwrap();
+        let .item(d) = fh.node(child).unwrap().element else { continue; }
+        if fh.owner(d).unwrap().modifiers.is_spec {
+            has_spec = true;
+            break;
+        }
+    }
+    return Vec<u32>.new() while not has_spec;
     for i in 0usize..file.hir.node(declaration.node).unwrap().children.len_usize() {
         let child = file.hir.child(declaration.node, i).unwrap();
         continue while not (file.hir.node(child).unwrap().element matches .clause(.outcomes_clause));

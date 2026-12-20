@@ -437,10 +437,12 @@ fn compile_x86_products(
     backend: BackendKind,
     opts: SessionOptions,
     entry_sym: ?SymId,
+    .prof: ?*timings.PhaseTimings = null,
 ) -> !DriverErr Vec<CguProduct<>>
 where
     requires separated(fc, session),
 {
+    let t_cg = timings.mark_opt(prof);
     var products = Vec<CguProduct<>>.with_capacity(session.lowered.len() + 4usize);
     var user_metas = Vec<CompiledUserMeta>.with_capacity(session.lowered.len());
     let x86_feats = x86_features_for(opts.target_cpu);
@@ -462,7 +464,10 @@ where
         products.push(rp);
     }
 
+    timings.add_codegen_user_us(prof, t_cg);
+
     -- 3. Demand-pull strictly required `flurry_rt` atomic CGUs.
+    let t_rt = timings.mark_opt(prof);
     let pulled_rt =
         pull_required_rt_cgus(
             fc,
@@ -474,6 +479,8 @@ where
 
     -- 4. Certify static call-closure `bounded_stack_bytes` across user + pulled `flurry_rt` CGUs.
     certify_user_closure_bounds(fc, user_metas.ref, pulled_rt.as_slice(), facts)!;
+    timings.add_codegen_rt_cert_us(prof, t_rt);
+    timings.set_products(prof, products.len());
     products
 }
 

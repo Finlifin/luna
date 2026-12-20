@@ -49,25 +49,34 @@ fn compile(
     origins_out: *Vec<luna_resolve.ExpansionRecord>,
     .revision: ?*Revision = null,
     .keep_sources: bool = false,
+    .prof: ?*timings.PhaseTimings = null,
 ) -> !DriverErr ?DeclId {
+    let t_res = timings.mark_opt(prof);
     let scope = resolve_inputs(project, sources, fc.strings, diags)!;
     origins_out.extend_from_slice(scope.tree.expansions.as_slice());
+    timings.add_resolve_us(prof, t_res);
+    let t_hir = timings.mark_opt(prof);
     let files = lower_inputs(project, scope.ref, sources, fc.strings, diags)!;
-    compile_resolved(
-        fc,
-        project,
-        sources,
-        diags,
-        jobs,
-        fuel,
-        entry,
-        discard,
-        bindings,
-        scope.ref,
-        files,
-        .revision = revision,
-        .keep_sources = keep_sources,
-    )
+    timings.add_hir_us(prof, t_hir);
+    let t_elab = timings.mark_opt(prof);
+    let sel =
+        compile_resolved(
+            fc,
+            project,
+            sources,
+            diags,
+            jobs,
+            fuel,
+            entry,
+            discard,
+            bindings,
+            scope.ref,
+            files,
+            .revision = revision,
+            .keep_sources = keep_sources,
+        )!;
+    timings.add_elab_us(prof, t_elab);
+    sel
 }
 
 fn compile_resolved(
@@ -342,10 +351,14 @@ fn process(
     var sources = SourceMap<>.new();
     var diags = Vec<CompilerDiag<>>.new();
     var fc = Fcu<>.new(opts.target);
+    var prof = timings.PhaseTimings.from_env();
 
     -- Stat-first Path-1 incremental hot-patch BEFORE `read_project`: when no in-memory
     -- VFS overlays are active, avoid full workspace scanning and untouched file reads.
+    let t_pre_hp = prof.ref.mark();
     if vfs.is_none() and native_hotpatch.try_pre_read_fast_hotpatch(cmd, req, opts) {
+        prof.hotpatch_pre_read_us = timings.PhaseTimings.elapsed_us(t_pre_hp);
+        prof.ref.report_if_enabled();
         return DriverResponse<> {
             exit_code: 0i32,
             payload: String<>.new(),
@@ -353,7 +366,9 @@ fn process(
             diagnostics: diags,
         }
     }
+    prof.hotpatch_pre_read_us = timings.PhaseTimings.elapsed_us(t_pre_hp);
 
+    let t_read = prof.ref.mark();
     let project = read_project(
         req,
         opts,
@@ -376,10 +391,12 @@ fn process(
 
         err => return error err,
     }
+    prof.project_read_us = timings.PhaseTimings.elapsed_us(t_read);
 
     -- Wave-5 `< 5ms` Path-1 incremental hot-patch fast path: skip lexing/parsing/elaborating
     -- untouched modules when a verified `.flpatch` + workspace snapshot matches on disk.
     if native_hotpatch.try_fast_incremental_hotpatch(project.ref, sources.ref, cmd, req, opts) {
+        prof.ref.report_if_enabled();
         return DriverResponse<> {
             exit_code: 0i32,
             payload: String<>.new(),
@@ -465,6 +482,7 @@ fn process(
         expansions.ref,
         .revision = if checkable and cmd == .check_cmd and state.is_some() { edit.ref } else { null },
         .keep_sources = use_p13_stack,
+        .prof = prof.ref,
     )! {
         .CompilationFailed => {
             code = 1i32;
@@ -498,6 +516,7 @@ fn process(
                     payload.ref,
                     .proj = project.ref,
                     .sources = sources.ref,
+                    .prof = prof.ref,
                 );
         code = p13_status! {
             .CompilationFailed or .LinkFailed => 1i32,
@@ -588,6 +607,7 @@ fn process(
         artifacts.append(bindings.ref.pipeline.artifacts);
     }
 
+    prof.ref.report_if_enabled();
     DriverResponse<> {
         exit_code: code,
         payload: payload,

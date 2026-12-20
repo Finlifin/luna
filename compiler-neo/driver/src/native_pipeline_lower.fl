@@ -310,11 +310,13 @@ fn lower_all_units(
     opts: SessionOptions,
     bindings: *Bindings,
     atom_set: *AtomicCguSet<>,
+    .prof: ?*timings.PhaseTimings = null,
 ) -> !DriverErr LoweredSession
 where
     quote fc: *Fcu,
     requires separated(fc, bindings),
 {
+    let t_iir = timings.mark_opt(prof);
     var option_cases = Vec<CodegenOptionCase>.new();
     var methods = Vec<CodegenMethod>.new();
     let units =
@@ -339,7 +341,10 @@ where
     populate_layout_world(layout_world.ref, info.ref);
 
     let rodata = RodataTable.collect_from_units(fc, units.as_slice(), info.ref)!;
+    timings.add_iir_us(prof, t_iir);
+    timings.set_units(prof, units.len());
 
+    let t_flow = timings.mark_opt(prof);
     let domain = domain_for_backend(backend);
     let domain_sym =
         intern_str(
@@ -482,6 +487,9 @@ where
             );
     }
 
+    timings.add_flow_lower_us(prof, t_flow);
+    let t_opt = timings.mark_opt(prof);
+
     -- Phase 2A: Verify certified Tier-0 rule pool once, then run multi-round cross-CGU inlining.
     if run_inlining {
         let _admitted_rules = prepare_phase1_rule_pool(req_features)!;
@@ -525,6 +533,7 @@ where
     }
 
     atom_set.canonicalize();
+    timings.add_flow_inline_opt_us(prof, t_opt);
     LoweredSession { units: units, lowered: lowered, rodata: rodata }
 }
 
