@@ -38,12 +38,10 @@ use luna_pool.{RawTermTag, TermId, TypeId}
 use native_lower.{
     FlowLowerer,
     bitvec_width_of_term,
-    find_or_push_import,
     is_unsigned_int_term,
     layout_field_byte_offset,
     layout_member_term,
     layout_type_size_bytes,
-    lookup_unit_symbol,
     map_int_binary_subop,
     map_scalar_cmp_cc,
     unsigned_narrow_mask,
@@ -61,7 +59,7 @@ impl:exprs FlowLowerer {
         inst: IirInstId,
     ) -> FlowValId {
         let ro_sym = self.rodata.*.lookup_str_sym(sym).unwrap_or(sym);
-        let imp_idx = find_or_push_import(self.import_syms, ro_sym);
+        let imp_idx = self.intern_import(ro_sym);
         let byte_len = self.fc.*.strings.get(sym).unwrap_or("").byte_length().as(u32);
         let aux = [imp_idx, byte_len];
         self.emit_pure_packet(rid, .const_str, ty, Slice<FlowValId>.empty(), aux.as_slice(), span, inst)
@@ -128,8 +126,8 @@ impl:exprs FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> FlowValId {
-        let sym = lookup_unit_symbol(self.fc.*, self.all_units.*, decl);
-        let imp_idx = find_or_push_import(self.import_syms, sym);
+        let sym = self.lookup_decl_symbol(decl);
+        let imp_idx = self.intern_import(sym);
         self.emit_inline(rid, .fn_addr, ty, imp_idx.as(u64), span, inst)
     }
 
@@ -141,13 +139,8 @@ impl:exprs FlowLowerer {
         span: ItemRelSpan,
         inst: IirInstId,
     ) -> FlowValId {
-        let sym =
-            self
-                .rodata
-                .*
-                .lookup_static_sym(decl)
-                .unwrap_or(lookup_unit_symbol(self.fc.*, self.all_units.*, decl));
-        let imp_idx = find_or_push_import(self.import_syms, sym);
+        let sym = self.rodata.*.lookup_static_sym(decl).unwrap_or(self.lookup_decl_symbol(decl));
+        let imp_idx = self.intern_import(sym);
         self.emit_inline(rid, .static_addr, ty, imp_idx.as(u64), span, inst)
     }
 
@@ -160,13 +153,8 @@ impl:exprs FlowLowerer {
         inst: IirInstId,
     ) -> !DriverErr FlowValId {
         let _ = self.lower_inst(rid, ca.value)!;
-        let sym =
-            self
-                .rodata
-                .*
-                .lookup_static_sym(ca.decl)
-                .unwrap_or(lookup_unit_symbol(self.fc.*, self.all_units.*, ca.decl));
-        let imp_idx = find_or_push_import(self.import_syms, sym);
+        let sym = self.rodata.*.lookup_static_sym(ca.decl).unwrap_or(self.lookup_decl_symbol(ca.decl));
+        let imp_idx = self.intern_import(sym);
         self.emit_inline(rid, .const_addr, ty, imp_idx.as(u64), span, inst)
     }
 

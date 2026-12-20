@@ -304,8 +304,10 @@ fn instances(
             text.push_str(")");
         }
 
-        luna_iir.run_iir_opt_passes(unit.ref, fc.pool, opts.opt_level);
-        gate(fc, unit.ref, "optimized IIR verification")!;
+        if opts.opt_level > 0u8 {
+            luna_iir.run_iir_opt_passes(unit.ref, fc.pool, opts.opt_level);
+            gate(fc, unit.ref, "optimized IIR verification")!;
+        }
         dispatch.discover(queue.ref, unit.ref)!;
 
         if bindings.world.lookup(.option_case) is iface? do {

@@ -343,6 +343,17 @@ fn process(
     var diags = Vec<CompilerDiag<>>.new();
     var fc = Fcu<>.new(opts.target);
 
+    -- Stat-first Path-1 incremental hot-patch BEFORE `read_project`: when no in-memory
+    -- VFS overlays are active, avoid full workspace scanning and untouched file reads.
+    if vfs.is_none() and native_hotpatch.try_pre_read_fast_hotpatch(cmd, req, opts) {
+        return DriverResponse<> {
+            exit_code: 0i32,
+            payload: String<>.new(),
+            sources: sources,
+            diagnostics: diags,
+        }
+    }
+
     let project = read_project(
         req,
         opts,

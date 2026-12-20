@@ -20,6 +20,7 @@
     - Guarantees explicit `0` return value materialization for `void`-returning
       entry (`main`) and `test` functions so `_start` never exits with garbage `eax`.
 -}
+use builtin.math.bit_and;
 use luna_base.{DeclId, ExtraSlice, ItemRelSpan, SymId}
 use luna_body_ir.{LocalIdx, RawOp}
 use luna_fcu.{Fcu, FnVerificationSummary}
@@ -311,13 +312,42 @@ pure fn map_scalar_cmp_cc(raw_code: u32, is_unsigned: bool) -> ?FlowCmpKind {
     }
 }
 
-fn find_or_push_import(imports: *Vec<SymId>, sym: SymId) -> u32 {
-    for i in 0usize..imports.len() {
-        return i.as(u32) while imports.get(i).unwrap() == sym;
+fn build_decl_unit_syms(units: Slice<IirUnit<>>) -> Vec<SymId> {
+    var max_len = 0usize;
+    for i in 0usize..units.len() {
+        let idx = units[i].key.decl.*.index() + 1usize;
+        if idx > max_len {
+            max_len = idx;
+        }
     }
-    let idx = imports.len().as(u32);
-    imports.push(sym);
-    idx
+    var table = Vec<SymId>.with_capacity(max_len);
+    for _ in 0usize..max_len {
+        table.push(SymId.empty);
+    }
+    for i in 0usize..units.len() {
+        let u = units[i];
+        let sym = u.symbol.*;
+        continue while sym == SymId.empty;
+        let idx = u.key.decl.*.index();
+        if table.get(idx).unwrap() == SymId.empty {
+            table.set(idx, sym);
+        }
+    }
+    table
+}
+
+fn lookup_unit_symbol_in(fc: *Fcu<>, decl_syms: Slice<SymId>, decl: DeclId) -> SymId {
+    let idx = decl.index();
+    if idx < decl_syms.len() {
+        let sym = decl_syms[idx].*;
+        return sym while sym != SymId.empty;
+    }
+    if fc.decls.metadata(decl) is meta? do {
+        if meta.name != SymId.empty {
+            return meta.name;
+        }
+    }
+    fc.strings.intern(std.fmt.format("fn_{}", decl.raw_u32()).as_str()).unwrap()
 }
 
 fn lookup_unit_symbol(fc: *Fcu<>, units: Slice<IirUnit<>>, decl: DeclId) -> SymId {
@@ -377,13 +407,14 @@ struct FlowLowerer {
 
     fc: *Fcu<>,
     unit: *IirUnit<>,
-    all_units: Slice<IirUnit<>>,
+    decl_unit_syms: Slice<SymId>,
     info: *CodegenInfo,
     layouts: *PoolLayoutWorld<>,
     rodata: *RodataTable,
     graph: FlowGraph<>,
     state_plan: StatePartitionPlan<>,
     import_syms: Vec<SymId>,
+    import_slots: Vec<u32>,
     root_rid: FlowRegionId,
     region_nodes: Vec<Vec<u32>>,
     needs_slot: Vec<bool>,
@@ -397,6 +428,64 @@ struct FlowLowerer {
     ty_bool: TypeId,
     unit_val: ?FlowValId,
     call_facts: LoweredCallFacts,
+}
+
+impl FlowLowerer {
+    fn lookup_decl_symbol(*self, decl: DeclId) -> SymId {
+        lookup_unit_symbol_in(self.fc.*, self.decl_unit_syms.*, decl)
+    }
+
+    fn rebuild_import_slots(*self, cap: usize) {
+        self.import_slots.clear();
+        self.import_slots.reserve(cap);
+        for _ in 0usize..cap {
+            self.import_slots.push(0u32);
+        }
+        let mask = cap - 1usize;
+        for i in 0usize..self.import_syms.len() {
+            let key = self.import_syms.get(i).unwrap().raw_u32();
+            var slot = bit_and(key.wrapping_mul(0x9E37_79B9u32).as(usize), mask);
+            while self.import_slots.get(slot).unwrap() != 0u32 {
+                slot = bit_and(slot + 1usize, mask);
+            }
+            self.import_slots.set(slot, i.as(u32) + 1u32);
+        }
+    }
+
+    fn intern_import(*self, sym: SymId) -> u32 {
+        if self.import_slots.is_empty() {
+            let n = self.import_syms.len();
+            for i in 0usize..n {
+                return i.as(u32) while self.import_syms.get(i).unwrap() == sym;
+            }
+            self.import_syms.push(sym);
+            if n + 1usize >= 16usize {
+                self.rebuild_import_slots(64usize);
+            }
+            return n.as(u32);
+        }
+
+        let cap = self.import_slots.len();
+        if (self.import_syms.len() + 1usize) * 2usize >= cap {
+            self.rebuild_import_slots(cap * 2usize);
+        }
+        let mask = self.import_slots.len() - 1usize;
+        let key = sym.raw_u32();
+        var slot = bit_and(key.wrapping_mul(0x9E37_79B9u32).as(usize), mask);
+        while true {
+            let entry = self.import_slots.get(slot).unwrap();
+            if entry == 0u32 {
+                let idx = self.import_syms.len().as(u32);
+                self.import_syms.push(sym);
+                self.import_slots.set(slot, idx + 1u32);
+                return idx;
+            }
+            let existing = (entry - 1u32).as(usize);
+            return existing.as(u32) while self.import_syms.get(existing).unwrap() == sym;
+            slot = bit_and(slot + 1usize, mask);
+        }
+        0u32
+    }
 }
 
 fn ensure_bool_len(flags: *Vec<bool>, idx: usize) {
@@ -461,7 +550,7 @@ fn root_ends_with_exit(lowerer: *FlowLowerer) -> bool {
 fn lower_unit_structured(
     fc: *Fcu<>,
     unit: *IirUnit<>,
-    all_units: Slice<IirUnit<>>,
+    decl_unit_syms: Slice<SymId>,
     info: *CodegenInfo,
     sym: SymId,
     summary: ?FnVerificationSummary,
@@ -519,13 +608,14 @@ fn lower_unit_structured(
     var lowerer = FlowLowerer {
         fc: fc,
         unit: unit,
-        all_units: all_units,
+        decl_unit_syms: decl_unit_syms,
         info: info,
         layouts: layouts,
         rodata: rodata,
         graph: graph,
         state_plan: state_plan,
         import_syms: Vec<SymId>.new(),
+        import_slots: Vec<u32>.new(),
         root_rid: root_rid,
         region_nodes: region_nodes,
         needs_slot: needs_slot,

@@ -28,14 +28,7 @@ use luna_iir.{
     TemporaryDrop,
 }
 use luna_pool.{TermId, TypeId}
-use native_lower.{
-    FlowLowerer,
-    find_or_push_import,
-    intern_driver_sym,
-    is_void_or_unit_term,
-    lookup_unit_symbol,
-    width_hint_for_term,
-}
+use native_lower.{FlowLowerer, intern_driver_sym, is_void_or_unit_term, width_hint_for_term}
 use requests.DriverErr;
 use std.prelude.*;
 
@@ -54,7 +47,7 @@ impl:calls FlowLowerer {
             let child = u.input(c.arguments, k).ok_or(DriverErr.CompilationFailed)!;
             args.push(self.lower_inst(rid, child)!);
         }
-        let callee_sym = lookup_unit_symbol(self.fc.*, self.all_units.*, c.target);
+        let callee_sym = self.lookup_decl_symbol(c.target);
         self.emit_apply_direct(rid, callee_sym, ty, args.as_slice(), span, inst)
     }
 
@@ -352,9 +345,9 @@ impl:calls FlowLowerer {
             self.call_facts.osdc_suspend_count.* += 1u32;
             intern_driver_sym(self.fc.*, "flurry_ctx_switch")!
         } else {
-            lookup_unit_symbol(self.fc.*, self.all_units.*, er.operation)
+            self.lookup_decl_symbol(er.operation)
         }
-        let target_imp_idx = find_or_push_import(self.import_syms, target_sym);
+        let target_imp_idx = self.intern_import(target_sym);
         let st = [self.state_plan.effect_chain.*.unwrap_or(self.state_plan.io_chain.*)];
         let single_ty = [ty];
         let vout = if is_void_or_unit_term(ty.term()) {
@@ -391,7 +384,7 @@ impl:calls FlowLowerer {
     ) -> !DriverErr FlowValId {
         let v = self.lower_inst(rid, arg)!;
         let sw_sym = intern_driver_sym(self.fc.*, "flurry_ctx_switch")!;
-        let sw_imp_idx = find_or_push_import(self.import_syms, sw_sym);
+        let sw_imp_idx = self.intern_import(sw_sym);
         let st = [self.state_plan.effect_chain.*.unwrap_or(self.state_plan.io_chain.*)];
         let vin = [v];
         let single_ty = [ty];
@@ -450,11 +443,11 @@ impl:calls FlowLowerer {
     ) -> !DriverErr FlowValId {
         self.call_facts.osdc_drop_count.* += 1u32;
         let drop_sym = if witness is w? do {
-            lookup_unit_symbol(self.fc.*, self.all_units.*, w)
+            self.lookup_decl_symbol(w)
         } else {
             intern_driver_sym(self.fc.*, "flurry_osdc_drop_noop")!
         }
-        let drop_imp_idx = find_or_push_import(self.import_syms, drop_sym);
+        let drop_imp_idx = self.intern_import(drop_sym);
         let st = [self.state_plan.unwind_chain.*.unwrap_or(self.state_plan.io_chain.*)];
         let vin = [target_ptr];
         let aux = [drop_imp_idx];

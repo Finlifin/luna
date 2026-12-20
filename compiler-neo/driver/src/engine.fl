@@ -36,6 +36,7 @@ where
     pub options: SessionOptions,
     pub backend: LlvmBackend,
     fs: Vfs<>,
+    overlay_count: usize,
     state: resident.Session,
 }
 
@@ -50,6 +51,7 @@ where
             options: options,
             backend: LlvmBackend.new(),
             fs: Vfs<>.new(),
+            overlay_count: 0usize,
             state: resident.Session.new(),
         }
     }
@@ -67,8 +69,17 @@ where
                 and system(),
     {
         let full = project.absolute(path)!;
+        let existed = self.fs.clear_overlay(full.as_str());
         self.fs.set_text(full.as_str(), text)! {
-            _ => return error DriverErr.InvalidRequest,
+            _ => {
+                if existed and self.overlay_count.* > 0usize {
+                    self.overlay_count.* -= 1usize;
+                }
+                return error DriverErr.InvalidRequest;
+            },
+        }
+        if not existed {
+            self.overlay_count.* += 1usize;
         }
     }
 
@@ -85,7 +96,11 @@ where
         let full = project.absolute(path)! {
             _ => return false,
         }
-        self.fs.clear_overlay(full.as_str())
+        let removed = self.fs.clear_overlay(full.as_str());
+        if removed and self.overlay_count.* > 0usize {
+            self.overlay_count.* -= 1usize;
+        }
+        removed
     }
 
     pub fn read_text(*self, path: str) -> !DriverErr String<> {
@@ -160,7 +175,7 @@ where
                         req,
                         self.options.*,
                         .backend = self.backend,
-                        .vfs = self.fs,
+                        .vfs = if self.overlay_count.* == 0usize { null } else { self.fs },
                         .state = self.state,
                     )!,
         }

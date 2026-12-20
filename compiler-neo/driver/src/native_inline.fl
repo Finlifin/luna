@@ -1420,8 +1420,8 @@ fn optimize_flow_midend(
     profile: OptProfile,
     active_features: PipelineIsaMask,
 ) -> !DriverErr void {
-    let _nest = build_nesting_tree(graph);
     return while profile == .debug;
+    let _nest = build_nesting_tree(graph);
 
     let _m2r = promote_stack_slots_to_ssa(graph)! {
         _ => return error DriverErr.CompilationFailed,

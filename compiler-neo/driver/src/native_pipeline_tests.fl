@@ -726,6 +726,34 @@ test p13_wave5_multifile_incremental_hotpatch_and_sig_change_fallback {
     std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 2u32);
     std.panic.assert_eq(run_built_elf(bin_path.as_str()), 81i32);
 
+    -- 3c. Directly verify stat-first pre-read hot-patch fast path on `mod_c.fl` edit (`+ 3` -> `+ 6`)!
+    let mod_c_path = join_paths(src_dir.as_str(), "mod_c.fl");
+    std
+        .fs
+        .write_str(
+            mod_c_path.as_str(),
+            "pub fn leaf_c(x: i32) -> i32 { x + 6i32 }\npub fn run_c(x: i32) -> i32 { leaf_c(x) }\n",
+        )
+        .unwrap();
+    std
+        .panic
+        .assert(
+            native_hotpatch.try_pre_read_fast_hotpatch(DriverCommand.build_cmd(.native_object), req, opts),
+        );
+    std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 3u32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 84i32);
+
+    -- 3d. Adding a new `.fl` file in a watched dir MUST invalidate pre-read fast path (zero stale skip).
+    let mod_d_path = join_paths(src_dir.as_str(), "mod_d.fl");
+    std.fs.write_str(mod_d_path.as_str(), "pub fn extra() -> i32 { 1i32 }\n").unwrap();
+    std
+        .panic
+        .assert(
+            not native_hotpatch
+                .try_pre_read_fast_hotpatch(DriverCommand.build_cmd(.native_object), req, opts),
+        );
+    std.fs.remove_file(mod_d_path.as_str()).unwrap();
+
     -- 4. Structural change (add a `const BONUS = 5i32;` in `mod_a.fl`) -> safe fallback to full relink!
     std
         .fs
@@ -737,5 +765,5 @@ test p13_wave5_multifile_incremental_hotpatch_and_sig_change_fallback {
     let fallback = engine.execute_semantic(.build_cmd(.native_object), req).unwrap();
     std.panic.assert_eq(fallback.exit_code, 0i32);
     std.panic.assert_eq(read_hotpatch_state(hp_path.as_str()).patch_generation, 0u32);
-    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 86i32);
+    std.panic.assert_eq(run_built_elf(bin_path.as_str()), 89i32);
 }

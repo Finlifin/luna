@@ -81,11 +81,22 @@ fn build_hydration_graph(
     graph
 }
 
-fn publish_file_atomic(output_path: str, bytes: Slice<u8>, executable: bool) -> !DriverErr void {
+fn publish_file_atomic(
+    output_path: str,
+    bytes: Slice<u8>,
+    executable: bool,
+    .durability_fsync: bool = false,
+) -> !DriverErr void {
     let parent = Path.new(output_path).parent().unwrap_or(Path.new("."));
     let parent_str = if parent.is_empty() { "." } else { parent.as_str() }
     let tmp = std.fmt.format("{}/.luna-p13-{}.tmp", parent_str, std.process.id());
-    atomic_publish_file(output_path, tmp.as_str(), bytes, executable)! {
+    atomic_publish_file(
+        output_path,
+        tmp.as_str(),
+        bytes,
+        executable,
+        .durability_fsync = durability_fsync,
+    )! {
         _ => error DriverErr.IoFailed,
     }
 }

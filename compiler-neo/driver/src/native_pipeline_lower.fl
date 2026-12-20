@@ -30,6 +30,7 @@ use native_attrs.{
     domain_for_backend,
     intern_str,
     pipeline_features_for,
+    profile_for_options,
     resolve_item_attrs,
     x86_features_for,
 }
@@ -41,7 +42,13 @@ use native_inline.{
     prepare_phase1_rule_pool,
     run_cross_cgu_inlining_round,
 }
-use native_lower.{LoweredCallFacts, lookup_unit_symbol, lower_unit_structured, populate_layout_world}
+use native_lower.{
+    LoweredCallFacts,
+    build_decl_unit_syms,
+    lookup_unit_symbol_in,
+    lower_unit_structured,
+    populate_layout_world,
+}
 use native_pipeline_hydrate.is_text_section_kind;
 use native_rodata.RodataTable;
 use native_rt.finalize_user_product_pre_seal;
@@ -322,7 +329,10 @@ where
                 .cases = option_cases.ref,
                 .methods = methods.ref,
             )!;
-    let info = codegen_inputs.snapshot(fc, units.as_slice(), option_cases, .methods = methods)!;
+    let info =
+        codegen_inputs
+            .snapshot(fc, units.as_slice(), option_cases, .methods = methods, .compute_digest = false)!;
+    let decl_unit_syms = build_decl_unit_syms(units.as_slice());
 
     let ptr_bytes: u32 = if backend == .wasm { 4u32 } else { 8u32 }
     var layout_world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = ptr_bytes);
@@ -349,11 +359,17 @@ where
     let flow_features = FlowIsaMask { bits: req_features.bits() }
     var groups = HydrateGroupTable.new();
 
-    -- Phase 1: Lower every IirUnit -> structured RVSDG FlowGraph and build post-SSA InlineSummary snapshots.
+    let run_inlining = backend != .tpde or opts.opt_level > 0u8;
+    var default_plan = AugmentPlan<>.new();
+    default_plan.profile = profile_for_options(backend, opts);
+    default_plan.route_domain = domain_for_backend(backend);
+    let default_aug_hash = default_plan.compute_augment_hash(fc.strings);
+
+    -- Phase 1: Lower every IirUnit -> structured RVSDG FlowGraph and (when optimizing) build InlineSummary.
     var metas = Vec<LoweredFlowMeta>.with_capacity(units.len());
     var flows = Vec<?FlowGraph<>>.with_capacity(units.len());
-    var unit_syms = Vec<SymId>.with_capacity(units.len());
-    var summaries = Vec<InlineSummary<>>.with_capacity(units.len());
+    var unit_syms = Vec<SymId>.with_capacity(if run_inlining { units.len() } else { 0usize });
+    var summaries = Vec<InlineSummary<>>.with_capacity(if run_inlining { units.len() } else { 0usize });
     var extra_words = Vec<u32>.new();
 
     for i in 0usize..units.len() {
@@ -362,7 +378,11 @@ where
 
         let resolved_attrs = resolve_item_attrs(fc, u, bindings, backend, opts, groups.ref)!;
         let plan = resolved_attrs.plan;
-        let aug_hash = plan.compute_augment_hash(fc.strings);
+        let aug_hash = if resolved_attrs.is_default_plan {
+            default_aug_hash
+        } else {
+            plan.compute_augment_hash(fc.strings)
+        }
 
         let _rep = run_compliance_gate(u, fc.pool, layout_spec.ref, req_features)! {
             e => return error codegen.failure(fc, decl, "compliance gate", e.description()),
@@ -371,7 +391,7 @@ where
         let sym = if u.symbol.* != SymId.empty {
             u.symbol.*
         } else {
-            lookup_unit_symbol(fc, units.as_slice(), decl)
+            lookup_unit_symbol_in(fc, decl_unit_syms.as_slice(), decl)
         }
         var is_entry = fc.strings.get(sym).unwrap_or("") == "main";
         if entry_decl is ed? do {
@@ -418,7 +438,7 @@ where
             lower_unit_structured(
                 fc,
                 u,
-                units.as_slice(),
+                decl_unit_syms.as_slice(),
                 info.ref,
                 sym,
                 maybe_summary,
@@ -431,17 +451,19 @@ where
         let profile = plan.profile.unwrap_or(.debug);
         pre_inline_clean_flow(low.graph.ref, profile)!;
 
-        let inline_sum =
-            build_unit_summary(
-                u,
-                low.graph.ref,
-                resolved_attrs.inline_hint,
-                flow_features,
-                low.call_facts.local_frame_est_bytes,
-            );
+        if run_inlining {
+            let inline_sum =
+                build_unit_summary(
+                    u,
+                    low.graph.ref,
+                    resolved_attrs.inline_hint,
+                    flow_features,
+                    low.call_facts.local_frame_est_bytes,
+                );
+            unit_syms.push(sym);
+            summaries.push(inline_sum);
+        }
 
-        unit_syms.push(sym);
-        summaries.push(inline_sum);
         flows.push(low.graph);
         metas
             .push(
@@ -461,7 +483,7 @@ where
     }
 
     -- Phase 2A: Verify certified Tier-0 rule pool once, then run multi-round cross-CGU inlining.
-    if backend != .tpde or opts.opt_level > 0u8 {
+    if run_inlining {
         let _admitted_rules = prepare_phase1_rule_pool(req_features)!;
         run_inlining_rounds(
             fc,
@@ -540,7 +562,10 @@ where
     let u = units[0usize];
     return null while u.key.decl.* != target_decl;
 
-    let info = codegen_inputs.snapshot(fc, units.as_slice(), option_cases, .methods = methods)!;
+    let info =
+        codegen_inputs
+            .snapshot(fc, units.as_slice(), option_cases, .methods = methods, .compute_digest = false)!;
+    let decl_unit_syms = build_decl_unit_syms(units.as_slice());
     var layout_world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = 8u32);
     populate_layout_world(layout_world.ref, info.ref);
     var rodata = RodataTable.collect_from_units(fc, units.as_slice(), info.ref)!;
@@ -561,7 +586,7 @@ where
     let sym = if u.symbol.* != SymId.empty {
         u.symbol.*
     } else {
-        lookup_unit_symbol(fc, units.as_slice(), target_decl)
+        lookup_unit_symbol_in(fc, decl_unit_syms.as_slice(), target_decl)
     }
     let atom_key = CguAtomKey {
         domain: plan.effective_domain(),
@@ -584,7 +609,7 @@ where
         lower_unit_structured(
             fc,
             u,
-            units.as_slice(),
+            decl_unit_syms.as_slice(),
             info.ref,
             sym,
             maybe_summary,

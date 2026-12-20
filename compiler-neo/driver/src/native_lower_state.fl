@@ -33,7 +33,6 @@ use luna_pool.{RuntimeEnvId, TermId, TypeId}
 use native_lower.{
     FlowLowerer,
     StateChainsPair,
-    find_or_push_import,
     is_void_or_unit_term,
     layout_elem_stride_bytes,
     layout_field_byte_offset,
@@ -481,7 +480,7 @@ impl:state FlowLowerer {
         span: ItemRelSpan,
         origin: ?IirInstId,
     ) -> FlowValId {
-        let imp_idx = find_or_push_import(self.import_syms, callee_sym);
+        let imp_idx = self.intern_import(callee_sym);
         let st = [self.state_plan.io_chain.*];
         let single_ty = [ty];
         let vout = if is_void_or_unit_term(ty.term()) {

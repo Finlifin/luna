@@ -11,10 +11,8 @@ use luna_iir.{Call, IirInstId}
 use luna_pool.{TermId, TypeId}
 use native_lower.{
     FlowLowerer,
-    find_or_push_import,
     intern_driver_sym,
     is_void_or_unit_term,
-    lookup_unit_symbol,
     simd_geometry_for_term,
     syscall_stub_name_for_arity,
     syscall_stub_name_for_decl_name,
@@ -452,8 +450,8 @@ impl:intrinsics FlowLowerer {
         }
 
         -- Fallback `intrinsic_call`: `aux = [import_sym_idx, optional IntrinsicOperation.code()]`.
-        let imp_sym = lookup_unit_symbol(self.fc.*, self.all_units.*, call.target);
-        let imp_idx = find_or_push_import(self.import_syms, imp_sym);
+        let imp_sym = self.lookup_decl_symbol(call.target);
+        let imp_idx = self.intern_import(imp_sym);
         let op_code = if op_opt is op? do { op.code() } else { 0u32 }
         let aux = [imp_idx, op_code];
         let st = [self.state_plan.io_chain.*];

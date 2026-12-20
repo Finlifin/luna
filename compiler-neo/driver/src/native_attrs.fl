@@ -61,6 +61,7 @@ impl HydrateGroupTable {
 struct ResolvedItemAttrs {
     plan: AugmentPlan<>,
     inline_hint: InlineHint,
+    is_default_plan: bool,
 }
 
 enum AttrScalar {
@@ -641,9 +642,28 @@ where
 
     var hint = if unit.link_attrs.is_cold.* { InlineHint.cold } else { InlineHint.normal }
     let decl = unit.key.decl.*;
+    var is_default_plan = true;
 
     if bindings.pipeline.sources is srcs? do {
         if srcs.input(decl) is input? do {
+            -- Fast path for attribute-less top-level declarations: avoid Vec + AugmentPlan merge churn.
+            if input.for_decl(decl) is fast_file? do {
+                if fast_file.owner(decl) is fast_owner? do {
+                    if
+                        fast_owner.lexical_parent.is_none()
+                            and fast_owner.configs.len_usize() == 0usize
+                            and fast_owner.attrs.len_usize() == 0usize
+                    {
+                        return ResolvedItemAttrs {
+                            plan: merged_plan,
+                            inline_hint: hint,
+                            is_default_plan: true,
+                        }
+                    }
+                }
+            }
+
+            is_default_plan = false;
             let attrs_pkg = package_for_attrs(input);
 
             -- Collect lexical scope chain from item up to outermost enclosing module/package,
@@ -692,5 +712,5 @@ where
         }
     }
 
-    ResolvedItemAttrs { plan: merged_plan, inline_hint: hint }
+    ResolvedItemAttrs { plan: merged_plan, inline_hint: hint, is_default_plan: is_default_plan }
 }

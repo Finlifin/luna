@@ -13,6 +13,7 @@
     - Static call-closure `bounded_stack_bytes` includes direct callees + pulled `flurry_rt`
       primitives, truncates at OSDC `Capturing`/`Async` performs, and excludes `Drop`-on-`S0`.
 -}
+use builtin.math.bit_and;
 use flurry_rt.{
     RT_PRIMITIVE_SPECS,
     START_STUB_CALL_RELOC_OFF,
@@ -78,7 +79,7 @@ use luna_pipeline.{
     SectionToc,
     StackBoundKind,
     SymbolVisibility,
-    compute_closure_stack_bound,
+    compute_all_closure_stack_bounds,
     verify_product_contracts,
 }
 use native_lower.LoweredCallFacts;
@@ -353,64 +354,175 @@ struct PulledRtSummary {
 
 derive Clone, Copy for PulledRtSummary;
 
-fn has_exported_sym(products: *Vec<CguProduct<>>, sym: SymId) -> bool {
-    for i in 0usize..products.len() {
-        let p = products[i];
+const SYM_EMPTY_KEY: u32 = u32.MAX;
+
+fn next_pow2_min(n: usize, min_cap: usize) -> usize {
+    var cap = min_cap;
+    while cap < n {
+        cap = cap * 2usize;
+    }
+    cap
+}
+
+struct SymSet {
+    keys: Vec<u32>,
+    len: usize,
+}
+
+impl SymSet {
+    fn with_capacity(expected: usize) -> Self {
+        let cap = next_pow2_min(expected * 2usize + 1usize, 32usize);
+        var keys = Vec<u32>.with_capacity(cap);
+        for _ in 0usize..cap {
+            keys.push(SYM_EMPTY_KEY);
+        }
+        Self { keys: keys, len: 0usize }
+    }
+
+    fn grow(*self, new_cap: usize) {
+        var next = Vec<u32>.with_capacity(new_cap);
+        for _ in 0usize..new_cap {
+            next.push(SYM_EMPTY_KEY);
+        }
+        let mask = new_cap - 1usize;
+        for i in 0usize..self.keys.len() {
+            let k = self.keys.get(i).unwrap();
+            continue while k == SYM_EMPTY_KEY;
+            var slot = bit_and(k.wrapping_mul(0x9E37_79B9u32).as(usize), mask);
+            while next.get(slot).unwrap() != SYM_EMPTY_KEY {
+                slot = bit_and(slot + 1usize, mask);
+            }
+            next.set(slot, k);
+        }
+        self.keys.* = next;
+    }
+
+    fn insert(*self, sym: SymId) {
+        let k = sym.raw_u32();
+        return while k == SYM_EMPTY_KEY;
+        if (self.len.* + 1usize) * 2usize >= self.keys.len() {
+            self.grow(self.keys.len() * 2usize);
+        }
+        let mask = self.keys.len() - 1usize;
+        var slot = bit_and(k.wrapping_mul(0x9E37_79B9u32).as(usize), mask);
+        while true {
+            let cur = self.keys.get(slot).unwrap();
+            return while cur == k;
+            if cur == SYM_EMPTY_KEY {
+                self.keys.set(slot, k);
+                self.len.* += 1usize;
+                return;
+            }
+            slot = bit_and(slot + 1usize, mask);
+        }
+    }
+
+    fn contains(*self, sym: SymId) -> bool {
+        let k = sym.raw_u32();
+        return false while k == SYM_EMPTY_KEY or self.keys.is_empty();
+        let mask = self.keys.len() - 1usize;
+        var slot = bit_and(k.wrapping_mul(0x9E37_79B9u32).as(usize), mask);
+        while true {
+            let cur = self.keys.get(slot).unwrap();
+            return true while cur == k;
+            return false while cur == SYM_EMPTY_KEY;
+            slot = bit_and(slot + 1usize, mask);
+        }
+        false
+    }
+}
+
+struct SymIdxMap {
+    keys: Vec<u32>,
+    vals: Vec<u32>,
+}
+
+impl SymIdxMap {
+    fn with_capacity(expected: usize) -> Self {
+        let cap = next_pow2_min(expected * 2usize + 1usize, 32usize);
+        var keys = Vec<u32>.with_capacity(cap);
+        var vals = Vec<u32>.with_capacity(cap);
+        for _ in 0usize..cap {
+            keys.push(SYM_EMPTY_KEY);
+            vals.push(0u32);
+        }
+        Self { keys: keys, vals: vals }
+    }
+
+    fn insert_first(*self, sym: SymId, val: u32) {
+        let k = sym.raw_u32();
+        return while k == SYM_EMPTY_KEY;
+        let mask = self.keys.len() - 1usize;
+        var slot = bit_and(k.wrapping_mul(0x9E37_79B9u32).as(usize), mask);
+        while true {
+            let cur = self.keys.get(slot).unwrap();
+            return while cur == k;
+            if cur == SYM_EMPTY_KEY {
+                self.keys.set(slot, k);
+                self.vals.set(slot, val);
+                return;
+            }
+            slot = bit_and(slot + 1usize, mask);
+        }
+    }
+
+    fn get(*self, sym: SymId) -> ?u32 {
+        let k = sym.raw_u32();
+        return null while k == SYM_EMPTY_KEY or self.keys.is_empty();
+        let mask = self.keys.len() - 1usize;
+        var slot = bit_and(k.wrapping_mul(0x9E37_79B9u32).as(usize), mask);
+        while true {
+            let cur = self.keys.get(slot).unwrap();
+            return self.vals.get(slot).unwrap() while cur == k;
+            return null while cur == SYM_EMPTY_KEY;
+            slot = bit_and(slot + 1usize, mask);
+        }
+        null
+    }
+}
+
+struct RtSymIndex {
+    exported: SymSet,
+    imported: SymSet,
+}
+
+impl RtSymIndex {
+    fn from_products(products: *Vec<CguProduct<>>) -> Self {
+        let n = products.len();
+        var exported = SymSet.with_capacity(n + 16usize);
+        var imported = SymSet.with_capacity(n + 32usize);
+        for i in 0usize..n {
+            let p = products[i];
+            for ei in 0usize..p.header.exports.len() {
+                exported.insert(p.header.exports.get(ei).unwrap().name);
+            }
+            for ii in 0usize..p.header.imports.len() {
+                imported.insert(p.header.imports.get(ii).unwrap().symbol);
+            }
+        }
+        Self { exported: exported, imported: imported }
+    }
+
+    fn record_product(*self, p: *CguProduct<>) {
         for ei in 0usize..p.header.exports.len() {
-            return true while p.header.exports.get(ei).unwrap().name == sym;
+            self.exported.insert(p.header.exports.get(ei).unwrap().name);
         }
-    }
-    false
-}
-
-fn needs_rt_sym(products: *Vec<CguProduct<>>, target: SymId) -> bool {
-    return false while has_exported_sym(products, target);
-    for i in 0usize..products.len() {
-        let p = products[i];
         for ii in 0usize..p.header.imports.len() {
-            return true while p.header.imports.get(ii).unwrap().symbol == target;
+            self.imported.insert(p.header.imports.get(ii).unwrap().symbol);
         }
     }
-    false
+
+    fn has_exported(*self, sym: SymId) -> bool = self.exported.contains(sym);
+
+    fn needs(*self, sym: SymId) -> bool = not self.exported.contains(sym) and self.imported.contains(sym);
 }
 
-fn pull_rt_if_needed(
+fn push_rt_cgu_indexed(
     fc: *Fcu<>,
     products: *Vec<CguProduct<>>,
     pulled: *Vec<PulledRtSummary>,
-    sym_name: str,
-    decl_raw: u32,
-    sec_kind: SectionKind,
-    code_slice: Slice<u8>,
-) -> !DriverErr void
-where
-    requires separated(fc, products),
-    requires separated(fc, pulled),
-    requires separated(products, pulled),
-{
-    let sym = intern_rt_sym(fc, sym_name)!;
-    return while not needs_rt_sym(products, sym);
-    let frame = rt_min_frame_for(sym_name);
-    products
-        .push(
-            build_rt_code_cgu(
-                fc,
-                sym_name,
-                decl_raw,
-                sec_kind,
-                frame,
-                code_slice,
-                Vec<CompactReloc>.new(),
-                Vec<ImportedRef>.new(),
-            )!,
-        );
-    pulled.push(PulledRtSummary { sym: sym, frame_bytes: frame });
-}
-
-fn pull_rt_if_missing(
-    fc: *Fcu<>,
-    products: *Vec<CguProduct<>>,
-    pulled: *Vec<PulledRtSummary>,
+    rt_idx: *RtSymIndex,
+    sym: SymId,
     name: str,
     decl_raw: u32,
     sec_kind: SectionKind,
@@ -420,23 +532,24 @@ fn pull_rt_if_missing(
 where
     requires separated(fc, products),
     requires separated(fc, pulled),
+    requires separated(fc, rt_idx),
     requires separated(products, pulled),
+    requires separated(products, rt_idx),
+    requires separated(pulled, rt_idx),
 {
-    let sym = intern_rt_sym(fc, name)!;
-    return while has_exported_sym(products, sym);
-    products
-        .push(
-            build_rt_code_cgu(
-                fc,
-                name,
-                decl_raw,
-                sec_kind,
-                frame_bytes,
-                code_slice,
-                Vec<CompactReloc>.new(),
-                Vec<ImportedRef>.new(),
-            )!,
-        );
+    let prod =
+        build_rt_code_cgu(
+            fc,
+            name,
+            decl_raw,
+            sec_kind,
+            frame_bytes,
+            code_slice,
+            Vec<CompactReloc>.new(),
+            Vec<ImportedRef>.new(),
+        )!;
+    rt_idx.record_product(prod.ref);
+    products.push(prod);
     pulled.push(PulledRtSummary { sym: sym, frame_bytes: frame_bytes });
 }
 
@@ -444,380 +557,502 @@ fn pull_osdc_and_core_rt_cgus(
     fc: *Fcu<>,
     products: *Vec<CguProduct<>>,
     pulled: *Vec<PulledRtSummary>,
+    rt_idx: *RtSymIndex,
     uses_capturing_continuations: bool,
 ) -> !DriverErr void
 where
     requires separated(fc, products),
     requires separated(fc, pulled),
+    requires separated(fc, rt_idx),
     requires separated(products, pulled),
+    requires separated(products, rt_idx),
+    requires separated(pulled, rt_idx),
 {
     let sw_sym = intern_rt_sym(fc, "flurry_ctx_switch")!;
-    if uses_capturing_continuations or needs_rt_sym(products, sw_sym) {
-        let sw_bytes = flurry_ctx_switch_x86_64_bytes();
-        pull_rt_if_missing(
-            fc,
-            products,
-            pulled,
-            "flurry_ctx_switch",
-            0x7FFF_FFFDu32,
-            SectionKind.text_hot,
-            rt_min_frame_for("flurry_ctx_switch"),
-            sw_bytes.as_slice(),
-        )!;
-        let tr_bytes = flurry_ctx_trampoline_x86_64_bytes();
-        pull_rt_if_missing(
-            fc,
-            products,
-            pulled,
-            "flurry_ctx_trampoline",
-            0x7FFF_FFFCu32,
-            SectionKind.text_hot,
-            0u32,
-            tr_bytes.as_slice(),
-        )!;
-        let seed_bytes = flurry_ctx_seed_x86_64_bytes();
-        pull_rt_if_missing(
-            fc,
-            products,
-            pulled,
-            "flurry_ctx_seed",
-            0x7FFF_FFE7u32,
-            SectionKind.text_hot,
-            0u32,
-            seed_bytes.as_slice(),
-        )!;
+    if uses_capturing_continuations or rt_idx.needs(sw_sym) {
+        if not rt_idx.has_exported(sw_sym) {
+            let sw_bytes = flurry_ctx_switch_x86_64_bytes();
+            push_rt_cgu_indexed(
+                fc,
+                products,
+                pulled,
+                rt_idx,
+                sw_sym,
+                "flurry_ctx_switch",
+                0x7FFF_FFFDu32,
+                SectionKind.text_hot,
+                rt_min_frame_for("flurry_ctx_switch"),
+                sw_bytes.as_slice(),
+            )!;
+        }
+        let tr_sym = intern_rt_sym(fc, "flurry_ctx_trampoline")!;
+        if not rt_idx.has_exported(tr_sym) {
+            let tr_bytes = flurry_ctx_trampoline_x86_64_bytes();
+            push_rt_cgu_indexed(
+                fc,
+                products,
+                pulled,
+                rt_idx,
+                tr_sym,
+                "flurry_ctx_trampoline",
+                0x7FFF_FFFCu32,
+                SectionKind.text_hot,
+                0u32,
+                tr_bytes.as_slice(),
+            )!;
+        }
+        let seed_sym = intern_rt_sym(fc, "flurry_ctx_seed")!;
+        if not rt_idx.has_exported(seed_sym) {
+            let seed_bytes = flurry_ctx_seed_x86_64_bytes();
+            push_rt_cgu_indexed(
+                fc,
+                products,
+                pulled,
+                rt_idx,
+                seed_sym,
+                "flurry_ctx_seed",
+                0x7FFF_FFE7u32,
+                SectionKind.text_hot,
+                0u32,
+                seed_bytes.as_slice(),
+            )!;
+        }
     } else {
-        let seed_bytes = flurry_ctx_seed_x86_64_bytes();
-        pull_rt_if_needed(
-            fc,
-            products,
-            pulled,
-            "flurry_ctx_seed",
-            0x7FFF_FFE7u32,
-            SectionKind.text_hot,
-            seed_bytes.as_slice(),
-        )!;
+        let seed_sym = intern_rt_sym(fc, "flurry_ctx_seed")!;
+        if rt_idx.needs(seed_sym) {
+            let seed_bytes = flurry_ctx_seed_x86_64_bytes();
+            push_rt_cgu_indexed(
+                fc,
+                products,
+                pulled,
+                rt_idx,
+                seed_sym,
+                "flurry_ctx_seed",
+                0x7FFF_FFE7u32,
+                SectionKind.text_hot,
+                rt_min_frame_for("flurry_ctx_seed"),
+                seed_bytes.as_slice(),
+            )!;
+        }
     }
 
-    let noop_bytes = flurry_osdc_drop_noop_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled,
-        "flurry_osdc_drop_noop",
-        0x7FFF_FFE6u32,
-        SectionKind.text_cold,
-        noop_bytes.as_slice(),
-    )!;
-    let abort_bytes = flurry_runtime_abort_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled,
-        "flurry_runtime_abort",
-        0x7FFF_FFFBu32,
-        SectionKind.text_cold,
-        abort_bytes.as_slice(),
-    )!;
-    let probe_bytes = flurry_stack_probe_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled,
-        "flurry_stack_probe",
-        0x7FFF_FFFAu32,
-        SectionKind.text_normal,
-        probe_bytes.as_slice(),
-    )!;
+    let noop_sym = intern_rt_sym(fc, "flurry_osdc_drop_noop")!;
+    if rt_idx.needs(noop_sym) {
+        let noop_bytes = flurry_osdc_drop_noop_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            noop_sym,
+            "flurry_osdc_drop_noop",
+            0x7FFF_FFE6u32,
+            SectionKind.text_cold,
+            rt_min_frame_for("flurry_osdc_drop_noop"),
+            noop_bytes.as_slice(),
+        )!;
+    }
+    let abort_sym = intern_rt_sym(fc, "flurry_runtime_abort")!;
+    if rt_idx.needs(abort_sym) {
+        let abort_bytes = flurry_runtime_abort_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            abort_sym,
+            "flurry_runtime_abort",
+            0x7FFF_FFFBu32,
+            SectionKind.text_cold,
+            rt_min_frame_for("flurry_runtime_abort"),
+            abort_bytes.as_slice(),
+        )!;
+    }
+    let probe_sym = intern_rt_sym(fc, "flurry_stack_probe")!;
+    if rt_idx.needs(probe_sym) {
+        let probe_bytes = flurry_stack_probe_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            probe_sym,
+            "flurry_stack_probe",
+            0x7FFF_FFFAu32,
+            SectionKind.text_normal,
+            rt_min_frame_for("flurry_stack_probe"),
+            probe_bytes.as_slice(),
+        )!;
+    }
 }
 
 fn pull_syscall_rt_cgus(
     fc: *Fcu<>,
     products: *Vec<CguProduct<>>,
     pulled: *Vec<PulledRtSummary>,
+    rt_idx: *RtSymIndex,
 ) -> !DriverErr void
 where
     requires separated(fc, products),
     requires separated(fc, pulled),
+    requires separated(fc, rt_idx),
     requires separated(products, pulled),
+    requires separated(products, rt_idx),
+    requires separated(pulled, rt_idx),
 {
-    let sw = flurry_sys_write_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled,
-        "flurry_sys_write",
-        0x7FFF_FFF5u32,
-        .text_normal,
-        sw.as_slice(),
-    )!;
-    let sm = flurry_sys_mmap_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled,
-        "flurry_sys_mmap",
-        0x7FFF_FFF4u32,
-        .text_normal,
-        sm.as_slice(),
-    )!;
-    let su = flurry_sys_munmap_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled,
-        "flurry_sys_munmap",
-        0x7FFF_FFF3u32,
-        .text_normal,
-        su.as_slice(),
-    )!;
-    let sp = flurry_sys_mprotect_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled,
-        "flurry_sys_mprotect",
-        0x7FFF_FFF2u32,
-        .text_normal,
-        sp.as_slice(),
-    )!;
-    let se = flurry_sys_exit_group_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled,
-        "flurry_sys_exit_group",
-        0x7FFF_FFF1u32,
-        .text_cold,
-        se.as_slice(),
-    )!;
-    let st = flurry_sys_gettid_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled,
-        "flurry_sys_gettid",
-        0x7FFF_FFF0u32,
-        .text_normal,
-        st.as_slice(),
-    )!;
-
-    let sc0 = flurry_syscall0_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled,
-        "flurry_syscall0",
-        0x7FFF_FFEFu32,
-        .text_normal,
-        sc0.as_slice(),
-    )!;
-    let sc1 = flurry_syscall1_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled,
-        "flurry_syscall1",
-        0x7FFF_FFEEu32,
-        .text_normal,
-        sc1.as_slice(),
-    )!;
-    let sc2 = flurry_syscall2_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled,
-        "flurry_syscall2",
-        0x7FFF_FFEDu32,
-        .text_normal,
-        sc2.as_slice(),
-    )!;
-    let sc3 = flurry_syscall3_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled,
-        "flurry_syscall3",
-        0x7FFF_FFECu32,
-        .text_normal,
-        sc3.as_slice(),
-    )!;
-    let sc4 = flurry_syscall4_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled,
-        "flurry_syscall4",
-        0x7FFF_FFEBu32,
-        .text_normal,
-        sc4.as_slice(),
-    )!;
-    let sc5 = flurry_syscall5_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled,
-        "flurry_syscall5",
-        0x7FFF_FFEAu32,
-        .text_normal,
-        sc5.as_slice(),
-    )!;
-    let sc6 = flurry_syscall6_x86_64_bytes();
-    pull_rt_if_needed(
-        fc,
-        products,
-        pulled,
-        "flurry_syscall6",
-        0x7FFF_FFE9u32,
-        .text_normal,
-        sc6.as_slice(),
-    )!;
-}
-
-fn emit_lazy_mem_rt_cgu(
-    fc: *Fcu<>,
-    products: *Vec<CguProduct<>>,
-    pulled: *Vec<PulledRtSummary>,
-    sym: SymId,
-    name: str,
-    decl_raw: u32,
-    code_slice: Slice<u8>,
-) -> !DriverErr void
-where
-    requires separated(fc, products),
-    requires separated(fc, pulled),
-    requires separated(products, pulled),
-{
-    let frame = rt_min_frame_for(name);
-    let prod =
-        build_rt_code_cgu(
+    let s_write = intern_rt_sym(fc, "flurry_sys_write")!;
+    if rt_idx.needs(s_write) {
+        let b = flurry_sys_write_x86_64_bytes();
+        push_rt_cgu_indexed(
             fc,
-            name,
-            decl_raw,
-            SectionKind.text_hot,
-            frame,
-            code_slice,
-            Vec<CompactReloc>.new(),
-            Vec<ImportedRef>.new(),
+            products,
+            pulled,
+            rt_idx,
+            s_write,
+            "flurry_sys_write",
+            0x7FFF_FFF5u32,
+            .text_normal,
+            rt_min_frame_for("flurry_sys_write"),
+            b.as_slice(),
         )!;
-    products.push(prod);
-    pulled.push(PulledRtSummary { sym: sym, frame_bytes: frame });
+    }
+    let s_mmap = intern_rt_sym(fc, "flurry_sys_mmap")!;
+    if rt_idx.needs(s_mmap) {
+        let b = flurry_sys_mmap_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            s_mmap,
+            "flurry_sys_mmap",
+            0x7FFF_FFF4u32,
+            .text_normal,
+            rt_min_frame_for("flurry_sys_mmap"),
+            b.as_slice(),
+        )!;
+    }
+    let s_munmap = intern_rt_sym(fc, "flurry_sys_munmap")!;
+    if rt_idx.needs(s_munmap) {
+        let b = flurry_sys_munmap_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            s_munmap,
+            "flurry_sys_munmap",
+            0x7FFF_FFF3u32,
+            .text_normal,
+            rt_min_frame_for("flurry_sys_munmap"),
+            b.as_slice(),
+        )!;
+    }
+    let s_mprot = intern_rt_sym(fc, "flurry_sys_mprotect")!;
+    if rt_idx.needs(s_mprot) {
+        let b = flurry_sys_mprotect_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            s_mprot,
+            "flurry_sys_mprotect",
+            0x7FFF_FFF2u32,
+            .text_normal,
+            rt_min_frame_for("flurry_sys_mprotect"),
+            b.as_slice(),
+        )!;
+    }
+    let s_exit = intern_rt_sym(fc, "flurry_sys_exit_group")!;
+    if rt_idx.needs(s_exit) {
+        let b = flurry_sys_exit_group_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            s_exit,
+            "flurry_sys_exit_group",
+            0x7FFF_FFF1u32,
+            .text_cold,
+            rt_min_frame_for("flurry_sys_exit_group"),
+            b.as_slice(),
+        )!;
+    }
+    let s_gettid = intern_rt_sym(fc, "flurry_sys_gettid")!;
+    if rt_idx.needs(s_gettid) {
+        let b = flurry_sys_gettid_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            s_gettid,
+            "flurry_sys_gettid",
+            0x7FFF_FFF0u32,
+            .text_normal,
+            rt_min_frame_for("flurry_sys_gettid"),
+            b.as_slice(),
+        )!;
+    }
+
+    let s_sc0 = intern_rt_sym(fc, "flurry_syscall0")!;
+    if rt_idx.needs(s_sc0) {
+        let b = flurry_syscall0_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            s_sc0,
+            "flurry_syscall0",
+            0x7FFF_FFEFu32,
+            .text_normal,
+            rt_min_frame_for("flurry_syscall0"),
+            b.as_slice(),
+        )!;
+    }
+    let s_sc1 = intern_rt_sym(fc, "flurry_syscall1")!;
+    if rt_idx.needs(s_sc1) {
+        let b = flurry_syscall1_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            s_sc1,
+            "flurry_syscall1",
+            0x7FFF_FFEEu32,
+            .text_normal,
+            rt_min_frame_for("flurry_syscall1"),
+            b.as_slice(),
+        )!;
+    }
+    let s_sc2 = intern_rt_sym(fc, "flurry_syscall2")!;
+    if rt_idx.needs(s_sc2) {
+        let b = flurry_syscall2_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            s_sc2,
+            "flurry_syscall2",
+            0x7FFF_FFEDu32,
+            .text_normal,
+            rt_min_frame_for("flurry_syscall2"),
+            b.as_slice(),
+        )!;
+    }
+    let s_sc3 = intern_rt_sym(fc, "flurry_syscall3")!;
+    if rt_idx.needs(s_sc3) {
+        let b = flurry_syscall3_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            s_sc3,
+            "flurry_syscall3",
+            0x7FFF_FFECu32,
+            .text_normal,
+            rt_min_frame_for("flurry_syscall3"),
+            b.as_slice(),
+        )!;
+    }
+    let s_sc4 = intern_rt_sym(fc, "flurry_syscall4")!;
+    if rt_idx.needs(s_sc4) {
+        let b = flurry_syscall4_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            s_sc4,
+            "flurry_syscall4",
+            0x7FFF_FFEBu32,
+            .text_normal,
+            rt_min_frame_for("flurry_syscall4"),
+            b.as_slice(),
+        )!;
+    }
+    let s_sc5 = intern_rt_sym(fc, "flurry_syscall5")!;
+    if rt_idx.needs(s_sc5) {
+        let b = flurry_syscall5_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            s_sc5,
+            "flurry_syscall5",
+            0x7FFF_FFEAu32,
+            .text_normal,
+            rt_min_frame_for("flurry_syscall5"),
+            b.as_slice(),
+        )!;
+    }
+    let s_sc6 = intern_rt_sym(fc, "flurry_syscall6")!;
+    if rt_idx.needs(s_sc6) {
+        let b = flurry_syscall6_x86_64_bytes();
+        push_rt_cgu_indexed(
+            fc,
+            products,
+            pulled,
+            rt_idx,
+            s_sc6,
+            "flurry_syscall6",
+            0x7FFF_FFE9u32,
+            .text_normal,
+            rt_min_frame_for("flurry_syscall6"),
+            b.as_slice(),
+        )!;
+    }
 }
 
 fn pull_mem_ops_rt_cgus(
     fc: *Fcu<>,
     products: *Vec<CguProduct<>>,
     pulled: *Vec<PulledRtSummary>,
+    rt_idx: *RtSymIndex,
     use_avx2: bool,
 ) -> !DriverErr void
 where
     requires separated(fc, products),
     requires separated(fc, pulled),
+    requires separated(fc, rt_idx),
     requires separated(products, pulled),
+    requires separated(products, rt_idx),
+    requires separated(pulled, rt_idx),
 {
     let memcpy_sym = intern_rt_sym(fc, "flurry_memcpy")!;
-    if needs_rt_sym(products, memcpy_sym) {
+    if rt_idx.needs(memcpy_sym) {
         if use_avx2 {
             let bytes = flurry_memcpy_avx2_x86_64_bytes();
-            emit_lazy_mem_rt_cgu(
+            push_rt_cgu_indexed(
                 fc,
                 products,
                 pulled,
+                rt_idx,
                 memcpy_sym,
                 "flurry_memcpy",
                 0x7FFF_FFF9u32,
+                SectionKind.text_hot,
+                rt_min_frame_for("flurry_memcpy"),
                 bytes.as_slice(),
             )!;
         } else {
             let bytes = flurry_memcpy_baseline_x86_64_bytes();
-            emit_lazy_mem_rt_cgu(
+            push_rt_cgu_indexed(
                 fc,
                 products,
                 pulled,
+                rt_idx,
                 memcpy_sym,
                 "flurry_memcpy",
                 0x7FFF_FFF9u32,
+                SectionKind.text_hot,
+                rt_min_frame_for("flurry_memcpy"),
                 bytes.as_slice(),
             )!;
         }
     }
 
     let memmove_sym = intern_rt_sym(fc, "flurry_memmove")!;
-    if needs_rt_sym(products, memmove_sym) {
+    if rt_idx.needs(memmove_sym) {
         if use_avx2 {
             let bytes = flurry_memmove_avx2_x86_64_bytes();
-            emit_lazy_mem_rt_cgu(
+            push_rt_cgu_indexed(
                 fc,
                 products,
                 pulled,
+                rt_idx,
                 memmove_sym,
                 "flurry_memmove",
                 0x7FFF_FFF8u32,
+                SectionKind.text_hot,
+                rt_min_frame_for("flurry_memmove"),
                 bytes.as_slice(),
             )!;
         } else {
             let bytes = flurry_memmove_baseline_x86_64_bytes();
-            emit_lazy_mem_rt_cgu(
+            push_rt_cgu_indexed(
                 fc,
                 products,
                 pulled,
+                rt_idx,
                 memmove_sym,
                 "flurry_memmove",
                 0x7FFF_FFF8u32,
+                SectionKind.text_hot,
+                rt_min_frame_for("flurry_memmove"),
                 bytes.as_slice(),
             )!;
         }
     }
 
     let memset_sym = intern_rt_sym(fc, "flurry_memset")!;
-    if needs_rt_sym(products, memset_sym) {
+    if rt_idx.needs(memset_sym) {
         if use_avx2 {
             let bytes = flurry_memset_avx2_x86_64_bytes();
-            emit_lazy_mem_rt_cgu(
+            push_rt_cgu_indexed(
                 fc,
                 products,
                 pulled,
+                rt_idx,
                 memset_sym,
                 "flurry_memset",
                 0x7FFF_FFF7u32,
+                SectionKind.text_hot,
+                rt_min_frame_for("flurry_memset"),
                 bytes.as_slice(),
             )!;
         } else {
             let bytes = flurry_memset_baseline_x86_64_bytes();
-            emit_lazy_mem_rt_cgu(
+            push_rt_cgu_indexed(
                 fc,
                 products,
                 pulled,
+                rt_idx,
                 memset_sym,
                 "flurry_memset",
                 0x7FFF_FFF7u32,
+                SectionKind.text_hot,
+                rt_min_frame_for("flurry_memset"),
                 bytes.as_slice(),
             )!;
         }
     }
 
     let memcmp_sym = intern_rt_sym(fc, "flurry_memcmp")!;
-    if needs_rt_sym(products, memcmp_sym) {
+    if rt_idx.needs(memcmp_sym) {
         if use_avx2 {
             let bytes = flurry_memcmp_avx2_x86_64_bytes();
-            emit_lazy_mem_rt_cgu(
+            push_rt_cgu_indexed(
                 fc,
                 products,
                 pulled,
+                rt_idx,
                 memcmp_sym,
                 "flurry_memcmp",
                 0x7FFF_FFF6u32,
+                SectionKind.text_hot,
+                rt_min_frame_for("flurry_memcmp"),
                 bytes.as_slice(),
             )!;
         } else {
             let bytes = flurry_memcmp_baseline_x86_64_bytes();
-            emit_lazy_mem_rt_cgu(
+            push_rt_cgu_indexed(
                 fc,
                 products,
                 pulled,
+                rt_idx,
                 memcmp_sym,
                 "flurry_memcmp",
                 0x7FFF_FFF6u32,
+                SectionKind.text_hot,
+                rt_min_frame_for("flurry_memcmp"),
                 bytes.as_slice(),
             )!;
         }
@@ -841,16 +1076,19 @@ where
     requires separated(fc, products),
 {
     var pulled = Vec<PulledRtSummary>.new();
+    var rt_idx = RtSymIndex.from_products(products);
     if entry_sym is sym? do {
         let start_sym = intern_rt_sym(fc, "_start")!;
-        if not has_exported_sym(products, start_sym) {
-            products.push(build_rt_start_cgu(fc, sym)!);
+        if not rt_idx.has_exported(start_sym) {
+            let start_prod = build_rt_start_cgu(fc, sym)!;
+            rt_idx.record_product(start_prod.ref);
+            products.push(start_prod);
             pulled.push(PulledRtSummary { sym: start_sym, frame_bytes: rt_min_frame_for("_start") });
         }
     }
-    pull_osdc_and_core_rt_cgus(fc, products, pulled.ref, uses_capturing_continuations)!;
-    pull_syscall_rt_cgus(fc, products, pulled.ref)!;
-    pull_mem_ops_rt_cgus(fc, products, pulled.ref, use_avx2)!;
+    pull_osdc_and_core_rt_cgus(fc, products, pulled.ref, rt_idx.ref, uses_capturing_continuations)!;
+    pull_syscall_rt_cgus(fc, products, pulled.ref, rt_idx.ref)!;
+    pull_mem_ops_rt_cgus(fc, products, pulled.ref, rt_idx.ref, use_avx2)!;
     pulled
 }
 
@@ -868,7 +1106,15 @@ fn certify_user_closure_bounds(
     let n_user = metas.len();
     let n_rt = pulled_rt.len();
 
-    var nodes = Vec<ClosureFnFacts>.new();
+    var sym_to_node = SymIdxMap.with_capacity(n_user + n_rt);
+    for ui in 0usize..n_user {
+        sym_to_node.insert_first(metas[ui].sym.*, ui.as(u32));
+    }
+    for ri in 0usize..n_rt {
+        sym_to_node.insert_first(pulled_rt[ri].*.sym, (n_user + ri).as(u32));
+    }
+
+    var nodes = Vec<ClosureFnFacts>.with_capacity(n_user + n_rt);
     var edges = Vec<ClosureCallEdge>.new();
 
     for i in 0usize..n_user {
@@ -878,22 +1124,7 @@ fn certify_user_closure_bounds(
 
         for ii in 0usize..m.import_syms.len() {
             let imp = m.import_syms.get(ii).unwrap();
-            var matched: ?u32 = null;
-            for ui in 0usize..n_user {
-                if metas[ui].sym.* == imp {
-                    matched = ui.as(u32);
-                    break;
-                }
-            }
-            if matched.is_none() {
-                for ri in 0usize..n_rt {
-                    if pulled_rt[ri].*.sym == imp {
-                        matched = (n_user + ri).as(u32);
-                        break;
-                    }
-                }
-            }
-            if matched is target_idx? do {
+            if sym_to_node.get(imp) is target_idx? do {
                 edges
                     .push(
                         ClosureCallEdge {
@@ -959,12 +1190,13 @@ fn certify_user_closure_bounds(
             );
     }
 
+    let closures = compute_all_closure_stack_bounds(nodes.as_slice(), edges.as_slice());
     for i in 0usize..n_user {
         let m = metas[i];
         let guard = facts.begin_flight(m.atom_id.*)! {
             e => return error codegen.failure(fc, m.decl.*, "backend reflection", e.description()),
         }
-        let closure = compute_closure_stack_bound(i, nodes.as_slice(), edges.as_slice());
+        let closure = closures.get(i).unwrap();
 
         -- Enforce monotonic `CertifiedBound` against actual machine frame bytes.
         if m.max_frame_bound.* is limit? do {
