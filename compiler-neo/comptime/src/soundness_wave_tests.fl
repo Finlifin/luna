@@ -1,0 +1,359 @@
+{-
+    Ported Stage-0 P0 `comptime_vm` soundness wave regressions (`PASS_LEVEL_PARITY.md` §2):
+    - Wave 15 (`Issue 0172`): `ensures` postcondition enforcement across Tier 0, Tier 1,
+      and memoized calls (failed `ensures` MUST NEVER memoize); `requires` evaluation fault
+      propagation (`DivideByZero` MUST NOT be swallowed into `ContractViolation`).
+    - Wave 18 (`Issue 0183`): `'bitvec` (`RawOp.take_view`) on negative signed integers
+      (`i8`, `i16`, `i24`, `i32`, `i64`, `i128` incl. `MIN`) and IEEE floats (`f16`, `bf16`,
+      `f32`, `f64`), plus reverse `BitVec<W>` conversions via BOTH `BitConvert` (`sub=0`) and
+      `PrimitiveConvert` (`sub=6`, `.as(T)`) across Tier 0 and Tier 1.
+-}
+use engine.{
+    ComptimeErr,
+    VmBudget,
+    compile_body_to_bc,
+    comptime_host_observe,
+    comptime_side_effect,
+    eval_bytecode,
+    eval_tier0,
+}
+use luna_base.{DeclId, Digest128, SymId, TargetSpec}
+use luna_body_ir.{BodyContracts, BodyIr, BodyIrBuilder, LocalMeta, RawOp, pack_sub}
+use luna_fcu.{Fcu, Observation, PerThread}
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
+use memo.{ComptimeMemo, eval_memoized}
+use std.prelude.*;
+
+fn ty(t: TermId) -> TypeRef = TypeRef.pure_core(t);
+
+fn eval_with_args(
+    pool: *SemanticPool,
+    body: *BodyIr,
+    args: Slice<TermId>,
+    bc: bool,
+) -> !ComptimeErr TermId {
+    var budget = VmBudget.default_budget();
+    if bc {
+        let code = compile_body_to_bc(body)!;
+        return eval_bytecode(pool, code.ref, args, budget.ref)# {
+            comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+            comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+        }
+    }
+    eval_tier0(pool, body, args, budget.ref)# {
+        comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+        comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+}
+
+fn eval_no_args(pool: *SemanticPool, body: *BodyIr, bc: bool) -> !ComptimeErr TermId {
+    let empty = Vec<TermId>.new();
+    eval_with_args(pool, body, empty.as_slice(), bc)
+}
+
+fn param_meta(t: TermId, is_param: bool) -> LocalMeta =
+    LocalMeta {
+        name: SymId.empty,
+        ty: ty(t),
+        is_mutable: false,
+        is_comptime: true,
+        is_param: is_param,
+        is_env_param: false,
+    }
+
+-- pure comptime fn lie_pos(x: i32) -> result: i32 where ensures result > 0 { x - 100 }
+fn build_lie_pos_body() -> BodyIr {
+    var b = BodyIrBuilder.new(DeclId.new(101u32).unwrap());
+    let ti32 = ty(TermId.ty_i32);
+    let x_loc = b.push_local(param_meta(TermId.ty_i32, true)).unwrap();
+    let res_loc = b.push_local(param_meta(TermId.ty_i32, false)).unwrap();
+
+    let res_ref = b.local_read(res_loc).unwrap();
+    let zero = b.push_expr(RawOp.lit_i64, 0u64, ti32);
+    let post = b.binary(RawOp.int_gt, res_ref, zero, ty(TermId.ty_bool)).unwrap();
+
+    var c = BodyContracts.EMPTY;
+    c.result_local = res_loc;
+    c.ensures_exprs = b.push_exprs([post].as_slice()).unwrap();
+    b.set_contracts(c).unwrap();
+
+    let x_ref = b.local_read(x_loc).unwrap();
+    let hundred = b.push_expr(RawOp.lit_i64, 100u64, ti32);
+    let root = b.binary(RawOp.int_sub, x_ref, hundred, ti32).unwrap();
+    b.finish(root).unwrap()
+}
+
+-- pure comptime fn bad_req(d: i32) -> i32 where requires (10 / d) == 5 { 42 }
+fn build_div_requires_body() -> BodyIr {
+    var b = BodyIrBuilder.new(DeclId.new(102u32).unwrap());
+    let ti32 = ty(TermId.ty_i32);
+    let d_loc = b.push_local(param_meta(TermId.ty_i32, true)).unwrap();
+
+    let ten = b.push_expr(RawOp.lit_i64, 10u64, ti32);
+    let d_ref = b.local_read(d_loc).unwrap();
+    let quot = b.binary(RawOp.int_div_trunc, ten, d_ref, ti32).unwrap();
+    let five = b.push_expr(RawOp.lit_i64, 5u64, ti32);
+    let pre = b.binary(RawOp.int_eq, quot, five, ty(TermId.ty_bool)).unwrap();
+
+    var c = BodyContracts.EMPTY;
+    c.requires_exprs = b.push_exprs([pre].as_slice()).unwrap();
+    b.set_contracts(c).unwrap();
+
+    let root = b.push_expr(RawOp.lit_i64, 42u64, ti32);
+    b.finish(root).unwrap()
+}
+
+fn eval_memo_once(
+    cache: *ComptimeMemo,
+    pt: *PerThread<fc>,
+    body: *BodyIr,
+    args: Slice<TermId>,
+    rev: Digest128,
+    deps: Slice<Observation>,
+) -> !ComptimeErr TermId where quote fc: *Fcu {
+    var budget = VmBudget.default_budget();
+    eval_memoized(cache, pt, body, args, budget.ref, rev, deps)# {
+        comptime_host_observe(_req, _k) => error ComptimeErr.HostFailed,
+        comptime_side_effect(_op) => error ComptimeErr.HostFailed,
+    }
+}
+
+test wave15_issue_0172_ensures_checked_across_tiers_and_never_memoized {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let body = build_lie_pos_body();
+    let bad_arg = [fc.ref.pool.alloc_term(RawTermTag.val_int, 1u32)];
+    let ok_arg = [fc.ref.pool.alloc_term(RawTermTag.val_int, 142u32)];
+    let expected = fc.ref.pool.alloc_term(RawTermTag.val_int, 42u32);
+
+    for bc in [false, true] {
+        std
+            .panic
+            .assert(
+                eval_with_args(fc.ref.pool, body.ref, bad_arg.as_slice(), bc)
+                    matches error ComptimeErr.ContractViolation,
+            );
+        std
+            .panic
+            .assert_eq(eval_with_args(fc.ref.pool, body.ref, ok_arg.as_slice(), bc).unwrap(), expected);
+    }
+
+    -- Memoization MUST NOT cache a failed `ensures` call, and MUST still reject on retry.
+    var pt = PerThread<fc.ref>.new(0u8);
+    var cache = ComptimeMemo.new();
+    let deps = Vec<Observation>.new();
+    let rev = Digest128.fast_hash_str("wave15.lie_pos");
+
+    for _attempt in 0usize..2usize {
+        let failed = eval_memo_once(cache.ref, pt.ref, body.ref, bad_arg.as_slice(), rev, deps.as_slice());
+        std.panic.assert(failed matches error ComptimeErr.ContractViolation);
+        std.panic.assert_eq(cache.len(), 0usize);
+    }
+
+    let cached = eval_memo_once(cache.ref, pt.ref, body.ref, ok_arg.as_slice(), rev, deps.as_slice());
+    std.panic.assert_eq(cached.unwrap(), expected);
+    std.panic.assert_eq(cache.len(), 1usize);
+}
+
+test wave15_issue_0172_requires_div_zero_propagated_across_both_tiers {
+    var pool = SemanticPool.new();
+    let body = build_div_requires_body();
+    let zero_arg = [pool.alloc_term(RawTermTag.val_int, 0u32)];
+    let five_arg = [pool.alloc_term(RawTermTag.val_int, 5u32)];
+    let two_arg = [pool.alloc_term(RawTermTag.val_int, 2u32)];
+    let expected = pool.alloc_term(RawTermTag.val_int, 42u32);
+
+    for bc in [false, true] {
+        -- d = 0: `10 / 0` MUST propagate DivideByZero instead of ContractViolation.
+        std
+            .panic
+            .assert(
+                eval_with_args(pool.ref, body.ref, zero_arg.as_slice(), bc)
+                    matches error ComptimeErr.DivideByZero,
+            );
+
+        -- d = 5: `(10 / 5) == 5` is false -> ContractViolation.
+        std
+            .panic
+            .assert(
+                eval_with_args(pool.ref, body.ref, five_arg.as_slice(), bc)
+                    matches error ComptimeErr.ContractViolation,
+            );
+
+        -- d = 2: `(10 / 2) == 5` is true -> 42.
+        std.panic.assert_eq(eval_with_args(pool.ref, body.ref, two_arg.as_slice(), bc).unwrap(), expected);
+    }
+}
+
+fn bitvec_ty(pool: *SemanticPool, width: u32) -> TermId =
+    pool.alloc_term(RawTermTag.primitive_bitvec, width);
+
+fn read_int_u64(pool: *SemanticPool, term: TermId) -> u64 {
+    let tag = pool.tag_of(term);
+    if tag == RawTermTag.val_int {
+        return pool.data_of(term).as(u64);
+    }
+    std.panic.assert_eq(tag, RawTermTag.val_int_big);
+    let len = pool.extra_slice(term).len_usize();
+    let lo = if len > 1usize { pool.extra_word(term, 1usize).unwrap().as(u64) } else { 0u64 }
+    let hi = if len > 2usize { pool.extra_word(term, 2usize).unwrap().as(u64) } else { 0u64 }
+    lo + (hi << 32u32)
+}
+
+fn read_signed_i64(pool: *SemanticPool, term: TermId) -> i64 {
+    let tag = pool.tag_of(term);
+    if tag == RawTermTag.val_int {
+        return pool.data_of(term)'bitvec.as(i32).as(i64);
+    }
+    std.panic.assert_eq(tag, RawTermTag.val_int_big);
+    let neg = pool.extra_word(term, 0usize).unwrap() >= 0x8000_0000u32;
+    let mag = read_int_u64(pool, term);
+    if neg {
+        return i64.MIN while mag == 0x8000_0000_0000_0000u64;
+        -(mag.as(i64))
+    } else {
+        mag.as(i64)
+    }
+}
+
+fn build_int_takebits_and_convert(
+    lit_bits: u64,
+    src_ty: TermId,
+    bv_ty: TermId,
+    dst_ty: TermId,
+    conv_sub: u8,
+) -> BodyIr {
+    var b = BodyIrBuilder.new(DeclId.new(103u32).unwrap());
+    let lit = b.push_expr(RawOp.lit_i64, lit_bits, ty(src_ty));
+    let bv = b.push_expr(RawOp.take_view, lit.raw_u32().as(u64), ty(bv_ty));
+    let out = b.push_expr(RawOp.unary_conv, pack_sub(conv_sub, bv.raw_u32()), ty(dst_ty));
+    b.finish(out).unwrap()
+}
+
+test wave18_issue_0183_negative_signed_ints_to_bitvec_and_back_in_both_tiers {
+    var pool = SemanticPool.new();
+    let cases =
+        [
+            ((-1i64), 8u32, TermId.ty_i8, TermId.ty_u8, 0xFFu64),
+            ((-128i64), 8u32, TermId.ty_i8, TermId.ty_u8, 0x80u64),
+            ((-1i64), 16u32, TermId.ty_i16, TermId.ty_u16, 0xFFFFu64),
+            ((-32768i64), 16u32, TermId.ty_i16, TermId.ty_u16, 0x8000u64),
+            ((-1i64), 32u32, TermId.ty_i32, TermId.ty_u32, 0xFFFF_FFFFu64),
+            ((i32.MIN.as(i64)), 32u32, TermId.ty_i32, TermId.ty_u32, 0x8000_0000u64),
+            ((-1i64), 64u32, TermId.ty_i64, TermId.ty_u64, u64.MAX),
+            (i64.MIN, 64u32, TermId.ty_i64, TermId.ty_u64, 0x8000_0000_0000_0000u64),
+        ];
+
+    for idx in 0usize..cases.len() {
+        let (val, width, s_ty, u_ty, expected_u) = cases[idx].*;
+        let bv_ty = bitvec_ty(pool.ref, width);
+        let raw_bits = val'bitvec.as(u64);
+
+        -- Both BitConvert (`sub=0`) and PrimitiveConvert (`.as(T)`, `sub=6`) must match across Tier 0 & Tier 1.
+        for sub in [0u8, 6u8] {
+            let to_u = build_int_takebits_and_convert(raw_bits, s_ty, bv_ty, u_ty, sub);
+            let to_s = build_int_takebits_and_convert(raw_bits, s_ty, bv_ty, s_ty, sub);
+            for bc in [false, true] {
+                let u_term = eval_no_args(pool.ref, to_u.ref, bc).unwrap();
+                std.panic.assert_eq(read_int_u64(pool.ref, u_term), expected_u);
+
+                let s_term = eval_no_args(pool.ref, to_s.ref, bc).unwrap();
+                std.panic.assert_eq(read_signed_i64(pool.ref, s_term), val);
+            }
+        }
+    }
+
+    -- Non-power-of-two signed width: (-1: i24)'bitvec -> BitVec<24> == 0x00FF_FFFF.
+    let i24_ty = pool.integer_type(24u16, true).unwrap();
+    let bv24_ty = bitvec_ty(pool.ref, 24u32);
+    var b24 = BodyIrBuilder.new(DeclId.new(104u32).unwrap());
+    let neg1 = b24.push_expr(RawOp.lit_i64, (-1i64)'bitvec.as(u64), ty(i24_ty));
+    let bv24 = b24.push_expr(RawOp.take_view, neg1.raw_u32().as(u64), ty(bv24_ty));
+    let body24 = b24.finish(bv24).unwrap();
+    for bc in [false, true] {
+        let term = eval_no_args(pool.ref, body24.ref, bc).unwrap();
+        std.panic.assert_eq(pool.tag_of(term), RawTermTag.val_bitvec);
+        std.panic.assert_eq(pool.extra_word(term, 0usize).unwrap(), 24u32);
+        std.panic.assert_eq(pool.extra_word(term, 1usize).unwrap(), 0x00FF_FFFFu32);
+    }
+
+    -- i128.MIN -> BitVec<128> -> u128 / i128 round-trip via both BitConvert and PrimitiveConvert.
+    let min128_words = [0x8000_0004u32, 0u32, 0u32, 0u32, 0x8000_0000u32];
+    let min128_term = pool.intern_checked(RawTermTag.val_int_big, 0u32, min128_words.as_slice()).unwrap();
+    let bv128_ty = bitvec_ty(pool.ref, 128u32);
+    for sub in [0u8, 6u8] {
+        var bu = BodyIrBuilder.new(DeclId.new(105u32).unwrap());
+        let src_u = bu.push_expr(RawOp.comptime_value, min128_term.raw_u32().as(u64), ty(TermId.ty_i128));
+        let bv_u = bu.push_expr(RawOp.take_view, src_u.raw_u32().as(u64), ty(bv128_ty));
+        let out_u = bu.push_expr(RawOp.unary_conv, pack_sub(sub, bv_u.raw_u32()), ty(TermId.ty_u128));
+        let body_u = bu.finish(out_u).unwrap();
+
+        var bs = BodyIrBuilder.new(DeclId.new(106u32).unwrap());
+        let src_s = bs.push_expr(RawOp.comptime_value, min128_term.raw_u32().as(u64), ty(TermId.ty_i128));
+        let bv_s = bs.push_expr(RawOp.take_view, src_s.raw_u32().as(u64), ty(bv128_ty));
+        let out_s = bs.push_expr(RawOp.unary_conv, pack_sub(sub, bv_s.raw_u32()), ty(TermId.ty_i128));
+        let body_s = bs.finish(out_s).unwrap();
+
+        for bc in [false, true] {
+            let u_term = eval_no_args(pool.ref, body_u.ref, bc).unwrap();
+            std.panic.assert_eq(pool.tag_of(u_term), RawTermTag.val_int_big);
+            std.panic.assert_eq(pool.extra_word(u_term, 0usize).unwrap(), 4u32);
+            std.panic.assert_eq(pool.extra_word(u_term, 4usize).unwrap(), 0x8000_0000u32);
+
+            let s_term = eval_no_args(pool.ref, body_s.ref, bc).unwrap();
+            std.panic.assert_eq(s_term, min128_term);
+        }
+    }
+
+    -- Out-of-width negative integer (-129: i16 -> BitVec<8>) must reject cleanly.
+    var b_bad = BodyIrBuilder.new(DeclId.new(107u32).unwrap());
+    let neg129 = b_bad.push_expr(RawOp.lit_i64, (-129i64)'bitvec.as(u64), ty(TermId.ty_i16));
+    let bad_bv = b_bad.push_expr(RawOp.take_view, neg129.raw_u32().as(u64), ty(bitvec_ty(pool.ref, 8u32)));
+    let body_bad = b_bad.finish(bad_bv).unwrap();
+    for bc in [false, true] {
+        std.panic.assert(eval_no_args(pool.ref, body_bad.ref, bc) matches error ComptimeErr.InvalidValue);
+    }
+}
+
+test wave18_issue_0183_ieee_floats_to_bitvec_and_back_in_both_tiers {
+    var pool = SemanticPool.new();
+    let cases =
+        [
+            (RawOp.lit_f16, 0x3E00u64, 16u32, TermId.ty_f16, TermId.ty_u16),
+            (RawOp.lit_bf16, 0xBFC0u64, 16u32, TermId.ty_bf16, TermId.ty_u16),
+            (RawOp.lit_f32, 0x3FC0_0000u64, 32u32, TermId.ty_f32, TermId.ty_u32),
+            (RawOp.lit_f64, 0x3FF8_0000_0000_0000u64, 64u32, TermId.ty_f64, TermId.ty_u64),
+        ];
+
+    for idx in 0usize..cases.len() {
+        let (lit_op, raw_bits, width, f_ty, u_ty) = cases[idx].*;
+        let bv_ty = bitvec_ty(pool.ref, width);
+
+        -- Reference expected float term.
+        var bref = BodyIrBuilder.new(DeclId.new(108u32).unwrap());
+        let ref_e = bref.push_expr(lit_op, raw_bits, ty(f_ty));
+        let ref_body = bref.finish(ref_e).unwrap();
+        let expected_float = eval_no_args(pool.ref, ref_body.ref, false).unwrap();
+
+        for sub in [0u8, 6u8] {
+            var bu = BodyIrBuilder.new(DeclId.new(109u32).unwrap());
+            let lu = bu.push_expr(lit_op, raw_bits, ty(f_ty));
+            let bvu = bu.push_expr(RawOp.take_view, lu.raw_u32().as(u64), ty(bv_ty));
+            let out_u = bu.push_expr(RawOp.unary_conv, pack_sub(sub, bvu.raw_u32()), ty(u_ty));
+            let body_u = bu.finish(out_u).unwrap();
+
+            var bf = BodyIrBuilder.new(DeclId.new(110u32).unwrap());
+            let lf = bf.push_expr(lit_op, raw_bits, ty(f_ty));
+            let bvf = bf.push_expr(RawOp.take_view, lf.raw_u32().as(u64), ty(bv_ty));
+            let out_f = bf.push_expr(RawOp.unary_conv, pack_sub(sub, bvf.raw_u32()), ty(f_ty));
+            let body_f = bf.finish(out_f).unwrap();
+
+            for bc in [false, true] {
+                let u_term = eval_no_args(pool.ref, body_u.ref, bc).unwrap();
+                std.panic.assert_eq(read_int_u64(pool.ref, u_term), raw_bits);
+
+                let f_term = eval_no_args(pool.ref, body_f.ref, bc).unwrap();
+                std.panic.assert_eq(f_term, expected_float);
+            }
+        }
+    }
+}

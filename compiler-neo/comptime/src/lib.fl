@@ -41,4 +41,5 @@ pub use meta_session.{
 }
 use meta_tests;
 use object_tests;
+use soundness_wave_tests;
 use text_tests;

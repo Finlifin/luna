@@ -661,14 +661,17 @@ impl Vm {
             88u8..=90u8 or 92u8..=96u8 => self.vector_op(f, i, tail),
             91u8 => {
                 let src = self.get(f, y)!;
-                if x == 0u32 and (self.pool.*.tag_of(i.ty) matches .nominal or .nominal_nullary) {
+                let is_bits = x == 0u32 or src.arena_kind() == arena.ArenaObjKind.BIT_VEC.raw;
+                if is_bits and (self.pool.*.tag_of(i.ty) matches .nominal or .nominal_nullary) {
                     return self.enum_from_bits(src, i.ty)#;
                 }
-                return self.convert_bits(src, i.ty) while x == 0u32;
 
                 -- Pointer-sized integers use the compilation target, not
                 -- the host word size. This observation disables replay.
                 let dest = self.layout_integer(i.ty)#!;
+                if is_bits {
+                    return self.convert_bits(src, dest);
+                }
                 self.convert_numeric(src, dest)
             },
 
