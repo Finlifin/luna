@@ -345,50 +345,62 @@ where
             return error X86CodegenErr.MalformedFlowGraph;
         }
         let disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
-        let base_r = self.try_get_val_vreg(base_v, RegClass.gpr64)!;
-        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
         let bslot = base_v.slot_index();
+        let elide_addr = self.is_addr_only_fused(out_slot);
         if self.sib_base_of(base_v) is sb? do {
             if checked_add_disp(self.node_sib_disp.get(bslot).unwrap(), disp) is nd? do {
                 let si = self.node_sib_idx.get(bslot).unwrap().unwrap();
                 let sc = self.node_sib_scale.get(bslot).unwrap();
+                self.try_ensure_node(out_slot)!;
                 self.node_sib_base.set(out_slot, sb);
                 self.node_sib_idx.set(out_slot, si);
                 self.node_sib_scale.set(out_slot, sc);
                 self.node_sib_disp.set(out_slot, nd);
-                self.try_emit_lea_sib_op(insts, dst, sb, si, sc.as(i32), nd, false)!;
+                if not elide_addr {
+                    let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+                    self.try_emit_lea_sib_op(insts, dst, sb, si, sc.as(i32), nd, false)!;
+                }
                 return;
             }
         }
         if self.ptr_field_base_of(base_v) is pb? do {
             if checked_add_disp(self.node_ptr_field_disp.get(bslot).unwrap(), disp) is nd? do {
+                self.try_ensure_node(out_slot)!;
                 self.node_ptr_field_base.set(out_slot, pb);
                 self.node_ptr_field_disp.set(out_slot, nd);
-                let ops =
-                    [
-                        MachOperand.def_reg(dst, RegClass.gpr64),
-                        MachOperand.use_reg(pb, RegClass.gpr64),
-                        MachOperand.imm_i32(nd),
-                    ];
-                let id = self.func.try_push_inst(X86MachOp.lea_disp.code(), ops.as_slice())! {
-                    _ => return error X86CodegenErr.MachIrFailure,
+                if not elide_addr {
+                    let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+                    let ops =
+                        [
+                            MachOperand.def_reg(dst, RegClass.gpr64),
+                            MachOperand.use_reg(pb, RegClass.gpr64),
+                            MachOperand.imm_i32(nd),
+                        ];
+                    let id = self.func.try_push_inst(X86MachOp.lea_disp.code(), ops.as_slice())! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(id)!;
                 }
-                insts.try_push(id)!;
                 return;
             }
         }
+        let base_r = self.try_get_val_vreg(base_v, RegClass.gpr64)!;
+        self.try_ensure_node(out_slot)!;
         self.node_ptr_field_base.set(out_slot, base_r);
         self.node_ptr_field_disp.set(out_slot, disp);
-        let ops =
-            [
-                MachOperand.def_reg(dst, RegClass.gpr64),
-                MachOperand.use_reg(base_r, RegClass.gpr64),
-                MachOperand.imm_i32(disp),
-            ];
-        let id = self.func.try_push_inst(X86MachOp.lea_disp.code(), ops.as_slice())! {
-            _ => return error X86CodegenErr.MachIrFailure,
+        if not elide_addr {
+            let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+            let ops =
+                [
+                    MachOperand.def_reg(dst, RegClass.gpr64),
+                    MachOperand.use_reg(base_r, RegClass.gpr64),
+                    MachOperand.imm_i32(disp),
+                ];
+            let id = self.func.try_push_inst(X86MachOp.lea_disp.code(), ops.as_slice())! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id)!;
         }
-        insts.try_push(id)!;
     }
 
     fn try_lower_ptr_elem(
@@ -413,27 +425,30 @@ where
         }
         let elem_sz = graph.packet_aux(pkt, 0usize).unwrap_or(8u32);
         let disp = graph.packet_aux(pkt, 1usize).unwrap_or(0u32)'bitvec.as(i32);
-        let raw_base_r = self.try_get_val_vreg(base_v, RegClass.gpr64)!;
         let idx_r = self.try_get_val_vreg(idx_v, RegClass.gpr64)!;
-        let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
         let bslot = base_v.slot_index();
         let (base_r, total_disp) = if self.ptr_field_base_of(base_v) is pb? do {
             if checked_add_disp(self.node_ptr_field_disp.get(bslot).unwrap(), disp) is nd? do {
                 (pb, nd)
             } else {
-                (raw_base_r, disp)
+                (self.try_get_val_vreg(base_v, RegClass.gpr64)!, disp)
             }
         } else {
-            (raw_base_r, disp)
+            (self.try_get_val_vreg(base_v, RegClass.gpr64)!, disp)
         }
         if elem_sz == 1u32 or elem_sz == 2u32 or elem_sz == 4u32 or elem_sz == 8u32 {
             -- Record SIB components so subsequent `mem_load`/`mem_store`/`simd_mem` folds into `[base + idx*scale + disp]`!
+            self.try_ensure_node(out_slot)!;
             self.node_sib_base.set(out_slot, base_r);
             self.node_sib_idx.set(out_slot, idx_r);
             self.node_sib_scale.set(out_slot, elem_sz.as(u8));
             self.node_sib_disp.set(out_slot, total_disp);
-            self.try_emit_lea_sib_op(insts, dst, base_r, idx_r, elem_sz.as(i32), total_disp, false)!;
+            if not self.is_addr_only_fused(out_slot) {
+                let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+                self.try_emit_lea_sib_op(insts, dst, base_r, idx_r, elem_sz.as(i32), total_disp, false)!;
+            }
         } else {
+            let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
             let scaled = self.func.try_new_vreg(RegClass.gpr64)! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
@@ -899,10 +914,47 @@ where
             0u16
         }
 
-        -- Direct `vec256` store to 16B/32B memory slot (zero GPR64/YMM class collision!).
+        -- Direct `vec256` store to 16B/32B memory slot (with SIB folding + zero GPR64/YMM class collision!).
         if width_hint == 16u32 or width_hint == 32u32 {
             if self.lookup_existing_val_vreg(val_v) is vv? do {
                 if self.func.vreg_class(vv) == RegClass.vec256 {
+                    var vf = MachInstFlags.empty();
+                    vf.has_mem_write = true;
+                    if self.sib_base_of(ptr_v) is sb? do {
+                        if
+                            checked_add_disp(
+                                self.node_sib_disp.get(ptr_slot).unwrap(),
+                                extra_disp,
+                            ) is sdisp? do
+                        {
+                            let si = self.node_sib_idx.get(ptr_slot).unwrap().unwrap();
+                            let sc = self.node_sib_scale.get(ptr_slot).unwrap();
+                            let sib_vop = if width_hint == 16u32 {
+                                X86MachOp.vmovdqu_mx_sib
+                            } else {
+                                X86MachOp.vmovdqu_my_sib
+                            }
+                            let vid = self
+                                .func
+                                .try_push_inst(
+                                    sib_vop.code(),
+                                    [
+                                        MachOperand.use_reg(sb, RegClass.gpr64),
+                                        MachOperand.use_reg(si, RegClass.gpr64),
+                                        MachOperand.use_reg(vv, RegClass.vec256),
+                                        MachOperand.imm_i32(sc.as(i32)),
+                                        MachOperand.imm_i32(sdisp),
+                                    ]
+                                        .as_slice(),
+                                    .flags = vf,
+                                    .mem_chain = mem_chain,
+                                )! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            insts.try_push(vid)!;
+                            return;
+                        }
+                    }
                     let (base_r, total_disp) = if self.ptr_field_base_of(ptr_v) is pb? do {
                         if
                             checked_add_disp(
@@ -917,8 +969,6 @@ where
                     } else {
                         (self.try_get_val_vreg(ptr_v, RegClass.gpr64)!, extra_disp)
                     }
-                    var vf = MachInstFlags.empty();
-                    vf.has_mem_write = true;
                     let vop = if width_hint == 16u32 { X86MachOp.vmovdqu_mx } else { X86MachOp.vmovdqu_my }
                     let vid = self
                         .func

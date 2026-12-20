@@ -173,6 +173,18 @@ where
         self.try_alu_rr(true, 0x85u8, lhs, rhs)
     }
 
+    pub fn try_test_rr32(*self, lhs: Gpr64, rhs: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_alu_rr(false, 0x85u8, lhs, rhs)
+    }
+
     pub fn try_add_ri32(*self, dst: Gpr64, imm: i32) -> !AllocErr void
     where
         outcomes

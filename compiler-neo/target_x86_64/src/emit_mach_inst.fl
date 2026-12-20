@@ -827,6 +827,14 @@ where
                 )!;
             true
         },
+        .test_rr32 => {
+            code
+                .try_test_rr32(
+                    resolve_operand_gpr(func, ops[0usize].*)!,
+                    resolve_operand_gpr(func, ops[1usize].*)!,
+                )!;
+            true
+        },
         .setcc_r8 => {
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let cc = CondCode.from_u8(ops[1usize].*.payload.as(u8)).unwrap_or(CondCode.e);
@@ -954,6 +962,16 @@ where
             code.try_vmovq_xr(dst.as_xmm(), lo)!;
             code.try_vpinsrq_xxri(dst.as_xmm(), dst.as_xmm(), hi, 1u8)!;
             code.try_vinserti128_yyxi(dst, dst, dst.as_xmm(), 1u8)!;
+            true
+        },
+        .vpxor_zero_x => {
+            let dst = resolve_operand_ymm(func, ops[0usize].*)!;
+            code.try_vpxor_xxx(dst.as_xmm(), dst.as_xmm(), dst.as_xmm())!;
+            true
+        },
+        .vpcmpeqd_ones_y => {
+            let dst = resolve_operand_ymm(func, ops[0usize].*)!;
+            code.try_vpcmpeqd_yyy(dst, dst, dst)!;
             true
         },
         .vpcmpeqb_yyy

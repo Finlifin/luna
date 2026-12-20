@@ -164,9 +164,49 @@ where
         let v0? = graph.packet_val_in(pkt, 0usize) else { return error X86CodegenErr.MalformedFlowGraph; }
         when {
             sub == 0u32 => {
-                -- `0=splat`: scalar gpr64 -> vec256 via `vpbroadcast{b,w,d,q}_yr`.
-                let s_r = self.try_get_val_vreg(v0, RegClass.gpr64)!;
+                -- `0=splat`: dependency-breaking `vpxor xmm,xmm,xmm` for zero, `vpcmpeqd` for all-ones,
+                -- else scalar gpr64 -> vec256 via `vpbroadcast{b,w,d,q}_yr`.
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
+                if self.node_const_u64_of(v0) is cv? do {
+                    let lane_mask = when {
+                        lane_bits >= 64u32 => 0xFFFF_FFFF_FFFF_FFFFu64,
+                        lane_bits >= 32u32 => 0xFFFF_FFFFu64,
+                        lane_bits >= 16u32 => 0xFFFFu64,
+                        else => 0xFFu64,
+                    }
+                    let masked = builtin.math.bit_and(cv, lane_mask);
+                    if masked == 0u64 {
+                        var zf = MachInstFlags.empty();
+                        zf.is_remat = true;
+                        let zid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.vpxor_zero_x.code(),
+                                [MachOperand.def_reg(dst, RegClass.vec256)].as_slice(),
+                                .flags = zf,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(zid)!;
+                        return;
+                    }
+                    if masked == lane_mask {
+                        var of = MachInstFlags.empty();
+                        of.is_remat = true;
+                        let oid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.vpcmpeqd_ones_y.code(),
+                                [MachOperand.def_reg(dst, RegClass.vec256)].as_slice(),
+                                .flags = of,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(oid)!;
+                        return;
+                    }
+                }
+                let s_r = self.try_get_val_vreg(v0, RegClass.gpr64)!;
                 let bc_op = when {
                     lane_bits >= 64u32 => X86MachOp.vpbroadcastq_yr,
                     lane_bits >= 32u32 => X86MachOp.vpbroadcastd_yr,
@@ -228,22 +268,20 @@ where
                 self.node_is_zext32.set(out_slot, true);
             },
             sub == 17u32 => {
-                -- `17=bit_not`: `vpcmpeqb ones, s, s; vpxor dst, s, ones`.
+                -- `17=bit_not`: dependency-breaking `vpcmpeqd ones, ones, ones; vpxor dst, s, ones`.
                 let s_v = self.try_get_val_as_vec256(insts, v0)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 let ones = self.func.try_new_vreg(RegClass.vec256)! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
+                var of = MachInstFlags.empty();
+                of.is_remat = true;
                 let id0 = self
                     .func
                     .try_push_inst(
-                        X86MachOp.vpcmpeqb_yyy.code(),
-                        [
-                            MachOperand.def_reg(ones, RegClass.vec256),
-                            MachOperand.use_reg(s_v, RegClass.vec256),
-                            MachOperand.use_reg(s_v, RegClass.vec256),
-                        ]
-                            .as_slice(),
+                        X86MachOp.vpcmpeqd_ones_y.code(),
+                        [MachOperand.def_reg(ones, RegClass.vec256)].as_slice(),
+                        .flags = of,
                     )! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
@@ -747,6 +785,22 @@ where
             sub >= 1u32 and sub <= 12u32 or sub == 40u32 or sub == 41u32 => {
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
+                }
+                if sub == 6u32 and v0 == v1 {
+                    let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
+                    var zf = MachInstFlags.empty();
+                    zf.is_remat = true;
+                    let zid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.vpxor_zero_x.code(),
+                            [MachOperand.def_reg(dst, RegClass.vec256)].as_slice(),
+                            .flags = zf,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(zid)!;
+                    return;
                 }
                 let a_v = self.try_get_val_as_vec256(insts, v0)!;
                 let b_v = self.try_get_val_as_vec256(insts, v1)!;

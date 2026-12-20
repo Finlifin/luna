@@ -242,11 +242,13 @@ where
     block_zext32_vals: Vec<u32, .A = A, .allocator = alloc>,
     block_zext32_vregs: Vec<VReg, .A = A, .allocator = alloc>,
 
-    -- Pre-analysis: branch-only `scalar_cmp` elision, single-use `shl 32` / `mask32` fusion, and `region_out`.
+    -- Pre-analysis: branch-only `scalar_cmp` elision, single-use `shl 32` / `mask32` / `scaled` / `addr` fusion, and `region_out`.
     node_use_count: Vec<u32, .A = A, .allocator = alloc>,
     node_branch_use_count: Vec<u32, .A = A, .allocator = alloc>,
     node_shl32_fusible_use_count: Vec<u32, .A = A, .allocator = alloc>,
     node_mask32_fusible_use_count: Vec<u32, .A = A, .allocator = alloc>,
+    node_scaled_fold_use_count: Vec<u32, .A = A, .allocator = alloc>,
+    node_addr_fold_use_count: Vec<u32, .A = A, .allocator = alloc>,
     node_max_region_out: Vec<u32, .A = A, .allocator = alloc>,
     region_extra_owner: Vec<usize, .A = A, .allocator = alloc>,
     region_extra_idx: Vec<usize, .A = A, .allocator = alloc>,
@@ -623,6 +625,21 @@ where
         let u = self.node_use_count.get(slot).unwrap();
         let f = self.node_mask32_fusible_use_count.get(slot).unwrap();
         u == 1u32 and f == 1u32
+    }
+
+    fn is_scaled_only_fused(*self, slot: usize) -> bool {
+        return false while slot >= self.node_use_count.len()
+            or slot >= self.node_scaled_fold_use_count.len();
+        let u = self.node_use_count.get(slot).unwrap();
+        let f = self.node_scaled_fold_use_count.get(slot).unwrap();
+        u > 0u32 and u == f
+    }
+
+    fn is_addr_only_fused(*self, slot: usize) -> bool {
+        return false while slot >= self.node_use_count.len() or slot >= self.node_addr_fold_use_count.len();
+        let u = self.node_use_count.get(slot).unwrap();
+        let f = self.node_addr_fold_use_count.get(slot).unwrap();
+        u > 0u32 and u == f
     }
 
     fn try_emit_lea_sib_op(

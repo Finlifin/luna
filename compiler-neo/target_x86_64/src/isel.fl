@@ -241,6 +241,9 @@ pub enum X86MachOp {
     vperm2i128_yyyi = 211,
     vpshufd_yyi = 212,
     vmov_imm128_dup_yrr = 213,
+    vpxor_zero_x = 214,
+    vpcmpeqd_ones_y = 215,
+    test_rr32 = 216,
 }
 
 derive Clone, Copy, Eq, Debug for X86MachOp;
@@ -466,6 +469,9 @@ impl X86MachOp {
             .vperm2i128_yyyi => "x86.vperm2i128_yyyi",
             .vpshufd_yyi => "x86.vpshufd_yyi",
             .vmov_imm128_dup_yrr => "x86.vmov_imm128_dup_yrr",
+            .vpxor_zero_x => "x86.vpxor_zero_x",
+            .vpcmpeqd_ones_y => "x86.vpcmpeqd_ones_y",
+            .test_rr32 => "x86.test_rr32",
         }
     }
 }
@@ -547,6 +553,8 @@ where
         node_branch_use_count: Vec<u32, .A = A, .allocator = alloc>.new(),
         node_shl32_fusible_use_count: Vec<u32, .A = A, .allocator = alloc>.new(),
         node_mask32_fusible_use_count: Vec<u32, .A = A, .allocator = alloc>.new(),
+        node_scaled_fold_use_count: Vec<u32, .A = A, .allocator = alloc>.new(),
+        node_addr_fold_use_count: Vec<u32, .A = A, .allocator = alloc>.new(),
         node_max_region_out: Vec<u32, .A = A, .allocator = alloc>.new(),
         region_extra_owner: Vec<usize, .A = A, .allocator = alloc>.new(),
         region_extra_idx: Vec<usize, .A = A, .allocator = alloc>.new(),

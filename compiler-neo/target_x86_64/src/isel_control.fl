@@ -187,6 +187,39 @@ where
                     cmp_flags.is_macro_fusible = true;
                     cmp_flags.defs_flags = true;
                     if self.node_cmp_imm.get(cslot).unwrap() is imm? do {
+                        if imm == 0i32 and (br_cc == CondCode.e or br_cc == CondCode.ne) {
+                            -- Macro-fused `test r, r; jz/jnz` (2B `test_rr32` for `vpmovmskb`/`is_zext32`!).
+                            let test_op = if is_w32 { X86MachOp.test_rr32 } else { X86MachOp.test_rr64 }
+                            let tid = self
+                                .func
+                                .try_push_inst(
+                                    test_op.code(),
+                                    [
+                                        MachOperand.use_reg(l_r, RegClass.gpr64),
+                                        MachOperand.use_reg(l_r, RegClass.gpr64),
+                                    ]
+                                        .as_slice(),
+                                    .flags = cmp_flags,
+                                )! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            var jflags = MachInstFlags.empty();
+                            jflags.is_terminator = true;
+                            jflags.uses_flags = true;
+                            let jop = if br_cc == CondCode.e { X86MachOp.jcc_z } else { X86MachOp.jcc_nz }
+                            let jid = self
+                                .func
+                                .try_push_inst(
+                                    jop.code(),
+                                    [MachOperand.branch_target(target_bb)].as_slice(),
+                                    .flags = jflags,
+                                )! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            insts.try_push(tid)!;
+                            insts.try_push(jid)!;
+                            return;
+                        }
                         let cid = self
                             .func
                             .try_push_inst(
@@ -243,10 +276,11 @@ where
             var tflags = MachInstFlags.empty();
             tflags.is_macro_fusible = true;
             tflags.defs_flags = true;
+            let test_op = if self.is_zext32_val(cond_v) { X86MachOp.test_rr32 } else { X86MachOp.test_rr64 }
             let tid = self
                 .func
                 .try_push_inst(
-                    X86MachOp.test_rr64.code(),
+                    test_op.code(),
                     [
                         MachOperand.use_reg(cond_r, RegClass.gpr64),
                         MachOperand.use_reg(cond_r, RegClass.gpr64),
@@ -1439,6 +1473,8 @@ where
                             if
                                 trow.nodes.len_usize() == 0usize
                                     and erow.nodes.len_usize() == 0usize
+                                    and trow.args.len_usize() == 0usize
+                                    and erow.args.len_usize() == 0usize
                                     and trow.results.len_usize() == 1usize
                                     and erow.results.len_usize() == 1usize
                             {
@@ -1446,11 +1482,31 @@ where
                                     if graph.extra_word(erow.results.start_usize()) is ew? do {
                                         if FlowValId.new(tw) is tfv? do {
                                             if FlowValId.new(ew) is efv? do {
-                                                let t_r = self.try_get_val_vreg(tfv, RegClass.gpr64)!;
-                                                let e_r = self.try_get_val_vreg(efv, RegClass.gpr64)!;
-                                                let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
-                                                self.try_emit_cond_cmov(bb.insts, cond_v, dst, t_r, e_r)!;
-                                                did_cmov = true;
+                                                let t_is_vec =
+                                                    self
+                                                        .lookup_existing_val_vreg(tfv)
+                                                        .map(|v| self.func.vreg_class(v) == RegClass.vec256)
+                                                        .unwrap_or(false);
+                                                let e_is_vec =
+                                                    self
+                                                        .lookup_existing_val_vreg(efv)
+                                                        .map(|v| self.func.vreg_class(v) == RegClass.vec256)
+                                                        .unwrap_or(false);
+                                                if not t_is_vec and not e_is_vec {
+                                                    let t_r = self.try_get_val_vreg(tfv, RegClass.gpr64)!;
+                                                    let e_r = self.try_get_val_vreg(efv, RegClass.gpr64)!;
+                                                    let dst =
+                                                        self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
+                                                    self
+                                                        .try_emit_cond_cmov(
+                                                            bb.insts,
+                                                            cond_v,
+                                                            dst,
+                                                            t_r,
+                                                            e_r,
+                                                        )!;
+                                                    did_cmov = true;
+                                                }
                                             }
                                         }
                                     }
@@ -1465,6 +1521,25 @@ where
         if not did_cmov {
             let then_rid? = then_rid_opt else { return error X86CodegenErr.MalformedFlowGraph; }
             let else_rid? = else_rid_opt else { return error X86CodegenErr.MalformedFlowGraph; }
+
+            -- Pre-bind `vec256` branch region args so vector values stay in YMM registers across `gamma_branch`!
+            for arm_rid in [then_rid, else_rid] {
+                if graph.region_row(arm_rid) is arow? do {
+                    for ai in 0usize..arow.args.len_usize() {
+                        if graph.packet_val_in(pkt, 1usize + ai) is av? do {
+                            if self.lookup_existing_val_vreg(av) is avr? do {
+                                if self.func.vreg_class(avr) == RegClass.vec256 {
+                                    if graph.extra_word(arow.args.start_usize() + ai) is raw_a? do {
+                                        if FlowValId.new(raw_a) is afv? do {
+                                            let _ = self.try_get_val_vreg(afv, RegClass.vec256)!;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let (t_entry, t_exit, t_spl) =
                 self.try_lower_region_to_mach(graph, then_rid, loop_depth, is_cold)!;
             let (e_entry, e_exit, e_spl) =
@@ -1520,10 +1595,13 @@ where
             try_add_block_pred(self.func, e_entry, bb.cur_bb.*)!;
             try_add_block_pred(self.func, t_entry, bb.cur_bb.*)!;
 
-            -- Wire optional single or multi-output (`region_out`) SSA merge results into `join_bb`.
+            -- Wire optional single or multi-output (`region_out`) SSA merge results into `join_bb`
+            -- preserving `RegClass.vec256` for vector results (zero stack round-trip!).
             var join_params = Vec<VReg, .A = A, .allocator = alloc>.new();
             var t_edge = Vec<VReg, .A = A, .allocator = alloc>.new();
             var e_edge = Vec<VReg, .A = A, .allocator = alloc>.new();
+            var t_tail_insts = Vec<MachInstId, .A = A, .allocator = alloc>.new();
+            var e_tail_insts = Vec<MachInstId, .A = A, .allocator = alloc>.new();
             if graph.region_row(then_rid) is trow? do {
                 if graph.region_row(else_rid) is erow? do {
                     let avail_res = trow.results.len_usize().min(erow.results.len_usize());
@@ -1533,18 +1611,44 @@ where
                             if graph.extra_word(erow.results.start_usize() + ri) is ew? do {
                                 if FlowValId.new(tw) is tfv? do {
                                     if FlowValId.new(ew) is efv? do {
-                                        let pv = if ri == 0usize {
-                                            self.try_get_node_vreg(out_slot, RegClass.gpr64)!
+                                        let t_is_vec =
+                                            self
+                                                .lookup_existing_val_vreg(tfv)
+                                                .map(|v| self.func.vreg_class(v) == RegClass.vec256)
+                                                .unwrap_or(false);
+                                        let e_is_vec =
+                                            self
+                                                .lookup_existing_val_vreg(efv)
+                                                .map(|v| self.func.vreg_class(v) == RegClass.vec256)
+                                                .unwrap_or(false);
+                                        let rc = if t_is_vec or e_is_vec {
+                                            RegClass.vec256
                                         } else {
-                                            let ev = self.func.try_new_vreg(RegClass.gpr64)! {
+                                            RegClass.gpr64
+                                        }
+                                        let pv = if ri == 0usize {
+                                            self.try_get_node_vreg(out_slot, rc)!
+                                        } else {
+                                            let ev = self.func.try_new_vreg(rc)! {
                                                 _ => return error X86CodegenErr.MachIrFailure,
                                             }
                                             self.try_record_region_extra_out(out_slot, ri, ev)!;
                                             ev
                                         }
                                         join_params.try_push(pv)!;
-                                        t_edge.try_push(self.try_get_val_vreg(tfv, RegClass.gpr64)!)!;
-                                        e_edge.try_push(self.try_get_val_vreg(efv, RegClass.gpr64)!)!;
+                                        if rc == RegClass.vec256 {
+                                            t_edge
+                                                .try_push(
+                                                    self.try_get_val_as_vec256(t_tail_insts.ref, tfv)!,
+                                                )!;
+                                            e_edge
+                                                .try_push(
+                                                    self.try_get_val_as_vec256(e_tail_insts.ref, efv)!,
+                                                )!;
+                                        } else {
+                                            t_edge.try_push(self.try_get_val_vreg(tfv, RegClass.gpr64)!)!;
+                                            e_edge.try_push(self.try_get_val_vreg(efv, RegClass.gpr64)!)!;
+                                        }
                                     }
                                 }
                             }
@@ -1564,10 +1668,11 @@ where
                     )! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
+                t_tail_insts.try_push(tj)!;
                 try_patch_block_tail(
                     self.func,
                     t_exit,
-                    [tj].as_slice(),
+                    t_tail_insts.as_slice(),
                     [join_bb].as_slice(),
                     t_edge.as_slice(),
                 )!;
@@ -1583,10 +1688,11 @@ where
                     )! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
+                e_tail_insts.try_push(ej)!;
                 try_patch_block_tail(
                     self.func,
                     e_exit,
-                    [ej].as_slice(),
+                    e_tail_insts.as_slice(),
                     [join_bb].as_slice(),
                     e_edge.as_slice(),
                 )!;
@@ -2095,6 +2201,26 @@ where
         let body_rid? = FlowRegionId.new(body_raw) else { return error X86CodegenErr.MalformedFlowGraph; }
         let body_row? = graph.region_row(body_rid) else { return error X86CodegenErr.MalformedFlowGraph; }
 
+        -- Pre-bind loop-carried `RegClass.vec256` accumulator params before lowering `body_rid`
+        -- so vector accumulators stay in coalesced YMM registers with ZERO stack traffic or `vmovdqu` copies!
+        var loop_param_is_vec = Vec<bool, .A = A, .allocator = alloc>.new();
+        for ai in 0usize..body_row.args.len_usize() {
+            var is_vec = false;
+            if graph.packet_val_in(pkt, ai) is init_fv? do {
+                if self.lookup_existing_val_vreg(init_fv) is init_vr? do {
+                    if self.func.vreg_class(init_vr) == RegClass.vec256 {
+                        is_vec = true;
+                        if graph.extra_word(body_row.args.start_usize() + ai) is raw_a? do {
+                            if FlowValId.new(raw_a) is afv? do {
+                                let _ = self.try_get_val_vreg(afv, RegClass.vec256)!;
+                            }
+                        }
+                    }
+                }
+            }
+            loop_param_is_vec.try_push(is_vec)!;
+        }
+
         let (b_entry, b_exit, b_spl) =
             self.try_lower_region_to_mach(graph, body_rid, loop_depth + 1u16, is_cold)!;
         let exit_bb = self
@@ -2103,7 +2229,18 @@ where
             _ => return error X86CodegenErr.MachIrFailure,
         }
 
-        -- Preheader `bb.cur_bb.*` -> `b_entry` with initial loop-carried bb.edge_args.
+        -- Preheader `bb.cur_bb.*` -> `b_entry` with initial loop-carried bb.edge_args (coerced BEFORE `jmp`!).
+        let n_loop_params = self.func.block_param_slice(b_entry).len();
+        for ai in 0usize..n_loop_params {
+            if graph.packet_val_in(pkt, ai) is init_fv? do {
+                let want_vec = ai < loop_param_is_vec.len() and loop_param_is_vec.get(ai).unwrap();
+                if want_vec {
+                    bb.edge_args.try_push(self.try_get_val_as_vec256(bb.insts, init_fv)!)!;
+                } else {
+                    bb.edge_args.try_push(self.try_get_val_vreg(init_fv, RegClass.gpr64)!)!;
+                }
+            }
+        }
         var br_flags = MachInstFlags.empty();
         br_flags.is_terminator = true;
         let enter_j = self
@@ -2117,12 +2254,6 @@ where
         }
         bb.insts.try_push(enter_j)!;
         bb.succs.try_push(b_entry)!;
-        let n_loop_params = self.func.block_param_slice(b_entry).len();
-        for ai in 0usize..n_loop_params {
-            if graph.packet_val_in(pkt, ai) is init_fv? do {
-                bb.edge_args.try_push(self.try_get_val_vreg(init_fv, RegClass.gpr64)!)!;
-            }
-        }
         self
             .func
             .try_set_block_contents(
@@ -2137,7 +2268,8 @@ where
         }
         try_add_block_pred(self.func, b_entry, bb.cur_bb.*)!;
 
-        -- Wire single or multi-output (`region_out`) loop outputs (`body_row.results[1 + ci]`) into `exit_bb`.
+        -- Wire single or multi-output (`region_out`) loop outputs (`body_row.results[1 + ci]`) into `exit_bb`
+        -- preserving `RegClass.vec256` for vector loop accumulators!
         var exit_params = Vec<VReg, .A = A, .allocator = alloc>.new();
         var exit_preds = Vec<MachBlockId, .A = A, .allocator = alloc>.new();
         var exit_edge_vals = Vec<VReg, .A = A, .allocator = alloc>.new();
@@ -2148,17 +2280,22 @@ where
         for ri in 0usize..th_want {
             if graph.extra_word(res_base + 1usize + ri) is out_raw? do {
                 if FlowValId.new(out_raw) is out_fv? do {
+                    let out_rc =
+                        self
+                            .lookup_existing_val_vreg(out_fv)
+                            .and_then(|v| self.func.vreg_class(v))
+                            .unwrap_or(RegClass.gpr64);
                     let pv = if ri == 0usize {
-                        self.try_get_node_vreg(out_slot, RegClass.gpr64)!
+                        self.try_get_node_vreg(out_slot, out_rc)!
                     } else {
-                        let ev = self.func.try_new_vreg(RegClass.gpr64)! {
+                        let ev = self.func.try_new_vreg(out_rc)! {
                             _ => return error X86CodegenErr.MachIrFailure,
                         }
                         self.try_record_region_extra_out(out_slot, ri, ev)!;
                         ev
                     }
                     exit_params.try_push(pv)!;
-                    exit_edge_vals.try_push(self.try_get_val_vreg(out_fv, RegClass.gpr64)!)!;
+                    exit_edge_vals.try_push(self.try_get_val_vreg(out_fv, out_rc)!)!;
                 }
             }
         }
@@ -2168,6 +2305,29 @@ where
             try_add_block_pred(self.func, b_entry, b_exit)!;
             exit_preds.try_push(b_exit)!;
             var back_insts = Vec<MachInstId, .A = A, .allocator = alloc>.new();
+            var back_edge_args = Vec<VReg, .A = A, .allocator = alloc>.new();
+            for ai in 0usize..n_loop_params {
+                if 1usize + ai < res_len {
+                    if graph.extra_word(res_base + 1usize + ai) is next_raw? do {
+                        if FlowValId.new(next_raw) is next_fv? do {
+                            let want_vec =
+                                ai < loop_param_is_vec.len() and loop_param_is_vec.get(ai).unwrap();
+                            if want_vec {
+                                back_edge_args
+                                    .try_push(self.try_get_val_as_vec256(back_insts.ref, next_fv)!)!;
+                            } else {
+                                back_edge_args
+                                    .try_push(
+                                        self.try_get_val_as_gpr64_or_vec_slot(back_insts.ref, next_fv)!,
+                                    )!;
+                            }
+                        }
+                    }
+                }
+            }
+            for ei in 0usize..exit_edge_vals.len() {
+                back_edge_args.try_push(exit_edge_vals.get(ei).unwrap())!;
+            }
             var emitted_back_br = false;
             if res_len > 0usize {
                 if graph.extra_word(res_base) is pred_raw? do {
@@ -2203,19 +2363,6 @@ where
             }
             back_insts.try_push(exit_j)!;
 
-            var back_edge_args = Vec<VReg, .A = A, .allocator = alloc>.new();
-            for ai in 0usize..n_loop_params {
-                if 1usize + ai < res_len {
-                    if graph.extra_word(res_base + 1usize + ai) is next_raw? do {
-                        if FlowValId.new(next_raw) is next_fv? do {
-                            back_edge_args.try_push(self.try_get_val_vreg(next_fv, RegClass.gpr64)!)!;
-                        }
-                    }
-                }
-            }
-            for ei in 0usize..exit_edge_vals.len() {
-                back_edge_args.try_push(exit_edge_vals.get(ei).unwrap())!;
-            }
             try_patch_block_tail(
                 self.func,
                 b_exit,

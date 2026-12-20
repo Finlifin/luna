@@ -855,7 +855,17 @@ where
         let y3 = YmmReg.from_u8(3u8).unwrap();
         when {
             sub == 0u32 => {
-                let s_guard = self.try_load_val(self.val_slot_of(v0))!;
+                let v0_slot = self.val_slot_of(v0);
+                self.try_ensure_slot(v0_slot)!;
+                let sl0 = self.slots.get(v0_slot).unwrap();
+                if sl0.is_const_int() and self.const_vals.get(sl0.aux.as(usize)).unwrap_or(1u64) == 0u64 {
+                    let dst_off = self.ensure_vec_home_off(out_slot)!;
+                    self.code.try_vpxor_xxx(y0.as_xmm(), y0.as_xmm(), y0.as_xmm())!;
+                    map_tpde_enc(self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y0))!;
+                    self.last_written_slot.* = out_slot;
+                    return;
+                }
+                let s_guard = self.try_load_val(v0_slot)!;
                 let dst_off = self.ensure_vec_home_off(out_slot) match {
                     o! => o,
                     error e => {

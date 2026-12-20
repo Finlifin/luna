@@ -35,6 +35,20 @@ where
     hot.data
 }
 
+pure fn is_safe_small_disp(d: i32) -> bool = d >= -16_777_216i32 and d <= 16_777_216i32;
+
+fn flow_const_i32_small(graph: *FlowGraph<.A = FA, .allocator = fa>, fv: FlowValId) -> ?i32
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    let raw? = flow_const_u64(graph, fv) else { return null; }
+    return null while not (raw <= 0x7FFF_FFFFu64 or raw >= 0xFFFF_FFFF_8000_0000u64);
+    let d = raw'bitvec[0..32].as(i32);
+    if is_safe_small_disp(d) { d } else { null }
+}
+
 pure fn is_mask32_fusable_binop(op: FlowIntBinOp) -> bool {
     op match {
         .int_add or .int_sub or .int_mul or .bit_and or .bit_or or .bit_xor or .bit_shl => true,
@@ -527,12 +541,16 @@ where
         self.node_branch_use_count.try_reserve(n_nodes)!;
         self.node_shl32_fusible_use_count.try_reserve(n_nodes)!;
         self.node_mask32_fusible_use_count.try_reserve(n_nodes)!;
+        self.node_scaled_fold_use_count.try_reserve(n_nodes)!;
+        self.node_addr_fold_use_count.try_reserve(n_nodes)!;
         self.node_max_region_out.try_reserve(n_nodes)!;
         for _ in 0usize..n_nodes {
             self.node_use_count.try_push(0u32)!;
             self.node_branch_use_count.try_push(0u32)!;
             self.node_shl32_fusible_use_count.try_push(0u32)!;
             self.node_mask32_fusible_use_count.try_push(0u32)!;
+            self.node_scaled_fold_use_count.try_push(0u32)!;
+            self.node_addr_fold_use_count.try_push(0u32)!;
             self.node_max_region_out.try_push(0u32)!;
         }
 
@@ -608,5 +626,274 @@ where
         }
 
         self.try_preanalyze_ext32_fixpoint(graph, n_nodes)!;
+        self.preanalyze_sib_and_scale_elision(graph, n_nodes);
+    }
+
+    fn is_elidable_scaled_val(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        fv: FlowValId,
+        n_nodes: usize,
+    ) -> bool
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        return false while fv.is_region_arg();
+        let s = fv.slot_index();
+        return false while s >= n_nodes or self.is_mask32_only_fused(s);
+        let nid? = FlowNodeId.from_index(s) else { return false; }
+        let hot? = graph.hot_row(nid) else { return false; }
+        return false while hot.flags.is_dead or not hot.flags.no_trap or hot.op != .int_binary;
+        let pkt? = graph.decode_packet(nid) else { return false; }
+        let bop? = graph.packet_aux(pkt, 0usize).and_then(|c| FlowIntBinOp.from_code(c)) else {
+            return false;
+        }
+        let lv? = graph.packet_val_in(pkt, 0usize) else { return false; }
+        let rv? = graph.packet_val_in(pkt, 1usize) else { return false; }
+        if bop == .bit_shl {
+            return false while flow_const_u64(graph, lv).is_some();
+            if flow_const_u64(graph, rv) is sh? do {
+                return sh == 1u64 or sh == 2u64 or sh == 3u64;
+            }
+            return false;
+        }
+        if bop == .int_mul {
+            let lc = flow_const_u64(graph, lv);
+            let rc = flow_const_u64(graph, rv);
+            if rc is f? do {
+                return lc.is_none() and (f == 2u64 or f == 4u64 or f == 8u64);
+            }
+            if lc is f? do {
+                return rc.is_none() and (f == 2u64 or f == 4u64 or f == 8u64);
+            }
+        }
+        false
+    }
+
+    fn is_elidable_addr_val(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        fv: FlowValId,
+        n_nodes: usize,
+        allow_chained_ptr_field: bool,
+    ) -> bool
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        return false while fv.is_region_arg();
+        let s = fv.slot_index();
+        return false while s >= n_nodes or self.is_mask32_only_fused(s);
+        let nid? = FlowNodeId.from_index(s) else { return false; }
+        let hot? = graph.hot_row(nid) else { return false; }
+        return false while hot.flags.is_dead or not hot.flags.no_trap;
+        let pkt? = graph.decode_packet(nid) else { return false; }
+        hot.op match {
+            .ptr_elem => {
+                let elem_sz = graph.packet_aux(pkt, 0usize).unwrap_or(8u32);
+                let disp = graph.packet_aux(pkt, 1usize).unwrap_or(0u32)'bitvec.as(i32);
+                return false while not ((elem_sz == 1u32
+                    or elem_sz == 2u32
+                    or elem_sz == 4u32
+                    or elem_sz == 8u32)
+                    and is_safe_small_disp(disp));
+                let bv? = graph.packet_val_in(pkt, 0usize) else { return false; }
+                if not bv.is_region_arg() and bv.slot_index() < n_nodes {
+                    if FlowNodeId.from_index(bv.slot_index()) is bnid? do {
+                        if graph.hot_row(bnid) is bhot? do {
+                            return false while bhot.op == .ptr_field or bhot.op == .int_binary;
+                        }
+                    }
+                }
+                true
+            },
+            .ptr_field => {
+                return false while not allow_chained_ptr_field;
+                let disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
+                return false while not is_safe_small_disp(disp);
+                let bv? = graph.packet_val_in(pkt, 0usize) else { return false; }
+
+                -- At most 1 level of `ptr_field` chaining so cumulative displacement stays strictly <= 48 MiB.
+                bv.is_region_arg() or self.is_elidable_addr_val(graph, bv, n_nodes, false)
+            },
+            .int_binary => {
+                let bop? = graph.packet_aux(pkt, 0usize).and_then(|c| FlowIntBinOp.from_code(c)) else {
+                    return false;
+                }
+                return false while bop != .int_add and bop != .int_sub;
+                let lv? = graph.packet_val_in(pkt, 0usize) else { return false; }
+                let rv? = graph.packet_val_in(pkt, 1usize) else { return false; }
+                let lc = flow_const_u64(graph, lv);
+                let rc = flow_const_u64(graph, rv);
+                if bop == .int_add and lc.is_none() and rc.is_none() {
+                    -- Direct `base + scaled` or `base + idx` with guaranteed `disp == 0i32`.
+                    for side in [lv, rv] {
+                        if not side.is_region_arg() and side.slot_index() < n_nodes {
+                            if FlowNodeId.from_index(side.slot_index()) is snid? do {
+                                if graph.hot_row(snid) is shot? do {
+                                    return false while shot.op == .ptr_field
+                                        or (shot.op == .int_binary
+                                            and not self.is_elidable_scaled_val(graph, side, n_nodes));
+                                }
+                            }
+                        }
+                    }
+                    return true;
+                }
+                return false while not allow_chained_ptr_field;
+                if flow_const_i32_small(graph, rv).is_some() and lc.is_none() {
+                    return lv.is_region_arg() or self.is_elidable_addr_val(graph, lv, n_nodes, false);
+                }
+                if bop == .int_add and flow_const_i32_small(graph, lv).is_some() and rc.is_none() {
+                    return rv.is_region_arg() or self.is_elidable_addr_val(graph, rv, n_nodes, false);
+                }
+                false
+            },
+            _ => false,
+        }
+    }
+
+    fn preanalyze_sib_and_scale_elision(*self, graph: *FlowGraph<.A = FA, .allocator = fa>, n_nodes: usize)
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        for ni in 0usize..n_nodes {
+            let nid? = FlowNodeId.from_index(ni) else { continue; }
+            let hot? = graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead;
+            let pkt? = graph.decode_packet(nid) else { continue; }
+            if hot.op == .bool_logic and self.is_branch_only_cmp(ni) {
+                let sub = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                if pkt.val_in.len_usize() == 1usize or sub == 0u32 {
+                    if graph.packet_val_in(pkt, 0usize) is cv? do {
+                        if not cv.is_region_arg() and cv.slot_index() < n_nodes {
+                            let cs = cv.slot_index();
+                            self
+                                .node_branch_use_count
+                                .set(cs, self.node_branch_use_count.get(cs).unwrap() + 1u32);
+                        }
+                    }
+                }
+            }
+            hot.op match {
+                .int_binary => {
+                    continue while not hot.flags.no_trap or self.is_mask32_only_fused(ni);
+                    let bop? = graph.packet_aux(pkt, 0usize).and_then(|c| FlowIntBinOp.from_code(c)) else {
+                        continue;
+                    }
+                    if bop == .int_add {
+                        let lv? = graph.packet_val_in(pkt, 0usize) else { continue; }
+                        let rv? = graph.packet_val_in(pkt, 1usize) else { continue; }
+                        let lc = flow_const_u64(graph, lv);
+                        let rc = flow_const_u64(graph, rv);
+                        if lc.is_none() and rc.is_none() {
+                            if self.is_elidable_scaled_val(graph, rv, n_nodes) {
+                                let rs = rv.slot_index();
+                                self
+                                    .node_scaled_fold_use_count
+                                    .set(rs, self.node_scaled_fold_use_count.get(rs).unwrap() + 1u32);
+                            } else if self.is_elidable_scaled_val(graph, lv, n_nodes) {
+                                let ls = lv.slot_index();
+                                self
+                                    .node_scaled_fold_use_count
+                                    .set(ls, self.node_scaled_fold_use_count.get(ls).unwrap() + 1u32);
+                            }
+                        } else if flow_const_i32_small(graph, rv).is_some() and lc.is_none() {
+                            if self.is_elidable_addr_val(graph, lv, n_nodes, false) {
+                                let ls = lv.slot_index();
+                                self
+                                    .node_addr_fold_use_count
+                                    .set(ls, self.node_addr_fold_use_count.get(ls).unwrap() + 1u32);
+                            }
+                        } else if flow_const_i32_small(graph, lv).is_some() and rc.is_none() {
+                            if self.is_elidable_addr_val(graph, rv, n_nodes, false) {
+                                let rs = rv.slot_index();
+                                self
+                                    .node_addr_fold_use_count
+                                    .set(rs, self.node_addr_fold_use_count.get(rs).unwrap() + 1u32);
+                            }
+                        }
+                    } else if bop == .int_sub {
+                        let lv? = graph.packet_val_in(pkt, 0usize) else { continue; }
+                        let rv? = graph.packet_val_in(pkt, 1usize) else { continue; }
+                        if
+                            flow_const_i32_small(graph, rv).is_some()
+                                and flow_const_u64(graph, lv).is_none()
+                                and self.is_elidable_addr_val(graph, lv, n_nodes, false)
+                        {
+                            let ls = lv.slot_index();
+                            self
+                                .node_addr_fold_use_count
+                                .set(ls, self.node_addr_fold_use_count.get(ls).unwrap() + 1u32);
+                        }
+                    }
+                },
+                .ptr_field => {
+                    let disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
+                    continue while not is_safe_small_disp(disp);
+                    let bv? = graph.packet_val_in(pkt, 0usize) else { continue; }
+                    if self.is_elidable_addr_val(graph, bv, n_nodes, false) {
+                        let bs = bv.slot_index();
+                        self
+                            .node_addr_fold_use_count
+                            .set(bs, self.node_addr_fold_use_count.get(bs).unwrap() + 1u32);
+                    }
+                },
+                .mem_load => {
+                    let extra_disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
+                    let width_hint = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+                    continue while width_hint == 0u32
+                        or width_hint > 8u32
+                        or not is_safe_small_disp(extra_disp);
+                    let ptr_v? = graph.packet_val_in(pkt, 0usize) else { continue; }
+                    if self.is_elidable_addr_val(graph, ptr_v, n_nodes, true) {
+                        let ps = ptr_v.slot_index();
+                        self
+                            .node_addr_fold_use_count
+                            .set(ps, self.node_addr_fold_use_count.get(ps).unwrap() + 1u32);
+                    }
+                },
+                .mem_store => {
+                    let extra_disp = graph.packet_aux(pkt, 0usize).unwrap_or(0u32)'bitvec.as(i32);
+                    let width_hint = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+                    continue while width_hint == 0u32
+                        or width_hint > 8u32
+                        or not is_safe_small_disp(extra_disp);
+                    let ptr_v? = graph.packet_val_in(pkt, 0usize) else { continue; }
+                    let val_v? = graph.packet_val_in(pkt, 1usize) else { continue; }
+                    continue while ptr_v == val_v;
+                    if self.is_elidable_addr_val(graph, ptr_v, n_nodes, true) {
+                        let ps = ptr_v.slot_index();
+                        self
+                            .node_addr_fold_use_count
+                            .set(ps, self.node_addr_fold_use_count.get(ps).unwrap() + 1u32);
+                    }
+                },
+                .simd_mem => {
+                    continue while not self.features.*.avx2;
+                    let mode = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+                    let disp = graph.packet_aux(pkt, 2usize).unwrap_or(0u32)'bitvec.as(i32);
+                    continue while mode > 3u32 or not is_safe_small_disp(disp);
+                    let ptr_v? = graph.packet_val_in(pkt, 0usize) else { continue; }
+                    if mode == 2u32 or mode == 3u32 {
+                        if graph.packet_val_in(pkt, 1usize) is vec_v? do {
+                            continue while vec_v == ptr_v;
+                        }
+                    }
+                    if self.is_elidable_addr_val(graph, ptr_v, n_nodes, true) {
+                        let ps = ptr_v.slot_index();
+                        self
+                            .node_addr_fold_use_count
+                            .set(ps, self.node_addr_fold_use_count.get(ps).unwrap() + 1u32);
+                    }
+                },
+                _ => {},
+            }
+        }
     }
 }
