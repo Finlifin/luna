@@ -6,7 +6,7 @@
 -}
 use graph.{HirClauseTag, HirElement, HirNode, HirNodeId, HirTakeView}
 use ir.{FileHir, HirExprId, HirItemId, HirOwnerRecord, HirPatId, HirPatRow}
-use luna_base.{Blake3Hasher, DeclId, Digest128, ExtraSlice, ItemRelSpan}
+use luna_base.{DeclId, Digest128, ExtraSlice, FastHasher128, ItemRelSpan}
 use std.prelude.*;
 
 pub enum DeriveErr {
@@ -24,7 +24,7 @@ struct Expansion {
 }
 
 fn combine(a: Digest128, b: Digest128, position: u32) -> Digest128 {
-    var hash = Blake3Hasher.new();
+    var hash = FastHasher128.new();
     hash.write_str("luna.derive.impl.v1");
     let left = a.bytes;
     hash.write_bytes(left.as_slice());

@@ -1,205 +1,346 @@
 {-
-    Stage 5. Children have already been reduced. Feed canonical names
-    and normalized semantic kinds, never source offsets, symbol indices
-    or session-local declaration ordinals. Only unordered declarations
-    are sorted. Field layout, parameter and evaluation order stay intact.
+    Stage 5. Declaration-level single-stream XXH3-128 hashing (`FastHasher128`).
+    Owners are hashed in post-order after lowering finishes: each declaration
+    streams its non-item subtrees directly into a reused hasher without
+    allocating per-node digests, while nested items contribute their finalized
+    `(header_hash, body_hash)`. Feed canonical names and normalized semantic
+    kinds, never source offsets, symbol indices or session-local declaration
+    ordinals. Only unordered declarations and import groups are sorted. Field
+    layout, parameter and evaluation order stay intact.
 -}
-use graph.{HirElement, HirNode, HirNodeId}
-use ir.{HirExprTag, HirItemId, HirItemTag}
-use lower.Builder;
-use luna_base.{Blake3Hasher, DeclId, Digest128, ModuleId, Visibility}
-use source_map.{FileId, SourceMap}
+use graph.{HirElement, HirNodeId, HirTakeView, Link}
+use ir.{FileHir, HirExprTag, HirItemTag}
+use luna_base.{DeclId, Digest128, FastHasher128, ModuleId, StringPool, Visibility}
+use luna_resolve.ResolvedPackageSet;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
-fn atom(hash: *Blake3Hasher, text: str) {
+^attrs.compilation.inline_always
+fn atom(hash: *FastHasher128, text: str) {
     hash.write_u32(text.len().as(u32));
     hash.write_str(text);
 }
 
-fn feed(hash: *Blake3Hasher, digest: Digest128) {
+^attrs.compilation.inline_always
+fn feed(hash: *FastHasher128, digest: Digest128) {
     let data = digest.bytes;
     hash.write_bytes(data.as_slice());
 }
 
-fn feed_sorted(hash: *Blake3Hasher, values: Slice<Digest128>) {
+fn feed_sorted(hash: *FastHasher128, values: Slice<Digest128>) {
     values.sort_unstable();
     for i in 0usize..values.len() {
         feed(hash, values[i].*);
     }
 }
 
-impl:hash_steps Builder<A, alloc, map, file, AA, aalloc, RA, ralloc, SA, salloc>
+^attrs.compilation.inline_always
+fn path_hash(
+    resolved: *ResolvedPackageSet<.A = RA, .allocator = ralloc>,
+    strings: *StringPool<.A = SA, .allocator = salloc>,
+    hash: *FastHasher128,
+    module: ModuleId,
+)
 where
-    A :- Allocator,
-    quote alloc: lift *A,
-    quote map: *SourceMap,
-    quote file: FileId,
-    AA :- Allocator,
-    quote aalloc: lift *AA,
-    RA :- Allocator,
+    RA: Type,
+    requires RA :- Allocator,
     quote ralloc: lift *RA,
-    SA :- Allocator,
+    SA: Type,
+    requires SA :- Allocator,
     quote salloc: lift *SA,
 {
-    fn path_hash(*self, hash: *Blake3Hasher, module: ModuleId) {
-        var current = module;
-        while self.resolved.*.tree.get(current) is meta? do {
-            atom(hash, self.strings.*.get(meta.name).unwrap_or(""));
-            let next? = meta.parent else { break; }
-            current = next;
-        }
-        atom(hash, "");
+    var current = module;
+    while resolved.tree.get(current) is meta? do {
+        atom(hash, strings.get(meta.name).unwrap_or(""));
+        let next? = meta.parent else { break; }
+        current = next;
     }
+    atom(hash, "");
+}
 
-    fn identity(*self, hash: *Blake3Hasher, node: HirNode) {
-        if node.element is .expr(expr) do {
-            let tag = self.hir.*.expr_tag(expr).unwrap();
-            if tag == HirExprTag.resolved_module {
-                let module = ModuleId.new(self.hir.*.expr_raw_data(expr).unwrap().as(u32)).unwrap();
-                return self.path_hash(hash, module);
-            }
-            if tag == HirExprTag.resolved_def {
-                let decl = DeclId.new(self.hir.*.expr_raw_data(expr).unwrap().as(u32)).unwrap();
-                if self.resolved.*.tree.canonical_decl(decl) is (module, key)? do {
-                    self.path_hash(hash, module);
-                    return atom(hash, self.strings.*.get(key).unwrap());
+^attrs.compilation.inline_always
+fn kind_name_for_link(hir: *FileHir<.A = A, .allocator = alloc>, link: Link) -> str
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    link.element match {
+        .file_scope => "file_hir",
+        .item(item) => hir.owner(item).unwrap().item_tag'tag_name,
+        .expr(e) => {
+            let tag = hir.expr_tag(e).unwrap();
+            if tag == HirExprTag.take_view and link.cold != u32.MAX {
+                if hir.views.get(link.cold.as(usize)) is view? do {
+                    return view.kind'tag_name;
                 }
             }
-        }
-        let key? = node.name else { return atom(hash, ""); }
-        atom(hash, self.strings.*.get(key).unwrap())
+            tag'tag_name
+        },
+        .pattern(p) => hir.pat_tag(p).unwrap()'tag_name,
+        .clause(c) => c'tag_name,
     }
+}
 
-    fn digest(*self, id: HirNodeId, node: HirNode) -> !AllocErr void {
-        var hash = Blake3Hasher.new();
-        atom(hash.ref, self.hir.*.kind_name(id));
-        self.identity(hash.ref, node);
+^attrs.compilation.inline_always
+fn link_view(hir: *FileHir<.A = A, .allocator = alloc>, link: Link) -> ?HirTakeView
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if link.cold != u32.MAX {
+        if link.element is .expr(_) do {
+            return hir.views.get(link.cold.as(usize));
+        }
+    }
+    null
+}
+
+^attrs.compilation.inline_always
+fn link_identity(
+    hir: *FileHir<.A = A, .allocator = alloc>,
+    resolved: *ResolvedPackageSet<.A = RA, .allocator = ralloc>,
+    strings: *StringPool<.A = SA, .allocator = salloc>,
+    hash: *FastHasher128,
+    link: Link,
+)
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    RA: Type,
+    requires RA :- Allocator,
+    quote ralloc: lift *RA,
+    SA: Type,
+    requires SA :- Allocator,
+    quote salloc: lift *SA,
+{
+    if link.element is .expr(expr) do {
+        let tag = hir.expr_tag(expr).unwrap();
+        if tag == HirExprTag.resolved_module {
+            let module = ModuleId.new(hir.expr_raw_data(expr).unwrap().as(u32)).unwrap();
+            return path_hash(resolved, strings, hash, module);
+        }
+        if tag == HirExprTag.resolved_def {
+            let decl = DeclId.new(hir.expr_raw_data(expr).unwrap().as(u32)).unwrap();
+            if resolved.tree.canonical_decl(decl) is (module, key)? do {
+                path_hash(resolved, strings, hash, module);
+                return atom(hash, strings.get(key).unwrap());
+            }
+        }
+    }
+    let key? = link.name else { return atom(hash, ""); }
+    atom(hash, strings.get(key).unwrap())
+}
+
+fn stream_subtree(
+    hir: *FileHir<.A = A, .allocator = alloc>,
+    resolved: *ResolvedPackageSet<.A = RA, .allocator = ralloc>,
+    strings: *StringPool<.A = SA, .allocator = salloc>,
+    hash: *FastHasher128,
+    stack: *Vec<HirNodeId, .A = A, .allocator = alloc>,
+    root: HirNodeId,
+    exported: bool,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    RA: Type,
+    requires RA :- Allocator,
+    quote ralloc: lift *RA,
+    SA: Type,
+    requires SA :- Allocator,
+    quote salloc: lift *SA,
+{
+    let base = stack.len();
+    stack.try_push(root)!;
+    while stack.len() > base {
+        let cur = stack.pop().unwrap();
+        let link = hir.nodes.get(cur.index()).unwrap();
+
+        -- A declaration inside a block contributes both its header and
+        -- executable body to that block without re-walking its subtree.
+        if link.element is .item(nested) do {
+            let nested_owner = hir.owner(nested).unwrap();
+            hash.write_u8(2u8);
+            feed(hash, nested_owner.header_hash);
+            feed(hash, nested_owner.body_hash);
+            continue;
+        }
+
+        hash.write_u8(1u8);
+        atom(hash, kind_name_for_link(hir, link));
+        link_identity(hir, resolved, strings, hash, link);
 
         -- Direct, aliased and qualified references to one declaration
         -- share the digest of the target. Retain written paths for dumps.
-        if node.element is .expr(e) do {
-            if self.hir.*.expr_tag(e) matches .resolved_def? or .resolved_module? {
-                return self.digests.try_push(hash.finish_128());
+        if link.element is .expr(e) do {
+            if hir.expr_tag(e) matches .resolved_def? or .resolved_module? {
+                hash.write_u8(0u8);
+                continue;
             }
         }
 
-        if node.token is key? do {
-            atom(hash.ref, self.strings.*.get(key).unwrap());
+        if link.token is key? do {
+            hash.write_u8(1u8);
+            atom(hash, strings.get(key).unwrap());
+        } else {
+            hash.write_u8(0u8);
         }
 
-        hash.write_u32(node.flags.as(u32));
-        if node.view is v? do {
+        hash.write_u32(link.flags.as(u32));
+        if link_view(hir, link) is v? do {
+            hash.write_u8(1u8);
             hash.write_u32(v.called.select(1u32, 0u32));
             hash.write_u32(v.output.is_some().select(1u32, 0u32));
-        }
-
-        if node.element is .item(item) do {
-            return self.hash_owner(item, node, hash.ref);
-        }
-
-        if node.element == HirElement.clause(.import_path) {
-            self.hash_import(hash.ref, node)!;
         } else {
-            for index in 0usize..node.children.len_usize() {
-                let child = self.hir.*.edge(node.children, index).unwrap();
-                feed(hash.ref, self.digests.get(child.index()).unwrap());
+            hash.write_u8(0u8);
+        }
 
-                -- A declaration inside a block contributes its executable
-                -- body to that block, but not to its enclosing signature.
-                if self.hir.*.element(child) is .item(item)? do {
-                    feed(hash.ref, self.hir.*.owner(item).unwrap().body_hash);
+        if link.element == HirElement.clause(.import_path) {
+            var nested = Vec<Digest128, .A = A, .allocator = alloc>.new();
+            hash.write_u8(4u8);
+            for index in 0usize..link.children.len_usize() {
+                let child = hir.edge(link.children, index).unwrap();
+                hir.element(child).unwrap() match {
+                    .clause(.named_argument) if not exported => continue,
+                    .clause(.import_path) => {
+                        var sub = FastHasher128.new();
+                        stream_subtree(hir, resolved, strings, sub.ref, stack, child, exported)!;
+                        nested.try_push(sub.finish_128())!;
+                    },
+                    _ => {
+                        hash.write_u8(5u8);
+                        stream_subtree(hir, resolved, strings, hash, stack, child, exported)!;
+                    },
                 }
             }
+            hash.write_u32(nested.len().as(u32));
+            feed_sorted(hash, nested.as_slice());
+            continue;
         }
-        self.digests.try_push(hash.finish_128())
-    }
 
-    fn public_import(*self) -> bool {
-        var i = self.stack.len();
-        while i > 0usize {
-            i -= 1usize;
-            let frame = self.stack.get(i).unwrap();
-            continue while frame.decl.is_none();
-            return self.ast.*.visibility(frame.node) == Visibility.public;
+        let count = link.children.len_usize();
+        hash.write_u32(link.children.len);
+        var idx = count;
+        while idx > 0usize {
+            idx -= 1usize;
+            stack.try_push(hir.edge(link.children, idx).unwrap())!;
         }
-        false
     }
+}
 
-    fn hash_import(*self, hash: *Blake3Hasher, node: HirNode) -> !AllocErr void {
-        let exported = self.public_import();
-        var nested = Vec<Digest128, .A = A, .allocator = alloc>.new();
-        for index in 0usize..node.children.len_usize() {
-            let child = self.hir.*.edge(node.children, index).unwrap();
-            let digest = self.digests.get(child.index()).unwrap();
-            self.hir.*.element(child).unwrap() match {
-                .clause(.named_argument) if not exported => continue,
-                .clause(.import_path) => nested.try_push(digest)!,
-                _ => feed(hash, digest),
-            }
+pub fn compute_owner_hashes(
+    hir: *FileHir<.A = A, .allocator = alloc>,
+    resolved: *ResolvedPackageSet<.A = RA, .allocator = ralloc>,
+    strings: *StringPool<.A = SA, .allocator = salloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    RA: Type,
+    requires RA :- Allocator,
+    quote ralloc: lift *RA,
+    SA: Type,
+    requires SA :- Allocator,
+    quote salloc: lift *SA,
+{
+    var header = FastHasher128.new();
+    var body = FastHasher128.new();
+    var aux = FastHasher128.new();
+    var stack = Vec<HirNodeId, .A = A, .allocator = alloc>.new();
+    var members = Vec<Digest128, .A = A, .allocator = alloc>.new();
+    var bodies = Vec<Digest128, .A = A, .allocator = alloc>.new();
+
+    for owner_idx in 0usize..hir.owners.len() {
+        var owner = hir.owners.get(owner_idx).unwrap();
+        let link = hir.nodes.get(owner.node.index()).unwrap();
+        let exported = owner.item_tag == HirItemTag.use_stmt and owner.visibility == Visibility.public;
+
+        header.reset();
+        members.clear();
+        bodies.clear();
+
+        header.write_u8(1u8);
+        atom(header.ref, kind_name_for_link(hir, link));
+        link_identity(hir, resolved, strings, header.ref, link);
+        if link.token is key? do {
+            header.write_u8(1u8);
+            atom(header.ref, strings.get(key).unwrap());
+        } else {
+            header.write_u8(0u8);
         }
-        feed_sorted(hash, nested.as_slice())
-    }
+        header.write_u32(link.flags.as(u32));
+        if link_view(hir, link) is v? do {
+            header.write_u8(1u8);
+            header.write_u32(v.called.select(1u32, 0u32));
+            header.write_u32(v.output.is_some().select(1u32, 0u32));
+        } else {
+            header.write_u8(0u8);
+        }
 
-    fn hash_owner(*self, item: HirItemId, node: HirNode, hash: *Blake3Hasher) -> !AllocErr void {
-        var owner = self.hir.*.owner(item).unwrap();
-        self.path_hash(hash, owner.module);
-        atom(hash, owner.visibility'tag_name);
+        path_hash(resolved, strings, header.ref, owner.module);
+        atom(header.ref, owner.visibility'tag_name);
 
         -- Mount location participates in the implementation's canonical
         -- identity. Use paths, never module or declaration ordinals.
-        if self.resolved.*.tree.mount_of(owner.decl_id) is (site, parent)? do {
-            atom(hash, "implementation-mount");
-            self.path_hash(hash, site);
+        if resolved.tree.mount_of(owner.decl_id) is (site, parent)? do {
+            atom(header.ref, "implementation-mount");
+            path_hash(resolved, strings, header.ref, site);
             if parent is container? do {
-                let (module, key) = self.resolved.*.tree.canonical_decl(container).unwrap();
-                self.path_hash(hash, module);
-                atom(hash, self.strings.*.get(key).unwrap());
+                let (module, key) = resolved.tree.canonical_decl(container).unwrap();
+                path_hash(resolved, strings, header.ref, module);
+                atom(header.ref, strings.get(key).unwrap());
             }
         }
 
-        var members = Vec<Digest128, .A = A, .allocator = alloc>.new();
-        var bodies = Vec<Digest128, .A = A, .allocator = alloc>.new();
-        for index in 0usize..node.children.len_usize() {
-            let child = self.hir.*.edge(node.children, index).unwrap();
-            let digest = self.digests.get(child.index()).unwrap();
+        for index in 0usize..link.children.len_usize() {
+            let child = hir.edge(link.children, index).unwrap();
 
             if owner.body == child {
-                owner.body_hash = digest;
+                body.reset();
+                stream_subtree(hir, resolved, strings, body.ref, stack.ref, child, exported)!;
+                owner.body_hash = body.finish_128();
                 continue while owner.item_tag != HirItemTag.typealias_def
                     and owner.item_tag != HirItemTag.newtype_def;
+                header.write_u8(3u8);
+                feed(header.ref, owner.body_hash);
+                continue;
             }
 
-            if self.hir.*.element(child) is .item(member)? do {
-                members.try_push(digest)!;
+            if hir.element(child) is .item(member)? do {
+                let child_owner = hir.owner(member).unwrap();
+                members.try_push(child_owner.header_hash)!;
 
                 -- A block-local container may have no body node of its own.
                 -- Pair each body with its header before sorting so exchanging
                 -- the bodies of two methods still invalidates their caller.
-                let child_body = self.hir.*.owner(member).unwrap().body_hash;
-
+                let child_body = child_owner.body_hash;
                 if child_body != Digest128.ZERO {
-                    var pair = Blake3Hasher.new();
-                    feed(pair.ref, digest);
-                    feed(pair.ref, child_body);
-                    bodies.try_push(pair.finish_128())!;
+                    aux.reset();
+                    feed(aux.ref, child_owner.header_hash);
+                    feed(aux.ref, child_body);
+                    bodies.try_push(aux.finish_128())!;
                 }
             } else {
-                feed(hash, digest);
+                stream_subtree(hir, resolved, strings, header.ref, stack.ref, child, exported)!;
             }
         }
 
         if not bodies.is_empty() {
-            var aggregate = Blake3Hasher.new();
-            atom(aggregate.ref, "member-bodies");
-            feed(aggregate.ref, owner.body_hash);
-            feed_sorted(aggregate.ref, bodies.as_slice());
-            owner.body_hash = aggregate.finish_128();
+            aux.reset();
+            atom(aux.ref, "member-bodies");
+            feed(aux.ref, owner.body_hash);
+            feed_sorted(aux.ref, bodies.as_slice());
+            owner.body_hash = aux.finish_128();
         }
 
-        feed_sorted(hash, members.as_slice());
-        owner.header_hash = hash.finish_128();
-        self.hir.*.owners[item.index()].* = owner;
-        self.digests.try_push(owner.header_hash)
+        header.write_u32(members.len().as(u32));
+        feed_sorted(header.ref, members.as_slice());
+        owner.header_hash = header.finish_128();
+        hir.owners[owner_idx].* = owner;
     }
 }

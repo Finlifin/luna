@@ -18,7 +18,6 @@ use luna_base.{
     DeclId,
     DiagCode,
     DiagSpan,
-    Digest128,
     ExtraSlice,
     ItemRelSpan,
     SymId,
@@ -88,10 +87,10 @@ where
         issues: Vec<CompilerDiag, .A = A, .allocator = allocator>.new(),
         locals: Vec<Local, .A = A, .allocator = allocator>.new(),
         storage: Vec<Storage, .A = A, .allocator = allocator>.new(),
-        digests: Vec<Digest128, .A = A, .allocator = allocator>.new(),
         origin: 0u32,
     }
     builder.walk()!;
+    hash.compute_owner_hashes(hir, resolved, strings)!;
     if map.name(file) is path? do {
         hir.source_name.* = builder.intern(path)!;
         for i in 0usize..map.line_count(file).unwrap_or(0usize) {
@@ -156,7 +155,6 @@ where
     impl use take_view.view_plans;
     impl use lower_item.owners;
     impl use lower_clause.parameter_modes;
-    impl use hash.hash_steps;
     impl use names.bindings;
     impl use diagnostics.validation;
     impl use materialize.lower_nodes;
@@ -170,7 +168,6 @@ where
     issues: Vec<CompilerDiag, .A = A, .allocator = alloc>,
     locals: Vec<Local, .A = A, .allocator = alloc>,
     storage: Vec<Storage, .A = A, .allocator = alloc>,
-    digests: Vec<Digest128, .A = A, .allocator = alloc>,
     origin: u32,
 }
 
@@ -326,7 +323,6 @@ where
         let id? = HirNodeId.new(self.hir.*.nodes.len()) else { return error AllocErr.OutOfMemory; }
         let node = self.materialize(frame, children, id)!;
         self.hir.*.push_link(node)!;
-        self.digest(id, node)!;
         self.pending.truncate(frame.start);
         self.pending.try_push(id)!;
 

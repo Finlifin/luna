@@ -748,3 +748,15 @@ test unresolved_lexical_names_keep_visible_import_candidates {
     }
     std.panic.assert(checked);
 }
+
+test single_stream_hir_hash_distinguishes_tree_shape_and_token_boundaries {
+    let left_assoc = owner_for("pub fn f(a: i32, b: i32, c: i32) -> i32 { (a + b) + c }", "f");
+    let right_assoc = owner_for("pub fn f(a: i32, b: i32, c: i32) -> i32 { a + (b + c) }", "f");
+    std.panic.assert_eq(left_assoc.header_hash, right_assoc.header_hash);
+    std.panic.assert(left_assoc.body_hash != right_assoc.body_hash);
+
+    let call_a = owner_for("pub fn f(x: i32) -> i32 { g(x, h(x)) }", "f");
+    let call_b = owner_for("pub fn f(x: i32) -> i32 { g(h(x), x) }", "f");
+    std.panic.assert_eq(call_a.header_hash, call_b.header_hash);
+    std.panic.assert(call_a.body_hash != call_b.body_hash);
+}

@@ -5,20 +5,22 @@
     inside an impl. No source coordinates or interner indices are hashed.
 -}
 use ast.{AstId, AstTree}
-use luna_base.{Blake3Hasher, StringPool}
+use luna_base.{FastHasher128, StringPool}
 use luna_lex.TokenId;
 use source_map.{FileId, SourceMap}
 use std.mem.Allocator;
 use std.prelude.*;
 
-fn write_atom(h: *Blake3Hasher, kind: str, spelling: str) {
+^attrs.compilation.inline_always
+fn write_atom(h: *FastHasher128, kind: str, spelling: str) {
     h.write_u32(kind.len().as(u32));
     h.write_str(kind);
     h.write_u32(spelling.len().as(u32));
     h.write_str(spelling);
 }
 
-fn write_shape(h: *Blake3Hasher, tag: str, count: usize) {
+^attrs.compilation.inline_always
+fn write_shape(h: *FastHasher128, tag: str, count: usize) {
     h.write_u32(tag.len().as(u32));
     h.write_str(tag);
     h.write_u32(count.as(u32));
@@ -38,12 +40,32 @@ where
     requires SA :- Allocator,
     quote salloc: lift *SA,
 {
+    var header = FastHasher128.new();
+    var body = FastHasher128.new();
     for i in 0usize..tree.top_levels.len() {
-        hash_entry(tree, i);
+        hash_entry_with(tree, i, header.ref, body.ref);
     }
 }
 
 fn hash_entry(tree: *AstTree<map, file, .A = A, .allocator = alloc>, i: usize)
+where
+    quote map: *SourceMap,
+    quote file: FileId,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var header = FastHasher128.new();
+    var body = FastHasher128.new();
+    hash_entry_with(tree, i, header.ref, body.ref);
+}
+
+fn hash_entry_with(
+    tree: *AstTree<map, file, .A = A, .allocator = alloc>,
+    i: usize,
+    header: *FastHasher128,
+    body: *FastHasher128,
+)
 where
     quote map: *SourceMap,
     quote file: FileId,
@@ -58,8 +80,8 @@ where
     }
 
     var entry = tree.top_levels.get(i).unwrap();
-    var header = Blake3Hasher.new();
-    var body = Blake3Hasher.new();
+    header.reset();
+    body.reset();
     header.write_str("luna.ast.header");
     body.write_str("luna.ast.body");
 
@@ -70,9 +92,9 @@ where
         let kind = atom.kind'tag_name;
 
         if atom.in_body {
-            write_atom(body.ref, kind, text);
+            write_atom(body, kind, text);
         } else {
-            write_atom(header.ref, kind, text);
+            write_atom(header, kind, text);
         }
     }
 
@@ -82,9 +104,9 @@ where
         let atom? = tree.atoms.get(tree.first_token(id).unwrap().index()) else { continue; }
 
         if atom.in_body {
-            write_shape(body.ref, tag'tag_name, tree.child_count(id));
+            write_shape(body, tag'tag_name, tree.child_count(id));
         } else {
-            write_shape(header.ref, tag'tag_name, tree.child_count(id));
+            write_shape(header, tag'tag_name, tree.child_count(id));
         }
     }
 

@@ -1,7 +1,7 @@
 {-
     `luna_base` 布局、Niche、位编码与 `StringPool` 契约测试。
 -}
-use hash.{Digest128, Digest256, stable_hash64_str}
+use hash.{Digest128, Digest256, FastHasher128, stable_hash64_str}
 use ids.{DeclId, DiskHandle, ExpansionId, GlobalRuntimeId, ModuleId, OpenInstanceId, PackageId, SymId}
 use modifiers.{FnModifiers, OpPostfix}
 use span.{ExtraSlice, ItemRelSpan}
@@ -131,4 +131,28 @@ test range_payloads_distinguish_symbols_and_expansions_from_zero {
         std.panic.assert_eq(index, raw);
         std.panic.assert_eq(ExpansionId.at { index: raw }, ExpansionId.new(raw).unwrap());
     }
+}
+
+test fast_hasher_128_streaming_reset_and_oneshot_parity {
+    var h = FastHasher128.new();
+    h.write_str("luna.hir.header");
+    let first = h.finish_128();
+    std.panic.assert_eq(first, Digest128.fast_hash_str("luna.hir.header"));
+    std.panic.assert_eq(first, Digest128.fast_hash_bytes(str_as_bytes("luna.hir.header")));
+
+    -- Reusing a single hasher via reset() must match a fresh hasher identically.
+    h.reset();
+    h.write_u8(0x2Au8);
+    h.write_u32(0x1234_5678u32);
+    h.write_u64(0x0102_0304_0506_0708u64);
+    h.write_str("payload");
+    let reused = h.finish_128();
+
+    var fresh = FastHasher128.new();
+    fresh.write_u8(0x2Au8);
+    fresh.write_u32(0x1234_5678u32);
+    fresh.write_u64(0x0102_0304_0506_0708u64);
+    fresh.write_bytes(str_as_bytes("payload"));
+    std.panic.assert_eq(reused, fresh.finish_128());
+    std.panic.assert(reused != first);
 }

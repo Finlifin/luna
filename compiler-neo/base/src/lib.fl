@@ -21,6 +21,7 @@ pub use hash.{
     Blake3Hasher,
     Digest128,
     Digest256,
+    FastHasher128,
     STABLE_HASH_SEED,
     Sha256Hasher,
     StableHasher,
