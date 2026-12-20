@@ -11,11 +11,11 @@
     - **`impl Linear for EGraphTx`**：显式解构履行线性义务，O(1)/O(writes) 回滚类/节点与并查集状态。
 -}
 use aegraph.AeSubOp;
-use builtin.math.bit_or;
+use builtin.math.{bit_and, bit_or, bit_xor}
 use errors.EGraphErr;
 use ids.{EClassId, ENodeId, SlotId}
 use luna_base.{Blake3Hasher, Digest128, ExtraSlice, PurityTier, deliver_domain_alloc}
-use luna_flow_ir.{FlowOpKind, purity_min}
+use luna_flow_ir.{FlowCmpKind, FlowOpKind, purity_min}
 use luna_pool.TypeId;
 use soa_kit.{SoaRecord, SoaVec}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
@@ -170,6 +170,7 @@ pub struct ENodeRow {
     pub next_in_class: ?ENodeId,
     pub lhs_class: ?EClassId,
     pub rhs_class: ?EClassId,
+    pub extra_class: ?EClassId,
     pub lhs_slots: SmallSlotMap,
     pub rhs_slots: SmallSlotMap,
     pub bound_slot: ?SlotId,
@@ -221,6 +222,8 @@ pub struct NodeLinkUndoEntry {
     pub prev_next_in_class: ?ENodeId,
     pub prev_lhs_class: ?EClassId,
     pub prev_rhs_class: ?EClassId,
+    pub prev_extra_class: ?EClassId,
+    pub prev_imm: u64,
 }
 
 derive Clone, Copy, Eq, Debug for NodeLinkUndoEntry;
@@ -258,6 +261,71 @@ where
     class_undo: Vec<ClassUndoEntry, .A = A, .allocator = allocator>,
     node_undo: Vec<NodeLinkUndoEntry, .A = A, .allocator = allocator>,
     pending_unions: Vec<Tuple<EClassId, EClassId>, .A = A, .allocator = allocator>,
+    hashcons_buckets: Vec<u32, .A = A, .allocator = allocator>,
+    hashcons_next: Vec<u32, .A = A, .allocator = allocator>,
+}
+
+pure fn mix_enode_u64(x: u64) -> u64 {
+    var z = x.wrapping_add(0x9E37_79B9_7F4A_7C15u64);
+    z = bit_xor(z, z.wrapping_shr(30u32)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64);
+    z = bit_xor(z, z.wrapping_shr(27u32)).wrapping_mul(0x94D0_49BB_1331_11EBu64);
+    bit_xor(z, z.wrapping_shr(31u32))
+}
+
+fn hash_slot_map(s: SmallSlotMap) -> u64 {
+    var acc = s.len.as(u64);
+    for i in 0usize..s.len.as(usize) {
+        acc = bit_or(acc.wrapping_shl(8u32), s.slots[i].*.as(u64));
+    }
+    mix_enode_u64(acc)
+}
+
+fn hash_enode_key(
+    op_code: u8,
+    sub_code: u16,
+    ty_raw: u32,
+    lc_raw: u32,
+    rc_raw: u32,
+    xc_raw: u32,
+    lhs_s: SmallSlotMap,
+    rhs_s: SmallSlotMap,
+    has_binder: bool,
+    imm: u64,
+    state_mask: u32,
+    is_effectful: bool,
+    is_barrier: bool,
+) -> u64 {
+    let b_bit: u64 = if has_binder { 1u64 } else { 0u64 }
+    let e_bit: u64 = if is_effectful { 2u64 } else { 0u64 }
+    let bar_bit: u64 = if is_barrier { 4u64 } else { 0u64 }
+    let flags_bits = bit_or(b_bit, bit_or(e_bit, bar_bit));
+    let h0 =
+        mix_enode_u64(
+            bit_or(
+                bit_or(op_code.as(u64), sub_code.as(u64).wrapping_shl(8u32)),
+                bit_or(flags_bits.wrapping_shl(24u32), ty_raw.as(u64).wrapping_shl(32u32)),
+            ),
+        );
+    let h1 = mix_enode_u64(bit_xor(h0, bit_or(lc_raw.as(u64), rc_raw.as(u64).wrapping_shl(32u32))));
+    let h2 = mix_enode_u64(bit_xor(h1, bit_or(xc_raw.as(u64), state_mask.as(u64).wrapping_shl(32u32))));
+    let h3 = mix_enode_u64(bit_xor(h2, imm));
+    let h4 = mix_enode_u64(bit_xor(h3, hash_slot_map(lhs_s)));
+    mix_enode_u64(bit_xor(h4, hash_slot_map(rhs_s)))
+}
+
+pure fn cmp_kind_is_eq_ne(cc_raw: u32) -> bool {
+    cc_raw == FlowCmpKind.eq.code() or cc_raw == FlowCmpKind.ne.code()
+}
+
+pure fn cmp_kind_is_ordered(cc_raw: u32) -> bool {
+    cc_raw == FlowCmpKind.ult.code()
+        or cc_raw == FlowCmpKind.uge.code()
+        or cc_raw == FlowCmpKind.ule.code()
+        or cc_raw == FlowCmpKind.ugt.code()
+        or cc_raw == FlowCmpKind.slt.code()
+        or cc_raw == FlowCmpKind.sge.code()
+        or cc_raw == FlowCmpKind.sle.code()
+        or cc_raw == FlowCmpKind.sgt.code()
 }
 
 impl EGraphTx {
@@ -302,6 +370,8 @@ impl EGraphTx {
                     eg.class_undo_view(),
                     eg.node_undo_view(),
                     eg.pending_view(),
+                    eg.hashcons_view(),
+                    eg.hashcons_next_view(),
                     .heap,
                 )
                 and system(),
@@ -319,6 +389,8 @@ impl EGraphTx {
                     .assert(eg.nodes.col_set(.next_in_class, entry.node_idx, entry.prev_next_in_class));
                 std.panic.assert(eg.nodes.col_set(.lhs_class, entry.node_idx, entry.prev_lhs_class));
                 std.panic.assert(eg.nodes.col_set(.rhs_class, entry.node_idx, entry.prev_rhs_class));
+                std.panic.assert(eg.nodes.col_set(.extra_class, entry.node_idx, entry.prev_extra_class));
+                std.panic.assert(eg.nodes.col_set(.imm, entry.node_idx, entry.prev_imm));
             }
         }
         while eg.class_undo.len() > mark.class_undo_len {
@@ -352,6 +424,8 @@ impl EGraphTx {
         eg.nodes.truncate(mark.node_len);
         eg.uf_parent.truncate(mark.class_len);
         eg.pending_unions.truncate(0usize);
+        eg.hashcons_next.truncate(mark.node_len);
+        eg.rebuild_hashcons_in_place();
         eg.completed_iters.* = mark.completed_iters;
     }
 }
@@ -376,6 +450,10 @@ where
 
     pub spec fn pending_view(*self) -> MemoryView = self.pending_unions.buffer();
 
+    pub spec fn hashcons_view(*self) -> MemoryView = self.hashcons_buckets.buffer();
+
+    pub spec fn hashcons_next_view(*self) -> MemoryView = self.hashcons_next.buffer();
+
     pub fn new() -> Self {
         Self {
             completed_iters: 0u16,
@@ -387,6 +465,8 @@ where
             class_undo: Vec<ClassUndoEntry, .A = A, .allocator = alloc>.new(),
             node_undo: Vec<NodeLinkUndoEntry, .A = A, .allocator = alloc>.new(),
             pending_unions: Vec<Tuple<EClassId, EClassId>, .A = A, .allocator = alloc>.new(),
+            hashcons_buckets: Vec<u32, .A = A, .allocator = alloc>.new(),
+            hashcons_next: Vec<u32, .A = A, .allocator = alloc>.new(),
         }
     }
 
@@ -449,6 +529,7 @@ where
             next_in_class: self.nodes.col_get(.next_in_class, idx)?,
             lhs_class: self.nodes.col_get(.lhs_class, idx)?,
             rhs_class: self.nodes.col_get(.rhs_class, idx)?,
+            extra_class: self.nodes.col_get(.extra_class, idx)?,
             lhs_slots: self.nodes.col_get(.lhs_slots, idx)?,
             rhs_slots: self.nodes.col_get(.rhs_slots, idx)?,
             bound_slot: self.nodes.col_get(.bound_slot, idx)?,
@@ -460,7 +541,72 @@ where
         }
     }
 
-    -- 按左到右规范形查找同构 E-Node（自动识别 α-等价与绑定器重命名，并严格区分 TypeId！）
+    -- 零分配原地重建 hashcons 桶表（供 EGraphTx.rollback 无错恢复调用）
+    fn rebuild_hashcons_in_place(*self)
+    where
+        outcomes
+            modify(self)
+                and read(.heap)
+                and write(.heap)
+                and kill(self.hashcons_view(), self.hashcons_next_view(), .heap)
+                and system(),
+    {
+        let cap = self.hashcons_buckets.len();
+        return while cap == 0usize;
+        for b in 0usize..cap {
+            self.hashcons_buckets.set(b, 0u32);
+        }
+        let mask = (cap - 1usize).as(u64);
+        let n_nodes = self.nodes.len();
+        let n_next = self.hashcons_next.len();
+        let limit = if n_nodes < n_next { n_nodes } else { n_next }
+        for i in 0usize..limit {
+            let nid = ENodeId.from_index(i).unwrap();
+            let row = self.node_row(nid).unwrap();
+            let lc_raw = if row.lhs_class is lc? do { self.find(lc).raw_u32() } else { u32.MAX }
+            let rc_raw = if row.rhs_class is rc? do { self.find(rc).raw_u32() } else { u32.MAX }
+            let xc_raw = if row.extra_class is xc? do { self.find(xc).raw_u32() } else { u32.MAX }
+            let h =
+                hash_enode_key(
+                    row.op.code(),
+                    row.sub_op.code(),
+                    row.ty.term().raw_u32(),
+                    lc_raw,
+                    rc_raw,
+                    xc_raw,
+                    row.lhs_slots,
+                    row.rhs_slots,
+                    row.bound_slot.is_some(),
+                    row.imm,
+                    row.state_mask,
+                    row.is_effectful,
+                    row.is_barrier,
+                );
+            let b = bit_and(h, mask).as(usize);
+            let prev = self.hashcons_buckets.get(b).unwrap_or(0u32);
+            self.hashcons_next.set(i, prev);
+            self.hashcons_buckets.set(b, (i + 1usize).as(u32));
+        }
+    }
+
+    fn try_rehash_hashcons(*self, target_cap: usize) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.hashcons_view(), self.hashcons_next_view(), .heap)
+                and system(),
+    {
+        var buckets = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(target_cap)!;
+        for _ in 0usize..target_cap {
+            buckets.try_push(0u32)!;
+        }
+        self.hashcons_buckets.* = buckets;
+        self.rebuild_hashcons_in_place();
+    }
+
+    -- O(1) 哈希链查找同构 E-Node（自动识别 α-等价与绑定器重命名，并严格区分 TypeId 与 extra_class！）
     fn lookup_canonical_node(
         *self,
         op: FlowOpKind,
@@ -468,50 +614,85 @@ where
         ty: TypeId,
         lhs_c: ?EClassId,
         rhs_c: ?EClassId,
+        extra_c: ?EClassId,
         lhs_s: SmallSlotMap,
         rhs_s: SmallSlotMap,
         has_binder: bool,
         imm: u64,
         state_mask: u32,
+        is_effectful: bool,
+        is_barrier: bool,
     ) -> ?EClassId {
+        let cap = self.hashcons_buckets.len();
+        return null while cap == 0usize;
         let ty_raw = ty.term().raw_u32();
-        for i in 0usize..self.nodes.len() {
-            let nid = ENodeId.from_index(i).unwrap();
+        let lc_raw = if lhs_c is lc? do { lc.raw_u32() } else { u32.MAX }
+        let rc_raw = if rhs_c is rc? do { rc.raw_u32() } else { u32.MAX }
+        let xc_raw = if extra_c is xc? do { xc.raw_u32() } else { u32.MAX }
+        let h =
+            hash_enode_key(
+                op.code(),
+                sub_op.code(),
+                ty_raw,
+                lc_raw,
+                rc_raw,
+                xc_raw,
+                lhs_s,
+                rhs_s,
+                has_binder,
+                imm,
+                state_mask,
+                is_effectful,
+                is_barrier,
+            );
+        let b = bit_and(h, (cap - 1usize).as(u64)).as(usize);
+        var cur = self.hashcons_buckets.get(b).unwrap_or(0u32);
+        while cur != 0u32 {
+            let idx = (cur - 1u32).as(usize);
+            cur = self.hashcons_next.get(idx).unwrap_or(0u32);
+            let nid = ENodeId.from_index(idx).unwrap();
             let row = self.node_row(nid).unwrap();
             continue while row.op.code() != op.code()
                 or row.sub_op.code() != sub_op.code()
                 or row.ty.term().raw_u32() != ty_raw
                 or row.imm != imm
                 or row.state_mask != state_mask
-                or row.bound_slot.is_some() != has_binder;
-            let row_lc = if row.lhs_class is c? do { self.find(c) } else { null }
-            let row_rc = if row.rhs_class is c? do { self.find(c) } else { null }
-            let l_same = (row_lc, lhs_c) match {
-                (a?, b?) => a.raw_u32() == b.raw_u32(),
-                (null, null) => true,
-                _ => false,
-            }
-            continue while not l_same;
-            let r_same = (row_rc, rhs_c) match {
-                (a?, b?) => a.raw_u32() == b.raw_u32(),
-                (null, null) => true,
-                _ => false,
-            }
-            continue while not r_same;
+                or row.bound_slot.is_some() != has_binder
+                or row.is_effectful != is_effectful
+                or row.is_barrier != is_barrier;
+            let row_lc = if row.lhs_class is c? do { self.find(c).raw_u32() } else { u32.MAX }
+            continue while row_lc != lc_raw;
+            let row_rc = if row.rhs_class is c? do { self.find(c).raw_u32() } else { u32.MAX }
+            continue while row_rc != rc_raw;
+            let row_xc = if row.extra_class is c? do { self.find(c).raw_u32() } else { u32.MAX }
+            continue while row_xc != xc_raw;
             continue while not (row.lhs_slots == lhs_s) or not (row.rhs_slots == rhs_s);
             return self.find(row.parent_class);
         }
         null
     }
 
-    -- 添加槽位化 E-Node（自动执行从左到右 α-等价规范化并合并等价类！）
-    pub fn try_add_node(
+    -- 添加槽位化 E-Node（支持 0/1/2/3 子操作数，自动执行 α-等价与闭合可交换规范化）
+    fn is_const_class(*self, cid: EClassId) -> bool {
+        let crow? = self.class_row(cid) else { return false; }
+        let rrow? = self.node_row(crow.ref_node) else { return false; }
+        rrow.op.code() == FlowOpKind.const_int.code()
+    }
+
+    fn should_swap_comm(*self, lcid: EClassId, rcid: EClassId) -> bool {
+        let l_c = self.is_const_class(lcid);
+        let r_c = self.is_const_class(rcid);
+        (l_c and not r_c) or (l_c == r_c and lcid.raw_u32() > rcid.raw_u32())
+    }
+
+    fn try_add_node_impl(
         *self,
         op: FlowOpKind,
         sub_op: AeSubOp,
         ty: TypeId,
         lhs: ?AppliedId,
         rhs: ?AppliedId,
+        extra: ?AppliedId,
         bound_slot: ?SlotId,
         imm: u64,
         state_mask: u32,
@@ -525,7 +706,14 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.classes_view(), self.nodes_view(), self.uf_view(), .heap)
+                and kill(
+                    self.classes_view(),
+                    self.nodes_view(),
+                    self.uf_view(),
+                    self.hashcons_view(),
+                    self.hashcons_next_view(),
+                    .heap,
+                )
                 and system(),
     {
         -- 1. 收集所有自由槽位并按左到右次序规范化（绑定槽位单独编号为 0xFE 隔离，零变量捕获！）
@@ -586,10 +774,45 @@ where
         }
         free_order.len = n_free.as(u8);
 
-        let lc = if lhs is l? do { self.find(l.class_id) } else { null }
-        let rc = if rhs is r? do { self.find(r.class_id) } else { null }
+        if extra is ex? do {
+            return error EGraphErr.SlotArityOverflow while ex.slots.len != 0u8;
+        }
+        var lc = if lhs is l? do { self.find(l.class_id) } else { null }
+        var rc = if rhs is r? do { self.find(r.class_id) } else { null }
+        let xc = if extra is ex? do { self.find(ex.class_id) } else { null }
+        var eff_imm = imm;
 
-        -- 2. 若规范形已存在（含 α-等价项！），直接返回复用已有 EClassId + 槽位映射 free_order
+        -- 闭合纯可交换整数/位运算与整数比较规范化（仅在 0 自由槽位下执行，100% 保持 Slotted α-等价对称性！）
+        if
+            not is_effectful
+                and bound_slot.is_none()
+                and xc.is_none()
+                and norm_l.len == 0u8
+                and norm_r.len == 0u8
+        {
+            if lc is lcid? do {
+                if rc is rcid? do {
+                    if sub_op.is_commutative() and self.should_swap_comm(lcid, rcid) {
+                        lc = rcid;
+                        rc = lcid;
+                    } else if sub_op.code() == AeSubOp.scalar_cmp.code() {
+                        let cc_raw = eff_imm.as(u32);
+                        if cmp_kind_is_eq_ne(cc_raw) and self.should_swap_comm(lcid, rcid) {
+                            lc = rcid;
+                            rc = lcid;
+                        } else if cmp_kind_is_ordered(cc_raw) and lcid.raw_u32() > rcid.raw_u32() {
+                            if FlowCmpKind.from_code(cc_raw) is cc? do {
+                                lc = rcid;
+                                rc = lcid;
+                                eff_imm = cc.swap_operands().code().as(u64);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        -- 2. 若规范形已存在（含 α-等价与闭合可交换项！），O(1) 复用已有 EClassId + 槽位映射 free_order
         if
             self
                 .lookup_canonical_node(
@@ -598,11 +821,14 @@ where
                     ty,
                     lc,
                     rc,
+                    xc,
                     norm_l,
                     norm_r,
                     bound_slot.is_some(),
-                    imm,
+                    eff_imm,
                     state_mask,
+                    is_effectful,
+                    is_barrier,
                 ) is hit_cid? do
         {
             return AppliedId { class_id: hit_cid, slots: free_order }
@@ -614,9 +840,17 @@ where
         let cid = EClassId.from_index(cid_idx).ok_or(AllocErr.InvalidLayout)!;
         let nid = ENodeId.from_index(nid_idx).ok_or(AllocErr.InvalidLayout)!;
 
+        let cur_cap = self.hashcons_buckets.len();
+        if cur_cap == 0usize {
+            self.try_rehash_hashcons(64usize)!;
+        } else if (nid_idx + 1usize) * 4usize > cur_cap * 3usize {
+            self.try_rehash_hashcons(cur_cap * 2usize)!;
+        }
+
         self.classes.try_reserve(1usize)!;
         self.nodes.try_reserve(1usize)!;
         self.uf_parent.try_reserve(1usize)!;
+        self.hashcons_next.try_reserve(1usize)!;
 
         let norm_bound = if bound_slot.is_some() { SlotId.new(0u16) } else { null }
         self
@@ -631,10 +865,11 @@ where
                     next_in_class: null,
                     lhs_class: lc,
                     rhs_class: rc,
+                    extra_class: xc,
                     lhs_slots: norm_l,
                     rhs_slots: norm_r,
                     bound_slot: norm_bound,
-                    imm: imm,
+                    imm: eff_imm,
                     added_iter: self.completed_iters.*,
                     is_effectful: is_effectful,
                     is_barrier: is_barrier,
@@ -654,8 +889,128 @@ where
                 },
             )!;
         self.uf_parent.try_push(cid.raw_u32())!;
+        let eff_cap = self.hashcons_buckets.len();
+        let lc_raw = if lc is c? do { c.raw_u32() } else { u32.MAX }
+        let rc_raw = if rc is c? do { c.raw_u32() } else { u32.MAX }
+        let xc_raw = if xc is c? do { c.raw_u32() } else { u32.MAX }
+        let h =
+            hash_enode_key(
+                op.code(),
+                sub_op.code(),
+                ty.term().raw_u32(),
+                lc_raw,
+                rc_raw,
+                xc_raw,
+                norm_l,
+                norm_r,
+                bound_slot.is_some(),
+                eff_imm,
+                state_mask,
+                is_effectful,
+                is_barrier,
+            );
+        let b = bit_and(h, (eff_cap - 1usize).as(u64)).as(usize);
+        let prev = self.hashcons_buckets.get(b).unwrap_or(0u32);
+        self.hashcons_next.try_push(prev)!;
+        self.hashcons_buckets.set(b, (nid_idx + 1usize).as(u32));
 
         AppliedId { class_id: cid, slots: free_order }
+    }
+
+    pub fn try_add_node(
+        *self,
+        op: FlowOpKind,
+        sub_op: AeSubOp,
+        ty: TypeId,
+        lhs: ?AppliedId,
+        rhs: ?AppliedId,
+        bound_slot: ?SlotId,
+        imm: u64,
+        state_mask: u32,
+        purity: PurityTier,
+        is_effectful: bool,
+        is_barrier: bool,
+        cert: Digest128,
+    ) -> ![AllocErr, EGraphErr] AppliedId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.classes_view(),
+                    self.nodes_view(),
+                    self.uf_view(),
+                    self.hashcons_view(),
+                    self.hashcons_next_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        self
+            .try_add_node_impl(
+                op,
+                sub_op,
+                ty,
+                lhs,
+                rhs,
+                null,
+                bound_slot,
+                imm,
+                state_mask,
+                purity,
+                is_effectful,
+                is_barrier,
+                cert,
+            )
+    }
+
+    pub fn try_add_ternary_node(
+        *self,
+        op: FlowOpKind,
+        sub_op: AeSubOp,
+        ty: TypeId,
+        lhs: AppliedId,
+        rhs: AppliedId,
+        extra: AppliedId,
+        imm: u64,
+        state_mask: u32,
+        purity: PurityTier,
+        is_effectful: bool,
+        is_barrier: bool,
+        cert: Digest128,
+    ) -> ![AllocErr, EGraphErr] AppliedId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    self.classes_view(),
+                    self.nodes_view(),
+                    self.uf_view(),
+                    self.hashcons_view(),
+                    self.hashcons_next_view(),
+                    .heap,
+                )
+                and system(),
+    {
+        self
+            .try_add_node_impl(
+                op,
+                sub_op,
+                ty,
+                lhs,
+                rhs,
+                extra,
+                null,
+                imm,
+                state_mask,
+                purity,
+                is_effectful,
+                is_barrier,
+                cert,
+            )
     }
 
     pub fn try_add_slot_var(*self, ty: TypeId, slot: u8) -> ![AllocErr, EGraphErr] AppliedId
@@ -669,6 +1024,8 @@ where
                     self.nodes_view(),
                     self.uf_view(),
                     self.class_undo_view(),
+                    self.hashcons_view(),
+                    self.hashcons_next_view(),
                     .heap,
                 )
                 and system(),
@@ -712,7 +1069,14 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.classes_view(), self.nodes_view(), self.uf_view(), .heap)
+                and kill(
+                    self.classes_view(),
+                    self.nodes_view(),
+                    self.uf_view(),
+                    self.hashcons_view(),
+                    self.hashcons_next_view(),
+                    .heap,
+                )
                 and system(),
     {
         self
@@ -798,6 +1162,8 @@ where
                             prev_next_in_class: tail_row.next_in_class,
                             prev_lhs_class: tail_row.lhs_class,
                             prev_rhs_class: tail_row.rhs_class,
+                            prev_extra_class: tail_row.extra_class,
+                            prev_imm: tail_row.imm,
                         },
                     )!;
             }
@@ -838,7 +1204,7 @@ where
         ra
     }
 
-    -- 重建阶段：规范化全部节点引用并传播同余闭包
+    -- 重建阶段：O(N) 规范化全部节点引用并通过哈希表执行同余闭包（消除 O(N^2) 扫描）
     pub fn try_rebuild(*self) -> ![AllocErr, EGraphErr] u32
     where
         outcomes
@@ -853,19 +1219,71 @@ where
                     self.class_undo_view(),
                     self.node_undo_view(),
                     self.pending_view(),
+                    self.hashcons_view(),
+                    self.hashcons_next_view(),
                     .heap,
                 )
                 and system(),
     {
         var merged: u32 = 0u32;
+        var to_merge = Vec<Tuple<EClassId, EClassId>, .A = A, .allocator = alloc>.new();
         while not self.pending_unions.is_empty() {
             self.pending_unions.truncate(0usize);
-            for i in 0usize..self.nodes.len() {
+            let n_nodes = self.nodes.len();
+            if self.hashcons_buckets.len() == 0usize {
+                self.try_rehash_hashcons(64usize)!;
+            } else if n_nodes * 4usize > self.hashcons_buckets.len() * 3usize {
+                var cap = self.hashcons_buckets.len();
+                while n_nodes * 4usize > cap * 3usize {
+                    cap *= 2usize;
+                }
+                self.try_rehash_hashcons(cap)!;
+            }
+            let cap = self.hashcons_buckets.len();
+            for b in 0usize..cap {
+                self.hashcons_buckets.set(b, 0u32);
+            }
+            let mask = (cap - 1usize).as(u64);
+            to_merge.truncate(0usize);
+
+            for i in 0usize..n_nodes {
                 let nid = ENodeId.from_index(i).unwrap();
                 let row = self.node_row(nid).unwrap();
                 let new_p = self.find(row.parent_class);
-                let new_l = if row.lhs_class is lc? do { self.find(lc) } else { null }
-                let new_r = if row.rhs_class is rc? do { self.find(rc) } else { null }
+                var new_l = if row.lhs_class is lc? do { self.find(lc) } else { null }
+                var new_r = if row.rhs_class is rc? do { self.find(rc) } else { null }
+                let new_x = if row.extra_class is xc? do { self.find(xc) } else { null }
+                var new_imm = row.imm;
+
+                if
+                    not row.is_effectful
+                        and row.bound_slot.is_none()
+                        and new_x.is_none()
+                        and row.lhs_slots.len == 0u8
+                        and row.rhs_slots.len == 0u8
+                {
+                    if new_l is lcid? do {
+                        if new_r is rcid? do {
+                            if row.sub_op.is_commutative() and self.should_swap_comm(lcid, rcid) {
+                                new_l = rcid;
+                                new_r = lcid;
+                            } else if row.sub_op.code() == AeSubOp.scalar_cmp.code() {
+                                let cc_raw = new_imm.as(u32);
+                                if cmp_kind_is_eq_ne(cc_raw) and self.should_swap_comm(lcid, rcid) {
+                                    new_l = rcid;
+                                    new_r = lcid;
+                                } else if cmp_kind_is_ordered(cc_raw) and lcid.raw_u32() > rcid.raw_u32() {
+                                    if FlowCmpKind.from_code(cc_raw) is cc? do {
+                                        new_l = rcid;
+                                        new_r = lcid;
+                                        new_imm = cc.swap_operands().code().as(u64);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let p_changed = new_p.raw_u32() != row.parent_class.raw_u32();
                 let l_changed = (row.lhs_class, new_l) match {
                     (a?, b?) => a.raw_u32() != b.raw_u32(),
@@ -875,7 +1293,12 @@ where
                     (a?, b?) => a.raw_u32() != b.raw_u32(),
                     _ => false,
                 }
-                if p_changed or l_changed or r_changed {
+                let x_changed = (row.extra_class, new_x) match {
+                    (a?, b?) => a.raw_u32() != b.raw_u32(),
+                    _ => false,
+                }
+                let imm_changed = new_imm != row.imm;
+                if p_changed or l_changed or r_changed or x_changed or imm_changed {
                     if self.tx_depth.* > 0u32 {
                         self
                             .node_undo
@@ -886,6 +1309,8 @@ where
                                     prev_next_in_class: row.next_in_class,
                                     prev_lhs_class: row.lhs_class,
                                     prev_rhs_class: row.rhs_class,
+                                    prev_extra_class: row.extra_class,
+                                    prev_imm: row.imm,
                                 },
                             )!;
                     }
@@ -896,46 +1321,74 @@ where
                     if new_r is nr? do {
                         std.panic.assert(self.nodes.col_set(.rhs_class, i, nr));
                     }
+                    if new_x is nx? do {
+                        std.panic.assert(self.nodes.col_set(.extra_class, i, nx));
+                    }
+                    if imm_changed {
+                        std.panic.assert(self.nodes.col_set(.imm, i, new_imm));
+                    }
                 }
-            }
 
-            -- 检测同余节点并合并其父 E-Class（严格核验 TypeId 与 bound_slot 存在性！）
-            for i in 0usize..self.nodes.len() {
-                let ni = self.node_row(ENodeId.from_index(i).unwrap()).unwrap();
-                let pi = self.find(ni.parent_class);
-                for j in (i + 1usize)..self.nodes.len() {
+                let lc_raw = if new_l is nl? do { nl.raw_u32() } else { u32.MAX }
+                let rc_raw = if new_r is nr? do { nr.raw_u32() } else { u32.MAX }
+                let xc_raw = if new_x is nx? do { nx.raw_u32() } else { u32.MAX }
+                let h =
+                    hash_enode_key(
+                        row.op.code(),
+                        row.sub_op.code(),
+                        row.ty.term().raw_u32(),
+                        lc_raw,
+                        rc_raw,
+                        xc_raw,
+                        row.lhs_slots,
+                        row.rhs_slots,
+                        row.bound_slot.is_some(),
+                        new_imm,
+                        row.state_mask,
+                        row.is_effectful,
+                        row.is_barrier,
+                    );
+                let b = bit_and(h, mask).as(usize);
+                var cur = self.hashcons_buckets.get(b).unwrap_or(0u32);
+                while cur != 0u32 {
+                    let j = (cur - 1u32).as(usize);
+                    cur = self.hashcons_next.get(j).unwrap_or(0u32);
                     let nj = self.node_row(ENodeId.from_index(j).unwrap()).unwrap();
                     let pj = self.find(nj.parent_class);
-                    continue while pi.raw_u32() == pj.raw_u32();
-                    continue while ni.op.code() != nj.op.code()
-                        or ni.sub_op.code() != nj.sub_op.code()
-                        or ni.ty.term().raw_u32() != nj.ty.term().raw_u32()
-                        or ni.bound_slot.is_some() != nj.bound_slot.is_some()
-                        or ni.imm != nj.imm
-                        or ni.state_mask != nj.state_mask;
-                    let l_eq = (ni.lhs_class, nj.lhs_class) match {
-                        (a?, b?) => self.find(a).raw_u32() == self.find(b).raw_u32(),
-                        (null, null) => true,
-                        _ => false,
-                    }
-                    let r_eq = (ni.rhs_class, nj.rhs_class) match {
-                        (a?, b?) => self.find(a).raw_u32() == self.find(b).raw_u32(),
-                        (null, null) => true,
-                        _ => false,
-                    }
-                    if l_eq and r_eq and ni.lhs_slots == nj.lhs_slots and ni.rhs_slots == nj.rhs_slots {
-                        let a_app = AppliedId {
-                            class_id: pi,
-                            slots: self.class_row(pi).unwrap().canonical_slots,
-                        }
-                        let b_app = AppliedId {
-                            class_id: pj,
-                            slots: self.class_row(pj).unwrap().canonical_slots,
-                        }
-                        let _ = self.try_union_applied(a_app, b_app)!;
-                        merged += 1u32;
-                    }
+                    continue while new_p.raw_u32() == pj.raw_u32();
+                    continue while row.op.code() != nj.op.code()
+                        or row.sub_op.code() != nj.sub_op.code()
+                        or row.ty.term().raw_u32() != nj.ty.term().raw_u32()
+                        or row.bound_slot.is_some() != nj.bound_slot.is_some()
+                        or new_imm != nj.imm
+                        or row.state_mask != nj.state_mask
+                        or row.is_effectful != nj.is_effectful
+                        or row.is_barrier != nj.is_barrier;
+                    let j_lc = if nj.lhs_class is c? do { c.raw_u32() } else { u32.MAX }
+                    continue while j_lc != lc_raw;
+                    let j_rc = if nj.rhs_class is c? do { c.raw_u32() } else { u32.MAX }
+                    continue while j_rc != rc_raw;
+                    let j_xc = if nj.extra_class is c? do { c.raw_u32() } else { u32.MAX }
+                    continue while j_xc != xc_raw;
+                    continue while not (row.lhs_slots == nj.lhs_slots)
+                        or not (row.rhs_slots == nj.rhs_slots);
+                    to_merge.try_push((pj, new_p))!;
+                    break;
                 }
+                let head = self.hashcons_buckets.get(b).unwrap_or(0u32);
+                self.hashcons_next.set(i, head);
+                self.hashcons_buckets.set(b, (i + 1usize).as(u32));
+            }
+
+            for mi in 0usize..to_merge.len() {
+                let (a_c, b_c) = to_merge[mi].*;
+                let ra = self.find(a_c);
+                let rb = self.find(b_c);
+                continue while ra.raw_u32() == rb.raw_u32();
+                let a_app = AppliedId { class_id: ra, slots: self.class_row(ra).unwrap().canonical_slots }
+                let b_app = AppliedId { class_id: rb, slots: self.class_row(rb).unwrap().canonical_slots }
+                let _ = self.try_union_applied(a_app, b_app)!;
+                merged += 1u32;
             }
         }
         merged

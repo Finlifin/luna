@@ -12,7 +12,7 @@ use builtin.math.{bit_and, bit_or, bit_xor}
 use errors.EGraphErr;
 use ids.AeNodeId;
 use luna_base.{ExtraSlice, deliver_domain_alloc}
-use luna_flow_ir.FlowOpKind;
+use luna_flow_ir.{FlowCmpKind, FlowOpKind}
 use luna_pipeline.IsaFeatureMask;
 use luna_pool.{TermId, TypeId}
 use soa_kit.{SoaRecord, SoaVec}
@@ -64,6 +64,14 @@ pub enum AeSubOp {
     int_mulhi_s,
     int_mulhi_u32,
     int_mulhi_s32,
+    int_neg,
+    scalar_cmp,
+    scalar_conv,
+    ptr_field,
+    ptr_elem,
+    float_unary,
+    float_binary,
+    simd_op,
 }
 
 derive Clone, Copy, Eq, Ord, Hash, Debug for AeSubOp;
@@ -166,6 +174,21 @@ impl AeSubOp {
             .int_mulhi_s => 33u16,
             .int_mulhi_u32 => 34u16,
             .int_mulhi_s32 => 35u16,
+            .int_neg => 36u16,
+            .scalar_cmp => 37u16,
+            .scalar_conv => 38u16,
+            .ptr_field => 39u16,
+            .ptr_elem => 40u16,
+            .float_unary => 41u16,
+            .float_binary => 42u16,
+            .simd_op => 43u16,
+        }
+    }
+
+    pub pure fn is_commutative(self) -> bool {
+        self match {
+            .int_add or .int_mul or .bit_and or .bit_or or .bit_xor => true,
+            _ => false,
         }
     }
 
@@ -174,6 +197,7 @@ impl AeSubOp {
             .none or .union_node => 0u16,
             .int_add
             or .int_sub
+            or .int_neg
             or .bit_and
             or .bit_or
             or .bit_xor
@@ -186,7 +210,10 @@ impl AeSubOp {
             or .bit_andn
             or .bit_blsr
             or .bit_blsi
-            or .cmov_select => 1u16,
+            or .cmov_select
+            or .scalar_cmp
+            or .scalar_conv
+            or .ptr_field => 2u16,
             .bit_slice
             or .bit_concat
             or .bit_bextr
@@ -195,13 +222,88 @@ impl AeSubOp {
             or .bit_lzcnt
             or .bit_pext
             or .bit_pdep
+            or .ptr_elem
+            or .simd_op
             or .simd_byte_lut
-            or .simd_prefix_xor => 2u16,
-            .int_mulhi_u or .int_mulhi_s or .int_mulhi_u32 or .int_mulhi_s32 => 3u16,
-            .int_mul => 4u16,
-            .int_sdiv or .int_udiv or .int_srem or .int_urem => 12u16,
+            or .simd_prefix_xor => 4u16,
+            .int_mulhi_u
+            or .int_mulhi_s
+            or .int_mulhi_u32
+            or .int_mulhi_s32
+            or .float_unary
+            or .float_binary => 6u16,
+            .int_mul => 8u16,
+            .int_sdiv or .int_udiv or .int_srem or .int_urem => 24u16,
         }
     }
+}
+
+pub pure fn eval_reflexive_cmp(cc_raw: u32) -> ?u64 {
+    let cc? = FlowCmpKind.from_code(cc_raw) else { return null; }
+    cc match {
+        .eq or .ule or .uge or .sle or .sge => 1u64,
+        .ne or .ult or .ugt or .slt or .sgt => 0u64,
+        _ => null,
+    }
+}
+
+pub pure fn eval_const_scalar_cmp(cc_raw: u32, bw: u32, a_raw: u64, b_raw: u64) -> ?u64 {
+    let cc? = FlowCmpKind.from_code(cc_raw) else { return null; }
+    let mask = bw match {
+        8u32 => 0xFFu64,
+        16u32 => 0xFFFFu64,
+        32u32 => 0xFFFF_FFFFu64,
+        64u32 => u64.MAX,
+        _ => return null,
+    }
+    let ua = bit_and(a_raw, mask);
+    let ub = bit_and(b_raw, mask);
+    let sa: i64 = bw match {
+        8u32 => ua.as(u8)'bitvec.as(i8).as(i64),
+        16u32 => ua.as(u16)'bitvec.as(i16).as(i64),
+        32u32 => ua.as(u32)'bitvec.as(i32).as(i64),
+        64u32 => ua'bitvec.as(i64),
+        _ => return null,
+    }
+    let sb: i64 = bw match {
+        8u32 => ub.as(u8)'bitvec.as(i8).as(i64),
+        16u32 => ub.as(u16)'bitvec.as(i16).as(i64),
+        32u32 => ub.as(u32)'bitvec.as(i32).as(i64),
+        64u32 => ub'bitvec.as(i64),
+        _ => return null,
+    }
+    let res: ?bool = cc match {
+        .eq => ua == ub,
+        .ne => ua != ub,
+        .ult => ua < ub,
+        .uge => ua >= ub,
+        .ule => ua <= ub,
+        .ugt => ua > ub,
+        .slt => sa < sb,
+        .sge => sa >= sb,
+        .sle => sa <= sb,
+        .sgt => sa > sb,
+        _ => null,
+    }
+    let b? = res else { return null; }
+    if b { 1u64 } else { 0u64 }
+}
+
+pure fn mix_u64(x: u64) -> u64 {
+    var z = x.wrapping_add(0x9E37_79B9_7F4A_7C15u64);
+    z = bit_xor(z, z.wrapping_shr(30u32)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64);
+    z = bit_xor(z, z.wrapping_shr(27u32)).wrapping_mul(0x94D0_49BB_1331_11EBu64);
+    bit_xor(z, z.wrapping_shr(31u32))
+}
+
+pure fn hash_ae_gvn_key(oc: u8, sc: u16, tr: u32, lr: u32, rr: u32, xr: u32, data: u64) -> u64 {
+    let h0 =
+        mix_u64(
+            bit_or(oc.as(u64), sc.as(u64).wrapping_shl(8u32)).wrapping_add(tr.as(u64).wrapping_shl(24u32)),
+        );
+    let h1 = mix_u64(bit_xor(h0, bit_or(lr.as(u64), rr.as(u64).wrapping_shl(32u32))));
+    let h2 = mix_u64(bit_xor(h1, xr.as(u64)));
+    mix_u64(bit_xor(h2, data))
 }
 
 pub struct AeNodeHotRow {
@@ -214,6 +316,7 @@ pub struct AeNodeHotRow {
     pub best_rep: AeNodeId,
     pub lhs: ?AeNodeId,
     pub rhs: ?AeNodeId,
+    pub extra: ?AeNodeId,
     pub data: u64,
 }
 
@@ -229,7 +332,10 @@ struct AeGvnEntry {
     ty_raw: u32,
     lhs_raw: u32,
     rhs_raw: u32,
+    extra_raw: u32,
     data: u64,
+    hash: u64,
+    prev_in_bucket: u32,
     node: AeNodeId,
 }
 
@@ -258,6 +364,7 @@ where
     pub hit_node_budget: bool,
     nodes: SoaVec<AeNodeHotRow, .A = A, .allocator = allocator>,
     gvn_entries: Vec<AeGvnEntry, .A = A, .allocator = allocator>,
+    gvn_buckets: Vec<u32, .A = A, .allocator = allocator>,
     scope_marks: Vec<usize, .A = A, .allocator = allocator>,
 }
 
@@ -270,6 +377,8 @@ where
     pub spec fn nodes_view(*self) -> MemoryView = self.nodes.buffer();
 
     pub spec fn gvn_view(*self) -> MemoryView = self.gvn_entries.buffer();
+
+    pub spec fn gvn_buckets_view(*self) -> MemoryView = self.gvn_buckets.buffer();
 
     pub spec fn scope_view(*self) -> MemoryView = self.scope_marks.buffer();
 
@@ -284,6 +393,7 @@ where
             hit_node_budget: false,
             nodes: SoaVec<AeNodeHotRow, .A = A, .allocator = alloc>.new(),
             gvn_entries: Vec<AeGvnEntry, .A = A, .allocator = alloc>.new(),
+            gvn_buckets: Vec<u32, .A = A, .allocator = alloc>.new(),
             scope_marks: Vec<usize, .A = A, .allocator = alloc>.new(),
         }
     }
@@ -303,11 +413,12 @@ where
             best_rep: self.nodes.col_get(.best_rep, idx)?,
             lhs: self.nodes.col_get(.lhs, idx)?,
             rhs: self.nodes.col_get(.rhs, idx)?,
+            extra: self.nodes.col_get(.extra, idx)?,
             data: self.nodes.col_get(.data, idx)?,
         }
     }
 
-    -- 作用域 GVN 栈（随区域/支配树前序进入与退出）
+    -- 作用域 GVN 栈（随区域/支配树前序进入与退出；pop_scope O(popped) LIFO 精确还原哈希桶头）
     pub fn try_push_scope(*self) -> !AllocErr void
     where
         outcomes
@@ -326,12 +437,43 @@ where
             modify(self)
                 and read(.heap)
                 and write(.heap)
-                and kill(self.scope_view(), self.gvn_view(), .heap)
+                and kill(self.scope_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
                 and system(),
     {
         if self.scope_marks.pop() is mark? do {
-            self.gvn_entries.truncate(mark);
+            let cap = self.gvn_buckets.len();
+            while self.gvn_entries.len() > mark {
+                let popped = self.gvn_entries.pop().unwrap();
+                if cap > 0usize {
+                    let b = bit_and(popped.hash, (cap - 1usize).as(u64)).as(usize);
+                    self.gvn_buckets.set(b, popped.prev_in_bucket);
+                }
+            }
         }
+    }
+
+    fn try_rehash_gvn(*self, target_cap: usize) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and system(),
+    {
+        var buckets = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(target_cap)!;
+        for _ in 0usize..target_cap {
+            buckets.try_push(0u32)!;
+        }
+        let mask = (target_cap - 1usize).as(u64);
+        for i in 0usize..self.gvn_entries.len() {
+            var e = self.gvn_entries[i].*;
+            let b = bit_and(e.hash, mask).as(usize);
+            e.prev_in_bucket = buckets.get(b).unwrap_or(0u32);
+            self.gvn_entries.set(i, e);
+            buckets.set(b, (i + 1usize).as(u32));
+        }
+        self.gvn_buckets.* = buckets;
     }
 
     fn lookup_gvn(
@@ -341,27 +483,35 @@ where
         ty: TypeId,
         lhs: ?AeNodeId,
         rhs: ?AeNodeId,
+        extra: ?AeNodeId,
         data: u64,
     ) -> ?AeNodeId {
+        let cap = self.gvn_buckets.len();
+        return null while cap == 0usize;
         let oc = op.code();
         let sc = sub.code();
         let tr = ty.term().raw_u32();
         let lr = if lhs is l? do { l.raw_u32() } else { u32.MAX }
         let rr = if rhs is r? do { r.raw_u32() } else { u32.MAX }
-        var i = self.gvn_entries.len();
-        while i > 0usize {
-            i -= 1usize;
-            let e = self.gvn_entries[i].*;
+        let xr = if extra is ex? do { ex.raw_u32() } else { u32.MAX }
+        let h = hash_ae_gvn_key(oc, sc, tr, lr, rr, xr, data);
+        let b = bit_and(h, (cap - 1usize).as(u64)).as(usize);
+        var cur = self.gvn_buckets.get(b).unwrap_or(0u32);
+        while cur != 0u32 {
+            let e = self.gvn_entries[(cur - 1u32).as(usize)].*;
             if
-                e.op_code == oc
+                e.hash == h
+                    and e.op_code == oc
                     and e.sub_code == sc
                     and e.ty_raw == tr
                     and e.lhs_raw == lr
                     and e.rhs_raw == rr
+                    and e.extra_raw == xr
                     and e.data == data
             {
                 return e.node;
             }
+            cur = e.prev_in_bucket;
         }
         null
     }
@@ -373,6 +523,7 @@ where
         ty: TypeId,
         lhs: ?AeNodeId,
         rhs: ?AeNodeId,
+        extra: ?AeNodeId,
         data: u64,
         union_next: ?AeNodeId,
     ) -> ![AllocErr, EGraphErr] AeNodeId {
@@ -390,6 +541,9 @@ where
         if rhs is r? do {
             return error EGraphErr.CycleDetected while r.index() >= idx;
         }
+        if extra is ex? do {
+            return error EGraphErr.CycleDetected while ex.index() >= idx;
+        }
         if union_next is u? do {
             return error EGraphErr.CycleDetected while u.index() >= idx;
         }
@@ -403,6 +557,10 @@ where
         if rhs is r? do {
             let rc = self.nodes.col_get(.best_cost, r.index()).unwrap_or(0u16);
             tree_cost = tree_cost.saturating_add(rc);
+        }
+        if extra is ex? do {
+            let xc = self.nodes.col_get(.best_cost, ex.index()).unwrap_or(0u16);
+            tree_cost = tree_cost.saturating_add(xc);
         }
 
         -- 若为 Union 节点（Cranelift ValueDef::Union），O(1) 比较两分支选取更低代价代表
@@ -435,26 +593,45 @@ where
                     best_rep: best_rep,
                     lhs: lhs,
                     rhs: rhs,
+                    extra: extra,
                     data: data,
                 },
             )!;
 
         if sub.code() != AeSubOp.union_node.code() {
+            let cur_cap = self.gvn_buckets.len();
+            if cur_cap == 0usize {
+                self.try_rehash_gvn(64usize)!;
+            } else if (self.gvn_entries.len() + 1usize) * 4usize > cur_cap * 3usize {
+                self.try_rehash_gvn(cur_cap * 2usize)!;
+            }
+            let oc = op.code();
+            let sc = sub.code();
+            let tr = ty.term().raw_u32();
             let lr = if lhs is l? do { l.raw_u32() } else { u32.MAX }
             let rr = if rhs is r? do { r.raw_u32() } else { u32.MAX }
+            let xr = if extra is ex? do { ex.raw_u32() } else { u32.MAX }
+            let h = hash_ae_gvn_key(oc, sc, tr, lr, rr, xr, data);
+            let b = bit_and(h, (self.gvn_buckets.len() - 1usize).as(u64)).as(usize);
+            let prev = self.gvn_buckets.get(b).unwrap_or(0u32);
+            let eidx = self.gvn_entries.len();
             self
                 .gvn_entries
                 .try_push(
                     AeGvnEntry {
-                        op_code: op.code(),
-                        sub_code: sub.code(),
-                        ty_raw: ty.term().raw_u32(),
+                        op_code: oc,
+                        sub_code: sc,
+                        ty_raw: tr,
                         lhs_raw: lr,
                         rhs_raw: rr,
+                        extra_raw: xr,
                         data: data,
+                        hash: h,
+                        prev_in_bucket: prev,
                         node: id,
                     },
                 )!;
+            self.gvn_buckets.set(b, (eidx + 1usize).as(u32));
         }
         id
     }
@@ -465,13 +642,13 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
                 and system(),
     {
-        if self.lookup_gvn(.const_int, .none, ty, null, null, val) is hit? do {
+        if self.lookup_gvn(.const_int, .none, ty, null, null, null, val) is hit? do {
             return hit;
         }
-        self.try_append_raw(.const_int, .none, ty, null, null, val, null)
+        self.try_append_raw(.const_int, .none, ty, null, null, null, val, null)
     }
 
     pub fn try_add_param(*self, ty: TypeId, slot: u64) -> ![AllocErr, EGraphErr] AeNodeId
@@ -480,13 +657,13 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
                 and system(),
     {
-        if self.lookup_gvn(.stack_slot, .none, ty, null, null, slot) is hit? do {
+        if self.lookup_gvn(.stack_slot, .none, ty, null, null, null, slot) is hit? do {
             return hit;
         }
-        self.try_append_raw(.stack_slot, .none, ty, null, null, slot, null)
+        self.try_append_raw(.stack_slot, .none, ty, null, null, null, slot, null)
     }
 
     pub fn const_val_of(*self, id: AeNodeId) -> ?u64 {
@@ -496,7 +673,7 @@ where
         self.nodes.col_get(.data, rep.index())
     }
 
-    -- 单遍添加一元节点（如 bit_not），支持常量按位取反折叠与双重取反消去 (~~x => x)
+    -- 单遍添加一元节点（支持 bit_not / int_neg / scalar_conv / ptr_field / float_unary / simd_op），含定向折叠与去重
     pub fn try_add_unary(
         *self,
         op: FlowOpKind,
@@ -509,14 +686,34 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
                 and system(),
     {
-        if self.lookup_gvn(op, sub, ty, src, null, 0u64) is existing? do {
+        self.try_add_unary_data(op, sub, ty, src, 0u64)
+    }
+
+    pub fn try_add_unary_data(
+        *self,
+        op: FlowOpKind,
+        sub: AeSubOp,
+        ty: TypeId,
+        src: AeNodeId,
+        data: u64,
+    ) -> ![AllocErr, EGraphErr] AeNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and system(),
+    {
+        if self.lookup_gvn(op, sub, ty, src, null, null, data) is existing? do {
             return existing;
         }
-        let base_id = self.try_append_raw(op, sub, ty, src, null, 0u64, null)!;
+        let base_id = self.try_append_raw(op, sub, ty, src, null, null, data, null)!;
         var cur = base_id;
+
         if sub.code() == AeSubOp.bit_not.code() {
             if self.const_val_of(src) is raw_a? do {
                 if type_all_ones_mask(ty) is ty_mask? do {
@@ -530,6 +727,7 @@ where
                                     ty,
                                     cur,
                                     cnode,
+                                    null,
                                     0u64,
                                     cur,
                                 ) is unode! do
@@ -553,6 +751,7 @@ where
                                     ty,
                                     cur,
                                     inner,
+                                    null,
                                     0u64,
                                     cur,
                                 ) is unode! do
@@ -563,7 +762,190 @@ where
                     }
                 }
             }
+            return cur;
         }
+
+        if sub.code() == AeSubOp.int_neg.code() {
+            if self.const_val_of(src) is raw_a? do {
+                if type_all_ones_mask(ty) is ty_mask? do {
+                    let fv = bit_and(0u64.wrapping_sub(bit_and(raw_a, ty_mask)), ty_mask);
+                    if self.try_add_const(ty, fv) is cnode! do {
+                        if
+                            self
+                                .try_append_raw(
+                                    .seq_node,
+                                    .union_node,
+                                    ty,
+                                    cur,
+                                    cnode,
+                                    null,
+                                    0u64,
+                                    cur,
+                                ) is unode! do
+                        {
+                            cur = unode;
+                            self.rewrites_applied.* += 1u32;
+                            return cur;
+                        }
+                    }
+                }
+            }
+            let s_rep = self.best_of(src).unwrap_or(src);
+            if self.row(s_rep) is sr? do {
+                if sr.sub_op.code() == AeSubOp.int_neg.code() {
+                    if sr.lhs is inner? do {
+                        if
+                            self
+                                .try_append_raw(
+                                    .seq_node,
+                                    .union_node,
+                                    ty,
+                                    cur,
+                                    inner,
+                                    null,
+                                    0u64,
+                                    cur,
+                                ) is unode! do
+                        {
+                            cur = unode;
+                            self.rewrites_applied.* += 1u32;
+                        }
+                    }
+                }
+            }
+            return cur;
+        }
+
+        -- scalar_conv: 幂等同型转换消去 `conv(T, k, conv(T, k, x)) => conv(T, k, x)` + 常量 movsxd 折叠
+        if sub.code() == AeSubOp.scalar_conv.code() {
+            if data == 1u64 and bit_width_of_ty(ty) == 64u32 {
+                if self.const_val_of(src) is raw_a? do {
+                    let sext_v = raw_a.as(u32)'bitvec.as(i32).as(i64)'bitvec.as(u64);
+                    if self.try_add_const(ty, sext_v) is cnode! do {
+                        if
+                            self
+                                .try_append_raw(
+                                    .seq_node,
+                                    .union_node,
+                                    ty,
+                                    cur,
+                                    cnode,
+                                    null,
+                                    0u64,
+                                    cur,
+                                ) is unode! do
+                        {
+                            cur = unode;
+                            self.rewrites_applied.* += 1u32;
+                            return cur;
+                        }
+                    }
+                }
+            }
+            let s_rep = self.best_of(src).unwrap_or(src);
+            if self.row(s_rep) is sr? do {
+                if
+                    sr.sub_op.code() == AeSubOp.scalar_conv.code()
+                        and sr.ty.term().raw_u32() == ty.term().raw_u32()
+                        and sr.data == data
+                {
+                    if
+                        self
+                            .try_append_raw(
+                                .seq_node,
+                                .union_node,
+                                ty,
+                                cur,
+                                s_rep,
+                                null,
+                                0u64,
+                                cur,
+                            ) is unode! do
+                    {
+                        cur = unode;
+                        self.rewrites_applied.* += 1u32;
+                    }
+                }
+            }
+            return cur;
+        }
+
+        -- ptr_field: `ptr_field(p, 0) => p` 与 `ptr_field(ptr_field(p, c1), c2) => ptr_field(p, c1 + c2)`
+        if sub.code() == AeSubOp.ptr_field.code() {
+            let off2 = data.as(u32)'bitvec.as(i32);
+            if off2 == 0i32 {
+                if self.try_append_raw(.seq_node, .union_node, ty, cur, src, null, 0u64, cur) is unode! do {
+                    cur = unode;
+                    self.rewrites_applied.* += 1u32;
+                }
+                return cur;
+            }
+            let s_rep = self.best_of(src).unwrap_or(src);
+            if self.row(s_rep) is sr? do {
+                if sr.sub_op.code() == AeSubOp.ptr_field.code() {
+                    if sr.lhs is base_p? do {
+                        let off1 = sr.data.as(u32)'bitvec.as(i32);
+                        let sum64 = off1.as(i64) + off2.as(i64);
+                        if sum64 >= i32.MIN.as(i64) and sum64 <= i32.MAX.as(i64) {
+                            let target_opt: ?AeNodeId = if sum64 == 0i64 {
+                                base_p
+                            } else {
+                                let sum_data = sum64.as(i32)'bitvec.as(u32).as(u64);
+                                if
+                                    self
+                                        .lookup_gvn(
+                                            .ptr_field,
+                                            .ptr_field,
+                                            ty,
+                                            base_p,
+                                            null,
+                                            null,
+                                            sum_data,
+                                        ) is hit? do
+                                {
+                                    hit
+                                } else {
+                                    self
+                                        .try_append_raw(
+                                            .ptr_field,
+                                            .ptr_field,
+                                            ty,
+                                            base_p,
+                                            null,
+                                            null,
+                                            sum_data,
+                                            null,
+                                        ) match {
+                                        nid! => nid,
+                                        error _ => null,
+                                    }
+                                }
+                            }
+                            if target_opt is target? do {
+                                if
+                                    self
+                                        .try_append_raw(
+                                            .seq_node,
+                                            .union_node,
+                                            ty,
+                                            cur,
+                                            target,
+                                            null,
+                                            0u64,
+                                            cur,
+                                        ) is unode! do
+                                {
+                                    cur = unode;
+                                    self.rewrites_applied.* += 1u32;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return cur;
+        }
+
         cur
     }
 
@@ -573,10 +955,25 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
                 and system(),
     {
-        self.try_append_raw(.int_binary, sub, ty, lhs, rhs, 0u64, null) match {
+        var l = lhs;
+        var r = rhs;
+        if sub.is_commutative() {
+            if r is rv? do {
+                let lc_const = self.const_val_of(l).is_some();
+                let rc_const = self.const_val_of(rv).is_some();
+                if (lc_const and not rc_const) or (lc_const == rc_const and l.raw_u32() > rv.raw_u32()) {
+                    l = rv;
+                    r = lhs;
+                }
+            }
+        }
+        if self.lookup_gvn(.int_binary, sub, ty, l, r, null, 0u64) is hit? do {
+            return hit;
+        }
+        self.try_append_raw(.int_binary, sub, ty, l, r, null, 0u64, null) match {
             id! => id,
             error _ => null,
         }
@@ -588,7 +985,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
                 and system(),
     {
         self.try_add_const(ty, val) match {
@@ -604,7 +1001,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
                 and system(),
     {
         let raw_a? = c_lhs else { return null; }
@@ -636,7 +1033,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
                 and system(),
     {
         if pow2_shift_u64(c_val) is sh_amt? do {
@@ -666,7 +1063,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
                 and system(),
     {
         if is_sub {
@@ -757,7 +1154,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
                 and system(),
     {
         let ty_mask? = type_all_ones_mask(ty) else { return null; }
@@ -827,7 +1224,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
                 and system(),
     {
         when {
@@ -857,7 +1254,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
                 and system(),
     {
         let is_udiv = sub.code() == AeSubOp.int_udiv.code();
@@ -889,7 +1286,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
                 and system(),
     {
         let cl? = cand_row.lhs else { return null; }
@@ -922,7 +1319,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
                 and system(),
     {
         let inner_x? = lr.lhs else { return null; }
@@ -957,7 +1354,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
                 and system(),
     {
         let all_ones = type_all_ones_mask(ty);
@@ -1012,7 +1409,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
                 and system(),
     {
         let all_ones = type_all_ones_mask(ty);
@@ -1105,7 +1502,7 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
                 and system(),
     {
         when {
@@ -1167,44 +1564,223 @@ where
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and read(.heap)
                 and write(.heap)
-                and kill(self.nodes_view(), self.gvn_view(), .heap)
+                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
                 and system(),
     {
-        -- 1. 作用域 GVN 去重
-        if self.lookup_gvn(op, sub, ty, lhs, rhs, 0u64) is existing? do {
+        self.try_add_binary_data(op, sub, ty, lhs, rhs, 0u64)
+    }
+
+    pub fn try_add_binary_data(
+        *self,
+        op: FlowOpKind,
+        sub: AeSubOp,
+        ty: TypeId,
+        lhs: AeNodeId,
+        rhs: AeNodeId,
+        data: u64,
+    ) -> ![AllocErr, EGraphErr] AeNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and system(),
+    {
+        -- 0. 规范化操作数次序（仅对严格可交换整数/位运算与整数比较生效，绝不重排浮点！）
+        var l = lhs;
+        var r = rhs;
+        var eff_data = data;
+        if sub.is_commutative() {
+            let l_is_c = self.const_val_of(l).is_some();
+            let r_is_c = self.const_val_of(r).is_some();
+            if (l_is_c and not r_is_c) or (l_is_c == r_is_c and l.raw_u32() > r.raw_u32()) {
+                l = rhs;
+                r = lhs;
+            }
+        } else if sub.code() == AeSubOp.scalar_cmp.code() {
+            if FlowCmpKind.from_code(eff_data.as(u32)) is cc? do {
+                let is_eq_ne = cc == .eq or cc == .ne;
+                let is_ord =
+                    cc == .ult
+                        or cc == .uge
+                        or cc == .ule
+                        or cc == .ugt
+                        or cc == .slt
+                        or cc == .sge
+                        or cc == .sle
+                        or cc == .sgt;
+                if is_eq_ne {
+                    let l_is_c = self.const_val_of(l).is_some();
+                    let r_is_c = self.const_val_of(r).is_some();
+                    if (l_is_c and not r_is_c) or (l_is_c == r_is_c and l.raw_u32() > r.raw_u32()) {
+                        l = rhs;
+                        r = lhs;
+                    }
+                } else if is_ord and l.raw_u32() > r.raw_u32() {
+                    l = rhs;
+                    r = lhs;
+                    eff_data = cc.swap_operands().code().as(u64);
+                }
+            }
+        }
+
+        -- 1. 作用域 GVN O(1) 哈希去重
+        if self.lookup_gvn(op, sub, ty, l, r, null, eff_data) is existing? do {
             return existing;
         }
 
-        let base_id = self.try_append_raw(op, sub, ty, lhs, rhs, 0u64, null)!;
+        let base_id = self.try_append_raw(op, sub, ty, l, r, null, eff_data, null)!;
         var cur = base_id;
 
+        -- 1B. scalar_cmp 规则：自反恒等式 (`x == x -> 1`, `x != x -> 0`, `x < x -> 0`) + 同宽常量折叠
+        if sub.code() == AeSubOp.scalar_cmp.code() {
+            let l_rep = self.best_of(l).unwrap_or(l);
+            let r_rep = self.best_of(r).unwrap_or(r);
+            if l_rep.raw_u32() == r_rep.raw_u32() {
+                if eval_reflexive_cmp(eff_data.as(u32)) is fv? do {
+                    if self.try_add_const(ty, fv) is cnode! do {
+                        if
+                            self
+                                .try_append_raw(
+                                    .seq_node,
+                                    .union_node,
+                                    ty,
+                                    cur,
+                                    cnode,
+                                    null,
+                                    0u64,
+                                    cur,
+                                ) is unode! do
+                        {
+                            self.rewrites_applied.* += 1u32;
+                            return unode;
+                        }
+                    }
+                }
+            }
+            if self.row(l_rep) is lr? do {
+                if self.row(r_rep) is rr? do {
+                    if
+                        lr.op.code() == FlowOpKind.const_int.code()
+                            and rr.op.code() == FlowOpKind.const_int.code()
+                            and lr.ty.term().raw_u32() == rr.ty.term().raw_u32()
+                    {
+                        if bit_width_of_ty(lr.ty) is bw? do {
+                            if eval_const_scalar_cmp(eff_data.as(u32), bw, lr.data, rr.data) is fv? do {
+                                if self.try_add_const(ty, fv) is cnode! do {
+                                    if
+                                        self
+                                            .try_append_raw(
+                                                .seq_node,
+                                                .union_node,
+                                                ty,
+                                                cur,
+                                                cnode,
+                                                null,
+                                                0u64,
+                                                cur,
+                                            ) is unode! do
+                                    {
+                                        self.rewrites_applied.* += 1u32;
+                                        return unode;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return cur;
+        }
+
+        -- 1C. ptr_elem 规则：`ptr_elem(p, 0, elem_sz, 0) => p`（必须确认 disp == 0，严禁吞掉非零偏移！）
+        if sub.code() == AeSubOp.ptr_elem.code() {
+            if eff_data.wrapping_shr(32u32) == 0u64 and self.const_val_of(r) == 0u64 {
+                if self.try_append_raw(.seq_node, .union_node, ty, cur, l, null, 0u64, cur) is unode! do {
+                    cur = unode;
+                    self.rewrites_applied.* += 1u32;
+                }
+            }
+            return cur;
+        }
+
+        -- float_binary / simd_op：仅精确恒等 GVN，严禁任何不安全浮点代数重写！
+        if sub.code() == AeSubOp.float_binary.code() or sub.code() == AeSubOp.simd_op.code() {
+            return cur;
+        }
+
         -- 2. 尝试定向规则（超节点预算时优雅保留 base_id）
-        let c_lhs = self.const_val_of(lhs);
-        let c_rhs = self.const_val_of(rhs);
+        let c_lhs = self.const_val_of(l);
+        let c_rhs = self.const_val_of(r);
         if self.try_fold_const_binary(sub, ty, c_lhs, c_rhs) is cnode? do {
-            if self.try_append_raw(.seq_node, .union_node, ty, cur, cnode, 0u64, cur) is unode! do {
+            if self.try_append_raw(.seq_node, .union_node, ty, cur, cnode, null, 0u64, cur) is unode! do {
                 self.rewrites_applied.* += 1u32;
                 return unode;
             }
         }
 
         let simplified: ?AeNodeId = sub match {
-            .int_add => self.try_rewrite_add_sub(false, ty, lhs, rhs, c_lhs, c_rhs),
-            .int_sub => self.try_rewrite_add_sub(true, ty, lhs, rhs, c_lhs, c_rhs),
-            .int_mul => self.try_rewrite_mul(ty, lhs, rhs, c_lhs, c_rhs),
-            .int_udiv or .int_urem => self.try_rewrite_udiv_urem(sub, ty, lhs, c_rhs),
-            .int_sdiv => if c_rhs == 1u64 { lhs } else { null },
+            .int_add => self.try_rewrite_add_sub(false, ty, l, r, c_lhs, c_rhs),
+            .int_sub => self.try_rewrite_add_sub(true, ty, l, r, c_lhs, c_rhs),
+            .int_mul => self.try_rewrite_mul(ty, l, r, c_lhs, c_rhs),
+            .int_udiv or .int_urem => self.try_rewrite_udiv_urem(sub, ty, l, c_rhs),
+            .int_sdiv => if c_rhs == 1u64 { l } else { null },
             .int_srem => if c_rhs == 1u64 { self.try_add_const_opt(ty, 0u64) } else { null },
-            .bit_xor => self.try_rewrite_bit_xor(ty, lhs, rhs, c_lhs, c_rhs),
-            .bit_and => self.try_rewrite_bit_and(ty, lhs, rhs, c_lhs, c_rhs),
-            .bit_or => self.try_rewrite_bit_or(ty, lhs, rhs, c_lhs, c_rhs),
+            .bit_xor => self.try_rewrite_bit_xor(ty, l, r, c_lhs, c_rhs),
+            .bit_and => self.try_rewrite_bit_and(ty, l, r, c_lhs, c_rhs),
+            .bit_or => self.try_rewrite_bit_or(ty, l, r, c_lhs, c_rhs),
             _ => null,
         }
 
         if simplified is target? do {
-            if self.try_append_raw(.seq_node, .union_node, ty, cur, target, 0u64, cur) is unode! do {
+            if self.try_append_raw(.seq_node, .union_node, ty, cur, target, null, 0u64, cur) is unode! do {
                 cur = unode;
                 self.rewrites_applied.* += 1u32;
+            }
+        }
+        cur
+    }
+
+    -- 单遍添加三元节点（cmov_select: lhs=then, rhs=else, extra=cond；以及三输入 simd_op）
+    pub fn try_add_ternary_data(
+        *self,
+        op: FlowOpKind,
+        sub: AeSubOp,
+        ty: TypeId,
+        lhs: AeNodeId,
+        rhs: AeNodeId,
+        extra: AeNodeId,
+        data: u64,
+    ) -> ![AllocErr, EGraphErr] AeNodeId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.nodes_view(), self.gvn_view(), self.gvn_buckets_view(), .heap)
+                and system(),
+    {
+        if self.lookup_gvn(op, sub, ty, lhs, rhs, extra, data) is existing? do {
+            return existing;
+        }
+        let base_id = self.try_append_raw(op, sub, ty, lhs, rhs, extra, data, null)!;
+        var cur = base_id;
+
+        if sub.code() == AeSubOp.cmov_select.code() {
+            let t_rep = self.best_of(lhs).unwrap_or(lhs);
+            let e_rep = self.best_of(rhs).unwrap_or(rhs);
+            var target: ?AeNodeId = null;
+            if t_rep.raw_u32() == e_rep.raw_u32() {
+                target = t_rep;
+            } else if self.const_val_of(extra) is cv? do {
+                target = if cv == 0u64 { e_rep } else { t_rep }
+            }
+            if target is tgt? do {
+                if self.try_append_raw(.seq_node, .union_node, ty, cur, tgt, null, 0u64, cur) is unode! do {
+                    cur = unode;
+                    self.rewrites_applied.* += 1u32;
+                }
             }
         }
         cur
@@ -1254,6 +1830,9 @@ where
                 total_cost += row.cost.as(u32);
             } else {
                 stack.try_push((rep, true))!;
+                if row.extra is ex? do {
+                    stack.try_push((ex, false))!;
+                }
                 if row.rhs is r? do {
                     stack.try_push((r, false))!;
                 }

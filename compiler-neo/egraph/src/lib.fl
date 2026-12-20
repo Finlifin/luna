@@ -102,7 +102,9 @@ pub use statewalk_dp.{
     default_microarch_cost,
     try_extract_reference_fallback,
     try_extract_statewalk_dp,
+    try_extract_statewalk_dp_multi,
     verify_effectful_extraction,
+    verify_effectful_extraction_multi,
 }
 pub use superopt_rules.{
     PHASE1_RULE_BMI1_ANDN,
