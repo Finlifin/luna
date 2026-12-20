@@ -385,7 +385,7 @@ where
 
     -- Canonical 128-bit Blake3 fingerprint of the effective augmentation plan.
     -- Excludes source spans, process-local declaration indices, and struct padding.
-    pub fn compute_augment_hash(*self, strings: *StringPool<>) -> Digest128 {
+    pub fn compute_augment_hash(*self, strings: *StringPool) -> Digest128 {
         var h = Blake3Hasher.new();
         h.write_str("luna.pipeline.augment.v1");
 

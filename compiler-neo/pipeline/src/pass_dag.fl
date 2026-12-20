@@ -77,7 +77,7 @@ pub struct PassRunCtx {
     pub atom_id: CguAtomId,
     pub atom_key: CguAtomKey,
     pub layout: *TargetLayoutSpec,
-    pub augment: *AugmentPlan<>,
+    pub augment: *AugmentPlan,
     pub certified_max_frame: ?u32,
     pub input_digest: Digest256,
 }

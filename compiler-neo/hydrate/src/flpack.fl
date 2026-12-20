@@ -2,7 +2,7 @@
     `luna_hydrate.flpack` — Sharded `.flpack` multi-CGU bundle codec and `O(1)`-VMA
     bounded reader/sliding-window `mmap` pool (`#380` P0 #3).
 
-    Input:  1..N encoded `.flprod` buffers or `*CguProduct<>` values (typically 128–256 CGUs/shard).
+    Input:  1..N encoded `.flprod` buffers or `*CguProduct` values (typically 128–256 CGUs/shard).
     Output: Page-aligned `.flpack` shard binary with a compact TOC at offset 0 (`32B` header +
             `40B * N` TOC entries), plus `O(1)`-VMA `pread` and bounded `SlidingMmapPool`
             (`<= MAX_FLPACK_SLIDING_WINDOWS = 16` live mappings, immediately `munmap`ping evicted
@@ -141,8 +141,8 @@ pub fn encode_flpack(flprods: Slice<Slice<u8>>) -> !HydrateErr Vec<u8> {
 }
 
 pub fn try_encode_flpack_products(
-    products: Slice<*CguProduct<>>,
-    strings: *StringPool<>,
+    products: Slice<*CguProduct>,
+    strings: *StringPool,
 ) -> ![AllocErr, HydrateErr] Vec<u8> {
     let n = products.len();
     var encoded = Vec<Vec<u8>>.try_with_capacity(n)!;
@@ -166,11 +166,11 @@ pub fn write_sharded_flpacks(
     dir: str,
     prefix: str,
     .shard_cgus: usize = DEFAULT_FLPACK_SHARD_CGUS,
-) -> ![AllocErr, HydrateErr] Vec<String<>> {
+) -> ![AllocErr, HydrateErr] Vec<String> {
     let step = if shard_cgus == 0usize { DEFAULT_FLPACK_SHARD_CGUS } else { shard_cgus }
     let n = flprods.len();
     let shard_count = if n == 0usize { 0usize } else { (n + step - 1usize) / step }
-    var paths = Vec<String<>>.try_with_capacity(shard_count)!;
+    var paths = Vec<String>.try_with_capacity(shard_count)!;
     for s in 0usize..shard_count {
         let start = s * step;
         let end = (start + step).min(n);

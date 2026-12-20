@@ -128,7 +128,7 @@ fn push_arc(arcs: *Vec<RawArc>, from: usize, to: usize, lat: u16, kind: DepKind,
         );
 }
 
-fn assemble_csr(node_count: usize, arcs: Slice<RawArc>) -> !SchedErr MachDdg<> {
+fn assemble_csr(node_count: usize, arcs: Slice<RawArc>) -> !SchedErr MachDdg {
     var offsets = Vec<u32>.new();
     var in_degree = Vec<u16>.new();
     var height = Vec<u16>.new();
@@ -179,7 +179,7 @@ fn assemble_csr(node_count: usize, arcs: Slice<RawArc>) -> !SchedErr MachDdg<> {
         cursor.set(f, pos.as(u32) + 1u32);
     }
 
-    var ddg = MachDdg<> {
+    var ddg = MachDdg {
         node_count: node_count,
         offsets: offsets,
         edges: edges,
@@ -191,7 +191,7 @@ fn assemble_csr(node_count: usize, arcs: Slice<RawArc>) -> !SchedErr MachDdg<> {
     ddg
 }
 
-fn compute_heights_and_verify_acyclic(ddg: *MachDdg<>) -> !SchedErr void {
+fn compute_heights_and_verify_acyclic(ddg: *MachDdg) -> !SchedErr void {
     let n = ddg.node_count.*;
     var rem_in = Vec<u16>.new();
     var queue = Vec<usize>.new();
@@ -310,7 +310,7 @@ pub fn build_block_ddg_latencies(
     latencies: Slice<u16>,
     .post_ra: bool = false,
     .target: RegTargetConfig = RegTargetConfig.x86_64_sysv(),
-) -> !SchedErr MachDdg<> where A :- Allocator, quote alloc: lift *A {
+) -> !SchedErr MachDdg where A :- Allocator, quote alloc: lift *A {
     let insts = func.block_inst_slice(block);
     let n = insts.len();
     return error SchedErr.BlockTooLarge while n > 65535usize;
@@ -610,7 +610,7 @@ pub fn build_block_ddg(
     lat_of: fn(u16) -> u16,
     .post_ra: bool = false,
     .target: RegTargetConfig = RegTargetConfig.x86_64_sysv(),
-) -> !SchedErr MachDdg<> where A :- Allocator, quote alloc: lift *A {
+) -> !SchedErr MachDdg where A :- Allocator, quote alloc: lift *A {
     let insts = func.block_inst_slice(block);
     var lats = Vec<u16>.new();
     for i in 0usize..insts.len() {
@@ -624,7 +624,7 @@ pub fn build_block_ddg(
 -- 1. Superior-node ordering among independent roots (higher height & <= pressure delta first).
 -- 2. Sethi-Ullman ordering for independent high-pressure subtrees to avoid pressure doubling.
 pub fn apply_cc22_reductions(
-    ddg: *MachDdg<>,
+    ddg: *MachDdg,
     func: *MachFunc<.A = A, .allocator = alloc>,
     block: MachBlockId,
 ) -> !SchedErr usize

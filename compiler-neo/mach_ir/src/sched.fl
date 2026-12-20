@@ -133,7 +133,7 @@ pub struct PostRaSchedResult {
 }
 
 -- Collect macro-fusion terminator partner for each local instruction node in `ddg`.
-fn collect_macro_fuse_targets(ddg: *MachDdg<>, n: usize) -> Vec<?usize> {
+fn collect_macro_fuse_targets(ddg: *MachDdg, n: usize) -> Vec<?usize> {
     var fuse_target = Vec<?usize>.new();
     for u in 0usize..n {
         var partner: ?usize = null;

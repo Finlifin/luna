@@ -398,7 +398,7 @@ where
         Deterministic content digest over the entire hydration graph structure.
         Changing `Sidecar` <-> `Embed` changes ONLY this graph digest (zero upstream CGU recompile).
     -}
-    pub fn graph_digest(*self, strings: *StringPool<>) -> Digest256 {
+    pub fn graph_digest(*self, strings: *StringPool) -> Digest256 {
         var h = Blake3Hasher.new();
         h.write_str("luna.hydrate.graph.v1");
         h.write_u32(self.nodes.len().as(u32));

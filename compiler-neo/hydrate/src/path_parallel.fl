@@ -59,8 +59,8 @@ pub fn sort_indices_by_cgu_key(keys: Slice<CguAtomKey>) -> !AllocErr Vec<usize> 
     to compute identical `GlobalLinkPlan`s.
 -}
 pub fn compute_global_link_plan(
-    headers: Slice<*CguProductHeader<>>,
-    strings: *StringPool<>,
+    headers: Slice<*CguProductHeader>,
+    strings: *StringPool,
     config: LinkConfig,
 ) -> ![AllocErr, HydrateErr] GlobalLinkPlan {
     let collected = collect_link_graph(headers, strings, config)!;
@@ -84,8 +84,8 @@ pub struct LinkedElfOutput {
     `link_path_parallel` and `link_path_streaming`!).
 -}
 pub fn link_path_parallel_products(
-    products: Slice<*CguProduct<>>,
-    strings: *StringPool<>,
+    products: Slice<*CguProduct>,
+    strings: *StringPool,
     config: LinkConfig,
 ) -> ![AllocErr, HydrateErr] LinkedElfOutput
 where
@@ -103,7 +103,7 @@ where
     }
 
     let order = sort_indices_by_cgu_key(keys.as_slice())!;
-    var hdr_ptrs = Vec<*CguProductHeader<>>.try_with_capacity(n)!;
+    var hdr_ptrs = Vec<*CguProductHeader>.try_with_capacity(n)!;
     for i in 0usize..n {
         let idx = order.get(i).unwrap();
         hdr_ptrs.try_push(products[idx].*.header)!;
@@ -171,7 +171,7 @@ where
 -}
 pub fn link_path_parallel(
     flprod_buffers: Slice<Slice<u8>>,
-    strings: *StringPool<>,
+    strings: *StringPool,
     config: LinkConfig,
 ) -> ![AllocErr, HydrateErr] LinkedElfOutput
 where
@@ -183,13 +183,13 @@ where
             and system(),
 {
     let n = flprod_buffers.len();
-    var products = Vec<CguProduct<>>.try_with_capacity(n)!;
+    var products = Vec<CguProduct>.try_with_capacity(n)!;
     for i in 0usize..n {
         let p = decode_flprod_full(flprod_buffers[i].*, strings).use(product_to_hydrate)!;
         products.try_push(p)!;
     }
 
-    var prod_ptrs = Vec<*CguProduct<>>.try_with_capacity(n)!;
+    var prod_ptrs = Vec<*CguProduct>.try_with_capacity(n)!;
     for i in 0usize..n {
         prod_ptrs.try_push(products.get_ref(i).unwrap())!;
     }

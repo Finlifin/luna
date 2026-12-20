@@ -379,7 +379,7 @@ where
 }
 
 test atomic_cgu_set_hash_index_rehash_and_canonicalize {
-    var set = AtomicCguSet<>.new();
+    var set = AtomicCguSet.new();
     let pkg = PackageId.new(0u16).unwrap();
     let module = ModuleId.new(0u32).unwrap();
     var keys = Vec<CguAtomKey>.with_capacity(64usize);

@@ -52,7 +52,7 @@ struct SearchState {
 fn search_joint(
     func: *MachFunc<.A = A, .allocator = alloc>,
     insts: Slice<MachInstId>,
-    ddg: *MachDdg<>,
+    ddg: *MachDdg,
     target: RegTargetConfig,
     desc_of: fn(u16) -> SchedInstDesc,
     vreg_affinity: *Vec<?VReg>,

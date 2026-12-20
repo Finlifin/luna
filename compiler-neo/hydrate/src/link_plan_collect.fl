@@ -89,7 +89,7 @@ impl LinkConfig {
 pub struct CollectedLinkGraph {
     pub cgu_sec_base: Vec<usize>,
     pub total_secs: usize,
-    pub symtab: GlobalSymbolTable<>,
+    pub symtab: GlobalSymbolTable,
     pub cgu_import_sym_ids: Vec<Vec<GlobalSymId>>,
     pub entry_gid: ?GlobalSymId,
     pub sec_alive: Vec<bool>,
@@ -103,14 +103,14 @@ pub struct CollectedLinkGraph {
 struct SymtabRegistration {
     cgu_sec_base: Vec<usize>,
     total_secs: usize,
-    symtab: GlobalSymbolTable<>,
+    symtab: GlobalSymbolTable,
     cgu_import_sym_ids: Vec<Vec<GlobalSymId>>,
     entry_gid: ?GlobalSymId,
 }
 
 fn register_global_symbols(
-    headers: Slice<*CguProductHeader<>>,
-    strings: *StringPool<>,
+    headers: Slice<*CguProductHeader>,
+    strings: *StringPool,
     config: LinkConfig,
 ) -> ![AllocErr, HydrateErr] SymtabRegistration {
     let cgu_count = headers.len();
@@ -130,7 +130,7 @@ fn register_global_symbols(
         }
     }
 
-    var symtab = GlobalSymbolTable<>.try_with_capacity(total_syms_est)!;
+    var symtab = GlobalSymbolTable.try_with_capacity(total_syms_est)!;
     var cgu_import_sym_ids = Vec<Vec<GlobalSymId>>.try_with_capacity(cgu_count)!;
 
     for cgu_i in 0usize..cgu_count {
@@ -224,10 +224,10 @@ fn register_global_symbols(
 }
 
 fn build_gc_graph(
-    headers: Slice<*CguProductHeader<>>,
+    headers: Slice<*CguProductHeader>,
     cgu_sec_base: Slice<usize>,
     total_secs: usize,
-    symtab: *GlobalSymbolTable<>,
+    symtab: *GlobalSymbolTable,
     cgu_import_sym_ids: *Vec<Vec<GlobalSymId>>,
 ) -> !AllocErr Tuple<Vec<GcSecNode>, Vec<GlobalSecId>> {
     let cgu_count = headers.len();
@@ -284,8 +284,8 @@ fn build_gc_graph(
 }
 
 fn run_ipra_stage(
-    headers: Slice<*CguProductHeader<>>,
-    symtab: *GlobalSymbolTable<>,
+    headers: Slice<*CguProductHeader>,
+    symtab: *GlobalSymbolTable,
     cgu_import_sym_ids: *Vec<Vec<GlobalSymId>>,
     run_ipra: bool,
 ) -> ![AllocErr, HydrateErr] Tuple<u64, Vec<AppliedIpraPatch>> {
@@ -333,8 +333,8 @@ fn run_ipra_stage(
 }
 
 pub fn collect_link_graph(
-    headers: Slice<*CguProductHeader<>>,
-    strings: *StringPool<>,
+    headers: Slice<*CguProductHeader>,
+    strings: *StringPool,
     config: LinkConfig,
 ) -> ![AllocErr, HydrateErr] CollectedLinkGraph {
     let cgu_count = headers.len();

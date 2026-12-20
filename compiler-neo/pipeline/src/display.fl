@@ -51,8 +51,8 @@ pub fn write_sexpr_str(output: *W, text: str) -> !W.Err void where W :- ByteWrit
 }
 
 pub struct AtomicCguSetDisplay {
-    pub set: *AtomicCguSet<>,
-    pub strings: *StringPool<>,
+    pub set: *AtomicCguSet,
+    pub strings: *StringPool,
 }
 
 impl Display for AtomicCguSetDisplay {
@@ -89,8 +89,8 @@ impl Display for AtomicCguSetDisplay {
 }
 
 pub struct PassDagDisplay {
-    pub dag: *PassDag<>,
-    pub strings: *StringPool<>,
+    pub dag: *PassDag,
+    pub strings: *StringPool,
 }
 
 impl Display for PassDagDisplay {
@@ -129,8 +129,8 @@ impl Display for PassDagDisplay {
 }
 
 pub struct CguProductDisplay {
-    pub product: *CguProduct<>,
-    pub strings: *StringPool<>,
+    pub product: *CguProduct,
+    pub strings: *StringPool,
 }
 
 impl Display for CguProductDisplay {
@@ -199,8 +199,8 @@ impl Display for CguProductDisplay {
 }
 
 pub struct HydrationGraphDisplay {
-    pub graph: *HydrationGraph<>,
-    pub strings: *StringPool<>,
+    pub graph: *HydrationGraph,
+    pub strings: *StringPool,
 }
 
 impl Display for HydrationGraphDisplay {
@@ -255,8 +255,8 @@ impl Display for HydrationGraphDisplay {
 }
 
 pub struct HydrationManifestDisplay {
-    pub manifest: *HydrationManifest<>,
-    pub strings: *StringPool<>,
+    pub manifest: *HydrationManifest,
+    pub strings: *StringPool,
 }
 
 impl Display for HydrationManifestDisplay {

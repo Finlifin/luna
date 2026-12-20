@@ -133,8 +133,8 @@ pure fn bridge_kind_name(k: BridgeKind) -> str {
 }
 
 pub struct CguProductDisplay {
-    pub header: *CguProductHeader<>,
-    pub strings: *StringPool<>,
+    pub header: *CguProductHeader,
+    pub strings: *StringPool,
 }
 
 impl Display for CguProductDisplay {
@@ -260,8 +260,8 @@ impl Display for CguProductDisplay {
 }
 
 pub struct HydrationGraphDisplay {
-    pub graph: *HydrationGraph<>,
-    pub strings: *StringPool<>,
+    pub graph: *HydrationGraph,
+    pub strings: *StringPool,
 }
 
 impl Display for HydrationGraphDisplay {
@@ -341,8 +341,8 @@ impl Display for HydrationGraphDisplay {
 }
 
 pub struct HydrationManifestDisplay {
-    pub manifest: *HydrationManifest<>,
-    pub strings: *StringPool<>,
+    pub manifest: *HydrationManifest,
+    pub strings: *StringPool,
 }
 
 impl Display for HydrationManifestDisplay {

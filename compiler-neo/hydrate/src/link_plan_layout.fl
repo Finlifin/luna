@@ -37,7 +37,7 @@ pub struct GlobalLinkPlan {
     pub elf_layout: Elf64ImageLayout,
     pub placed_sections: Vec<PlacedSection>,
     pub cgu_sec_base: Vec<usize>,
-    pub symtab: GlobalSymbolTable<>,
+    pub symtab: GlobalSymbolTable,
     pub sym_vaddrs: Vec<u64>,
     pub sym_got_vaddrs: Vec<u64>,
     pub got_base_vaddr: u64,
@@ -54,7 +54,7 @@ pub struct GlobalLinkPlan {
     pub fast_debug_build_id: ?Digest256,
 }
 
-fn section_align_bytes(headers: Slice<*CguProductHeader<>>, p: PlacedSection, min_align: u64) -> u64 {
+fn section_align_bytes(headers: Slice<*CguProductHeader>, p: PlacedSection, min_align: u64) -> u64 {
     let toc = headers[p.cgu_idx].*.section_tocs.get(p.local_sec_idx.as(usize)).unwrap();
     let clamped_log2 = if toc.align_log2 > 12u8 { 12u8 } else { toc.align_log2 }
     builtin.math.wrapping_shl(1u64, clamped_log2.as(u32)).max(min_align)
@@ -63,7 +63,7 @@ fn section_align_bytes(headers: Slice<*CguProductHeader<>>, p: PlacedSection, mi
 fn compute_hot_text_order(
     placed: Slice<PlacedSection>,
     cgu_sec_base: Slice<usize>,
-    symtab: *GlobalSymbolTable<>,
+    symtab: *GlobalSymbolTable,
     cgu_import_sym_ids: *Vec<Vec<GlobalSymId>>,
     entry_gid: ?GlobalSymId,
 ) -> !AllocErr Vec<usize> {
@@ -136,10 +136,10 @@ struct RelativeSectionOffsets {
 }
 
 fn assign_relative_section_offsets(
-    headers: Slice<*CguProductHeader<>>,
+    headers: Slice<*CguProductHeader>,
     placed: Slice<PlacedSection>,
     cgu_sec_base: Slice<usize>,
-    symtab: *GlobalSymbolTable<>,
+    symtab: *GlobalSymbolTable,
     cgu_import_sym_ids: *Vec<Vec<GlobalSymId>>,
     entry_gid: ?GlobalSymId,
     run_ext_tsp: bool,
@@ -232,8 +232,8 @@ fn assign_relative_section_offsets(
 }
 
 pub fn layout_collected_link_graph(
-    headers: Slice<*CguProductHeader<>>,
-    strings: *StringPool<>,
+    headers: Slice<*CguProductHeader>,
+    strings: *StringPool,
     config: LinkConfig,
     collected: CollectedLinkGraph,
 ) -> !AllocErr GlobalLinkPlan {

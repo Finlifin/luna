@@ -101,9 +101,9 @@ test zero_niche_handles_preserve_compact_sizes {
 }
 
 test mach_tx_commit_rollback_and_monotonic_epoch_plus_pattern_view {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.tx").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let v0 = f.new_vreg(.gpr64).unwrap();
     let v1 = f.new_vreg(.gpr64).unwrap();
 
@@ -134,9 +134,9 @@ test mach_tx_commit_rollback_and_monotonic_epoch_plus_pattern_view {
 }
 
 test lisp_sexpr_display_escapes_strings_and_balances_parens {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.\"quoted\"\\fn").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     f.budget = FrameBudget { certified_max_bytes: 128u32 }
     let v0 = f.new_vreg(.gpr64).unwrap();
     let v1 = f.new_vreg(.gpr64).unwrap();
@@ -180,9 +180,9 @@ test lisp_sexpr_display_escapes_strings_and_balances_parens {
 }
 
 test ho_dosl_disjoint_mem_chains_emit_zero_false_ddg_edges_and_schedule {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.ddg").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block(.is_loop_header = true).unwrap();
     let v0 = f.new_vreg(.gpr64).unwrap();
     let v1 = f.new_vreg(.gpr64).unwrap();
@@ -310,9 +310,9 @@ test spl_symmetry_breaking_and_tier_a_alloc_pass_verifier {
     let c2 = 2u64 + 7u64.wrapping_shl(4u32) + 2u64.wrapping_shl(8u32);
     std.panic.assert_eq(canonicalize_coloring(c1, 3usize, 0u16), canonicalize_coloring(c2, 3usize, 0u16));
 
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.spl_loop").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block().unwrap();
     let b1 = f.add_block(.exec_weight = 10u32, .loop_depth = 1u16, .is_loop_header = true).unwrap();
 
@@ -364,9 +364,9 @@ test spl_symmetry_breaking_and_tier_a_alloc_pass_verifier {
 }
 
 test tier_b_bounded_unison_joint_solves_tiny_kernel_and_respects_fuel {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.unison_hot").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block(.exec_weight = 100u32, .loop_depth = 1u16).unwrap();
     let v0 = f.new_vreg(.gpr64).unwrap();
     let v1 = f.new_vreg(.gpr64).unwrap();
@@ -411,9 +411,9 @@ test tier_b_bounded_unison_joint_solves_tiny_kernel_and_respects_fuel {
 }
 
 test tier_c_spills_under_tight_regs_and_verifier_catches_injected_clobber_bug {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.pressure_and_verify").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block().unwrap();
     let v0 = f.new_vreg(.gpr64).unwrap();
     let v1 = f.new_vreg(.gpr64).unwrap();
@@ -481,9 +481,9 @@ test tier_c_spills_under_tight_regs_and_verifier_catches_injected_clobber_bug {
 }
 
 test frame_layout_reuses_spill_slots_and_enforces_certified_bound {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.frame_bound").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let _ =
         f
             .add_spill_slot(
@@ -530,9 +530,9 @@ test frame_layout_reuses_spill_slots_and_enforces_certified_bound {
 }
 
 test ddg_preserves_all_war_edges_and_mem_chain_zero_barrier {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.ddg_war").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block().unwrap();
     let v0 = f.new_vreg(.gpr64).unwrap();
     let v1 = f.new_vreg(.gpr64).unwrap();
@@ -619,9 +619,9 @@ test ddg_preserves_all_war_edges_and_mem_chain_zero_barrier {
 }
 
 test chordal_preserves_live_across_call_clobbers_and_passes_verifier {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.call_clobber").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block().unwrap();
     let v_keep = f.new_vreg(.gpr64).unwrap();
     let v_fixed = f.new_vreg(.gpr64).unwrap();
@@ -674,9 +674,9 @@ test chordal_preserves_live_across_call_clobbers_and_passes_verifier {
 }
 
 test spl_rollback_leaves_zero_stale_assignments_on_fallback {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.spl_rollback").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block().unwrap();
     let v0 = f.new_vreg(.gpr64).unwrap();
     let v1 = f.new_vreg(.gpr64).unwrap();
@@ -726,9 +726,9 @@ test spl_rollback_leaves_zero_stale_assignments_on_fallback {
 }
 
 test unison_preserves_live_in_and_live_out_vregs_and_respects_clobbers {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.unison_live").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block().unwrap();
     let b1 = f.add_block(.exec_weight = 100u32, .loop_depth = 1u16).unwrap();
     let b2 = f.add_block().unwrap();
@@ -810,14 +810,14 @@ test unison_preserves_live_in_and_live_out_vregs_and_respects_clobbers {
 }
 
 test verify_allocation_catches_call_clobber_callee_saved_and_short_edge_args {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.verify_neg").unwrap();
     let target = RegTargetConfig.x86_64_flurry_fast();
     let rax = PReg.gp(0u8).unwrap();
     let rbx = PReg.gp(3u8).unwrap();
 
     -- Negative A: VReg assigned caller-saved `rax` live across `is_call` must be rejected!
-    var f1 = MachFunc<>.new(sym);
+    var f1 = MachFunc.new(sym);
     let b0 = f1.add_block().unwrap();
     let v0 = f1.new_vreg(.gpr64).unwrap();
     let v1 = f1.new_vreg(.gpr64).unwrap();
@@ -849,7 +849,7 @@ test verify_allocation_catches_call_clobber_callee_saved_and_short_edge_args {
         );
 
     -- Negative B: Unrestored callee-saved `rbx` must be caught when `.check_callee_saved = true`!
-    var f2 = MachFunc<>.new(sym);
+    var f2 = MachFunc.new(sym);
     let e0 = f2.add_block().unwrap();
     let u0 = f2.new_vreg(.gpr64).unwrap();
     let m0 = f2.push_inst(1u16, [MachOperand.def_reg(u0, .gpr64)].as_slice()).unwrap();
@@ -868,7 +868,7 @@ test verify_allocation_catches_call_clobber_callee_saved_and_short_edge_args {
     std.panic.assert(cs_chk matches error VerifyAllocErr.CalleeSavedNotRestored { preg_raw: _ });
 
     -- Negative C: Short edge_args list returns PhiEdgeMismatch cleanly without panicking!
-    var f3 = MachFunc<>.new(sym);
+    var f3 = MachFunc.new(sym);
     let p0 = f3.add_block().unwrap();
     let p1 = f3.add_block().unwrap();
     let vp = f3.new_vreg(.gpr64).unwrap();
@@ -907,9 +907,9 @@ test verify_allocation_catches_call_clobber_callee_saved_and_short_edge_args {
 }
 
 test frame_callee_save_no_double_count_wide_vec_ipra_and_live_scratch_parmov {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.frame_ipra").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let v_cs = f.new_vreg(.gpr64).unwrap();
     let v_zmm = f.new_vreg(.vec512).unwrap();
     let rbx = PReg.gp(3u8).unwrap();
@@ -949,12 +949,12 @@ test frame_callee_save_no_double_count_wide_vec_ipra_and_live_scratch_parmov {
 }
 
 test zero_copy_loop_coalescing_eliminates_backedge_moves_in_spl_and_chordal {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.zero_copy_loop").unwrap();
     let target = RegTargetConfig.x86_64_flurry_fast();
 
     -- 1. Tier A SPL-DP: loop-carried accumulator `v_acc -> v_next` must coalesce to the same PReg.
-    var f_spl = MachFunc<>.new(sym);
+    var f_spl = MachFunc.new(sym);
     let a0 = f_spl.add_block().unwrap();
     let a1 = f_spl.add_block(.exec_weight = 100u32, .loop_depth = 1u16, .is_loop_header = true).unwrap();
     let a_init = f_spl.new_vreg(.gpr64).unwrap();
@@ -1008,7 +1008,7 @@ test zero_copy_loop_coalescing_eliminates_backedge_moves_in_spl_and_chordal {
     verify_allocation(f_spl.ref, target).unwrap();
 
     -- 2. Tier C Chordal: identical hot loop must also coalesce `v_next` into `v_acc`'s PReg with 0 edge copies.
-    var f_ch = MachFunc<>.new(sym);
+    var f_ch = MachFunc.new(sym);
     let c0 = f_ch.add_block().unwrap();
     let c1 = f_ch.add_block(.exec_weight = 100u32, .loop_depth = 1u16, .is_loop_header = true).unwrap();
     let c_init = f_ch.new_vreg(.gpr64).unwrap();
@@ -1050,12 +1050,12 @@ test zero_copy_loop_coalescing_eliminates_backedge_moves_in_spl_and_chordal {
 }
 
 test remat_first_and_loop_depth_weighted_eviction_protect_hot_accumulators {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.remat_and_weights").unwrap();
 
     -- Case A: Under 2-GPR pressure, rematerializable `v_const` MUST be evicted to `.remat(7)`
     -- instead of allocating a stack spill slot!
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block().unwrap();
     let v_acc = f.new_vreg(.gpr64).unwrap();
     let v_const = f.new_vreg(.gpr64, .remat_const = 7u32).unwrap();
@@ -1108,7 +1108,7 @@ test remat_first_and_loop_depth_weighted_eviction_protect_hot_accumulators {
     std.panic.assert_eq(loop_depth_weight(2u16), 100u64);
     std.panic.assert_eq(loop_depth_weight(10u16), 1_000_000u64);
 
-    var fw = MachFunc<>.new(sym);
+    var fw = MachFunc.new(sym);
     let wb0 = fw.add_block(.exec_weight = 1u32, .loop_depth = 0u16).unwrap();
     let wb1 = fw.add_block(.exec_weight = 10u32, .loop_depth = 2u16, .is_loop_header = true).unwrap();
     let v_cold = fw.new_vreg(.gpr64).unwrap();
@@ -1144,9 +1144,9 @@ test remat_first_and_loop_depth_weighted_eviction_protect_hot_accumulators {
 }
 
 test post_ra_scheduler_preserves_macro_fusion_hides_latency_and_stamps_32b_loop_align {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.post_ra_fuse").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block(.exec_weight = 100u32, .loop_depth = 1u16, .is_loop_header = true).unwrap();
     let v0 = f.new_vreg(.gpr64).unwrap();
     let v1 = f.new_vreg(.gpr64).unwrap();
@@ -1220,12 +1220,12 @@ test post_ra_scheduler_preserves_macro_fusion_hides_latency_and_stamps_32b_loop_
 }
 
 test hybrid_3tier_orchestrator_activates_spl_unison_and_passes_verifier {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.hybrid_3tier").unwrap();
     let target = RegTargetConfig.x86_64_flurry_fast();
 
     -- Case A: SPL root present + hot inner loop -> activates Tier A SPL + Tier B Unison refinement!
-    var f1 = MachFunc<>.new(sym);
+    var f1 = MachFunc.new(sym);
     let b0 = f1.add_block().unwrap();
     let b1 = f1.add_block(.exec_weight = 100u32, .loop_depth = 1u16, .is_loop_header = true).unwrap();
     let v_init = f1.new_vreg(.gpr64).unwrap();
@@ -1292,7 +1292,7 @@ test hybrid_3tier_orchestrator_activates_spl_unison_and_passes_verifier {
     verify_allocation(f1.ref, target).unwrap();
 
     -- Case B: No `spl_root` -> falls through to Tier C Chordal + Tier B Unison refinement!
-    var f2 = MachFunc<>.new(sym);
+    var f2 = MachFunc.new(sym);
     let d0 = f2.add_block().unwrap();
     let d1 = f2.add_block(.exec_weight = 100u32, .loop_depth = 1u16, .is_loop_header = true).unwrap();
     let u_init = f2.new_vreg(.gpr64).unwrap();
@@ -1355,9 +1355,9 @@ test hybrid_3tier_orchestrator_activates_spl_unison_and_passes_verifier {
 }
 
 test ddg_and_schedulers_preserve_rflags_raw_war_waw_across_setcc_cmovcc_and_jcc {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.rflags_ddg").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block().unwrap();
     let v0 = f.new_vreg(.gpr64).unwrap();
     let v1 = f.new_vreg(.gpr64).unwrap();
@@ -1479,13 +1479,13 @@ test ddg_and_schedulers_preserve_rflags_raw_war_waw_across_setcc_cmovcc_and_jcc 
 }
 
 test post_ra_schedule_preserves_edit_positions_and_ddg_rejects_false_ret_macro_fuse {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.edits_and_ret_fuse").unwrap();
     let target = RegTargetConfig.x86_64_flurry_fast();
 
     -- Part A (P0-1): Block with call-clobber spill/reload EditMoves MUST preserve exact
     -- instruction indices through schedule_post_ra + apply_post_ra_schedule while stamping 32B align.
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block(.exec_weight = 100u32, .loop_depth = 1u16, .is_loop_header = true).unwrap();
     let v_fixed = f.new_vreg(.gpr64).unwrap();
     let v_ld = f.new_vreg(.gpr64).unwrap();
@@ -1546,7 +1546,7 @@ test post_ra_schedule_preserves_edit_positions_and_ddg_rejects_false_ret_macro_f
 
     -- Part B (P1-1 & P1-2): Explicit `.flags` VReg def + implicit `defs_flags` ALU get a Pre-RA
     -- WAW edge, AND a non-flag terminator (`ret`) MUST NOT get a `.macro_fuse` edge!
-    var f2 = MachFunc<>.new(sym);
+    var f2 = MachFunc.new(sym);
     let d0 = f2.add_block().unwrap();
     let u0 = f2.new_vreg(.gpr64).unwrap();
     let u1 = f2.new_vreg(.gpr64).unwrap();
@@ -1605,14 +1605,14 @@ test post_ra_schedule_preserves_edit_positions_and_ddg_rejects_false_ret_macro_f
 }
 
 test tier_a_remat_use_succeeds_and_tied_remat_is_blocked_in_spl_and_chordal {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.remat_spl_and_tied").unwrap();
     var tight1 = RegTargetConfig.x86_64_flurry_fast();
     tight1.gpr_allocable_mask = 0x0001u32;
 
     -- Part A (P0-2 Tier A): Under 1-GPR pressure, unconstrained remat constant is assigned `.remat(9)`
     -- and cleanly consumed by an ordinary `.use_vreg` operand without rolling back Tier A!
-    var f1 = MachFunc<>.new(sym);
+    var f1 = MachFunc.new(sym);
     let b0 = f1.add_block().unwrap();
     let v_live = f1.new_vreg(.gpr64).unwrap();
     let v_const = f1.new_vreg(.gpr64, .remat_const = 9u32).unwrap();
@@ -1655,7 +1655,7 @@ test tier_a_remat_use_succeeds_and_tied_remat_is_blocked_in_spl_and_chordal {
 
     -- Part B (P0-2 Chordal tied constraint): Rematerializable VReg consumed by `tied_use_vreg`
     -- MUST NOT be assigned `.remat` (must spill coherently with its tied def) and pass verifier!
-    var f2 = MachFunc<>.new(sym);
+    var f2 = MachFunc.new(sym);
     let c0 = f2.add_block().unwrap();
     let u_live = f2.new_vreg(.gpr64).unwrap();
     let u_const = f2.new_vreg(.gpr64, .remat_const = 11u32).unwrap();
@@ -1702,9 +1702,9 @@ test tier_a_remat_use_succeeds_and_tied_remat_is_blocked_in_spl_and_chordal {
 }
 
 test unison_falls_back_without_overwriting_spilled_or_remat_vregs {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.unison_stack_fallback").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block(.exec_weight = 100u32, .loop_depth = 1u16).unwrap();
     let v_spilled = f.new_vreg(.gpr64).unwrap();
     let v_remat = f.new_vreg(.gpr64, .remat_const = 5u32).unwrap();
@@ -1748,9 +1748,9 @@ test unison_falls_back_without_overwriting_spilled_or_remat_vregs {
 }
 
 test wave3_materialize_two_spilled_sources_and_spilled_def_uses_scratch0_and_scratch1 {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.wave3_2spill").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block().unwrap();
     let v_a = f.new_vreg(.gpr64).unwrap();
     let v_b = f.new_vreg(.gpr64).unwrap();
@@ -1814,9 +1814,9 @@ test wave3_materialize_two_spilled_sources_and_spilled_def_uses_scratch0_and_scr
 }
 
 test wave3_vec256_live_across_call_spills_and_reloads_via_ymm_scratch {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.wave3_vec_call").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block().unwrap();
     let v_vec = f.new_vreg(.vec256).unwrap();
     let v_out = f.new_vreg(.vec256).unwrap();
@@ -1872,9 +1872,9 @@ test wave3_vec256_live_across_call_spills_and_reloads_via_ymm_scratch {
 }
 
 test wave3_7arg_flurry_fast_r10_fixed_use_reloads_directly_without_scratch_collision {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.wave3_7arg_r10").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block().unwrap();
     let v_arg6 = f.new_vreg(.gpr64).unwrap();
     let v_fn = f.new_vreg(.gpr64).unwrap();
@@ -1924,14 +1924,14 @@ test wave3_7arg_flurry_fast_r10_fixed_use_reloads_directly_without_scratch_colli
 }
 
 test wave3_frame_16b_alignment_across_odd_and_even_callee_saved_counts {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.wave3_align16").unwrap();
     let target = RegTargetConfig.x86_64_flurry_fast();
     let rbx = PReg.gp(3u8).unwrap();
     let r12 = PReg.gp(12u8).unwrap();
 
     -- Case 1: Odd callee-saved count (k=1: rbx=8B), 0 locals -> aligned_below_rbp=16, sub_imm=8, total=32.
-    var f_odd = MachFunc<>.new(sym);
+    var f_odd = MachFunc.new(sym);
     let v0 = f_odd.new_vreg(.gpr64).unwrap();
     f_odd.assign_vreg(v0, PhysLoc.from_reg(rbx)).unwrap();
     let l_odd = compute_frame_layout(f_odd.ref, target).unwrap();
@@ -1942,7 +1942,7 @@ test wave3_frame_16b_alignment_across_odd_and_even_callee_saved_counts {
     std.panic.assert_eq(l_odd.total_frame_bytes, 32u32);
 
     -- Case 2: Even callee-saved count (k=2: rbx+r12=16B), 0 locals -> aligned_below_rbp=16, sub_imm=0, total=32.
-    var f_even = MachFunc<>.new(sym);
+    var f_even = MachFunc.new(sym);
     let u0 = f_even.new_vreg(.gpr64).unwrap();
     let u1 = f_even.new_vreg(.gpr64).unwrap();
     f_even.assign_vreg(u0, PhysLoc.from_reg(rbx)).unwrap();
@@ -1966,7 +1966,7 @@ test wave3_frame_16b_alignment_across_odd_and_even_callee_saved_counts {
     std.panic.assert_eq(l_even_loc.total_frame_bytes, 48u32);
 
     -- Case 4: Non-leaf call with 0 locals & 0 callee-saves -> needs frame (push rbp keeps rsp%16==0), total=16.
-    var f_call = MachFunc<>.new(sym);
+    var f_call = MachFunc.new(sym);
     var cf = MachInstFlags.empty();
     cf.is_call = true;
     let _ = f_call.push_inst(9u16, Slice<MachOperand>.empty(), .flags = cf).unwrap();
@@ -1977,9 +1977,9 @@ test wave3_frame_16b_alignment_across_odd_and_even_callee_saved_counts {
 }
 
 test wave3_ipra_summary_unions_caller_saved_clobbers_on_is_call {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.wave3_ipra_call").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     var cf = MachInstFlags.empty();
     cf.is_call = true;
     let _ = f.push_inst(9u16, Slice<MachOperand>.empty(), .flags = cf).unwrap();
@@ -2007,9 +2007,9 @@ test wave3_ipra_summary_unions_caller_saved_clobbers_on_is_call {
 }
 
 test wave3_pre_ra_scheduler_defers_macro_fusible_cmp_before_jcc {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.wave3_pre_ra_fuse").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block().unwrap();
     let v0 = f.new_vreg(.gpr64).unwrap();
     let v1 = f.new_vreg(.gpr64).unwrap();
@@ -2057,14 +2057,14 @@ test wave3_pre_ra_scheduler_defers_macro_fusible_cmp_before_jcc {
 }
 
 test wave3_partial_spill_tied_use_both_directions_passes_verifier {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.wave3_partial_tied").unwrap();
     let target = RegTargetConfig.x86_64_flurry_fast();
     let rax = PReg.gp(0u8).unwrap();
     let rcx = PReg.gp(1u8).unwrap();
 
     -- Subcase A: `tied_use` in `.reg(rax)`, paired `def` in `.stack(s_dst)`.
-    var f_a = MachFunc<>.new(sym);
+    var f_a = MachFunc.new(sym);
     let ba = f_a.add_block().unwrap();
     let va_src = f_a.new_vreg(.gpr64).unwrap();
     let va_dst = f_a.new_vreg(.gpr64).unwrap();
@@ -2102,7 +2102,7 @@ test wave3_partial_spill_tied_use_both_directions_passes_verifier {
 
     -- Subcase B: `tied_use` in `.stack(s_src)`, paired `def` in `.reg(rax)`, AND another input
     -- ALSO reads `rax` (`sub rax, tied(stack), rax`), forcing scratch rewrite + post-inst copy!
-    var f_b = MachFunc<>.new(sym);
+    var f_b = MachFunc.new(sym);
     let bb = f_b.add_block().unwrap();
     let vb_src = f_b.new_vreg(.gpr64).unwrap();
     let vb_other = f_b.new_vreg(.gpr64).unwrap();
@@ -2149,13 +2149,13 @@ test wave3_partial_spill_tied_use_both_directions_passes_verifier {
 }
 
 test wave3_call_spilled_fixed_def_stores_before_live_across_caller_saved_restore {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.wave3_call_post_order").unwrap();
     let target = RegTargetConfig.x86_64_flurry_fast();
     let rax = PReg.gp(0u8).unwrap();
     let rcx = PReg.gp(1u8).unwrap();
 
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block().unwrap();
     let v_keep = f.new_vreg(.gpr64).unwrap();
     let v_ret = f.new_vreg(.gpr64).unwrap();
@@ -2237,9 +2237,9 @@ test wave3_call_spilled_fixed_def_stores_before_live_across_caller_saved_restore
 test chordal_dead_block_param_does_not_leak_bank_used_before_fixed_rax {
     -- Regression for #278 Bug A: dead block param assigned `rax` must NOT leak `rax` in
     -- `bank_used` and block a subsequent `fixed_use`/`fixed_def` of `rax`!
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.bug_a_dead_param").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block().unwrap();
     let v_dead = f.new_vreg(.gpr64).unwrap();
     let v_in = f.new_vreg(.gpr64).unwrap();
@@ -2283,14 +2283,14 @@ test chordal_dead_block_param_does_not_leak_bank_used_before_fixed_rax {
 test chordal_tied_def_live_across_call_avoids_caller_saved_and_fixed_def_rax {
     -- Regression for #278 Bug B: `v11 -> add v10 (tied_use v11), v9 -> call (fixed_def v13 rax) -> use v10, v13`
     -- (both unconstrained tied chain AND fixed-rax tied source crossing a call with `fixed_def rax`).
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.bug_b_tied_call").unwrap();
     let target = RegTargetConfig.x86_64_flurry_fast();
     let rax = PReg.gp(0u8).unwrap();
 
     -- Case 1: Unconstrained tied chain (`v11 -> v10`) live across `call (fixed_def v13 rax)`:
     -- backward forbidden propagation places `v11` & `v10` in a callee-saved reg with 0 spills!
-    var f1 = MachFunc<>.new(sym);
+    var f1 = MachFunc.new(sym);
     let b0 = f1.add_block().unwrap();
     let v7 = f1.new_vreg(.gpr64).unwrap();
     let v9 = f1.new_vreg(.gpr64).unwrap();
@@ -2361,7 +2361,7 @@ test chordal_tied_def_live_across_call_avoids_caller_saved_and_fixed_def_rax {
     -- Case 2: Tied source forced to caller-saved `rax` (`fixed_def(u_src, rax)`) feeding `u_tied`
     -- live across `call (fixed_def u_ret rax)` -> `u_tied` spills cleanly (partial-spill Subcase A)
     -- without colliding with `u_ret` in `rax`!
-    var f2 = MachFunc<>.new(sym);
+    var f2 = MachFunc.new(sym);
     let c0 = f2.add_block().unwrap();
     let u_rhs = f2.new_vreg(.gpr64).unwrap();
     let u_src = f2.new_vreg(.gpr64).unwrap();
@@ -2419,9 +2419,9 @@ test post_ra_scheduler_never_hoists_caller_saved_def_above_call {
     -- Regression for #285: Post-RA DDG must emit WAR/WAW edges for implicit `is_call`
     -- caller-saved physical-register clobbers so `schedule_post_ra` never hoists post-call
     -- defs (`rcx`, `rdx`) above `call_sym` and never sinks pre-call reads (`rcx`) below it.
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.post_ra_call_clobber").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block().unwrap();
     let v_arg = f.new_vreg(.gpr64).unwrap();
     let v_saved = f.new_vreg(.gpr64).unwrap();
@@ -2537,9 +2537,9 @@ test post_ra_scheduler_never_hoists_caller_saved_def_above_call {
 }
 
 test wave4_pre_ra_dce_collapses_dead_cmp_setcc_movzx_and_xor_while_preserving_live_flags_and_calls {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.wave4_pre_ra_dce").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block().unwrap();
     let b1 = f.add_block().unwrap();
 
@@ -2655,9 +2655,9 @@ test wave4_pre_ra_dce_collapses_dead_cmp_setcc_movzx_and_xor_while_preserving_li
 }
 
 test wave4_post_ra_elides_self_moves_dead_overwrites_and_remaps_edits {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.wave4_post_ra_cleanup").unwrap();
-    var f = MachFunc<>.new(sym);
+    var f = MachFunc.new(sym);
     let b0 = f.add_block().unwrap();
     let b1 = f.add_block().unwrap();
 
@@ -2842,7 +2842,7 @@ test wave5_loop_backedge_peer_avoid_and_transitive_affinity_eliminate_r11_swaps 
     -- and transitive affinity resolution (`resolve_affinity_preg`) eliminate `r11` scratch
     -- cycle-break swaps on both 2-var live-across-update loops and 3-var multi-block loops
     -- in BOTH Tier A (`allocate_spl_dp`) and Tier C (`allocate_chordal`).
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym = strings.intern("demo.wave5_backedge_no_r11").unwrap();
     let target = RegTargetConfig.x86_64_flurry_fast();
     let r11_loc = PhysLoc.from_reg(target.gpr_scratch.unwrap());
@@ -2862,7 +2862,7 @@ test wave5_loop_backedge_peer_avoid_and_transitive_affinity_eliminate_r11_swaps 
     -- Scenario 1: 2-var loop where old `i` stays live across `i_next = i + 1` while `acc` dies first.
     -- Without peer anti-affinity, `i_next` steals `acc`'s `rax` and forces a 3-move `r11` swap!
     for mode in 0u32..2u32 {
-        var f = MachFunc<>.new(sym);
+        var f = MachFunc.new(sym);
         let b0 = f.add_block().unwrap();
         let b1 = f.add_block(.is_loop_header = true, .loop_depth = 1u16, .exec_weight = 100u32).unwrap();
         let b2 = f.add_block().unwrap();
@@ -2989,7 +2989,7 @@ test wave5_loop_backedge_peer_avoid_and_transitive_affinity_eliminate_r11_swaps 
     -- Scenario 2: 3-var multi-block loop `b_hdr -> b_body -> b_join -> b_hdr` where all 3 vars
     -- die at their own updates: transitive affinity + peer avoid achieves ZERO backedge copies!
     for mode in 0u32..2u32 {
-        var f = MachFunc<>.new(sym);
+        var f = MachFunc.new(sym);
         let b0 = f.add_block().unwrap();
         let bh = f.add_block(.is_loop_header = true, .loop_depth = 1u16, .exec_weight = 100u32).unwrap();
         let bj = f.add_block(.loop_depth = 1u16, .exec_weight = 100u32).unwrap();

@@ -173,7 +173,7 @@ fn make_atom_key(decl_raw: u32) -> CguAtomKey {
 }
 
 fn make_native_cgu(
-    strings: *StringPool<>,
+    strings: *StringPool,
     decl_raw: u32,
     export_name: str,
     code: Slice<u8>,
@@ -185,7 +185,7 @@ fn make_native_cgu(
     debug_bytes: Slice<u8>,
 ) -> Vec<u8> {
     var hdr =
-        CguProductHeader<>
+        CguProductHeader
             .new(make_atom_key(decl_raw), HydrateGroupId.primary, ProductPayloadKind.native_sections);
     hdr.ipra = ipra;
     let content_hash = compute_canonical_section_hash(sec_kind, 4u8, icf_flags, code, relocs);
@@ -234,8 +234,8 @@ fn make_native_cgu(
     for i in 0usize..code.len() {
         sec_bytes.push(code[i].*);
     }
-    var sections = Vec<SectionBlob<>>.new();
-    sections.push(SectionBlob<> { toc: toc, bytes: sec_bytes });
+    var sections = Vec<SectionBlob>.new();
+    sections.push(SectionBlob { toc: toc, bytes: sec_bytes });
 
     var rel_vec = Vec<CompactReloc>.with_capacity(relocs.len());
     for i in 0usize..relocs.len() {
@@ -245,10 +245,13 @@ fn make_native_cgu(
     for i in 0usize..debug_bytes.len() {
         dbg_vec.push(debug_bytes[i].*);
     }
-    let prod = CguProduct<> {
+    let prod = CguProduct {
         header: hdr,
-        payload: ProductPayload<>
-            .native_sections { sections: sections, relocs: rel_vec, debug_bytes: dbg_vec },
+        payload: ProductPayload.native_sections {
+            sections: sections,
+            relocs: rel_vec,
+            debug_bytes: dbg_vec,
+        },
     }
     encode_flprod(prod.ref, strings).unwrap()
 }
@@ -318,7 +321,7 @@ test zero_niche_handles_and_lockfree_symtab {
 }
 
 test flprod_4k_roundtrip_and_sexpr_display {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let code =
         [
             0xBFu8,
@@ -373,7 +376,7 @@ test flprod_4k_roundtrip_and_sexpr_display {
 
     -- Full decode matches payload bytes & Lisp S-expression Display renders cleanly
     let full = unwrap_ok(decode_flprod_full(raw.as_slice(), strings.ref));
-    var rendered = String<>.new();
+    var rendered = String.new();
     let disp = CguProductDisplay { header: full.header.ref, strings: strings.ref }
     std.fmt.format_into(rendered.ref, "{}", disp);
     std.panic.assert(rendered.as_str().starts_with("(cgu-product"));
@@ -382,7 +385,7 @@ test flprod_4k_roundtrip_and_sexpr_display {
 }
 
 test emit_real_linux_x86_64_exit_group_42_and_prove_path2_equals_path3 {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
 
     -- CGU 0: `_start` calls `get_code`, moves eax -> edi, executes `SYS_exit_group (231)`!
     --   00: e8 00 00 00 00        call rel32 (get_code)  [R_X86_64_PLT32 @ +1, addend -4]
@@ -662,7 +665,7 @@ test ext_tsp_reordering_and_wild_hotpatch_path1 {
 
     -- Path 1 Wild hot-patch (4 CGUs so 1 relocation = 25% <= 40% frag, 2nd relocation = 50% > 40% frag):
     -- Case A (in-place) -> Case B (relocate + 5B jmp rel32) -> fallback on CertifiedBound -> fallback on frag!
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym0 = strings.intern("fn_a").unwrap();
     let sym1 = strings.intern("fn_b").unwrap();
     let sym2 = strings.intern("fn_c").unwrap();
@@ -821,8 +824,8 @@ test stream_budget_linear_lease_hydration_graph_relr_relax_and_wasm {
     std.panic.assert_eq(budget.current_in_use(), 0usize);
 
     -- 2. HydrationGraph 5 primitives + cycle detection + Embed vs Sidecar digest test + S-expr Display
-    var strings = StringPool<>.new();
-    var g_sidecar = HydrationGraph<>.new();
+    var strings = StringPool.new();
+    var g_sidecar = HydrationGraph.new();
     let n_wasm =
         g_sidecar
             .add_node(
@@ -894,7 +897,7 @@ test stream_budget_linear_lease_hydration_graph_relr_relax_and_wasm {
     std.panic.assert_eq(topo.get(4usize).unwrap(), n_host);
 
     let d_sidecar = g_sidecar.graph_digest(strings.ref);
-    var g_embed = HydrationGraph<>.new();
+    var g_embed = HydrationGraph.new();
     let e_wasm =
         g_embed
             .add_node(
@@ -920,7 +923,7 @@ test stream_budget_linear_lease_hydration_graph_relr_relax_and_wasm {
     std.panic.assert(d_sidecar != g_embed.graph_digest(strings.ref));
 
     -- Cycle check rejects self-loop
-    var g_cyc = HydrationGraph<>.new();
+    var g_cyc = HydrationGraph.new();
     let _ =
         g_cyc
             .add_node(
@@ -934,7 +937,7 @@ test stream_budget_linear_lease_hydration_graph_relr_relax_and_wasm {
     std.panic.assert(g_cyc.topo_order() matches error HydrateErr.HydrationGraphCycle);
 
     -- S-expression Display for HydrationGraph & HydrationManifest
-    var g_sexpr = String<>.new();
+    var g_sexpr = String.new();
     std
         .fmt
         .format_into(
@@ -945,7 +948,7 @@ test stream_budget_linear_lease_hydration_graph_relr_relax_and_wasm {
     std.panic.assert(g_sexpr.as_str().starts_with("(hydration-graph"));
     std.panic.assert(g_sexpr.as_str().contains("cpuid_multiversion_dispatch"));
 
-    var manifest = HydrationManifest<>.new(d_sidecar);
+    var manifest = HydrationManifest.new(d_sidecar);
     manifest
         .push_artifact(
             ManifestArtifact {
@@ -957,7 +960,7 @@ test stream_budget_linear_lease_hydration_graph_relr_relax_and_wasm {
                 executable_perm: true,
             },
         );
-    var m_sexpr = String<>.new();
+    var m_sexpr = String.new();
     std
         .fmt
         .format_into(
@@ -1042,7 +1045,7 @@ test stream_budget_linear_lease_hydration_graph_relr_relax_and_wasm {
 }
 
 test multi_segment_rodata_data_bss_got_and_scale_path2_eq_path3 {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
 
     -- 1. Verify REX_GOTPCRELX call & jmp relaxations in-place
     var call_got = [0xFFu8, 0x15u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8];
@@ -1161,9 +1164,9 @@ test multi_segment_rodata_data_bss_got_and_scale_path2_eq_path3 {
         rodata_bytes.push((0x30usize + i).as(u8));
     }
     var main_hdr =
-        CguProductHeader<>
+        CguProductHeader
             .new(make_atom_key(2u32), HydrateGroupId.primary, ProductPayloadKind.native_sections);
-    var main_secs = Vec<SectionBlob<>>.new();
+    var main_secs = Vec<SectionBlob>.new();
     var main_t_bytes = Vec<u8>.new();
     for i in 0usize..main_text.len() {
         main_t_bytes.push(main_text[i].*);
@@ -1283,18 +1286,21 @@ test multi_segment_rodata_data_bss_got_and_scale_path2_eq_path3 {
                 is_weak_extern: false,
             },
         );
-    main_secs.push(SectionBlob<> { toc: t_toc, bytes: main_t_bytes });
-    main_secs.push(SectionBlob<> { toc: ro_toc, bytes: rodata_bytes });
-    let main_prod = CguProduct<> {
+    main_secs.push(SectionBlob { toc: t_toc, bytes: main_t_bytes });
+    main_secs.push(SectionBlob { toc: ro_toc, bytes: rodata_bytes });
+    let main_prod = CguProduct {
         header: main_hdr,
-        payload: ProductPayload<>
-            .native_sections { sections: main_secs, relocs: main_relocs, debug_bytes: Vec<u8>.new() },
+        payload: ProductPayload.native_sections {
+            sections: main_secs,
+            relocs: main_relocs,
+            debug_bytes: Vec<u8>.new(),
+        },
     }
     let cgu_main = encode_flprod(main_prod.ref, strings.ref).unwrap();
 
     -- CGU 3: `.data` holding an 8B `R_X86_64_64` pointer to `ro_tbl` + 128B `.bss` buffer
     var data_hdr =
-        CguProductHeader<>
+        CguProductHeader
             .new(make_atom_key(3u32), HydrateGroupId.primary, ProductPayloadKind.native_sections);
     var data_bytes = Vec<u8>.new();
     for _ in 0usize..8usize {
@@ -1380,13 +1386,16 @@ test multi_segment_rodata_data_bss_got_and_scale_path2_eq_path3 {
                 is_weak_extern: false,
             },
         );
-    var data_secs = Vec<SectionBlob<>>.new();
-    data_secs.push(SectionBlob<> { toc: d_toc, bytes: data_bytes });
-    data_secs.push(SectionBlob<> { toc: b_toc, bytes: Vec<u8>.new() });
-    let data_prod = CguProduct<> {
+    var data_secs = Vec<SectionBlob>.new();
+    data_secs.push(SectionBlob { toc: d_toc, bytes: data_bytes });
+    data_secs.push(SectionBlob { toc: b_toc, bytes: Vec<u8>.new() });
+    let data_prod = CguProduct {
         header: data_hdr,
-        payload: ProductPayload<>
-            .native_sections { sections: data_secs, relocs: data_relocs, debug_bytes: Vec<u8>.new() },
+        payload: ProductPayload.native_sections {
+            sections: data_secs,
+            relocs: data_relocs,
+            debug_bytes: Vec<u8>.new(),
+        },
     }
     let cgu_data = encode_flprod(data_prod.ref, strings.ref).unwrap();
 
@@ -1558,7 +1567,7 @@ test live_linux_x86_64_zero_libc_exec_stdout_and_exit_42 {
     -- (`_start` -> `main` -> `flurry_sys_write(1, .rodata, 20)` -> `SYS_exit_group(42)`),
     -- verify Path 2 == Path 3 bit-identity, execute the real binary on Linux, and assert
     -- exact stdout output ("flurry-zero-libc-ok\n") and exit code 42 with ZERO libc/crt/LLVM!
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
 
     -- CGU 1: Exact 36-byte `flurry_rt` `_start` stub calling `main` (reloc @ +21, addend -4)
     let start_stub =
@@ -1677,7 +1686,7 @@ test live_linux_x86_64_zero_libc_exec_stdout_and_exit_42 {
     std.panic.assert_eq(msg_raw.len(), 20usize);
 
     var main_hdr =
-        CguProductHeader<>
+        CguProductHeader
             .new(make_atom_key(2002u32), HydrateGroupId.primary, ProductPayloadKind.native_sections);
     var main_t_vec = Vec<u8>.with_capacity(main_code.len());
     for i in 0usize..main_code.len() {
@@ -1772,13 +1781,16 @@ test live_linux_x86_64_zero_libc_exec_stdout_and_exit_42 {
                 is_weak_extern: false,
             },
         );
-    var main_secs = Vec<SectionBlob<>>.new();
-    main_secs.push(SectionBlob<> { toc: m_t_toc, bytes: main_t_vec });
-    main_secs.push(SectionBlob<> { toc: m_ro_toc, bytes: main_ro_vec });
-    let main_prod = CguProduct<> {
+    var main_secs = Vec<SectionBlob>.new();
+    main_secs.push(SectionBlob { toc: m_t_toc, bytes: main_t_vec });
+    main_secs.push(SectionBlob { toc: m_ro_toc, bytes: main_ro_vec });
+    let main_prod = CguProduct {
         header: main_hdr,
-        payload: ProductPayload<>
-            .native_sections { sections: main_secs, relocs: main_relocs, debug_bytes: Vec<u8>.new() },
+        payload: ProductPayload.native_sections {
+            sections: main_secs,
+            relocs: main_relocs,
+            debug_bytes: Vec<u8>.new(),
+        },
     }
     let cgu_main = encode_flprod(main_prod.ref, strings.ref).unwrap();
 
@@ -1843,7 +1855,7 @@ test live_linux_x86_64_zero_libc_exec_stdout_and_exit_42 {
     let tmp_path = std.fmt.format("/tmp/luna_hydrate_live_e2e_{}.tmp", pid);
     atomic_publish_file(bin_path.as_str(), tmp_path.as_str(), p2.bytes.as_slice(), true).unwrap();
 
-    var cmd = Command<>.new(bin_path.as_str());
+    var cmd = Command.new(bin_path.as_str());
     let out_res = cmd.output();
     let _ = linux.unlink_str(bin_path.as_str());
     let output = out_res.unwrap();
@@ -1858,7 +1870,7 @@ test live_linux_x86_64_zero_libc_exec_stdout_and_exit_42 {
 }
 
 test wave3_parallel_products_file_streaming_ipra_nop_and_flpatch {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
 
     -- 1. Build 2-CGU program with an IPRA `PatchPointEntry` (5B nop shrink on r14)
     -- `_start`: 5B dummy save placeholder [0x90..0x90] + call get_code + mov edi, eax + exit_group
@@ -1887,7 +1899,7 @@ test wave3_parallel_products_file_streaming_ipra_nop_and_flpatch {
             0x0Bu8,
         ];
     var s_hdr =
-        CguProductHeader<>
+        CguProductHeader
             .new(make_atom_key(3001u32), HydrateGroupId.primary, ProductPayloadKind.native_sections);
     var s_ipra = IpraFnSummary.empty();
     s_ipra.gpr_clobber_mask = 0x0001u16;
@@ -1966,18 +1978,21 @@ test wave3_parallel_products_file_streaming_ipra_nop_and_flpatch {
                 is_weak_extern: false,
             },
         );
-    var s_secs = Vec<SectionBlob<>>.new();
-    s_secs.push(SectionBlob<> { toc: s_toc, bytes: s_bytes });
-    var prod_start = CguProduct<> {
+    var s_secs = Vec<SectionBlob>.new();
+    s_secs.push(SectionBlob { toc: s_toc, bytes: s_bytes });
+    var prod_start = CguProduct {
         header: s_hdr,
-        payload: ProductPayload<>
-            .native_sections { sections: s_secs, relocs: s_relocs, debug_bytes: Vec<u8>.new() },
+        payload: ProductPayload.native_sections {
+            sections: s_secs,
+            relocs: s_relocs,
+            debug_bytes: Vec<u8>.new(),
+        },
     }
 
     -- Leaf CGU 2 (`get_code`: clobbers ONLY rax = bit 0, so r14 is free for IPRA NOP elision!)
     let g_code = [0xB8u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
     var g_hdr =
-        CguProductHeader<>
+        CguProductHeader
             .new(make_atom_key(3002u32), HydrateGroupId.primary, ProductPayloadKind.native_sections);
     var g_ipra = IpraFnSummary.empty();
     g_ipra.gpr_clobber_mask = 0x0001u16;
@@ -2019,12 +2034,11 @@ test wave3_parallel_products_file_streaming_ipra_nop_and_flpatch {
                 align: 16u32,
             },
         );
-    var g_secs = Vec<SectionBlob<>>.new();
-    g_secs.push(SectionBlob<> { toc: g_toc, bytes: g_bytes });
-    let prod_get = CguProduct<> {
+    var g_secs = Vec<SectionBlob>.new();
+    g_secs.push(SectionBlob { toc: g_toc, bytes: g_bytes });
+    let prod_get = CguProduct {
         header: g_hdr,
-        payload: ProductPayload<>
-            .native_sections {
+        payload: ProductPayload.native_sections {
             sections: g_secs,
             relocs: Vec<CompactReloc>.new(),
             debug_bytes: Vec<u8>.new(),
@@ -2281,7 +2295,7 @@ test wave3_parallel_products_file_streaming_ipra_nop_and_flpatch {
 }
 
 test wave4_fast_debug_link_bit_identity_and_warm_hotpatch_perf {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
 
     -- 1. Build 3-CGU program (`_start` + live `leaf` + dead `unused_fn` with duplicate body)
     --    and prove `LinkConfig.default_debug()` (`fast_debug_link == true`) skips GC/ICF/IPRA/Ext-TSP
@@ -2289,7 +2303,7 @@ test wave4_fast_debug_link_bit_identity_and_warm_hotpatch_perf {
     let start_code =
         [0x41u8, 0x56u8, 0x90u8, 0x90u8, 0x90u8, 0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
     var s_hdr =
-        CguProductHeader<>
+        CguProductHeader
             .new(make_atom_key(4001u32), HydrateGroupId.primary, ProductPayloadKind.native_sections);
     var s_ipra = IpraFnSummary.empty();
     s_ipra.abi_flags = builtin.math.bit_or(IPRA_FLAG_FLURRY_FAST, IPRA_FLAG_HAS_CERTIFIED_BOUND);
@@ -2367,17 +2381,20 @@ test wave4_fast_debug_link_bit_identity_and_warm_hotpatch_perf {
                 is_weak_extern: false,
             },
         );
-    var s_secs = Vec<SectionBlob<>>.new();
-    s_secs.push(SectionBlob<> { toc: s_toc, bytes: s_bytes });
-    var prod_start = CguProduct<> {
+    var s_secs = Vec<SectionBlob>.new();
+    s_secs.push(SectionBlob { toc: s_toc, bytes: s_bytes });
+    var prod_start = CguProduct {
         header: s_hdr,
-        payload: ProductPayload<>
-            .native_sections { sections: s_secs, relocs: s_relocs, debug_bytes: Vec<u8>.new() },
+        payload: ProductPayload.native_sections {
+            sections: s_secs,
+            relocs: s_relocs,
+            debug_bytes: Vec<u8>.new(),
+        },
     }
 
     let leaf_code = [0xB8u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8];
     var l_hdr =
-        CguProductHeader<>
+        CguProductHeader
             .new(make_atom_key(4002u32), HydrateGroupId.primary, ProductPayloadKind.native_sections);
     var l_bytes = Vec<u8>.with_capacity(leaf_code.len());
     for i in 0usize..leaf_code.len() {
@@ -2415,12 +2432,11 @@ test wave4_fast_debug_link_bit_identity_and_warm_hotpatch_perf {
                 align: 16u32,
             },
         );
-    var l_secs = Vec<SectionBlob<>>.new();
-    l_secs.push(SectionBlob<> { toc: l_toc, bytes: l_bytes });
-    let prod_leaf = CguProduct<> {
+    var l_secs = Vec<SectionBlob>.new();
+    l_secs.push(SectionBlob { toc: l_toc, bytes: l_bytes });
+    let prod_leaf = CguProduct {
         header: l_hdr,
-        payload: ProductPayload<>
-            .native_sections {
+        payload: ProductPayload.native_sections {
             sections: l_secs,
             relocs: Vec<CompactReloc>.new(),
             debug_bytes: Vec<u8>.new(),
@@ -2428,7 +2444,7 @@ test wave4_fast_debug_link_bit_identity_and_warm_hotpatch_perf {
     }
 
     var d_hdr =
-        CguProductHeader<>
+        CguProductHeader
             .new(make_atom_key(4003u32), HydrateGroupId.primary, ProductPayloadKind.native_sections);
     var d_bytes = Vec<u8>.with_capacity(leaf_code.len());
     for i in 0usize..leaf_code.len() {
@@ -2448,12 +2464,11 @@ test wave4_fast_debug_link_bit_identity_and_warm_hotpatch_perf {
                 align: 16u32,
             },
         );
-    var d_secs = Vec<SectionBlob<>>.new();
-    d_secs.push(SectionBlob<> { toc: l_toc, bytes: d_bytes });
-    let prod_dead = CguProduct<> {
+    var d_secs = Vec<SectionBlob>.new();
+    d_secs.push(SectionBlob { toc: l_toc, bytes: d_bytes });
+    let prod_dead = CguProduct {
         header: d_hdr,
-        payload: ProductPayload<>
-            .native_sections {
+        payload: ProductPayload.native_sections {
             sections: d_secs,
             relocs: Vec<CompactReloc>.new(),
             debug_bytes: Vec<u8>.new(),
@@ -2600,7 +2615,7 @@ test wave6_flpack_sharded_o1_vma_streaming_bit_identity_and_std_vma_bounds {
     -- 1. Build 4 CGUs (`_start`, `helper_a`, `helper_b` identical to `helper_a` for ICF, `dead_fn` for GC),
     --    shard them across 2 `.flpack` bundles (`shard_cgus = 2`), link via `link_path_streaming_from_packs`,
     --    and verify 100% bit-for-bit identity against `link_path_parallel`!
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let helper_code = [0xB8u8, 0x2Au8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]; -- mov eax, 42; ret
     let dead_code = [0xB8u8, 0x09u8, 0x00u8, 0x00u8, 0x00u8, 0xC3u8]; -- mov eax, 9; ret
     let start_code =
@@ -2821,7 +2836,7 @@ test wave6_flpack_sharded_o1_vma_streaming_bit_identity_and_std_vma_bounds {
 }
 
 test wave8_live_rw_data_bss_mutation_and_streaming_bit_identity {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let start_sym = strings.ref.intern("_start").unwrap();
     let data_a_sym = strings.ref.intern("data_a").unwrap();
     let data_b_sym = strings.ref.intern("data_b").unwrap();
@@ -2848,7 +2863,7 @@ test wave8_live_rw_data_bss_mutation_and_streaming_bit_identity {
             da_bytes.as_slice(),
             Slice<CompactReloc>.empty(),
         );
-    let make_data_cgu = |decl_raw: u32, sym: SymId, bytes_in: Vec<u8>| -> CguProduct<> {
+    let make_data_cgu = |decl_raw: u32, sym: SymId, bytes_in: Vec<u8>| -> CguProduct {
         let toc = SectionToc {
             kind: SectionKind.data_rw,
             align_log2: 3u8,
@@ -2862,7 +2877,7 @@ test wave8_live_rw_data_bss_mutation_and_streaming_bit_identity {
             canonical_content_hash: da_hash,
         }
         var hdr =
-            CguProductHeader<>
+            CguProductHeader
                 .new(make_atom_key(decl_raw), HydrateGroupId.primary, ProductPayloadKind.native_sections);
         hdr.wire.cgu_digest = da_hash;
         hdr.wire.section_count = 1u16;
@@ -2881,12 +2896,11 @@ test wave8_live_rw_data_bss_mutation_and_streaming_bit_identity {
                     align: 8u32,
                 },
             );
-        var secs = Vec<SectionBlob<>>.new();
-        secs.push(SectionBlob<> { toc: toc, bytes: bytes_in });
-        CguProduct<> {
+        var secs = Vec<SectionBlob>.new();
+        secs.push(SectionBlob { toc: toc, bytes: bytes_in });
+        CguProduct {
             header: hdr,
-            payload: ProductPayload<>
-                .native_sections {
+            payload: ProductPayload.native_sections {
                 sections: secs,
                 relocs: Vec<CompactReloc>.new(),
                 debug_bytes: Vec<u8>.new(),
@@ -2906,7 +2920,7 @@ test wave8_live_rw_data_bss_mutation_and_streaming_bit_identity {
             Slice<u8>.empty(),
             Slice<CompactReloc>.empty(),
         );
-    let make_bss_cgu = |decl_raw: u32, sym: SymId| -> CguProduct<> {
+    let make_bss_cgu = |decl_raw: u32, sym: SymId| -> CguProduct {
         let toc = SectionToc {
             kind: SectionKind.bss_zero,
             align_log2: 3u8,
@@ -2920,7 +2934,7 @@ test wave8_live_rw_data_bss_mutation_and_streaming_bit_identity {
             canonical_content_hash: bss_hash,
         }
         var hdr =
-            CguProductHeader<>
+            CguProductHeader
                 .new(make_atom_key(decl_raw), HydrateGroupId.primary, ProductPayloadKind.native_sections);
         hdr.wire.cgu_digest = bss_hash;
         hdr.wire.section_count = 1u16;
@@ -2939,12 +2953,11 @@ test wave8_live_rw_data_bss_mutation_and_streaming_bit_identity {
                     align: 8u32,
                 },
             );
-        var secs = Vec<SectionBlob<>>.new();
-        secs.push(SectionBlob<> { toc: toc, bytes: Vec<u8>.new() });
-        CguProduct<> {
+        var secs = Vec<SectionBlob>.new();
+        secs.push(SectionBlob { toc: toc, bytes: Vec<u8>.new() });
+        CguProduct {
             header: hdr,
-            payload: ProductPayload<>
-                .native_sections {
+            payload: ProductPayload.native_sections {
                 sections: secs,
                 relocs: Vec<CompactReloc>.new(),
                 debug_bytes: Vec<u8>.new(),
@@ -2992,7 +3005,7 @@ test wave8_live_rw_data_bss_mutation_and_streaming_bit_identity {
         canonical_content_hash: dp_hash,
     }
     var dp_hdr =
-        CguProductHeader<>
+        CguProductHeader
             .new(make_atom_key(914u32), HydrateGroupId.primary, ProductPayloadKind.native_sections);
     dp_hdr.wire.cgu_digest = dp_hash;
     dp_hdr.wire.section_count = 1u16;
@@ -3022,12 +3035,15 @@ test wave8_live_rw_data_bss_mutation_and_streaming_bit_identity {
                 is_weak_extern: false,
             },
         );
-    var dp_secs = Vec<SectionBlob<>>.new();
-    dp_secs.push(SectionBlob<> { toc: dp_toc, bytes: dp_bytes });
-    let prod_data_ptr = CguProduct<> {
+    var dp_secs = Vec<SectionBlob>.new();
+    dp_secs.push(SectionBlob { toc: dp_toc, bytes: dp_bytes });
+    let prod_data_ptr = CguProduct {
         header: dp_hdr,
-        payload: ProductPayload<>
-            .native_sections { sections: dp_secs, relocs: dp_relocs, debug_bytes: Vec<u8>.new() },
+        payload: ProductPayload.native_sections {
+            sections: dp_secs,
+            relocs: dp_relocs,
+            debug_bytes: Vec<u8>.new(),
+        },
     }
 
     -- 4. `_start` verifying initial `.data_rw` == 19, mutating `data_a` -> 20, asserting `data_b` == 19,
@@ -3200,7 +3216,7 @@ test wave8_live_rw_data_bss_mutation_and_streaming_bit_identity {
         canonical_content_hash: st_hash,
     }
     var st_hdr =
-        CguProductHeader<>
+        CguProductHeader
             .new(make_atom_key(915u32), HydrateGroupId.primary, ProductPayloadKind.native_sections);
     st_hdr.wire.cgu_digest = st_hash;
     st_hdr.wire.section_count = 1u16;
@@ -3233,12 +3249,15 @@ test wave8_live_rw_data_bss_mutation_and_streaming_bit_identity {
                 },
             );
     }
-    var st_secs = Vec<SectionBlob<>>.new();
-    st_secs.push(SectionBlob<> { toc: st_toc, bytes: start_bytes });
-    let prod_start = CguProduct<> {
+    var st_secs = Vec<SectionBlob>.new();
+    st_secs.push(SectionBlob { toc: st_toc, bytes: start_bytes });
+    let prod_start = CguProduct {
         header: st_hdr,
-        payload: ProductPayload<>
-            .native_sections { sections: st_secs, relocs: start_relocs, debug_bytes: Vec<u8>.new() },
+        payload: ProductPayload.native_sections {
+            sections: st_secs,
+            relocs: start_relocs,
+            debug_bytes: Vec<u8>.new(),
+        },
     }
 
     let raw_da = encode_flprod(prod_data_a.ref, strings.ref).unwrap();
@@ -3311,7 +3330,7 @@ test wave8_live_rw_data_bss_mutation_and_streaming_bit_identity {
     }
 
     -- Execute the Path-3 file-streamed ELF64 binary directly on Linux x86-64 and assert exit code 42!
-    var cmd = Command<>.new(bin_path.as_str());
+    var cmd = Command.new(bin_path.as_str());
     let run_res = cmd.output();
     let _ = linux.unlink_str(bin_path.as_str());
     let output = run_res.unwrap();

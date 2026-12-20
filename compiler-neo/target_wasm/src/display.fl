@@ -179,13 +179,13 @@ where
     }
 }
 
-pub fn dump_wasm_module(module: *WasmModule<.A = A, .allocator = alloc>) -> String<>
+pub fn dump_wasm_module(module: *WasmModule<.A = A, .allocator = alloc>) -> String
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    var out = String<>.new();
+    var out = String.new();
     let _ = write_wasm_module_sexpr<.A = A, .alloc = alloc>(module, out.ref);
     out
 }

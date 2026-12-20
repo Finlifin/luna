@@ -49,7 +49,7 @@ pub struct ExternalObjUnit {
     pub has_c_tls: bool,
 }
 
-fn intern_bytes_name(raw: Slice<u8>, strings: *StringPool<>) -> ![AllocErr, CffiImportErr] SymId {
+fn intern_bytes_name(raw: Slice<u8>, strings: *StringPool) -> ![AllocErr, CffiImportErr] SymId {
     let text = std.text.from_utf8(raw.ref)! {
         _ => return error CffiImportErr.InvalidObject,
     }
@@ -65,7 +65,7 @@ fn intern_bytes_name(raw: Slice<u8>, strings: *StringPool<>) -> ![AllocErr, Cffi
 -}
 pub fn import_elf64_object(
     data: Slice<u8>,
-    strings: *StringPool<>,
+    strings: *StringPool,
 ) -> ![AllocErr, CffiImportErr] ExternalObjUnit
 where
     outcomes
@@ -155,7 +155,7 @@ pub fn import_static_archive(
     archive_bytes: Slice<u8>,
     needed_symbols: Slice<str>,
     whole_archive: bool,
-    strings: *StringPool<>,
+    strings: *StringPool,
 ) -> ![AllocErr, CffiImportErr] Vec<ExternalObjUnit>
 where
     outcomes
@@ -251,7 +251,7 @@ fn rd64(data: Slice<u8>, off: usize) -> !CffiImportErr u64 {
 pub fn import_shared_library(
     so_bytes: Slice<u8>,
     soname: str,
-    strings: *StringPool<>,
+    strings: *StringPool,
 ) -> ![AllocErr, CffiImportErr] SharedLibraryImport
 where
     outcomes

@@ -352,7 +352,7 @@ where
         deliver_alloc<alloc>(self.try_push_entry(entry))
     }
 
-    pub fn seal(*self, strings: *luna_base.StringPool<>) -> Digest256 {
+    pub fn seal(*self, strings: *luna_base.StringPool) -> Digest256 {
         var h = Blake3Hasher.new();
         h.write_str("luna.pipeline.hydration-manifest.v1");
         h.write_u64(self.entries.len().as(u64));
@@ -373,7 +373,7 @@ where
 -- Verify all contracts carried by a CguProductHeader against target capabilities
 -- and observed final machine frame / interface fingerprint.
 pub fn verify_product_contracts(
-    header: *CguProductHeader<>,
+    header: *CguProductHeader,
     target_feature_superset: u64,
 ) -> !HydrateGraphErr void {
     let wire = header.wire.*;

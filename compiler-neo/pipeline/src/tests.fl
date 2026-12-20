@@ -146,10 +146,10 @@ test flprod_canonical_wire_pods_match_exact_spec_byte_sizes {
 }
 
 test augment_plan_merge_enforces_order_monotonic_max_frame_and_hash_determinism {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sec_hot = strings.intern(".rodata.hot").unwrap();
 
-    var mod_plan = AugmentPlan<>.new();
+    var mod_plan = AugmentPlan.new();
     mod_plan.set_route_same_scope(DomainId.HOST_NATIVE).unwrap();
 
     -- Conflicting route on the same declaration must fail with ConflictingRoute.
@@ -170,17 +170,16 @@ test augment_plan_merge_enforces_order_monotonic_max_frame_and_hash_determinism 
         );
 
     -- Attempting to relax parent max_frame (512 -> 1024) must be rejected with RelaxedFrameBound.
-    var bad_item = AugmentPlan<>.new();
+    var bad_item = AugmentPlan.new();
     bad_item.set_max_frame(1024u32).unwrap();
     std
         .panic
         .assert(
-            AugmentPlan<>.merge_child(mod_plan.ref, bad_item.ref)
-                matches error PipelineErr.RelaxedFrameBound,
+            AugmentPlan.merge_child(mod_plan.ref, bad_item.ref) matches error PipelineErr.RelaxedFrameBound,
         );
 
     -- Tightening max_frame (512 -> 256), overriding profile, and appending rules succeeds in deterministic order.
-    var good_item = AugmentPlan<>.new();
+    var good_item = AugmentPlan.new();
     good_item.profile = .max_opt;
     good_item.section = sec_hot;
     good_item.set_section_align(64usize).unwrap();
@@ -194,8 +193,8 @@ test augment_plan_merge_enforces_order_monotonic_max_frame_and_hash_determinism 
             },
         );
 
-    let merged_a = AugmentPlan<>.merge_child(mod_plan.ref, good_item.ref).unwrap();
-    let merged_b = AugmentPlan<>.merge_child(mod_plan.ref, good_item.ref).unwrap();
+    let merged_a = AugmentPlan.merge_child(mod_plan.ref, good_item.ref).unwrap();
+    let merged_b = AugmentPlan.merge_child(mod_plan.ref, good_item.ref).unwrap();
     std.panic.assert_eq(merged_a.profile.unwrap(), OptProfile.max_opt);
     std.panic.assert_eq(merged_a.max_frame_bytes.unwrap(), 256u32);
     std.panic.assert_eq(merged_a.rules.len(), 2usize);
@@ -211,22 +210,22 @@ test augment_plan_merge_enforces_order_monotonic_max_frame_and_hash_determinism 
     std.panic.assert(validate_section_align(0usize) matches error PipelineErr.InvalidSectionAlign);
     std.panic.assert(validate_section_align(48usize) matches error PipelineErr.InvalidSectionAlign);
     std.panic.assert_eq(validate_section_align(64usize).unwrap(), 64u32);
-    var bad_frame = AugmentPlan<>.new();
+    var bad_frame = AugmentPlan.new();
     std.panic.assert(bad_frame.set_max_frame(0u32) matches error PipelineErr.InvalidFrameBound);
 }
 
 test compliance_gate_rejects_cross_feature_inline_always_and_wasm_osdc {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let host_name = strings.intern("host.native").unwrap();
     let wasm_name = strings.intern("wasm.plugin").unwrap();
     let host_spec = TargetLayoutSpec.host_x86_64_linux(host_name);
     let wasm_spec = TargetLayoutSpec.wasm32_plugin(wasm_name);
 
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     let decl = DeclId.new(7u32).unwrap();
     var unit =
-        IirUnit<>
+        IirUnit
             .new(
                 MonoKey { decl: decl, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.empty },
                 sample_physical(7u32),
@@ -267,12 +266,12 @@ test compliance_gate_rejects_cross_feature_inline_always_and_wasm_osdc {
 }
 
 test pass_dag_validates_stages_cycles_plugin_gates_and_sexpr_display {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let p_lower = strings.intern("iir_to_flow").unwrap();
     let p_inline = strings.intern("flow_inline").unwrap();
     let p_bad = strings.intern("mach_misplaced").unwrap();
 
-    var dag = PassDag<>.new();
+    var dag = PassDag.new();
     let n0 =
         dag.add_pass(p_lower, Digest128.hash_str("lower"), .iir, .flow, Slice<PassId>.empty()).unwrap();
     let n1 =
@@ -341,13 +340,13 @@ test pass_dag_validates_stages_cycles_plugin_gates_and_sexpr_display {
 }
 
 test hydration_graph_contracts_multi_file_manifest_and_sexpr_escaping {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let wasm_path = strings.intern("plugins/opt_rules.wasm").unwrap();
     let app_path = strings.intern("bin/my_app").unwrap();
     let dbg_path = strings.intern("bin/my_app.debug").unwrap();
     let sec_label = strings.intern(".flurry.\"quoted\"\\sec").unwrap();
 
-    var g = HydrationGraph<>.new();
+    var g = HydrationGraph.new();
 
     -- Empty emits must be rejected.
     std.panic.assert(g.verify_dag() matches error HydrateGraphErr.EmptyEmitManifest);
@@ -412,7 +411,7 @@ test hydration_graph_contracts_multi_file_manifest_and_sexpr_escaping {
 
     -- Product contract verification: CertifiedBound violation must fail.
     let key = sample_atom_key(DomainId.HOST_NATIVE, 42u32, Digest128.ZERO);
-    var hdr = CguProductHeader<>.new(key, .primary, .native_sections);
+    var hdr = CguProductHeader.new(key, .primary, .native_sections);
     var ipra = hdr.ipra;
     ipra.actual_frame_bytes = 128u32;
     ipra.certified_bound_bytes = 128u32;
@@ -437,7 +436,7 @@ test single_flight_reflection_osdc_truncation_drop_on_s0_and_monotonic_bound {
     let a0 = CguAtomId.new(0u32).unwrap();
 
     -- 1. Single-flight Linear guard & causal cycle detection.
-    var facts = CguFactsTable<>.new();
+    var facts = CguFactsTable.new();
     let guard = facts.begin_flight(a0)! {
         _ => std.panic.panic("begin_flight failed"),
     }
@@ -571,7 +570,7 @@ test single_flight_reflection_osdc_truncation_drop_on_s0_and_monotonic_bound {
 }
 
 test atomic_cgu_set_differentiates_domains_canonicalizes_and_formats_sexpr {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let sym_a = strings.intern("shared_helper").unwrap();
     let sym_b = strings.intern("entry_main").unwrap();
     let pkg = PackageId.new(0u16).unwrap();
@@ -581,7 +580,7 @@ test atomic_cgu_set_differentiates_domains_canonicalizes_and_formats_sexpr {
     let k_host = sample_atom_key(DomainId.HOST_NATIVE, 10u32, Digest128.ZERO);
     let k_main = sample_atom_key(DomainId.HOST_NATIVE, 2u32, Digest128.ZERO);
 
-    var set = AtomicCguSet<>.new();
+    var set = AtomicCguSet.new();
     let id1 =
         set
             .intern_atom(
@@ -677,7 +676,7 @@ test atomic_cgu_set_differentiates_domains_canonicalizes_and_formats_sexpr {
     std.panic.assert(ck1.key_digest != ck2.key_digest);
 
     -- HydrationManifest sealing and Lisp S-expression formatting.
-    var manifest = HydrationManifest<>.new();
+    var manifest = HydrationManifest.new();
     let app_path = strings.intern("bin/app").unwrap();
     manifest
         .push_entry(

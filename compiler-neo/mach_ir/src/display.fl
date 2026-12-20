@@ -155,7 +155,7 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     pub func: *MachFunc<.A = A, .allocator = allocator>,
-    pub strings: *StringPool<>,
+    pub strings: *StringPool,
     pub isa_mnemonic: fn(u16) -> str,
     pub show_spl: bool = true,
     pub show_spans: bool = false,
@@ -346,7 +346,7 @@ impl Display for MachFuncDisplay<.A = A, .allocator = alloc> where A :- Allocato
 }
 
 pub struct DdgDisplay {
-    pub ddg: *MachDdg<>,
+    pub ddg: *MachDdg,
 }
 
 impl Display for DdgDisplay {

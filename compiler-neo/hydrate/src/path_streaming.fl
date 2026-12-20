@@ -231,7 +231,7 @@ pub struct StreamingLinkFileOutput {
 -}
 pub fn link_path_streaming(
     flprod_sources: Slice<Slice<u8>>,
-    strings: *StringPool<>,
+    strings: *StringPool,
     cfg: StreamingLinkConfig,
 ) -> ![AllocErr, HydrateErr] StreamingLinkOutput
 where
@@ -262,7 +262,7 @@ where
     -- Deterministic O(N log N) sort by CguAtomKey (identical to Path 2!)
     let order = sort_indices_by_cgu_key(keys.as_slice())!;
 
-    var hdr_ptrs = Vec<*CguProductHeader<>>.try_with_capacity(n)!;
+    var hdr_ptrs = Vec<*CguProductHeader>.try_with_capacity(n)!;
     for i in 0usize..n {
         let orig_i = order.get(i).unwrap();
         hdr_ptrs.try_push(decoded_r0.get_ref(orig_i).unwrap().header)!;
@@ -287,7 +287,7 @@ where
 
     let budget = StreamBudget.new(cfg.mem_budget_bytes);
     let chunk_cap = cfg.max_chunk_bytes.min(cfg.mem_budget_bytes);
-    var arena = StreamingChunkArena<>.new();
+    var arena = StreamingChunkArena.new();
     var windows_processed: usize = 0usize;
 
     var cursor: usize = 0usize;
@@ -457,7 +457,7 @@ where
 -}
 pub fn link_path_streaming_to_file(
     flprod_sources: Slice<Slice<u8>>,
-    strings: *StringPool<>,
+    strings: *StringPool,
     out_path: str,
     cfg: StreamingLinkConfig,
 ) -> ![AllocErr, HydrateErr] StreamingLinkFileOutput
@@ -485,7 +485,7 @@ where
     }
 
     let order = sort_indices_by_cgu_key(keys.as_slice())!;
-    var hdr_ptrs = Vec<*CguProductHeader<>>.try_with_capacity(n)!;
+    var hdr_ptrs = Vec<*CguProductHeader>.try_with_capacity(n)!;
     for i in 0usize..n {
         let orig_i = order.get(i).unwrap();
         hdr_ptrs.try_push(decoded_r0.get_ref(orig_i).unwrap().header)!;
@@ -548,7 +548,7 @@ where
 
     let budget = StreamBudget.new(cfg.mem_budget_bytes);
     let chunk_cap = cfg.max_chunk_bytes.min(cfg.mem_budget_bytes);
-    var arena = StreamingChunkArena<>.new();
+    var arena = StreamingChunkArena.new();
     var windows_processed: usize = 0usize;
 
     var cursor: usize = 0usize;
@@ -851,7 +851,7 @@ where
 -}
 pub fn link_path_streaming_from_packs(
     pack_paths: Slice<str>,
-    strings: *StringPool<>,
+    strings: *StringPool,
     out_path: str,
     cfg: StreamingLinkConfig,
 ) -> ![AllocErr, HydrateErr] StreamingLinkFileOutput
@@ -931,7 +931,7 @@ where
 
     let n = decoded_r0.len();
     let order = sort_indices_by_cgu_key(keys.as_slice())!;
-    var hdr_ptrs = Vec<*CguProductHeader<>>.try_with_capacity(n)!;
+    var hdr_ptrs = Vec<*CguProductHeader>.try_with_capacity(n)!;
     for i in 0usize..n {
         let orig_i = order.get(i).unwrap();
         hdr_ptrs.try_push(decoded_r0.get_ref(orig_i).unwrap().header)!;
@@ -990,7 +990,7 @@ where
 
     let budget = StreamBudget.new(cfg.mem_budget_bytes);
     let chunk_cap = cfg.max_chunk_bytes.min(cfg.mem_budget_bytes);
-    var arena = StreamingChunkArena<>.new();
+    var arena = StreamingChunkArena.new();
     var windows_processed: usize = 0usize;
     var cursor: usize = 0usize;
 

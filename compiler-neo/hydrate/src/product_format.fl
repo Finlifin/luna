@@ -351,7 +351,7 @@ pub fn compute_canonical_section_hash(
 
 fn append_wire_str(
     strtab: *Vec<u8, .A = A, .allocator = alloc>,
-    strings: *StringPool<>,
+    strings: *StringPool,
     sym: SymId,
 ) -> !AllocErr u32
 where
@@ -368,7 +368,7 @@ where
     off
 }
 
-fn read_wire_str(strtab: Slice<u8>, off: u32, strings: *StringPool<>) -> ![AllocErr, ProductErr] SymId {
+fn read_wire_str(strtab: Slice<u8>, off: u32, strings: *StringPool) -> ![AllocErr, ProductErr] SymId {
     let start = off.as(usize);
     let len = read_u32_le(strtab, start)!.as(usize);
     let data_start = start.checked_add(4usize).ok_or(ProductErr.TruncatedBuffer)!;
@@ -458,8 +458,8 @@ pub fn decode_flprod_header(buf: Slice<u8>) -> !ProductErr FlprodHeader {
     Region 1 starts at a 4096B boundary; Region 2 (if non-empty) starts at a 4096B boundary.
 -}
 pub fn try_encode_flprod(
-    product: *CguProduct<>,
-    strings: *StringPool<>,
+    product: *CguProduct,
+    strings: *StringPool,
 ) -> ![AllocErr, ProductErr] Vec<u8, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
@@ -753,8 +753,8 @@ where
 }
 
 pub fn encode_flprod(
-    product: *CguProduct<>,
-    strings: *StringPool<>,
+    product: *CguProduct,
+    strings: *StringPool,
 ) -> !DecideAllocErr(allocator) !ProductErr Vec<u8, .A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
@@ -766,7 +766,7 @@ where
 }
 
 pub struct DecodedRegion0 {
-    pub header: CguProductHeader<>,
+    pub header: CguProductHeader,
     pub reloc_count: u32,
     pub relocs_rel_off: u32,
 }
@@ -777,7 +777,7 @@ pub struct DecodedRegion0 {
 -}
 pub fn decode_flprod_region0(
     region0_buf: Slice<u8>,
-    strings: *StringPool<>,
+    strings: *StringPool,
 ) -> ![AllocErr, ProductErr] DecodedRegion0
 where
     outcomes
@@ -847,7 +847,7 @@ where
             dispatch_hash: dispatch_hash,
         },
     }
-    var header = CguProductHeader<>.new(key, group, wire.payload_kind);
+    var header = CguProductHeader.new(key, group, wire.payload_kind);
     header.wire = wire;
     header.ipra = ipra;
 
@@ -1002,7 +1002,7 @@ where
 }
 
 pub struct DecodedRegion1 {
-    pub sections: Vec<SectionBlob<>>,
+    pub sections: Vec<SectionBlob>,
     pub relocs: Vec<CompactReloc>,
 }
 
@@ -1016,12 +1016,12 @@ pub fn decode_flprod_region1(
     reloc_count: u32,
     relocs_rel_off: u32,
 ) -> ![AllocErr, ProductErr] DecodedRegion1 {
-    var sections = Vec<SectionBlob<>>.new();
+    var sections = Vec<SectionBlob>.new();
     for i in 0usize..tocs.len() {
         let toc = tocs[i].*;
         if toc.kind matches .bss_zero {
             -- SHT_NOBITS occupies 0 bytes in Region 1; virtual allocation size lives in `toc.byte_len`
-            sections.try_push(SectionBlob<> { toc: toc, bytes: Vec<u8>.new() })!;
+            sections.try_push(SectionBlob { toc: toc, bytes: Vec<u8>.new() })!;
             continue;
         }
         let start = toc.payload_rel_off.as(usize);
@@ -1029,7 +1029,7 @@ pub fn decode_flprod_region1(
         let slice? = region1_buf.slice(start, end) else { return error ProductErr.TruncatedBuffer; }
         var bytes = Vec<u8>.try_with_capacity(slice.len())!;
         push_slice(bytes.ref, slice)!;
-        sections.try_push(SectionBlob<> { toc: toc, bytes: bytes })!;
+        sections.try_push(SectionBlob { toc: toc, bytes: bytes })!;
     }
 
     var relocs = Vec<CompactReloc>.try_with_capacity(reloc_count.as(usize))!;
@@ -1067,10 +1067,7 @@ pub fn flprod_region2_slice(full_buf: Slice<u8>, wire: FlprodHeader) -> &full_bu
 {-
     Path 2 full in-memory decoder (`Region 0 + Region 1 + Region 2`).
 -}
-pub fn decode_flprod_full(
-    full_buf: Slice<u8>,
-    strings: *StringPool<>,
-) -> ![AllocErr, ProductErr] CguProduct<>
+pub fn decode_flprod_full(full_buf: Slice<u8>, strings: *StringPool) -> ![AllocErr, ProductErr] CguProduct
 where
     outcomes
         modify(strings)
@@ -1097,28 +1094,28 @@ where
                 )!;
             var dbg = Vec<u8>.try_with_capacity(r2_slice.len())!;
             push_slice(dbg.ref, r2_slice)!;
-            ProductPayload<>.native_sections { sections: r1.sections, relocs: r1.relocs, debug_bytes: dbg }
+            ProductPayload.native_sections { sections: r1.sections, relocs: r1.relocs, debug_bytes: dbg }
         },
         .frozen_mach_ir => {
             var b = Vec<u8>.try_with_capacity(r1_slice.len())!;
             push_slice(b.ref, r1_slice)!;
-            ProductPayload<>.frozen_mach_ir { bytes: b }
+            ProductPayload.frozen_mach_ir { bytes: b }
         },
         .wasm_module => {
             var b = Vec<u8>.try_with_capacity(r1_slice.len())!;
             push_slice(b.ref, r1_slice)!;
-            ProductPayload<>.wasm_module { bytes: b }
+            ProductPayload.wasm_module { bytes: b }
         },
         .llvm_bitcode => {
             var b = Vec<u8>.try_with_capacity(r1_slice.len())!;
             push_slice(b.ref, r1_slice)!;
-            ProductPayload<>.llvm_bitcode { bytes: b }
+            ProductPayload.llvm_bitcode { bytes: b }
         },
         .ext_blob => {
             var b = Vec<u8>.try_with_capacity(r1_slice.len())!;
             push_slice(b.ref, r1_slice)!;
-            ProductPayload<>.ext_blob { format: SymId.empty, bytes: b }
+            ProductPayload.ext_blob { format: SymId.empty, bytes: b }
         },
     }
-    CguProduct<> { header: r0.header, payload: payload }
+    CguProduct { header: r0.header, payload: payload }
 }

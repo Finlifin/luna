@@ -402,8 +402,8 @@ derive Clone, Copy, Eq, Debug for ComplianceReport;
 -- 2. Verifies target domain capabilities (e.g. rejects OSDC stack switches in wasm.plugin).
 -- 3. Verifies no incompatible host-only pointer width / layout assumptions leaked.
 pub fn run_compliance_gate(
-    unit: *IirUnit<>,
-    _pool: *SemanticPool<>,
+    unit: *IirUnit,
+    _pool: *SemanticPool,
     layout: *TargetLayoutSpec,
     declared_features: IsaFeatureMask,
     .inline_always: bool = false,

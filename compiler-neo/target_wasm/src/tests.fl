@@ -213,7 +213,7 @@ test leb128_exact_vectors {
 }
 
 test wasm_mvp_bulk_simd_encoding {
-    var body = WasmFuncBody<>.new(1u32);
+    var body = WasmFuncBody.new(1u32);
     let p0 = WasmLocalId.new(0u32).unwrap();
 
     -- MVP: local.get 0 (0x20 0x00), i64.const 42 (0x42 0x2A), i64.add (0x7C)
@@ -223,13 +223,13 @@ test wasm_mvp_bulk_simd_encoding {
     assert_bytes_eq(body.code_bytes(), [0x20u8, 0x00u8, 0x42u8, 0x2Au8, 0x7Cu8].as_slice());
 
     -- Bulk Memory: memory.copy 0 0 (0xFC 0x0A 0x00 0x00) + memory.fill 0 (0xFC 0x0B 0x00)
-    var bulk = WasmFuncBody<>.new(0u32);
+    var bulk = WasmFuncBody.new(0u32);
     bulk.memory_copy();
     bulk.memory_fill();
     assert_bytes_eq(bulk.code_bytes(), [0xFCu8, 0x0Au8, 0x00u8, 0x00u8, 0xFCu8, 0x0Bu8, 0x00u8].as_slice());
 
     -- SIMD128: v128.load(0,0), i8x16.swizzle, i8x16.splat, i8x16.eq, i8x16.bitmask, i8x16.max_u
-    var simd = WasmFuncBody<>.new(0u32);
+    var simd = WasmFuncBody.new(0u32);
     simd.simd_mem(WasmSimdOp.v128_load, 0u32, 0u32);
     simd.simd_op(WasmSimdOp.i8x16_swizzle);
     simd.simd_op(WasmSimdOp.i8x16_splat);
@@ -259,12 +259,12 @@ test wasm_mvp_bulk_simd_encoding {
 }
 
 test wasm_module_binary_and_display {
-    var m = WasmModule<>.new();
+    var m = WasmModule.new();
     let tid = m.add_type([ValType.i64].as_slice(), [ValType.i64].as_slice()).unwrap();
     let mid = m.add_memory(Limits { min: 1u32, max: 4u32 }).unwrap();
     let _gid = m.add_global(ValType.i32, true, 1024i64).unwrap();
 
-    var body = WasmFuncBody<>.new(1u32);
+    var body = WasmFuncBody.new(1u32);
     let _tmp = body.alloc_local(ValType.i64).unwrap();
     body.local_get(WasmLocalId.new(0u32).unwrap());
     body.i64_const(7i64);
@@ -296,17 +296,17 @@ test wasm_module_binary_and_display {
     -- Verify WAT-style pure Lisp S-expression Display is strictly balanced
     let text = dump_wasm_module(m.ref);
     assert_balanced_parens(text.as_str());
-    let rendered = std.fmt.format("{}", WasmModuleDisplay<> { module: m.ref });
+    let rendered = std.fmt.format("{}", WasmModuleDisplay { module: m.ref });
     assert_balanced_parens(rendered.as_str());
     std.panic.assert_eq(rendered.as_str(), text.as_str());
 }
 
 {- Build an RVSDG FlowGraph exercising Gamma (`if`/`else`), Theta (`loop`), and `byte_scan_vec`. -}
-fn build_structured_gamma_theta_simd_flow() -> FlowGraph<> {
+fn build_structured_gamma_theta_simd_flow() -> FlowGraph {
     let key = make_wasm_cgu_key().physical;
     let sym = SymId.new(42u32).unwrap();
-    var g = FlowGraph<>.new(key, sym);
-    var pool = SemanticPool<>.new();
+    var g = FlowGraph.new(key, sym);
+    var pool = SemanticPool.new();
     let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
 
     let arg_ptr = g.alloc_region_arg_val().unwrap();
@@ -600,7 +600,7 @@ test flow_to_wasm_structured_gamma_theta_simd_e2e {
 }
 
 test tier1_plugin_sandbox_violation {
-    var m = WasmModule<>.new();
+    var m = WasmModule.new();
     let tid = m.add_type(Slice<ValType>.empty(), Slice<ValType>.empty()).unwrap();
     m.add_import("wasi_snapshot_preview1", "fd_write", WasmImportDesc.func(tid)).unwrap();
 
@@ -615,12 +615,12 @@ test tier1_plugin_sandbox_violation {
 }
 
 test wasm_arena_allocator {
-    var arena = ArenaAllocator<>.new();
-    var m = WasmModule<.A = ArenaAllocator<>, .allocator = arena.ref>.new();
+    var arena = ArenaAllocator.new();
+    var m = WasmModule<.A = ArenaAllocator, .allocator = arena.ref>.new();
     let tid = m.add_type(Slice<ValType>.empty(), [ValType.i32].as_slice())! {
         _ => std.panic.panic("arena add_type failed"),
     }
-    var body = WasmFuncBody<.A = ArenaAllocator<>, .allocator = arena.ref>.new(0u32);
+    var body = WasmFuncBody<.A = ArenaAllocator, .allocator = arena.ref>.new(0u32);
     body.i32_const(1337i32)! {
         _ => std.panic.panic("arena i32_const failed"),
     }
@@ -639,8 +639,8 @@ test wasm_arena_allocator {
 test flow_to_wasm_canonical_subops_ptr_elem_and_bit_slice {
     let key = make_wasm_cgu_key().physical;
     let sym = SymId.new(77u32).unwrap();
-    var g = FlowGraph<>.new(key, sym);
-    var pool = SemanticPool<>.new();
+    var g = FlowGraph.new(key, sym);
+    var pool = SemanticPool.new();
     let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
 
     let arg0 = g.alloc_region_arg_val().unwrap();
@@ -883,7 +883,7 @@ test flow_to_wasm_canonical_subops_ptr_elem_and_bit_slice {
 }
 
 fn make_wasm_switch_arm(
-    g_ref: *FlowGraph<>,
+    g_ref: *FlowGraph,
     parent: FlowRegionId,
     ty_i64: TypeId,
     cold: FlowNodeColdRow,
@@ -928,8 +928,8 @@ fn make_wasm_switch_arm(
 test wave3_wasm_gamma_switch_dense_sparse_and_stack_slot_loop {
     let key = make_wasm_cgu_key().physical;
     let sym = SymId.new(88u32).unwrap();
-    var g = FlowGraph<>.new(key, sym);
-    var pool = SemanticPool<>.new();
+    var g = FlowGraph.new(key, sym);
+    var pool = SemanticPool.new();
     let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
 
     let arg_sel = g.alloc_region_arg_val().unwrap();
@@ -1147,8 +1147,8 @@ test wave3_wasm_gamma_switch_dense_sparse_and_stack_slot_loop {
 test wave3_wasm_simd_op_simd_mem_err_and_runtime_bitops {
     let key = make_wasm_cgu_key().physical;
     let sym = SymId.new(89u32).unwrap();
-    var g = FlowGraph<>.new(key, sym);
-    var pool = SemanticPool<>.new();
+    var g = FlowGraph.new(key, sym);
+    var pool = SemanticPool.new();
     let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
 
     let arg_ptr = g.alloc_region_arg_val().unwrap();
@@ -1498,8 +1498,8 @@ test wave3_wasm_simd_op_simd_mem_err_and_runtime_bitops {
 test wave4_wasm_region_out_and_mulhi_27_to_30 {
     let key = make_wasm_cgu_key().physical;
     let sym = SymId.new(90u32).unwrap();
-    var g = FlowGraph<>.new(key, sym);
-    var pool = SemanticPool<>.new();
+    var g = FlowGraph.new(key, sym);
+    var pool = SemanticPool.new();
     let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
 
     let a0 = g.alloc_region_arg_val().unwrap();
