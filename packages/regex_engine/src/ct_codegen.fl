@@ -585,6 +585,57 @@ pure comptime fn ct_recog_uses_dfa(pattern: str) -> bool {
 }
 
 -- ── Tier 2 Monomorphized Linear-Time Pike-NFA CMTT Code Generation ───────────
+-- Capture instruction operands by value before the match arm ends.
+comptime fn pike_jump(next: usize) -> < frame: *PikeFrame<N, K> |- PikeStepKind > where N: usize, K: usize {
+    '(
+        do {
+            frame.push_eps(next);
+            PikeStepKind.advanced
+        }
+    )
+}
+
+comptime fn pike_split(first: usize, second: usize) -> < frame: *PikeFrame<N, K> |- PikeStepKind > where N: usize, K: usize {
+    '(
+        do {
+            -- Pop the higher-priority branch first.
+            frame.push_eps(second);
+            frame.push_eps(first);
+            PikeStepKind.advanced
+        }
+    )
+}
+
+comptime fn pike_save(group: usize, next: usize, closing: bool) -> < frame: *PikeFrame<N, K> |- PikeStepKind > where N: usize, K: usize {
+    '(
+        do {
+            if closing {
+                frame.work_end[group].* = frame.position.*;
+                frame.work_set[group].* = true;
+            } else {
+                frame.work_start[group].* = frame.position.*;
+            }
+            frame.push_eps(next);
+            PikeStepKind.advanced
+        }
+    )
+}
+
+comptime fn pike_anchor(next: usize, start: bool) -> < frame: *PikeFrame<N, K> |- PikeStepKind > where N: usize, K: usize {
+    '(
+        if (if start { frame.at_start.* } else { frame.at_end.* }) {
+            frame.push_eps(next);
+            PikeStepKind.advanced
+        } else {
+            PikeStepKind.dead
+        }
+    )
+}
+
+comptime fn pike_target(next: usize) -> < frame: *PikeFrame<N, K> |- usize > where N: usize, K: usize {
+    '(next)
+}
+
 comptime fn compile_pike_eps_step(pattern: str) -> < frame: *PikeFrame<N, K> |- PikeStepKind > where N: usize, K: usize {
     let plan = ct_compile_plan(pattern, .track_captures = true);
     if not plan.ok {
@@ -604,72 +655,12 @@ comptime fn compile_pike_eps_step(pattern: str) -> < frame: *PikeFrame<N, K> |- 
             .byte_range(_, _, _) => '(PikeStepKind.consume),
             .class_ref(_, _) => '(PikeStepKind.consume),
             .matched => '(PikeStepKind.matched),
-            .jump(
-                next,
-            ) =>
-                '(
-                    do {
-                        frame.push_eps(next);
-                        PikeStepKind.advanced
-                    }
-                ),
-            .split(
-                first,
-                second,
-            ) =>
-                '(
-                    do {
-                        -- Push `second` first, then `first` on top so LIFO pops `first` first (leftmost-first!).
-                        frame.push_eps(second);
-                        frame.push_eps(first);
-                        PikeStepKind.advanced
-                    }
-                ),
-            .save_start(
-                g,
-                next,
-            ) =>
-                '(
-                    do {
-                        frame.work_start[g].* = frame.position.*;
-                        frame.push_eps(next);
-                        PikeStepKind.advanced
-                    }
-                ),
-            .save_end(
-                g,
-                next,
-            ) =>
-                '(
-                    do {
-                        frame.work_end[g].* = frame.position.*;
-                        frame.work_set[g].* = true;
-                        frame.push_eps(next);
-                        PikeStepKind.advanced
-                    }
-                ),
-            .assert_start(
-                next,
-            ) =>
-                '(
-                    if frame.at_start.* {
-                        frame.push_eps(next);
-                        PikeStepKind.advanced
-                    } else {
-                        PikeStepKind.dead
-                    }
-                ),
-            .assert_end(
-                next,
-            ) =>
-                '(
-                    if frame.at_end.* {
-                        frame.push_eps(next);
-                        PikeStepKind.advanced
-                    } else {
-                        PikeStepKind.dead
-                    }
-                ),
+            .jump(next) => pike_jump<N, K>(next),
+            .split(first, second) => pike_split<N, K>(first, second),
+            .save_start(g, next) => pike_save<N, K>(g, next, false),
+            .save_end(g, next) => pike_save<N, K>(g, next, true),
+            .assert_start(next) => pike_anchor<N, K>(next, true),
+            .assert_end(next) => pike_anchor<N, K>(next, false),
         }
         pc_codes.append(body);
         pc_pivots.append(pc_val);
@@ -694,7 +685,7 @@ comptime fn compile_pike_byte_step(pattern: str) -> < frame: *PikeFrame<N, K> |-
         inst match {
             .byte_range(lo, hi, next) => {
                 let cond = byte_range_cond_pike<N, K>(lo, hi);
-                let body = compose_branch(cond, '(next), none_usize);
+                let body = compose_branch(cond, pike_target<N, K>(next), none_usize);
                 pc_codes.append(compose_branch('(frame.work_pc.* == pc_val), body, none_usize));
                 pc_pivots.append(pc_val);
             },
@@ -710,7 +701,7 @@ comptime fn compile_pike_byte_step(pattern: str) -> < frame: *PikeFrame<N, K> |-
                     ri += 1;
                 }
                 let match_cond = fold_pike_byte_tree<N, K>(rc_codes, rc_pivots, '(false));
-                let body = compose_branch(match_cond, '(next), none_usize);
+                let body = compose_branch(match_cond, pike_target<N, K>(next), none_usize);
                 pc_codes.append(compose_branch('(frame.work_pc.* == pc_val), body, none_usize));
                 pc_pivots.append(pc_val);
             },

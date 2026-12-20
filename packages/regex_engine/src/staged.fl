@@ -71,12 +71,18 @@ pure fn slice_checked(input: str, start: usize, end: usize) -> &input str {
     s
 }
 
-fn materialize_capture_tuple(input: str, starts: *Array<usize, K>, ends: *Array<usize, K>, sets: *Array<bool, K>) -> &input OutT
-where
-    OutT: Type,
-    K: usize,
-    requires Type.predicates.is_tuple(OutT),
-{
+fn materialize_capture_tuple(
+    comptime pattern: str,
+    input: str,
+    starts: *Array<usize, K>,
+    ends: *Array<usize, K>,
+    sets: *Array<bool, K>,
+) -> &input RegexCaptureType(pattern) where K: usize {
+    const OutT: Type = RegexCaptureType(pattern);
+    inline if OutT.arity() > K {
+        compilation.err("regex capture frame is smaller than the capture tuple");
+    }
+
     -- SAFETY: Every element slot `0..OutT.arity()` is initialized exactly once via
     -- `builtin.mem.write` before `out.assume_init()`; all `str` slices borrow `input`.
     var out = unsafe { MaybeUninit<OutT>.uninit() };
@@ -119,7 +125,7 @@ fn run_tdfa_whole(input: str, comptime pattern: str) -> &input ?RegexCaptureType
     }
     let accepted = ~[frame = frame]<finish>;
     return null while not accepted;
-    materialize_capture_tuple<RegexCaptureType(pattern), K>(input, frame.cap_start, frame.cap_end, frame.cap_set)
+    materialize_capture_tuple<K>(pattern, input, frame.cap_start, frame.cap_end, frame.cap_set)
 }
 
 -- ── Tier 2 Monomorphized Linear-Time Pike-NFA Execution ──────────────────────
@@ -173,7 +179,7 @@ fn run_pike_whole(input: str, comptime pattern: str) -> &input ?RegexCaptureType
     }
 
     return null while not frame.matched.*;
-    materialize_capture_tuple<RegexCaptureType(pattern), K>(input, frame.best_start, frame.best_end, frame.best_set)
+    materialize_capture_tuple<K>(pattern, input, frame.best_start, frame.best_end, frame.best_set)
 }
 
 -- ── Public Monomorphized APIs ────────────────────────────────────────────────
