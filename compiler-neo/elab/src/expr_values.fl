@@ -589,16 +589,19 @@ impl:values Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
             let site = self.site.*;
             let previous = self.scope_start.*;
+            let bound = self.spec_call.*;
             let mark = self.unit.*.slots.len();
             file.default_owner = decl;
             self.input.* = file;
             self.scope_start.* = mark;
+            self.spec_call.* = null;
             self.site.* = edge;
             self.field_defaults.push((t, key));
 
             let result = self.check_field_default(t, key, source);
             let _ = self.field_defaults.pop();
             self.unit.*.slots.truncate(mark);
+            self.spec_call.* = bound;
             self.scope_start.* = previous;
             self.input.* = caller;
             self.site.* = site;

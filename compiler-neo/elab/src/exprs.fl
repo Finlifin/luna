@@ -438,7 +438,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
     fn reference(*self, id: HirNodeId, n: HirNode, .want: ?TypeRef = null) -> !ElabErr ExprId {
         if self.spec_call.* is call? do {
-            if self.kind(id) matches .self_value or .resolved_param {
+            if call.func == self.source_owner() and (self.kind(id) matches .self_value or .resolved_param) {
                 return spec_views.actual(self, call, id, n);
             }
         }

@@ -1559,15 +1559,19 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let previous = self.input.*;
         let site = self.site.*;
         let mark = self.scope_start.*;
+        let bound = self.spec_call.*;
         let checkpoint = self.unit.*.body.checkpoint();
         if arg.defaulted {
             self.input.* = source;
             self.scope_start.* = self.unit.*.slots.len();
+            self.spec_call.* = null;
         }
 
         -- The failure site belongs to the callee. Keep its file selected
         -- until the enclosing checker has resolved the diagnostic span.
-        let result = self.check(arg.source, expected)!;
+        let checked = self.check(arg.source, expected);
+        self.spec_call.* = bound;
+        let result = checked!;
         if arg.defaulted and self.value_type(result).core == TermId.ty_noreturn {
             return error self
                 .reject(

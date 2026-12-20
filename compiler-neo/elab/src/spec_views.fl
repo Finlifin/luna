@@ -2061,3 +2061,94 @@ test expanded_spec_eq_effect_resolves_const_type_locals_and_rolls_back_open_inli
     std.panic.assert(open_unit.used_spec_override);
     std.panic.assert(not expr_tests.contains(open_unit.ref.body.body, RawOp.inline_control));
 }
+
+test expanded_spec_clears_spec_call_for_default_comptime_arguments {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let src =
+        "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
+        "pub pure comptime fn Repr(T: Type) -> Type { u32 } "
+        "impl *T where T: Type { "
+        "    pub unsafe fn cast_ptr(self, comptime Dst: Type, comptime .align: usize = Type.align_of(Dst)) "
+        "        -> &self *Dst { self.cast_ptr(Dst, .align = align) } "
+        "} "
+        "pub trait Eq where .Rhs: Type = Self { "
+        "    spec fn eq_effect(*self, other: *Rhs) -> MemoryEffect; "
+        "    fn eq(*self, other: *Rhs) -> bool where outcomes Self.as(Eq<.Rhs = Rhs>).eq_effect(self, other); "
+        "} "
+        "impl Eq for u32 { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { read(self'refcell, other'refcell) } "
+        "    fn eq(*self, other: *Self) -> bool { self.* == other.* } "
+        "} "
+        "struct Stamp { raw: u32, } "
+        "newtype Handle = u32; "
+        "impl Eq for Stamp { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { "
+        "        inline if Type.predicates.is_struct(Self) { "
+        "            read(self'refcell) and read(other'refcell) "
+        "        } else { "
+        "            inline if Type.predicates.is_newtype(Self) { "
+        "                const inner = Repr(Self); "
+        "                read(self'refcell) and read(other'refcell) and "
+        "                    inner.as(Eq).eq_effect(unsafe { self.cast_ptr(inner) }, unsafe { other.cast_ptr(inner) }) "
+        "            } else { "
+        "                read(self'refcell) and read(other'refcell) "
+        "            } "
+        "        } "
+        "    } "
+        "    fn eq(*self, other: *Self) -> bool { self.raw.* == other.raw.* } "
+        "} "
+        "impl Eq for Handle { "
+        "    spec fn eq_effect(*self, other: *Self) -> MemoryEffect { "
+        "        inline if Type.predicates.is_newtype(Self) { "
+        "            const inner = Repr(Self); "
+        "            read(self'refcell) and read(other'refcell) and "
+        "                inner.as(Eq).eq_effect(unsafe { self.cast_ptr(inner) }, unsafe { other.cast_ptr(inner) }) "
+        "        } else { "
+        "            read(self'refcell) and read(other'refcell) "
+        "        } "
+        "    } "
+        "    fn eq(*self, other: *Self) -> bool { true } "
+        "}";
+    let file = expr_tests.frontend(src, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        infra_tests.register(input, declarations.ref);
+    }
+    var builder = luna_fcu.ImplIndexBuilder.new();
+    let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
+        emit_diag(_) => std.panic.panic("unexpected impl diagnostic"),
+    }
+    done.unwrap();
+    fc.ref.impl_index.* = builder.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    let iface = infra_tests.find(fc.ref, input, "Eq");
+    let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
+
+    -- Both Stamp (struct: untaken is_newtype branch observed) and Handle
+    -- (newtype: taken branch) must resolve cast_ptr's default `Type.align_of(Dst)`
+    -- against cast_ptr's parameter rather than eq_effect's active `spec_call`.
+    var checked = 0usize;
+    for idx in 0usize..fc.ref.impl_index.len() {
+        let entry = fc.ref.impl_index.entry(idx).unwrap();
+        continue while entry.inherent or entry.trait_decl != iface or entry.subject == TermId.ty_u32;
+        var unit = unit_elab.UnitElab.new(eq_method);
+        unit.spec_instance = (iface, entry.impl_decl);
+        let res = exprs.elaborate_contract(pt.ref, input, unit.ref)# {
+            emit_diag(
+                d,
+            ) =>
+                std
+                    .panic
+                    .panic("expanded spec default arg failed {} {}", d.code.number, d.message.as_str()),
+        }
+        res.unwrap();
+        std.panic.assert(unit.used_spec_override);
+        std.panic.assert(expr_tests.contains(unit.ref.body.body, RawOp.mem_ref_cell_view));
+        std.panic.assert(not expr_tests.contains(unit.ref.body.body, RawOp.inline_control));
+        checked += 1usize;
+    }
+    std.panic.assert_eq(checked, 2usize);
+}
