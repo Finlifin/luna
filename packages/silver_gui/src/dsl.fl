@@ -658,13 +658,13 @@ where
 }
 
 impl VariadicCollector for UiChildren {
-    assoc Tmp: for<S: Type> Type = |_s: Type| -> Type { void }
+    assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { void }
 
-    fn variadic_init() -> Tmp<S> where S {
+    fn variadic_init() -> Tmp(S) where S {
         ()
     }
 
-    fn variadic_collect(_tmp: *Tmp<S>, args: S) -> Self where S {
+    fn variadic_collect(_tmp: *Tmp(S), args: S) -> Self where S {
         var children = UiChildren.new();
         inline if Type.predicates.is_tuple(S) {
             inline for (_idx, elem) in args'tuple_indexed {
