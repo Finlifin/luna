@@ -1,0 +1,17 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.demos",
+    name: "catalog",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        luna_base: { path: "../../compiler-neo/base" },
+        luna_lex: { path: "../../compiler-neo/lex" },
+        luna_syntax: { path: "../../compiler-neo/syntax" },
+        luna_resolve: { path: "../../compiler-neo/resolve" },
+        luna_hir: { path: "../../compiler-neo/hir" },
+        source_map: { path: "../../packages/source_map" },
+        csv_kit: { path: "../../packages/csv_kit" },
+    },
+}
