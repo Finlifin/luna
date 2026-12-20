@@ -1138,3 +1138,91 @@ pub fn main() -> i32 {
         "expected monomorphization recursion limit diagnostic, got: {err}"
     );
 }
+
+#[test]
+fn bug9_optional_drop_glue_structural_niche_through_nested_generic_allocator_structs() {
+    let dir = fresh_temp_dir("s0-bug9-opt-niche-drop");
+    // Mirrors `?luna_pipeline.product.CguProduct<>`: an outer generic allocator-parametric struct
+    // wrapping an inner generic allocator-parametric struct containing a `discrete_tag` enum
+    // (structural `?T` niche) alongside `Drop`-bearing `Vec` fields. Previously
+    // `Fcu::structural_pattern_enum_niche` dropped `EnvBinding::InEnv`'s substitution map on
+    // `field_types`, leaking `Bound(0, 0, Type)` and `Bound(0, 1, Runtime)` into the optional
+    // drop-glue unit's `PtrAnonField` instruction type and failing IIR verification.
+    let src = r#"
+use std.mem.{Allocator, DefaultAllocator};
+use std.prelude.*;
+
+^attrs.layout.base_type(u16)
+^attrs.layout.width(16)
+^attrs.layout.discrete_tag
+enum GroupId {
+    primary = 0,
+    at: (1..0x8000) as index,
+}
+
+impl Clone for GroupId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for GroupId {}
+
+struct InnerHeader
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub tag: u32,
+    pub group: GroupId,
+    pub items: Vec<u32, .A = A, .allocator = allocator>,
+}
+
+struct OuterProduct
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub header: InnerHeader<.A = A, .allocator = allocator>,
+    pub payload: Vec<u8, .A = A, .allocator = allocator>,
+}
+
+fn make_opt(present: bool) -> ?OuterProduct<> {
+    if not present {
+        return null;
+    }
+    var items = Vec<u32>.new();
+    items.push(42u32);
+    var payload = Vec<u8>.new();
+    payload.push(7u8);
+    OuterProduct<> {
+        header: InnerHeader<> {
+            tag: 1u32,
+            group: GroupId.primary,
+            items: items,
+        },
+        payload: payload,
+    }
+}
+
+pub fn main() -> i32 {
+    let niche_ok = Type.size_of(?OuterProduct<>) == Type.size_of(OuterProduct<>);
+    let a = make_opt(false);
+    let b = make_opt(true);
+    let ok_a = a.is_none();
+    let ok_b = b match {
+        p? => p.header.items.len() == 1usize and p.payload.len() == 1usize,
+        null => false,
+    };
+    if niche_ok and ok_a and ok_b { 0 } else { 1 }
+}
+"#;
+    assert_eq!(
+        build_and_run_case(&dir, "opt_niche_generic_drop", src, OptimizationLevel::O0),
+        0
+    );
+    assert_eq!(
+        build_and_run_case(&dir, "opt_niche_generic_drop", src, OptimizationLevel::O2),
+        0
+    );
+}

@@ -662,9 +662,22 @@ fn compile_single_cgu(
     let mut sink = LlvmCapiBuilderSink::for_cgu(engine, builder_opts, fcu, cgu, all_units);
     let mut emitter =
         IirToLlvmEmitter::new(fcu, &mut sink).with_bitvec_opt_config(config.bitvec_opt);
-    let bytes = emitter
-        .emit_cgu(cgu, all_units, &target.triple)
-        .map_err(|e| format!("CGU `{}` direct LLVM-C emission failed: {e}", cgu.name))?;
+    let bytes = emitter.emit_cgu(cgu, all_units, &target.triple).map_err(|e| {
+        if let fcu_iir::EmitError::VerificationFailed(_) = &e {
+            if let Some(&bad_idx) = cgu
+                .unit_indices
+                .iter()
+                .find(|&&idx| fcu_iir::verify_iir_unit(fcu, &all_units[idx]).is_err())
+            {
+                let u = &all_units[bad_idx];
+                return format!(
+                    "CGU `{}` unit `{}` (decl#{}, pkg={}, mod={}) direct LLVM-C emission failed: {e}",
+                    cgu.name, u.symbol, u.key.decl.0, u.owner_pkg.0, u.owner_module.0
+                );
+            }
+        }
+        format!("CGU `{}` direct LLVM-C emission failed: {e}", cgu.name)
+    })?;
 
     let path = disk_cache
         .write_atomic(cgu.cache_key, cgu.artifact_kind, &bytes)

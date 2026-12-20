@@ -4720,6 +4720,11 @@ fn synthesize_drop_glue_unit(
         TermData::Optional(inner) => {
             if term_needs_drop_shallow(fcu, pt.tid, inner) {
                 let inner_ptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(inner));
+                let inner_env = if max_runtime_hole_in_term(&fcu.pool, inner, 0).is_some() {
+                    ptr_env
+                } else {
+                    fcu::RuntimeEnvId::EMPTY
+                };
                 let (tag_val, pay_ptr) = if let Some(oc) = fcu.resolve_option_case_impl(inner) {
                     let args_slice = if oc.type_args.is_empty() {
                         fcu::ExtraSlice::EMPTY
@@ -4734,7 +4739,7 @@ fn synthesize_drop_glue_unit(
                     let base_ptr = unit.push_inst(
                         IirOp::Local,
                         0,
-                        TypeRef::from_closed(inner_ptr_ty),
+                        TypeRef::new(inner_ptr_ty, inner_env),
                         SourceRange::DUMMY,
                     );
                     let extra_idx = unit.extra.len() as u32;
@@ -4748,25 +4753,69 @@ fn synthesize_drop_glue_unit(
                     let pay = unit.push_inst(
                         IirOp::Local,
                         0,
-                        TypeRef::from_closed(inner_ptr_ty),
+                        TypeRef::new(inner_ptr_ty, inner_env),
                         SourceRange::DUMMY,
                     );
                     (tag, pay)
-                } else if let Some(niche) = fcu.structural_pattern_enum_niche(inner) {
+                } else if let Some(niche) = fcu.structural_pattern_enum_niche_for_tid(pt.tid, inner)
+                {
+                    let mut cur_ty = inner;
                     let mut cur_ptr = unit.push_inst(
                         IirOp::Local,
                         0,
-                        TypeRef::from_closed(inner_ptr_ty),
+                        TypeRef::new(inner_ptr_ty, inner_env),
                         SourceRange::DUMMY,
                     );
                     for (&fi, &fty) in niche.field_path.iter().zip(niche.field_types.iter()) {
+                        while let TermData::Nominal { decl, args } = fcu.pool.view(cur_ty)
+                            && let Some(hdr) = fcu.decls.nominals.get(decl.0)
+                            && hdr.kind == DeclKind::Newtype
+                        {
+                            let words = fcu.pool.extra_slice(hdr.fields);
+                            let Some(chunk) = words.chunks_exact(2).next() else {
+                                break;
+                            };
+                            let arg_vec: Vec<TermId> = args.into_iter().collect();
+                            let unwrapped = if arg_vec.is_empty() {
+                                TermId(chunk[1])
+                            } else {
+                                semantic_pool::subst_term(
+                                    &fcu.pool,
+                                    pt.tid,
+                                    TermId(chunk[1]),
+                                    0,
+                                    &arg_vec,
+                                )
+                            };
+                            let uptr_ty =
+                                fcu.pool.intern_term(pt.tid, &TermKey::Pointer(unwrapped));
+                            let uptr_env =
+                                if max_runtime_hole_in_term(&fcu.pool, unwrapped, 0).is_some() {
+                                    ptr_env
+                                } else {
+                                    fcu::RuntimeEnvId::EMPTY
+                                };
+                            cur_ptr = unit.push_inst(
+                                IirOp::PtrAnonField,
+                                body_ir::pack2(cur_ptr.0, 0),
+                                TypeRef::new(uptr_ty, uptr_env),
+                                SourceRange::DUMMY,
+                            );
+                            cur_ty = unwrapped;
+                        }
                         let fptr_ty = fcu.pool.intern_term(pt.tid, &TermKey::Pointer(fty));
+                        let fptr_env = if max_runtime_hole_in_term(&fcu.pool, fty, 0).is_some() {
+                            ptr_env
+                        } else {
+                            fcu::RuntimeEnvId::EMPTY
+                        };
                         cur_ptr = unit.push_inst(
                             IirOp::PtrAnonField,
                             body_ir::pack2(cur_ptr.0, fi),
-                            TypeRef::from_closed(fptr_ty),
+                            TypeRef::new(fptr_ty, fptr_env),
                             SourceRange::DUMMY,
                         );
+                        cur_ty = fty;
                     }
                     let loaded = unit.push_inst(
                         IirOp::ReadPtr,
@@ -4810,11 +4859,6 @@ fn synthesize_drop_glue_unit(
                         TypeRef::from_closed(TermId::BOOL),
                         SourceRange::DUMMY,
                     );
-                    let inner_env = if max_runtime_hole_in_term(&fcu.pool, inner, 0).is_some() {
-                        ptr_env
-                    } else {
-                        fcu::RuntimeEnvId::EMPTY
-                    };
                     let pay = unit.push_inst(
                         IirOp::Local,
                         0,
