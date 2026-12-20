@@ -1,7 +1,9 @@
 {-
-    Shards depend on declaration identity, never scheduling or discovery
-    order. Group only after every logical instance has passed both gates.
-    Pop in ascending order so moving owning units requires no cloning.
+    Atomic CGU planning (Proposal 0013 §三):
+    - Every deduplicated `IirUnit` becomes its own atomic CGU (`CguKind.atomic_unit`),
+      completely independent of scheduling or discovery order and free of legacy
+      256-decl LLVM bucketing (which now lives exclusively inside `luna_backend_llvm`).
+    - Pop in ascending order so moving owning units requires no cloning.
 -}
 use hash.dependency;
 use luna_base.{Blake3Hasher, Digest128, Digest256}
@@ -13,42 +15,52 @@ pub struct CguPlan {
     pub groups: Vec<CguUnit<>>,
 }
 
-fn kind(unit: *IirUnit<>) -> CguKind {
-    let link = unit.link_attrs.*;
-    let shard = (unit.key.decl.*.index() / 256usize % 65536usize).as(u16);
-    if link.is_test {
-        return .test_shard { pkg: unit.owner_pkg.*, shard: shard }
+fn atomic_kind(unit: *IirUnit<>) -> CguKind {
+    .atomic_unit {
+        pkg: unit.owner_pkg.*,
+        module: unit.owner_module.*,
+        decl: unit.physical_key.decl.*,
+        is_test: unit.link_attrs.is_test.*,
     }
-    .library_module { pkg: unit.owner_pkg.*, module: unit.owner_module.*, shard: shard }
 }
 
-fn compare(a: *IirUnit<>, b: *IirUnit<>) -> Order {
+pub fn compare_units(a: *IirUnit<>, b: *IirUnit<>) -> Order
+where
+    outcomes read(a, b) and read(.heap, .external) and write(.heap, .external) and system(),
+{
     let x = a.physical_key.*;
     let y = b.physical_key.*;
     let ax = a.link_attrs.*;
     let bx = b.link_attrs.*;
+    let pkga = a.owner_pkg.*.index();
+    let pkgb = b.owner_pkg.*.index();
+    let moda = a.owner_module.*.index();
+    let modb = b.owner_module.*.index();
+    let ha = a.content_hash.*;
+    let hb = b.content_hash.*;
     when {
         ax.is_test != bx.is_test => if ax.is_test { .greater } else { .less },
-        a.owner_pkg.* != b.owner_pkg.* => a.owner_pkg.*.index().cmp(b.owner_pkg.*.index().ref),
-        not ax.is_test
-            and a.owner_module.*
-                != b.owner_module.* => a.owner_module.*.index().cmp(b.owner_module.*.index().ref),
+        pkga != pkgb => pkga.cmp(pkgb.ref),
+        not ax.is_test and moda != modb => moda.cmp(modb.ref),
         x.decl != y.decl => x.decl.raw_u32().cmp(y.decl.raw_u32().ref),
         x.erased_abi_args != y.erased_abi_args => x.erased_abi_args.cmp(y.erased_abi_args.ref),
         x.env_abi_kind != y.env_abi_kind => x.env_abi_kind.cmp(y.env_abi_kind.ref),
         x.dispatch_hash != y.dispatch_hash => x.dispatch_hash.cmp(y.dispatch_hash.ref),
-        else => a.content_hash.*.cmp(b.content_hash),
+        else => ha.cmp(hb.ref),
     }
 }
 
-fn digest(
+pub fn compute_cgu_digest(
     group: *CguUnit<>,
     cfg: CodegenConfig,
     pool: *luna_pool.SemanticPool<>,
     backend: Digest128,
-) -> Digest256 {
+) -> Digest256
+where
+    outcomes read(group, pool, .heap, .external) and write(.heap, .external) and system(),
+{
     var hash = Blake3Hasher.new();
-    hash.write_str("luna.cgu.v3");
+    hash.write_str("luna.cgu.v4");
     let abi = backend.bytes;
     hash.write_bytes(abi.as_slice());
 
@@ -111,6 +123,13 @@ fn digest(
     let key = group.kind.*;
     hash.write_str(key'tag_name);
     key match {
+        .atomic_unit { pkg, module, decl, is_test } => {
+            hash.write_u32(pkg.index().as(u32));
+            hash.write_u32(module.raw_u32());
+            hash.write_u32(decl.raw_u32());
+            hash.write_u32(is_test.select(1u32, 0u32));
+        },
+
         .library_module { pkg, module, shard } => {
             hash.write_u32(pkg.index().as(u32));
             hash.write_u32(module.raw_u32());
@@ -166,28 +185,49 @@ impl CguPlan {
                 and system(),
     {
         var sorted = units;
-        sorted.as_slice().sort_unstable_by(|a, b| compare(b, a));
+        sorted.as_slice().sort_unstable_by(|a, b| compare_units(b, a));
         var groups = Vec<CguUnit<>>.new();
         var continuation = false;
+        var prev_key: ?keys.PhysicalCodegenKey = null;
 
-        while not sorted.is_empty() {
-            let key = kind(sorted[sorted.len() - 1usize]);
-            var group = empty(key);
+        if single_module {
+            if not sorted.is_empty() {
+                let first_kind = atomic_kind(sorted[sorted.len() - 1usize]);
+                var merged = empty(first_kind);
+                while not sorted.is_empty() {
+                    let unit = sorted.pop().unwrap();
+                    if prev_key is last? do {
+                        continue while last == unit.physical_key;
+                    }
+                    prev_key = unit.physical_key;
 
-            while not sorted.is_empty() and (single_module or kind(sorted[sorted.len() - 1usize]) == key) {
+                    if unit.behavior.has_capturing_effect {
+                        continuation = true;
+                        merged.uses_capturing_continuations = true;
+                    }
+                    merged.units.push(unit);
+                }
+                if not merged.units.is_empty() {
+                    groups.push(merged);
+                }
+            }
+        } else {
+            while not sorted.is_empty() {
                 let unit = sorted.pop().unwrap();
-                let n = group.units.len();
-                continue while n > 0usize and group.units[n - 1usize].physical_key.* == unit.physical_key;
+                if prev_key is last? do {
+                    continue while last == unit.physical_key;
+                }
+                prev_key = unit.physical_key;
 
-                let flags = unit.behavior;
-                if flags.has_capturing_effect {
+                let key = atomic_kind(unit.ref);
+                var group = empty(key);
+                if unit.behavior.has_capturing_effect {
                     continuation = true;
                     group.uses_capturing_continuations = true;
                 }
-
                 group.units.push(unit);
+                groups.push(group);
             }
-            groups.push(group);
         }
 
         if continuation and not cfg.include_runtime {
@@ -195,7 +235,7 @@ impl CguPlan {
         }
 
         for i in 0usize..groups.len() {
-            let value = digest(groups[i], cfg, pool, backend);
+            let value = compute_cgu_digest(groups[i], cfg, pool, backend);
             groups[i].cache_key.* = value;
         }
         Self { groups: groups }

@@ -22,10 +22,40 @@ pub enum OutputFormat {
 
 derive Clone, Copy, Eq, Debug for OutputFormat;
 
+pub enum BackendKind {
+    llvm,
+    tpde,
+    max_opt,
+    wasm,
+}
+
+derive Clone, Copy, Eq, Debug for BackendKind;
+
+pub enum HydrateMode {
+    auto_mode,
+    hotpatch,
+    parallel,
+    streaming,
+}
+
+derive Clone, Copy, Eq, Debug for HydrateMode;
+
+pub enum TargetCpuProfile {
+    baseline,
+    x86_64_v3,
+    native_cpu,
+}
+
+derive Clone, Copy, Eq, Debug for TargetCpuProfile;
+
 pub enum DumpStage {
     ast,
     hir,
     iir,
+    flow_ir,
+    mach_ir,
+    flprod,
+    wasm,
     llvm,
     asm,
 }
@@ -86,6 +116,10 @@ pub struct SessionOptions {
     pub opt_level: u8,
     pub opt_size: u8 = 0u8,
     pub thin_lto: bool = false,
+    pub backend: BackendKind = .llvm,
+    pub hydrate_mode: HydrateMode = .auto_mode,
+    pub hydrate_mem_budget: u64 = 0u64,
+    pub target_cpu: TargetCpuProfile = .baseline,
     pub debug: DebugLevel,
     pub separate_debug: bool,
     pub workspace_all: bool,

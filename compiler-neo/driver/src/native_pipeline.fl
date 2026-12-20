@@ -1,0 +1,1346 @@
+{-
+    `luna_driver.native_pipeline` — End-to-end Proposal 0013 zero-LLVM native
+    compilation pipeline inside `luna_driver`.
+
+    Orchestrates all 8 Proposal 0013 packages cleanly without loading `libLLVM`:
+      1. `native_attrs` + `luna_pipeline`: Official `^attrs.*` package verification,
+         comptime const arg evaluation, deterministic `package -> module -> item`
+         `AugmentPlan` merge, `ComplianceGate`, `AtomicCguSet`, typed `PassDag`,
+         `HydrationGraph`, and `HydrationManifest`.
+      2. `native_rodata`: Deduplicated `.rodata` `AtomKind.data_unit` / `EntryRole.data_blob`
+         CGUs for string literals, static addresses, and frozen constants.
+      3. `native_lower` + `luna_flow_ir`: Structured RVSDG `IirUnit -> FlowGraph`
+         lowering (`gamma_branch`/`gamma_switch`/`theta_loop`/`handle_scope`),
+         SSA + frame-backed mutable locals, exact `PoolLayoutWorld` offsets/strides,
+         exhaustive `int_binary`/signed-vs-unsigned `scalar_cmp`/`BitVec`/intrinsics,
+         and guaranteed `0` return for void entry/test functions.
+      4. `native_inline` + `luna_egraph`: Cross-CGU frozen `InlineSummary` splicing
+         (all 5 Proposal 0013 gates) + `-O1` `AeGraph` and `max-opt` `SlottedEGraph`
+         + `EgglogRelDb` + `Statewalk DP` with real `Linear FlowTx` writeback!
+      5. `luna_target_x86_64` + `luna_mach_ir` + `luna_target_wasm`:
+         - Track 1 (`--backend=tpde`): single-pass fused `compile_flow_tpde` -> `.flprod`.
+         - Track 2 (`--backend=max-opt`): `lower_flow_to_mach_x86` -> `schedule_pre_ra` ->
+           3-tier hybrid RA (`allocate_spl_dp` / `allocate_chordal`) -> independent
+           `verify_allocation` -> `schedule_post_ra` -> `emit_mach_func_x86` -> `.flprod`.
+         - Track 3 (`--backend=wasm`): direct structured `lower_flow_to_wasm` -> `.wasm`.
+      6. `native_rt` + `flurry_rt` + `luna_hydrate`: Pre-seal header finalization
+         (`section`, `align_section`, `is_naked`, `verify_product_contracts`),
+         demand-pulled `flurry_rt` CGUs (`_start`, `flurry_ctx_switch`, `flurry_memcpy`, ...),
+         Proposal 0004 static call-closure `bounded_stack_bytes` certification via
+         `CguFactsTable` (`Linear FactFlightGuard`), and Path 1 (`.flpatch` + ELF64) /
+         Path 2 (parallel) / Path 3 (streaming) ELF64 hydration.
+-}
+use codegen.Bindings;
+use linker.Scratch;
+use luna_base.{DeclId, Digest128, Digest256, PackageId, SymId, str_as_bytes}
+use luna_fcu.{Fcu, FnVerificationSummary}
+use luna_flow_ir.{FlowDisplay, FlowGraph, InlineHint, InlineSummary, IsaFeatureMask as FlowIsaMask}
+use luna_hydrate.{
+    DEFAULT_BASE_VADDR,
+    HotpatchState,
+    InitialHotpatchInput,
+    LinkConfig,
+    StreamingLinkConfig,
+    atomic_publish_file,
+    build_initial_hotpatch_image,
+    encode_flprod,
+    link_path_parallel,
+    link_path_streaming,
+    merge_wasm32_modules,
+}
+use luna_iir.{CodegenMethod, CodegenOptionCase, IirUnit}
+use luna_mach_ir.{
+    MachBlockId,
+    MachFunc,
+    MachFuncDisplay,
+    MachInstId,
+    MicroArchProfile,
+    RegTargetConfig,
+    SchedInstDesc,
+    SplDpConfig,
+    VReg,
+    allocate_chordal,
+    allocate_hybrid_3tier,
+    apply_post_ra_schedule,
+    schedule_post_ra,
+    schedule_pre_ra,
+    verify_allocation,
+}
+use luna_pipeline.{
+    AtomKind,
+    AtomicCguSet,
+    AtomicCguSetDisplay,
+    AugmentPlan,
+    CguAtomId,
+    CguAtomKey,
+    CguFactsTable,
+    CguProduct,
+    CguProductDisplay,
+    DomainId,
+    EmitSubOutput,
+    EntryRole,
+    HydrateFormat,
+    HydrateGroupId,
+    HydrateNodeId,
+    HydrateOp,
+    HydrationGraph,
+    HydrationGraphDisplay,
+    HydrationManifest,
+    HydrationManifestDisplay,
+    ManifestEntry,
+    PassDag,
+    PassDagDisplay,
+    PassId,
+    StageKind,
+    TargetLayoutSpec,
+    run_compliance_gate,
+}
+use luna_pool.PoolLayoutWorld;
+use luna_target_wasm.{WasmLowerConfig, WasmModuleDisplay, lower_flow_to_wasm}
+use luna_target_x86_64.{
+    CallingConv,
+    EmitMachConfig,
+    IselConfig,
+    TpdeConfig,
+    X86MachOp,
+    compile_flow_tpde,
+    emit_mach_func_x86,
+    lower_flow_to_mach_x86,
+    x86_opcode_mnemonic,
+}
+use native_attrs.{
+    HydrateGroupTable,
+    domain_for_backend,
+    intern_str,
+    pipeline_features_for,
+    resolve_item_attrs,
+    x86_features_for,
+}
+use native_inline.{
+    build_unit_summary,
+    optimize_flow_midend,
+    prepare_phase1_rule_pool,
+    run_cross_cgu_inlining_for_caller,
+}
+use native_lower.{LoweredCallFacts, lookup_unit_symbol, lower_unit_structured, populate_layout_world}
+use native_rodata.RodataTable;
+use native_rt.{
+    CompiledUserMeta,
+    certify_user_closure_bounds,
+    finalize_user_product_pre_seal,
+    pull_required_rt_cgus,
+}
+use project.Project;
+use requests.{
+    BackendKind,
+    DriverCommand,
+    DriverErr,
+    HydrateMode,
+    SemanticRequest,
+    SessionOptions,
+    TargetCpuProfile,
+}
+use std.path.{Path, join_paths}
+use std.prelude.*;
+use std.process.Command;
+use std.time.Instant;
+
+struct LoweredFlowUnit {
+    unit_idx: usize,
+    atom_id: CguAtomId,
+    atom_key: CguAtomKey,
+    sym: SymId,
+    plan: AugmentPlan<>,
+    inline_hint: InlineHint,
+    flow: FlowGraph<>,
+    import_syms: Vec<SymId>,
+    call_facts: LoweredCallFacts,
+    dep_summary_hashes: Vec<Digest128>,
+}
+
+struct LoweredSession {
+    units: Vec<IirUnit<>>,
+    lowered: Vec<LoweredFlowUnit>,
+    rodata: RodataTable,
+}
+
+fn active_backend(cmd: DriverCommand, opts: SessionOptions) -> BackendKind {
+    cmd match {
+        .dump_cmd(.wasm) or .build_cmd(.wasm_module) => .wasm,
+        .dump_cmd(.mach_ir) or .build_cmd(.mach_ir_text) => .max_opt,
+        _ => {
+            if opts.backend != .llvm {
+                opts.backend
+            } else if opts.target.arch == .wasm32 {
+                .wasm
+            } else if opts.opt_level == 0u8 {
+                .tpde
+            } else {
+                .max_opt
+            }
+        },
+    }
+}
+
+pure fn microarch_for(cpu: TargetCpuProfile) -> MicroArchProfile {
+    cpu match {
+        .baseline => .generic_x86_64,
+        .x86_64_v3 or .native_cpu => .zen4_5,
+    }
+}
+
+fn calling_conv_for(unit: *IirUnit<>) -> CallingConv {
+    unit.link_attrs.call_conv.* match {
+        .c_abi or .sysv64 => CallingConv.sysv64,
+        .cold_cc => CallingConv.cold_cc,
+        _ => CallingConv.flurry_fast,
+    }
+}
+
+fn build_track_pass_dag(fc: *Fcu<>, backend: BackendKind) -> !DriverErr PassDag<> {
+    var dag = PassDag<>.new();
+    let p_gate = dag
+        .add_pass(
+            intern_str(fc, "compliance_gate")!,
+            Digest128.hash_str("luna.pass.compliance_gate.v1"),
+            StageKind.iir,
+            StageKind.iir,
+            Slice<PassId>.empty(),
+        )! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    let d_gate = [p_gate];
+    let p_lower = dag
+        .add_pass(
+            intern_str(fc, "iir_to_flow_structured")!,
+            Digest128.hash_str("luna.pass.iir_to_flow.v2"),
+            StageKind.iir,
+            StageKind.flow,
+            d_gate.as_slice(),
+        )! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+
+    let d_lower = [p_lower];
+    backend match {
+        .tpde => {
+            let _p_tpde = dag
+                .add_pass(
+                    intern_str(fc, "x86_64_tpde_fused")!,
+                    Digest128.hash_str("luna.pass.x86_64_tpde.v1"),
+                    StageKind.flow,
+                    StageKind.product,
+                    d_lower.as_slice(),
+                )! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+        },
+        .max_opt => {
+            let p_inline = dag
+                .add_pass(
+                    intern_str(fc, "flow_cross_cgu_inline")!,
+                    Digest128.hash_str("luna.pass.flow_inline.v1"),
+                    StageKind.flow,
+                    StageKind.flow,
+                    d_lower.as_slice(),
+                )! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            let d_inline = [p_inline];
+            let p_spl = dag
+                .add_pass(
+                    intern_str(fc, "flow_spl_liveness")!,
+                    Digest128.hash_str("luna.pass.flow_spl_liveness.v1"),
+                    StageKind.flow,
+                    StageKind.flow,
+                    d_inline.as_slice(),
+                )! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            let d_spl = [p_spl];
+            let p_eg = dag
+                .add_pass(
+                    intern_str(fc, "flow_egraph_statewalk")!,
+                    Digest128.hash_str("luna.pass.flow_egraph.v2"),
+                    StageKind.flow,
+                    StageKind.flow,
+                    d_spl.as_slice(),
+                )! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            let d_eg = [p_eg];
+            let p_isel = dag
+                .add_pass(
+                    intern_str(fc, "x86_64_isel")!,
+                    Digest128.hash_str("luna.pass.x86_64_isel.v1"),
+                    StageKind.flow,
+                    StageKind.mach,
+                    d_eg.as_slice(),
+                )! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            let d_isel = [p_isel];
+            let p_ra = dag
+                .add_pass(
+                    intern_str(fc, "mach_ra_3tier_verify")!,
+                    Digest128.hash_str("luna.pass.mach_ra.v1"),
+                    StageKind.mach,
+                    StageKind.mach,
+                    d_isel.as_slice(),
+                )! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            let d_ra = [p_ra];
+            let _p_emit = dag
+                .add_pass(
+                    intern_str(fc, "x86_64_emit_mach")!,
+                    Digest128.hash_str("luna.pass.x86_64_emit_mach.v1"),
+                    StageKind.mach,
+                    StageKind.product,
+                    d_ra.as_slice(),
+                )! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+        },
+        .wasm => {
+            let _p_wasm = dag
+                .add_pass(
+                    intern_str(fc, "wasm32_structured_emit")!,
+                    Digest128.hash_str("luna.pass.wasm32_emit.v1"),
+                    StageKind.flow,
+                    StageKind.product,
+                    d_lower.as_slice(),
+                )! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+        },
+        .llvm => {},
+    }
+
+    dag.verify_dag()! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    dag
+}
+
+fn x86_pre_ra_latency(raw_op: u16) -> u16 {
+    let op? = X86MachOp.from_code(raw_op) else { return 1u16; }
+    op match {
+        .imul_rr64 => 3u16,
+        .mov_rm64 or .vmovdqu_ym => 4u16,
+        .call_sym or .call_r => 5u16,
+        _ => 1u16,
+    }
+}
+
+fn x86_post_ra_desc(raw_op: u16) -> SchedInstDesc {
+    let op? = X86MachOp.from_code(raw_op) else { return SchedInstDesc.default_alu(); }
+    op match {
+        .imul_rr64 => SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0002u16'bitvec },
+        .mov_rm64 or .mov_mr64 => SchedInstDesc { latency: 4u8, uops: 1u8, port_mask: 0x000Cu16'bitvec },
+        _ => SchedInstDesc.default_alu(),
+    }
+}
+
+fn apply_block_order(mfunc: *MachFunc<>, bid: MachBlockId, order: Slice<MachInstId>) -> !DriverErr void {
+    var params = Vec<VReg>.new();
+    let ps = mfunc.block_param_slice(bid);
+    for i in 0usize..ps.len() {
+        params.push(ps[i].*);
+    }
+    var succs = Vec<MachBlockId>.new();
+    let ss = mfunc.block_succ_slice(bid);
+    for i in 0usize..ss.len() {
+        succs.push(ss[i].*);
+    }
+    var preds = Vec<MachBlockId>.new();
+    let prs = mfunc.block_pred_slice(bid);
+    for i in 0usize..prs.len() {
+        preds.push(prs[i].*);
+    }
+    var edge_args = Vec<VReg>.new();
+    for si in 0usize..succs.len() {
+        let ea = mfunc.block_edge_args_for_succ(bid, si);
+        for k in 0usize..ea.len() {
+            edge_args.push(ea[k].*);
+        }
+    }
+    mfunc
+        .set_block_contents(
+            bid,
+            order,
+            params.as_slice(),
+            succs.as_slice(),
+            preds.as_slice(),
+            edge_args.as_slice(),
+        )! {
+        _ => error DriverErr.CompilationFailed,
+    }
+}
+
+fn compile_flow_to_allocated_mach(
+    unit: *IirUnit<>,
+    flow: *FlowGraph<>,
+    plan: *AugmentPlan<>,
+    opts: SessionOptions,
+) -> !DriverErr MachFunc<> {
+    let isel_cfg = IselConfig {
+        call_conv: calling_conv_for(unit),
+        features: x86_features_for(opts.target_cpu),
+        certified_max_frame: plan.max_frame_bytes.*,
+    }
+    var mfunc = lower_flow_to_mach_x86(flow, isel_cfg)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+
+    let reg_target = if calling_conv_for(unit) == .sysv64 {
+        RegTargetConfig.x86_64_sysv()
+    } else {
+        RegTargetConfig.x86_64_flurry_fast()
+    }
+
+    -- Pre-RA CC '22 DDG + register-pressure-aware list scheduling.
+    for bi in 0usize..mfunc.block_count() {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        if mfunc.block_inst_slice(bid).len() > 1usize {
+            let pre = schedule_pre_ra(mfunc.ref, bid, reg_target, x86_pre_ra_latency)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            apply_block_order(mfunc.ref, bid, pre.order.as_slice())!;
+        }
+    }
+
+    -- 3-tier hybrid SSA RA: Tier A SPL-DP + Tier B Unison joint RA+Sched + Tier C Chordal + mandatory verifier!
+    let uarch = microarch_for(opts.target_cpu);
+    if plan.joint_ra_sched.*.unwrap_or(.auto_select) == .ssa_chordal {
+        let _ch = allocate_chordal(mfunc.ref, reg_target)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+        verify_allocation(mfunc.ref, reg_target)! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+    } else {
+        let _hyb = allocate_hybrid_3tier(
+            mfunc.ref,
+            reg_target,
+            uarch,
+            x86_post_ra_desc,
+            .spl_cfg = SplDpConfig {},
+        )! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+    }
+
+    -- Post-RA 64-cycle reservation-table microarchitectural scheduling + 32B hot loop alignment metadata!
+    for bi in 0usize..mfunc.block_count() {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        if mfunc.block_inst_slice(bid).len() > 1usize {
+            let post = schedule_post_ra(mfunc.ref, bid, uarch, x86_post_ra_desc)! {
+                _ => return error DriverErr.CompilationFailed,
+            }
+            apply_post_ra_schedule(mfunc.ref, bid, post.ref);
+        }
+    }
+
+    -- Re-verify after Post-RA scheduling to guarantee schedule/edit soundness (fixes P1-2)!
+    verify_allocation(mfunc.ref, reg_target)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+    mfunc
+}
+
+fn build_hydration_graph(
+    fc: *Fcu<>,
+    domain: DomainId,
+    format: HydrateFormat,
+    out_label: str,
+    opts: SessionOptions,
+) -> !DriverErr HydrationGraph<> {
+    var graph = HydrationGraph<>.new();
+    let lbl = intern_str(fc, out_label)!;
+    let node = graph
+        .add_node(
+            HydrateOp.merge,
+            domain,
+            HydrateGroupId.primary,
+            format,
+            Slice<HydrateNodeId>.empty(),
+            lbl,
+            .separate_debug = opts.separate_debug,
+            .streaming_budget_bytes = opts.hydrate_mem_budget,
+        )! {
+        _ => return error DriverErr.LinkFailed,
+    }
+    graph.add_emit(node, EmitSubOutput.primary, lbl)! {
+        _ => return error DriverErr.LinkFailed,
+    }
+    graph.verify_dag()! {
+        _ => return error DriverErr.LinkFailed,
+    }
+    graph
+}
+
+fn push_u32_le(out: *Vec<u8>, v: u32) {
+    let bv = v'bitvec;
+    out.push(bv[0..8].as(u8));
+    out.push(bv[8..16].as(u8));
+    out.push(bv[16..24].as(u8));
+    out.push(bv[24..32].as(u8));
+}
+
+fn push_u64_le(out: *Vec<u8>, v: u64) {
+    let bv = v'bitvec;
+    out.push(bv[0..8].as(u8));
+    out.push(bv[8..16].as(u8));
+    out.push(bv[16..24].as(u8));
+    out.push(bv[24..32].as(u8));
+    out.push(bv[32..40].as(u8));
+    out.push(bv[40..48].as(u8));
+    out.push(bv[48..56].as(u8));
+    out.push(bv[56..64].as(u8));
+}
+
+-- Serialize Path-1 `HotpatchState` into a deterministic `.flpatch` index blob (fixes P1-2).
+fn serialize_hotpatch_index(state: *HotpatchState) -> Vec<u8> {
+    var out = Vec<u8>.new();
+    out.extend_from_slice(str_as_bytes("FLPATCH1"));
+    push_u32_le(out.ref, state.patch_generation.*);
+    push_u32_le(out.ref, state.entries.len().as(u32));
+    push_u64_le(out.ref, state.plt_base_vaddr.*);
+    push_u64_le(out.ref, state.plt_base_file_off.*);
+    push_u64_le(out.ref, state.global_slack_cursor_vaddr.*);
+    push_u64_le(out.ref, state.global_slack_remaining.*);
+    for i in 0usize..state.entries.len() {
+        let e = state.entries.get(i).unwrap();
+        push_u32_le(out.ref, e.export_sym.raw_u32());
+        push_u32_le(out.ref, e.plt_slot_idx);
+        push_u64_le(out.ref, e.vaddr);
+        push_u64_le(out.ref, e.file_off);
+        push_u64_le(out.ref, e.alloc_cap);
+        push_u64_le(out.ref, e.text_len);
+        let dbytes = e.digest.bytes;
+        out.extend_from_slice(dbytes.as_slice());
+    }
+    out
+}
+
+struct HydratedElfResult {
+    elf_bytes: Vec<u8>,
+    hotpatch_index: ?Vec<u8>,
+}
+
+{-
+    Hydrate encoded `.flprod` CGU buffers into a zero-libc, zero-CRT, zero-TLS Linux
+    x86-64 ELF64 binary using the selected `luna_hydrate` path (Path 1 / Path 2 / Path 3).
+-}
+fn hydrate_elf64_products(
+    fc: *Fcu<>,
+    products: *Vec<CguProduct<>>,
+    backend: BackendKind,
+    opts: SessionOptions,
+) -> !DriverErr HydratedElfResult
+where
+    requires separated(fc, products),
+{
+    var encoded = Vec<Vec<u8>>.new();
+    for i in 0usize..products.len() {
+        let raw = encode_flprod(products[i], fc.strings)! {
+            _ => return error DriverErr.LinkFailed,
+        }
+        encoded.push(raw);
+    }
+
+    var slices = Vec<Slice<u8>>.new();
+    for i in 0usize..encoded.len() {
+        slices.push(encoded[i].as_slice());
+    }
+
+    let eff_mode = opts.hydrate_mode match {
+        .auto_mode =>
+            if opts.hydrate_mem_budget > 0u64 { HydrateMode.streaming } else { HydrateMode.parallel },
+        m => m,
+    }
+
+    var link_cfg = LinkConfig.default_exec();
+    if backend == .tpde {
+        link_cfg.enable_icf = false;
+        link_cfg.enable_ipra = false;
+        link_cfg.enable_ext_tsp = false;
+    }
+
+    -- Path 1 (Wild hot-patch): build initial slack/PLT layout and persist `.flpatch` index (fixes P1-2).
+    var flpatch_blob: ?Vec<u8> = null;
+    if eff_mode == .hotpatch {
+        var hp_inputs = Vec<InitialHotpatchInput>.new();
+        for i in 0usize..products.len() {
+            let p = products.get_ref(i).unwrap();
+            continue while p.header.exports.is_empty();
+            let exp_sym = p.header.exports.get(0usize).unwrap().name;
+            let pwire = p.header.wire.*;
+            let ipra = p.header.ipra.*;
+            let bound_val: ?u32 = if ipra.certified_bound_bytes > 0u32 {
+                ipra.certified_bound_bytes
+            } else {
+                null
+            }
+            p.payload match {
+                .native_sections { sections, relocs: _, debug_bytes: _ } => {
+                    if not sections.is_empty() {
+                        hp_inputs
+                            .push(
+                                InitialHotpatchInput {
+                                    key: p.header.key.*,
+                                    export_sym: exp_sym,
+                                    interface_hash: pwire.interface_hash,
+                                    digest: pwire.cgu_digest,
+                                    code: sections.get_ref(0usize).unwrap().bytes.as_slice(),
+                                    certified_max_frame: bound_val,
+                                },
+                            );
+                    }
+                },
+                _ => {},
+            }
+        }
+        if not hp_inputs.is_empty() {
+            let hp = build_initial_hotpatch_image(hp_inputs.as_slice(), DEFAULT_BASE_VADDR)! {
+                _ => return error DriverErr.LinkFailed,
+            }
+            flpatch_blob = serialize_hotpatch_index(hp.state.ref);
+        }
+    }
+
+    if eff_mode == .streaming {
+        let budget_bytes = if opts.hydrate_mem_budget > 0u64 {
+            opts.hydrate_mem_budget.as(usize)
+        } else {
+            67_108_864usize
+        }
+        let scfg = StreamingLinkConfig {
+            link: link_cfg,
+            mem_budget_bytes: budget_bytes,
+            max_chunk_bytes: budget_bytes.min(16_777_216usize),
+            separate_debug: opts.separate_debug,
+        }
+        let out = link_path_streaming(slices.as_slice(), fc.strings, scfg)! {
+            _ => return error DriverErr.LinkFailed,
+        }
+        return HydratedElfResult { elf_bytes: out.elf.bytes, hotpatch_index: flpatch_blob }
+    }
+
+    let out = link_path_parallel(slices.as_slice(), fc.strings, link_cfg)! {
+        _ => return error DriverErr.LinkFailed,
+    }
+    HydratedElfResult { elf_bytes: out.bytes, hotpatch_index: flpatch_blob }
+}
+
+fn publish_file_atomic(output_path: str, bytes: Slice<u8>, executable: bool) -> !DriverErr void {
+    let parent = Path.new(output_path).parent().unwrap_or(Path.new("."));
+    let parent_str = if parent.is_empty() { "." } else { parent.as_str() }
+    let tmp = std.fmt.format("{}/.luna-p13-{}.tmp", parent_str, std.process.id());
+    atomic_publish_file(output_path, tmp.as_str(), bytes, executable)! {
+        _ => error DriverErr.IoFailed,
+    }
+}
+
+fn lower_all_units(
+    pkg: PackageId,
+    selected: ?DeclId,
+    entry_decl: ?DeclId,
+    backend: BackendKind,
+    opts: SessionOptions,
+    bindings: *Bindings,
+    atom_set: *AtomicCguSet<>,
+) -> !DriverErr LoweredSession
+where
+    quote fc: *Fcu,
+    requires separated(fc, bindings),
+{
+    var option_cases = Vec<CodegenOptionCase>.new();
+    var methods = Vec<CodegenMethod>.new();
+    let units =
+        codegen
+            .instances<
+                fc>(
+                pkg,
+                selected,
+                opts,
+                bindings,
+                null,
+                .cases = option_cases.ref,
+                .methods = methods.ref,
+            )!;
+    let info = codegen_inputs.snapshot(fc, units.as_slice(), option_cases, .methods = methods)!;
+
+    let ptr_bytes: u32 = if backend == .wasm { 4u32 } else { 8u32 }
+    var layout_world = PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = ptr_bytes);
+    populate_layout_world(layout_world.ref, info.ref);
+
+    let rodata = RodataTable.collect_from_units(fc, units.as_slice(), info.ref)!;
+
+    let domain = domain_for_backend(backend);
+    let domain_sym =
+        intern_str(
+            fc,
+            when {
+                domain == DomainId.WASM_PLUGIN => "wasm.plugin",
+                domain == DomainId.LLVM_ORACLE => "llvm.oracle",
+                else => "host.native",
+            },
+        )!;
+    let layout_spec = when {
+        domain == DomainId.WASM_PLUGIN => TargetLayoutSpec.wasm32_plugin(domain_sym),
+        domain == DomainId.LLVM_ORACLE => TargetLayoutSpec.llvm_oracle_x86_64_linux(domain_sym),
+        else => TargetLayoutSpec.host_x86_64_linux(domain_sym),
+    }
+    let req_features = pipeline_features_for(backend, opts.target_cpu);
+    let flow_features = FlowIsaMask { bits: req_features.bits() }
+    var groups = HydrateGroupTable.new();
+
+    -- Phase 1: Lower every IirUnit -> structured RVSDG FlowGraph & build frozen InlineSummary.
+    var lowered = Vec<LoweredFlowUnit>.new();
+    var unit_syms = Vec<SymId>.new();
+    var summaries = Vec<InlineSummary<>>.new();
+
+    for i in 0usize..units.len() {
+        let u = units[i];
+        let decl = u.key.decl.*;
+
+        let resolved_attrs = resolve_item_attrs(fc, u, bindings, backend, opts, groups.ref)!;
+        let plan = resolved_attrs.plan;
+        let aug_hash = plan.compute_augment_hash(fc.strings);
+
+        let _rep = run_compliance_gate(u, fc.pool, layout_spec.ref, req_features)! {
+            e => return error codegen.failure(fc, decl, "compliance gate", e.description()),
+        }
+
+        let sym = if u.symbol.* != SymId.empty {
+            u.symbol.*
+        } else {
+            lookup_unit_symbol(fc, units.as_slice(), decl)
+        }
+        var is_entry = fc.strings.get(sym).unwrap_or("") == "main";
+        if entry_decl is ed? do {
+            if ed == decl {
+                is_entry = true;
+            }
+        }
+        let is_entry_or_test = is_entry or u.link_attrs.is_test.*;
+        let uses_cap = u.behavior.has_capturing_effect.*;
+
+        let atom_key = CguAtomKey {
+            domain: plan.effective_domain(),
+            role: if is_entry { EntryRole.domain_entry(sym) } else { EntryRole.normal_fn },
+            kind: AtomKind.fn_unit,
+            augment_hash: aug_hash,
+            physical: u.physical_key.*,
+        }
+        let atom_id =
+            atom_set
+                .intern_atom(
+                    atom_key,
+                    u.owner_pkg.*,
+                    u.owner_module.*,
+                    sym,
+                    plan.hydrate_group,
+                    u.abi_sig_hash.*,
+                    u.content_hash.*,
+                    u.verified_hash.*,
+                    .is_entry = is_entry,
+                    .is_test = u.link_attrs.is_test.*,
+                    .uses_capturing_effect = uses_cap,
+                );
+
+        var maybe_summary: ?FnVerificationSummary = null;
+        var extra_words = Vec<u32>.new();
+        if fc.certificate(decl) is cert_opt! do {
+            if cert_opt is cert? do {
+                maybe_summary = cert.summary;
+                extra_words.extend_from_slice(cert.words.as_slice());
+            }
+        }
+
+        let low =
+            lower_unit_structured(
+                fc,
+                u,
+                units.as_slice(),
+                info.ref,
+                sym,
+                maybe_summary,
+                extra_words.as_slice(),
+                layout_world.ref,
+                rodata.ref,
+                is_entry_or_test,
+            )!;
+
+        let inline_sum =
+            build_unit_summary(
+                u,
+                low.graph.ref,
+                resolved_attrs.inline_hint,
+                flow_features,
+                low.call_facts.local_frame_est_bytes,
+            );
+
+        unit_syms.push(sym);
+        summaries.push(inline_sum);
+        lowered
+            .push(
+                LoweredFlowUnit {
+                    unit_idx: i,
+                    atom_id: atom_id,
+                    atom_key: atom_key,
+                    sym: sym,
+                    plan: plan,
+                    inline_hint: resolved_attrs.inline_hint,
+                    flow: low.graph,
+                    import_syms: low.import_syms,
+                    call_facts: low.call_facts,
+                    dep_summary_hashes: Vec<Digest128>.new(),
+                },
+            );
+    }
+
+    -- Phase 2: Verify Phase-1 certified Tier-0 rule pool once, then run cross-CGU RVSDG
+    -- inlining + canonical `luna_egraph` `FlowTx` writeback + HO-DOSL/LOSPRE LICM!
+    if backend != .tpde or opts.opt_level > 0u8 {
+        let _admitted_rules = prepare_phase1_rule_pool(req_features)!;
+    }
+    for i in 0usize..lowered.len() {
+        let item = lowered[i];
+        let u = units[item.unit_idx.*];
+        let _inlined =
+            run_cross_cgu_inlining_for_caller(
+                fc.pool,
+                item.flow,
+                item.import_syms.as_slice(),
+                item.plan,
+                flow_features,
+                u.link_attrs.is_cold.*,
+                item.call_facts.local_frame_est_bytes.*,
+                unit_syms.as_slice(),
+                summaries.ref,
+                item.dep_summary_hashes,
+            )!;
+        optimize_flow_midend(item.flow, item.plan, item.plan.profile.*.unwrap_or(.debug), req_features)!;
+    }
+
+    atom_set.canonicalize();
+    LoweredSession { units: units, lowered: lowered, rodata: rodata }
+}
+
+fn compile_x86_products(
+    fc: *Fcu<>,
+    session: *LoweredSession,
+    atom_set: *AtomicCguSet<>,
+    facts: *CguFactsTable<>,
+    backend: BackendKind,
+    opts: SessionOptions,
+    entry_sym: ?SymId,
+) -> !DriverErr Vec<CguProduct<>>
+where
+    requires separated(fc, session),
+{
+    var products = Vec<CguProduct<>>.new();
+    var user_metas = Vec<CompiledUserMeta>.new();
+    let x86_feats = x86_features_for(opts.target_cpu);
+    let feat_superset = x86_feats.to_u64();
+
+    -- 1. Emit user function atomic CGUs & run pre-seal finalization + contract verification!
+    for i in 0usize..session.lowered.len() {
+        let item = session.lowered[i];
+        let u = session.units[item.unit_idx.*];
+        let decl = u.key.decl.*;
+
+        if backend == .tpde {
+            let tcfg = TpdeConfig {
+                key: item.atom_key.*,
+                hydrate_group: item.plan.hydrate_group.*,
+                call_conv: calling_conv_for(u),
+                certified_max_frame: item.plan.max_frame_bytes.*,
+                interface_hash: u.abi_sig_hash.*,
+                is_address_taken: false,
+                features: x86_feats,
+            }
+            let out = compile_flow_tpde(item.flow, tcfg)! {
+                _ =>
+                    return error codegen
+                        .failure(fc, decl, "TPDE code generation", "x86-64 TPDE emission failed"),
+            }
+            var prod = out.product;
+            finalize_user_product_pre_seal(
+                fc,
+                prod.ref,
+                item.plan.section.*,
+                item.plan.align_section.*,
+                item.plan.is_naked.*,
+                item.import_syms.as_slice(),
+                feat_superset,
+            )!;
+            let pwire = prod.header.wire;
+            var imps_copy = Vec<SymId>.new();
+            imps_copy.extend_from_slice(item.import_syms.as_slice());
+            user_metas
+                .push(
+                    CompiledUserMeta {
+                        atom_id: item.atom_id.*,
+                        atom_key: item.atom_key.*,
+                        decl: decl,
+                        sym: item.sym.*,
+                        frame_bytes: out.frame_bytes,
+                        code_bytes: out.code_bytes.as(u32),
+                        cgu_digest: pwire.cgu_digest,
+                        max_frame_bound: item.plan.max_frame_bytes.*,
+                        call_facts: item.call_facts.*,
+                        import_syms: imps_copy,
+                    },
+                );
+            products.push(prod);
+        } else {
+            let mfunc = compile_flow_to_allocated_mach(u, item.flow, item.plan, opts)!;
+            let reg_target = if calling_conv_for(u) == .sysv64 {
+                RegTargetConfig.x86_64_sysv()
+            } else {
+                RegTargetConfig.x86_64_flurry_fast()
+            }
+            let ecfg = EmitMachConfig {
+                key: item.atom_key.*,
+                hydrate_group: item.plan.hydrate_group.*,
+                target: reg_target,
+                features: x86_feats,
+                interface_hash: u.abi_sig_hash.*,
+                is_address_taken: false,
+            }
+            let out = emit_mach_func_x86(mfunc.ref, ecfg)! {
+                _ =>
+                    return error codegen
+                        .failure(fc, decl, "max-opt code generation", "x86-64 MachIR emission failed"),
+            }
+            var prod = out.product;
+            finalize_user_product_pre_seal(
+                fc,
+                prod.ref,
+                item.plan.section.*,
+                item.plan.align_section.*,
+                item.plan.is_naked.*,
+                item.import_syms.as_slice(),
+                feat_superset,
+            )!;
+            let pwire = prod.header.wire;
+            var imps_copy = Vec<SymId>.new();
+            imps_copy.extend_from_slice(item.import_syms.as_slice());
+            user_metas
+                .push(
+                    CompiledUserMeta {
+                        atom_id: item.atom_id.*,
+                        atom_key: item.atom_key.*,
+                        decl: decl,
+                        sym: item.sym.*,
+                        frame_bytes: out.layout.total_frame_bytes,
+                        code_bytes: out.code_bytes.as(u32),
+                        cgu_digest: pwire.cgu_digest,
+                        max_frame_bound: item.plan.max_frame_bytes.*,
+                        call_facts: item.call_facts.*,
+                        import_syms: imps_copy,
+                    },
+                );
+            products.push(prod);
+        }
+    }
+
+    -- 2. Emit deduplicated `.rodata` `AtomKind.data_unit` CGUs for string literals & constants.
+    var ro_vec = session.rodata.emit_products(fc, DomainId.HOST_NATIVE)!;
+    ro_vec.reverse();
+    while ro_vec.pop() is rp? do {
+        products.push(rp);
+    }
+
+    -- 3. Demand-pull strictly required `flurry_rt` atomic CGUs (`_start`, `flurry_ctx_switch`, `flurry_memcpy`, ...).
+    let pulled_rt =
+        pull_required_rt_cgus(fc, products.ref, entry_sym, atom_set.uses_capturing_continuations())!;
+
+    -- 4. Certify static call-closure `bounded_stack_bytes` across user + pulled `flurry_rt` CGUs!
+    certify_user_closure_bounds(fc, user_metas.ref, pulled_rt.as_slice(), facts)!;
+
+    products
+}
+
+fn compile_wasm_products(
+    fc: *Fcu<>,
+    session: *LoweredSession,
+) -> !DriverErr Tuple<Vec<luna_target_wasm.WasmModule<>>, Vec<CguProduct<>>> {
+    var modules = Vec<luna_target_wasm.WasmModule<>>.new();
+    var products = Vec<CguProduct<>>.new();
+    for i in 0usize..session.lowered.len() {
+        let item = session.lowered[i];
+        let u = session.units[item.unit_idx.*];
+        let sym_str = fc.strings.get(item.flow.symbol.*).unwrap_or("main");
+        let wcfg = WasmLowerConfig {
+            key: item.atom_key.*,
+            hydrate_group: item.plan.hydrate_group.*,
+            export_name: sym_str,
+            enable_simd128: true,
+            tier1_plugin: false,
+            interface_hash: u.abi_sig_hash.*,
+        }
+        let out = lower_flow_to_wasm(item.flow, wcfg)! {
+            _ =>
+                return error codegen
+                    .failure(fc, u.key.decl.*, "Wasm32 lowering", "failed to emit Wasm32 module"),
+        }
+        modules.push(out.module);
+        products.push(out.product);
+    }
+    (modules, products)
+}
+
+fn merge_wasm_products(products: *Vec<CguProduct<>>) -> !DriverErr Vec<u8> {
+    var slices = Vec<Slice<u8>>.new();
+    for i in 0usize..products.len() {
+        let p = products.get_ref(i).unwrap();
+        p.payload match {
+            .wasm_module { bytes } => slices.push(bytes.as_slice()),
+            _ => return error DriverErr.LinkFailed,
+        }
+    }
+    merge_wasm32_modules(slices.as_slice())! {
+        _ => error DriverErr.LinkFailed,
+    }
+}
+
+-- Emit ALL `.flprod` CGU products + sealed `HydrationManifest` sidecar (fixes P1-4).
+fn emit_all_flprod_artifacts(
+    fc: *Fcu<>,
+    products: *Vec<CguProduct<>>,
+    primary_out_path: str,
+) -> !DriverErr void {
+    return error DriverErr.CompilationFailed while products.is_empty();
+
+    var manifest = HydrationManifest<>.new();
+    let src_node = HydrateNodeId.from_index(0usize).unwrap();
+
+    for i in 0usize..products.len() {
+        let p = products[i];
+        let encoded = encode_flprod(p, fc.strings)! {
+            _ => return error DriverErr.LinkFailed,
+        }
+        let target_path = if i == 0usize {
+            String<>.from_str(primary_out_path)
+        } else {
+            let sym_name = if not p.header.exports.is_empty() {
+                fc.strings.get(p.header.exports.get(0usize).unwrap().name).unwrap_or("cgu")
+            } else {
+                "cgu"
+            }
+            std.fmt.format("{}.{}.{}.flprod", primary_out_path, i, sym_name)
+        }
+        publish_file_atomic(target_path.as_str(), encoded.as_slice(), false)!;
+
+        let path_sym = intern_str(fc, target_path.as_str())!;
+        manifest
+            .push_entry(
+                ManifestEntry {
+                    rel_path: path_sym,
+                    format: HydrateFormat.llvm_linked_object,
+                    sha256: Digest256.blake3_bytes(encoded.as_slice()),
+                    byte_len: encoded.len().as(u64),
+                    source_node: src_node,
+                },
+            );
+    }
+
+    if products.len() > 1usize {
+        let _ = manifest.seal(fc.strings);
+        var rendered = String<>.new();
+        let disp = HydrationManifestDisplay { manifest: manifest.ref, strings: fc.strings }
+        std.fmt.format_into(rendered.ref, "{}\n", disp);
+        let manifest_path = std.fmt.format("{}.manifest", primary_out_path);
+        publish_file_atomic(manifest_path.as_str(), str_as_bytes(rendered.as_str()), false)!;
+    }
+}
+
+{-
+    Main Proposal 0013 native pipeline entry point for `build`, `run`, `test`, and
+    `dump`/`--emit={flow-ir, mach-ir, flprod, wasm}`. Zero `libLLVM` invocation!
+-}
+fn execute(
+    pkg: PackageId,
+    selected: ?DeclId,
+    cmd: DriverCommand,
+    req: SemanticRequest,
+    opts: SessionOptions,
+    bindings: *Bindings,
+    log: *String<>,
+) -> !DriverErr i32
+where
+    quote fc: *Fcu,
+    requires separated(fc, bindings),
+{
+    let backend = active_backend(cmd, opts);
+    return run_tests<fc>(pkg, req, opts, bindings, log) while cmd == .test_cmd;
+
+    let main = native_build.find_main(fc, pkg)!;
+    let entry_decl = if selected.is_some() { selected } else { main }
+
+    let dag = build_track_pass_dag(fc, backend)!;
+    var atom_set = AtomicCguSet<>.new();
+    var session = lower_all_units<fc>(pkg, selected, entry_decl, backend, opts, bindings, atom_set.ref)!;
+
+    -- 1. FlowIR S-expression dump (`luna dump flow-ir` or `luna build --emit=flow-ir`).
+    if cmd matches .dump_cmd(.flow_ir) or .build_cmd(.flow_ir_text) {
+        var rendered = String<>.from_str("(flow-program\n  ");
+        let dag_disp = PassDagDisplay { dag: dag.ref, strings: fc.strings }
+        std.fmt.format_into(rendered.ref, "{}\n  ", dag_disp);
+        let atom_disp = AtomicCguSetDisplay { set: atom_set.ref, strings: fc.strings }
+        std.fmt.format_into(rendered.ref, "{}", atom_disp);
+        for i in 0usize..session.lowered.len() {
+            rendered.push_str("\n  ");
+            let disp = FlowDisplay { graph: session.lowered[i].flow, pool: fc.pool, strings: fc.strings }
+            std.fmt.format_into(rendered.ref, "{}", disp);
+        }
+        rendered.push_str(")\n");
+
+        if cmd == .dump_cmd(.flow_ir) {
+            log.push_str(rendered.as_str());
+        } else {
+            let out_path = native_build.destination(req, ".flow")!;
+            publish_file_atomic(out_path.as_str(), str_as_bytes(rendered.as_str()), false)!;
+        }
+        return 0i32;
+    }
+
+    -- 2. MachIR S-expression dump (`luna dump mach-ir` or `luna build --emit=mach-ir`).
+    if cmd matches .dump_cmd(.mach_ir) or .build_cmd(.mach_ir_text) {
+        var rendered = String<>.from_str("(mach-program");
+        for i in 0usize..session.lowered.len() {
+            let item = session.lowered[i];
+            let mfunc =
+                compile_flow_to_allocated_mach(session.units[item.unit_idx.*], item.flow, item.plan, opts)!;
+            rendered.push_str("\n  ");
+            let disp = MachFuncDisplay<> {
+                func: mfunc.ref,
+                strings: fc.strings,
+                isa_mnemonic: x86_opcode_mnemonic,
+            }
+            std.fmt.format_into(rendered.ref, "{}", disp);
+        }
+        rendered.push_str(")\n");
+
+        if cmd == .dump_cmd(.mach_ir) {
+            log.push_str(rendered.as_str());
+        } else {
+            let out_path = native_build.destination(req, ".mach")!;
+            publish_file_atomic(out_path.as_str(), str_as_bytes(rendered.as_str()), false)!;
+        }
+        return 0i32;
+    }
+
+    -- 3. Wasm32 track (`--backend=wasm` or `dump wasm` / `--emit=wasm`).
+    if backend == .wasm {
+        let (modules, products) = compile_wasm_products(fc, session.ref)!;
+        if cmd == .dump_cmd(.wasm) {
+            var rendered = String<>.from_str("(wasm-program");
+            for i in 0usize..modules.len() {
+                rendered.push_str("\n  ");
+                let disp = WasmModuleDisplay<> { module: modules[i] }
+                std.fmt.format_into(rendered.ref, "{}", disp);
+            }
+            rendered.push_str(")\n");
+            log.push_str(rendered.as_str());
+            return 0i32;
+        }
+        if cmd == .dump_cmd(.flprod) {
+            let hgraph = build_hydration_graph(fc, DomainId.WASM_PLUGIN, .wasm_binary, "out.wasm", opts)!;
+            var rendered = String<>.from_str("(flprod-bundle\n  ");
+            let hg_disp = HydrationGraphDisplay { graph: hgraph.ref, strings: fc.strings }
+            std.fmt.format_into(rendered.ref, "{}", hg_disp);
+            for i in 0usize..products.len() {
+                rendered.push_str("\n  ");
+                let pd = CguProductDisplay { product: products[i], strings: fc.strings }
+                std.fmt.format_into(rendered.ref, "{}", pd);
+            }
+            rendered.push_str(")\n");
+            log.push_str(rendered.as_str());
+            return 0i32;
+        }
+        let wasm_bytes = merge_wasm_products(products.ref)!;
+        let out_path = native_build.destination(req, ".wasm")!;
+        publish_file_atomic(out_path.as_str(), wasm_bytes.as_slice(), false)!;
+        return 0i32;
+    }
+
+    -- 4. Native x86-64 Track 1 (`tpde`) or Track 2 (`max-opt`).
+    let need_exec = not req.emit_only and not (cmd matches .dump_cmd(_) or .build_cmd(.flprod_artifact));
+    var entry_sym: ?SymId = null;
+    if need_exec {
+        let ed? = entry_decl else {
+            log.push_str("luna: executable requires a main function or --entry NAME\n");
+            return error DriverErr.CompilationFailed;
+        }
+        entry_sym = lookup_unit_symbol(fc, session.units.as_slice(), ed);
+    }
+
+    var facts = CguFactsTable<>.new();
+    var products =
+        compile_x86_products(fc, session.ref, atom_set.ref, facts.ref, backend, opts, entry_sym)!;
+    let hgraph = build_hydration_graph(fc, DomainId.HOST_NATIVE, .elf_executable, "a.out", opts)!;
+
+    if cmd == .dump_cmd(.flprod) {
+        var rendered = String<>.from_str("(flprod-bundle\n  ");
+        let hg_disp = HydrationGraphDisplay { graph: hgraph.ref, strings: fc.strings }
+        std.fmt.format_into(rendered.ref, "{}", hg_disp);
+        for i in 0usize..products.len() {
+            rendered.push_str("\n  ");
+            let pd = CguProductDisplay { product: products[i], strings: fc.strings }
+            std.fmt.format_into(rendered.ref, "{}", pd);
+        }
+        rendered.push_str(")\n");
+        log.push_str(rendered.as_str());
+        return 0i32;
+    }
+
+    if cmd == .build_cmd(.flprod_artifact) or req.emit_only {
+        let out_path = native_build.destination(req, ".flprod")!;
+        emit_all_flprod_artifacts(fc, products.ref, out_path.as_str())!;
+        return 0i32;
+    }
+
+    let hydrated = hydrate_elf64_products(fc, products.ref, backend, opts)!;
+
+    if cmd == .run_cmd {
+        let base = std.env.temp_dir();
+        let scratch = Scratch.create(base.as_str())!;
+        let bin_path = join_paths(scratch.path.as_str(), "program");
+        publish_file_atomic(bin_path.as_str(), hydrated.elf_bytes.as_slice(), true)!;
+        if hydrated.hotpatch_index is idx_bytes? do {
+            let hp_path = std.fmt.format("{}.flpatch", bin_path.as_str());
+            publish_file_atomic(hp_path.as_str(), idx_bytes.as_slice(), false)!;
+        }
+        var command = Command<>.new(bin_path.as_str());
+        if req.run_args is args? do {
+            let _ = command.args(args);
+        }
+        let status = command.status()! {
+            _ => return error DriverErr.IoFailed,
+        }
+        return linker.exit_code(status);
+    }
+
+    let output = native_build.destination(req, "")!;
+    publish_file_atomic(output.as_str(), hydrated.elf_bytes.as_slice(), true)!;
+    if hydrated.hotpatch_index is idx_bytes? do {
+        let hp_path = std.fmt.format("{}.flpatch", output.as_str());
+        publish_file_atomic(hp_path.as_str(), idx_bytes.as_slice(), false)!;
+    }
+    0i32
+}
+
+fn run_tests(
+    pkg: PackageId,
+    req: SemanticRequest,
+    opts: SessionOptions,
+    bindings: *Bindings,
+    log: *String<>,
+) -> !DriverErr i32
+where
+    quote fc: *Fcu,
+    requires separated(fc, bindings),
+{
+    let backend = active_backend(.test_cmd, opts);
+    var passed = 0usize;
+    var failed = 0usize;
+    var filtered = 0usize;
+    let start = Instant.now();
+    let base = std.env.temp_dir();
+
+    for i in 0usize..fc.decls.len() {
+        let id = DeclId.new(fc.decls.first_local() + i.as(u32)).unwrap();
+        let src? = fc.decls.source(id) else { continue; }
+        continue while src.pkg != pkg or src.owner.item_tag != .test_def;
+
+        let name_sym = src.owner.name;
+        do {
+            let name = fc.strings.get(name_sym).unwrap_or("");
+            if not req.filter.is_empty() and not name.contains(req.filter) {
+                filtered += 1usize;
+                continue;
+            }
+        }
+
+        let _dag = build_track_pass_dag(fc, backend)!;
+        var atom_set = AtomicCguSet<>.new();
+        var session = lower_all_units<fc>(pkg, id, id, backend, opts, bindings, atom_set.ref)!;
+        let entry_sym = lookup_unit_symbol(fc, session.units.as_slice(), id);
+        var facts = CguFactsTable<>.new();
+        var products =
+            compile_x86_products(fc, session.ref, atom_set.ref, facts.ref, backend, opts, entry_sym)!;
+        let hydrated = hydrate_elf64_products(fc, products.ref, backend, opts)!;
+
+        let work = Scratch.create(base.as_str())!;
+        let bin_path = join_paths(work.path.as_str(), "test_bin");
+        publish_file_atomic(bin_path.as_str(), hydrated.elf_bytes.as_slice(), true)!;
+        var command = Command<>.new(bin_path.as_str());
+        let then = Instant.now();
+        let report = command.output()! {
+            _ => return error DriverErr.IoFailed,
+        }
+        let micros = then.elapsed().as_micros().as(u64);
+        let ok = report.status.success();
+        let test_name = fc.strings.get(name_sym).unwrap_or("");
+        std
+            .fmt
+            .format_into(
+                log,
+                "test {} ... {} ({} us)\n",
+                test_name,
+                if ok { "ok" } else { "FAILED" },
+                micros,
+            );
+        if ok {
+            passed += 1usize;
+        } else {
+            failed += 1usize;
+        }
+    }
+
+    std
+        .fmt
+        .format_into(
+            log,
+            "test result: {}. {} passed; {} failed; {} filtered out ({} ms)\n",
+            if failed == 0usize { "ok" } else { "FAILED" },
+            passed,
+            failed,
+            filtered,
+            start.elapsed().as_millis().as(u64),
+        );
+    (failed == 0usize).select(0i32, 1i32)
+}
+
+fn test_roots(
+    project: *Project,
+    req: SemanticRequest,
+    opts: SessionOptions,
+    bindings: *Bindings,
+    payload: *String<>,
+) -> !DriverErr i32
+where
+    quote fc: *Fcu,
+    requires separated(fc, bindings),
+{
+    var code = 0i32;
+    for i in 0usize..project.roots.len() {
+        let pkg = project.roots.get(i).unwrap();
+        let name = fc.strings.get(project.packages[pkg.index()].name.*).unwrap();
+        std.fmt.format_into(payload, "Testing {}\n", name);
+        let outcome = run_tests<fc>(pkg, req, opts, bindings, payload)! {
+            .CompilationFailed or .LinkFailed => 1i32,
+            err => return error err,
+        }
+        if outcome != 0i32 {
+            code = 1i32;
+        }
+    }
+    code
+}

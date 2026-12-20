@@ -7,7 +7,7 @@ use codegen.Bindings;
 use luna_backend_llvm.LlvmBackend;
 use luna_base.{DeclId, Digest128, PackageId}
 use luna_fcu.Fcu;
-use luna_iir.{ArtifactKind, CguPlan, CodegenBackend, CodegenConfig}
+use luna_iir.{ArtifactKind, CodegenBackend, CodegenConfig}
 use requests.{DriverCommand, DriverErr, SemanticRequest, SessionOptions}
 use std.path.Path;
 use std.prelude.*;
@@ -87,7 +87,9 @@ impl Native {
             info: info.ref,
         }
 
-        let plan = CguPlan.build(units, cfg, fc.pool, .backend = self.abi.*, .single_module = single);
+        let plan =
+            luna_backend_llvm
+                .bucket_for_llvm(units, cfg, fc.pool, .backend = self.abi.*, .single_module = single);
         native_jobs
             .compile_all(
                 self.host.*,
@@ -137,6 +139,10 @@ fn file_kind(cmd: DriverCommand) -> !DriverErr Tuple<ArtifactKind, str> {
         .build_cmd(.thinlto_bitcode) => (.thinlto_bitcode, ".bc"),
         .build_cmd(.llvm_ir_text) or .dump_cmd(.llvm) => (.llvm_ir_text, ".ll"),
         .build_cmd(.target_asm) or .dump_cmd(.asm) => (.target_asm, ".s"),
+        .build_cmd(.flow_ir_text) or .dump_cmd(.flow_ir) => (.flow_ir_text, ".flow"),
+        .build_cmd(.mach_ir_text) or .dump_cmd(.mach_ir) => (.mach_ir_text, ".mach"),
+        .build_cmd(.flprod_artifact) or .dump_cmd(.flprod) => (.flprod_artifact, ".flprod"),
+        .build_cmd(.wasm_module) or .dump_cmd(.wasm) => (.wasm_module, ".wasm"),
         _ => error DriverErr.InvalidRequest,
     }
 }

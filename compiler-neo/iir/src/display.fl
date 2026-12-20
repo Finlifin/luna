@@ -154,6 +154,22 @@ pub fn dump_cgu_plan(plan: *CguPlan) -> String<> {
         let k = group.kind.*;
         std.fmt.format_into(out.ref, "\n  ({}", k'tag_name);
         k match {
+            .atomic_unit {
+                pkg,
+                module,
+                decl,
+                is_test,
+            } =>
+                std
+                    .fmt
+                    .format_into(
+                        out.ref,
+                        " {} {} {} {}",
+                        pkg.index(),
+                        module.index(),
+                        decl.raw_u32(),
+                        is_test,
+                    ),
             .library_module {
                 pkg,
                 module,

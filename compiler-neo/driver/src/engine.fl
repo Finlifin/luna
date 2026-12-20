@@ -108,6 +108,10 @@ where
             or .dump_cmd(.llvm)
             or .dump_cmd(.asm)
             or .dump_cmd(.iir)
+            or .dump_cmd(.flow_ir)
+            or .dump_cmd(.mach_ir)
+            or .dump_cmd(.flprod)
+            or .dump_cmd(.wasm)
             or .comptime_cmd =>
                 self
                     .execute_semantic(

@@ -1,0 +1,244 @@
+{-
+    `luna_backend_llvm.legacy_bucket` — Absorbs the historical 256-decl CGU bucketing
+    exclusively inside the transitional `--backend=llvm` differential oracle
+    (Proposal 0013 §三, Spec 01 §2.3).
+
+    Mid-end and `luna_iir` emit strictly atomic 1-unit CGUs with zero knowledge of
+    256-decl LLVM module coalescing; `backend_llvm` buckets atomic units here purely
+    to amortize LLVM-C context/PassManager setup overhead until LLVM retirement.
+-}
+use luna_base.{DeclId, Digest128, Digest256, ModuleId, TargetSpec}
+use luna_iir.{CguKind, CguPlan, CguUnit, CodegenConfig, IirUnit, compare_units, compute_cgu_digest}
+use luna_pool.{SemanticPool, TermId, TypeId}
+use std.prelude.*;
+
+const LLVM_LEGACY_BUCKET_STRIDE: usize = 256usize;
+
+fn legacy_bucket_kind(unit: *IirUnit<>) -> CguKind {
+    let link = unit.link_attrs.*;
+    let shard = (unit.key.decl.*.index() / LLVM_LEGACY_BUCKET_STRIDE % 65536usize).as(u16);
+    if link.is_test {
+        return .test_shard { pkg: unit.owner_pkg.*, shard: shard }
+    }
+    .library_module { pkg: unit.owner_pkg.*, module: unit.owner_module.*, shard: shard }
+}
+
+fn empty_bucket(key: CguKind) -> CguUnit<> {
+    CguUnit<> {
+        kind: key,
+        cache_key: Digest256.ZERO,
+        uses_capturing_continuations: false,
+        units: Vec<IirUnit<>>.new(),
+    }
+}
+
+fn pack_sorted_units(
+    units: Vec<IirUnit<>>,
+    cfg: CodegenConfig,
+    pool: *SemanticPool<>,
+    backend: Digest128,
+    single_module: bool,
+) -> CguPlan {
+    var sorted = units;
+    var groups = Vec<CguUnit<>>.new();
+    var continuation = false;
+
+    while not sorted.is_empty() {
+        let key = legacy_bucket_kind(sorted[sorted.len() - 1usize]);
+        var group = empty_bucket(key);
+
+        while
+            not sorted.is_empty()
+                and (single_module or legacy_bucket_kind(sorted[sorted.len() - 1usize]) == key)
+        {
+            let unit = sorted.pop().unwrap();
+            let n = group.units.len();
+            continue while n > 0usize and group.units[n - 1usize].physical_key.* == unit.physical_key;
+
+            if unit.behavior.has_capturing_effect {
+                continuation = true;
+                group.uses_capturing_continuations = true;
+            }
+            group.units.push(unit);
+        }
+        groups.push(group);
+    }
+
+    if continuation and not cfg.include_runtime {
+        groups.push(empty_bucket(.continuation_runtime));
+    }
+
+    for i in 0usize..groups.len() {
+        let value = compute_cgu_digest(groups[i], cfg, pool, backend);
+        groups[i].cache_key.* = value;
+    }
+    CguPlan { groups: groups }
+}
+
+{-
+    Pack verified `IirUnit`s into legacy 256-decl LLVM modules for the `--backend=llvm`
+    oracle, deduplicating by `PhysicalCodegenKey` in deterministic discovery-independent order.
+-}
+pub fn bucket_for_llvm(
+    units: Vec<IirUnit<>>,
+    cfg: CodegenConfig,
+    pool: *SemanticPool<>,
+    .backend: Digest128 = Digest128.ZERO,
+    .single_module: bool = false,
+) -> &units CguPlan
+where
+    outcomes
+        read(pool, .heap, .external)
+            and write(.heap, .external)
+            and kill(units.buffer(), .heap, .external)
+            and system(),
+{
+    var sorted = units;
+    sorted.as_slice().sort_unstable_by(|a, b| compare_units(b, a));
+    pack_sorted_units(sorted, cfg, pool, backend, single_module)
+}
+
+fn reverse_units(units: Vec<IirUnit<>>) -> Vec<IirUnit<>> {
+    var src = units;
+    var out = Vec<IirUnit<>>.with_capacity(src.len());
+    while not src.is_empty() {
+        out.push(src.pop().unwrap());
+    }
+    out
+}
+
+fn merge_unit_runs_asc(lhs: Vec<IirUnit<>>, rhs: Vec<IirUnit<>>) -> Vec<IirUnit<>> {
+    -- `lhs` and `rhs` are stored ascending (largest at tail) so popping the larger tail
+    -- yields a descending sequence; reversing once restores ascending order.
+    var a = lhs;
+    var b = rhs;
+    var desc = Vec<IirUnit<>>.with_capacity(a.len() + b.len());
+    while not a.is_empty() and not b.is_empty() {
+        let take_a = compare_units(a[a.len() - 1usize], b[b.len() - 1usize]) != .less;
+        if take_a {
+            desc.push(a.pop().unwrap());
+        } else {
+            desc.push(b.pop().unwrap());
+        }
+    }
+    while not a.is_empty() {
+        desc.push(a.pop().unwrap());
+    }
+    while not b.is_empty() {
+        desc.push(b.pop().unwrap());
+    }
+    reverse_units(desc)
+}
+
+{-
+    Coalesce an atomic `luna_iir.CguPlan` (1 unit per group) into legacy 256-decl LLVM buckets.
+-}
+pub fn re_bucket_atomic_plan(
+    atomic_plan: CguPlan,
+    cfg: CodegenConfig,
+    pool: *SemanticPool<>,
+    .backend: Digest128 = Digest128.ZERO,
+    .single_module: bool = false,
+) -> &atomic_plan CguPlan
+where
+    outcomes
+        read(pool, .heap, .external)
+            and write(.heap, .external)
+            and kill(atomic_plan.groups.buffer(), .heap, .external)
+            and system(),
+{
+    var runs = Vec<Vec<IirUnit<>>>.new();
+    var src = atomic_plan.groups;
+    while not src.is_empty() {
+        var g = src.pop().unwrap();
+        while not g.units.is_empty() {
+            var singleton = Vec<IirUnit<>>.with_capacity(1usize);
+            singleton.push(g.units.pop().unwrap());
+            runs.push(singleton);
+        }
+    }
+    while runs.len() > 1usize {
+        var next = Vec<Vec<IirUnit<>>>.with_capacity((runs.len() + 1usize) / 2usize);
+        while runs.len() >= 2usize {
+            let rhs = runs.pop().unwrap();
+            let lhs = runs.pop().unwrap();
+            next.push(merge_unit_runs_asc(lhs, rhs));
+        }
+        if not runs.is_empty() {
+            next.push(runs.pop().unwrap());
+        }
+        runs = next;
+    }
+    let sorted = if runs.is_empty() {
+        Vec<IirUnit<>>.new()
+    } else {
+        -- `pack_sorted_units` pops smallest-first from the tail, so reverse ascending -> descending.
+        reverse_units(runs.pop().unwrap())
+    }
+    pack_sorted_units(sorted, cfg, pool, backend, single_module)
+}
+
+test legacy_llvm_bucketing_coalesces_256_decl_shards_deterministically {
+    var pool = SemanticPool<>.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let cfg = CodegenConfig {
+        target: TargetSpec.host_x86_64_linux(),
+        opt_level: 2u8,
+        lto: .none,
+        debug: .none,
+        separate_debug: false,
+        artifact: .native_object,
+    }
+
+    let order = [1u32, 2u32, 257u32, 2u32, 300u32, 3u32];
+    var fwd_units = Vec<IirUnit<>>.new();
+    var rev_units = Vec<IirUnit<>>.new();
+
+    for pass in 0usize..2usize {
+        for i in 0usize..6usize {
+            let raw = order[if pass == 0usize { i } else { 5usize - i }].*;
+            let id = DeclId.new(raw).unwrap();
+            var unit =
+                IirUnit<>
+                    .new(
+                        luna_iir.MonoKey {
+                            decl: id,
+                            type_args: luna_base.ExtraSlice.EMPTY,
+                            env_shape: luna_iir.RuntimeEnvShapeId.empty,
+                        },
+                        luna_iir.PhysicalCodegenKey {
+                            decl: id,
+                            erased_abi_args: Digest128.ZERO,
+                            env_abi_kind: .zero_default_alloc,
+                            dispatch_hash: Digest128.hash_bytes(raw.to_le_bytes().as_slice()),
+                        },
+                        ty,
+                    );
+            unit.owner_module = ModuleId.new(raw % 2u32).unwrap();
+            unit.link_attrs.is_test = raw == 300u32;
+            var behavior = unit.behavior;
+            behavior.has_capturing_effect = raw == 257u32;
+            unit.behavior = behavior;
+            unit.refresh_hash(pool.ref);
+            if pass == 0usize {
+                fwd_units.push(unit);
+            } else {
+                rev_units.push(unit);
+            }
+        }
+    }
+
+    let a = bucket_for_llvm(fwd_units, cfg, pool.ref);
+    let b = bucket_for_llvm(rev_units, cfg, pool.ref);
+
+    -- 5 buckets: (mod0, s0: [2]), (mod1, s0: [1, 3]), (mod1, s1: [257]), (test, s1: [300]), cont_rt
+    std.panic.assert_eq(a.groups.len(), 5usize);
+    std.panic.assert_eq(b.groups.len(), 5usize);
+    std.panic.assert_eq(a.groups[0usize].units.len(), 1usize);
+    std.panic.assert_eq(a.groups[1usize].units.len(), 2usize);
+    std.panic.assert(a.groups[3usize].kind.* matches .test_shard { pkg: _, shard: 1u16 });
+    std.panic.assert_eq(a.groups[4usize].kind.*, .continuation_runtime);
+    for i in 0usize..5usize {
+        std.panic.assert_eq(a.groups[i].cache_key.*, b.groups[i].cache_key.*);
+    }
+}

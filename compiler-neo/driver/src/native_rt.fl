@@ -1,0 +1,938 @@
+{-
+    `luna_driver.native_rt` — Pre-seal CGU product finalization (`section`, `align_section`,
+    `is_naked`, imports, `verify_product_contracts`), demand-driven `flurry_rt` atomic CGU
+    synthesis (`_start`, `flurry_ctx_switch`, `flurry_ctx_trampoline`, `flurry_runtime_abort`,
+    `flurry_stack_probe`, `flurry_memcpy`, `flurry_memmove`, `flurry_memset`, `flurry_memcmp`),
+    and Proposal 0004 static call-closure `bounded_stack_bytes` certification.
+
+    Invariants:
+    - ZERO unused `flurry_rt` CGUs emitted: runtime primitives are pulled strictly on demand
+      from unresolved imports / `entry_sym` / `uses_capturing_continuations()`.
+    - Pre-seal header finalization runs BEFORE `CguMetricCert.seal` and `guard.publish`
+      (fixes P0-3 and P0-1 `align_section` / `is_naked`).
+    - Static call-closure `bounded_stack_bytes` includes direct callees + pulled `flurry_rt`
+      primitives, truncates at OSDC `Capturing`/`Async` performs, and excludes `Drop`-on-`S0`.
+-}
+use flurry_rt.{
+    RT_PRIMITIVE_SPECS,
+    START_STUB_CALL_RELOC_OFF,
+    flurry_ctx_switch_x86_64_bytes,
+    flurry_ctx_trampoline_x86_64_bytes,
+    flurry_stack_probe_x86_64_bytes,
+    flurry_start_stub_bytes,
+    flurry_sys_exit_group_x86_64_bytes,
+    flurry_sys_gettid_x86_64_bytes,
+    flurry_sys_mmap_x86_64_bytes,
+    flurry_sys_mprotect_x86_64_bytes,
+    flurry_sys_munmap_x86_64_bytes,
+    flurry_sys_write_x86_64_bytes,
+}
+use luna_base.{DeclId, Digest128, DiskHandle, SymId, str_as_bytes}
+use luna_fcu.Fcu;
+use luna_hydrate.{R_X86_64_PLT32, compute_canonical_section_hash}
+use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
+use luna_pipeline.{
+    AtomKind,
+    AugmentPlan,
+    CallEdgeKind,
+    CguAtomId,
+    CguAtomKey,
+    CguFactsTable,
+    CguMetricCert,
+    CguProduct,
+    CguProductHeader,
+    ClosureCallEdge,
+    ClosureFnFacts,
+    CompactReloc,
+    DomainId,
+    EntryRole,
+    ExportedSymbol,
+    FLPROD_PAGE_ALIGN,
+    HydrateGroupId,
+    IPRA_FLAG_FLURRY_FAST,
+    ImportedRef,
+    IpraFnSummary,
+    ProductPayload,
+    ProductPayloadKind,
+    SECTION_FLAG_EXECUTABLE,
+    SectionBlob,
+    SectionKind,
+    SectionToc,
+    StackBoundKind,
+    SymbolVisibility,
+    compute_closure_stack_bound,
+    verify_product_contracts,
+}
+use native_lower.LoweredCallFacts;
+use requests.DriverErr;
+use std.prelude.*;
+
+struct CompiledUserMeta {
+    atom_id: CguAtomId,
+    atom_key: CguAtomKey,
+    decl: DeclId,
+    sym: SymId,
+    frame_bytes: u32,
+    code_bytes: u32,
+    cgu_digest: luna_base.Digest256,
+    max_frame_bound: ?u32,
+    call_facts: LoweredCallFacts,
+    import_syms: Vec<SymId>,
+}
+
+fn str_has_prefix(text: str, prefix: str) -> bool {
+    let tb = str_as_bytes(text);
+    let pb = str_as_bytes(prefix);
+    return false while tb.len() < pb.len();
+    for i in 0usize..pb.len() {
+        return false while tb[i].* != pb[i].*;
+    }
+    true
+}
+
+fn intern_rt_sym(fc: *Fcu<>, text: str) -> !DriverErr SymId {
+    fc.strings.intern(text)! {
+        _ => error DriverErr.CompilationFailed,
+    }
+}
+
+pure fn align_bytes_to_log2(align_bytes: u32) -> u8 {
+    return 4u8 while align_bytes == 0u32;
+    align_bytes.trailing_zeros().as(u8)
+}
+
+{-
+    Finalize a user CGU product BEFORE sealing its `CguMetricCert` (fixes P0-1 & P0-3):
+    - Applies custom `plan.section` name and `plan.align_section` (`align_log2`, `exports[0].align`,
+      and updated Safe ICF canonical section digest);
+    - Enforces `plan.is_naked` zero-spill-frame discipline;
+    - Attaches dense `import_syms` (`ImportedRef` + `wire.import_count`);
+    - Verifies all `HydrationContract`s via `luna_pipeline.verify_product_contracts`.
+-}
+fn finalize_user_product_pre_seal(
+    fc: *Fcu<>,
+    product: *CguProduct<>,
+    plan_section: ?SymId,
+    plan_align_section: ?u32,
+    plan_is_naked: bool,
+    import_syms: Slice<SymId>,
+    target_feature_superset: u64,
+) -> !DriverErr void
+where
+    requires separated(fc, product),
+{
+    let text_sec = if plan_section is custom? do { custom } else { intern_rt_sym(fc, ".text")! }
+    if not product.header.section_names.is_empty() {
+        product.header.section_names.set(0usize, text_sec);
+    }
+
+    -- Enforce `^attrs.codegen.naked`: naked functions must not materialize local spill frames.
+    let ipra = product.header.ipra.*;
+    if plan_is_naked and ipra.actual_frame_bytes > 16u32 {
+        return error DriverErr.CompilationFailed;
+    }
+
+    -- Apply explicit `^attrs.pipeline.align_section` to SectionToc + ExportedSymbol + Safe ICF hash.
+    if plan_align_section is align_bytes? do {
+        let log2 = align_bytes_to_log2(align_bytes);
+        if not product.header.section_tocs.is_empty() {
+            var toc = product.header.section_tocs.get(0usize).unwrap();
+            toc.align_log2 = log2;
+            product.payload match {
+                .native_sections { sections, relocs, debug_bytes: _ } => {
+                    if not sections.is_empty() {
+                        let sref = sections[0usize];
+                        let next_hash =
+                            compute_canonical_section_hash(
+                                toc.kind,
+                                log2,
+                                toc.icf_flags,
+                                sref.bytes.as_slice(),
+                                relocs.as_slice(),
+                            );
+                        toc.canonical_content_hash = next_hash;
+                        sref.toc.* = toc;
+                        var wire = product.header.wire.*;
+                        wire.cgu_digest = next_hash;
+                        product.header.wire.* = wire;
+                    }
+                },
+                _ => {},
+            }
+            product.header.section_tocs.set(0usize, toc);
+        }
+        if not product.header.exports.is_empty() {
+            var exp = product.header.exports.get(0usize).unwrap();
+            exp.align = align_bytes;
+            product.header.exports.set(0usize, exp);
+        }
+    }
+
+    for i in 0usize..import_syms.len() {
+        product
+            .header
+            .imports
+            .push(
+                ImportedRef {
+                    symbol: import_syms[i].*,
+                    expected_interface: null,
+                    is_extern_c: false,
+                    is_weak_extern: false,
+                },
+            );
+    }
+    var wire = product.header.wire.*;
+    wire.import_count = product.header.imports.len().as(u16);
+    product.header.wire.* = wire;
+
+    verify_product_contracts(product.header, target_feature_superset)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
+}
+
+-- Zero-libc Linux x86-64 `flurry_runtime_abort`: `mov edi, 134; mov eax, 231 (SYS_exit_group); syscall; ud2` (14B).
+pure fn stub_runtime_abort_bytes() -> Array<u8, 14usize> {
+    [
+        0xBFu8,
+        0x86u8,
+        0x00u8,
+        0x00u8,
+        0x00u8, -- mov edi, 134
+        0xB8u8,
+        0xE7u8,
+        0x00u8,
+        0x00u8,
+        0x00u8, -- mov eax, 231
+        0x0Fu8,
+        0x05u8, -- syscall
+        0x0Fu8,
+        0x0Bu8, -- ud2
+    ]
+}
+
+-- SysV/flurry_fast `flurry_memcpy(rdi=dst, rsi=src, rdx=len) -> rax=dst` (10B).
+pure fn stub_memcpy_bytes() -> Array<u8, 10usize> {
+    [
+        0x48u8,
+        0x89u8,
+        0xF8u8, -- mov rax, rdi
+        0x48u8,
+        0x89u8,
+        0xD1u8, -- mov rcx, rdx
+        0xFCu8, -- cld
+        0xF3u8,
+        0xA4u8, -- rep movsb
+        0xC3u8, -- ret
+    ]
+}
+
+-- Overlap-safe `flurry_memmove(rdi=dst, rsi=src, rdx=len) -> rax=dst` (35B).
+pure fn stub_memmove_bytes() -> Array<u8, 35usize> {
+    [
+        0x48u8,
+        0x89u8,
+        0xF8u8, -- mov rax, rdi
+        0x48u8,
+        0x89u8,
+        0xD1u8, -- mov rcx, rdx
+        0x48u8,
+        0x39u8,
+        0xF7u8, -- cmp rdi, rsi
+        0x76u8,
+        0x14u8, -- jbe +20 (fwd)
+        0x48u8,
+        0x85u8,
+        0xC9u8, -- test rcx, rcx
+        0x74u8,
+        0x0Eu8, -- jz +14 (ret)
+        0x48u8,
+        0x8Du8,
+        0x7Cu8,
+        0x0Fu8,
+        0xFFu8, -- lea rdi, [rdi + rcx - 1]
+        0x48u8,
+        0x8Du8,
+        0x74u8,
+        0x0Eu8,
+        0xFFu8, -- lea rsi, [rsi + rcx - 1]
+        0xFDu8, -- std
+        0xF3u8,
+        0xA4u8, -- rep movsb
+        0xFCu8, -- cld
+        0xC3u8, -- ret
+        0xFCu8, -- fwd: cld
+        0xF3u8,
+        0xA4u8, -- rep movsb
+        0xC3u8, -- ret
+    ]
+}
+
+-- `flurry_memset(rdi=dst, rsi=byte, rdx=len) -> rax=dst` (16B).
+pure fn stub_memset_bytes() -> Array<u8, 16usize> {
+    [
+        0x49u8,
+        0x89u8,
+        0xF8u8, -- mov r8, rdi
+        0x40u8,
+        0x88u8,
+        0xF0u8, -- mov al, sil
+        0x48u8,
+        0x89u8,
+        0xD1u8, -- mov rcx, rdx
+        0xFCu8, -- cld
+        0xF3u8,
+        0xAAu8, -- rep stosb
+        0x4Cu8,
+        0x89u8,
+        0xC0u8, -- mov rax, r8
+        0xC3u8, -- ret
+    ]
+}
+
+-- `flurry_memcmp(rdi=a, rsi=b, rdx=len) -> eax` (26B).
+pure fn stub_memcmp_bytes() -> Array<u8, 26usize> {
+    [
+        0x31u8,
+        0xC0u8, -- xor eax, eax
+        0x48u8,
+        0x85u8,
+        0xD2u8, -- test rdx, rdx
+        0x74u8,
+        0x12u8, -- jz +18 (ret)
+        0x48u8,
+        0x89u8,
+        0xD1u8, -- mov rcx, rdx
+        0xFCu8, -- cld
+        0xF3u8,
+        0xA6u8, -- repe cmpsb
+        0x74u8,
+        0x0Au8, -- jz +10 (ret)
+        0x0Fu8,
+        0xB6u8,
+        0x47u8,
+        0xFFu8, -- movzx eax, byte ptr [rdi - 1]
+        0x0Fu8,
+        0xB6u8,
+        0x4Eu8,
+        0xFFu8, -- movzx ecx, byte ptr [rsi - 1]
+        0x29u8,
+        0xC8u8, -- sub eax, ecx
+        0xC3u8, -- ret
+    ]
+}
+
+fn build_rt_code_cgu(
+    fc: *Fcu<>,
+    sym_name: str,
+    decl_raw: u32,
+    sec_kind: SectionKind,
+    frame_bytes: u32,
+    code_slice: Slice<u8>,
+    relocs: Vec<CompactReloc>,
+    imports: Vec<ImportedRef>,
+) -> !DriverErr CguProduct<> {
+    let exp_sym = intern_rt_sym(fc, sym_name)!;
+    let text_sym = intern_rt_sym(fc, if sec_kind == .text_cold { ".text.cold" } else { ".text" })!;
+    let rt_decl = DeclId.new(decl_raw).unwrap();
+    let key = CguAtomKey {
+        domain: DomainId.HOST_NATIVE,
+        role: EntryRole.rt_primitive,
+        kind: AtomKind.fn_unit,
+        augment_hash: Digest128.ZERO,
+        physical: PhysicalCodegenKey {
+            decl: rt_decl,
+            erased_abi_args: Digest128.ZERO,
+            env_abi_kind: EnvAbiKind.zero_default_alloc,
+            dispatch_hash: Digest128.hash_str(sym_name),
+        },
+    }
+
+    var code = Vec<u8>.new();
+    code.extend_from_slice(code_slice);
+
+    let icf_digest =
+        compute_canonical_section_hash(
+            sec_kind,
+            4u8,
+            SECTION_FLAG_EXECUTABLE,
+            code.as_slice(),
+            relocs.as_slice(),
+        );
+    let toc = SectionToc {
+        kind: sec_kind,
+        align_log2: 4u8,
+        icf_flags: SECTION_FLAG_EXECUTABLE,
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: 0u32,
+        byte_len: code.len().as(u32),
+        reloc_start: 0u32,
+        reloc_count: relocs.len().as(u32),
+        canonical_content_hash: icf_digest,
+    }
+
+    var header = CguProductHeader<>.new(key, HydrateGroupId.primary, ProductPayloadKind.native_sections);
+    var wire = header.wire;
+    wire.region1_offset = FLPROD_PAGE_ALIGN;
+    wire.region1_bytes = code.len().as(u64);
+    wire.cgu_digest = icf_digest;
+    wire.section_count = 1u16;
+    wire.export_count = 1u16;
+    wire.import_count = imports.len().as(u16);
+    header.wire = wire;
+
+    var ipra = IpraFnSummary.empty();
+    ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
+    ipra.callee_count = imports.len().as(u16);
+    ipra.actual_frame_bytes = frame_bytes;
+    header.ipra = ipra;
+    header.section_tocs.push(toc);
+    header.section_names.push(text_sym);
+    header
+        .exports
+        .push(
+            ExportedSymbol {
+                name: exp_sym,
+                section_idx: 0u16,
+                visibility: SymbolVisibility.global_export,
+                offset: 0u32,
+                size: code.len().as(u32),
+                align: 16u32,
+            },
+        );
+    for i in 0usize..imports.len() {
+        header.imports.push(imports.get(i).unwrap());
+    }
+
+    var sections = Vec<SectionBlob<>>.new();
+    sections.push(SectionBlob<> { toc: toc, bytes: code });
+
+    CguProduct<> {
+        header: header,
+        payload: ProductPayload<>
+            .native_sections { sections: sections, relocs: relocs, debug_bytes: Vec<u8>.new() },
+    }
+}
+
+fn build_rt_start_cgu(fc: *Fcu<>, entry_sym: SymId) -> !DriverErr CguProduct<> {
+    let stub = flurry_start_stub_bytes();
+    var relocs = Vec<CompactReloc>.new();
+    relocs
+        .push(
+            CompactReloc {
+                section_idx: 0u16,
+                kind: R_X86_64_PLT32,
+                _pad0: 0u8,
+                offset: START_STUB_CALL_RELOC_OFF,
+                target: DiskHandle.imported_at(0u32).unwrap(),
+                addend: -4i32,
+            },
+        );
+    var imports = Vec<ImportedRef>.new();
+    imports
+        .push(
+            ImportedRef {
+                symbol: entry_sym,
+                expected_interface: null,
+                is_extern_c: false,
+                is_weak_extern: false,
+            },
+        );
+    build_rt_code_cgu(
+        fc,
+        "_start",
+        0x7FFF_FFFEu32,
+        SectionKind.text_hot,
+        0u32,
+        stub.as_slice(),
+        relocs,
+        imports,
+    )
+}
+
+fn rt_min_frame_for(name: str) -> u32 {
+    let specs = RT_PRIMITIVE_SPECS;
+    for i in 0usize..specs.len() {
+        let rt_spec = specs[i].*;
+        return rt_spec.min_frame_bytes while rt_spec.name == name;
+    }
+    0u32
+}
+
+struct PulledRtSummary {
+    sym: SymId,
+    frame_bytes: u32,
+}
+
+derive Clone, Copy for PulledRtSummary;
+
+fn has_exported_sym(products: *Vec<CguProduct<>>, sym: SymId) -> bool {
+    for i in 0usize..products.len() {
+        let p = products[i];
+        for ei in 0usize..p.header.exports.len() {
+            return true while p.header.exports.get(ei).unwrap().name == sym;
+        }
+    }
+    false
+}
+
+fn needs_rt_sym(products: *Vec<CguProduct<>>, target: SymId) -> bool {
+    return false while has_exported_sym(products, target);
+    for i in 0usize..products.len() {
+        let p = products[i];
+        for ii in 0usize..p.header.imports.len() {
+            return true while p.header.imports.get(ii).unwrap().symbol == target;
+        }
+    }
+    false
+}
+
+{-
+    Demand-pull strictly the `flurry_rt` atomic CGUs required by the compiled user CGUs
+    (plus `_start` when building an executable and OSDC switch primitives when capturing
+    continuations are active). Returns summaries for closure stack-bound certification.
+-}
+fn pull_required_rt_cgus(
+    fc: *Fcu<>,
+    products: *Vec<CguProduct<>>,
+    entry_sym: ?SymId,
+    uses_capturing_continuations: bool,
+) -> !DriverErr Vec<PulledRtSummary>
+where
+    requires separated(fc, products),
+{
+    var pulled = Vec<PulledRtSummary>.new();
+
+    if entry_sym is sym? do {
+        let start_sym = intern_rt_sym(fc, "_start")!;
+        if not has_exported_sym(products, start_sym) {
+            products.push(build_rt_start_cgu(fc, sym)!);
+            pulled.push(PulledRtSummary { sym: start_sym, frame_bytes: rt_min_frame_for("_start") });
+        }
+    }
+
+    let sw_sym = intern_rt_sym(fc, "flurry_ctx_switch")!;
+    let tr_sym = intern_rt_sym(fc, "flurry_ctx_trampoline")!;
+    if uses_capturing_continuations or needs_rt_sym(products, sw_sym) {
+        if not has_exported_sym(products, sw_sym) {
+            let bytes = flurry_ctx_switch_x86_64_bytes();
+            let frame = rt_min_frame_for("flurry_ctx_switch");
+            products
+                .push(
+                    build_rt_code_cgu(
+                        fc,
+                        "flurry_ctx_switch",
+                        0x7FFF_FFFDu32,
+                        SectionKind.text_hot,
+                        frame,
+                        bytes.as_slice(),
+                        Vec<CompactReloc>.new(),
+                        Vec<ImportedRef>.new(),
+                    )!,
+                );
+            pulled.push(PulledRtSummary { sym: sw_sym, frame_bytes: frame });
+        }
+        if not has_exported_sym(products, tr_sym) {
+            let bytes = flurry_ctx_trampoline_x86_64_bytes();
+            products
+                .push(
+                    build_rt_code_cgu(
+                        fc,
+                        "flurry_ctx_trampoline",
+                        0x7FFF_FFFCu32,
+                        SectionKind.text_hot,
+                        0u32,
+                        bytes.as_slice(),
+                        Vec<CompactReloc>.new(),
+                        Vec<ImportedRef>.new(),
+                    )!,
+                );
+            pulled.push(PulledRtSummary { sym: tr_sym, frame_bytes: 0u32 });
+        }
+    }
+
+    let abort_sym = intern_rt_sym(fc, "flurry_runtime_abort")!;
+    if needs_rt_sym(products, abort_sym) {
+        let bytes = stub_runtime_abort_bytes();
+        let frame = rt_min_frame_for("flurry_runtime_abort");
+        products
+            .push(
+                build_rt_code_cgu(
+                    fc,
+                    "flurry_runtime_abort",
+                    0x7FFF_FFFBu32,
+                    SectionKind.text_cold,
+                    frame,
+                    bytes.as_slice(),
+                    Vec<CompactReloc>.new(),
+                    Vec<ImportedRef>.new(),
+                )!,
+            );
+        pulled.push(PulledRtSummary { sym: abort_sym, frame_bytes: frame });
+    }
+
+    let probe_sym = intern_rt_sym(fc, "flurry_stack_probe")!;
+    if needs_rt_sym(products, probe_sym) {
+        let bytes = flurry_stack_probe_x86_64_bytes();
+        let frame = rt_min_frame_for("flurry_stack_probe");
+        products
+            .push(
+                build_rt_code_cgu(
+                    fc,
+                    "flurry_stack_probe",
+                    0x7FFF_FFFAu32,
+                    SectionKind.text_normal,
+                    frame,
+                    bytes.as_slice(),
+                    Vec<CompactReloc>.new(),
+                    Vec<ImportedRef>.new(),
+                )!,
+            );
+        pulled.push(PulledRtSummary { sym: probe_sym, frame_bytes: frame });
+    }
+
+    let sys_write_sym = intern_rt_sym(fc, "flurry_sys_write")!;
+    if needs_rt_sym(products, sys_write_sym) {
+        let bytes = flurry_sys_write_x86_64_bytes();
+        let frame = rt_min_frame_for("flurry_sys_write");
+        products
+            .push(
+                build_rt_code_cgu(
+                    fc,
+                    "flurry_sys_write",
+                    0x7FFF_FFF5u32,
+                    SectionKind.text_normal,
+                    frame,
+                    bytes.as_slice(),
+                    Vec<CompactReloc>.new(),
+                    Vec<ImportedRef>.new(),
+                )!,
+            );
+        pulled.push(PulledRtSummary { sym: sys_write_sym, frame_bytes: frame });
+    }
+
+    let sys_mmap_sym = intern_rt_sym(fc, "flurry_sys_mmap")!;
+    if needs_rt_sym(products, sys_mmap_sym) {
+        let bytes = flurry_sys_mmap_x86_64_bytes();
+        let frame = rt_min_frame_for("flurry_sys_mmap");
+        products
+            .push(
+                build_rt_code_cgu(
+                    fc,
+                    "flurry_sys_mmap",
+                    0x7FFF_FFF4u32,
+                    SectionKind.text_normal,
+                    frame,
+                    bytes.as_slice(),
+                    Vec<CompactReloc>.new(),
+                    Vec<ImportedRef>.new(),
+                )!,
+            );
+        pulled.push(PulledRtSummary { sym: sys_mmap_sym, frame_bytes: frame });
+    }
+
+    let sys_munmap_sym = intern_rt_sym(fc, "flurry_sys_munmap")!;
+    if needs_rt_sym(products, sys_munmap_sym) {
+        let bytes = flurry_sys_munmap_x86_64_bytes();
+        let frame = rt_min_frame_for("flurry_sys_munmap");
+        products
+            .push(
+                build_rt_code_cgu(
+                    fc,
+                    "flurry_sys_munmap",
+                    0x7FFF_FFF3u32,
+                    SectionKind.text_normal,
+                    frame,
+                    bytes.as_slice(),
+                    Vec<CompactReloc>.new(),
+                    Vec<ImportedRef>.new(),
+                )!,
+            );
+        pulled.push(PulledRtSummary { sym: sys_munmap_sym, frame_bytes: frame });
+    }
+
+    let sys_mprotect_sym = intern_rt_sym(fc, "flurry_sys_mprotect")!;
+    if needs_rt_sym(products, sys_mprotect_sym) {
+        let bytes = flurry_sys_mprotect_x86_64_bytes();
+        let frame = rt_min_frame_for("flurry_sys_mprotect");
+        products
+            .push(
+                build_rt_code_cgu(
+                    fc,
+                    "flurry_sys_mprotect",
+                    0x7FFF_FFF2u32,
+                    SectionKind.text_normal,
+                    frame,
+                    bytes.as_slice(),
+                    Vec<CompactReloc>.new(),
+                    Vec<ImportedRef>.new(),
+                )!,
+            );
+        pulled.push(PulledRtSummary { sym: sys_mprotect_sym, frame_bytes: frame });
+    }
+
+    let sys_exit_sym = intern_rt_sym(fc, "flurry_sys_exit_group")!;
+    if needs_rt_sym(products, sys_exit_sym) {
+        let bytes = flurry_sys_exit_group_x86_64_bytes();
+        let frame = rt_min_frame_for("flurry_sys_exit_group");
+        products
+            .push(
+                build_rt_code_cgu(
+                    fc,
+                    "flurry_sys_exit_group",
+                    0x7FFF_FFF1u32,
+                    SectionKind.text_cold,
+                    frame,
+                    bytes.as_slice(),
+                    Vec<CompactReloc>.new(),
+                    Vec<ImportedRef>.new(),
+                )!,
+            );
+        pulled.push(PulledRtSummary { sym: sys_exit_sym, frame_bytes: frame });
+    }
+
+    let sys_tid_sym = intern_rt_sym(fc, "flurry_sys_gettid")!;
+    if needs_rt_sym(products, sys_tid_sym) {
+        let bytes = flurry_sys_gettid_x86_64_bytes();
+        let frame = rt_min_frame_for("flurry_sys_gettid");
+        products
+            .push(
+                build_rt_code_cgu(
+                    fc,
+                    "flurry_sys_gettid",
+                    0x7FFF_FFF0u32,
+                    SectionKind.text_normal,
+                    frame,
+                    bytes.as_slice(),
+                    Vec<CompactReloc>.new(),
+                    Vec<ImportedRef>.new(),
+                )!,
+            );
+        pulled.push(PulledRtSummary { sym: sys_tid_sym, frame_bytes: frame });
+    }
+
+    let memcpy_sym = intern_rt_sym(fc, "flurry_memcpy")!;
+    if needs_rt_sym(products, memcpy_sym) {
+        let bytes = stub_memcpy_bytes();
+        let frame = rt_min_frame_for("flurry_memcpy");
+        products
+            .push(
+                build_rt_code_cgu(
+                    fc,
+                    "flurry_memcpy",
+                    0x7FFF_FFF9u32,
+                    SectionKind.text_hot,
+                    frame,
+                    bytes.as_slice(),
+                    Vec<CompactReloc>.new(),
+                    Vec<ImportedRef>.new(),
+                )!,
+            );
+        pulled.push(PulledRtSummary { sym: memcpy_sym, frame_bytes: frame });
+    }
+
+    let memmove_sym = intern_rt_sym(fc, "flurry_memmove")!;
+    if needs_rt_sym(products, memmove_sym) {
+        let bytes = stub_memmove_bytes();
+        let frame = rt_min_frame_for("flurry_memmove");
+        products
+            .push(
+                build_rt_code_cgu(
+                    fc,
+                    "flurry_memmove",
+                    0x7FFF_FFF8u32,
+                    SectionKind.text_hot,
+                    frame,
+                    bytes.as_slice(),
+                    Vec<CompactReloc>.new(),
+                    Vec<ImportedRef>.new(),
+                )!,
+            );
+        pulled.push(PulledRtSummary { sym: memmove_sym, frame_bytes: frame });
+    }
+
+    let memset_sym = intern_rt_sym(fc, "flurry_memset")!;
+    if needs_rt_sym(products, memset_sym) {
+        let bytes = stub_memset_bytes();
+        let frame = rt_min_frame_for("flurry_memset");
+        products
+            .push(
+                build_rt_code_cgu(
+                    fc,
+                    "flurry_memset",
+                    0x7FFF_FFF7u32,
+                    SectionKind.text_hot,
+                    frame,
+                    bytes.as_slice(),
+                    Vec<CompactReloc>.new(),
+                    Vec<ImportedRef>.new(),
+                )!,
+            );
+        pulled.push(PulledRtSummary { sym: memset_sym, frame_bytes: frame });
+    }
+
+    let memcmp_sym = intern_rt_sym(fc, "flurry_memcmp")!;
+    if needs_rt_sym(products, memcmp_sym) {
+        let bytes = stub_memcmp_bytes();
+        let frame = rt_min_frame_for("flurry_memcmp");
+        products
+            .push(
+                build_rt_code_cgu(
+                    fc,
+                    "flurry_memcmp",
+                    0x7FFF_FFF6u32,
+                    SectionKind.text_hot,
+                    frame,
+                    bytes.as_slice(),
+                    Vec<CompactReloc>.new(),
+                    Vec<ImportedRef>.new(),
+                )!,
+            );
+        pulled.push(PulledRtSummary { sym: memcmp_sym, frame_bytes: frame });
+    }
+
+    pulled
+}
+
+{-
+    Compute exact Proposal 0004 static call-closure `bounded_stack_bytes` across all
+    compiled user CGUs + demand-pulled `flurry_rt` primitives, seal `CguMetricCert`,
+    and publish through `CguFactsTable` (`Linear FactFlightGuard`).
+-}
+fn certify_user_closure_bounds(
+    fc: *Fcu<>,
+    metas: *Vec<CompiledUserMeta>,
+    pulled_rt: Slice<PulledRtSummary>,
+    facts: *CguFactsTable<>,
+) -> !DriverErr void {
+    let n_user = metas.len();
+    let n_rt = pulled_rt.len();
+
+    var nodes = Vec<ClosureFnFacts>.new();
+    var edges = Vec<ClosureCallEdge>.new();
+
+    for i in 0usize..n_user {
+        let m = metas[i];
+        let edge_start = edges.len();
+        var has_ext = false;
+
+        for ii in 0usize..m.import_syms.len() {
+            let imp = m.import_syms.get(ii).unwrap();
+            var matched: ?u32 = null;
+            for ui in 0usize..n_user {
+                if metas[ui].sym.* == imp {
+                    matched = ui.as(u32);
+                    break;
+                }
+            }
+            if matched.is_none() {
+                for ri in 0usize..n_rt {
+                    if pulled_rt[ri].*.sym == imp {
+                        matched = (n_user + ri).as(u32);
+                        break;
+                    }
+                }
+            }
+            if matched is target_idx? do {
+                edges
+                    .push(
+                        ClosureCallEdge {
+                            callee_idx: target_idx,
+                            kind: CallEdgeKind.direct_call,
+                            suspend_args_ret_bytes: 0u32,
+                        },
+                    );
+            } else {
+                -- Ignore `.rodata` / `.static` data symbols; only unknown external functions mark extern_c.
+                let s = fc.strings.get(imp).unwrap_or("");
+                if not str_has_prefix(s, "__flurry_rodata_") and not str_has_prefix(s, "__flurry_static_") {
+                    has_ext = true;
+                }
+            }
+        }
+
+        if m.call_facts.osdc_suspend_count.* > 0u32 {
+            edges
+                .push(
+                    ClosureCallEdge {
+                        callee_idx: 0u32,
+                        kind: CallEdgeKind.osdc_suspend_trunc,
+                        suspend_args_ret_bytes: 32u32,
+                    },
+                );
+        }
+        if m.call_facts.osdc_drop_count.* > 0u32 {
+            edges
+                .push(
+                    ClosureCallEdge {
+                        callee_idx: 0u32,
+                        kind: CallEdgeKind.osdc_drop_on_s0,
+                        suspend_args_ret_bytes: 0u32,
+                    },
+                );
+        }
+
+        nodes
+            .push(
+                ClosureFnFacts {
+                    frame_bytes: m.frame_bytes.*,
+                    has_dynamic_call: m.call_facts.has_indirect_call.* or m.call_facts.has_dyn_call.*,
+                    has_unbounded_extern_c: has_ext,
+                    is_exact_machine: true,
+                    edge_start: edge_start,
+                    edge_len: edges.len() - edge_start,
+                },
+            );
+    }
+
+    for ri in 0usize..n_rt {
+        nodes
+            .push(
+                ClosureFnFacts {
+                    frame_bytes: pulled_rt[ri].*.frame_bytes,
+                    has_dynamic_call: false,
+                    has_unbounded_extern_c: false,
+                    is_exact_machine: true,
+                    edge_start: edges.len(),
+                    edge_len: 0usize,
+                },
+            );
+    }
+
+    for i in 0usize..n_user {
+        let m = metas[i];
+        let guard = facts.begin_flight(m.atom_id.*)! {
+            e => return error codegen.failure(fc, m.decl.*, "backend reflection", e.description()),
+        }
+        let closure = compute_closure_stack_bound(i, nodes.as_slice(), edges.as_slice());
+
+        -- Enforce monotonic `CertifiedBound` against actual machine frame bytes.
+        if m.max_frame_bound.* is limit? do {
+            if m.frame_bytes.* > limit {
+                guard.abort_flight(facts, .CertifiedBoundViolated);
+                return error codegen
+                    .failure(
+                        fc,
+                        m.decl.*,
+                        "CertifiedBound",
+                        "machine frame bytes exceeded max_frame bound",
+                    );
+            }
+        }
+
+        let cert =
+            CguMetricCert
+                .seal(
+                    m.atom_key.*,
+                    m.frame_bytes.*,
+                    closure.bounded_stack_bytes,
+                    m.code_bytes.*,
+                    closure.bound_kind,
+                    true,
+                    m.cgu_digest.*,
+                );
+        guard.publish(facts, cert)! {
+            e => return error codegen.failure(fc, m.decl.*, "CertifiedBound", e.description()),
+        }
+    }
+}

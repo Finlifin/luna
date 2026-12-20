@@ -2,7 +2,8 @@ use arguments.Arguments;
 use cli.Tree;
 use cli_kit.ArgSpec;
 use common.Request;
-use luna_driver.{ArtifactKind, DriverCommand, DumpStage}
+use luna_base.str_as_bytes;
+use luna_driver.{ArtifactKind, BackendKind, DriverCommand, DumpStage, HydrateMode, TargetCpuProfile}
 use std.mem.AllocErr;
 use std.prelude.*;
 
@@ -18,6 +19,23 @@ fn optimize(tree: *Tree, node: usize) -> !AllocErr void {
 }
 
 fn native(tree: *Tree, node: usize) -> !AllocErr void {
+    tree.option(node, "backend", "KIND", "Select backend: tpde, max-opt, wasm or llvm")!;
+    tree.option(node, "target-cpu", "CPU", "Select target CPU profile: baseline, x86-64-v3 or native")!;
+    tree
+        .option(
+            node,
+            "hydrate-mode",
+            "MODE",
+            "Select hydrator path: auto, hotpatch, parallel or streaming",
+        )!;
+    tree.flag(node, "hydrate-streaming", "Use bounded-memory streaming hydrator (Path 3)")!;
+    tree
+        .option(
+            node,
+            "hydrate-mem-budget",
+            "BYTES",
+            "Memory budget for streaming hydration (e.g. 512MiB)",
+        )!;
     tree.flag(node, "release", "Build with optimizations enabled")!;
     tree.option(node, "optimization", "0..3|s|z", "Set optimization", .short = 'O', .short_only = true)!;
     tree.flag(node, "thin-lto", "Enable ThinLTO")!;
@@ -41,13 +59,30 @@ fn dump(tree: *Tree) -> !AllocErr void {
         tree.command("dump", "Print an intermediate representation", .run_driver(.dump_cmd(.ast)))!;
     tree.project(parent)!;
     tree.positional(parent, "path", "FILE", "Input source")!;
-    tree.option(parent, "emit", "STAGE", "Select ast, hir, iir, llvm or asm")!;
+    tree
+        .option(
+            parent,
+            "emit",
+            "STAGE",
+            "Select ast, hir, iir, flow-ir, mach-ir, flprod, wasm, llvm or asm",
+        )!;
     entry(tree, parent)!;
     optimize(tree, parent)!;
     native(tree, parent)!;
 
-    let names = ["ast", "hir", "iir", "llvm", "asm"];
-    let descriptions = ["Syntax tree", "High-level IR", "Instance IR", "LLVM IR", "Target assembly"];
+    let names = ["ast", "hir", "iir", "flow-ir", "mach-ir", "flprod", "wasm", "llvm", "asm"];
+    let descriptions =
+        [
+            "Syntax tree",
+            "High-level IR",
+            "Instance IR",
+            "RVSDG FlowIR",
+            "SSA MachIR",
+            "Canonical .flprod product",
+            "WebAssembly Core 2.0 module",
+            "LLVM IR",
+            "Target assembly",
+        ];
     for i in 0usize..names.as_slice().len() {
         let name = names[i].*;
         let stage = dump_stage(name).unwrap();
@@ -57,7 +92,7 @@ fn dump(tree: *Tree) -> !AllocErr void {
         tree.positional(child, "path", "FILE", "Input source", .required = true)!;
         entry(tree, child)!;
         optimize(tree, child)!;
-        if stage matches .llvm or .asm {
+        if stage matches .llvm or .asm or .flow_ir or .mach_ir or .flprod or .wasm {
             native(tree, child)!;
         }
     }
@@ -90,7 +125,13 @@ fn commands(tree: *Tree) -> !AllocErr void {
     let build = project(tree, "build", "Build a package or source file", .build_cmd(.native_object))!;
     entry(tree, build)!;
     tree.option(build, "output", "FILE", "Write the artifact here", .short = 'o')!;
-    tree.option(build, "emit", "KIND", "Emit object, bitcode, llvm or asm without linking")!;
+    tree
+        .option(
+            build,
+            "emit",
+            "KIND",
+            "Emit object, bitcode, llvm, asm, flow-ir, mach-ir, flprod or wasm",
+        )!;
 
     let run = project(tree, "run", "Run a program and pass through all arguments after --", .run_cmd)!;
     entry(tree, run)!;
@@ -125,6 +166,10 @@ fn dump_stage(name: str) -> ?DumpStage {
         "ast" => .ast,
         "hir" => .hir,
         "iir" => .iir,
+        "flow-ir" => .flow_ir,
+        "mach-ir" => .mach_ir,
+        "flprod" => .flprod,
+        "wasm" => .wasm,
         "llvm" => .llvm,
         "asm" => .asm,
         _ => null,
@@ -137,8 +182,72 @@ fn artifact(value: str) -> ?ArtifactKind {
         "bitcode" => .thinlto_bitcode,
         "llvm" => .llvm_ir_text,
         "asm" => .target_asm,
+        "flow-ir" => .flow_ir_text,
+        "mach-ir" => .mach_ir_text,
+        "flprod" => .flprod_artifact,
+        "wasm" => .wasm_module,
         _ => null,
     }
+}
+
+fn parse_backend(value: str) -> ?BackendKind {
+    value match {
+        "llvm" => .llvm,
+        "tpde" => .tpde,
+        "max-opt" or "max_opt" => .max_opt,
+        "wasm" => .wasm,
+        _ => null,
+    }
+}
+
+fn parse_hydrate_mode(value: str) -> ?HydrateMode {
+    value match {
+        "auto" => .auto_mode,
+        "hotpatch" => .hotpatch,
+        "parallel" => .parallel,
+        "streaming" => .streaming,
+        _ => null,
+    }
+}
+
+fn parse_target_cpu(value: str) -> ?TargetCpuProfile {
+    value match {
+        "baseline" or "generic" => .baseline,
+        "x86-64-v3" or "x86_64_v3" or "v3" => .x86_64_v3,
+        "native" => .native_cpu,
+        _ => null,
+    }
+}
+
+fn parse_byte_budget(text: str) -> ?u64 {
+    let trimmed = text.trim();
+    let bytes = str_as_bytes(trimmed);
+    return null while bytes.is_empty();
+    var pos: usize = 0usize;
+    var acc: u64 = 0u64;
+    var digits = false;
+    while pos < bytes.len() {
+        let b = bytes[pos].*;
+        if b == 95u8 {
+            pos += 1usize;
+            continue;
+        }
+        break while b < 48u8 or b > 57u8;
+        digits = true;
+        let d = (b - 48u8).as(u64);
+        acc = acc.checked_mul(10u64)?.checked_add(d)?;
+        pos += 1usize;
+    }
+    return null while not digits or acc == 0u64;
+    let suffix = trimmed.slice(pos.as(u64), bytes.len().as(u64)).unwrap_or("");
+    let scale: u64 = suffix match {
+        "" or "B" or "b" => 1u64,
+        "K" or "k" or "KB" or "kb" or "KiB" or "kib" => 1024u64,
+        "M" or "m" or "MB" or "mb" or "MiB" or "mib" => 1_048_576u64,
+        "G" or "g" or "GB" or "gb" or "GiB" or "gib" => 1_073_741_824u64,
+        _ => return null,
+    }
+    acc.checked_mul(scale)
 }
 
 fn codegen(args: *Arguments, plan: *Request) -> bool {
@@ -174,6 +283,34 @@ fn codegen(args: *Arguments, plan: *Request) -> bool {
         "" => if args.has("debug-full") { .full } else { .none },
         _ => return false,
     }
+
+    if args.value("backend") is b? do {
+        let kind? = parse_backend(b) else { return false; }
+        plan.opts.backend = kind;
+    }
+
+    if args.value("target-cpu") is cpu? do {
+        let prof? = parse_target_cpu(cpu) else { return false; }
+        plan.opts.target_cpu = prof;
+    }
+
+    if args.value("hydrate-mode") is mode? do {
+        let parsed? = parse_hydrate_mode(mode) else { return false; }
+        plan.opts.hydrate_mode = parsed;
+    }
+
+    if args.has("hydrate-streaming") {
+        if plan.opts.hydrate_mode.* matches .hotpatch or .parallel {
+            return false;
+        }
+        plan.opts.hydrate_mode = .streaming;
+    }
+
+    if args.value("hydrate-mem-budget") is budget? do {
+        let bytes? = parse_byte_budget(budget) else { return false; }
+        plan.opts.hydrate_mem_budget = bytes;
+    }
+
     true
 }
 

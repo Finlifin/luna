@@ -42,6 +42,7 @@ fn compile(
     bindings: ?*codegen.Bindings,
     origins_out: *Vec<luna_resolve.ExpansionRecord>,
     .revision: ?*Revision = null,
+    .keep_sources: bool = false,
 ) -> !DriverErr ?DeclId {
     let scope = resolve_inputs(project, sources, fc.strings, diags)!;
     origins_out.extend_from_slice(scope.tree.expansions.as_slice());
@@ -59,6 +60,7 @@ fn compile(
         scope.ref,
         files,
         .revision = revision,
+        .keep_sources = keep_sources,
     )
 }
 
@@ -75,6 +77,7 @@ fn compile_resolved(
     scope: *luna_resolve.ResolvedPackageSet<>,
     lowered: Vec<luna_hir.FileHir<>>,
     .revision: ?*Revision = null,
+    .keep_sources: bool = false,
 ) -> !DriverErr ?DeclId {
     var files = Vec<luna_hir.FileHir<>>.new();
     files.append(lowered.ref);
@@ -214,7 +217,7 @@ fn compile_resolved(
     }
 
     if bindings is output? do {
-        if not projections.is_empty() or codegen.needs_sources(fc) {
+        if keep_sources or not projections.is_empty() or codegen.needs_sources(fc) {
             output.pipeline.jobs.* = projections;
             output.pipeline.sources.* =
                 pipeline_session
@@ -404,7 +407,20 @@ fn process(
 
     var code = 0i32;
     let entry: str = if req.expression.is_empty() { req.entry } else { project.eval_name.as_str() }
-    let native = cmd matches .build_cmd(_) or .run_cmd or .test_cmd or .dump_cmd(.llvm) or .dump_cmd(.asm);
+    let p13_dump =
+        cmd
+            matches .dump_cmd(.flow_ir)
+            or .dump_cmd(.mach_ir)
+            or .dump_cmd(.flprod)
+            or .dump_cmd(.wasm)
+            or .build_cmd(.flow_ir_text)
+            or .build_cmd(.mach_ir_text)
+            or .build_cmd(.flprod_artifact)
+            or .build_cmd(.wasm_module);
+    let native =
+        p13_dump
+            or (cmd matches .build_cmd(_) or .run_cmd or .test_cmd or .dump_cmd(.llvm) or .dump_cmd(.asm));
+    let use_p13_stack = p13_dump or (native and opts.backend != .llvm);
     var bindings = codegen.Bindings {}
     var expansions = Vec<luna_resolve.ExpansionRecord>.new();
 
@@ -420,6 +436,7 @@ fn process(
         if native or cmd == .dump_cmd(.iir) { bindings.ref } else { null },
         expansions.ref,
         .revision = if checkable and cmd == .check_cmd and state.is_some() { edit.ref } else { null },
+        .keep_sources = use_p13_stack,
     )! {
         .CompilationFailed => {
             code = 1i32;
@@ -432,9 +449,22 @@ fn process(
     var payload = String<>.new();
 
     if code == 0i32 and cmd == .test_cmd and project.roots.len() > 1usize {
-        let host = backend.ok_or(DriverErr.InvalidRequest)!;
-        code =
-            test_roots<fc.ref>(host, project.ref, cmd, req, opts, bindings.ref, payload.ref, sources.ref)!;
+        if use_p13_stack {
+            code = native_pipeline.test_roots<fc.ref>(project.ref, req, opts, bindings.ref, payload.ref)!;
+        } else {
+            let host = backend.ok_or(DriverErr.InvalidRequest)!;
+            code =
+                test_roots<
+                    fc.ref>(host, project.ref, cmd, req, opts, bindings.ref, payload.ref, sources.ref)!;
+        }
+    } else if code == 0i32 and use_p13_stack and (entry.is_empty() or selected.is_some()) {
+        let p13_status =
+            native_pipeline
+                .execute<fc.ref>(project.primary, selected, cmd, req, opts, bindings.ref, payload.ref);
+        code = p13_status! {
+            .CompilationFailed or .LinkFailed => 1i32,
+            err => return error err,
+        }
     } else if code == 0i32 and native and (entry.is_empty() or selected.is_some()) {
         let host = backend.ok_or(DriverErr.InvalidRequest)!;
         let native_status =

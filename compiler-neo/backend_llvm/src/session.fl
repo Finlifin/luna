@@ -105,6 +105,8 @@ fn compile(api: *Llvm, module: llvm_kit.Module, cfg: *CodegenConfig) -> !LlvmErr
             let obj = machine.emit(module.ref)!;
             bytes.extend_from_slice(obj.bytes());
         },
+
+        _ => return error LlvmErr.Unsupported,
     }
     bytes
 }

@@ -1,0 +1,351 @@
+{-
+    `luna_driver.native_pipeline_tests` — End-to-end Proposal 0013 zero-LLVM
+    integration tests across `IirUnit -> FlowIR -> Cross-CGU InlineSummary ->
+    EGraph (FlowTx writeback) -> TPDE / max-opt MachIR -> .flprod -> luna_hydrate
+    (Path 1 .flpatch / Path 2 parallel / Path 3 streaming) -> real Linux x86-64 ELF64`
+    and `Wasm32` + mandatory Lisp S-expression dumps.
+-}
+use engine.DriverEngine;
+use linker.Scratch;
+use luna_hydrate.is_valid_wasm_header;
+use requests.{BackendKind, HydrateMode, SemanticRequest, SessionOptions, TargetCpuProfile}
+use std.path.join_paths;
+use std.prelude.*;
+use std.process.Command;
+
+fn run_built_elf(path: str) -> i32 {
+    var cmd = Command<>.new(path);
+    let status = cmd.status().unwrap();
+    linker.exit_code(status)
+}
+
+test p13_tpde_and_max_opt_compile_hydrate_and_execute_identical_elf64 {
+    let src_path = std.fmt.format("/tmp/luna-p13-arith-{}.fl", std.process.id());
+    let source = "pub fn main() -> i32 { let a = 20i32; let b = 22i32; a + b }";
+
+    -- 1. Track 1: TPDE (-O0) run directly via zero-libc flurry_rt + luna_hydrate
+    var tpde_opts = SessionOptions.default_options();
+    tpde_opts.no_cache = true;
+    tpde_opts.backend = BackendKind.tpde;
+    tpde_opts.opt_level = 0u8;
+    var tpde_engine = DriverEngine<>.new(tpde_opts);
+    tpde_engine.set_overlay(src_path.as_str(), source).unwrap();
+    let tpde_run =
+        tpde_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(tpde_run.diagnostics.is_empty());
+    std.panic.assert_eq(tpde_run.exit_code, 42i32);
+
+    -- 2. Track 2: max-opt (-O3, x86_64_v3) run via FlowIR -> EGraph -> ISel -> 3-tier RA -> Verify -> Hydrate
+    var opt_opts = SessionOptions.default_options();
+    opt_opts.no_cache = true;
+    opt_opts.backend = BackendKind.max_opt;
+    opt_opts.opt_level = 3u8;
+    opt_opts.target_cpu = TargetCpuProfile.x86_64_v3;
+    var opt_engine = DriverEngine<>.new(opt_opts);
+    opt_engine.set_overlay(src_path.as_str(), source).unwrap();
+    let opt_run =
+        opt_engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(opt_run.diagnostics.is_empty());
+    std.panic.assert_eq(opt_run.exit_code, 42i32);
+
+    -- 3. Path 2 (parallel) == Path 3 (streaming --hydrate-mem-budget) bit-for-bit ELF64 identity + Path 1 hotpatch
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let bin_p2 = join_paths(scratch.path.as_str(), "out_p2");
+    let bin_p3 = join_paths(scratch.path.as_str(), "out_p3");
+    let bin_p1 = join_paths(scratch.path.as_str(), "out_p1");
+
+    opt_engine.options.hydrate_mode = HydrateMode.parallel;
+    let r2 =
+        opt_engine
+            .execute_semantic(
+                .build_cmd(.native_object),
+                SemanticRequest { path: src_path.as_str(), output: bin_p2.as_str() },
+            )
+            .unwrap();
+    std.panic.assert_eq(r2.exit_code, 0i32);
+
+    opt_engine.options.hydrate_mode = HydrateMode.streaming;
+    opt_engine.options.hydrate_mem_budget = 1_048_576u64;
+    let r3 =
+        opt_engine
+            .execute_semantic(
+                .build_cmd(.native_object),
+                SemanticRequest { path: src_path.as_str(), output: bin_p3.as_str() },
+            )
+            .unwrap();
+    std.panic.assert_eq(r3.exit_code, 0i32);
+
+    tpde_engine.options.hydrate_mode = HydrateMode.hotpatch;
+    let r1 =
+        tpde_engine
+            .execute_semantic(
+                .build_cmd(.native_object),
+                SemanticRequest { path: src_path.as_str(), output: bin_p1.as_str() },
+            )
+            .unwrap();
+    std.panic.assert_eq(r1.exit_code, 0i32);
+
+    -- Verify Path 1 persisted the `.flpatch` index starting with "FLPATCH1"
+    let hp_idx_path = std.fmt.format("{}.flpatch", bin_p1.as_str());
+    let hp_bytes = std.fs.read_str(hp_idx_path.as_str()).unwrap();
+    std.panic.assert(hp_bytes.len() >= 48usize);
+    std.panic.assert_eq(hp_bytes.get(0usize), 0x46u8); -- 'F'
+    std.panic.assert_eq(hp_bytes.get(1usize), 0x4Cu8); -- 'L'
+    std.panic.assert_eq(hp_bytes.get(2usize), 0x50u8); -- 'P'
+
+    let b2 = std.fs.read_str(bin_p2.as_str()).unwrap();
+    let b3 = std.fs.read_str(bin_p3.as_str()).unwrap();
+    std.panic.assert(b2.len() >= 64usize);
+    std.panic.assert_eq(b2.get(0usize), 0x7Fu8);
+    std.panic.assert_eq(b2.get(1usize), 0x45u8);
+    std.panic.assert_eq(b2.get(2usize), 0x4Cu8);
+    std.panic.assert_eq(b2.get(3usize), 0x46u8);
+    std.panic.assert_eq(b2.len(), b3.len());
+    for i in 0usize..b2.len() {
+        std.panic.assert_eq(b2[i].*, b3[i].*);
+    }
+
+    std.panic.assert_eq(run_built_elf(bin_p2.as_str()), 42i32);
+    std.panic.assert_eq(run_built_elf(bin_p3.as_str()), 42i32);
+    std.panic.assert_eq(run_built_elf(bin_p1.as_str()), 42i32);
+}
+
+test p13_multi_function_call_links_and_executes_natively_without_llvm {
+    let src_path = std.fmt.format("/tmp/luna-p13-call-{}.fl", std.process.id());
+    let source =
+        "fn add_pair(x: i32, y: i32) -> i32 { x + y } pub fn main() -> i32 { add_pair(19i32, 23i32) }";
+
+    let backends = [BackendKind.tpde, BackendKind.max_opt];
+    for bi in 0usize..2usize {
+        var opts = SessionOptions.default_options();
+        opts.no_cache = true;
+        opts.backend = backends[bi].*;
+        opts.opt_level = if bi == 0usize { 0u8 } else { 2u8 }
+        var engine = DriverEngine<>.new(opts);
+        engine.set_overlay(src_path.as_str(), source).unwrap();
+        let run = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+        std.panic.assert(run.diagnostics.is_empty());
+        std.panic.assert_eq(run.exit_code, 42i32);
+    }
+}
+
+test p13_sexpr_dumps_cover_flow_ir_mach_ir_flprod_and_wasm {
+    let src_path = std.fmt.format("/tmp/luna-p13-dumps-{}.fl", std.process.id());
+    let source = "pub fn main() -> i32 { 20i32 + 22i32 }";
+
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.tpde;
+    var engine = DriverEngine<>.new(opts);
+    engine.set_overlay(src_path.as_str(), source).unwrap();
+    let req = SemanticRequest { path: src_path.as_str() }
+
+    let flow = engine.execute_semantic(.dump_cmd(.flow_ir), req).unwrap();
+    std.panic.assert_eq(flow.exit_code, 0i32);
+    std.panic.assert(flow.payload.as_str().contains("(flow-program"));
+    std.panic.assert(flow.payload.as_str().contains("(pass-dag"));
+    std.panic.assert(flow.payload.as_str().contains("(atomic-cgu-set"));
+    std.panic.assert(flow.payload.as_str().contains("(flow-graph"));
+
+    let mach = engine.execute_semantic(.dump_cmd(.mach_ir), req).unwrap();
+    std.panic.assert_eq(mach.exit_code, 0i32);
+    std.panic.assert(mach.payload.as_str().contains("(mach-program"));
+    std.panic.assert(mach.payload.as_str().contains("(mach-func"));
+    std.panic.assert(mach.payload.as_str().contains("x86."));
+
+    let flprod = engine.execute_semantic(.dump_cmd(.flprod), req).unwrap();
+    std.panic.assert_eq(flprod.exit_code, 0i32);
+    std.panic.assert(flprod.payload.as_str().contains("(flprod-bundle"));
+    std.panic.assert(flprod.payload.as_str().contains("(hydration-graph"));
+    std.panic.assert(flprod.payload.as_str().contains("(cgu-product"));
+
+    let wasm_dump = engine.execute_semantic(.dump_cmd(.wasm), req).unwrap();
+    std.panic.assert_eq(wasm_dump.exit_code, 0i32);
+    std.panic.assert(wasm_dump.payload.as_str().contains("(wasm-program"));
+    std.panic.assert(wasm_dump.payload.as_str().contains("(wasm-module"));
+    std.panic.assert(wasm_dump.payload.as_str().contains("\"main\""));
+
+    -- Emit real merged `.wasm` binary and verify canonical `\0asm\x01\0\0\0` header!
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let wasm_path = join_paths(scratch.path.as_str(), "out.wasm");
+    var wasm_req = req;
+    wasm_req.output = wasm_path.as_str();
+    wasm_req.emit_only = true;
+    let wasm_build = engine.execute_semantic(.build_cmd(.wasm_module), wasm_req).unwrap();
+    std.panic.assert_eq(wasm_build.exit_code, 0i32);
+    let wasm_bytes = std.fs.read_str(wasm_path.as_str()).unwrap();
+    std.panic.assert(is_valid_wasm_header(wasm_bytes.as_slice()));
+}
+
+-- Covers BOTH Track 1 (TPDE) AND Track 2 (max-opt) monotonic `CertifiedBound` enforcement (fixes P2).
+test p13_max_frame_attribute_enforces_certified_bound_on_native_tracks {
+    let src_path = std.fmt.format("/tmp/luna-p13-frame-{}.fl", std.process.id());
+    let backends = [BackendKind.tpde, BackendKind.max_opt];
+
+    for bi in 0usize..2usize {
+        var opts = SessionOptions.default_options();
+        opts.no_cache = true;
+        opts.backend = backends[bi].*;
+        opts.opt_level = if bi == 0usize { 0u8 } else { 2u8 }
+        var engine = DriverEngine<>.new(opts);
+
+        -- Tight bound (8B < base/local frame) must fail compilation cleanly on both TPDE and max-opt!
+        engine
+            .set_overlay(
+                src_path.as_str(),
+                "^{ __flurry_codegen_max_frame: 8u32 } pub fn main() -> i32 { var a = 10i32; var b = 32i32; a = a + b; a }",
+            )
+            .unwrap();
+        let tight = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+        std.panic.assert_eq(tight.exit_code, 1i32);
+
+        -- Sufficient bound (256B) succeeds and returns 42 on both tracks!
+        engine
+            .set_overlay(
+                src_path.as_str(),
+                "^{ __flurry_codegen_max_frame: 256u32 } pub fn main() -> i32 { let a = 10i32; let b = 32i32; a + b }",
+            )
+            .unwrap();
+        let ok = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+        std.panic.assert(ok.diagnostics.is_empty());
+        std.panic.assert_eq(ok.exit_code, 42i32);
+    }
+}
+
+test p13_structured_if_else_and_while_loop_execute_natively {
+    let src_path = std.fmt.format("/tmp/luna-p13-cf-{}.fl", std.process.id());
+    let source =
+        "pub fn main() -> i32 {\n    var sum = 0i32;\n    var i = 0i32;\n    while i < 20i32 {\n        i = i + 1i32;\n        if i == 3i32 { continue; }\n        if i == 10i32 { break; }\n        sum = sum + i;\n    }\n    if sum == 42i32 { sum } else { 1i32 }\n}\n";
+
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.tpde;
+    opts.opt_level = 0u8;
+    var engine = DriverEngine<>.new(opts);
+    engine.set_overlay(src_path.as_str(), source).unwrap();
+
+    -- FlowIR dump must contain real structured `theta_loop` and `gamma_branch` regions!
+    let flow =
+        engine.execute_semantic(.dump_cmd(.flow_ir), SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert_eq(flow.exit_code, 0i32);
+    std.panic.assert(flow.payload.as_str().contains("theta_loop"));
+    std.panic.assert(flow.payload.as_str().contains("gamma_branch"));
+
+    -- Native x86-64 TPDE executable must skip i==3 (continue) and stop at i==10 (break): 45 - 3 = 42!
+    let run = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(run.diagnostics.is_empty());
+    std.panic.assert_eq(run.exit_code, 42i32);
+
+    -- Wasm32 structured backend emits a valid `(wasm-module ...)` for pure-SSA `gamma_branch` control flow.
+    -- (Note: `while` with mutable `var` stack slots awaits `.stack_slot` lowering in `target_wasm` Wave 3.)
+    let wasm_src =
+        "pub fn main() -> i32 {\n    let x = 42i32;\n    if x == 42i32 { return 42i32; } else { return 1i32; }\n}\n";
+    engine.set_overlay(src_path.as_str(), wasm_src).unwrap();
+    let wasm =
+        engine.execute_semantic(.dump_cmd(.wasm), SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert_eq(wasm.exit_code, 0i32);
+    std.panic.assert(wasm.payload.as_str().contains("(wasm-module"));
+}
+
+test p13_egraph_writeback_and_cross_cgu_inline_summary {
+    let src_path = std.fmt.format("/tmp/luna-p13-egraph-{}.fl", std.process.id());
+    let source =
+        "fn helper(x: i32) -> i32 { (x + 0i32) * 1i32 }\npub fn main() -> i32 { helper(20i32 + 22i32) }\n";
+
+    -- Verify both `-O1` (AeGraph writeback) and `max-opt` (SlottedEGraph + Statewalk DP writeback).
+    let levels = [1u8, 3u8];
+    for li in 0usize..2usize {
+        var opts = SessionOptions.default_options();
+        opts.no_cache = true;
+        opts.backend = BackendKind.max_opt;
+        opts.opt_level = levels[li].*;
+        var engine = DriverEngine<>.new(opts);
+        engine.set_overlay(src_path.as_str(), source).unwrap();
+
+        -- After cross-CGU inlining + E-Graph writeback, `20 + 22` folds directly to `42`!
+        let flow =
+            engine
+                .execute_semantic(.dump_cmd(.flow_ir), SemanticRequest { path: src_path.as_str() })
+                .unwrap();
+        std.panic.assert_eq(flow.exit_code, 0i32);
+        std.panic.assert(flow.payload.as_str().contains("42"));
+
+        let run = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+        std.panic.assert(run.diagnostics.is_empty());
+        std.panic.assert_eq(run.exit_code, 42i32);
+    }
+}
+
+test p13_void_entry_rodata_and_multi_flprod_manifest {
+    let src_path = std.fmt.format("/tmp/luna-p13-void-{}.fl", std.process.id());
+
+    -- 1. Void `main()` must deterministically exit with 0 (zero garbage `eax`!).
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.tpde;
+    var engine = DriverEngine<>.new(opts);
+    engine.set_overlay(src_path.as_str(), "pub fn main() {}").unwrap();
+    let void_run = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(void_run.diagnostics.is_empty());
+    std.panic.assert_eq(void_run.exit_code, 0i32);
+
+    -- 2. String literal generates deduplicated `.rodata` `AtomKind.data_unit` CGU + multi-CGU `--emit=flprod` manifest!
+    let ro_source =
+        "fn helper() -> i32 { let _s = \"flurry-rodata\"; 42i32 }\npub fn main() -> i32 { helper() }\n";
+    engine.set_overlay(src_path.as_str(), ro_source).unwrap();
+    let flprod_dump =
+        engine.execute_semantic(.dump_cmd(.flprod), SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert_eq(flprod_dump.exit_code, 0i32);
+    std.panic.assert(flprod_dump.payload.as_str().contains("(kind data_unit)"));
+    std.panic.assert(flprod_dump.payload.as_str().contains(".rodata"));
+    std.panic.assert(flprod_dump.payload.as_str().contains("(len 14)"));
+
+    let base = std.env.temp_dir();
+    let scratch = Scratch.create(base.as_str()).unwrap();
+    let out_flprod = join_paths(scratch.path.as_str(), "bundle.flprod");
+    let emit_res =
+        engine
+            .execute_semantic(
+                .build_cmd(.flprod_artifact),
+                SemanticRequest { path: src_path.as_str(), output: out_flprod.as_str(), emit_only: true },
+            )
+            .unwrap();
+    std.panic.assert_eq(emit_res.exit_code, 0i32);
+    let manifest_path = std.fmt.format("{}.manifest", out_flprod.as_str());
+    let manifest_bytes = std.fs.read_str(manifest_path.as_str()).unwrap();
+    std.panic.assert(manifest_bytes.len() > 0usize);
+    let manifest_text = String<>.from_utf8(manifest_bytes.as_slice()).unwrap();
+    std.panic.assert(manifest_text.as_str().contains("__flurry_rodata_"));
+}
+
+test p13_comptime_const_attr_eval_and_official_package_authority {
+    let src_path = std.fmt.format("/tmp/luna-p13-attrs-{}.fl", std.process.id());
+    var opts = SessionOptions.default_options();
+    opts.no_cache = true;
+    opts.backend = BackendKind.tpde;
+    var engine = DriverEngine<>.new(opts);
+
+    -- 1. Comptime `const` argument to `__flurry_codegen_max_frame` must evaluate to 8 and fail tight bound!
+    let const_src =
+        "const TIGHT_LIMIT: u32 = 8u32;\n^{ __flurry_codegen_max_frame: TIGHT_LIMIT }\npub fn main() -> i32 { 42i32 }\n";
+    engine.set_overlay(src_path.as_str(), const_src).unwrap();
+    let tight = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert_eq(tight.exit_code, 1i32);
+
+    -- 2. Hex integer literal `0x100u32` (256B) must parse cleanly as 256, not 0 (fixes P0-5)!
+    let hex_src = "^{ __flurry_codegen_max_frame: 0x100u32 }\npub fn main() -> i32 { 42i32 }\n";
+    engine.set_overlay(src_path.as_str(), hex_src).unwrap();
+    let hex_ok = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(hex_ok.diagnostics.is_empty());
+    std.panic.assert_eq(hex_ok.exit_code, 42i32);
+
+    -- 3. User-defined attribute constructor named `max_frame` outside `attrs` package MUST NOT spoof compiler attr!
+    let spoof_src =
+        "pure comptime fn max_frame(n: u32) -> Object = { user_frame: n };\n^max_frame(8u32)\npub fn main() -> i32 { 42i32 }\n";
+    engine.set_overlay(src_path.as_str(), spoof_src).unwrap();
+    let ok = engine.execute_semantic(.run_cmd, SemanticRequest { path: src_path.as_str() }).unwrap();
+    std.panic.assert(ok.diagnostics.is_empty());
+    std.panic.assert_eq(ok.exit_code, 42i32);
+}

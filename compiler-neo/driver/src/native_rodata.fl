@@ -1,0 +1,360 @@
+{-
+    `luna_driver.native_rodata` — Deduplicated `.rodata` (`AtomKind.data_unit` /
+    `EntryRole.data_blob`) CGU synthesis for string literals (`RawIirOp.lit_str`),
+    static addresses (`RawIirOp.static_addr`), and constant addresses (`RawIirOp.const_addr`).
+
+    Guarantees:
+    - Identical immutable byte payloads across all reachable `IirUnit`s collapse into
+      a single BLAKE3-addressed `.rodata` atomic CGU (zero duplicate string bloat).
+    - Non-executable, read-only `SectionKind.rodata` with Safe ICF canonical hash and
+      zero ELF TLS, consumed directly by `luna_hydrate` Path 1 / Path 2 / Path 3.
+-}
+use luna_base.{Blake3Hasher, DeclId, Digest128, Digest256, SymId, str_as_bytes}
+use luna_fcu.Fcu;
+use luna_hydrate.compute_canonical_section_hash;
+use luna_iir.{CodegenInfo, EnvAbiKind, IirInstId, IirInstView, IirUnit, PhysicalCodegenKey, RawIirOp}
+use luna_pipeline.{
+    AtomKind,
+    CguAtomKey,
+    CguProduct,
+    CguProductHeader,
+    CompactReloc,
+    DomainId,
+    EntryRole,
+    ExportedSymbol,
+    FLPROD_PAGE_ALIGN,
+    HydrateGroupId,
+    IpraFnSummary,
+    ProductPayload,
+    ProductPayloadKind,
+    SECTION_FLAG_ICF_ELIGIBLE,
+    SectionBlob,
+    SectionKind,
+    SectionToc,
+    SymbolVisibility,
+}
+use luna_pool.{RawTermTag, TermId}
+use requests.DriverErr;
+use std.prelude.*;
+
+struct RodataEntry {
+    sym: SymId,
+    digest: Digest256,
+    bytes: Vec<u8>,
+}
+
+struct RodataTable {
+    entries: Vec<RodataEntry>,
+    str_syms: Vec<Tuple<SymId, SymId>>,
+    static_syms: Vec<Tuple<DeclId, SymId>>,
+}
+
+fn push_u64_le(out: *Vec<u8>, v: u64) {
+    let bv = v'bitvec;
+    out.push(bv[0..8].as(u8));
+    out.push(bv[8..16].as(u8));
+    out.push(bv[16..24].as(u8));
+    out.push(bv[24..32].as(u8));
+    out.push(bv[32..40].as(u8));
+    out.push(bv[40..48].as(u8));
+    out.push(bv[48..56].as(u8));
+    out.push(bv[56..64].as(u8));
+}
+
+pure fn hex_nibble_str(v: u8) -> str {
+    v match {
+        0u8 => "0",
+        1u8 => "1",
+        2u8 => "2",
+        3u8 => "3",
+        4u8 => "4",
+        5u8 => "5",
+        6u8 => "6",
+        7u8 => "7",
+        8u8 => "8",
+        9u8 => "9",
+        10u8 => "a",
+        11u8 => "b",
+        12u8 => "c",
+        13u8 => "d",
+        14u8 => "e",
+        _ => "f",
+    }
+}
+
+fn format_digest_prefix_sym(fc: *Fcu<>, prefix: str, digest: Digest256) -> !DriverErr SymId {
+    var name = String<>.from_str(prefix);
+    let dbytes = digest.bytes;
+    for i in 0usize..8usize {
+        let b = dbytes[i].*;
+        name.push_str(hex_nibble_str(b / 16u8));
+        name.push_str(hex_nibble_str(b % 16u8));
+    }
+    fc.strings.intern(name.as_str())! {
+        _ => error DriverErr.CompilationFailed,
+    }
+}
+
+fn encode_const_term_bytes(fc: *Fcu<>, term: TermId, out: *Vec<u8>) {
+    if term == TermId.val_true {
+        out.push(1u8);
+        return;
+    }
+    if term == TermId.val_false {
+        out.push(0u8);
+        return;
+    }
+    if term == TermId.val_int_0 {
+        push_u64_le(out, 0u64);
+        return;
+    }
+    if term == TermId.val_int_1 {
+        push_u64_le(out, 1u64);
+        return;
+    }
+    let pool = fc.pool;
+    pool.tag_of(term) match {
+        .val_bool => out.push(if pool.data_of(term) != 0u32 { 1u8 } else { 0u8 }),
+        .val_int => push_u64_le(out, pool.data_of(term).as(u64)),
+        .val_int_big => {
+            let limbs = pool.extra_word(term, 0usize).unwrap_or(0u32);
+            let lo = if limbs >= 1u32 { pool.extra_word(term, 1usize).unwrap_or(0u32) } else { 0u32 }
+            let hi = if limbs >= 2u32 { pool.extra_word(term, 2usize).unwrap_or(0u32) } else { 0u32 }
+            push_u64_le(out, (hi'bitvec ++ lo'bitvec).as(u64));
+        },
+        .val_str => {
+            if SymId.new(pool.data_of(term)) is sym? do {
+                let text = fc.strings.get(sym).unwrap_or("");
+                out.extend_from_slice(str_as_bytes(text));
+                out.push(0u8);
+                return;
+            }
+            push_u64_le(out, 0u64);
+        },
+        _ => push_u64_le(out, 0u64),
+    }
+}
+
+impl RodataTable {
+    fn new() -> Self {
+        Self {
+            entries: Vec<RodataEntry>.new(),
+            str_syms: Vec<Tuple<SymId, SymId>>.new(),
+            static_syms: Vec<Tuple<DeclId, SymId>>.new(),
+        }
+    }
+
+    fn entry_count(*self) -> usize = self.entries.len();
+
+    fn lookup_str_sym(*self, lit_sym: SymId) -> ?SymId {
+        for i in 0usize..self.str_syms.len() {
+            let (k, v) = self.str_syms.get(i).unwrap();
+            return v while k == lit_sym;
+        }
+        null
+    }
+
+    fn lookup_static_sym(*self, decl: DeclId) -> ?SymId {
+        for i in 0usize..self.static_syms.len() {
+            let (k, v) = self.static_syms.get(i).unwrap();
+            return v while k == decl;
+        }
+        null
+    }
+
+    fn intern_blob(*self, fc: *Fcu<>, prefix: str, bytes: Vec<u8>) -> !DriverErr SymId
+    where
+        requires separated(self, fc),
+    {
+        var h = Blake3Hasher.new();
+        h.write_str("luna.rodata.blob.v1");
+        h.write_u64(bytes.len().as(u64));
+        h.write_bytes(bytes.as_slice());
+        let digest = h.finish_256();
+        for i in 0usize..self.entries.len() {
+            let e = self.entries[i];
+            if e.digest.* == digest and e.bytes.len() == bytes.len() {
+                return e.sym.*;
+            }
+        }
+        let sym = format_digest_prefix_sym(fc, prefix, digest)!;
+        self.entries.push(RodataEntry { sym: sym, digest: digest, bytes: bytes });
+        sym
+    }
+
+    fn intern_string_literal(*self, fc: *Fcu<>, lit_sym: SymId) -> !DriverErr SymId
+    where
+        requires separated(self, fc),
+    {
+        if self.lookup_str_sym(lit_sym) is existing? do {
+            return existing;
+        }
+        let text = fc.strings.get(lit_sym).unwrap_or("");
+        var bytes = Vec<u8>.new();
+        bytes.extend_from_slice(str_as_bytes(text));
+        bytes.push(0u8);
+        let ro_sym = self.intern_blob(fc, "__flurry_rodata_", bytes)!;
+        self.str_syms.push((lit_sym, ro_sym));
+        ro_sym
+    }
+
+    fn intern_static_decl(*self, fc: *Fcu<>, decl: DeclId, info: *CodegenInfo) -> !DriverErr SymId
+    where
+        requires separated(self, fc),
+        requires separated(self, info),
+    {
+        if self.lookup_static_sym(decl) is existing? do {
+            return existing;
+        }
+        var bytes = Vec<u8>.new();
+        if decl.index() < info.declarations.len() {
+            let row = info.declarations[decl.index()].*;
+            if row.value is term? do {
+                encode_const_term_bytes(fc, term, bytes.ref);
+            } else {
+                push_u64_le(bytes.ref, 0u64);
+            }
+        } else {
+            push_u64_le(bytes.ref, 0u64);
+        }
+        let ro_sym = self.intern_blob(fc, "__flurry_static_", bytes)!;
+        self.static_syms.push((decl, ro_sym));
+        ro_sym
+    }
+
+    fn collect_from_units(fc: *Fcu<>, units: Slice<IirUnit<>>, info: *CodegenInfo) -> !DriverErr Self
+    where
+        requires separated(fc, info),
+    {
+        var table = Self.new();
+        for ui in 0usize..units.len() {
+            let u = units[ui];
+            for i in 0usize..u.inst_count() {
+                let iid = IirInstId.from_index(i).unwrap();
+                let op? = u.op_of(iid) else { continue; }
+                op match {
+                    .lit_str => {
+                        let view = IirInstView<.unit = u> { id: iid }
+                        if view is .lit_str(sym) do {
+                            let _ = table.ref.intern_string_literal(fc, sym)!;
+                        }
+                    },
+                    .static_addr => {
+                        let view = IirInstView<.unit = u> { id: iid }
+                        if view is .static_addr(decl) do {
+                            let _ = table.ref.intern_static_decl(fc, decl, info)!;
+                        }
+                    },
+                    .const_addr => {
+                        let view = IirInstView<.unit = u> { id: iid }
+                        if view is .const_addr(ca) do {
+                            let _ = table.ref.intern_static_decl(fc, ca.decl, info)!;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        }
+        table
+    }
+
+    fn emit_products(*self, fc: *Fcu<>, domain: DomainId) -> !DriverErr Vec<CguProduct<>>
+    where
+        requires separated(self, fc),
+    {
+        var products = Vec<CguProduct<>>.new();
+        return products while self.entries.is_empty();
+        let rodata_sec_sym = fc.strings.intern(".rodata")! {
+            _ => return error DriverErr.CompilationFailed,
+        }
+
+        for i in 0usize..self.entries.len() {
+            let entry = self.entries[i];
+            let sym = entry.sym.*;
+            var data = Vec<u8>.new();
+            data.extend_from_slice(entry.bytes.as_slice());
+
+            let align_log2: u8 = if data.len() >= 16usize { 4u8 } else { 3u8 }
+            let align_bytes: u32 = if align_log2 == 4u8 { 16u32 } else { 8u32 }
+            let relocs = Vec<CompactReloc>.new();
+            let icf_digest =
+                compute_canonical_section_hash(
+                    SectionKind.rodata,
+                    align_log2,
+                    SECTION_FLAG_ICF_ELIGIBLE,
+                    data.as_slice(),
+                    relocs.as_slice(),
+                );
+
+            let data_decl = DeclId.new(0x7FFF_F000u32 - i.as(u32)).unwrap();
+            let key = CguAtomKey {
+                domain: domain,
+                role: EntryRole.data_blob,
+                kind: AtomKind.data_unit,
+                augment_hash: Digest128.ZERO,
+                physical: PhysicalCodegenKey {
+                    decl: data_decl,
+                    erased_abi_args: Digest128.ZERO,
+                    env_abi_kind: EnvAbiKind.zero_default_alloc,
+                    dispatch_hash: Digest128.hash_str(fc.strings.get(sym).unwrap_or("__flurry_rodata")),
+                },
+            }
+
+            let toc = SectionToc {
+                kind: SectionKind.rodata,
+                align_log2: align_log2,
+                icf_flags: SECTION_FLAG_ICF_ELIGIBLE,
+                _pad0: 0u8,
+                name_str_off: 0u32,
+                payload_rel_off: 0u32,
+                byte_len: data.len().as(u32),
+                reloc_start: 0u32,
+                reloc_count: 0u32,
+                canonical_content_hash: icf_digest,
+            }
+
+            var header =
+                CguProductHeader<>.new(key, HydrateGroupId.primary, ProductPayloadKind.native_sections);
+            var wire = header.wire;
+            wire.region1_offset = FLPROD_PAGE_ALIGN;
+            wire.region1_bytes = data.len().as(u64);
+            wire.cgu_digest = icf_digest;
+            wire.section_count = 1u16;
+            wire.export_count = 1u16;
+            wire.import_count = 0u16;
+            header.wire = wire;
+            header.ipra = IpraFnSummary.empty();
+            header.section_tocs.push(toc);
+            header.section_names.push(rodata_sec_sym);
+            header
+                .exports
+                .push(
+                    ExportedSymbol {
+                        name: sym,
+                        section_idx: 0u16,
+                        visibility: SymbolVisibility.package_hidden,
+                        offset: 0u32,
+                        size: data.len().as(u32),
+                        align: align_bytes,
+                    },
+                );
+
+            var sections = Vec<SectionBlob<>>.new();
+            sections.push(SectionBlob<> { toc: toc, bytes: data });
+
+            products
+                .push(
+                    CguProduct<> {
+                        header: header,
+                        payload: ProductPayload<>
+                            .native_sections {
+                            sections: sections,
+                            relocs: relocs,
+                            debug_bytes: Vec<u8>.new(),
+                        },
+                    },
+                );
+        }
+        products
+    }
+}

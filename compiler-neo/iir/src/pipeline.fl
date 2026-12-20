@@ -97,6 +97,7 @@ impl IirVerifyErr {
 }
 
 pub enum CguKind {
+    atomic_unit { pkg: PackageId, module: ModuleId, decl: DeclId, is_test: bool },
     library_module { pkg: PackageId, module: ModuleId, shard: u16 },
     test_shard { pkg: PackageId, shard: u16 },
     continuation_runtime,
@@ -109,6 +110,10 @@ pub enum ArtifactKind {
     thinlto_bitcode,
     llvm_ir_text,
     target_asm,
+    flow_ir_text,
+    mach_ir_text,
+    flprod_artifact,
+    wasm_module,
 }
 
 derive Clone, Copy, Eq, Debug for ArtifactKind;

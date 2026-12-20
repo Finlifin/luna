@@ -45,10 +45,23 @@ fn plan(reverse: bool, level: u8, .entry: ?DeclId = null, .size: u8 = 0u8) -> St
     config.opt_size = size;
 
     let result = CguPlan.build(units, config, pool.ref);
-    std.panic.assert_eq(result.groups.len(), 5usize);
-    std.panic.assert(result.groups[3usize].kind.* matches .test_shard { pkg: _, shard: _ });
-    std.panic.assert_eq(result.groups[4usize].kind.*, .continuation_runtime);
-    std.panic.assert_eq(result.groups[0usize].units.len(), 1usize);
+
+    -- Atomic 1-unit = 1-CGU planning: 5 deduplicated units (decls 1, 2, 3, 257, 300) + 1 continuation_runtime.
+    std.panic.assert_eq(result.groups.len(), 6usize);
+    for i in 0usize..5usize {
+        std.panic.assert_eq(result.groups[i].units.len(), 1usize);
+        std
+            .panic
+            .assert(
+                result.groups[i].kind.* matches .atomic_unit { pkg: _, module: _, decl: _, is_test: _ },
+            );
+    }
+    std
+        .panic
+        .assert(
+            result.groups[4usize].kind.* matches .atomic_unit { pkg: _, module: _, decl: _, is_test: true },
+        );
+    std.panic.assert_eq(result.groups[5usize].kind.*, .continuation_runtime);
     dump_cgu_plan(result.ref)
 }
 

@@ -10,11 +10,13 @@ pub use package_options.{InitKind, PackageOptions}
 pub use pipeline_session.prepare_pipeline_session;
 pub use query_output.coordinate;
 pub use requests.{
+    BackendKind,
     DriverCommand,
     DriverErr,
     DriverResponse,
     DumpStage,
     EvalMode,
+    HydrateMode,
     InspectKind,
     OutputFormat,
     PkgOpKind,
@@ -22,6 +24,7 @@ pub use requests.{
     QueryKind,
     SemanticRequest,
     SessionOptions,
+    TargetCpuProfile,
 }
 pub use resident.CheckStats;
 pub use rpc.serve_stdio;
@@ -37,6 +40,13 @@ use project;
 
 use acceptance;
 use codegen_cache;
+use native_attrs;
+use native_inline;
+use native_lower;
+use native_pipeline;
+use native_pipeline_tests;
+use native_rodata;
+use native_rt;
 use native_tests;
 use negative_tests;
 use overlay_tests;
