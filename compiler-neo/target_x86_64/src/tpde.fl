@@ -301,6 +301,11 @@ where
     used_avx2: bool,
     last_written_slot: ?usize,
     epilogue_label: LabelId,
+
+    -- Wave-4 `#300`: multi-output `region_out` stack-home table `(owner_slot, out_idx >= 1) -> rbp_off`.
+    region_extra_owner: Vec<usize, .A = A, .allocator = alloc>,
+    region_extra_idx: Vec<usize, .A = A, .allocator = alloc>,
+    region_extra_off: Vec<i32, .A = A, .allocator = alloc>,
 }
 
 impl TpdeCtx<A, alloc>
@@ -348,6 +353,29 @@ where
             self.slots.set(slot_idx, sl);
         }
         sl.frame_off
+    }
+
+    fn lookup_region_extra_off(*self, owner_slot: usize, out_idx: usize) -> ?i32 {
+        for i in 0usize..self.region_extra_owner.len() {
+            if
+                self.region_extra_owner.get(i).unwrap() == owner_slot
+                    and self.region_extra_idx.get(i).unwrap() == out_idx
+            {
+                return self.region_extra_off.get(i).unwrap();
+            }
+        }
+        null
+    }
+
+    fn ensure_region_extra_off(*self, owner_slot: usize, out_idx: usize) -> !AllocErr i32 {
+        if self.lookup_region_extra_off(owner_slot, out_idx) is off? do {
+            return off;
+        }
+        let off = self.alloc_frame_slot(8u32, 8u32);
+        self.region_extra_owner.try_push(owner_slot)!;
+        self.region_extra_idx.try_push(out_idx)!;
+        self.region_extra_off.try_push(off)!;
+        off
     }
 
     fn try_spill_reg(*self, reg: Gpr64) -> ![AllocErr, X86CodegenErr] void {
@@ -1321,6 +1349,68 @@ where
                             ctx.release_use(r_guard);
                             ctx.release_use(l_guard);
                             p_res!;
+                        },
+                        sub_op == 27u32 or sub_op == 28u32 => {
+                            -- `27=int_mulhi_u` (`mul r64 -> rdx`), `28=int_mulhi_s` (`imul r64 -> rdx`).
+                            let m_save = ctx.code.try_mov_rr64(Gpr64.r11, r_reg);
+                            ctx.regs.unlock_reg(d_guard);
+                            ctx.release_use(r_guard);
+                            ctx.release_use(l_guard);
+                            m_save!;
+                            ctx.try_spill_reg(Gpr64.rax)!;
+                            ctx.try_spill_reg(Gpr64.rdx)!;
+                            if l_reg != Gpr64.rax {
+                                ctx.code.try_mov_rr64(Gpr64.rax, l_reg)!;
+                            }
+                            if sub_op == 27u32 {
+                                ctx.code.try_mul_r64(Gpr64.r11)!;
+                            } else {
+                                ctx.code.try_imul_r64(Gpr64.r11)!;
+                            }
+                            ctx.bind_slot_reg(out_slot, Gpr64.rdx, true, false);
+                            ctx.last_written_slot.* = out_slot;
+                            continue;
+                        },
+                        sub_op == 29u32 or sub_op == 30u32 => {
+                            -- `29=int_mulhi_u32` (`(zext64(a)*zext64(b))>>u32`), `30=int_mulhi_s32` (`(sext64(a)*sext64(b))>>s32`).
+                            let r0 = if sub_op == 29u32 {
+                                ctx.code.try_mov_rr32(dst_reg, l_reg)
+                            } else {
+                                ctx.code.try_movsxd_rr(dst_reg, l_reg)
+                            }
+                            if r0 is error e do {
+                                ctx.regs.unlock_reg(d_guard);
+                                ctx.release_use(r_guard);
+                                ctx.release_use(l_guard);
+                                return error e;
+                            }
+                            let r1 = if sub_op == 29u32 {
+                                ctx.code.try_mov_rr32(Gpr64.r11, r_reg)
+                            } else {
+                                ctx.code.try_movsxd_rr(Gpr64.r11, r_reg)
+                            }
+                            if r1 is error e do {
+                                ctx.regs.unlock_reg(d_guard);
+                                ctx.release_use(r_guard);
+                                ctx.release_use(l_guard);
+                                return error e;
+                            }
+                            let r2 = ctx.code.try_imul_rr64(dst_reg, Gpr64.r11);
+                            if r2 is error e do {
+                                ctx.regs.unlock_reg(d_guard);
+                                ctx.release_use(r_guard);
+                                ctx.release_use(l_guard);
+                                return error e;
+                            }
+                            let r3 = if sub_op == 29u32 {
+                                ctx.code.try_shr_ri8(dst_reg, 32u8)
+                            } else {
+                                ctx.code.try_sar_ri8(dst_reg, 32u8)
+                            }
+                            ctx.regs.unlock_reg(d_guard);
+                            ctx.release_use(r_guard);
+                            ctx.release_use(l_guard);
+                            r3!;
                         },
                         sub_op == 23u32 => {
                             if not feats.avx2 {
@@ -2757,6 +2847,31 @@ where
                 }
             },
 
+            .region_out => {
+                -- Wave-4 `#300`: multi-output RVSDG projection (`val_in=[owner]`, `aux=[out_idx]`).
+                let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
+                let owner_v? = graph.packet_val_in(pkt, 0usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let out_idx = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+                let dst_reg = ctx.try_acquire_reg()!;
+                let d_guard = ctx.regs.lock_reg(dst_reg, out_slot.as(u32));
+                let l_res = if out_idx == 0usize {
+                    ctx.try_materialize_slot_into(ctx.val_slot_of(owner_v), dst_reg)
+                } else {
+                    if ctx.lookup_region_extra_off(ctx.val_slot_of(owner_v), out_idx) is off? do {
+                        map_tpde_enc(ctx.code.try_mov_rm64(dst_reg, MemAddr.disp(Gpr64.rbp, off)))
+                    } else {
+                        ctx.regs.unlock_reg(d_guard);
+                        return error X86CodegenErr.MalformedFlowGraph;
+                    }
+                }
+                ctx.regs.unlock_reg(d_guard);
+                l_res!;
+                ctx.bind_slot_reg(out_slot, dst_reg, true, false);
+                ctx.last_written_slot.* = out_slot;
+            },
+
             .gamma_branch => {
                 let pkt? = graph.decode_packet(nid) else { return error X86CodegenErr.MalformedFlowGraph; }
                 let else_lbl = map_tpde_enc(ctx.code.try_alloc_label())!;
@@ -2789,17 +2904,19 @@ where
                                 try_emit_region_fused(graph, then_rid, ctx)!;
                                 then_touched = true;
                             }
-                            if trow.results.len_usize() >= 1usize {
-                                if graph.extra_word(trow.results.start_usize()) is tw? do {
+                            for ri in 0usize..trow.results.len_usize() {
+                                if graph.extra_word(trow.results.start_usize() + ri) is tw? do {
                                     if FlowValId.new(tw) is tfv? do {
+                                        let dest_off = if ri == 0usize {
+                                            merge_off
+                                        } else {
+                                            ctx.ensure_region_extra_off(out_slot, ri)!
+                                        }
                                         ctx.try_materialize_slot_into(ctx.val_slot_of(tfv), Gpr64.r11)!;
                                         map_tpde_enc(
                                             ctx
                                                 .code
-                                                .try_mov_mr64(
-                                                    MemAddr.disp(Gpr64.rbp, merge_off),
-                                                    Gpr64.r11,
-                                                ),
+                                                .try_mov_mr64(MemAddr.disp(Gpr64.rbp, dest_off), Gpr64.r11),
                                         )!;
                                     }
                                 }
@@ -2823,17 +2940,19 @@ where
                                 try_emit_region_fused(graph, else_rid, ctx)!;
                                 else_touched = true;
                             }
-                            if erow.results.len_usize() >= 1usize {
-                                if graph.extra_word(erow.results.start_usize()) is ew? do {
+                            for ri in 0usize..erow.results.len_usize() {
+                                if graph.extra_word(erow.results.start_usize() + ri) is ew? do {
                                     if FlowValId.new(ew) is efv? do {
+                                        let dest_off = if ri == 0usize {
+                                            merge_off
+                                        } else {
+                                            ctx.ensure_region_extra_off(out_slot, ri)!
+                                        }
                                         ctx.try_materialize_slot_into(ctx.val_slot_of(efv), Gpr64.r11)!;
                                         map_tpde_enc(
                                             ctx
                                                 .code
-                                                .try_mov_mr64(
-                                                    MemAddr.disp(Gpr64.rbp, merge_off),
-                                                    Gpr64.r11,
-                                                ),
+                                                .try_mov_mr64(MemAddr.disp(Gpr64.rbp, dest_off), Gpr64.r11),
                                         )!;
                                     }
                                 }
@@ -2937,14 +3056,17 @@ where
                     let arm_rid = arm_rids.get(ci).unwrap();
                     try_emit_region_fused(graph, arm_rid, ctx)!;
                     if graph.region_row(arm_rid) is arow? do {
-                        if arow.results.len_usize() >= 1usize {
-                            if graph.extra_word(arow.results.start_usize()) is aw? do {
+                        for ri in 0usize..arow.results.len_usize() {
+                            if graph.extra_word(arow.results.start_usize() + ri) is aw? do {
                                 if FlowValId.new(aw) is afv? do {
+                                    let dest_off = if ri == 0usize {
+                                        merge_off
+                                    } else {
+                                        ctx.ensure_region_extra_off(out_slot, ri)!
+                                    }
                                     ctx.try_materialize_slot_into(ctx.val_slot_of(afv), Gpr64.r11)!;
                                     map_tpde_enc(
-                                        ctx
-                                            .code
-                                            .try_mov_mr64(MemAddr.disp(Gpr64.rbp, merge_off), Gpr64.r11),
+                                        ctx.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, dest_off), Gpr64.r11),
                                     )!;
                                 }
                             }
@@ -2963,14 +3085,17 @@ where
                     }
                     try_emit_region_fused(graph, drid, ctx)!;
                     if graph.region_row(drid) is drow? do {
-                        if drow.results.len_usize() >= 1usize {
-                            if graph.extra_word(drow.results.start_usize()) is dw? do {
+                        for ri in 0usize..drow.results.len_usize() {
+                            if graph.extra_word(drow.results.start_usize() + ri) is dw? do {
                                 if FlowValId.new(dw) is dfv? do {
+                                    let dest_off = if ri == 0usize {
+                                        merge_off
+                                    } else {
+                                        ctx.ensure_region_extra_off(out_slot, ri)!
+                                    }
                                     ctx.try_materialize_slot_into(ctx.val_slot_of(dfv), Gpr64.r11)!;
                                     map_tpde_enc(
-                                        ctx
-                                            .code
-                                            .try_mov_mr64(MemAddr.disp(Gpr64.rbp, merge_off), Gpr64.r11),
+                                        ctx.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, dest_off), Gpr64.r11),
                                     )!;
                                 }
                             }
@@ -3081,6 +3206,32 @@ where
                 }
                 map_tpde_enc(ctx.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, pred_save_off), Gpr64.r11))!;
 
+                -- 2b. Save any extra non-loop-carried `results[1 + ri]` (`ri >= n_args`) BEFORE Step 3
+                --     overwrites `body_row.args` home slots/pinned regs (so references to `args[k]` stay intact).
+                if res_len > 1usize and res_len - 1usize > n_args {
+                    for ri in n_args..(res_len - 1usize) {
+                        if graph.extra_word(res_base + 1usize + ri) is res_raw? do {
+                            if FlowValId.new(res_raw) is res_fv? do {
+                                let dest_off = if ri == 0usize {
+                                    ctx.try_ensure_slot(out_slot)!;
+                                    var oslot = ctx.slots.get(out_slot).unwrap();
+                                    if oslot.frame_off == 0i32 {
+                                        oslot.frame_off = ctx.alloc_frame_slot(8u32, 8u32);
+                                        ctx.slots.set(out_slot, oslot);
+                                    }
+                                    oslot.frame_off
+                                } else {
+                                    ctx.ensure_region_extra_off(out_slot, ri)!
+                                }
+                                ctx.try_materialize_slot_into(ctx.val_slot_of(res_fv), Gpr64.r11)!;
+                                map_tpde_enc(
+                                    ctx.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, dest_off), Gpr64.r11),
+                                )!;
+                            }
+                        }
+                    }
+                }
+
                 -- 3. Parallel-copy-safe write-back of `body_row.results[1..1+n_args]` into `body_row.args`:
                 --    stage into home stack slots first, then reload pinned regs, while pinned regs stay fixed!
                 if n_args > 0usize and res_len > 1usize {
@@ -3143,23 +3294,35 @@ where
                     }
                 }
 
-                -- 5. Bind loop output value (`out_slot`) from `body_row.args[0]` when loop produces results.
+                -- 5. Bind loop output values (`out_slot` + `region_out` `1..carried`) from updated `body_row.args`.
                 if n_args > 0usize and res_len > 1usize {
-                    if graph.extra_word(body_row.args.start_usize()) is arg0_raw? do {
-                        if FlowValId.new(arg0_raw) is arg0_fv? do {
-                            ctx.try_ensure_slot(out_slot)!;
-                            var oslot = ctx.slots.get(out_slot).unwrap();
-                            if oslot.frame_off == 0i32 {
-                                oslot.frame_off = ctx.alloc_frame_slot(8u32, 8u32);
-                                ctx.slots.set(out_slot, oslot);
+                    let carried = n_args.min(res_len - 1usize);
+                    for ri in 0usize..carried {
+                        if graph.extra_word(body_row.args.start_usize() + ri) is arg_raw? do {
+                            if FlowValId.new(arg_raw) is arg_fv? do {
+                                let dest_off = if ri == 0usize {
+                                    ctx.try_ensure_slot(out_slot)!;
+                                    var oslot = ctx.slots.get(out_slot).unwrap();
+                                    if oslot.frame_off == 0i32 {
+                                        oslot.frame_off = ctx.alloc_frame_slot(8u32, 8u32);
+                                        ctx.slots.set(out_slot, oslot);
+                                    }
+                                    oslot.frame_off
+                                } else {
+                                    ctx.ensure_region_extra_off(out_slot, ri)!
+                                }
+                                ctx.try_materialize_slot_into(ctx.val_slot_of(arg_fv), Gpr64.r11)!;
+                                map_tpde_enc(
+                                    ctx.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, dest_off), Gpr64.r11),
+                                )!;
+                                if ri == 0usize {
+                                    ctx.last_written_slot.* = out_slot;
+                                }
                             }
-                            ctx.try_materialize_slot_into(ctx.val_slot_of(arg0_fv), Gpr64.r11)!;
-                            map_tpde_enc(
-                                ctx.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, oslot.frame_off), Gpr64.r11),
-                            )!;
-                            ctx.last_written_slot.* = out_slot;
                         }
                     }
+                } else if res_len > 1usize {
+                    ctx.last_written_slot.* = out_slot;
                 }
             },
 
@@ -3299,6 +3462,9 @@ where
         used_avx2: false,
         last_written_slot: null,
         epilogue_label: epilogue_label,
+        region_extra_owner: Vec<usize, .A = A, .allocator = alloc>.new(),
+        region_extra_idx: Vec<usize, .A = A, .allocator = alloc>.new(),
+        region_extra_off: Vec<i32, .A = A, .allocator = alloc>.new(),
     }
 
     -- Pass 1: O(N) Pre-Analysis

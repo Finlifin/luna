@@ -335,6 +335,25 @@ where
             }
         },
 
+        .mov_rr32 => {
+            -- Always emit even when `dst == src` because `mov r32, r32` zero-extends bits 32..63!
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
+            code.try_mov_rr32(dst, src)!;
+        },
+
+        .mulhi_u64 => {
+            -- `ops = [fixed_def(rdx), fixed_use(rax), use_reg(rhs), clobber(rax)]`.
+            let rhs = resolve_operand_gpr(func, ops[2usize].*)!;
+            code.try_mul_r64(rhs)!;
+        },
+
+        .mulhi_s64 => {
+            -- `ops = [fixed_def(rdx), fixed_use(rax), use_reg(rhs), clobber(rax)]`.
+            let rhs = resolve_operand_gpr(func, ops[2usize].*)!;
+            code.try_imul_r64(rhs)!;
+        },
+
         .mov_ri32 => {
             let dst = resolve_operand_gpr(func, ops[0usize].*)!;
             let imm = ops[1usize].*.payload;
@@ -855,6 +874,53 @@ where
 }
 
 {-
+    Return `true` iff every intervening block `k in start_bi..target_bi` emits zero
+    machine bytes (no alignment padding, no non-noop edits/edge copies, and at most a
+    single fallthrough `.jmp` staying within `(k, target_bi]`), so a trailing `.jmp`
+    to `target_bi` is a true zero-offset fallthrough and can be elided cleanly.
+-}
+fn is_empty_fallthrough_chain(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    start_bi: usize,
+    target_bi: usize,
+) -> bool
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    return false while target_bi < start_bi or target_bi > func.block_count();
+    for k in start_bi..target_bi {
+        let bk? = MachBlockId.from_index(k) else { return false; }
+        let bmeta? = func.blocks.get(k) else { return false; }
+        return false while bmeta.align_bytes >= 16u8 or (bmeta.is_loop_header and not bmeta.is_cold);
+        for ei in 0usize..func.edits.len() {
+            let ed = func.edits.get(ei).unwrap();
+            return false while ed.block == bk and ed.src != ed.dst;
+        }
+        for ci in 0usize..func.edge_copies.len() {
+            let ec = func.edge_copies.get(ci).unwrap();
+            return false while ec.from_block == bk and ec.src != ec.dst;
+        }
+        let is_s = func.block_inst_slice(bk);
+        if is_s.len() > 1usize {
+            return false;
+        }
+        if is_s.len() == 1usize {
+            let row? = func.inst_row(is_s[0usize].*) else { return false; }
+            let op? = X86MachOp.from_code(row.opcode) else { return false; }
+            return false while op != .jmp or not row.flags.is_terminator;
+            let ops = func.inst_operands(is_s[0usize].*);
+            return false while ops.len() == 0usize;
+            let tbb? = ops[0usize].*.as_block() else { return false; }
+            let ti = tbb.index();
+            return false while ti <= k or ti > target_bi;
+        }
+    }
+    true
+}
+
+{-
     Track 2 post-RA emission entry point:
     computes frame layout (enforcing `CertifiedBound`), encodes every `MachBlock`
     with IPRA shrink patch points, and packages a canonical `.flprod` `CguProduct`.
@@ -1009,6 +1075,15 @@ where
                             if ec.from_block == b_id and ec.to_block == target_bb {
                                 try_emit_phys_move(func, code.ref, ec.src, ec.dst, ec.reg_class)!;
                             }
+                        }
+
+                        -- Wave-4 `#299` Item 4: elide zero-offset fallthrough `jmp` to the next block
+                        -- (or across a chain of empty coalesced fallthrough blocks).
+                        if
+                            pos + 1usize == inst_slice.len()
+                                and is_empty_fallthrough_chain(func, bi + 1usize, target_bb.index())
+                        {
+                            handled_term_with_edge_split = true;
                         }
                     }
                 } else if

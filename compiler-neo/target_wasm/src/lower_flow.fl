@@ -89,6 +89,11 @@ where
     saved_sp_local: ?WasmLocalId,
     frame_base_local: ?WasmLocalId,
     frame_cursor: u32,
+
+    -- Wave-4 `#300`: multi-output `region_out` local table `(owner_slot, out_idx >= 1) -> WasmLocalId`.
+    region_extra_owner: Vec<usize, .A = A, .allocator = allocator>,
+    region_extra_idx: Vec<usize, .A = A, .allocator = allocator>,
+    region_extra_local: Vec<WasmLocalId, .A = A, .allocator = allocator>,
 }
 
 impl WasmLowerCtx<.A = A, .allocator = alloc>
@@ -228,6 +233,71 @@ where
             Self.try_bind_in_table(self.arg_to_local, fv.slot_index(), local)
         } else {
             Self.try_bind_in_table(self.node_to_local, fv.slot_index(), local)
+        }
+    }
+
+    fn lookup_region_extra_local(*self, owner_slot: usize, out_idx: usize) -> ?WasmLocalId {
+        for i in 0usize..self.region_extra_owner.len() {
+            if
+                self.region_extra_owner.get(i).unwrap() == owner_slot
+                    and self.region_extra_idx.get(i).unwrap() == out_idx
+            {
+                return self.region_extra_local.get(i).unwrap();
+            }
+        }
+        null
+    }
+
+    fn try_ensure_region_extra_local(
+        *self,
+        body: *WasmFuncBody<.A = A, .allocator = alloc>,
+        owner_slot: usize,
+        out_idx: usize,
+    ) -> ![AllocErr, WasmErr] WasmLocalId {
+        if self.lookup_region_extra_local(owner_slot, out_idx) is loc? do {
+            return loc;
+        }
+        let loc = body.try_alloc_local(ValType.i64)!;
+        self.region_extra_owner.try_push(owner_slot)!;
+        self.region_extra_idx.try_push(out_idx)!;
+        self.region_extra_local.try_push(loc)!;
+        loc
+    }
+}
+
+fn try_copy_region_results_to_owner(
+    graph: *FlowGraph<.A = GA, .allocator = ga>,
+    rid: FlowRegionId,
+    owner_nid: FlowNodeId,
+    body: *WasmFuncBody<.A = A, .allocator = alloc>,
+    ctx: *WasmLowerCtx<.A = A, .allocator = alloc>,
+) -> ![AllocErr, WasmErr] void
+where
+    GA: Type,
+    requires GA :- Allocator,
+    quote ga: lift *GA,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if graph.region_row(rid) is rrow? do {
+        let n_res = rrow.results.len_usize();
+        for ri in 0usize..n_res {
+            if graph.extra_word(rrow.results.start_usize() + ri) is raw_v? do {
+                if FlowValId.new(raw_v) is rv? do {
+                    let src_loc = ctx.try_ensure_val(body, rv)!;
+                    let dst_loc = if ri == 0usize {
+                        ctx.try_ensure_node_out(body, owner_nid)!
+                    } else {
+                        ctx.try_ensure_region_extra_local(body, owner_nid.index(), ri)!
+                    }
+                    body.try_local_get(src_loc)!;
+                    body.try_local_set(dst_loc)!;
+                    if ri == 0usize {
+                        ctx.last_written.* = dst_loc;
+                    }
+                }
+            }
         }
     }
 }
@@ -496,6 +566,135 @@ where
                         body.try_op(WasmOp.end)!;
                         body.try_op(WasmOp.end)!;
                         body.try_local_get(res_tmp)!;
+                    },
+                    sub_op == 27u32 or sub_op == 28u32 => {
+                        -- `27=int_mulhi_u` (64x64 unsigned -> hi64 via exact 32-bit partial products),
+                        -- `28=int_mulhi_s` (`mulhi_u(a, b) - ((a >>s 63) & b) - ((b >>s 63) & a)`).
+                        let rhs_v? = graph.packet_val_in(pkt, 1usize) else {
+                            return error WasmErr.MalformedFlowGraph;
+                        }
+                        let r_loc = ctx.try_ensure_val(body, rhs_v)!;
+                        let a_lo = body.try_alloc_local(ValType.i64)!;
+                        let a_hi = body.try_alloc_local(ValType.i64)!;
+                        let b_lo = body.try_alloc_local(ValType.i64)!;
+                        let b_hi = body.try_alloc_local(ValType.i64)!;
+                        let p0 = body.try_alloc_local(ValType.i64)!;
+                        let p1 = body.try_alloc_local(ValType.i64)!;
+                        let p2 = body.try_alloc_local(ValType.i64)!;
+                        let mid = body.try_alloc_local(ValType.i64)!;
+
+                        body.try_local_get(l_loc)!;
+                        body.try_i64_const(0xFFFF_FFFFi64)!;
+                        body.try_op(WasmOp.i64_and)!;
+                        body.try_local_set(a_lo)!;
+                        body.try_local_get(l_loc)!;
+                        body.try_i64_const(32i64)!;
+                        body.try_op(WasmOp.i64_shr_u)!;
+                        body.try_local_set(a_hi)!;
+
+                        body.try_local_get(r_loc)!;
+                        body.try_i64_const(0xFFFF_FFFFi64)!;
+                        body.try_op(WasmOp.i64_and)!;
+                        body.try_local_set(b_lo)!;
+                        body.try_local_get(r_loc)!;
+                        body.try_i64_const(32i64)!;
+                        body.try_op(WasmOp.i64_shr_u)!;
+                        body.try_local_set(b_hi)!;
+
+                        -- p0 = a_lo * b_lo; p1 = a_lo * b_hi; p2 = a_hi * b_lo
+                        body.try_local_get(a_lo)!;
+                        body.try_local_get(b_lo)!;
+                        body.try_op(WasmOp.i64_mul)!;
+                        body.try_local_set(p0)!;
+
+                        body.try_local_get(a_lo)!;
+                        body.try_local_get(b_hi)!;
+                        body.try_op(WasmOp.i64_mul)!;
+                        body.try_local_set(p1)!;
+
+                        body.try_local_get(a_hi)!;
+                        body.try_local_get(b_lo)!;
+                        body.try_op(WasmOp.i64_mul)!;
+                        body.try_local_set(p2)!;
+
+                        -- mid = (p0 >>u 32) + (p1 & 0xFFFFFFFF) + (p2 & 0xFFFFFFFF)
+                        body.try_local_get(p0)!;
+                        body.try_i64_const(32i64)!;
+                        body.try_op(WasmOp.i64_shr_u)!;
+                        body.try_local_get(p1)!;
+                        body.try_i64_const(0xFFFF_FFFFi64)!;
+                        body.try_op(WasmOp.i64_and)!;
+                        body.try_op(WasmOp.i64_add)!;
+                        body.try_local_get(p2)!;
+                        body.try_i64_const(0xFFFF_FFFFi64)!;
+                        body.try_op(WasmOp.i64_and)!;
+                        body.try_op(WasmOp.i64_add)!;
+                        body.try_local_set(mid)!;
+
+                        -- hi_u = (a_hi * b_hi) + (p1 >>u 32) + (p2 >>u 32) + (mid >>u 32)
+                        body.try_local_get(a_hi)!;
+                        body.try_local_get(b_hi)!;
+                        body.try_op(WasmOp.i64_mul)!;
+                        body.try_local_get(p1)!;
+                        body.try_i64_const(32i64)!;
+                        body.try_op(WasmOp.i64_shr_u)!;
+                        body.try_op(WasmOp.i64_add)!;
+                        body.try_local_get(p2)!;
+                        body.try_i64_const(32i64)!;
+                        body.try_op(WasmOp.i64_shr_u)!;
+                        body.try_op(WasmOp.i64_add)!;
+                        body.try_local_get(mid)!;
+                        body.try_i64_const(32i64)!;
+                        body.try_op(WasmOp.i64_shr_u)!;
+                        body.try_op(WasmOp.i64_add)!;
+
+                        if sub_op == 28u32 {
+                            -- Subtract sign corrections for signed 64x64->hi64: `- ((a >>s 63) & b) - ((b >>s 63) & a)`
+                            body.try_local_get(l_loc)!;
+                            body.try_i64_const(63i64)!;
+                            body.try_op(WasmOp.i64_shr_s)!;
+                            body.try_local_get(r_loc)!;
+                            body.try_op(WasmOp.i64_and)!;
+                            body.try_op(WasmOp.i64_sub)!;
+                            body.try_local_get(r_loc)!;
+                            body.try_i64_const(63i64)!;
+                            body.try_op(WasmOp.i64_shr_s)!;
+                            body.try_local_get(l_loc)!;
+                            body.try_op(WasmOp.i64_and)!;
+                            body.try_op(WasmOp.i64_sub)!;
+                        }
+                    },
+                    sub_op == 29u32 => {
+                        -- `29=int_mulhi_u32`: `(zext64(u32(a)) * zext64(u32(b))) >>u 32`.
+                        let rhs_v? = graph.packet_val_in(pkt, 1usize) else {
+                            return error WasmErr.MalformedFlowGraph;
+                        }
+                        let r_loc = ctx.try_ensure_val(body, rhs_v)!;
+                        body.try_local_get(l_loc)!;
+                        body.try_i64_const(0xFFFF_FFFFi64)!;
+                        body.try_op(WasmOp.i64_and)!;
+                        body.try_local_get(r_loc)!;
+                        body.try_i64_const(0xFFFF_FFFFi64)!;
+                        body.try_op(WasmOp.i64_and)!;
+                        body.try_op(WasmOp.i64_mul)!;
+                        body.try_i64_const(32i64)!;
+                        body.try_op(WasmOp.i64_shr_u)!;
+                    },
+                    sub_op == 30u32 => {
+                        -- `30=int_mulhi_s32`: `(sext64(i32(a)) * sext64(i32(b))) >>s 32`.
+                        let rhs_v? = graph.packet_val_in(pkt, 1usize) else {
+                            return error WasmErr.MalformedFlowGraph;
+                        }
+                        let r_loc = ctx.try_ensure_val(body, rhs_v)!;
+                        body.try_local_get(l_loc)!;
+                        body.try_op(WasmOp.i32_wrap_i64)!;
+                        body.try_op(WasmOp.i64_extend_i32_s)!;
+                        body.try_local_get(r_loc)!;
+                        body.try_op(WasmOp.i32_wrap_i64)!;
+                        body.try_op(WasmOp.i64_extend_i32_s)!;
+                        body.try_op(WasmOp.i64_mul)!;
+                        body.try_i64_const(32i64)!;
+                        body.try_op(WasmOp.i64_shr_s)!;
                     },
                     else => {
                         let wop? = map_int_binop_to_wasm(sub_op) else {
@@ -1323,6 +1522,27 @@ where
                 ctx.last_written.* = dst;
             },
 
+            .region_out => {
+                -- Wave-4 `#300`: multi-output RVSDG projection (`val_in=[owner]`, `aux=[out_idx]`).
+                let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
+                let owner_v? = graph.packet_val_in(pkt, 0usize) else {
+                    return error WasmErr.MalformedFlowGraph;
+                }
+                let out_idx = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+                let src_loc = if out_idx == 0usize {
+                    ctx.try_ensure_val(body, owner_v)!
+                } else {
+                    let found? = ctx.lookup_region_extra_local(owner_v.slot_index(), out_idx) else {
+                        return error WasmErr.MalformedFlowGraph;
+                    }
+                    found
+                }
+                let dst = ctx.try_ensure_node_out(body, nid)!;
+                body.try_local_get(src_loc)!;
+                body.try_local_set(dst)!;
+                ctx.last_written.* = dst;
+            },
+
             {- Direct 1-to-1 structured RVSDG `Gamma` -> Wasm `if`/`else`/`end` (zero Relooper). -}
             .gamma_branch => {
                 let pkt? = graph.decode_packet(nid) else { return error WasmErr.MalformedFlowGraph; }
@@ -1339,12 +1559,14 @@ where
                 if graph.packet_aux(pkt, 0usize) is r0_raw? do {
                     if FlowRegionId.new(r0_raw) is then_rid? do {
                         try_lower_region(graph, then_rid, body, ctx)!;
+                        try_copy_region_results_to_owner(graph, then_rid, nid, body, ctx)!;
                     }
                 }
                 if graph.packet_aux(pkt, 1usize) is r1_raw? do {
                     if FlowRegionId.new(r1_raw) is else_rid? do {
                         body.try_op(WasmOp.else_op)!;
                         try_lower_region(graph, else_rid, body, ctx)!;
+                        try_copy_region_results_to_owner(graph, else_rid, nid, body, ctx)!;
                     }
                 }
                 body.try_op(WasmOp.end)!;
@@ -1369,6 +1591,7 @@ where
                     if default_raw != 0u32 {
                         if FlowRegionId.new(default_raw) is def_rid? do {
                             try_lower_region(graph, def_rid, body, ctx)!;
+                            try_copy_region_results_to_owner(graph, def_rid, nid, body, ctx)!;
                         } else {
                             return error WasmErr.MalformedFlowGraph;
                         }
@@ -1444,6 +1667,7 @@ where
                             if graph.packet_aux(pkt, 3usize + ci * 2usize) is arm_raw? do {
                                 if FlowRegionId.new(arm_raw) is arm_rid? do {
                                     try_lower_region(graph, arm_rid, body, ctx)!;
+                                    try_copy_region_results_to_owner(graph, arm_rid, nid, body, ctx)!;
                                 }
                             }
                             let remaining = (total_arms - 1usize - ci).as(u32);
@@ -1456,6 +1680,7 @@ where
                         if default_raw != 0u32 {
                             if FlowRegionId.new(default_raw) is def_rid? do {
                                 try_lower_region(graph, def_rid, body, ctx)!;
+                                try_copy_region_results_to_owner(graph, def_rid, nid, body, ctx)!;
                             }
                         } else {
                             body.try_op(WasmOp.unreachable)!;
@@ -1476,6 +1701,7 @@ where
                             if graph.packet_aux(pkt, 3usize + ci * 2usize) is arm_raw? do {
                                 if FlowRegionId.new(arm_raw) is arm_rid? do {
                                     try_lower_region(graph, arm_rid, body, ctx)!;
+                                    try_copy_region_results_to_owner(graph, arm_rid, nid, body, ctx)!;
                                 }
                             }
                             body.try_br(1u32)!;
@@ -1485,6 +1711,7 @@ where
                         if default_raw != 0u32 {
                             if FlowRegionId.new(default_raw) is def_rid? do {
                                 try_lower_region(graph, def_rid, body, ctx)!;
+                                try_copy_region_results_to_owner(graph, def_rid, nid, body, ctx)!;
                             }
                         } else {
                             body.try_op(WasmOp.unreachable)!;
@@ -1536,9 +1763,32 @@ where
 
                 try_lower_region(graph, body_rid, body, ctx)!;
 
-                -- Capture tail-controlled RVSDG Theta predicate (`results[0]`) BEFORE overwriting `args`!
+                -- Capture tail-controlled RVSDG Theta predicate (`results[0]`) and any non-carried
+                -- extra outputs (`results[1 + ri]` for `ri >= carried`) BEFORE overwriting `args`!
                 let res_len = body_row.results.len_usize();
                 let res_base = body_row.results.start_usize();
+                let carried = if n_args > 0usize and res_len > 1usize {
+                    n_args.min(res_len - 1usize)
+                } else {
+                    0usize
+                }
+                let out_loc = ctx.try_ensure_node_out(body, nid)!;
+                if res_len > 1usize and res_len - 1usize > carried {
+                    for ri in carried..(res_len - 1usize) {
+                        if graph.extra_word(res_base + 1usize + ri) is res_raw? do {
+                            if FlowValId.new(res_raw) is res_fv? do {
+                                let src_loc = ctx.try_ensure_val(body, res_fv)!;
+                                let dst_loc = if ri == 0usize {
+                                    out_loc
+                                } else {
+                                    ctx.try_ensure_region_extra_local(body, nid.index(), ri)!
+                                }
+                                body.try_local_get(src_loc)!;
+                                body.try_local_set(dst_loc)!;
+                            }
+                        }
+                    }
+                }
                 var pred_loc = ctx.last_written.*;
                 if res_len > 0usize {
                     if graph.extra_word(res_base) is pred_raw? do {
@@ -1551,11 +1801,6 @@ where
 
                 -- Parallel backedge update (`results[1..1+carried]` -> `args[0..carried]`), pushed above
                 -- `pred_loc` and popped in reverse order so original `pred_loc` stays on top for `br_if 0`.
-                let carried = if n_args > 0usize and res_len > 1usize {
-                    n_args.min(res_len - 1usize)
-                } else {
-                    0usize
-                }
                 if carried > 0usize {
                     for ai in 0usize..carried {
                         let res_raw? = graph.extra_word(res_base + 1usize + ai) else {
@@ -1590,16 +1835,27 @@ where
                 ctx.nesting_depth.* -= 2u32;
                 ctx.loop_break_depth.* = prev_break;
 
-                -- Bind `theta_loop`'s own output local from `args[0]` (or `last_written`).
-                let out_loc = ctx.try_ensure_node_out(body, nid)!;
+                -- Bind `theta_loop`'s primary output (`args[0]`) and extra `region_out` locals (`1..carried`).
                 if carried > 0usize {
-                    let arg0_raw? = graph.extra_word(arg_base) else {
-                        return error WasmErr.MalformedFlowGraph;
+                    for ri in 0usize..carried {
+                        let arg_raw? = graph.extra_word(arg_base + ri) else {
+                            return error WasmErr.MalformedFlowGraph;
+                        }
+                        let arg_fv? = FlowValId.new(arg_raw) else {
+                            return error WasmErr.MalformedFlowGraph;
+                        }
+                        let arg_loc = ctx.try_ensure_val(body, arg_fv)!;
+                        let dst_loc = if ri == 0usize {
+                            out_loc
+                        } else {
+                            ctx.try_ensure_region_extra_local(body, nid.index(), ri)!
+                        }
+                        body.try_local_get(arg_loc)!;
+                        body.try_local_set(dst_loc)!;
                     }
-                    let arg0_fv? = FlowValId.new(arg0_raw) else { return error WasmErr.MalformedFlowGraph; }
-                    let arg0_loc = ctx.try_ensure_val(body, arg0_fv)!;
-                    body.try_local_get(arg0_loc)!;
-                    body.try_local_set(out_loc)!;
+                    ctx.last_written.* = out_loc;
+                } else if res_len > 1usize {
+                    -- `out_loc` was already populated from `results[1]` (with `ri == 0`) before the backedge.
                     ctx.last_written.* = out_loc;
                 } else {
                     body.try_local_get(ctx.last_written.*)!;
@@ -1799,6 +2055,9 @@ where
         saved_sp_local: saved_sp_local,
         frame_base_local: frame_base_local,
         frame_cursor: 0u32,
+        region_extra_owner: Vec<usize, .A = A, .allocator = alloc>.new(),
+        region_extra_idx: Vec<usize, .A = A, .allocator = alloc>.new(),
+        region_extra_local: Vec<WasmLocalId, .A = A, .allocator = alloc>.new(),
     }
 
     -- Bind root region args directly to Wasm parameter locals 0..param_count

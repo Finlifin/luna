@@ -374,6 +374,18 @@ where
         deliver_alloc<alloc>(self.try_mov_rr64(dst, src))
     }
 
+    pub fn try_mov_rr32(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_alu_rr(false, 0x89u8, dst, src)
+    }
+
     pub fn mov_rr32(*self, dst: Gpr64, src: Gpr64) -> !DecideAllocErr(alloc) void
     where
         outcomes
@@ -383,7 +395,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        deliver_alloc<alloc>(self.try_alu_rr(false, 0x89u8, dst, src))
+        deliver_alloc<alloc>(self.try_mov_rr32(dst, src))
     }
 
     pub fn try_mov_ri32(*self, dst: Gpr64, imm: u32) -> !AllocErr void
@@ -1129,6 +1141,56 @@ where
                 and system(),
     {
         self.try_unary_f7(true, 2, dst)
+    }
+
+    -- Intel SDM: `REX.W + F7 /4` (`MUL r/m64`: `RDX:RAX := unsigned RAX * r/m64`).
+    pub fn try_mul_r64(*self, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_unary_f7(true, 4, src)
+    }
+
+    pub fn mul_r64(*self, src: Gpr64) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_mul_r64(src))
+    }
+
+    -- Intel SDM: `REX.W + F7 /5` (`IMUL r/m64`: `RDX:RAX := signed RAX * r/m64`).
+    pub fn try_imul_r64(*self, src: Gpr64) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_unary_f7(true, 5, src)
+    }
+
+    pub fn imul_r64(*self, src: Gpr64) -> !DecideAllocErr(alloc) void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        deliver_alloc<alloc>(self.try_imul_r64(src))
     }
 
     pub fn try_div_r64(*self, divisor: Gpr64) -> !AllocErr void
