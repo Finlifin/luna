@@ -6,7 +6,7 @@
 use closures.Frame;
 use input.UnitInput;
 use luna_base.{CompilerDiag, DeclId, DiagCode, ItemRelSpan, SymId, emit_diag}
-use luna_body_ir.{ExprId, LocalIdx, LocalMeta, RawOp}
+use luna_body_ir.{ExprId, LocalIdx, LocalMeta, MatchArm, RawOp, RawPatOp, VariantDomain, pack2}
 use luna_fcu.{Fcu, PerThread}
 use luna_hir.{HirExprTag, HirNode, HirNodeId, HirOwnerRecord}
 use luna_pool.{RawTermTag, TermId, TypeRef}
@@ -26,6 +26,24 @@ fn encoded(value: ?ExprId) -> u32 =
 struct ComptimeOwner {}
 
 struct RuntimeOwner {}
+
+struct NullCheck {
+    expr: ExprId,
+    slot: LocalIdx,
+    version: u32,
+    non_null_on_true: bool,
+    inner: TypeRef,
+}
+
+derive Clone, Copy for NullCheck;
+
+struct OccurrenceFact {
+    slot: LocalIdx,
+    version: u32,
+    refined: TypeRef,
+}
+
+derive Clone, Copy for OccurrenceFact;
 
 struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     pt: *PerThread<fc>,
@@ -77,8 +95,13 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     freezing_view: bool = false,
     in_ensures: bool = false,
     place_site: ?HirNodeId = null,
+    direct_callee: ?HirNodeId = null,
     unsafe_scope: ?usize = null,
     template_exit: ?LocalIdx = null,
+    local_versions: Vec<u32> = Vec<u32>.new(),
+    aliased_locals: Vec<bool> = Vec<bool>.new(),
+    null_checks: Vec<NullCheck> = Vec<NullCheck>.new(),
+    occurrence_facts: Vec<OccurrenceFact> = Vec<OccurrenceFact>.new(),
 
     impl use cmtt.code;
     impl use expr_stage.staged;
@@ -165,6 +188,9 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn emit(*self, n: HirNode, op: RawOp, data: u64, result: TypeRef) -> ExprId {
         if op == RawOp.address_of {
             let place = ExprId.new(data.as(u32)).unwrap();
+            if self.root_local(place) is slot? do {
+                self.mark_aliased(slot);
+            }
             if self.borrowed_address(n, place, result) is address? do {
                 return address;
             }
@@ -225,10 +251,103 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         binder.ref.function(row.node, row.modifiers, false)
     }
 
+    fn local_version(*self, slot: LocalIdx) -> u32 {
+        let idx = slot.index();
+        return 0u32 while idx >= self.local_versions.len();
+        self.local_versions[idx].*
+    }
+
+    fn bump_local(*self, slot: LocalIdx) {
+        let idx = slot.index();
+        while self.local_versions.len() <= idx {
+            self.local_versions.push(0u32);
+        }
+        self.local_versions[idx].* = self.local_versions[idx].*.wrapping_add(1u32);
+    }
+
+    fn mark_aliased(*self, slot: LocalIdx) {
+        let idx = slot.index();
+        while self.aliased_locals.len() <= idx {
+            self.aliased_locals.push(false);
+        }
+        self.aliased_locals[idx].* = true;
+    }
+
+    fn bump_aliased(*self) {
+        for idx in 0usize..self.aliased_locals.len() {
+            continue while not self.aliased_locals[idx].*;
+            while self.local_versions.len() <= idx {
+                self.local_versions.push(0u32);
+            }
+            self.local_versions[idx].* = self.local_versions[idx].*.wrapping_add(1u32);
+        }
+    }
+
+    fn root_local(*self, start: ExprId) -> ?LocalIdx {
+        let body = self.unit.*.body.body;
+        var cur = start;
+        for _ in 0usize..64usize {
+            let op = body.op_of(cur)?;
+            if op == RawOp.local {
+                return LocalIdx.new(body.raw_data_of(cur)?.as(u32));
+            }
+            if op matches .field or .anon_field or .named_field or .index {
+                let raw = body.raw_data_of(cur)?;
+                cur = ExprId.new(raw.as(u32))?;
+                continue;
+            }
+            return null;
+        }
+        null
+    }
+
+    fn active_narrowing(*self, slot: LocalIdx) -> ?TypeRef {
+        var i = self.occurrence_facts.len();
+        let ver = self.local_version(slot);
+        while i > 0usize {
+            i -= 1usize;
+            let fact = self.occurrence_facts.get(i).unwrap();
+            continue while fact.slot != slot;
+            return fact.refined while fact.version == ver;
+            return null;
+        }
+        null
+    }
+
+    fn unwrap_narrowed(*self, n: HirNode, read: ExprId, inner: TypeRef) -> !ElabErr ExprId {
+        let ct = self.phase() == .comptime_phase;
+        let payload_slot = self.declare(SymId.empty, inner, false, ct)!;
+        let _ = self.unit.*.slots.pop();
+        let b = self.unit.*.body;
+        let wild = b.push_pattern(RawPatOp.wild, 0u64, .span = n.span);
+        let bind = b.bind_pattern(payload_slot, wild, .span = n.span)! {
+            _ => return error ElabErr.InvalidPattern,
+        }
+        let some = b.push_pattern(RawPatOp.optional_present, bind.raw_u32().as(u64), .span = n.span);
+        let none = b.push_pattern(RawPatOp.optional_absent, 0u64, .span = n.span);
+        let payload = b.local_read(payload_slot, .span = n.span)! {
+            _ => return error ElabErr.InvalidExpression,
+        }
+        let lbl = self.declare(SymId.empty, ty(TermId.ty_void), false, ct)!;
+        let _ = self.unit.*.slots.pop();
+        let step = self.emit(n, RawOp.unit, 0u64, ty(TermId.ty_void));
+        let dead =
+            self.emit(n, RawOp.loop_op, pack2(lbl.raw_u32(), step.raw_u32()), ty(TermId.ty_noreturn));
+        let arms = [MatchArm { pattern: some, body: payload }, MatchArm { pattern: none, body: dead }];
+        self.finish_match(n, read, arms.as_slice(), Slice<VariantDomain>.empty(), inner, false)
+    }
+
     -- A static has a frozen initializer and a distinct storage identity.
     -- Read its place at runtime so address formation (including an implicit
     -- method borrow) can recover that identity through the dereference.
-    fn runtime_static(*self, n: HirNode, d: DeclId, sig: TermId) -> !ElabErr ?ExprId {
+    fn runtime_static(
+        *self,
+        id: HirNodeId,
+        n: HirNode,
+        d: DeclId,
+        sig: TermId,
+        want: ?TypeRef,
+    ) -> !ElabErr ?ExprId {
         let meta = fc.metadata(d)! {
             _ => return error ElabErr.InvalidDeclaration,
         }
@@ -248,6 +367,23 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     luna_base.diag_codes.E2262,
                     "accessing a mutable or uninitialized `static` requires an `unsafe` context",
                     .hint = "wrap the access in an `unsafe` block after ensuring synchronized access",
+                );
+        }
+        let observe = want == ty(TermId.ty_memory_view) and self.in_spec_context();
+        if self.place_site.* != id and not observe and self.needs_move(ty(sig)) {
+            let msg =
+                std
+                    .fmt
+                    .format(
+                        "cannot move non-`Copy` value `{}` out of `static` storage",
+                        self.printer().format(ty(sig)).as_str(),
+                    );
+            return error self
+                .reject(
+                    .InvalidExpression,
+                    luna_base.diag_codes.E2225,
+                    msg.as_str(),
+                    .hint = "borrow the static with `.ref` or implement `Copy`",
                 );
         }
         let addr = self.emit(n, RawOp.static_address, d.raw_u32().as(u64), self.pointer_to(ty(sig)));
@@ -326,6 +462,11 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let read = self.unit.*.body.local_read(slot, .span = n.span)! {
                 _ => return error ElabErr.UnknownName,
             }
+            if self.place_site.* != id {
+                if self.active_narrowing(slot) is narrowed_inner? do {
+                    return self.unwrap_narrowed(n, read, narrowed_inner);
+                }
+            }
             let subject? = self.probe_receiver.* else { return read; }
             let local = self.unit.*.body.body.locals_slice()[slot.index()].*;
             return read while not local.is_param or local.ty.has_runtime_env();
@@ -385,11 +526,11 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             }
 
             let sig = self.signature(d)!;
-            if self.runtime_static(n, d, sig)! is value? do {
+            if self.runtime_static(id, n, d, sig, want)! is value? do {
                 return value;
             }
             if sigs.function_core(fc, sig).is_some() {
-                self.check_callable_value(d)!;
+                self.check_callable_value(id, d)!;
                 return self.emit(n, RawOp.function, d.raw_u32().as(u64), ty(sig));
             }
 
@@ -574,7 +715,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .range_expr => expr_ranges.literal(self, n, want)!,
             .effect_req => self.effect_request(n)!,
             .await_expr => self.await_value(n)!,
-            .effect_handle => self.handler(n)!,
+            .effect_handle => self.handler(n, want)!,
             .handler_use => self.handler_application(n, want)!,
             .call => {
                 if

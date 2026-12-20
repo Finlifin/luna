@@ -6,7 +6,7 @@
 -}
 use luna_base.{DeclId, StagePhase}
 use luna_fcu.{Fcu, FlimgErr, ImplEntry, PerThread}
-use luna_pool.{InferenceArena, RawTermTag, SemanticPool, TermId, TypeRef}
+use luna_pool.{InferenceArena, RawTermTag, SemanticPool, TermId, TypeRef, data_is_term}
 use overlay.{ImplOverlay, abstract_head}
 use ptc.PtcSolver;
 use search.{Query, Search}
@@ -80,11 +80,29 @@ fn decode(unit: *Fcu, source: TypeRef) -> ?Projection {
     null
 }
 
+fn contains_abstract(pool: *SemanticPool, term: TermId, depth: u32) -> bool {
+    return false while depth >= 64u32;
+    let tag = pool.tag_of(term);
+    return true while abstract_head(tag);
+    if data_is_term(tag) {
+        if TermId.from_raw(pool.data_of(term)) is child? do {
+            return true while contains_abstract(pool, child, depth + 1u32);
+        }
+    }
+    let count = pool.extra_slice(term).len_usize();
+    for j in 0usize..count {
+        continue while not pool.extra_is_term(term, j);
+        if TermId.from_raw(pool.extra_word(term, j).unwrap()) is child? do {
+            return true while contains_abstract(pool, child, depth + 1u32);
+        }
+    }
+    false
+}
+
 fn preserve(unit: *Fcu, projection: *Projection) -> AssocOutcome {
-    let tag = unit.pool.tag_of(projection.subject.core.*);
-    var rigid = abstract_head(tag);
+    var rigid = contains_abstract(unit.pool, projection.subject.core.*, 0u32);
     for i in 0usize..projection.args.len() {
-        rigid = rigid or abstract_head(unit.pool.tag_of(projection.args.get(i).unwrap().core));
+        rigid = rigid or contains_abstract(unit.pool, projection.args.get(i).unwrap().core, 0u32);
     }
 
     return .not_found while not rigid;
@@ -165,4 +183,51 @@ where
     }
 
     search.ref.normalize_in<fcu>(current, phase, 0u32)
+}
+
+fn witness_layer(kind: luna_body_ir.WitnessKind) -> ?u8 =
+    kind match {
+        .local_impl(_) => 0u8,
+        .mounted_named_impl(_) => 1u8,
+        .frozen_impl(_) => 3u8,
+        _ => null,
+    }
+
+pub fn has_pending_specialization(
+    pt: *PerThread<fcu>,
+    subject: TypeRef,
+    trait_decl: DeclId,
+    phase: StagePhase,
+    overlay: *ImplOverlay<.A = OA, .allocator = oa>,
+    inf: *InferenceArena<.A = IA, .allocator = ia>,
+    ptc: *PtcSolver<.A = PA, .allocator = pa>,
+    .trait_args: ?Slice<TypeRef> = null,
+    .fuel: u32 = 65536u32,
+) -> bool
+where
+    quote fcu: *Fcu,
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+{
+    var search = Search<
+        OA,
+        oa,
+        IA,
+        ia,
+        PA,
+        pa> { unit: fcu, world: overlay, inf: inf, ptc: ptc, fuel: fuel }
+    var args = Vec<TypeRef>.new();
+    if trait_args is items? do {
+        args.extend_from_slice(items);
+    }
+    let query = Query { subject: subject, trait_decl: trait_decl, args: args.as_slice(), phase: phase }
+    let pick = search.ref.choose(query, 0u32);
+    let .selected(record) = pick.outcome else { return false; }
+    let winner_layer? = witness_layer(record.kind) else { return false; }
+    let e? = pick.entry else { return false; }
+    search.ref.has_specialization_override(query, e, winner_layer)
 }

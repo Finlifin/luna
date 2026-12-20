@@ -2,15 +2,16 @@
     Selection, protocol witnesses and resources must all observe the same
     reversible caller assumptions. Exercise through the public entry points.
 -}
+use associated.{has_pending_specialization, normalize_assoc_type}
 use luna_base.{ItemRelSpan, TargetSpec}
-use luna_fcu.{BLANKET, Fcu, ImplEntry, ImplIndexBuilder, PerThread}
+use luna_fcu.{BLANKET, Fcu, ImplEntry, ImplIndexBuilder, ImplRequirement, PerThread}
 use luna_pool.{InferenceArena, RawTermTag, RuntimeAtom, RuntimeEnvId, TermId, TypeRef}
 use overlay.ImplOverlay;
 use protocol_tests.bind;
 use protocols.{observe_pattern_view, resolve_capability}
 use ptc.PtcSolver;
 use resources.classify_resource_traits;
-use solver.{SelectOutcome, select_infer_impl, select_trait_impl}
+use solver.{AssocOutcome, SelectOutcome, select_infer_impl, select_trait_impl}
 use std.prelude.*;
 use tests.{app, id, ty, witness}
 
@@ -484,4 +485,235 @@ test rigid_resource_queries_preserve_pending_equality_and_avoid_unrelated_constr
             ptc.ref,
         );
     std.panic.assert_eq(witness(selected), id(127u32));
+}
+
+test parameterized_specialization_defers_rigid_associated_projection {
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let iface = unit.ref.decls.add();
+    let member = unit.ref.decls.add();
+    let members = [member];
+    std.panic.assert(unit.ref.decls.set_associated(iface, members.as_slice()));
+    let p = unit.ref.pool;
+    let t = p.try_bound(0u32, 0u32, 0u32).unwrap();
+    let wrap_t = app(p, t);
+    let wrap_u64 = app(p, TermId.ty_u64);
+    let wrap_i32 = app(p, TermId.ty_i32);
+    let rigid = p.alloc_term(RawTermTag.rigid_type, 7u32);
+    let wrap_rigid = app(p, rigid);
+
+    var index = ImplIndexBuilder.new();
+    let out_i32 = index.terms([TermId.ty_i32].as_slice());
+    let out_u64 = index.terms([TermId.ty_u64].as_slice());
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: id(40u32),
+                        trait_decl: iface,
+                        subject: wrap_t,
+                        phase: .runtime,
+                        params: 1u32,
+                        assoc_types: out_i32,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            index
+                .add_for(
+                    p,
+                    ImplEntry {
+                        impl_decl: id(41u32),
+                        trait_decl: iface,
+                        subject: wrap_u64,
+                        phase: .runtime,
+                        assoc_types: out_u64,
+                    },
+                ),
+        );
+    unit.ref.impl_index.* = index.freeze();
+    var pt = PerThread<unit.ref>.new(0u8);
+    var overlay = ImplOverlay.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+
+    -- Concrete Wrap<i32> and Wrap<u64> normalize immediately.
+    if
+        normalize_assoc_type(
+            pt.ref,
+            ty(wrap_i32),
+            iface,
+            0u16,
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        )
+            != AssocOutcome.normalized(ty(TermId.ty_i32))
+    {
+        std.panic.panic("step1 wrap_i32");
+    }
+    if
+        normalize_assoc_type(
+            pt.ref,
+            ty(wrap_u64),
+            iface,
+            0u16,
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        )
+            != AssocOutcome.normalized(ty(TermId.ty_u64))
+    {
+        std.panic.panic("step2 wrap_u64");
+    }
+
+    -- Generic Wrap<T> must NOT prematurely reduce to i32 while Wrap<u64> can specialize it.
+    if
+        not has_pending_specialization(
+            pt.ref,
+            ty(wrap_rigid),
+            iface,
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        )
+    {
+        std.panic.panic("step3 has_pending_spec false");
+    }
+    let deferred =
+        normalize_assoc_type(
+            pt.ref,
+            ty(wrap_rigid),
+            iface,
+            0u16,
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        );
+    if not (deferred matches .rigid_projection(_)) {
+        std.panic.panic("step4 deferred not rigid");
+    }
+
+    -- Once caller proves T != u64, Wrap<u64> is refuted and Wrap<T>.Out reduces to i32.
+    let mark = ptc.checkpoint();
+    ptc.assume(.ty_neq(rigid, TermId.ty_u64));
+    if
+        has_pending_specialization(
+            pt.ref,
+            ty(wrap_rigid),
+            iface,
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        )
+    {
+        std.panic.panic("step5 neq still pending");
+    }
+    if
+        normalize_assoc_type(
+            pt.ref,
+            ty(wrap_rigid),
+            iface,
+            0u16,
+            .runtime_phase,
+            overlay.ref,
+            inf.ref,
+            ptc.ref,
+        )
+            != AssocOutcome.normalized(ty(TermId.ty_i32))
+    {
+        std.panic.panic("step6 neq not normalized");
+    }
+    ptc.rollback(mark);
+
+    -- Equal-depth constraint-disjoint impls (T == i32 vs T == u32) must NOT falsely block each other.
+    var unit2 = Fcu.new(TargetSpec.host_x86_64_linux());
+    let iface2 = unit2.ref.decls.add();
+    let member2 = unit2.ref.decls.add();
+    std.panic.assert(unit2.ref.decls.set_associated(iface2, [member2].as_slice()));
+    let p2 = unit2.ref.pool;
+    let t2 = p2.try_bound(0u32, 0u32, 0u32).unwrap();
+    let rigid2 = p2.alloc_term(RawTermTag.rigid_type, 11u32);
+    var index2 = ImplIndexBuilder.new();
+    let eq_i32 = index2.requirements([ImplRequirement.equal(t2, TermId.ty_i32)].as_slice());
+    let eq_u32 = index2.requirements([ImplRequirement.equal(t2, TermId.ty_u32)].as_slice());
+    let assoc_u8 = index2.terms([TermId.ty_u8].as_slice());
+    let assoc_u16 = index2.terms([TermId.ty_u16].as_slice());
+    std
+        .panic
+        .assert(
+            index2
+                .add_for(
+                    p2,
+                    ImplEntry {
+                        impl_decl: id(50u32),
+                        trait_decl: iface2,
+                        subject: t2,
+                        phase: .runtime,
+                        params: 1u32,
+                        constraints: eq_i32,
+                        assoc_types: assoc_u8,
+                    },
+                ),
+        );
+    std
+        .panic
+        .assert(
+            index2
+                .add_for(
+                    p2,
+                    ImplEntry {
+                        impl_decl: id(51u32),
+                        trait_decl: iface2,
+                        subject: t2,
+                        phase: .runtime,
+                        params: 1u32,
+                        constraints: eq_u32,
+                        assoc_types: assoc_u16,
+                    },
+                ),
+        );
+    unit2.ref.impl_index.* = index2.freeze();
+    var pt2 = PerThread<unit2.ref>.new(0u8);
+    var ov2 = ImplOverlay.new();
+    var inf2 = InferenceArena.new();
+    var ptc2 = PtcSolver.new();
+    ptc2.assume(.ty_eq(rigid2, TermId.ty_i32));
+    std
+        .panic
+        .assert(
+            not has_pending_specialization(
+                pt2.ref,
+                ty(rigid2),
+                iface2,
+                .runtime_phase,
+                ov2.ref,
+                inf2.ref,
+                ptc2.ref,
+            ),
+        );
+    std
+        .panic
+        .assert_eq(
+            normalize_assoc_type(
+                pt2.ref,
+                ty(rigid2),
+                iface2,
+                0u16,
+                .runtime_phase,
+                ov2.ref,
+                inf2.ref,
+                ptc2.ref,
+            ),
+            AssocOutcome.normalized(ty(TermId.ty_u8)),
+        );
 }

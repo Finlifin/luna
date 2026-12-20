@@ -1,6 +1,17 @@
-use exprs.{Expressions, ty}
+use exprs.{Expressions, NullCheck, ty}
 use literals.{int_info, is_float}
-use luna_body_ir.{BodyOperand, ExprId, MatchArm, PatId, RawOp, RawPatOp, VariantDomain, pack2, pack_sub}
+use luna_body_ir.{
+    BodyOperand,
+    ExprId,
+    LocalIdx,
+    MatchArm,
+    PatId,
+    RawOp,
+    RawPatOp,
+    VariantDomain,
+    pack2,
+    pack_sub,
+}
 use luna_fcu.Fcu;
 use luna_hir.{HirExprTag, HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
@@ -155,7 +166,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     -- The representation can use a niche and the payload need not support
     -- equality. Only the non-literal operand is evaluated.
     fn compare_null(*self, n: HirNode, id: HirNodeId, equal: bool) -> !ElabErr ExprId {
-        let source = self.check(id, null)!;
+        let source = self.check_place(id)!;
 
         -- Observe the tag through reachability but keep the original scrutinee
         -- and its provenance on the match plan.
@@ -167,7 +178,28 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         let absent = self.emit(n, RawOp.lit_bool, equal.select(1u64, 0u64), out);
         let present = self.emit(n, RawOp.lit_bool, equal.select(0u64, 1u64), out);
         let arms = [MatchArm { pattern: none, body: absent }, MatchArm { pattern: other, body: present }];
-        self.finish_match(n, source, arms.as_slice(), Slice<VariantDomain>.empty(), out, false)
+        let matched =
+            self.finish_match(n, source, arms.as_slice(), Slice<VariantDomain>.empty(), out, false)!;
+        if self.unit.*.body.body.op_of(source) == RawOp.local {
+            if self.unit.*.body.body.raw_data_of(source) is raw? do {
+                if LocalIdx.new(raw.as(u32)) is slot? do {
+                    if self.operand_type(t) is inner? do {
+                        self
+                            .null_checks
+                            .push(
+                                NullCheck {
+                                    expr: matched,
+                                    slot: slot,
+                                    version: self.local_version(slot),
+                                    non_null_on_true: not equal,
+                                    inner: inner,
+                                },
+                            );
+                    }
+                }
+            }
+        }
+        matched
     }
 
     fn enum_ordinal(*self, n: HirNode, value: ExprId, domain: VariantDomain) -> !ElabErr ExprId {
@@ -436,7 +468,13 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 else => null,
             }
 
-            let right = self.check(b, hint)!;
+            let occ_mark = self.occurrence_facts.len();
+            if sign matches "and" or "or" {
+                infra_contracts.push_occurrence_facts(self, left, sign == "and", 0u32);
+            }
+            let right_res = self.check(b, hint);
+            self.occurrence_facts.truncate(occ_mark);
+            let right = right_res!;
             return self.apply_binary(n, left, right);
         }
 
@@ -737,6 +775,7 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         if prior is read? do {
             value = self.apply_binary(n, read, value)!;
         }
+        self.bump_aliased();
         let store =
             self.emit(n, RawOp.write_ptr, pack2(address.raw_u32(), value.raw_u32()), ty(TermId.ty_void));
         self.finish_steps(n, steps.as_slice(), store)
@@ -898,6 +937,10 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             value = self.apply_binary(n, read, value)!;
         }
 
+        self.bump_local(local);
+        if capture.is_some() {
+            self.mark_aliased(local);
+        }
         let op = if capture.is_some() { RawOp.assign_capture } else { RawOp.assign_local }
         self.emit(n, op, pack2(capture.unwrap_or(local.raw_u32()), value.raw_u32()), ty(TermId.ty_void))
     }

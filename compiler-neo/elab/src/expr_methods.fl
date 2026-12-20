@@ -521,7 +521,22 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         let contract = self.method_id(interface, name);
         let provided = self.method_id(owner, name);
-        let d = if provided is method? do {
+        let overridden =
+            contract.is_some()
+                and luna_resolution
+                    .has_pending_specialization(
+                        self.pt.*,
+                        t,
+                        interface,
+                        record.phase,
+                        self.unit.*.overlay,
+                        self.unit.*.inf,
+                        self.unit.*.ptc,
+                        .trait_args = arguments,
+                    );
+        let d = if overridden {
+            contract.unwrap()
+        } else if provided is method? do {
             method
         } else {
             -- A default keeps the selected implementation as evidence.

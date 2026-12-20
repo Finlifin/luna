@@ -204,6 +204,187 @@ where
         subject
     }
 
+    fn match_rigid_spec(
+        *self,
+        cand_params: u32,
+        cand_slots: *Vec<?TermId>,
+        rigid_keys: *Vec<TermId>,
+        rigid_vals: *Vec<TermId>,
+        p: TermId,
+        q: TermId,
+        depth: u32,
+    ) -> bool {
+        return false while depth >= 64u32;
+        let pool = self.unit.*.pool;
+        let tp = pool.tag_of(p);
+        if tp matches .bound or .bound_large {
+            let (level, idx, _) = pool.bound_parts(p);
+            if level == 0u32 and idx < cand_params {
+                let i = idx.as(usize);
+                if cand_slots.get(i).unwrap() is prev? do {
+                    return true while prev == q
+                        or associated.contains_abstract(pool, prev, 0u32)
+                        or associated.contains_abstract(pool, q, 0u32);
+                    return false;
+                }
+                cand_slots.set(i, q);
+                return true;
+            }
+        }
+        let tq = pool.tag_of(q);
+        if overlay.abstract_head(tq) {
+            if self.prove(.ty_neq(q, p)).outcome matches .proved(_) {
+                return false;
+            }
+            let eq = self.prove(.ty_eq(q, q));
+            if eq.outcome matches .proved(_) {
+                if eq.representative is rep? do {
+                    if not overlay.abstract_head(pool.tag_of(rep)) {
+                        return self
+                            .match_rigid_spec(
+                                cand_params,
+                                cand_slots,
+                                rigid_keys,
+                                rigid_vals,
+                                p,
+                                rep,
+                                depth + 1u32,
+                            );
+                    }
+                }
+            }
+            for k in 0usize..rigid_keys.len() {
+                continue while rigid_keys.get(k).unwrap() != q;
+                let prev = rigid_vals.get(k).unwrap();
+                if
+                    not (pool.tag_of(prev) matches .bound or .bound_large)
+                        and not (tp matches .bound or .bound_large)
+                {
+                    return false while pool.tag_of(prev) != tp;
+                    return false while pool.extra_slice(prev).len == 0u32
+                        and not luna_pool.data_is_term(tp)
+                        and pool.data_of(prev) != pool.data_of(p);
+                }
+            }
+            rigid_keys.push(q);
+            rigid_vals.push(p);
+            return true;
+        }
+        return false while tp != tq;
+        if luna_pool.data_is_term(tp) {
+            let cp? = TermId.from_raw(pool.data_of(p)) else { return false; }
+            let cq? = TermId.from_raw(pool.data_of(q)) else { return false; }
+            return self
+                .match_rigid_spec(cand_params, cand_slots, rigid_keys, rigid_vals, cp, cq, depth + 1u32);
+        }
+        let count = pool.extra_slice(p).len_usize();
+        if count == 0usize {
+            return pool.data_of(p) == pool.data_of(q);
+        }
+        return false while count != pool.extra_slice(q).len_usize();
+        for j in 0usize..count {
+            if pool.extra_is_term(p, j) {
+                return false while not pool.extra_is_term(q, j);
+                let cp? = TermId.from_raw(pool.extra_word(p, j).unwrap()) else { return false; }
+                let cq? = TermId.from_raw(pool.extra_word(q, j).unwrap()) else { return false; }
+                return false while not self
+                    .match_rigid_spec(
+                        cand_params,
+                        cand_slots,
+                        rigid_keys,
+                        rigid_vals,
+                        cp,
+                        cq,
+                        depth + 1u32,
+                    );
+            } else {
+                return false while pool.extra_word(p, j) != pool.extra_word(q, j);
+            }
+        }
+        true
+    }
+
+    fn has_specialization_override(
+        *self,
+        query: Query,
+        winner: luna_fcu.ImplEntry,
+        winner_layer: u8,
+    ) -> bool {
+        let pool = self.unit.*.pool;
+        var has_abs = associated.contains_abstract(pool, query.subject.core, 0u32);
+        for i in 0usize..query.args.len() {
+            has_abs = has_abs or associated.contains_abstract(pool, query.args[i].core.*, 0u32);
+        }
+        return false while not has_abs;
+
+        let winner_shape = self.precision(winner)! {
+            _ => return false,
+        }
+        let winner_depth = winner_shape.depth();
+
+        let choices = self.world.*.collect(self.unit.*, query.trait_decl, query.subject.core)! {
+            _ => return false,
+        }
+        for i in 0usize..choices.len() {
+            let cand = choices.get(i).unwrap();
+            let e = cand.entry;
+            continue while e.impl_decl == winner.impl_decl
+                or cand.assumed.is_some()
+                or e.negative
+                or e.args.len_usize() != query.args.len();
+            continue while cand.layer > winner_layer;
+            continue while not two_phase.available(e.phase, query.phase);
+
+            let cand_shape = self.precision(e)! {
+                _ => continue,
+            }
+            continue while cand.layer == winner_layer and cand_shape.depth() <= winner_depth;
+
+            var cand_slots = Vec<?TermId>.new();
+            for _ in 0usize..e.params.as(usize) {
+                cand_slots.push(null);
+            }
+            var rigid_keys = Vec<TermId>.new();
+            var rigid_vals = Vec<TermId>.new();
+            var ok =
+                self
+                    .match_rigid_spec(
+                        e.params,
+                        cand_slots.ref,
+                        rigid_keys.ref,
+                        rigid_vals.ref,
+                        e.subject,
+                        query.subject.core,
+                        0u32,
+                    );
+            if ok {
+                for j in 0usize..query.args.len() {
+                    let arg = self.unit.*.impl_term(e.lane, e.args.start_usize() + j)! {
+                        _ => {
+                            ok = false;
+                            break;
+                        },
+                    }
+                    ok =
+                        ok
+                            and self
+                                .match_rigid_spec(
+                                    e.params,
+                                    cand_slots.ref,
+                                    rigid_keys.ref,
+                                    rigid_vals.ref,
+                                    arg,
+                                    query.args[j].core.*,
+                                    0u32,
+                                );
+                    break while not ok;
+                }
+            }
+            return true while ok;
+        }
+        false
+    }
+
     -- Public queries and speculative requirements share a single projection
     -- walker. A nested lookup must retain the trial's fuel, phase and overlay.
     fn normalize_in(
@@ -232,8 +413,8 @@ where
             }
 
             let pick = self.choose(query, depth);
-            pick.outcome match {
-                .selected(_) => {},
+            let record = pick.outcome match {
+                .selected(rec) => rec,
                 .blocked {
                     wait_key,
                     observed_gen,
@@ -247,6 +428,11 @@ where
 
             let e? = pick.entry else { return .not_found; }
             return associated.preserve(fcu, current.ref) while current.index >= e.assoc_types.len_usize();
+            if associated.witness_layer(record.kind) is winner_layer? do {
+                if self.has_specialization_override(query, e, winner_layer) {
+                    return associated.preserve(fcu, current.ref);
+                }
+            }
             let slot = e.assoc_types.start_usize() + current.index;
             let term = fcu.impl_term(e.lane, slot)! {
                 err => return .selection_failed(.invalid_image(err)),

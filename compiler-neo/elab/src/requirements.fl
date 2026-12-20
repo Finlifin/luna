@@ -322,6 +322,83 @@ impl Requirements<fc> where quote fc: *Fcu {
 
             return;
         }
+        if op == "not" {
+            let inner = b.child(id, 0usize)!;
+            return while not infra_contracts.is_proposition<fc>(file, inner, b.decl.*);
+            let inner_op = infra_contracts.op<fc>(file, inner);
+            if inner_op == "not" {
+                return self.clause(b.child(inner, 0usize)!, depth + 1u32);
+            }
+            if inner_op == "==" or inner_op == "!=" {
+                let lhs = self.actual(b.child(inner, 0usize)!)!;
+                return while fc.pool.sort(lhs.core) != .ty;
+                let rhs = self.actual(b.child(inner, 1usize)!)!;
+                return error ElabErr.TypeMismatch while fc.pool.sort(rhs.core) != .ty;
+                let flipped = if inner_op == "==" { "!=" } else { "==" }
+                if lhs.env == rhs.env {
+                    return while self.proved(flipped, lhs.core, rhs.core)!;
+                }
+                return error ElabErr.TypeMismatch;
+            }
+            if inner_op == ":-" {
+                let left = b.child(inner, 0usize)!;
+                let right = b.child(inner, 1usize)!;
+                var formal = Vec<TermId>.new();
+                let subject = b.resolve(left)!;
+                let iface = infra_impls.trait_head(b, right, formal.ref, .subject = subject)!;
+                let actual = self.normalize(self.instantiate(subject)!)!;
+                var args = Vec<TypeRef>.new();
+                for i in 0usize..formal.len() {
+                    let argument = self.normalize(self.instantiate(formal.get(i).unwrap())!)!;
+                    args.push(argument);
+                }
+                let phase = infra_contracts.trait_phase(fc, iface, self.phase.*);
+                let mark = self.u.*.ptc.checkpoint();
+                let range = self.u.*.ptc.arguments(args.as_slice());
+                let prop = luna_resolution
+                    .PtcProp
+                    .trait_sat { subject: actual, trait_decl: iface, args: range, phase: phase }
+                let proof = self.u.*.ptc.prove(prop, .pool = fc.pool);
+                self.u.*.ptc.rollback(mark);
+                proof match {
+                    .refuted(_) => return,
+                    .proved(_) => return error ElabErr.TypeMismatch,
+                    .blocked { ... } => return error ElabErr.UnresolvedMandatoryObligation,
+                    .unknown(.budget_exhausted) => return error ElabErr.BudgetExhausted,
+                    _ => {},
+                }
+                let pick =
+                    select_trait_impl(
+                        self.pt.*,
+                        actual,
+                        iface,
+                        args.as_slice(),
+                        phase,
+                        self.u.*.overlay,
+                        self.u.*.inf,
+                        self.u.*.ptc,
+                    );
+                pick match {
+                    .selected(_) => return error ElabErr.TypeMismatch,
+                    .no_matching_impl => {
+                        let tag = fc.pool.tag_of(actual.core);
+                        let is_abs =
+                            tag
+                                matches .rigid_type
+                                or .associated_type
+                                or .associated_type_call
+                                or .bound
+                                or .bound_large;
+                        return while not is_abs;
+                        return error ElabErr.TypeMismatch;
+                    },
+                    .blocked { ... } => return error ElabErr.UnresolvedMandatoryObligation,
+                    .budget_exceeded => return error ElabErr.BudgetExhausted,
+                    _ => return error ElabErr.TypeMismatch,
+                }
+            }
+            return;
+        }
         return while op != ":-" and op != "==" and op != "!=";
 
         let left = b.child(id, 0usize)!;

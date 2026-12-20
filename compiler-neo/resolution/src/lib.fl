@@ -18,7 +18,7 @@ pub use solver.{
     select_trait_impl,
 }
 
-pub use associated.{normalize_assoc_type, signature_phase}
+pub use associated.{has_pending_specialization, normalize_assoc_type, signature_phase}
 pub use precision.structural_precision;
 pub use protocols.{
     PatternOutcome,

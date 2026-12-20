@@ -82,7 +82,8 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
         prop match {
             .ty_eq(a, b) or .ty_neq(a, b) or .val_eq(a, b) => self.add(a) and self.add(b),
-            .trait_sat {
+            .trait_sat { subject, args: r, trait_decl: _, phase: _ }
+            or .trait_not_sat {
                 subject,
                 args: r,
                 trait_decl: _,
@@ -181,6 +182,10 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
             (
                 .trait_sat { subject: x, trait_decl: t, args: u, phase: p },
                 .trait_sat { subject: y, trait_decl: s, args: v, phase: q },
+            )
+            or (
+                .trait_not_sat { subject: x, trait_decl: t, args: u, phase: p },
+                .trait_not_sat { subject: y, trait_decl: s, args: v, phase: q },
             ) =>
                 t == s
                     and p == q
@@ -197,6 +202,31 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
                     or (self.same(uf, x, v) and self.same(uf, y, u)),
             (.predicate_app(t, u), .predicate_app(s, v)) => t == s and self.same_args(uf, args, u, v),
             _ => a == b,
+        }
+    }
+
+    fn contradicts(
+        *self,
+        uf: *RollbackUnionFind<.A = A, .allocator = alloc>,
+        args: Slice<TypeRef>,
+        a: PtcProp,
+        b: PtcProp,
+    ) -> bool {
+        (a, b) match {
+            (
+                .trait_sat { subject: x, trait_decl: t, args: u, phase: p },
+                .trait_not_sat { subject: y, trait_decl: s, args: v, phase: q },
+            )
+            or (
+                .trait_not_sat { subject: x, trait_decl: t, args: u, phase: p },
+                .trait_sat { subject: y, trait_decl: s, args: v, phase: q },
+            ) =>
+                t == s
+                    and p == q
+                    and x.env == y.env
+                    and self.same(uf, x.core, y.core)
+                    and self.same_args(uf, args, u, v),
+            _ => false,
         }
     }
 }
@@ -389,7 +419,14 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
     -- Test a hypothetical equality against every active disequality.
     -- For example, F(x) != F(y) refutes x == y even though no inequality
     -- between x and y occurs syntactically. Undo before consulting waits.
-    fn refutes(*self, pool: ?*SemanticPool, facts: Slice<Assertion>, a: TermId, b: TermId) -> ?bool {
+    fn refutes(
+        *self,
+        pool: ?*SemanticPool,
+        facts: Slice<Assertion>,
+        args: Slice<TypeRef>,
+        a: TermId,
+        b: TermId,
+    ) -> ?bool {
         self.uf.try_checkpoint()! {
             _ => {
                 self.graph.reason.* = .allocation_failed;
@@ -397,7 +434,7 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
             },
         }
         let answer: ?bool = if self.equate(a, b) {
-            self.conflict_after_merge(pool, facts, 0usize)
+            self.conflict_after_merge(pool, facts, args, 0usize)
         } else {
             null
         }
@@ -405,14 +442,28 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
         answer
     }
 
-    fn conflict_after_merge(*self, pool: ?*SemanticPool, facts: Slice<Assertion>, start: usize) -> ?bool {
+    fn conflict_after_merge(
+        *self,
+        pool: ?*SemanticPool,
+        facts: Slice<Assertion>,
+        args: Slice<TypeRef>,
+        start: usize,
+    ) -> ?bool {
         return null while not self.saturate(pool, start);
         return true while self.conflict.*;
         for i in 0usize..self.facts.len() {
             let fact = facts[self.facts.get(i).unwrap()].*;
             continue while fact.wait.is_some();
-            let .ty_neq(x, y) = fact.prop else { continue; }
-            return true while self.graph.same(self.uf, x, y);
+            if fact.prop is .ty_neq(x, y) do {
+                return true while self.graph.same(self.uf, x, y);
+            }
+            if (fact.prop matches .trait_not_sat { ... }) {
+                for j in 0usize..self.facts.len() {
+                    let other = facts[self.facts.get(j).unwrap()].*;
+                    continue while other.wait.is_some();
+                    return true while self.graph.contradicts(self.uf, args, fact.prop, other.prop);
+                }
+            }
         }
         false
     }
@@ -445,7 +496,7 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
                     return if negative { .refuted(0u32) } else { .proved(0u32) }
                 }
-                let contradiction? = self.refutes(pool, facts, a, b) else {
+                let contradiction? = self.refutes(pool, facts, args, a, b) else {
                     return .unknown(self.graph.reason.*);
                 }
 
@@ -461,10 +512,15 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
         for i in 0usize..self.facts.len() {
             let n = self.facts.get(i).unwrap();
             let assertion = facts[n].*;
-            continue while not self.graph.equivalent(self.uf, args, assertion.prop, prop);
-
-            let key? = assertion.wait else { return .proved(n.as(u32)); }
-            result = .blocked { wait_key: key, observed_gen: assertion.generation }
+            if self.graph.equivalent(self.uf, args, assertion.prop, prop) {
+                let key? = assertion.wait else { return .proved(n.as(u32)); }
+                result = .blocked { wait_key: key, observed_gen: assertion.generation }
+                continue;
+            }
+            if self.graph.contradicts(self.uf, args, assertion.prop, prop) {
+                let key? = assertion.wait else { return .refuted(n.as(u32)); }
+                result = .blocked { wait_key: key, observed_gen: assertion.generation }
+            }
         }
         result
     }
@@ -552,7 +608,7 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
 
         let result = if self.activate(facts, depth) {
-            self.conflict_after_merge(pool, facts, 0usize)
+            self.conflict_after_merge(pool, facts, args, 0usize)
         } else {
             null
         }
@@ -630,7 +686,7 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
         self.uf.try_checkpoint()! {
             _ => return .unknown(.allocation_failed),
         }
-        let result: PtcOutcome = self.conflict_after_merge(pool, facts, prefix) match {
+        let result: PtcOutcome = self.conflict_after_merge(pool, facts, args, prefix) match {
             null => .unknown(self.graph.reason.*),
             true? => .refuted(0u32),
             false? => self.answer(pool, facts, args, prop),

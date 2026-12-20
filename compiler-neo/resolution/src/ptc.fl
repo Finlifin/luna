@@ -31,6 +31,7 @@ pub enum PtcProp {
     ty_neq(TermId, TermId),
     val_eq(TermId, TermId),
     trait_sat { subject: TypeRef, trait_decl: DeclId, args: ExtraSlice, phase: StagePhase },
+    trait_not_sat { subject: TypeRef, trait_decl: DeclId, args: ExtraSlice, phase: StagePhase },
     predicate_app(DeclId, ExtraSlice),
 }
 

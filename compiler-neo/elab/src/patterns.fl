@@ -2023,7 +2023,9 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
 
         let plan = self.unit.*.body.body.plan_of(idx).unwrap();
-        self.site.* = self.child(n, 0usize)!;
+        if not n.children.is_empty() {
+            self.site.* = self.child(n, 0usize)!;
+        }
         return error self.incomplete(t, arms, errors.as_slice()) while not plan.is_exhaustive;
 
         if warn {

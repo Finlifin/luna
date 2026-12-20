@@ -682,12 +682,47 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         self.emit(n, RawOp.build_nominal, luna_body_ir.pack_sub(0u8, packet.raw_u32()), ty(TermId.ty_type))
     }
 
+    fn has_runtime_requires(*self, d: DeclId) -> bool {
+        let file? = self.input.*.for_decl(d) else { return false; }
+        let owner? = file.owner(d) else { return false; }
+        return false while not (owner.item_tag matches .fn_def or .fn_decl);
+        let h = file.hir;
+        let root = h.node(owner.node).unwrap();
+        for i in 0usize..root.children.len_usize() {
+            let child = h.child(owner.node, i).unwrap();
+            let n = h.node(child).unwrap();
+            continue while not (n.element matches .clause(.requires_clause));
+            for j in 0usize..n.children.len_usize() {
+                let item = h.child(child, j).unwrap();
+                let parts = infra_contracts.conjuncts<fc>(file, item)! {
+                    _ => return true,
+                }
+                for k in 0usize..parts.len() {
+                    return true while not infra_contracts.is_proposition<fc>(file, parts[k].*, d);
+                }
+            }
+        }
+        false
+    }
+
     -- An inferred callable schema is not a runtime ABI. Only the direct,
     -- checked application below may consume a specification primitive.
-    fn check_callable_value(*self, d: DeclId) -> !ElabErr void {
-        let key? = self.bound_symbol(d)! else { return; }
-        let name = fc.strings.get(key).ok_or(ElabErr.InvalidDeclaration)!;
-        return error ElabErr.InvalidCall while spec_bindings.Operation.lookup(name).is_some();
+    -- Similarly, a function with runtime `requires` preconditions cannot
+    -- decay to an unchecked plain function pointer.
+    fn check_callable_value(*self, id: HirNodeId, d: DeclId) -> !ElabErr void {
+        if self.bound_symbol(d)! is key? do {
+            let name = fc.strings.get(key).ok_or(ElabErr.InvalidDeclaration)!;
+            return error ElabErr.InvalidCall while spec_bindings.Operation.lookup(name).is_some();
+        }
+        if self.direct_callee.* != id and self.has_runtime_requires(d) {
+            return error self
+                .reject(
+                    .InvalidCall,
+                    luna_base.diag_codes.E2268,
+                    "cannot coerce a function with runtime `requires` preconditions to a plain function pointer",
+                    .hint = "call the function directly or wrap it in a closure that checks its preconditions",
+                );
+        }
     }
 
     -- Trusted Context accessors use normal named projections, so the

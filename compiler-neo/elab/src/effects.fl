@@ -303,6 +303,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             j += 1usize;
         }
         let out = ty(self.signature_term(signature, 0usize)!);
+        self.bump_aliased();
         self.packet(n, RawOp.effect_request, .word(slot * 256u32 + op.abi), words.as_slice(), out)
     }
 
@@ -764,8 +765,189 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         self.finish_steps(n, setup.as_slice(), installed)
     }
 
-    fn handler(*self, n: HirNode) -> !ElabErr ExprId {
-        let value = self.handled_computation(self.child(n, 0usize)!, .handler_node = n)!;
+    fn make_effect_row(*self, result: TypeRef, ops: Slice<Operation>) -> TypeRef {
+        var words = Vec<u32>.new();
+        words.push(result.core.raw_u32());
+        words.push(ops.len().as(u32));
+        for i in 0usize..ops.len() {
+            let op = ops[i].*;
+            words.push(op.id.raw_u32());
+            if op.key == 0u32 {
+                words.push(0u32);
+            } else {
+                let key = TermId.from_raw(op.key).unwrap();
+                let argc = fc.pool.extra_slice(key).len_usize() - 4usize;
+                words.push(argc.as(u32));
+                for j in 0usize..argc {
+                    words.push(fc.pool.extra_word(key, 4usize + j).unwrap());
+                }
+            }
+        }
+        TypeRef.with_env(fc.pool.intern(RawTermTag.effect_qualified, 0u32, words.as_slice()), result.env)
+    }
+
+    fn handler_block_ops(*self, n: HirNode) -> !ElabErr Vec<Operation> {
+        var ops = Vec<Operation>.new();
+        for j in 1usize..n.children.len_usize() {
+            let arm = self.node(self.child(n, j)!);
+            let op_id = self.arm_operation(arm)!;
+            let op = self.operation(op_id, Slice<TermId>.empty())!;
+            var dup = false;
+            for k in 0usize..ops.len() {
+                if self.same_operation(ops.get(k).unwrap(), op) {
+                    dup = true;
+                    break;
+                }
+            }
+            if not dup {
+                ops.push(op);
+            }
+        }
+        if self.ambient.* is outer? do {
+            let outer_ops = self.operations(outer)!;
+            for k in 0usize..outer_ops.len() {
+                let op = outer_ops.get(k).unwrap();
+                var dup = false;
+                for m in 0usize..ops.len() {
+                    if self.same_operation(ops.get(m).unwrap(), op) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if not dup {
+                    ops.push(op);
+                }
+            }
+        }
+        ops
+    }
+
+    fn handled_block(*self, n: HirNode, source: HirNodeId, want: ?TypeRef) -> !ElabErr ExprId {
+        let ops = self.handler_block_ops(n)!;
+        return error ElabErr.InvalidType while ops.is_empty();
+        let temp_row = self.make_effect_row(ty(TermId.ty_void), ops.as_slice());
+        let saved_ambient = self.ambient.*;
+        self.ambient.* = temp_row;
+        let checked = self.check(source, want);
+        self.ambient.* = saved_ambient;
+        let value = checked!;
+        let val_ty = self.value_type(value);
+        let row = self.make_effect_row(val_ty, ops.as_slice());
+        var packet = Vec<BodyOperand>.new();
+        packet.push(.word(ops.len().as(u32)));
+        for i in 0usize..ops.len() {
+            let op = ops.get(i).unwrap();
+            packet.push(.decl(op.id));
+            packet.push(.word(op.key));
+        }
+        self.packet(self.node(source), RawOp.effect_computation, .expr(value), packet.as_slice(), row)
+    }
+
+    fn probe_catch_arm_type(*self, n: HirNode) -> ?TypeRef {
+        for j in 1usize..n.children.len_usize() {
+            let arm_id = self.child(n, j)! {
+                _ => continue,
+            }
+            let arm = self.node(arm_id);
+            let op_id = self.arm_operation(arm)! {
+                _ => continue,
+            }
+            let op = self.operation(op_id, Slice<TermId>.empty())! {
+                _ => continue,
+            }
+            continue while op.abi < 2u32;
+
+            let body_mark = self.unit.*.body.checkpoint();
+            let slots_mark = self.unit.*.slots.len();
+            let issues_mark = self.issues.len();
+            let unreach_mark = self.unreachable.len();
+            let checks_mark = self.null_checks.len();
+            let outer_resume = self.resume_type.*;
+            let res_sig = self.signature_term(op.sig, 0usize)! {
+                _ => {
+                    self.resume_type.* = outer_resume;
+                    continue;
+                },
+            }
+            self.resume_type.* = ty(res_sig);
+
+            var ok = true;
+            let (app, _) = self.arm_pattern(arm)! {
+                _ => {
+                    ok = false;
+                    (arm, false)
+                },
+            }
+            if ok and app.children.len_usize() == op.count + 1usize {
+                var domains = PatternDomains {}
+                for i in 0usize..op.count {
+                    let pt = self.signature_term(op.sig, i + 2usize)! {
+                        _ => {
+                            ok = false;
+                            break;
+                        },
+                    }
+                    let pat_id = self.child(app, i + 1usize)! {
+                        _ => {
+                            ok = false;
+                            break;
+                        },
+                    }
+                    let _ = self.pattern(pat_id, ty(pt), domains.ref)! {
+                        _ => {
+                            ok = false;
+                            break;
+                        },
+                    }
+                }
+            } else {
+                ok = false;
+            }
+
+            var found: ?TypeRef = null;
+            if ok {
+                if self.child(arm, 1usize) is rhs! do {
+                    if self.check(rhs, null, .deliver_value = true) is probed! do {
+                        let t = self.value_type(probed);
+                        if t.core != TermId.ty_noreturn {
+                            found = t;
+                        }
+                    }
+                }
+            }
+
+            self.resume_type.* = outer_resume;
+            self.unit.*.slots.truncate(slots_mark);
+            self.unit.*.body.rollback(body_mark);
+            self.issues.truncate(issues_mark);
+            self.unreachable.truncate(unreach_mark);
+            self.null_checks.truncate(checks_mark);
+            if found is concrete? do {
+                if fc.pool.tag_of(concrete.core) == RawTermTag.optional {
+                    return concrete;
+                }
+                return TypeRef
+                    .with_env(
+                        fc.pool.alloc_term(RawTermTag.optional, concrete.core.raw_u32()),
+                        concrete.env,
+                    );
+            }
+        }
+        null
+    }
+
+    fn handler_with_expected(
+        *self,
+        n: HirNode,
+        want: ?TypeRef,
+        .observed_result: ?*?TypeRef = null,
+    ) -> !ElabErr ExprId {
+        let source = self.child(n, 0usize)!;
+        let value = if self.kind(source) == .block_expr {
+            self.handled_block(n, source, want)!
+        } else {
+            self.handled_computation(source, .handler_node = n)!
+        }
         let row = self.value_type(value);
         if fc.pool.tag_of(row.core) == RawTermTag.error_qualified {
             return error self
@@ -779,6 +961,9 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
         let slots = self.operations(row)!;
         let result = self.operand_type(row).unwrap();
+        if observed_result is out? do {
+            out.* = result;
+        }
         var handled = Vec<BodyOperand>.new();
         var forwarded = Vec<BodyOperand>.new();
         var matches_count = 0usize;
@@ -824,6 +1009,47 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         packet.extend_from_slice(handled.as_slice());
         packet.extend_from_slice(forwarded.as_slice());
         self.packet(n, RawOp.effect_handle, .expr(value), packet.as_slice(), result)
+    }
+
+    fn handler(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
+        if want.is_some() {
+            return self.handler_with_expected(n, want);
+        }
+        let body_mark = self.unit.*.body.checkpoint();
+        let slots_mark = self.unit.*.slots.len();
+        let issues_mark = self.issues.len();
+        let unreach_mark = self.unreachable.len();
+        let checks_mark = self.null_checks.len();
+        var observed: ?TypeRef = null;
+        let first = self.handler_with_expected(n, null, .observed_result = observed.ref);
+        if first is ok! do {
+            return ok;
+        } else if first matches error ElabErr.TypeMismatch {
+            self.unit.*.slots.truncate(slots_mark);
+            self.unit.*.body.rollback(body_mark);
+            self.issues.truncate(issues_mark);
+            self.unreachable.truncate(unreach_mark);
+            self.null_checks.truncate(checks_mark);
+
+            var retry_ty: ?TypeRef = null;
+            if observed is base? do {
+                if fc.pool.tag_of(base.core) != RawTermTag.optional and base.core != TermId.ty_noreturn {
+                    retry_ty =
+                        TypeRef
+                            .with_env(
+                                fc.pool.alloc_term(RawTermTag.optional, base.core.raw_u32()),
+                                base.env,
+                            );
+                }
+            } else {
+                retry_ty = self.probe_catch_arm_type(n);
+            }
+            if retry_ty is inferred? do {
+                return self.handler_with_expected(n, inferred);
+            }
+            return self.handler_with_expected(n, null);
+        }
+        first
     }
 }
 

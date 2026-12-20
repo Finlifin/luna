@@ -44,7 +44,13 @@ fn is_proposition(
     return false while depth >= 128u32;
     let hir = file.hir;
     let .expr(e) = hir.element(id).unwrap() else { return false; }
-    return false while hir.expr_tag(e) != .binary;
+    let tag = hir.expr_tag(e).unwrap();
+    if tag == .unary {
+        return false while op<fc>(file, id) != "not";
+        let child? = hir.child(id, 0usize) else { return false; }
+        return is_proposition<fc>(file, child, owner, .depth = depth + 1u32);
+    }
+    return false while tag != .binary;
 
     let text = op<fc>(file, id);
     if text == "or" or text == "and" {
@@ -273,6 +279,45 @@ fn bind_fact(
     -- An ordinary program predicate remains in the verification layer.
     let .expr(expr) = file.hir.element(id).unwrap() else { return; }
     let tag = file.hir.expr_tag(expr).unwrap();
+    if tag == .unary and text == "not" {
+        let inner = b.child(id, 0usize)!;
+        let inner_op = op<fc>(file, inner);
+        if inner_op == "not" {
+            return bind_fact<fc>(b, unit, file, b.child(inner, 0usize)!, phase);
+        }
+        if inner_op == ":-" {
+            let subject = b.resolve(b.child(inner, 0usize)!)!;
+            var formal = Vec<TermId>.new();
+            let iface = trait_head(b, b.child(inner, 1usize)!, formal.ref, .subject = subject)!;
+            let eff_phase = trait_phase(fc, iface, phase);
+            let t = TypeRef.pure_core(subject);
+            var actual = Vec<TypeRef>.new();
+            for i in 0usize..formal.len() {
+                actual.push(TypeRef.pure_core(formal.get(i).unwrap()));
+            }
+            let range = unit.ptc.arguments(actual.as_slice());
+            unit
+                .ptc
+                .assume(
+                    luna_resolution
+                        .PtcProp
+                        .trait_not_sat { subject: t, trait_decl: iface, args: range, phase: eff_phase },
+                );
+            return;
+        }
+        if inner_op == "==" or inner_op == "!=" {
+            let lhs = b.resolve(b.child(inner, 0usize)!)!;
+            let rhs = b.resolve(b.child(inner, 1usize)!)!;
+            if fc.pool.sort(lhs) == .ty and fc.pool.sort(rhs) == .ty {
+                if inner_op == "==" {
+                    unit.ptc.assume(.ty_neq(lhs, rhs));
+                } else {
+                    unit.ptc.assume(.ty_eq(lhs, rhs));
+                }
+                return;
+            }
+        }
+    }
     if text == "or" or tag == .call or (tag == .unary and text == "not") {
         var tree = Vec<luna_fcu.ImplRequirement>.new();
         infra_impls.requirements(b, id, tree.ref)! {
@@ -1388,7 +1433,58 @@ fn branch_domains(
     }
 }
 
+fn push_occurrence_facts(
+    state: *Expressions<fc, OwnerPhase>,
+    condition: ExprId,
+    truth: bool,
+    depth: u32,
+) where quote fc: *Fcu, OwnerPhase: Type {
+    return while depth >= 64u32;
+    let body = state.unit.*.body.body;
+    let view = luna_body_ir.BodyExprView<.body = body> { id: condition }
+    view match {
+        .arithmetic(.unary { op: .not_op, value }) => {
+            push_occurrence_facts(state, value, not truth, depth + 1u32);
+            return;
+        },
+        .arithmetic(.binary { op, left, right }) => {
+            if (truth and op == RawOp.and_op) or (not truth and op == RawOp.or_op) {
+                push_occurrence_facts(state, left, truth, depth + 1u32);
+                push_occurrence_facts(state, right, truth, depth + 1u32);
+            }
+            return;
+        },
+        _ => {},
+    }
+    var i = state.null_checks.len();
+    while i > 0usize {
+        i -= 1usize;
+        let nc = state.null_checks.get(i).unwrap();
+        continue while nc.expr != condition;
+        if nc.non_null_on_true == truth and nc.version == state.local_version(nc.slot) {
+            state
+                .occurrence_facts
+                .push(exprs.OccurrenceFact { slot: nc.slot, version: nc.version, refined: nc.inner });
+        }
+        return;
+    }
+}
+
 fn check_branch(
+    state: *Expressions<fc, OwnerPhase>,
+    condition: ExprId,
+    truth: bool,
+    item: HirNodeId,
+    want: ?TypeRef,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let occ_mark = state.occurrence_facts.len();
+    push_occurrence_facts(state, condition, truth, 0u32);
+    let checked = check_branch_inner(state, condition, truth, item, want);
+    state.occurrence_facts.truncate(occ_mark);
+    checked
+}
+
+fn check_branch_inner(
     state: *Expressions<fc, OwnerPhase>,
     condition: ExprId,
     truth: bool,

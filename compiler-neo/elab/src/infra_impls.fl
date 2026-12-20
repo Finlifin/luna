@@ -8,7 +8,7 @@ use input.UnitInput;
 use luna_base.{DeclId, SymId, emit_diag}
 use luna_fcu.{Fcu, ImplEntry, ImplIndexBuilder, ImplRequirement}
 use luna_hir.HirNodeId;
-use luna_pool.{RawTermTag, TermId, TypeRef}
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef, data_is_term}
 use luna_resolution.structural_precision;
 use sigs.{Binder, reference}
 use std.prelude.*;
@@ -791,6 +791,7 @@ fn entry_for(
     b: *Binder,
     builder: *ImplIndexBuilder,
     .pending: ?*Vec<infra_methods.SignatureObligation> = null,
+    .args_out: ?*Vec<TermId> = null,
 ) -> !ElabErr ImplEntry {
     let row = b.owner.*;
     let hir = b.input.hir.*;
@@ -888,6 +889,9 @@ fn entry_for(
         return error ElabErr.InvalidDeclaration while consumed != supplied;
     }
     let depth = structural_precision(b.fc.*.pool, subject).ok_or(ElabErr.InvalidType)!;
+    if args_out is out? do {
+        out.extend_from_slice(arguments.as_slice());
+    }
     ImplEntry {
         impl_decl: b.decl.*,
         trait_decl: trait_id,
@@ -902,6 +906,276 @@ fn entry_for(
         constraints: builder.requirements(obligations.as_slice()),
         assoc_types: builder.terms(types.as_slice()),
     }
+}
+
+struct CoherenceHead {
+    entry: ImplEntry,
+    args: Vec<TermId>,
+}
+
+struct SidedTerm {
+    term: TermId,
+    side: u8,
+}
+
+derive Clone, Copy, Eq for SidedTerm;
+
+fn free_impl_var(pool: *SemanticPool, term: TermId, params: u32) -> ?usize {
+    return null while not (pool.tag_of(term) matches .bound or .bound_large);
+    let (depth, index, _) = pool.bound_parts(term);
+    return null while depth != 0u32 or index >= params;
+    index.as(usize)
+}
+
+struct HeadUnifier {
+    pool: *SemanticPool,
+    params_a: u32,
+    params_b: u32,
+    subst_a: Vec<?SidedTerm>,
+    subst_b: Vec<?SidedTerm>,
+}
+
+impl HeadUnifier {
+    fn new(pool: *SemanticPool, params_a: u32, params_b: u32) -> Self {
+        var sa = Vec<?SidedTerm>.new();
+        for _ in 0usize..params_a.as(usize) {
+            sa.push(null);
+        }
+        var sb = Vec<?SidedTerm>.new();
+        for _ in 0usize..params_b.as(usize) {
+            sb.push(null);
+        }
+        Self { pool: pool, params_a: params_a, params_b: params_b, subst_a: sa, subst_b: sb }
+    }
+
+    fn var_of(*self, st: SidedTerm) -> ?usize {
+        let limit = if st.side == 0u8 { self.params_a.* } else { self.params_b.* }
+        free_impl_var(self.pool.*, st.term, limit)
+    }
+
+    fn lookup(*self, side: u8, idx: usize) -> ?SidedTerm {
+        if side == 0u8 {
+            return null while idx >= self.subst_a.len();
+            self.subst_a[idx].*
+        } else {
+            return null while idx >= self.subst_b.len();
+            self.subst_b[idx].*
+        }
+    }
+
+    fn bind(*self, side: u8, idx: usize, val: SidedTerm) {
+        if side == 0u8 {
+            self.subst_a[idx].* = val;
+        } else {
+            self.subst_b[idx].* = val;
+        }
+    }
+
+    fn deref(*self, start: SidedTerm) -> SidedTerm {
+        var cur = start;
+        for _ in 0usize..64usize {
+            let idx? = self.var_of(cur) else { return cur; }
+            let next? = self.lookup(cur.side, idx) else { return cur; }
+            cur = next;
+        }
+        cur
+    }
+
+    fn occurs(*self, side: u8, idx: usize, target: SidedTerm, depth: u32) -> bool {
+        return true while depth >= 64u32;
+        let cur = self.deref(target);
+        if self.var_of(cur) is cur_idx? do {
+            return cur.side == side and cur_idx == idx;
+        }
+        let pool = self.pool.*;
+        let tag = pool.tag_of(cur.term);
+        if data_is_term(tag) {
+            if TermId.from_raw(pool.data_of(cur.term)) is child? do {
+                return true while self
+                    .occurs(side, idx, SidedTerm { term: child, side: cur.side }, depth + 1u32);
+            }
+        }
+        let count = pool.extra_slice(cur.term).len_usize();
+        for j in 0usize..count {
+            continue while not pool.extra_is_term(cur.term, j);
+            if TermId.from_raw(pool.extra_word(cur.term, j).unwrap()) is child? do {
+                return true while self
+                    .occurs(side, idx, SidedTerm { term: child, side: cur.side }, depth + 1u32);
+            }
+        }
+        false
+    }
+
+    fn unify(*self, lhs: SidedTerm, rhs: SidedTerm, depth: u32) -> bool {
+        return false while depth >= 64u32;
+        let a = self.deref(lhs);
+        let b = self.deref(rhs);
+        if self.var_of(a) is ia? do {
+            if self.var_of(b) is ib? do {
+                return true while a.side == b.side and ia == ib;
+            }
+            return false while self.occurs(a.side, ia, b, 0u32);
+            self.bind(a.side, ia, b);
+            return true;
+        }
+        if self.var_of(b) is ib? do {
+            return false while self.occurs(b.side, ib, a, 0u32);
+            self.bind(b.side, ib, a);
+            return true;
+        }
+        let pool = self.pool.*;
+        let ta = pool.tag_of(a.term);
+        return false while ta != pool.tag_of(b.term);
+        if data_is_term(ta) {
+            let ca? = TermId.from_raw(pool.data_of(a.term)) else { return false; }
+            let cb? = TermId.from_raw(pool.data_of(b.term)) else { return false; }
+            return self
+                .unify(
+                    SidedTerm { term: ca, side: a.side },
+                    SidedTerm { term: cb, side: b.side },
+                    depth + 1u32,
+                );
+        }
+        let count = pool.extra_slice(a.term).len_usize();
+        if count == 0usize {
+            return pool.data_of(a.term) == pool.data_of(b.term);
+        }
+        return false while count != pool.extra_slice(b.term).len_usize();
+        for j in 0usize..count {
+            if pool.extra_is_term(a.term, j) {
+                return false while not pool.extra_is_term(b.term, j);
+                let ca? = TermId.from_raw(pool.extra_word(a.term, j).unwrap()) else { return false; }
+                let cb? = TermId.from_raw(pool.extra_word(b.term, j).unwrap()) else { return false; }
+                return false while not self
+                    .unify(
+                        SidedTerm { term: ca, side: a.side },
+                        SidedTerm { term: cb, side: b.side },
+                        depth + 1u32,
+                    );
+            } else {
+                return false while pool.extra_word(a.term, j) != pool.extra_word(b.term, j);
+            }
+        }
+        true
+    }
+}
+
+fn match_subsumes(
+    pool: *SemanticPool,
+    general_params: u32,
+    subst: *Vec<?TermId>,
+    g: TermId,
+    s: TermId,
+    depth: u32,
+) -> bool {
+    return false while depth >= 64u32;
+    if free_impl_var(pool, g, general_params) is idx? do {
+        if subst[idx].* is prev? do {
+            return prev == s;
+        }
+        subst[idx].* = s;
+        return true;
+    }
+    let tg = pool.tag_of(g);
+    return false while tg != pool.tag_of(s);
+    if data_is_term(tg) {
+        let cg? = TermId.from_raw(pool.data_of(g)) else { return false; }
+        let cs? = TermId.from_raw(pool.data_of(s)) else { return false; }
+        return match_subsumes(pool, general_params, subst, cg, cs, depth + 1u32);
+    }
+    let count = pool.extra_slice(g).len_usize();
+    if count == 0usize {
+        return pool.data_of(g) == pool.data_of(s);
+    }
+    return false while count != pool.extra_slice(s).len_usize();
+    for j in 0usize..count {
+        if pool.extra_is_term(g, j) {
+            return false while not pool.extra_is_term(s, j);
+            let cg? = TermId.from_raw(pool.extra_word(g, j).unwrap()) else { return false; }
+            let cs? = TermId.from_raw(pool.extra_word(s, j).unwrap()) else { return false; }
+            return false while not match_subsumes(pool, general_params, subst, cg, cs, depth + 1u32);
+        } else {
+            return false while pool.extra_word(g, j) != pool.extra_word(s, j);
+        }
+    }
+    true
+}
+
+fn head_subsumes(pool: *SemanticPool, general: *CoherenceHead, specific: *CoherenceHead) -> bool {
+    var subst = Vec<?TermId>.new();
+    for _ in 0usize..general.entry.params.*.as(usize) {
+        subst.push(null);
+    }
+    return false while not match_subsumes(
+        pool,
+        general.entry.params.*,
+        subst.ref,
+        general.entry.subject.*,
+        specific.entry.subject.*,
+        0u32,
+    );
+    for j in 0usize..general.args.len() {
+        return false while not match_subsumes(
+            pool,
+            general.entry.params.*,
+            subst.ref,
+            general.args.get(j).unwrap(),
+            specific.args.get(j).unwrap(),
+            0u32,
+        );
+    }
+    true
+}
+
+fn overlapping_impl(
+    pool: *SemanticPool,
+    accepted: *Vec<CoherenceHead>,
+    e: ImplEntry,
+    args: Slice<TermId>,
+) -> ?DeclId {
+    return null while e.inherent or e.name.is_some();
+    for i in 0usize..accepted.len() {
+        let prior = accepted.get_ref(i).unwrap();
+        let pe = prior.entry.*;
+        continue while pe.trait_decl != e.trait_decl or prior.args.len() != args.len();
+        continue while pe.phase != e.phase and pe.phase != .two_phase and e.phase != .two_phase;
+
+        var u = HeadUnifier.new(pool, pe.params, e.params);
+        var unified =
+            u
+                .ref
+                .unify(
+                    SidedTerm { term: pe.subject, side: 0u8 },
+                    SidedTerm { term: e.subject, side: 1u8 },
+                    0u32,
+                );
+        if unified {
+            for j in 0usize..args.len() {
+                unified =
+                    unified
+                        and u
+                            .ref
+                            .unify(
+                                SidedTerm { term: prior.args.get(j).unwrap(), side: 0u8 },
+                                SidedTerm { term: args[j].*, side: 1u8 },
+                                0u32,
+                            );
+                break while not unified;
+            }
+        }
+        continue while not unified;
+        return pe.impl_decl while pe.negative != e.negative;
+        continue while pe.priority != e.priority;
+        continue while pe.constraints.len != 0u32 or e.constraints.len != 0u32;
+
+        var cur_args = Vec<TermId>.new();
+        cur_args.extend_from_slice(args);
+        let cur = CoherenceHead { entry: e, args: cur_args }
+        let prior_covers = head_subsumes(pool, prior, cur.ref);
+        let cur_covers = head_subsumes(pool, cur.ref, prior);
+        return pe.impl_decl while prior_covers == cur_covers;
+    }
+    null
 }
 
 pub fn collect_impls(
@@ -919,6 +1193,7 @@ where
             and system(),
 {
     var first: ?ElabErr = null;
+    var accepted = Vec<CoherenceHead>.new();
     for i in 0usize..input.range.len_usize() {
         let owner = input.hir.owners_slice()[i].*;
         continue while not (owner.item_tag matches .impl_def or .impl_trait_def);
@@ -940,7 +1215,13 @@ where
             infra_headers.members(fc, input, binder.decl)!;
         }
 
-        let candidate = entry_for(binder.ref, builder, .pending = pending)! {
+        var candidate_args = Vec<TermId>.new();
+        let candidate = entry_for(
+            binder.ref,
+            builder,
+            .pending = pending,
+            .args_out = candidate_args.ref,
+        )! {
             err => {
                 if failure is at? do {
                     let file = input.for_decl(at.decl).unwrap();
@@ -984,7 +1265,11 @@ where
             },
         }
 
-        if builder.duplicate_header(candidate) is earlier? do {
+        var conflict = builder.duplicate_header(candidate);
+        if conflict.is_none() {
+            conflict = overlapping_impl(fc.pool, accepted.ref, candidate, candidate_args.as_slice());
+        }
+        if conflict is earlier? do {
             let printer = type_display.TypePrinter { fc: fc, input: input, owner: candidate.impl_decl }
             let msg =
                 std
@@ -1032,6 +1317,8 @@ where
             if first.is_none() {
                 first = ElabErr.InvalidDeclaration;
             }
+        } else if not candidate.inherent and candidate.name.is_none() {
+            accepted.push(CoherenceHead { entry: candidate, args: candidate_args });
         }
     }
 

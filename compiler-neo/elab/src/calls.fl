@@ -749,6 +749,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         result: TypeRef,
         runtime: RuntimeEnvId,
     ) -> !ElabErr ExprId {
+        self.bump_aliased();
         let callee = invoke.callee;
         var direct = delivery.is_empty() and (invoke.witness.is_none() or runtime.is_empty());
         var ordered = Vec<ExprId>.new();
@@ -1041,11 +1042,20 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
 
         let explicit = self.kind(candidate) == .nf_call;
         let target = if explicit { self.child(head, 0usize)! } else { candidate }
-        let invoke = if self.kind(target) == .projection and not has(n.flags, 1u16) {
-            self.method(target)!
+        let prev_callee = self.direct_callee.*;
+        self.direct_callee.* = target;
+        let invoke_res: !ElabErr Invocation = if
+            self.kind(target) == .projection and not has(n.flags, 1u16)
+        {
+            self.method(target)
         } else {
-            Invocation { callee: self.check(target, null)! }
+            self.check(target, null) match {
+                e! => Invocation { callee: e },
+                error err => error err,
+            }
         }
+        self.direct_callee.* = prev_callee;
+        let invoke = invoke_res!;
 
         if invoke.dynamic {
             return error ElabErr.InvalidCall while explicit or trailing.is_some();
