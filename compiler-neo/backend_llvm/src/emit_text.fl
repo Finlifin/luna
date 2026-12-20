@@ -81,12 +81,12 @@ use luna_pool.{RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId}
 test string_intrinsics_guard_utf8_boundaries_and_out_of_range_loads {
     let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
     let env = RuntimeEnvId.empty;
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let byte_id = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
     let text_id = TypeId.from_term(pool.ref, TermId.ty_str).unwrap();
     let wide = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
     let bool_id = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let key = strings.intern("a界").unwrap();
     var info = CodegenInfo {
         strings: strings.ref,

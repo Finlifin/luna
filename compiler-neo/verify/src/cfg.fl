@@ -78,8 +78,8 @@ impl Cfg {
         self.regions[index].closure.* == region.closure
     }
 
-    fn visit(*self, body: *BodyIr<>, first: Slice<ExprId>) -> !VerifyErr void {
-        var work = Worklist<>.new(self.owner.len());
+    fn visit(*self, body: *BodyIr, first: Slice<ExprId>) -> !VerifyErr void {
+        var work = Worklist.new(self.owner.len());
         var r = 0usize;
         while r < self.regions.len() {
             let region = self.regions[r].*;
@@ -169,7 +169,7 @@ impl Builder {
         self.tail.* = node;
     }
 
-    fn series(*self, body: *BodyIr<>, items: ExtraSlice, stride: usize) -> !VerifyErr void {
+    fn series(*self, body: *BodyIr, items: ExtraSlice, stride: usize) -> !VerifyErr void {
         var pos = items.start_usize() + stride - 1usize;
         while pos < items.end_usize() {
             let raw = body.extra_slice()[pos].*;
@@ -182,7 +182,7 @@ impl Builder {
 
     -- Dynamic selections contain executable index expressions. Evaluate
     -- each one before the RHS, in the same order used by VM and IIR.
-    fn selections(*self, body: *BodyIr<>, words: ExtraSlice) -> !VerifyErr void {
+    fn selections(*self, body: *BodyIr, words: ExtraSlice) -> !VerifyErr void {
         let data = body.extra_slice();
         var pos = words.start_usize();
         while pos < words.end_usize() {
@@ -220,7 +220,7 @@ impl Builder {
     -- requires evaluation of another alternative's successful branch.
     fn pattern_entries(
         *self,
-        body: *BodyIr<>,
+        body: *BodyIr,
         id: PatId,
         starts: *Vec<ExprId>,
         misses: *Vec<ExprId>,
@@ -302,7 +302,7 @@ impl Builder {
         }
     }
 
-    fn alternatives(*self, body: *BodyIr<>, source: ExprId, pi: MatchPlanIdx) -> !VerifyErr void {
+    fn alternatives(*self, body: *BodyIr, source: ExprId, pi: MatchPlanIdx) -> !VerifyErr void {
         let plan = body.plan_of(pi).ok_or(VerifyErr.CfgMalformed)!;
         return error VerifyErr.CfgMalformed while plan.arms.end_usize() > body.arms_slice().len();
         var guards = Vec<ExprId>.new();
@@ -350,7 +350,7 @@ impl Builder {
     -- A selected effect arm has an argument pattern, an optional guard
     -- and a body. Both guarded and unguarded bodies must be verified even
     -- when the enclosing expression also has a normal continuation.
-    fn handlers(*self, body: *BodyIr<>, source: ExprId, packet: ExtraSlice) -> !VerifyErr void {
+    fn handlers(*self, body: *BodyIr, source: ExprId, packet: ExtraSlice) -> !VerifyErr void {
         let words = body.extra_slice();
         var p = packet.start_usize();
         while p < packet.end_usize() {
@@ -375,7 +375,7 @@ impl Builder {
         }
     }
 
-    fn control(*self, body: *BodyIr<>, flow: ControlExpr) -> !VerifyErr void {
+    fn control(*self, body: *BodyIr, flow: ControlExpr) -> !VerifyErr void {
         let id = self.current.*;
         flow match {
             .block { op: _, statements, result } => {
@@ -431,7 +431,7 @@ impl Builder {
         }
     }
 
-    fn instruction(*self, body: *BodyIr<>, id: ExprId) -> !VerifyErr void {
+    fn instruction(*self, body: *BodyIr, id: ExprId) -> !VerifyErr void {
         self.current.* = id;
         self.first.push(id);
         self.parent.push(null);
@@ -557,7 +557,7 @@ impl Builder {
 
     fn visit_arithmetic(
         *self,
-        body: *BodyIr<>,
+        body: *BodyIr,
         id: ExprId,
         op: luna_body_ir.ArithmeticExpr,
     ) -> !VerifyErr void {
@@ -631,7 +631,7 @@ impl Builder {
         }
     }
 
-    fn visit_call(*self, body: *BodyIr<>, c: luna_body_ir.CallExpr) -> !VerifyErr void {
+    fn visit_call(*self, body: *BodyIr, c: luna_body_ir.CallExpr) -> !VerifyErr void {
         c match {
             .simple { callee, arguments } => {
                 self.append(callee)!;
@@ -669,7 +669,7 @@ impl Builder {
         }
     }
 
-    fn visit_error_op(*self, body: *BodyIr<>, e: luna_body_ir.ErrorExpr) -> !VerifyErr void {
+    fn visit_error_op(*self, body: *BodyIr, e: luna_body_ir.ErrorExpr) -> !VerifyErr void {
         e match {
             .convert { conversion: _, value } or .propagate(value) => self.append(value)!,
             .handle { value, pre: _, before, post: _, after, handlers } => {
@@ -695,7 +695,7 @@ impl Builder {
         }
     }
 
-    fn visit_effect_op(*self, body: *BodyIr<>, e: luna_body_ir.EffectExpr) -> !VerifyErr void {
+    fn visit_effect_op(*self, body: *BodyIr, e: luna_body_ir.EffectExpr) -> !VerifyErr void {
         e match {
             .request {
                 abi: _,
@@ -739,7 +739,7 @@ impl Builder {
     }
 }
 
-pub fn build_cfg(body: *BodyIr<>) -> !VerifyErr Cfg {
+pub fn build_cfg(body: *BodyIr) -> !VerifyErr Cfg {
     let root = body.root.*.ok_or(VerifyErr.CfgMalformed)!;
     let n = body.expr_count();
     return error VerifyErr.CfgMalformed while root.index() >= n;
@@ -809,7 +809,7 @@ pub fn build_cfg(body: *BodyIr<>) -> !VerifyErr Cfg {
 }
 
 test cfg_if_return_and_unreachable_suffix {
-    var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
+    var b = BodyIrBuilder.new(DeclId.new(1u32).unwrap());
     let ty = TypeRef.pure_core(TermId.ty_i32);
     let condition = b.push_expr(RawOp.lit_bool, 1u64, TypeRef.pure_core(TermId.ty_bool));
     let n = b.push_expr(RawOp.lit_i64, 4u64, ty);
@@ -828,8 +828,8 @@ test cfg_if_return_and_unreachable_suffix {
 }
 
 test cfg_bit_operations_evaluate_both_values_and_dynamic_selectors {
-    var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
-    var pool = luna_pool.SemanticPool<>.new();
+    var b = BodyIrBuilder.new(DeclId.new(1u32).unwrap());
+    var pool = luna_pool.SemanticPool.new();
     let bit = TypeRef.pure_core(pool.alloc_term(luna_pool.RawTermTag.primitive_bitvec, 1u32));
     let scalar = TypeRef.pure_core(TermId.ty_usize);
     let pointer = b.push_expr(RawOp.lit_u64, 0u64, scalar);
@@ -864,7 +864,7 @@ test cfg_bit_operations_evaluate_both_values_and_dynamic_selectors {
 }
 
 test cfg_enters_then_subject_after_left_guard_before_matching_the_right {
-    var b = BodyIrBuilder<>.new(DeclId.new(2u32).unwrap());
+    var b = BodyIrBuilder.new(DeclId.new(2u32).unwrap());
     let t = TypeRef.pure_core(TermId.ty_bool);
     let input = b.push_expr(RawOp.lit_bool, 1u64, t);
     let guard = b.push_expr(RawOp.lit_bool, 1u64, t);
@@ -892,7 +892,7 @@ test cfg_enters_then_subject_after_left_guard_before_matching_the_right {
 }
 
 test cfg_preserves_nested_calls_in_spec_operands {
-    var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
+    var b = BodyIrBuilder.new(DeclId.new(1u32).unwrap());
     let ty = TypeRef.pure_core(TermId.ty_i32);
     let callee = b.push_expr(RawOp.function, 2u64, ty);
     let call = b.call(callee, Slice<ExprId>.empty(), ty).unwrap();

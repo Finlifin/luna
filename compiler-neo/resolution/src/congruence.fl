@@ -69,7 +69,7 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
         true
     }
 
-    fn include(*self, context: ?*SemanticPool<>, args: Slice<TypeRef>, prop: PtcProp) -> bool {
+    fn include(*self, context: ?*SemanticPool, args: Slice<TypeRef>, prop: PtcProp) -> bool {
         if context is pool? do {
             prop match {
                 .ty_eq(a, b) or .ty_neq(a, b) or .val_eq(a, b) => {
@@ -93,7 +93,7 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
     }
 
-    fn expand(*self, context: ?*SemanticPool<>, start: usize) -> bool {
+    fn expand(*self, context: ?*SemanticPool, start: usize) -> bool {
         let pool? = context else { return self.terms.is_empty() or self.unsupported(); }
         var i = start;
         while i < self.terms.len() {
@@ -128,7 +128,7 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
     fn congruent(
         *self,
-        p: *SemanticPool<>,
+        p: *SemanticPool,
         uf: *RollbackUnionFind<.A = A, .allocator = alloc>,
         a: TermId,
         b: TermId,
@@ -303,7 +303,7 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
         true
     }
 
-    fn decompose(*self, context: ?*SemanticPool<>, a: TermId, b: TermId) -> bool {
+    fn decompose(*self, context: ?*SemanticPool, a: TermId, b: TermId) -> bool {
         let p = context.unwrap();
         let tag = p.tag_of(a);
         let other = p.tag_of(b);
@@ -337,7 +337,7 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
     -- Propagate equality both upwards (congruence) and downwards
     -- (constructor injectivity), including hypothetical query merges.
-    fn saturate(*self, context: ?*SemanticPool<>, start: usize) -> bool {
+    fn saturate(*self, context: ?*SemanticPool, start: usize) -> bool {
         let p? = context else { return true; }
         self.changed.* = true;
         var first = start;
@@ -389,7 +389,7 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
     -- Test a hypothetical equality against every active disequality.
     -- For example, F(x) != F(y) refutes x == y even though no inequality
     -- between x and y occurs syntactically. Undo before consulting waits.
-    fn refutes(*self, pool: ?*SemanticPool<>, facts: Slice<Assertion>, a: TermId, b: TermId) -> ?bool {
+    fn refutes(*self, pool: ?*SemanticPool, facts: Slice<Assertion>, a: TermId, b: TermId) -> ?bool {
         self.uf.try_checkpoint()! {
             _ => {
                 self.graph.reason.* = .allocation_failed;
@@ -405,7 +405,7 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
         answer
     }
 
-    fn conflict_after_merge(*self, pool: ?*SemanticPool<>, facts: Slice<Assertion>, start: usize) -> ?bool {
+    fn conflict_after_merge(*self, pool: ?*SemanticPool, facts: Slice<Assertion>, start: usize) -> ?bool {
         return null while not self.saturate(pool, start);
         return true while self.conflict.*;
         for i in 0usize..self.facts.len() {
@@ -419,7 +419,7 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
     fn answer(
         *self,
-        pool: ?*SemanticPool<>,
+        pool: ?*SemanticPool,
         facts: Slice<Assertion>,
         args: Slice<TypeRef>,
         prop: PtcProp,
@@ -512,7 +512,7 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
         facts: Slice<Assertion>,
         args: Slice<TypeRef>,
         depth: u32,
-        pool: ?*SemanticPool<>,
+        pool: ?*SemanticPool,
     ) -> bool {
         let session = if pool is p? do { p.session_id() } else { 0u64 }
         if self.base.* is prefix? do {
@@ -580,7 +580,7 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
         args: Slice<TypeRef>,
         depth: u32,
         prop: PtcProp,
-        pool: ?*SemanticPool<>,
+        pool: ?*SemanticPool,
         fuel: u32,
     ) -> Evidence {
         self.graph.fuel.* = fuel;
@@ -598,7 +598,7 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
         args: Slice<TypeRef>,
         depth: u32,
         prop: PtcProp,
-        pool: ?*SemanticPool<>,
+        pool: ?*SemanticPool,
     ) -> PtcOutcome {
         return .unknown(.unsupported_fragment) while prop matches .unsupported_fragment;
         if not self.prepare(facts, args, depth, pool) {
@@ -618,7 +618,7 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
         facts: Slice<Assertion>,
         args: Slice<TypeRef>,
         prop: PtcProp,
-        pool: ?*SemanticPool<>,
+        pool: ?*SemanticPool,
         prefix: usize,
     ) -> PtcOutcome {
         return .unknown(

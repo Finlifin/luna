@@ -10,7 +10,7 @@ use passes.VerifyErr;
 use places.{Action, Fact, Place, Root}
 use std.prelude.*;
 
-pub fn boundary(fc: *Fcu<>, decl: DeclId) -> bool {
+pub fn boundary(fc: *Fcu, decl: DeclId) -> bool {
     let meta? = fc.decls.metadata(decl) else { return true; }
     return true while meta.exported;
     let source? = fc.decls.source(decl) else { return false; }
@@ -21,7 +21,7 @@ pub fn boundary(fc: *Fcu<>, decl: DeclId) -> bool {
     owner.lexical_parent.is_some() and not meta.inherent_member
 }
 
-fn extra_expr(body: *BodyIr<>, range: ExtraSlice, i: usize) -> !VerifyErr ExprId {
+fn extra_expr(body: *BodyIr, range: ExtraSlice, i: usize) -> !VerifyErr ExprId {
     return error VerifyErr.CfgMalformed while i >= range.len_usize()
         or range.end_usize() > body.extra_slice().len();
     let id = ExprId.new(body.extra_slice()[range.start_usize() + i].*).ok_or(VerifyErr.CfgMalformed)!;
@@ -41,7 +41,7 @@ derive Clone, Copy for Binding;
 -- The decision plan owns projections. Pattern locals are unique in a
 -- frozen body. An or-pattern can give one local several possible paths.
 fn projected(
-    body: *BodyIr<>,
+    body: *BodyIr,
     plan: luna_body_ir.CompactMatchPlan,
     base: Slice<Place>,
     id: ExprId,
@@ -77,8 +77,8 @@ fn projected(
 -- A trait assumption selects a view at instantiation. A physical place
 -- alone would also authorize every other view of the same receiver.
 fn abstract_view(
-    pool: *SemanticPool<>,
-    body: *BodyIr<>,
+    pool: *SemanticPool,
+    body: *BodyIr,
     id: ExprId,
     out: *Vec<Place>,
     depth: u32,
@@ -141,7 +141,7 @@ fn abstract_view(
 }
 
 -- Inverse of signatures.return_root for a single-receiver spec.
-fn receiver_term(pool: *SemanticPool<>, path: Place) -> !VerifyErr TermId {
+fn receiver_term(pool: *SemanticPool, path: Place) -> !VerifyErr TermId {
     return error VerifyErr.CfgMalformed while path.ordinal != 0u32 or path.root != .param or path.carried;
     var actual = pool.try_bound(0u32, path.ordinal, 2u32)! {
         _ => return error VerifyErr.CfgMalformed,
@@ -159,7 +159,7 @@ fn receiver_term(pool: *SemanticPool<>, path: Place) -> !VerifyErr TermId {
 
 -- Only recipes still present in the final view may be published.
 -- Physical facts intentionally omit local projection identities.
-fn view_recipe(pool: *SemanticPool<>, path: Place, symbolic: Slice<TermId>) -> !VerifyErr ?TermId {
+fn view_recipe(pool: *SemanticPool, path: Place, symbolic: Slice<TermId>) -> !VerifyErr ?TermId {
     return receiver_term(pool, path)! while path.projection.is_none();
     for i in 0usize..symbolic.len() {
         let term = symbolic[i].*;
@@ -173,8 +173,8 @@ fn view_recipe(pool: *SemanticPool<>, path: Place, symbolic: Slice<TermId>) -> !
 -- in the previous scope before replacing that local, including when
 -- the new value is empty. An opaque step invalidates the entire proof.
 fn view_step(
-    pool: ?*SemanticPool<>,
-    body: *BodyIr<>,
+    pool: ?*SemanticPool,
+    body: *BodyIr,
     id: ExprId,
     scope: *Vec<Binding>,
     depth: u32,
@@ -232,8 +232,8 @@ fn view_step(
 }
 
 fn views(
-    pool: ?*SemanticPool<>,
-    body: *BodyIr<>,
+    pool: ?*SemanticPool,
+    body: *BodyIr,
     id: ExprId,
     out: *Vec<Place>,
     depth: u32,
@@ -486,8 +486,8 @@ fn views(
 -- certificate proves emptiness. Opaque expressions and nonempty
 -- concrete paths (already encoded in words) need no such certificate.
 pub fn append_view_decision(
-    pool: *luna_pool.SemanticPool<>,
-    body: *BodyIr<>,
+    pool: *luna_pool.SemanticPool,
+    body: *BodyIr,
     root: ExprId,
     words: *Vec<u32>,
 ) -> !VerifyErr ?Vec<TermId> {
@@ -530,8 +530,8 @@ pub fn append_view_decision(
 }
 
 fn action(
-    pool: ?*SemanticPool<>,
-    body: *BodyIr<>,
+    pool: ?*SemanticPool,
+    body: *BodyIr,
     id: ExprId,
     kind: Action,
     a: ?ExprId,
@@ -589,8 +589,8 @@ fn action(
 }
 
 fn formal_path(
-    pool: ?*SemanticPool<>,
-    body: *BodyIr<>,
+    pool: ?*SemanticPool,
+    body: *BodyIr,
     id: ExprId,
     bindings: Slice<Binding>,
 ) -> !VerifyErr Place {
@@ -608,8 +608,8 @@ struct EffectBinding {
 }
 
 fn effect_step(
-    pool: ?*SemanticPool<>,
-    body: *BodyIr<>,
+    pool: ?*SemanticPool,
+    body: *BodyIr,
     id: ExprId,
     scope: *Vec<EffectBinding>,
     depth: u32,
@@ -672,8 +672,8 @@ fn effect_step(
 }
 
 fn collect(
-    pool: ?*SemanticPool<>,
-    body: *BodyIr<>,
+    pool: ?*SemanticPool,
+    body: *BodyIr,
     id: ExprId,
     out: *Vec<Fact>,
     depth: u32,
@@ -880,7 +880,7 @@ fn collect(
     }
 }
 
-fn declared(body: *BodyIr<>, .pool: ?*SemanticPool<> = null) -> !VerifyErr Vec<Fact> {
+fn declared(body: *BodyIr, .pool: ?*SemanticPool = null) -> !VerifyErr Vec<Fact> {
     var facts = Vec<Fact>.new();
     let requires_range = body.contracts.requires_exprs.*;
     for i in 0usize..requires_range.len_usize() {
@@ -899,26 +899,26 @@ fn declared(body: *BodyIr<>, .pool: ?*SemanticPool<> = null) -> !VerifyErr Vec<F
 
 -- Report only at the declaration barrier. Speculative verifications
 -- use the fallible decoder directly and do not publish diagnostics.
-pub fn checked_public_contract(body: *BodyIr<>) -> #emit_diag !VerifyErr Vec<u32> where quote fc: *Fcu {
+pub fn checked_public_contract(body: *BodyIr) -> #emit_diag !VerifyErr Vec<u32> where quote fc: *Fcu {
     public_contract(body, .pool = fc.pool)! {
         err => return error verify_diagnostics.diagnostic(fc, body, err, null)#,
     }
 }
 
-pub fn public_contract(body: *BodyIr<>, .pool: ?*SemanticPool<> = null) -> !VerifyErr Vec<u32> {
+pub fn public_contract(body: *BodyIr, .pool: ?*SemanticPool = null) -> !VerifyErr Vec<u32> {
     let (words, _) = contract_data(body, pool)!;
     words
 }
 
 pub fn checked_contract_data(
-    body: *BodyIr<>,
+    body: *BodyIr,
 ) -> #emit_diag !VerifyErr Tuple<Vec<u32>, Vec<u32>> where quote fc: *Fcu {
     contract_data(body, fc.pool)! {
         err => return error verify_diagnostics.diagnostic(fc, body, err, null)#,
     }
 }
 
-fn contract_data(body: *BodyIr<>, pool: ?*SemanticPool<>) -> !VerifyErr Tuple<Vec<u32>, Vec<u32>> {
+fn contract_data(body: *BodyIr, pool: ?*SemanticPool) -> !VerifyErr Tuple<Vec<u32>, Vec<u32>> {
     var views = Vec<u32>.new();
     var facts = declared(body, .pool = pool)!;
     let evidence = callbacks.declared(body)!;
@@ -966,7 +966,7 @@ use luna_body_ir.{BodyContracts, BodyIrBuilder, BodyOperand, LocalMeta, pack2}
 use luna_pool.{SemanticPool, TermId, TypeRef}
 
 test explicit_write_contract_decodes_formal_and_separation {
-    var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
+    var b = BodyIrBuilder.new(DeclId.new(1u32).unwrap());
     let parameter = LocalMeta {
         name: SymId.empty,
         ty: TypeRef.pure_core(TermId.ty_u8),
@@ -1035,7 +1035,7 @@ test explicit_write_contract_decodes_formal_and_separation {
 test contract_match_relocates_payload_views_to_the_scrutinee {
     let owner = DeclId.new(3u32).unwrap();
     let tag = DeclId.new(7u32).unwrap();
-    var b = BodyIrBuilder<>.new(owner);
+    var b = BodyIrBuilder.new(owner);
     let t = TypeRef.pure_core(TermId.ty_ptr_u8);
     let m = TypeRef.pure_core(TermId.ty_memory_view);
     let input = b.push_local(memory_tests.param(t)).unwrap();
@@ -1076,10 +1076,10 @@ test contract_match_relocates_payload_views_to_the_scrutinee {
 }
 
 test opaque_inherent_memory_view_spec_call_resolves_pointer_arguments {
-    var pool = luna_pool.SemanticPool<>.new();
+    var pool = luna_pool.SemanticPool.new();
     let owner = DeclId.new(3u32).unwrap();
     let helper = DeclId.new(9u32).unwrap();
-    var b = BodyIrBuilder<>.new(owner);
+    var b = BodyIrBuilder.new(owner);
     let ptr_ty = TypeRef.pure_core(TermId.ty_ptr_u8);
     let count_ty = TypeRef.pure_core(TermId.ty_usize);
     let m = TypeRef.pure_core(TermId.ty_memory_view);
@@ -1122,10 +1122,10 @@ test opaque_inherent_memory_view_spec_call_resolves_pointer_arguments {
 }
 
 test unsafe_pointer_projection_call_in_trait_effect_resolves_receiver {
-    var pool = luna_pool.SemanticPool<>.new();
+    var pool = luna_pool.SemanticPool.new();
     let owner = DeclId.new(3u32).unwrap();
     let as_ptr = DeclId.new(9u32).unwrap();
-    var b = BodyIrBuilder<>.new(owner);
+    var b = BodyIrBuilder.new(owner);
     let ptr_ty = TypeRef.pure_core(TermId.ty_ptr_u8);
     let formal = pool.ref.try_bound(0u32, 0u32, 2u32).unwrap();
     let reach_words = [TermId.ty_ptr_u8.raw_u32(), TermId.ty_reachability.raw_u32(), formal.raw_u32()];
@@ -1144,9 +1144,9 @@ test unsafe_pointer_projection_call_in_trait_effect_resolves_receiver {
 }
 
 test memory_effect_block_accumulator_collects_joined_facts {
-    var pool = luna_pool.SemanticPool<>.new();
+    var pool = luna_pool.SemanticPool.new();
     let owner = DeclId.new(4u32).unwrap();
-    var b = BodyIrBuilder<>.new(owner);
+    var b = BodyIrBuilder.new(owner);
     let ptr_ty = TypeRef.pure_core(TermId.ty_ptr_u8);
     let eff_ty = TypeRef.pure_core(TermId.ty_memory_effect);
     let void_ty = TypeRef.pure_core(TermId.ty_unit);

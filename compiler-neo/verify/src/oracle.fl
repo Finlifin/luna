@@ -150,7 +150,7 @@ impl Draft {
     -- identities. A checked private declaration can restore the exact
     -- projection only when it is the sole permitted result dependency.
     -- Unresolved, ambiguous and imported evidence remains conservative.
-    fn restore_projection(*self, fc: *Fcu<>, id: DeclId) -> !VerifyErr void {
+    fn restore_projection(*self, fc: *Fcu, id: DeclId) -> !VerifyErr void {
         let source? = fc.decls.source(id) else { return; }
         return while source.owner.body.is_none();
         let sig = Signature.read(fc, id)!;
@@ -186,7 +186,7 @@ impl Draft {
         any
     }
 
-    fn from_declaration(fc: *Fcu<>, id: DeclId) -> !VerifyErr Self {
+    fn from_declaration(fc: *Fcu, id: DeclId) -> !VerifyErr Self {
         let sig = Signature.read(fc, id)!;
         Self.from_signature(fc, sig, id)
     }
@@ -194,7 +194,7 @@ impl Draft {
     -- The callable type still promises purity and result reachability
     -- when a function value has no statically known declaration.
     fn from_signature(
-        fc: *Fcu<>,
+        fc: *Fcu,
         sig: Signature,
         declaration: ?DeclId,
         .implementation: ?DeclId = null,
@@ -372,7 +372,7 @@ struct Oracle {
 
 -- Never make a private fixed point depend on which other module ran
 -- first. Interface bodies run after the private publication barrier.
-fn published_scope(fc: *Fcu<>, caller: DeclId, callee: DeclId) -> !VerifyErr bool {
+fn published_scope(fc: *Fcu, caller: DeclId, callee: DeclId) -> !VerifyErr bool {
     let a = fc.decls.metadata(caller).ok_or(VerifyErr.CfgMalformed)!;
     let b = fc.decls.metadata(callee).ok_or(VerifyErr.CfgMalformed)!;
     let same = a.module == b.module;
@@ -382,7 +382,7 @@ fn published_scope(fc: *Fcu<>, caller: DeclId, callee: DeclId) -> !VerifyErr boo
 }
 
 impl Oracle {
-    fn resolve(*self, fc: *Fcu<>, caller: DeclId, id: DeclId) -> !VerifyErr Draft {
+    fn resolve(*self, fc: *Fcu, caller: DeclId, id: DeclId) -> !VerifyErr Draft {
         -- An SCC draft contains concrete effects, not ordered callback
         -- recipes. A private wrapper still exports its symbolic invocation
         -- to local callers, including while the component is being solved.

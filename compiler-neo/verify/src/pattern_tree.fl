@@ -18,11 +18,11 @@ struct Node {
 
 derive Clone, Copy for Node;
 
-fn word(body: *BodyIr<>, index: usize) -> !VerifyErr u32 =
+fn word(body: *BodyIr, index: usize) -> !VerifyErr u32 =
     body.pat_extra_slice().get(index).ok_or(VerifyErr.CfgMalformed);
 
 impl Node {
-    fn read(body: *BodyIr<>, id: PatId) -> !VerifyErr Self {
+    fn read(body: *BodyIr, id: PatId) -> !VerifyErr Self {
         let op = body.pat_op(id).ok_or(VerifyErr.CfgMalformed)!;
         let data = body.pat_data(id).ok_or(VerifyErr.CfgMalformed)!;
         let x = data'bitvec[0..32].as(u32);
@@ -56,7 +56,7 @@ impl Node {
         node
     }
 
-    fn child(self, body: *BodyIr<>, i: usize) -> !VerifyErr PatId {
+    fn child(self, body: *BodyIr, i: usize) -> !VerifyErr PatId {
         return error VerifyErr.CfgMalformed while i >= self.children;
         let raw = when {
             i == 0usize and self.direct.is_some() => self.direct.unwrap(),

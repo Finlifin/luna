@@ -26,7 +26,7 @@ test term_id_8_24_lanes_and_type_ref_equality {
 }
 
 test term_view_stable_variant_pattern_and_inference_rollback {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let opt_i32 = pool.alloc_term(RawTermTag.optional, TermId.ty_i32.raw_u32());
     let view = TermView<.pool = pool.ref> { id: opt_i32 }
     let inner_ok = view match {
@@ -38,7 +38,7 @@ test term_view_stable_variant_pattern_and_inference_rollback {
     }
     std.panic.assert(inner_ok);
 
-    var inf = InferenceArena<>.new();
+    var inf = InferenceArena.new();
     let m0 = inf.fresh_meta(Sort.ty, ItemRelSpan.SYNTHETIC);
     let mark = inf.checkpoint();
     let frozen_i32 = inf.try_intern_term(InferTerm.frozen(TypeRef.pure_core(TermId.ty_i32)))! {
@@ -60,8 +60,8 @@ use runtime_env.RuntimeAtom;
 use std.mem.ArenaAllocator;
 
 test local_lanes_and_generic_views {
-    var arena = ArenaAllocator<>.new();
-    var p = SemanticPool<.A = ArenaAllocator<>, .allocator = arena.ref>.try_new().unwrap();
+    var arena = ArenaAllocator.new();
+    var p = SemanticPool<.A = ArenaAllocator, .allocator = arena.ref>.try_new().unwrap();
     for i in 0u32..64u32 {
         let t = TermId.from_raw(i).unwrap();
         std.panic.assert(t.is_preinterned());
@@ -83,14 +83,14 @@ test local_lanes_and_generic_views {
     std.panic.assert_eq(p.local_term_count(), 64usize);
     std.panic.assert_eq(p.lane_len(3u8), 1usize);
     std.panic.assert(PoolLocal.new(128u8).is_none());
-    let view = TermView<.A = ArenaAllocator<>, .allocator = arena.ref, .pool = p.ref> { id: nf }
+    let view = TermView<.A = ArenaAllocator, .allocator = arena.ref, .pool = p.ref> { id: nf }
     let .normal_form(r) = view else { std.panic.panic("nf view"); }
     std.panic.assert_eq(r.len, 3u32);
     std.panic.assert_eq(p.extra_word(nf, 2usize).unwrap(), TermId.ty_bool.raw_u32());
 }
 
 test environment_composition_and_alpha_alias_classes {
-    var p = SemanticPool<>.new();
+    var p = SemanticPool.new();
     let a = [RuntimeAtom.local_slot(9u32)];
     let b = [RuntimeAtom.local_slot(10u32)];
     let ae = p.intern_env(a.as_slice());
@@ -139,8 +139,8 @@ test environment_composition_and_alpha_alias_classes {
 use inference.FreezeErr;
 
 test inference_occurs_transactions_and_freezing {
-    var pool = SemanticPool<>.new();
-    var inf = InferenceArena<>.new();
+    var pool = SemanticPool.new();
+    var inf = InferenceArena.new();
     let outer = inf.checkpoint();
     let m = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
     let hole = inf.try_intern_term(.meta(m)).unwrap();
@@ -185,8 +185,8 @@ use layout.{NominalKind, PoolLayoutWorld}
 use worlds.{LayoutErr, NicheKind}
 
 test layout_fields_recursion_and_niches {
-    var pool = SemanticPool<>.new();
-    var world = PoolLayoutWorld<>.new(pool.ref);
+    var pool = SemanticPool.new();
+    var world = PoolLayoutWorld.new(pool.ref);
     let id = DeclId.new(4u32).unwrap();
     let decl = pool.alloc_term(RawTermTag.nominal_nullary, id.raw_u32());
     let opt = pool.alloc_term(RawTermTag.optional, decl.raw_u32());
@@ -229,8 +229,8 @@ use luna_base.Digest128;
 use worlds.TypeIdErr;
 
 test abi_merkle_is_lane_independent_and_never_unfolds {
-    var left = SemanticPool<>.new();
-    var right = SemanticPool<>.new();
+    var left = SemanticPool.new();
+    var right = SemanticPool.new();
     let words = [7u32, 1u32, TermId.ty_i32.raw_u32()];
     let a = left.intern(RawTermTag.normal_form_type, 0u32, words.as_slice());
     let b =
@@ -242,8 +242,8 @@ test abi_merkle_is_lane_independent_and_never_unfolds {
                 .local = PoolLocal.new(6u8).unwrap(),
             );
     std.panic.assert(a != b);
-    var direct = PoolTypeIdWorld<>.new(left.ref);
-    var other = PoolTypeIdWorld<>.new(right.ref);
+    var direct = PoolTypeIdWorld.new(left.ref);
+    var other = PoolTypeIdWorld.new(right.ref);
     let nf = direct.abi_type_id(TypeRef.pure_core(a)).unwrap();
     std.panic.assert_eq(nf, other.abi_type_id(TypeRef.pure_core(b)).unwrap());
     std.panic.assert(nf != direct.abi_type_id(TypeRef.pure_core(TermId.ty_i32)).unwrap());
@@ -294,7 +294,7 @@ fn image(child: u32, .length: usize = 1136usize) -> Mapping {
 
 test mapped_lane_relocation_and_deduplication {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        var p = SemanticPool<>.new();
+        var p = SemanticPool.new();
         let first =
             ReadonlyLane.new(image(64u32), 66usize, 3usize, Vec<TermId>.new(), .decl_base = 2u32).unwrap();
         p.mount_readonly_lane(128u8, first)! {
@@ -354,7 +354,7 @@ use std.sync.Send;
 
 -- The task group join keeps the owner alive until all reads complete.
 struct InternBatch {
-    target: *SemanticPool<>,
+    target: *SemanticPool,
 }
 
 unsafe impl Send for InternBatch {}
@@ -373,7 +373,7 @@ impl Task for InternBatch {
 }
 
 test worker_lanes_share_one_structural_identity {
-    var p = SemanticPool<>.new();
+    var p = SemanticPool.new();
     let target = p.ref;
     var threads = ThreadPool<InternBatch>.new(4usize)! {
         _ => std.panic.panic("workers"),
@@ -392,7 +392,7 @@ test worker_lanes_share_one_structural_identity {
 }
 
 test checked_rows_and_decoding {
-    var p = SemanticPool<>.new();
+    var p = SemanticPool.new();
     let first = [TermId.ty_u8, TermId.ty_u16];
     let again = [TermId.ty_u16, TermId.ty_u8, TermId.ty_u8];
     let err = p.error_result(TermId.ty_u32, first.as_slice());
@@ -404,7 +404,7 @@ test checked_rows_and_decoding {
     std.panic.assert_eq(p.tag_of(computation), RawTermTag.effect_qualified);
     std.panic.assert(p.extra_is_decl(computation, 2usize));
     std.panic.assert(p.extra_is_term(computation, 4usize));
-    let mut_world = PoolLayoutWorld<>.new(p.ref);
+    let mut_world = PoolLayoutWorld.new(p.ref);
     std.panic.assert_eq(mut_world.layout_of(err).unwrap().size, 8u64);
     std.panic.assert_eq(mut_world.layout_of(computation).unwrap(), mut_world.layout_of(err).unwrap());
     let truncated = [0u32, 1u32, 0u32, 3u32];
@@ -431,9 +431,9 @@ test checked_rows_and_decoding {
 }
 
 test nominal_values_injected_layout_and_overflow {
-    var p = SemanticPool<>.new();
+    var p = SemanticPool.new();
     let owner = DeclId.new(8u32).unwrap();
-    let mut_world = PoolLayoutWorld<>.new(p.ref);
+    let mut_world = PoolLayoutWorld.new(p.ref);
     let fields = Vec<TermId>.new();
     mut_world.register(owner, .product, fields.as_slice());
     let value =
@@ -456,8 +456,8 @@ test nominal_values_injected_layout_and_overflow {
 }
 
 test inference_rolled_back_partial_binding {
-    var p = SemanticPool<>.new();
-    var inf = InferenceArena<>.new();
+    var p = SemanticPool.new();
+    var inf = InferenceArena.new();
     let m = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
     let hole = inf.try_intern_term(.meta(m)).unwrap();
     let x = inf.try_intern_term(.frozen(TypeRef.pure_core(TermId.ty_i8))).unwrap();
@@ -477,9 +477,9 @@ test inference_rolled_back_partial_binding {
 }
 
 test arena_worlds_and_inference {
-    var arena = ArenaAllocator<>.new();
-    var p = SemanticPool<.A = ArenaAllocator<>, .allocator = arena.ref>.try_new().unwrap();
-    var inf = InferenceArena<.A = ArenaAllocator<>, .allocator = arena.ref>.new();
+    var arena = ArenaAllocator.new();
+    var p = SemanticPool<.A = ArenaAllocator, .allocator = arena.ref>.try_new().unwrap();
+    var inf = InferenceArena<.A = ArenaAllocator, .allocator = arena.ref>.new();
     let m = inf.try_fresh_meta(.ty, ItemRelSpan.SYNTHETIC).unwrap();
     let x = inf.try_intern_term(.frozen(TypeRef.pure_core(TermId.ty_bool))).unwrap();
     inf.try_assign(m, x).unwrap();
@@ -487,12 +487,12 @@ test arena_worlds_and_inference {
     let ty = inf.try_freeze_to_type_ref(p.ref, hole, 0u32)! {
         _ => std.panic.panic("freeze"),
     }
-    var layout = PoolLayoutWorld<.A = ArenaAllocator<>, .allocator = arena.ref>.new(p.ref);
+    var layout = PoolLayoutWorld<.A = ArenaAllocator, .allocator = arena.ref>.new(p.ref);
     let shape = layout.try_layout_of(ty.core)! {
         _ => std.panic.panic("layout"),
     }
     std.panic.assert_eq(shape.size, 1u64);
-    var abi = PoolTypeIdWorld<.A = ArenaAllocator<>, .allocator = arena.ref>.new(p.ref);
+    var abi = PoolTypeIdWorld<.A = ArenaAllocator, .allocator = arena.ref>.new(p.ref);
     let _ = abi.try_abi_type_id(ty)! {
         _ => std.panic.panic("abi"),
     }
@@ -531,7 +531,7 @@ fn indexed_image() -> Mapping {
 
 test static_lookup_relocates_anchors_and_canonicalizes_existing_prefix {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        var pool = SemanticPool<>.new();
+        var pool = SemanticPool.new();
         let opt = pool.alloc_term(RawTermTag.optional, TermId.ty_i32.raw_u32());
         for i in 0u8..2u8 {
             let base = (1u32 + i.as(u32)) * 10u32;
@@ -584,8 +584,8 @@ test static_lookup_relocates_anchors_and_canonicalizes_existing_prefix {
 }
 
 test mixed_template_equations_and_scoped_variables {
-    var pool = SemanticPool<>.new();
-    var inf = InferenceArena<>.new();
+    var pool = SemanticPool.new();
+    var inf = InferenceArena.new();
     let m = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
     let unknown = inf.try_intern_term(.meta(m)).unwrap();
     let bound = pool.try_bound(0u32, 0u32, 0u32).unwrap();
@@ -628,9 +628,9 @@ test mixed_template_equations_and_scoped_variables {
 }
 
 test projection_keeps_only_the_child_environment {
-    var scratch = ArenaAllocator<>.new();
-    var pool = SemanticPool<>.new();
-    var inf = InferenceArena<.A = ArenaAllocator<>, .allocator = scratch.ref>.new();
+    var scratch = ArenaAllocator.new();
+    var pool = SemanticPool.new();
+    var inf = InferenceArena<.A = ArenaAllocator, .allocator = scratch.ref>.new();
     let m = inf.try_fresh_meta(.runtime_val, ItemRelSpan.SYNTHETIC).unwrap();
     let unknown = inf.try_intern_term(.meta(m)).unwrap();
     let param = pool.try_bound(0u32, 0u32, 2u32).unwrap();
@@ -662,8 +662,8 @@ test projection_keeps_only_the_child_environment {
 }
 
 test different_open_templates_project_only_referenced_arguments {
-    var pool = SemanticPool<>.new();
-    var inf = InferenceArena<>.new();
+    var pool = SemanticPool.new();
+    var inf = InferenceArena.new();
     let a = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
     let b = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
     let x = inf.try_intern_term(.meta(a)).unwrap();
@@ -694,8 +694,8 @@ test different_open_templates_project_only_referenced_arguments {
 }
 
 test open_templates_preserve_the_sort_at_both_binding_positions {
-    var pool = SemanticPool<>.new();
-    var inf = InferenceArena<>.new();
+    var pool = SemanticPool.new();
+    var inf = InferenceArena.new();
     let element = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
     let param = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let shape = pool.alloc_term(RawTermTag.optional, param.raw_u32());
@@ -717,8 +717,8 @@ test open_templates_preserve_the_sort_at_both_binding_positions {
 }
 
 test unification_checks_indirect_cycles_before_the_identity_fast_path {
-    var pool = SemanticPool<>.new();
-    var inf = InferenceArena<>.new();
+    var pool = SemanticPool.new();
+    var inf = InferenceArena.new();
     let a = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
     let b = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
     let left = inf.try_intern_term(.meta(a)).unwrap();
@@ -763,7 +763,7 @@ fn symbol_image(tag: RawTermTag) -> Mapping {
 
 test symbols_in_scalar_and_extra_fields_use_session_identity {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        var pool = SemanticPool<>.new();
+        var pool = SemanticPool.new();
         let x = SymId.new(6u32).unwrap();
         let y = SymId.new(5u32).unwrap();
         let live = [x, y, x];
@@ -820,7 +820,7 @@ test symbols_in_scalar_and_extra_fields_use_session_identity {
 
 test imported_declaration_probes_precede_implicit_local_range {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        var pool = SemanticPool<>.new();
+        var pool = SemanticPool.new();
         let other = DeclId.new(44u32).unwrap();
         var imported = Vec<DeclId>.new();
         imported.push(other);
@@ -862,8 +862,8 @@ test imported_declaration_probes_precede_implicit_local_range {
 }
 
 test empty_enum_and_nested_product_concatenation_layout {
-    var pool = SemanticPool<>.new();
-    var world = PoolLayoutWorld<>.new(pool.ref);
+    var pool = SemanticPool.new();
+    var world = PoolLayoutWorld.new(pool.ref);
     let head = DeclId.new(7u32).unwrap();
     let none = Vec<TermId>.new();
     world.register(head, .enumeration, none.as_slice());
@@ -909,7 +909,7 @@ test environment_index_compares_the_full_payload_on_hash_collisions {
 }
 
 test sized_integers_keep_sign_and_bitvector_identity {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     std.panic.assert(pool.integer_type(0u16, false).is_none());
     std.panic.assert_eq(pool.integer_type(32u16, true), TermId.ty_i32);
     let unsigned = pool.integer_type(17u16, false).unwrap();
@@ -918,28 +918,28 @@ test sized_integers_keep_sign_and_bitvector_identity {
     std.panic.assert(unsigned != signed and unsigned != vector and signed != vector);
     std.panic.assert(pool.integer_shape(signed).unwrap().signed);
     std.panic.assert_eq(pool.integer_shape(unsigned).unwrap().width, 17u16);
-    var world = PoolLayoutWorld<>.new(pool.ref);
+    var world = PoolLayoutWorld.new(pool.ref);
     std.panic.assert_eq(world.layout_of(unsigned).unwrap().size, world.layout_of(vector).unwrap().size);
 }
 
 test closure_context_includes_capture_padding_before_callable {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let fields = [2u32, TermId.ty_u8.raw_u32(), TermId.ty_u32.raw_u32()];
     let context = pool.intern(RawTermTag.closure_context_value, 0u32, fields.as_slice());
     let words = [TermId.ty_i32.raw_u32(), 0u32];
     let sig = pool.intern(RawTermTag.function, 0u32, words.as_slice());
     let pair = [context.raw_u32(), sig.raw_u32()];
     let closure = pool.intern(RawTermTag.contextual_closure, 0u32, pair.as_slice());
-    var wide = PoolLayoutWorld<>.new(pool.ref);
-    var narrow = PoolLayoutWorld<>.new(pool.ref, .pointer_bytes = 4u32);
+    var wide = PoolLayoutWorld.new(pool.ref);
+    var narrow = PoolLayoutWorld.new(pool.ref, .pointer_bytes = 4u32);
     std.panic.assert_eq(wide.layout_of(context).unwrap().size, 8u64);
     std.panic.assert_eq(wide.layout_of(closure).unwrap().size, 16u64);
     std.panic.assert_eq(narrow.layout_of(closure).unwrap().size, 12u64);
 }
 
 test a_specialized_niche_invalidates_nested_layouts_only_for_its_core {
-    var p = SemanticPool<>.new();
-    var world = PoolLayoutWorld<>.new(p.ref);
+    var p = SemanticPool.new();
+    var world = PoolLayoutWorld.new(p.ref);
     let head = DeclId.new(17u32).unwrap();
     let params = [p.try_bound(0u32, 0u32, 0u32).unwrap()];
     world.register(head, .structure, params.as_slice());
@@ -958,7 +958,7 @@ test a_specialized_niche_invalidates_nested_layouts_only_for_its_core {
 }
 
 test function_abi_tail_relocates_as_symbol_without_changing_sorts {
-    var p = SemanticPool<>.new();
+    var p = SemanticPool.new();
     let plain = [TermId.ty_u8.raw_u32(), 1u32, TermId.ty_u16.raw_u32(), 2u32];
     let foreign = [TermId.ty_u8.raw_u32(), 1u32, TermId.ty_u16.raw_u32(), 2u32, 73u32];
     let regular = p.intern(RawTermTag.function, 0u32, plain.as_slice());
@@ -972,7 +972,7 @@ test function_abi_tail_relocates_as_symbol_without_changing_sorts {
 }
 
 test variadic_arity_keeps_the_fixed_abi_and_validates_the_marker {
-    var p = SemanticPool<>.new();
+    var p = SemanticPool.new();
     let words = [TermId.ty_u8.raw_u32(), 1u32, TermId.ty_u16.raw_u32(), 2u32, 73u32, 1u32];
     let fixed =
         p
@@ -994,14 +994,14 @@ test variadic_arity_keeps_the_fixed_abi_and_validates_the_marker {
 }
 
 test borrowed_dynamic_views_preserve_the_null_niche_and_reference_depth {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let head = DeclId.new(41u32).unwrap();
     let args = [TermId.ty_u32];
     let iface = pool.alloc_term(RawTermTag.trait_object_nullary, head.raw_u32());
     let instance = pool.application(RawTermTag.trait_object, head, args.as_slice());
     let subjects = [iface, instance];
-    var wide = PoolLayoutWorld<>.new(pool.ref);
-    var narrow = PoolLayoutWorld<>.new(pool.ref, .pointer_bytes = 4u32);
+    var wide = PoolLayoutWorld.new(pool.ref);
+    var narrow = PoolLayoutWorld.new(pool.ref, .pointer_bytes = 4u32);
     for i in 0usize..subjects.len() {
         let view = pool.alloc_term(RawTermTag.pointer, subjects[i].*.raw_u32());
         let ptr = pool.alloc_term(RawTermTag.pointer, view.raw_u32());
@@ -1017,7 +1017,7 @@ test borrowed_dynamic_views_preserve_the_null_niche_and_reference_depth {
 }
 
 test object_type_columns_participate_in_identity_substitution_and_relocation {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let bound = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let fields =
         [
@@ -1170,7 +1170,7 @@ test range_payloads_preserve_encoded_addresses {
 }
 
 test an_enclosing_runtime_binder_survives_call_environment_composition {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let slot = RuntimeAtom.inherited(1u32, 0u32);
     let formal = pool.intern_env([slot].as_slice());
     let caller = pool.intern_env([RuntimeAtom.local_slot(4u32)].as_slice());
@@ -1182,7 +1182,7 @@ test an_enclosing_runtime_binder_survives_call_environment_composition {
 }
 
 test unsafe_contextual_code_terms_preserve_port_count_and_widening {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let sym = luna_base.SymId.new(7u32).unwrap();
     let safe_words = [TermId.ty_u32.raw_u32(), 1u32, sym.raw_u32(), TermId.ty_u32.raw_u32()];
     let unsafe_words =

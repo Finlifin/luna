@@ -76,7 +76,7 @@ pub struct BodyRead {
 }
 
 impl BodyRead {
-    pub fn view(*self) -> &self *BodyIr<> =
+    pub fn view(*self) -> &self *BodyIr =
         unsafe { self.guard.as_ptr() }.bodies.get_ref(self.slot.*).unwrap();
 
     pub fn expr_count(*self) -> usize = self.view().expr_count();
@@ -379,7 +379,7 @@ impl DenseDeclTable {
         BodyRead { guard: guard, slot: slot.as(usize) }
     }
 
-    pub fn set_body(*self, id: DeclId, body: BodyIr<>, .transparent: bool = false) -> bool
+    pub fn set_body(*self, id: DeclId, body: BodyIr, .transparent: bool = false) -> bool
     where
         outcomes
             modify(self, body'cell)

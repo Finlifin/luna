@@ -15,7 +15,7 @@ use tests.{parse, scan}
 
 fn collect(
     tokens: *TokenStream<map, file>,
-    strings: *StringPool<>,
+    strings: *StringPool,
     count: *usize,
     config: ParseConfig,
 ) -> AstTree<map, file> where quote map: *SourceMap, quote file: FileId {
@@ -27,11 +27,11 @@ fn collect(
 }
 
 fn check_file(path: str) {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.load(path)! {
         _ => std.panic.panic("load source"),
     }
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var tokens = scan<map.ref, file>(strings.ref)! {
         _ => std.panic.panic("scan"),
     }
@@ -70,7 +70,7 @@ test real_source_files {
 fn reparse(
     prev: *AstTree<map, old_file>,
     tokens: *TokenStream<map, file>,
-    strings: *StringPool<>,
+    strings: *StringPool,
     lo: u32,
     hi: u32,
 ) -> AstTree<map, file> where quote map: *SourceMap, quote old_file: FileId, quote file: FileId {
@@ -80,7 +80,7 @@ fn reparse(
 }
 
 test changed_body_reuses_neighbors {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let old_file = map.add("example.fl", "let A = 2; pub fn f(x: u32) -> u32 { x } fn g() { f(A) }")! {
         _ => std.panic.panic("source"),
     }
@@ -88,7 +88,7 @@ test changed_body_reuses_neighbors {
         .add("example.fl", "let A = 2; pub fn f(x: u32) -> u32 { (x + 10u32) } fn g() { f(A) }")! {
         _ => std.panic.panic("source"),
     }
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var before = scan<map.ref, old_file>(strings.ref)! {
         _ => std.panic.panic("lex"),
     }
@@ -121,8 +121,8 @@ test changed_body_reuses_neighbors {
     let changed = local.top_levels()[1usize].*;
     std.panic.assert_eq(old_function.header_hash, changed.header_hash);
     std.panic.assert(old_function.body_hash != changed.body_hash);
-    var a = String<>.new();
-    var b = String<>.new();
+    var a = String.new();
+    var b = String.new();
     dump_ast_sexpr(local.ref, after.ref, strings.ref, a.ref)! {
         _ => std.panic.panic("dump"),
     }
@@ -133,11 +133,11 @@ test changed_body_reuses_neighbors {
 }
 
 fn signature(source: str) -> TopLevelEntry {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("sample.fl", source)! {
         _ => std.panic.panic("source"),
     }
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var tokens = scan<map.ref, file>(strings.ref)! {
         _ => std.panic.panic("lex"),
     }
@@ -173,11 +173,11 @@ fn count_tag(
 }
 
 fn check_tags(text: str, expected: Slice<AstTag>) {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("family.fl", text)! {
         _ => std.panic.panic("source"),
     }
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var tokens = scan<map.ref, file>(strings.ref)! {
         _ => std.panic.panic("lex"),
     }
@@ -194,11 +194,11 @@ test outer_braces_remain_owned_by_the_condition {
         "^attrs.compilation.cold ^{ key: 1 } pub pure fn f(x: T) -> bool { if x matches .v { true } "
         "else if (x "
         "matches (.v { a: _ })) { false } else { true } }";
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("condition.fl", source)! {
         _ => std.panic.panic("source"),
     }
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var tokens = scan<map.ref, file>(strings.ref)! {
         _ => std.panic.panic("lex"),
     }
@@ -208,7 +208,7 @@ test outer_braces_remain_owned_by_the_condition {
     std.panic.assert_eq(entry.byte_end.as(usize), source.len());
     std.panic.assert_eq(tree.visibility(entry.node), luna_base.Visibility.public);
     std.panic.assert(tree.fn_modifiers(entry.node).is_pure);
-    var rendered = String<>.new();
+    var rendered = String.new();
     display.dump_ast_sexpr(tree.ref, tokens.ref, strings.ref, rendered.ref)! {
         _ => std.panic.panic("dump"),
     }
@@ -425,11 +425,11 @@ test macro_families {
 }
 
 test missing_delimiters_preserve_following_declarations {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("broken.fl", "fn f(a: u32; struct Bad pub const AFTER = 1;")! {
         _ => std.panic.panic("source"),
     }
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var tokens = scan<map.ref, file>(strings.ref)! {
         _ => std.panic.panic("lex"),
     }
@@ -442,7 +442,7 @@ test missing_delimiters_preserve_following_declarations {
 }
 
 test recovery_and_budgets {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map
         .add(
             "broken.fl",
@@ -450,7 +450,7 @@ test recovery_and_budgets {
         )! {
         _ => std.panic.panic("source"),
     }
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var tokens = scan<map.ref, file>(strings.ref)! {
         _ => std.panic.panic("lex"),
     }
@@ -470,7 +470,7 @@ test recovery_and_budgets {
 
 fn in_arena(
     tokens: *TokenStream<map, file>,
-    strings: *StringPool<>,
+    strings: *StringPool,
 ) -> !DecideAllocErr(alloc) AstTree<map, file, .A = A, .allocator = alloc>
 where
     quote map: *SourceMap,
@@ -485,16 +485,16 @@ where
 }
 
 test arena_and_escaped_dump {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("escaped.fl", "const MSG = \"中\\\"()\\n\";")! {
         _ => std.panic.panic("source"),
     }
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var tokens = scan<map.ref, file>(strings.ref)! {
         _ => std.panic.panic("lex"),
     }
-    var arena = ArenaAllocator<>.new();
-    let tree = in_arena<map.ref, file, ArenaAllocator<>, arena.ref>(tokens.ref, strings.ref)! {
+    var arena = ArenaAllocator.new();
+    let tree = in_arena<map.ref, file, ArenaAllocator, arena.ref>(tokens.ref, strings.ref)! {
         _ => std.panic.panic("allocation"),
     }
     let id = tree.top_levels()[0usize].node.*;
@@ -503,11 +503,11 @@ test arena_and_escaped_dump {
             map.ref,
             file,
             .tree = tree.ref,
-            .A = ArenaAllocator<>,
+            .A = ArenaAllocator,
             .allocator = arena.ref> { id: id }
     let .item(item) = view else { std.panic.panic("arena item"); }
     std.panic.assert_eq(item.kind, AstTag.item_const);
-    var out = String<>.new();
+    var out = String.new();
     dump_ast_sexpr(tree.ref, tokens.ref, strings.ref, out.ref)! {
         _ => std.panic.panic("dump"),
     }
@@ -518,11 +518,11 @@ test arena_and_escaped_dump {
 
 test modifiers_belong_to_their_own_signature {
     let source = "pub struct Hooks { plain: fn(u32) -> u32, build: pure comptime fn(Type) -> Type, }";
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("hooks.fl", source)! {
         _ => std.panic.panic("source"),
     }
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var tokens = scan<map.ref, file>(strings.ref)! {
         _ => std.panic.panic("lex"),
     }
@@ -551,11 +551,11 @@ test optional_arms_preserve_the_outer_control_block {
 test unsafe_contextual_code_types_preserve_unsafe_modifier {
     let source =
         "comptime fn demo(a: unsafe < src: *u32 |- u32 >, b: < src: *u32 |- u32 >) -> unsafe <|- u32> { '(unsafe { 1u32 }) }";
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("unsafe_code.fl", source)! {
         _ => std.panic.panic("source"),
     }
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var tokens = scan<map.ref, file>(strings.ref)! {
         _ => std.panic.panic("lex"),
     }
@@ -576,8 +576,8 @@ test unsafe_contextual_code_types_preserve_unsafe_modifier {
 }
 
 test negative_impl_not_syntax_and_named_rejection {
-    var strings = StringPool<>.new();
-    var sources = SourceMap<>.new();
+    var strings = StringPool.new();
+    var sources = SourceMap.new();
     let src =
         "impl not Send for *T where T {}\n"
         "impl not Sync for Foo;\n";

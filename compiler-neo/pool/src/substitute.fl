@@ -372,7 +372,7 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
 }
 
 test receiver_substitution_lifts_under_function_binders_without_reentering_input {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let iface = DeclId.new(15u32).unwrap();
     let rigid = pool.alloc_term(RawTermTag.rigid_type, iface.raw_u32());
     let other = pool.alloc_term(RawTermTag.rigid_type, 16u32);
@@ -396,7 +396,7 @@ test receiver_substitution_lifts_under_function_binders_without_reentering_input
 }
 
 test external_method_clauses_preserve_their_local_frame_during_outer_substitution {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let inner = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let outer = pool.try_bound(1u32, 0u32, 0u32).unwrap();
     let enclosing = pool.try_bound(2u32, 0u32, 0u32).unwrap();

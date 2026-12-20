@@ -174,7 +174,7 @@ where
     -- lengths delimit each tree, including any nested disjunctions.
     pub fn assume_guard(
         *self,
-        pool: *SemanticPool<>,
+        pool: *SemanticPool,
         tree: Slice<ImplRequirement>,
     ) -> !DecideAllocErr(alloc) bool
     where
@@ -221,7 +221,7 @@ where
     -- Reflexivity validates the operand, never the equality of the two
     -- sides. A static value parameter can occur in a type-level guard
     -- without establishing any individual alternative as a fact.
-    fn guard_operand(*self, pool: *SemanticPool<>, term: TermId) -> bool {
+    fn guard_operand(*self, pool: *SemanticPool, term: TermId) -> bool {
         let prop: PtcProp = pool.sort(term) match {
             .ty => .ty_eq(term, term),
             .comptime_val => .val_eq(term, term),
@@ -230,7 +230,7 @@ where
         self.prove(prop, .pool = pool) matches .proved(_)
     }
 
-    fn prove_in(*self, prop: PtcProp, pool: ?*SemanticPool<>, fuel: u32) -> Evidence {
+    fn prove_in(*self, prop: PtcProp, pool: ?*SemanticPool, fuel: u32) -> Evidence {
         self
             .active
             .prove(self.assumptions.as_slice(), self.args.as_slice(), self.scope_depth.*, prop, pool, fuel)
@@ -239,7 +239,7 @@ where
     -- A projection may equal an abstract parameter without having any
     -- known constructor. Return only a checked right-hand side from the
     -- current scope. Never inspect a normal-form definition.
-    pub fn projected_type(*self, pool: *SemanticPool<>, projection: TermId) -> ?TermId {
+    pub fn projected_type(*self, pool: *SemanticPool, projection: TermId) -> ?TermId {
         return null while not (pool.tag_of(projection) matches .associated_type or .associated_type_call);
         for i in 0usize..self.assumptions.len() {
             let fact = self.assumptions.get(i)?;
@@ -255,7 +255,7 @@ where
 
     -- A representative is justified only within the current activation.
     -- Callers must not retain it after rolling back the supporting facts.
-    pub fn proven_constructor(*self, pool: *SemanticPool<>, term: TermId) -> ?TermId {
+    pub fn proven_constructor(*self, pool: *SemanticPool, term: TermId) -> ?TermId {
         let proof = self.prove_in(.ty_eq(term, term), pool, 65536u32);
         return null while not (proof.outcome matches .proved(_));
         proof.representative
@@ -264,7 +264,7 @@ where
     -- Check whether a unary type predicate (`Type.predicates.*`, including
     -- `is_integer` = 19, `is_signed_integer` = 20, `is_unsigned_integer` = 21,
     -- `is_float` = 22) is proven in the active scope for `term`.
-    pub fn proven_type_pred(*self, pool: *SemanticPool<>, term: TermId, code: u32) -> bool {
+    pub fn proven_type_pred(*self, pool: *SemanticPool, term: TermId, code: u32) -> bool {
         var at = 0usize;
         while at < self.guards.len() {
             let item = self.guards.get(at).unwrap();
@@ -286,12 +286,7 @@ where
         false
     }
 
-    pub fn prove(
-        *self,
-        prop: PtcProp,
-        .pool: ?*SemanticPool<> = null,
-        .fuel: u32 = 65536u32,
-    ) -> PtcOutcome {
+    pub fn prove(*self, prop: PtcProp, .pool: ?*SemanticPool = null, .fuel: u32 = 65536u32) -> PtcOutcome {
         self.prove_in(prop, pool, fuel).outcome
     }
 }

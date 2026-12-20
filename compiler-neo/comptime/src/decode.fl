@@ -451,7 +451,7 @@ fn exercise_loan(mutable: bool) {
     let root = b.block(stmts.as_slice(), read, t).unwrap();
     let body = b.finish(root).unwrap();
 
-    var pool = luna_pool.SemanticPool<>.new();
+    var pool = luna_pool.SemanticPool.new();
 
     for j in 0usize..2usize {
         let budget = engine.VmBudget.default_budget();

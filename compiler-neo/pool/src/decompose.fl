@@ -330,8 +330,8 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
 }
 
 test a_projected_signature_does_not_freeze_the_context_it_will_infer {
-    var pool = SemanticPool<>.new();
-    var inf = InferenceArena<>.new();
+    var pool = SemanticPool.new();
+    var inf = InferenceArena.new();
     let m = inf.fresh_meta(.comptime_val, luna_base.ItemRelSpan.SYNTHETIC);
     let pending = inf.try_intern_term(.meta(m)).unwrap();
     let resolved = inf.try_intern_term(.frozen(TypeRef.pure_core(TermId.ty_u32))).unwrap();
@@ -359,8 +359,8 @@ test a_projected_signature_does_not_freeze_the_context_it_will_infer {
 }
 
 test reachability_formals_do_not_alias_type_parameters {
-    var pool = SemanticPool<>.new();
-    var inf = InferenceArena<>.new();
+    var pool = SemanticPool.new();
+    var inf = InferenceArena.new();
     let ty = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let resolved = TypeRef.pure_core(TermId.ty_i32);
     let frozen = inf.try_intern_term(.frozen(resolved)).unwrap();

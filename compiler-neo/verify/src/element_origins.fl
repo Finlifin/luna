@@ -12,12 +12,12 @@ use places.Place;
 use signatures.term;
 use std.prelude.*;
 
-fn open_parameter(pool: *SemanticPool<>, item: TermId) -> bool {
+fn open_parameter(pool: *SemanticPool, item: TermId) -> bool {
     return false while not (pool.tag_of(item) matches .bound or .bound_large);
     pool.sort(item) == .ty
 }
 
-fn scalar(pool: *SemanticPool<>, result: TermId) -> bool {
+fn scalar(pool: *SemanticPool, result: TermId) -> bool {
     var item = result;
     for _ in 0usize..128usize {
         pool.tag_of(item) match {
@@ -36,7 +36,7 @@ fn scalar(pool: *SemanticPool<>, result: TermId) -> bool {
 -- Prove emptiness from the closed representation. Never infer it from
 -- missing graph edges or an unresolved normal form. Visit each kind of
 -- array element once and bound the work for recursive or shared layouts.
-fn dependency_free(fc: *Fcu<>, ty: TypeRef, .transported: bool = false) -> bool {
+fn dependency_free(fc: *Fcu, ty: TypeRef, .transported: bool = false) -> bool {
     return false while not ty.env.is_empty();
     return true while scalar(fc.pool, ty.core);
 
@@ -113,7 +113,7 @@ fn dependency_free(fc: *Fcu<>, ty: TypeRef, .transported: bool = false) -> bool 
     true
 }
 
-fn fields(fc: *Fcu<>, t: TermId) -> !VerifyErr Vec<TermId> {
+fn fields(fc: *Fcu, t: TermId) -> !VerifyErr Vec<TermId> {
     var items = Vec<TermId>.new();
     let pool = fc.pool;
     pool.tag_of(t) match {
@@ -149,7 +149,7 @@ fn fields(fc: *Fcu<>, t: TermId) -> !VerifyErr Vec<TermId> {
     items
 }
 
-fn parameters(fc: *Fcu<>, result: TermId, .proof: ?*PtcSolver<> = null) -> !VerifyErr Vec<TermId> {
+fn parameters(fc: *Fcu, result: TermId, .proof: ?*PtcSolver = null) -> !VerifyErr Vec<TermId> {
     var out = Vec<TermId>.new();
     var pending = Vec<TermId>.new();
     var seen = Vec<TermId>.new();
@@ -195,12 +195,7 @@ derive Clone, Copy for Input;
 -- does not appear among its layout fields. An element can itself be
 -- a record containing the returned parameter. Follow only actual value
 -- fields inside that element, never pointers or phantom type arguments.
-fn carries_element(
-    fc: *Fcu<>,
-    input: TermId,
-    keys: Slice<TermId>,
-    proof: ?*PtcSolver<>,
-) -> !VerifyErr bool {
+fn carries_element(fc: *Fcu, input: TermId, keys: Slice<TermId>, proof: ?*PtcSolver) -> !VerifyErr bool {
     let pool = fc.pool;
     return false while not (pool.tag_of(input) matches .nominal or .normal_form_type);
     let n = pool.extra_slice(input).len_usize();
@@ -218,10 +213,10 @@ fn carries_element(
 }
 
 fn transport(
-    fc: *Fcu<>,
+    fc: *Fcu,
     result: TermId,
     function: TermId,
-    .proof: ?*PtcSolver<> = null,
+    .proof: ?*PtcSolver = null,
 ) -> !VerifyErr Vec<Place> {
     var roots = Vec<Place>.new();
     let keys = parameters(fc, result, .proof = proof)!;
@@ -323,7 +318,7 @@ fn transport(
 -- An abstract receiver can carry a T even when a second input is
 -- already known to have type T. This is a caller-side upper bound
 -- only. A concrete implementation must prove its actual field paths.
-fn abstract_inputs(fc: *Fcu<>, function: TermId) -> !VerifyErr Vec<Place> {
+fn abstract_inputs(fc: *Fcu, function: TermId) -> !VerifyErr Vec<Place> {
     let pool = fc.pool;
     var roots = Vec<Place>.new();
     let count = pool.extra_word(function, 1usize).ok_or(VerifyErr.CfgMalformed)!;

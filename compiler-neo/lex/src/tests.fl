@@ -35,7 +35,7 @@ test discrete_tag_ascii_classification {
 }
 
 test token_stream_binds_snapshot {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("sample.fl", "fn main() {}")! {
         _ => std.panic.panic("add failed"),
     }
@@ -62,7 +62,7 @@ use errors.LexErr;
 use source_map.FileId;
 
 fn read_tokens(
-    strings: *StringPool<>,
+    strings: *StringPool,
 ) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
     tokenize_file<map, file>(strings)# {
         emit_diag(_) => std.panic.panic("unexpected lexical error"),
@@ -70,11 +70,11 @@ fn read_tokens(
 }
 
 test identifiers_symbols_and_trivia {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("sample.fl", "--- file\nfn 你好(abc) {}")! {
         _ => std.panic.panic("add"),
     }
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let tokens = read_tokens<map.ref, file>(strings.ref)! {
         _ => std.panic.panic("lex"),
     }

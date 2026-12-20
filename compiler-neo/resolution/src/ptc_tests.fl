@@ -8,8 +8,8 @@ use ptc.{PtcOutcome, PtcSolver}
 use std.prelude.*;
 
 test ptc_congruence_and_guards {
-    var pool = SemanticPool<>.new();
-    var solver = PtcSolver<>.new();
+    var pool = SemanticPool.new();
+    var solver = PtcSolver.new();
     let x = pool.alloc_term(RawTermTag.rigid_type, 1u32);
     let y = pool.alloc_term(RawTermTag.rigid_type, 2u32);
     let px = pool.alloc_term(RawTermTag.pointer, x.raw_u32());
@@ -74,8 +74,8 @@ test ptc_congruence_and_guards {
 }
 
 test ptc_normal_form_head_is_opaque {
-    var pool = SemanticPool<>.new();
-    var solver = PtcSolver<>.new();
+    var pool = SemanticPool.new();
+    var solver = PtcSolver.new();
     let body = TermId.ty_i32;
     let words = [2u32, 1u32, body.raw_u32()];
     let nf = pool.intern(RawTermTag.normal_form_type, 0u32, words.as_slice());
@@ -96,8 +96,8 @@ test ptc_normal_form_head_is_opaque {
 }
 
 test forbidden_ptc_fragments_are_rejected_inside_terms_and_arguments {
-    var pool = SemanticPool<>.new();
-    var solver = PtcSolver<>.new();
+    var pool = SemanticPool.new();
+    var solver = PtcSolver.new();
     let markers = [TermId.ty_memory_view, TermId.ty_memory_effect, TermId.ty_reachability];
     for i in 0usize..markers.as_slice().len() {
         let term = markers[i].*;
@@ -140,9 +140,9 @@ test forbidden_ptc_fragments_are_rejected_inside_terms_and_arguments {
 }
 
 test constructor_equality_is_injective_and_rollback_isolated {
-    var pool = SemanticPool<>.new();
-    var arena = std.mem.ArenaAllocator<>.new();
-    var solver = PtcSolver<.A = std.mem.ArenaAllocator<>, .allocator = arena.ref>.new();
+    var pool = SemanticPool.new();
+    var arena = std.mem.ArenaAllocator.new();
+    var solver = PtcSolver<.A = std.mem.ArenaAllocator, .allocator = arena.ref>.new();
     let x = pool.alloc_term(RawTermTag.rigid_type, 1u32);
     let y = pool.alloc_term(RawTermTag.rigid_type, 2u32);
     let s = TermId.ty_i32;
@@ -180,11 +180,11 @@ test constructor_equality_is_injective_and_rollback_isolated {
 }
 
 test active_closure_survives_queries_without_changing_the_fuel_budget {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let x = pool.alloc_term(RawTermTag.rigid_type, 1u32);
     let y = pool.alloc_term(RawTermTag.rigid_type, 2u32);
     let i = TermId.ty_i32;
-    var solver = PtcSolver<>.new();
+    var solver = PtcSolver.new();
     solver.assume(.ty_eq(x, y));
     solver.assume(.ty_eq(y, i));
     let cold = solver.prove_in(.ty_eq(x, i), pool.ref, 512u32);
@@ -193,7 +193,7 @@ test active_closure_survives_queries_without_changing_the_fuel_budget {
     std.panic.assert(cost > 1u32);
     std.panic.assert_eq(solver.active.graph.terms.len(), 3usize);
     std.panic.assert_eq(solver.active.facts.len(), 2usize);
-    var limited = PtcSolver<>.new();
+    var limited = PtcSolver.new();
     limited.assume(.ty_eq(x, y));
     limited.assume(.ty_eq(y, i));
     for fuel in 0u32..cost {
@@ -236,12 +236,12 @@ test active_closure_survives_queries_without_changing_the_fuel_budget {
 }
 
 test active_closure_is_scoped_to_the_pool_and_assertion_prefix {
-    var pool = SemanticPool<>.new();
-    var other = SemanticPool<>.new();
+    var pool = SemanticPool.new();
+    var other = SemanticPool.new();
     let x = pool.alloc_term(RawTermTag.rigid_type, 1u32);
     let hidden = other.alloc_term(RawTermTag.pointer, TermId.ty_memory_view.raw_u32());
     std.panic.assert_eq(x, hidden);
-    var solver = PtcSolver<>.new();
+    var solver = PtcSolver.new();
     let first = solver.checkpoint();
     solver.assume(.ty_eq(x, TermId.ty_i32));
     std.panic.assert(solver.prove(.ty_eq(x, TermId.ty_i32), .pool = pool.ref) matches .proved(_));
@@ -274,8 +274,8 @@ test active_closure_is_scoped_to_the_pool_and_assertion_prefix {
 }
 
 test projected_type_keeps_only_active_and_unblocked_equations {
-    var pool = SemanticPool<>.new();
-    var solver = PtcSolver<>.new();
+    var pool = SemanticPool.new();
+    var solver = PtcSolver.new();
     let t = pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let parts = [8u32, 9u32, TermId.ty_u8.raw_u32(), 0u32];
     let projection = pool.intern(RawTermTag.associated_type, 0u32, parts.as_slice());

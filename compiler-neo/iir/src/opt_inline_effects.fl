@@ -10,7 +10,7 @@ use std.prelude.*;
 use unit.{IirInstId, IirUnit, RawIirOp}
 use views.IirInstView;
 
-pub fn inline_effects(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool<>) -> usize
+pub fn inline_effects(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool) -> usize
 where
     A :- Allocator,
     quote alloc: lift *A,

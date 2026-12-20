@@ -36,7 +36,7 @@ where
     PA :- Allocator,
     quote pa: lift *PA,
 {
-    unit: *Fcu<>,
+    unit: *Fcu,
     world: *ImplOverlay<.A = OA, .allocator = oa>,
     inf: *InferenceArena<.A = IA, .allocator = ia>,
     ptc: *PtcSolver<.A = PA, .allocator = pa>,
@@ -76,7 +76,7 @@ impl Choice {
 
     fn install(
         *self,
-        body: *BodyIrBuilder<>,
+        body: *BodyIrBuilder,
         sources: ?Slice<RuntimeDelivery>,
         required: usize,
     ) -> SelectOutcome {
@@ -110,7 +110,7 @@ struct Ranking {
 impl Ranking {
     fn ready(
         *self,
-        unit: *Fcu<>,
+        unit: *Fcu,
         world: *ImplOverlay<.A = A, .allocator = alloc>,
         choice: Candidate,
         depth: u32,
@@ -386,7 +386,7 @@ where
     fn select(
         *self,
         query: Query,
-        body: ?*BodyIrBuilder<>,
+        body: ?*BodyIrBuilder,
         sources: ?Slice<RuntimeDelivery>,
     ) -> SelectOutcome {
         var choice = self.choose(query, 0u32);

@@ -9,7 +9,7 @@ use luna_pool.{RawTermTag, TermId}
 use pipeline.IirVerifyErr;
 use std.prelude.*;
 
-pub fn runtime_signature(fc: *Fcu<>, id: DeclId) -> !IirVerifyErr ?TermId {
+pub fn runtime_signature(fc: *Fcu, id: DeclId) -> !IirVerifyErr ?TermId {
     if fc.decls.source(id) is src? do {
         return null while not (src.owner.item_tag matches .fn_decl or .fn_def)
             or src.owner.modifiers.is_comptime;
@@ -28,7 +28,7 @@ pub fn runtime_signature(fc: *Fcu<>, id: DeclId) -> !IirVerifyErr ?TermId {
     error IirVerifyErr.MalformedTypeRef
 }
 
-pub fn interface_methods(fc: *Fcu<>, iface: DeclId) -> !IirVerifyErr Vec<DeclId> {
+pub fn interface_methods(fc: *Fcu, iface: DeclId) -> !IirVerifyErr Vec<DeclId> {
     let header = fc.metadata(iface)! {
         _ => return error IirVerifyErr.InvalidControlTarget,
     }
@@ -51,7 +51,7 @@ pub fn interface_methods(fc: *Fcu<>, iface: DeclId) -> !IirVerifyErr Vec<DeclId>
     methods
 }
 
-fn slot(fc: *Fcu<>, iface: DeclId, member: DeclId) -> !IirVerifyErr u32 {
+fn slot(fc: *Fcu, iface: DeclId, member: DeclId) -> !IirVerifyErr u32 {
     let methods = interface_methods(fc, iface)!;
     for i in 0usize..methods.len() {
         return i.as(u32) + 1u32 while methods.get(i) == member;

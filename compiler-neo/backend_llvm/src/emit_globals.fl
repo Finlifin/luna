@@ -346,8 +346,8 @@ use luna_iir.{CodegenDecl, CodegenInfo, RawIirOp}
 use luna_pool.{RuntimeEnvId, SemanticPool, TypeId}
 
 test read_frozen_static_from_two_references {
-    var strings = StringPool<>.new();
-    var pool = SemanticPool<>.new();
+    var strings = StringPool.new();
+    var pool = SemanticPool.new();
     var info = CodegenInfo {
         strings: strings.ref,
         declarations: Vec<CodegenDecl>.new(),
@@ -383,10 +383,10 @@ test read_frozen_static_from_two_references {
 }
 
 test symbol_storage_preserves_text_in_nested_static_images {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let key = strings.intern("ready").unwrap();
     let other = strings.intern("ready!").unwrap();
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let fields = [2u32, 0u32, TermId.ty_u8.raw_u32(), 1u32, TermId.ty_symbol.raw_u32()];
     let record = pool.intern(RawTermTag.record, 0u32, fields.as_slice());
     let prefix = pool.alloc_term(RawTermTag.val_int, 9u32);

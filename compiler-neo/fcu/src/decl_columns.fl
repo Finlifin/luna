@@ -58,7 +58,7 @@ struct DeclColumns {
     layouts: Vec<?TypeLayout>,
     offsets: Vec<u64>,
     body_indices: Vec<?u32>,
-    bodies: Vec<BodyIr<>>,
+    bodies: Vec<BodyIr>,
     fields: Vec<TermId>,
     field_names: Vec<SymId>,
     associated: Vec<DeclId>,
@@ -82,7 +82,7 @@ impl DeclColumns {
             layouts: Vec<?TypeLayout>.new(),
             offsets: Vec<u64>.new(),
             body_indices: Vec<?u32>.new(),
-            bodies: Vec<BodyIr<>>.new(),
+            bodies: Vec<BodyIr>.new(),
             fields: Vec<TermId>.new(),
             field_names: Vec<SymId>.new(),
             associated: Vec<DeclId>.new(),
@@ -356,13 +356,13 @@ impl DeclColumns {
         true
     }
 
-    fn body(*self, id: DeclId) -> &self ?*BodyIr<> {
+    fn body(*self, id: DeclId) -> &self ?*BodyIr {
         let i? = self.local_index(id) else { return null; }
         let k? = self.body_indices.get(i).unwrap() else { return null; }
         self.bodies.get_ref(k.as(usize))
     }
 
-    fn set_body(*self, id: DeclId, body: BodyIr<>, .transparent: bool = false) -> bool
+    fn set_body(*self, id: DeclId, body: BodyIr, .transparent: bool = false) -> bool
     where
         outcomes
             modify(self, body'cell)

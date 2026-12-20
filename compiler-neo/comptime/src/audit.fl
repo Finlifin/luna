@@ -13,7 +13,7 @@ use val.ComptimeVal;
 
 struct Boundary where A :- Allocator, quote alloc: lift *A {
     arena: *ComptimeArena<.A = A, .allocator = alloc>,
-    pool: *SemanticPool<>,
+    pool: *SemanticPool,
     seen: HashSet<TermId>,
     valid: HashSet<ComptimeVal>,
     saved: HashMap<ComptimeVal, TermId>,
@@ -21,7 +21,7 @@ struct Boundary where A :- Allocator, quote alloc: lift *A {
 
 impl Boundary<A, alloc> where A :- Allocator, quote alloc: lift *A {
     fn new(
-        pool: *SemanticPool<>,
+        pool: *SemanticPool,
         arena: *ComptimeArena<.A = A, .allocator = alloc>,
     ) -> &union_view(pool, arena) Self {
         Self {

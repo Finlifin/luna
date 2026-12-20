@@ -12,7 +12,7 @@ test ast_id_niche_and_variant_pattern_view {
     std.panic.assert_eq(Type.size_of(?AstId), Type.size_of(AstId));
     std.panic.assert_eq(Type.size_of(AstId), 4usize);
 
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("expr.fl", "a + b")! {
         _ => std.panic.panic("add failed"),
     }
@@ -44,7 +44,7 @@ use parser.parse_file;
 use source_map.FileId;
 
 fn scan(
-    strings: *StringPool<>,
+    strings: *StringPool,
 ) -> !LexErr TokenStream<map, file> where quote map: *SourceMap, quote file: FileId {
     tokenize_file<map, file>(strings)# {
         emit_diag(_) => std.panic.panic("unexpected lexical diagnostic"),
@@ -53,7 +53,7 @@ fn scan(
 
 fn parse(
     tokens: *TokenStream<map, file>,
-    strings: *StringPool<>,
+    strings: *StringPool,
 ) -> AstTree<map, file> where quote map: *SourceMap, quote file: FileId {
     parse_file(tokens, strings)# {
         emit_diag(_) => std.panic.panic("unexpected syntax diagnostic"),
@@ -61,11 +61,11 @@ fn parse(
 }
 
 test parse_simple_decl {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("expr.fl", "pub fn f(x: u32) -> u32 { x + 1u32 }")! {
         _ => std.panic.panic("add"),
     }
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var tokens = scan<map.ref, file>(strings.ref)! {
         _ => std.panic.panic("lex"),
     }
@@ -81,7 +81,7 @@ test parse_simple_decl {
     std.panic.assert_eq(name, strings.lookup("f"));
     std.panic.assert_eq(visibility, luna_base.Visibility.public);
     std.panic.assert_eq(body, tree.body(item));
-    var out = String<>.new();
+    var out = String.new();
     display.dump_ast_sexpr(tree.ref, tokens.ref, strings.ref, out.ref)! {
         _ => std.panic.panic("dump"),
     }
@@ -90,18 +90,18 @@ test parse_simple_decl {
 
 use luna_base.{CompilerDiag, DiagCode, diag_codes}
 
-fn record(diags: *Vec<CompilerDiag<>>, diag: CompilerDiag<>) {
+fn record(diags: *Vec<CompilerDiag>, diag: CompilerDiag) {
     diags.push(diag);
 }
 
-fn issues(source: str) -> Vec<CompilerDiag<>> {
-    var map = SourceMap<>.new();
+fn issues(source: str) -> Vec<CompilerDiag> {
+    var map = SourceMap.new();
     let file = map.add("test.fl", source);
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var tokens = scan<map.ref, file>(strings.ref)! {
         _ => std.panic.panic("lex"),
     }
-    var found = Vec<CompilerDiag<>>.new();
+    var found = Vec<CompilerDiag>.new();
     let _ = parse_file(tokens.ref, strings.ref)# {
         emit_diag(d) => record(found.ref, d),
     }
@@ -116,7 +116,7 @@ fn check_edit(source: str, code: DiagCode, replace: str) {
     let edit = first.suggestions[0usize];
     std.panic.assert_eq(edit.replacement.as_str(), replace);
     let span = edit.span.*;
-    var fixed = String<>.from_str(source.slice(0u64, span.start.as(u64)).unwrap());
+    var fixed = String.from_str(source.slice(0u64, span.start.as(u64)).unwrap());
     fixed.push_str(replace);
     fixed.push_str(source.slice(span.end().as(u64), source.len().as(u64)).unwrap());
     std.panic.assert(issues(fixed.as_str()).is_empty());

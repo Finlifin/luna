@@ -135,8 +135,8 @@ use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
 -- Compare all 32 bits, including NaN payloads, rather than narrowing the
 -- operation's result to the process exit status.
 fn check_scalar(op: IntrinsicOperation, input: TermId, output: TermId, values: Slice<u64>, expected: u64) {
-    var pool = SemanticPool<>.new();
-    var strings = StringPool<>.new();
+    var pool = SemanticPool.new();
+    var strings = StringPool.new();
     var info = CodegenInfo {
         strings: strings.ref,
         declarations: Vec<CodegenDecl>.new(),

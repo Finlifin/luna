@@ -18,7 +18,7 @@ struct Representation {
 -- counterpart stores [signature, count, ...captures]. The signature
 -- participates in identity but is never an owned field. Normalize each
 -- projected environment independently of unused neighboring holes.
-fn closure_fields(fc: *Fcu<>, subject: TypeRef) -> !ResourceErr Representation {
+fn closure_fields(fc: *Fcu, subject: TypeRef) -> !ResourceErr Representation {
     let pool = fc.pool;
     var context = subject.core;
     let tag = pool.tag_of(context);
@@ -56,7 +56,7 @@ fn closure_fields(fc: *Fcu<>, subject: TypeRef) -> !ResourceErr Representation {
     Representation { kind: .structure, unresolved: false, owned: owned }
 }
 
-fn representation(fc: *Fcu<>, subject: TypeRef) -> !ResourceErr Representation {
+fn representation(fc: *Fcu, subject: TypeRef) -> !ResourceErr Representation {
     let pool = fc.pool;
     let tag = pool.tag_of(subject.core);
     if (tag matches .contextual_closure or .closure_qualified or .closure_context_value) {
@@ -124,7 +124,7 @@ fn representation(fc: *Fcu<>, subject: TypeRef) -> !ResourceErr Representation {
 -- Layout traversal includes inactive union and enum alternatives.
 -- Cleanup traversal must only visit the alternative selected at runtime.
 pub fn resource_fields(
-    fc: *Fcu<>,
+    fc: *Fcu,
     ty: TypeRef,
     .all_layouts: bool = false,
     .require_resolved: bool = false,

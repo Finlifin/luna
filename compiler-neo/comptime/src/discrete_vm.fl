@@ -15,13 +15,13 @@ struct Domain {
     members: Vec<TermId>,
 }
 
-fn field_count(pool: *SemanticPool<>, payload: TermId) -> !ComptimeErr usize {
+fn field_count(pool: *SemanticPool, payload: TermId) -> !ComptimeErr usize {
     return 0usize while payload == TermId.ty_unit;
     return 1usize while pool.tag_of(payload) != .record;
     pool.extra_word(payload, 0usize).ok_or(ComptimeErr.InvalidValue)!.as(usize)
 }
 
-fn single_payload_type(pool: *SemanticPool<>, payload: TermId) -> !ComptimeErr TermId {
+fn single_payload_type(pool: *SemanticPool, payload: TermId) -> !ComptimeErr TermId {
     return payload while pool.tag_of(payload) != .record;
     let raw = pool.extra_word(payload, 2usize).ok_or(ComptimeErr.InvalidValue)!;
     let ty = TermId.from_raw(raw).ok_or(ComptimeErr.InvalidValue)!;
@@ -29,7 +29,7 @@ fn single_payload_type(pool: *SemanticPool<>, payload: TermId) -> !ComptimeErr T
     ty
 }
 
-fn bit_field(pool: *SemanticPool<>, payload: TermId, index: usize) -> !ComptimeErr TermId {
+fn bit_field(pool: *SemanticPool, payload: TermId, index: usize) -> !ComptimeErr TermId {
     let raw = pool.extra_word(payload, index * 2usize + 2usize).ok_or(ComptimeErr.InvalidValue)!;
     let ty = TermId.from_raw(raw).ok_or(ComptimeErr.InvalidValue)!;
     return error ComptimeErr.InvalidValue while not pool.contains(ty)
@@ -141,7 +141,7 @@ impl:encoded Vm {
                             raw.wrapping_shr(64u32)'bitvec[0..32].as(u32),
                             raw.wrapping_shr(96u32)'bitvec[0..32].as(u32),
                         ];
-                    let big = num_big.BigInt<>.from_words(words.as_slice())! {
+                    let big = num_big.BigInt.from_words(words.as_slice())! {
                         _ => return error ComptimeErr.AllocationFailed,
                     }
                     self.store_number(big.ref, field_ty)!

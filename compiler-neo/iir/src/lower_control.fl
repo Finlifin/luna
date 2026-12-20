@@ -414,7 +414,7 @@ test borrowed_nested_error_switch_uses_the_projected_row {
 }
 
 fn check_result_switch(nested: bool) {
-    var fc = luna_fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
     let labels = [TermId.ty_u32];
     let row = fc.pool.error_result(TermId.ty_i32, labels.as_slice());
@@ -427,7 +427,7 @@ fn check_result_switch(nested: bool) {
         TypeRef.pure_core(row)
     }
     let t = TypeRef.pure_core(TermId.ty_i32);
-    var b = luna_body_ir.BodyIrBuilder<>.new(owner);
+    var b = luna_body_ir.BodyIrBuilder.new(owner);
     let local =
         b
             .push_local(

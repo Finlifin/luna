@@ -81,7 +81,7 @@ pub fn compiler_abi_hash(target: TargetSpec) -> Digest128 {
     h.finish_128()
 }
 
-pub fn flimg_path(dir: str, key: Digest256) -> String<> {
+pub fn flimg_path(dir: str, key: Digest256) -> String {
     var bytes = key.bytes;
     let hex = crypto_hash.to_hex(bytes.as_slice());
     std.fmt.format("{}/{}.flimg", dir, hex.as_str())

@@ -396,7 +396,7 @@ fn mapped_lane(
     image: *MappedFlimg,
     images: Slice<MappedFlimg>,
     decl_base: u32,
-    strings: *StringPool<>,
+    strings: *StringPool,
 ) -> !FlimgErr ReadonlyLane {
     let record = image.section(.import_table);
     let data = image.view(.import_table, 0usize, record.byte_len.as(usize))!;

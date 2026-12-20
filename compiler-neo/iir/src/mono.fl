@@ -44,7 +44,7 @@ impl MonoErr {
     pointers/optionals and all compound nominals/records/functions/closures/tuples
     without risking host stack overflow).
 -}
-pub fn term_nesting_depth(pool: *SemanticPool<>, root: TermId, max_depth: usize) -> usize {
+pub fn term_nesting_depth(pool: *SemanticPool, root: TermId, max_depth: usize) -> usize {
     var stack = Vec<Tuple<TermId, usize>>.new();
     stack.push((root, 0usize));
     var max_seen = 0usize;
@@ -140,7 +140,7 @@ impl Shape {
     }
 }
 
-fn env_hash(hash: *Blake3Hasher, pool: *SemanticPool<>, env: RuntimeEnvId) {
+fn env_hash(hash: *Blake3Hasher, pool: *SemanticPool, env: RuntimeEnvId) {
     hash.write_u64(pool.env_len(env).as(u64));
     for i in 0usize..pool.env_len(env) {
         let a = pool.env_atom(env, i).unwrap();
@@ -150,7 +150,7 @@ fn env_hash(hash: *Blake3Hasher, pool: *SemanticPool<>, env: RuntimeEnvId) {
     }
 }
 
-fn abi_term(hash: *Blake3Hasher, pool: *SemanticPool<>, t: TermId, erase: bool) {
+fn abi_term(hash: *Blake3Hasher, pool: *SemanticPool, t: TermId, erase: bool) {
     if erase and pool.is_thin_pointer(t) {
         hash.write_str("pointer");
     } else {
@@ -159,7 +159,7 @@ fn abi_term(hash: *Blake3Hasher, pool: *SemanticPool<>, t: TermId, erase: bool) 
     }
 }
 
-fn erases_pointers(body: *BodyIr<>) -> bool {
+fn erases_pointers(body: *BodyIr) -> bool {
     return false while not body.witnesses_slice().is_empty();
     for i in 0usize..body.expr_count() {
         let id = ExprId.new(i.as(u32)).unwrap();
@@ -176,8 +176,8 @@ fn erases_pointers(body: *BodyIr<>) -> bool {
 }
 
 fn physical(
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     shape: *Shape,
     args: Slice<TypeRef>,
     runtime: RuntimeEnvId,
@@ -327,7 +327,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         id
     }
 
-    fn carrier(*self, body: *BodyIr<>, parent: ?Instance, a: RuntimeAtom) -> !MonoErr TermId {
+    fn carrier(*self, body: *BodyIr, parent: ?Instance, a: RuntimeAtom) -> !MonoErr TermId {
         var receiver: ?Tuple<DeclId, TypeRef> = null;
         var arguments = Slice<TypeRef>.empty();
         if parent is caller? do {
@@ -385,10 +385,10 @@ impl MonoQueue<fc> where quote fc: *Fcu {
 
     fn enqueue(
         *self,
-        body: *BodyIr<>,
+        body: *BodyIr,
         inputs: Slice<TypeRef>,
         env: RuntimeEnvId,
-        .caller: ?*BodyIr<> = null,
+        .caller: ?*BodyIr = null,
         .parent: ?Instance = null,
         .receiver: ?MethodReceiver = null,
     ) -> !MonoErr Instance {
@@ -525,10 +525,10 @@ impl MonoQueue<fc> where quote fc: *Fcu {
 }
 
 test logical_pointer_instances_share_abi_but_work_is_bounded {
-    var f = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var f = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let id = f.ref.decls.add();
     var q = MonoQueue<f.ref>.new(.limit = 2usize);
-    var b = BodyIr<>.new(id);
+    var b = BodyIr.new(id);
     let unit =
         b.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit), luna_base.ItemRelSpan.SYNTHETIC);
     b.root = unit;
@@ -553,9 +553,9 @@ test logical_pointer_instances_share_abi_but_work_is_bounded {
 }
 
 test canonical_slots_preserve_aliases_and_do_not_charge_singletons {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let d = fc.ref.decls.add();
-    var builder = luna_body_ir.BodyIrBuilder<>.new(d);
+    var builder = luna_body_ir.BodyIrBuilder.new(d);
     let carrier = fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
     for i in 0u16..2u16 {
         let local =
@@ -599,13 +599,13 @@ test canonical_slots_preserve_aliases_and_do_not_charge_singletons {
 }
 
 test optional_construction_disables_pointer_erasure {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let ptr = fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u64.raw_u32());
     let a = [TypeRef.pure_core(TermId.ty_ptr_u8)];
     let b = [TypeRef.pure_core(ptr)];
     for i in 0usize..2usize {
         var q = MonoQueue<fc.ref>.new();
-        var body = BodyIr<>.new(fc.ref.decls.add());
+        var body = BodyIr.new(fc.ref.decls.add());
         let t = fc.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap();
         let opt = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.optional, t.raw_u32()));
         let op = if i == 0usize { RawOp.optional_absent } else { RawOp.optional_present }
@@ -618,10 +618,10 @@ test optional_construction_disables_pointer_erasure {
 }
 
 test dynamic_pointer_arguments_never_share_a_thin_physical_abi {
-    var f = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var f = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let id = f.ref.decls.add();
     var q = MonoQueue<f.ref>.new();
-    var b = BodyIr<>.new(id);
+    var b = BodyIr.new(id);
     b.root =
         b.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit), luna_base.ItemRelSpan.SYNTHETIC);
     let iface = f.ref.pool.alloc_term(RawTermTag.trait_object_nullary, id.raw_u32());

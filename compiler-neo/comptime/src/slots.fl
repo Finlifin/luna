@@ -107,7 +107,7 @@ impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
     pub fn write_path(
         *self,
         arena: *ComptimeArena<.A = A, .allocator = alloc>,
-        pool: *SemanticPool<>,
+        pool: *SemanticPool,
         slot: usize,
         path: Slice<u32>,
         value: ComptimeVal,
@@ -147,9 +147,9 @@ impl ComptimeSlots<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
 }
 
 test fixed_receiver_loans_keep_field_writes_and_reject_transitive_rebinding {
-    var slots = ComptimeSlots<>.new();
-    var arena = ComptimeArena<>.new();
-    var pool = SemanticPool<>.new();
+    var slots = ComptimeSlots.new();
+    var arena = ComptimeArena.new();
+    var pool = SemanticPool.new();
     let t = TermId.ty_any;
     let words = [t.raw_u32(), u32.MAX, 1u32, TermId.val_true.raw_u32()];
     let source = pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice());

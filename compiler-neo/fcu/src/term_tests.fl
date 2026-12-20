@@ -19,7 +19,7 @@ use std.fs.File;
 use std.prelude.*;
 use verify_summary.{FnVerificationSummary, VerifyFlags}
 
-fn save(pool: *SemanticPool<>, images: Slice<MappedFlimg>, root: TermId, path: str) -> !FlimgErr u32 {
+fn save(pool: *SemanticPool, images: Slice<MappedFlimg>, root: TermId, path: str) -> !FlimgErr u32 {
     let arguments = [root];
     let head_term = pool.application(RawTermTag.nominal, DeclId.new(0u32).unwrap(), arguments.as_slice());
     let start = TermPlan.make(pool, 0u32)!;
@@ -39,7 +39,7 @@ fn save(pool: *SemanticPool<>, images: Slice<MappedFlimg>, root: TermId, path: s
     summaries.word(10u32);
     summaries.word(15u32);
 
-    var builder = BodyIrBuilder<>.new(DeclId.new(0u32).unwrap());
+    var builder = BodyIrBuilder.new(DeclId.new(0u32).unwrap());
     let atoms = [RuntimeAtom.local_slot(73u32)];
     let env = pool.intern_env(atoms.as_slice());
     let _ = builder.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit));
@@ -106,13 +106,13 @@ fn save(pool: *SemanticPool<>, images: Slice<MappedFlimg>, root: TermId, path: s
     disk
 }
 
-fn open_image(pool: *SemanticPool<>, images: Slice<MappedFlimg>, path: str) -> !FlimgErr MappedFlimg {
+fn open_image(pool: *SemanticPool, images: Slice<MappedFlimg>, path: str) -> !FlimgErr MappedFlimg {
     let file = File.open_str(path)! {
         _ => return error FlimgErr.IoFailed,
     }
     var image = MappedFlimg.open(file.ref, Digest128.hash_str("terms"))!;
     image.decl_base = images.len().as(u32) * 2u32;
-    var strings = luna_base.StringPool<>.new();
+    var strings = luna_base.StringPool.new();
     let lane = mapped_lane(image.ref, images, image.decl_base, strings.ref)!;
     image.lane = 128u8 + images.len().as(u8);
     pool.mount_readonly_lane(image.lane, lane)! {
@@ -121,7 +121,7 @@ fn open_image(pool: *SemanticPool<>, images: Slice<MappedFlimg>, path: str) -> !
     image
 }
 
-fn optional_of(pool: *SemanticPool<>, base: TermId, lane: u8) -> TermId {
+fn optional_of(pool: *SemanticPool, base: TermId, lane: u8) -> TermId {
     let empty = Vec<u32>.new();
     pool
         .intern(
@@ -134,7 +134,7 @@ fn optional_of(pool: *SemanticPool<>, base: TermId, lane: u8) -> TermId {
 
 fn exercise(a: str, b: str, other: str) -> !FlimgErr void {
     let first = do {
-        var original = SemanticPool<>.new();
+        var original = SemanticPool.new();
         let ptr = original.alloc_term(RawTermTag.pointer, TermId.ty_i32.raw_u32());
         let opt = optional_of(original.ref, ptr, 7u8);
         let empty = Vec<MappedFlimg>.new();
@@ -144,7 +144,7 @@ fn exercise(a: str, b: str, other: str) -> !FlimgErr void {
     }
 
     let middle = do {
-        var pool = SemanticPool<>.new();
+        var pool = SemanticPool.new();
         var images = Vec<MappedFlimg>.new();
         let img = open_image(pool.ref, images.as_slice(), a)!;
         std.panic.assert_eq(Type.size_of(FnVerificationSummary), 96usize);
@@ -203,10 +203,10 @@ fn exercise(a: str, b: str, other: str) -> !FlimgErr void {
         save(pool.ref, images.as_slice(), id, b)!
     }
 
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     var images = Vec<MappedFlimg>.new();
     let sibling = do {
-        var independent = SemanticPool<>.new();
+        var independent = SemanticPool.new();
         let ptr = independent.alloc_term(RawTermTag.pointer, TermId.ty_i32.raw_u32());
         let args = [ptr];
         let named =
@@ -274,7 +274,7 @@ test mapped_signature_checks_large_anchored_payload_only_on_demand {
     let target = TargetSpec.host_x86_64_linux();
     let path = std.fmt.format("/tmp/luna-anchor-{}.flimg", std.process.id());
     let (key, owner) = do {
-        var source = Fcu<>.new(target);
+        var source = Fcu.new(target);
         let decl = source.ref.decls.add();
         var args = Vec<TermId>.new();
         for _ in 0usize..50000usize {
@@ -291,7 +291,7 @@ test mapped_signature_checks_large_anchored_payload_only_on_demand {
             );
         (source.export_flimg(PackageId.new(0u16).unwrap(), path.as_str()).unwrap(), decl)
     }
-    var consumer = Fcu<>.new(target);
+    var consumer = Fcu.new(target);
     consumer.mount_upstream_flimg(path.as_str(), key).unwrap();
     let image = consumer.image(128u8).unwrap();
     let terms = image.section(.term_section);
@@ -305,7 +305,7 @@ test mapped_signature_checks_large_anchored_payload_only_on_demand {
     var corrupted = std.fs.read_str(path.as_str()).unwrap();
     corrupted[offset.as(usize)].* = 255u8;
     publish_image(path.as_str(), corrupted.ref).unwrap();
-    var changed = Fcu<>.new(target);
+    var changed = Fcu.new(target);
     changed.mount_upstream_flimg(path.as_str(), key).unwrap();
     std.panic.assert(not changed.image(128u8).unwrap().is_verified(chunk));
     std.panic.assert(changed.signature(owner) matches error FlimgErr.ChunkChecksumMismatch);
@@ -321,7 +321,7 @@ test constant_product_is_relocated_independently_of_its_signature {
     let target = TargetSpec.host_x86_64_linux();
     let path = std.fmt.format("/tmp/luna-const-{}.flimg", std.process.id());
     let (key, owner) = do {
-        var source = Fcu<>.new(target);
+        var source = Fcu.new(target);
         let name = source.ref.strings.intern("answer").unwrap();
         let id = source.ref.decls.add(.name = name, .exported = true);
         let value = source.ref.pool.alloc_term(RawTermTag.val_str, name.raw_u32());
@@ -347,7 +347,7 @@ test constant_product_is_relocated_independently_of_its_signature {
         std.panic.assert_eq(source.const_value(id).unwrap().unwrap().term(), value);
         (source.export_flimg(PackageId.new(0u16).unwrap(), path.as_str()).unwrap(), id)
     }
-    var reader = Fcu<>.new(target);
+    var reader = Fcu.new(target);
     let _ = reader.ref.strings.intern("prefix").unwrap();
     reader.mount_upstream_flimg(path.as_str(), key).unwrap();
     let v = reader.const_value(owner).unwrap().unwrap().term();
@@ -376,7 +376,7 @@ test mapped_and_live_declarations_report_the_same_constant_domains {
     let terms = [TermId.ty_u32, TermId.val_int_0, TermId.val_empty_error_row, TermId.val_empty_effect_row];
     let domains = [TermId.ty_type, TermId.ty_integer, TermId.ty_error_row, TermId.ty_effect_row];
     let key = do {
-        var producer = Fcu<>.new(target);
+        var producer = Fcu.new(target);
         for i in 0usize..terms.len() {
             let d = producer.ref.decls.add();
             let ty = luna_pool.TypeId.from_term(producer.ref.pool, domains[i].*).unwrap();
@@ -388,7 +388,7 @@ test mapped_and_live_declarations_report_the_same_constant_domains {
         }
         producer.export_flimg(PackageId.new(0u16).unwrap(), path.as_str()).unwrap()
     }
-    var consumer = Fcu<>.new(target);
+    var consumer = Fcu.new(target);
     consumer.mount_upstream_flimg(path.as_str(), key).unwrap();
     for i in 0usize..terms.len() {
         let d = DeclId.new(i.as(u32)).unwrap();

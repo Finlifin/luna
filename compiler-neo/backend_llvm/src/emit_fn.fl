@@ -42,7 +42,7 @@ struct FnCtx {
     impl use emit_globals.globals;
     impl use emit_calls.references;
 
-    unit: *IirUnit<>,
+    unit: *IirUnit,
     module: *Program,
     locals: Vec<SlotRef> = Vec<SlotRef>.new(),
     source_range: ?luna_iir.DebugRange = null,
@@ -120,7 +120,7 @@ struct Writer {
 }
 
 impl Writer {
-    fn new(unit: *IirUnit<>, module: *Program, f: llvm_kit.Function) -> &(unit, module, f) Self {
+    fn new(unit: *IirUnit, module: *Program, f: llvm_kit.Function) -> &(unit, module, f) Self {
         Self {
             frame: FnCtx { unit: unit, module: module },
             ir: ir_helpers.IrEmit.new(f, module.ctx.*, module.bits()),
@@ -155,7 +155,7 @@ struct ParameterLayout {
     byval: bool = false,
 }
 
-fn parameters(unit: *IirUnit<>, module: *Program, indirect: bool) -> !LlvmBackendErr ParameterLayout {
+fn parameters(unit: *IirUnit, module: *Program, indirect: bool) -> !LlvmBackendErr ParameterLayout {
     var layout = ParameterLayout {}
     let link = unit.link_attrs.*;
     if indirect {
@@ -191,7 +191,7 @@ fn parameters(unit: *IirUnit<>, module: *Program, indirect: bool) -> !LlvmBacken
     layout
 }
 
-fn result_core(unit: *IirUnit<>, module: *Program) -> !LlvmBackendErr TermId {
+fn result_core(unit: *IirUnit, module: *Program) -> !LlvmBackendErr TermId {
     var result_type = unit.return_ty.*.term();
     let errors = unit.error_row.*.term();
     if errors != TermId.val_empty_error_row {
@@ -204,11 +204,7 @@ fn result_core(unit: *IirUnit<>, module: *Program) -> !LlvmBackendErr TermId {
     result_type
 }
 
-fn function(
-    unit: *IirUnit<>,
-    module: *Program,
-    .debug: ?*llvm_kit.DebugInfo = null,
-) -> !LlvmBackendErr void {
+fn function(unit: *IirUnit, module: *Program, .debug: ?*llvm_kit.DebugInfo = null) -> !LlvmBackendErr void {
     let name = module.symbol(unit.physical_key.*);
 
     let link = unit.link_attrs.*;
@@ -275,7 +271,7 @@ fn function(
 }
 
 fn pointer_attributes(
-    unit: *IirUnit<>,
+    unit: *IirUnit,
     module: *Program,
     f: llvm_kit.Function,
     indirect: bool,
@@ -309,7 +305,7 @@ fn pointer_attributes(
 }
 
 fn function_attributes(
-    unit: *IirUnit<>,
+    unit: *IirUnit,
     module: *Program,
     f: llvm_kit.Function,
     needs_ctx: bool,
@@ -357,7 +353,7 @@ fn function_attributes(
 }
 
 fn entry_wrapper(
-    unit: *IirUnit<>,
+    unit: *IirUnit,
     module: *Program,
     name: str,
     result_type: TermId,

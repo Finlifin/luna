@@ -344,9 +344,9 @@ test typed_slots_keep_the_first_value_and_conservative_alignment {
 }
 
 fn emit_slot_probe(context: *llvm_kit.Context, module: *llvm_kit.Module, cfg: luna_iir.CodegenConfig) {
-    var pool = luna_pool.SemanticPool<>.new();
+    var pool = luna_pool.SemanticPool.new();
     let plan = tests.plan(pool.ref, cfg);
-    var world = luna_pool.PoolLayoutWorld<>.new(pool.ref);
+    var world = luna_pool.PoolLayoutWorld.new(pool.ref);
     do {
         let group = plan.groups[0usize];
         let program = emit.Program {

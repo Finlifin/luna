@@ -85,7 +85,7 @@ where
         hir: hir,
         pending: Vec<HirNodeId, .A = A, .allocator = allocator>.new(),
         stack: Vec<Frame, .A = A, .allocator = allocator>.new(),
-        issues: Vec<CompilerDiag<>, .A = A, .allocator = allocator>.new(),
+        issues: Vec<CompilerDiag, .A = A, .allocator = allocator>.new(),
         locals: Vec<Local, .A = A, .allocator = allocator>.new(),
         storage: Vec<Storage, .A = A, .allocator = allocator>.new(),
         digests: Vec<Digest128, .A = A, .allocator = allocator>.new(),
@@ -167,7 +167,7 @@ where
     hir: *FileHir<.A = A, .allocator = alloc>,
     pending: Vec<HirNodeId, .A = A, .allocator = alloc>,
     stack: Vec<Frame, .A = A, .allocator = alloc>,
-    issues: Vec<CompilerDiag<>, .A = A, .allocator = alloc>,
+    issues: Vec<CompilerDiag, .A = A, .allocator = alloc>,
     locals: Vec<Local, .A = A, .allocator = alloc>,
     storage: Vec<Storage, .A = A, .allocator = alloc>,
     digests: Vec<Digest128, .A = A, .allocator = alloc>,
@@ -209,7 +209,7 @@ where
 
     fn complain(*self, node: AstId, message: str, .code: DiagCode = diag_codes.E5002) -> !AllocErr void {
         let span = self.location(node);
-        var diag = CompilerDiag<>.new(code, .error_sev, span, message);
+        var diag = CompilerDiag.new(code, .error_sev, span, message);
         diag.try_add_label(span, message, .is_primary = true)!;
         diag.try_add_help(diagnostics.guidance(code))!;
         self.issues.try_push(diag)

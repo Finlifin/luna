@@ -141,8 +141,8 @@ impl:discrete Writer {
 }
 
 test discrete_range_enum_encodes_and_tags_unit_and_tuple_variants {
-    var strings = luna_base.StringPool<>.new();
-    var pool = luna_pool.SemanticPool<>.new();
+    var strings = luna_base.StringPool.new();
+    var pool = luna_pool.SemanticPool.new();
     var table = luna_pool.EncodingTable.new(16u32).unwrap();
     std.panic.assert(table.append(luna_pool.BitEncoding.fixed(16u32, 0xFFFFu128).unwrap()));
     std.panic.assert(table.append(luna_pool.BitEncoding.range(16u32, 0u128, 0xFFFEu128).unwrap()));
@@ -310,8 +310,8 @@ test discrete_range_enum_encodes_and_tags_unit_and_tuple_variants {
 }
 
 test discrete_range_enum_traps_on_out_of_domain_runtime_payload {
-    var strings = luna_base.StringPool<>.new();
-    var pool = luna_pool.SemanticPool<>.new();
+    var strings = luna_base.StringPool.new();
+    var pool = luna_pool.SemanticPool.new();
     var table = luna_pool.EncodingTable.new(16u32).unwrap();
     std.panic.assert(table.append(luna_pool.BitEncoding.fixed(16u32, 0xFFFFu128).unwrap()));
     std.panic.assert(table.append(luna_pool.BitEncoding.range(16u32, 0u128, 0xFFFEu128).unwrap()));

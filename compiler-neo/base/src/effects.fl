@@ -47,7 +47,7 @@ impl TargetSpec {
     pub pure fn pointer_bytes(self) -> u8 = self.pointer_bits / 8u8;
 }
 
-pub effect emit_diag(diag: CompilerDiag<>);
+pub effect emit_diag(diag: CompilerDiag);
 
 pub effect spend_fuel(cost: u32) -> !BudgetErr void;
 

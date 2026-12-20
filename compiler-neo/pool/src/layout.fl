@@ -598,7 +598,7 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
     }
 }
 
-impl LayoutWorld for PoolLayoutWorld<> {
+impl LayoutWorld for PoolLayoutWorld {
     fn layout_of(*self, core: TermId) -> !LayoutErr TypeLayout
     where
         outcomes
@@ -666,8 +666,8 @@ impl:products SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quo
 }
 
 test fixed_vector_layout_uses_only_registered_declarations_and_rejects_open_widths {
-    var pool = SemanticPool<>.new();
-    var world = PoolLayoutWorld<>.new(pool.ref);
+    var pool = SemanticPool.new();
+    var world = PoolLayoutWorld.new(pool.ref);
     let head = DeclId.new(12u32).unwrap();
     world.register(head, .vector, Slice<TermId>.empty());
     let count = pool.alloc_term(RawTermTag.val_int, 16u32);
@@ -685,8 +685,8 @@ test fixed_vector_layout_uses_only_registered_declarations_and_rejects_open_widt
 }
 
 test continuation_primitive_has_word_layout {
-    var pool = SemanticPool<>.new();
-    var world = PoolLayoutWorld<>.new(pool.ref, .pointer_bytes = 8u32);
+    var pool = SemanticPool.new();
+    var world = PoolLayoutWorld.new(pool.ref, .pointer_bytes = 8u32);
     let shape = world.layout_of(TermId.ty_continuation).unwrap();
     std.panic.assert_eq(shape.size, 8u64);
     std.panic.assert_eq(shape.align, 8u32);

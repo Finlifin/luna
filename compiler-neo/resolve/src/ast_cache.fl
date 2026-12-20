@@ -36,7 +36,7 @@ impl ParsedAst {
             self.raw_addr.* = 0usize;
             if self.file.* is file? do {
                 self.file.* = null;
-                let map = unsafe { builtin.mem.raw_ptr(SourceMap<>, self.map_addr.*) }
+                let map = unsafe { builtin.mem.raw_ptr(SourceMap, self.map_addr.*) }
                 let ptr = unsafe { builtin.mem.raw_ptr(AstTree<map, file>, addr) }
                 let _ = unsafe { Box<AstTree<map, file>>.from_raw(ptr) }
             }

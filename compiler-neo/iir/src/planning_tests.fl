@@ -18,10 +18,10 @@ fn configured(level: u8) -> CodegenConfig {
     }
 }
 
-fn plan(reverse: bool, level: u8, .entry: ?DeclId = null, .size: u8 = 0u8) -> String<> {
-    var units = Vec<IirUnit<>>.new();
+fn plan(reverse: bool, level: u8, .entry: ?DeclId = null, .size: u8 = 0u8) -> String {
+    var units = Vec<IirUnit>.new();
     let order = [1u32, 2u32, 257u32, 2u32, 300u32, 3u32];
-    var pool = luna_pool.SemanticPool<>.new();
+    var pool = luna_pool.SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, luna_pool.TermId.ty_u32).unwrap();
 
     for i in 0usize..6usize {
@@ -98,7 +98,7 @@ impl Task for PlanJob {
 }
 
 fn method_key(reverse: bool, child: TermId) -> Digest256 {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     if reverse {
         let _ = pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
     }
@@ -106,7 +106,7 @@ fn method_key(reverse: bool, child: TermId) -> Digest256 {
     let subject = pool.alloc_term(RawTermTag.pointer, child.raw_u32());
     let words = [child.raw_u32(), 1u32, subject.raw_u32(), 2u32];
     let sig = pool.intern(RawTermTag.function, 0u32, words.as_slice());
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var info = CodegenInfo {
         strings: strings.ref,
         declarations: Vec<CodegenDecl>.new(),
@@ -134,7 +134,7 @@ fn method_key(reverse: bool, child: TermId) -> Digest256 {
     var config = configured(2u8);
     config.info = info.ref;
 
-    var units = Vec<IirUnit<>>.new();
+    var units = Vec<IirUnit>.new();
     units.push(u);
     let plan = CguPlan.build(units, config, pool.ref);
     plan.groups[0usize].cache_key.*
@@ -154,7 +154,7 @@ test cgu_method_keys_use_structural_terms_across_workers {
 }
 
 test mono_term_nesting_depth_catches_deep_polymorphic_recursion {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     std.panic.assert_eq(mono.term_nesting_depth(pool.ref, TermId.ty_u32, 64usize), 0usize);
 
     -- Build a depth-50 chain of pointers/optionals and confirm it exceeds MAX_MONO_TYPE_DEPTH (48).

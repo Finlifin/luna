@@ -40,7 +40,7 @@ impl:diagnostic_methods Cursor<
         .tentative: bool = false,
     ) -> !AllocErr void {
         let severity = (code.prefix == .warning_code).select(Severity.warning, Severity.error_sev);
-        var diag = CompilerDiag<>.new(code, severity, span, message);
+        var diag = CompilerDiag.new(code, severity, span, message);
         diag.try_add_label(span, message, .is_primary = true)!;
         diag.try_add_help(help)!;
         let applicability = tentative.select("maybe-incorrect", "machine-applicable");
@@ -71,7 +71,7 @@ impl:diagnostic_methods Cursor<
         }
 
         let here = self.site(self.pos.*);
-        var diag = CompilerDiag<>.new(diag_codes.E2003, .error_sev, here, message);
+        var diag = CompilerDiag.new(diag_codes.E2003, .error_sev, here, message);
         diag.try_add_label(here, "expected a closing delimiter here", .is_primary = true)!;
 
         var depth = 0usize;
@@ -144,7 +144,7 @@ impl:diagnostic_methods Cursor<
         let edit = if needs_spaces {
             std.fmt.format(" {} ", replacement)
         } else {
-            String<>.from_str(replacement)
+            String.from_str(replacement)
         }
 
         let help = std.fmt.format("Use the boolean operator '{}'.", replacement);
@@ -183,7 +183,7 @@ impl:diagnostic_methods Cursor<
                 );
         let site = self.region(first, last);
         let adjacent = first > 0usize and self.at(first - 1usize).end() == site.start;
-        let edit = if adjacent { std.fmt.format(" {}", inner) } else { String<>.from_str(inner) }
+        let edit = if adjacent { std.fmt.format(" {}", inner) } else { String.from_str(inner) }
         self
             .advice(
                 diag_codes.W2901,
@@ -226,7 +226,7 @@ impl:diagnostic_methods Cursor<
 
         let site = self.region(open, params - 1usize);
         var diag =
-            CompilerDiag<>
+            CompilerDiag
                 .new(diag_codes.E2006, .error_sev, site, "generic parameters belong in a 'where' clause");
         diag.try_add_label(site, "move these parameters after the signature", .is_primary = true)!;
         diag.try_add_note("Angle brackets after a declaration name introduce a normal-form signature.")!;
@@ -272,7 +272,7 @@ impl:diagnostic_methods Cursor<
         let header = self.region(start, end);
         let edit = std.fmt.format("({})", self.snippet(header));
         var diag =
-            CompilerDiag<>
+            CompilerDiag
                 .new(code, severity, self.site(open), "ambiguous brace after a control-flow condition");
         diag.try_add_label(self.site(open), "this brace starts the control-flow body", .is_primary = true)!;
         diag.try_add_label(self.site(end + 1usize), "a second brace follows here")!;

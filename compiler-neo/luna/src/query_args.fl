@@ -43,7 +43,7 @@ fn position(text: str) -> &text ?Location {
     Location { file: file, line: line, column: col }
 }
 
-fn location(engine: *DriverEngine<>, pos: Location) -> ?usize {
+fn location(engine: *DriverEngine, pos: Location) -> ?usize {
     let text = engine.read_text(pos.file)! {
         _ => return null,
     }
@@ -181,9 +181,9 @@ fn parse(args: *Arguments, start: Request) -> &(args, start) ?Request {
     plan
 }
 
-fn decode(engine: *DriverEngine<>, c: *Request, args: *Arguments) -> i32 {
-    var names = Vec<String<>>.new();
-    var input = String<>.new();
+fn decode(engine: *DriverEngine, c: *Request, args: *Arguments) -> i32 {
+    var names = Vec<String>.new();
+    var input = String.new();
     if not args.has("symbols") {
         var stdin = std.io.stdin();
         let _ = stdin.read_to_string(input.ref)! {
@@ -192,16 +192,16 @@ fn decode(engine: *DriverEngine<>, c: *Request, args: *Arguments) -> i32 {
 
         for line in input.as_str().split("\n") {
             if not line.is_empty() {
-                names.push(String<>.from_str(line));
+                names.push(String.from_str(line));
             }
         }
     } else {
         for k in 0usize..args.parsed.count("symbols") {
-            names.push(String<>.from_str(args.value("symbols", .index = k).unwrap()));
+            names.push(String.from_str(args.value("symbols", .index = k).unwrap()));
         }
     }
 
-    var out = String<>.new();
+    var out = String.new();
     let json = c.opts.format.* == .json and names.len() != 1usize;
     if json {
         out.push_str("[");

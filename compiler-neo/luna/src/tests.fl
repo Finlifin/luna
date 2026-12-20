@@ -4,10 +4,10 @@ use luna_driver.DriverCommand;
 use std.prelude.*;
 
 fn parse(tree: *Tree, tail: Array<str, N>) -> Outcome where N: usize {
-    var tokens = Vec<String<>>.new();
-    tokens.push(String<>.from_str("luna"));
+    var tokens = Vec<String>.new();
+    tokens.push(String.from_str("luna"));
     for i in 0usize..N {
-        tokens.push(String<>.from_str(tail[i].*));
+        tokens.push(String.from_str(tail[i].*));
     }
     arguments.parse(tree, tokens.ref).unwrap()
 }

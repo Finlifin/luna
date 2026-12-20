@@ -11,7 +11,7 @@ use passes.VerifyErr;
 use places.{Fact, Place}
 use std.prelude.*;
 
-fn declared(fc: *luna_fcu.Fcu<>, id: luna_base.DeclId) -> !VerifyErr bool {
+fn declared(fc: *luna_fcu.Fcu, id: luna_base.DeclId) -> !VerifyErr bool {
     let contract = fc.contract_words(id)! {
         _ => return error VerifyErr.CfgMalformed,
     }
@@ -41,7 +41,7 @@ fn permits(bounds: Slice<Fact>, actual: Slice<Fact>, at: usize) -> bool {
 }
 
 fn operand(
-    body: *BodyIr<>,
+    body: *BodyIr,
     graph: *DependencyGraph,
     scoped: *callbacks.ArgumentProofs,
     value: ExprId,
@@ -55,7 +55,7 @@ fn operand(
 }
 
 fn matches_site(
-    body: *BodyIr<>,
+    body: *BodyIr,
     graph: *DependencyGraph,
     scoped: *callbacks.ArgumentProofs,
     site: Call,
@@ -87,7 +87,7 @@ fn matches_site(
 -- unknown, both of its alternatives must authorize this same invocation.
 -- The search branches only on selectors present in the matching views.
 fn guards_cover(
-    pool: *SemanticPool<>,
+    pool: *SemanticPool,
     views: Slice<TermId>,
     start: usize,
     selected: *Vec<Place>,
@@ -134,8 +134,8 @@ fn guards_cover(
 }
 
 fn result_matches(
-    pool: *SemanticPool<>,
-    body: *BodyIr<>,
+    pool: *SemanticPool,
+    body: *BodyIr,
     graph: *DependencyGraph,
     scoped: *callbacks.ArgumentProofs,
     control: *cfg.Cfg,
@@ -189,10 +189,10 @@ fn substitute(path: Place, args: Slice<Fact>, function: Place, id: ExprId) -> !V
 }
 
 fn concrete(
-    fc: *luna_fcu.Fcu<>,
+    fc: *luna_fcu.Fcu,
     oracle: *Oracle,
     scoped: *callbacks.ArgumentProofs,
-    body: *BodyIr<>,
+    body: *BodyIr,
     site: Call,
     function: Place,
 ) -> !VerifyErr ?Draft {
@@ -208,10 +208,10 @@ fn concrete(
 -- The return projection and effect projection can refer to different
 -- invocations. Read each recipe in its own formal argument order.
 fn result_roots(
-    fc: *luna_fcu.Fcu<>,
+    fc: *luna_fcu.Fcu,
     oracle: *Oracle,
     scoped: *callbacks.ArgumentProofs,
-    body: *BodyIr<>,
+    body: *BodyIr,
     id: ExprId,
     site: Call,
     view: TermId,
@@ -250,10 +250,10 @@ fn result_roots(
 -- Resolve a known actual by its public declaration. Unknown targets
 -- keep the ordinary opaque effect bound, including possible retention.
 fn instantiate(
-    fc: *luna_fcu.Fcu<>,
+    fc: *luna_fcu.Fcu,
     oracle: *Oracle,
     scoped: *callbacks.ArgumentProofs,
-    body: *BodyIr<>,
+    body: *BodyIr,
     id: ExprId,
     site: Call,
     d: *Draft,
@@ -333,7 +333,7 @@ fn instantiate(
 }
 
 test callback_view_selectors_are_neither_arguments_nor_borrow_roots {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let p = pool.ref;
     let subject = p.try_bound(0u32, 0u32, 2u32).unwrap();
     let function = p.try_bound(0u32, 1u32, 2u32).unwrap();
@@ -358,7 +358,7 @@ test callback_view_selectors_are_neither_arguments_nor_borrow_roots {
 }
 
 test callback_result_coverage_requires_every_arm_and_a_bounded_search {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let p = pool.ref;
     let subject = p.try_bound(0u32, 0u32, 2u32).unwrap();
     let function = p.try_bound(0u32, 1u32, 2u32).unwrap();

@@ -177,9 +177,9 @@ impl WaitGraph {
         out
     }
 
-    fn diagnostics(*self, decls: *DenseDeclTable, strings: *StringPool<>) -> Vec<CompilerDiag<>> {
+    fn diagnostics(*self, decls: *DenseDeclTable, strings: *StringPool) -> Vec<CompilerDiag> {
         let guard = self.lock.lock();
-        var result = Vec<CompilerDiag<>>.new();
+        var result = Vec<CompilerDiag>.new();
         for i in self.emitted.*..self.cycles.len() {
             let path = self.cycles[i];
             var anchor = DiagSpan.new(FileId.from_raw(0u32).unwrap(), 0u32, 0u32);
@@ -190,8 +190,7 @@ impl WaitGraph {
                 break;
             }
 
-            var diag =
-                CompilerDiag<>.new(diag_codes.E9001, .error_sev, anchor, "cyclic analysis dependency");
+            var diag = CompilerDiag.new(diag_codes.E9001, .error_sev, anchor, "cyclic analysis dependency");
             for j in 0usize..path.len() {
                 let elem = path.get(j).unwrap();
                 let next = path.get((j + 1usize) % path.len()).unwrap();
@@ -233,7 +232,7 @@ fn source_for(decls: *DenseDeclTable, unit: AnalUnit) -> ?DeclSource {
 fn source_span(src: DeclSource) -> DiagSpan =
     src.declaration.unwrap_or(DiagSpan.new(src.file, src.byte_origin, 0u32));
 
-fn unit_name(decls: *DenseDeclTable, strings: *StringPool<>, unit: AnalUnit) -> String<> {
+fn unit_name(decls: *DenseDeclTable, strings: *StringPool, unit: AnalUnit) -> String {
     let kind = AnalUnitKind.from_code(unit.kind) match {
         .decl_sig? => "signature",
         .fn_body? or .fn_verify? => "function",
@@ -252,7 +251,7 @@ fn unit_name(decls: *DenseDeclTable, strings: *StringPool<>, unit: AnalUnit) -> 
             return std.fmt.format("{} `{}`", kind, name) while not name.is_empty();
         }
     }
-    String<>.from_str(kind)
+    String.from_str(kind)
 }
 
 -- The layout query can prove a cycle before it needs a second worker.
@@ -267,12 +266,12 @@ pub struct LayoutEdge {
 
 derive Clone, Copy for LayoutEdge;
 
-pub fn layout_cycle(fc: *fcu.Fcu<>, anchor: DiagSpan, path: Slice<LayoutEdge>) -> CompilerDiag<> {
+pub fn layout_cycle(fc: *fcu.Fcu, anchor: DiagSpan, path: Slice<LayoutEdge>) -> CompilerDiag {
     let root = fc.decls.metadata(path[0usize].owner.*).unwrap();
     let name = fc.strings.get(root.name).unwrap_or("_");
     let message = std.fmt.format("recursive type `{}` has infinite size", name);
-    var diag = CompilerDiag<>.new(diag_codes.E2102, .error_sev, anchor, message.as_str());
-    var chain = String<>.new();
+    var diag = CompilerDiag.new(diag_codes.E2102, .error_sev, anchor, message.as_str());
+    var chain = String.new();
     var edit: ?DiagSpan = null;
 
     for i in 0usize..path.len() {

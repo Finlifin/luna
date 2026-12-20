@@ -45,7 +45,7 @@ fn add(out: *Vec<Requirement>, ordinal: Requirement) -> bool {
 
 -- An unbound local, a concrete closure environment and a mutable
 -- parameter can each denote different values on different paths.
-fn formal(fc: *Fcu<>, body: *BodyIr<>, local: LocalIdx) -> !VerifyErr ?u32 {
+fn formal(fc: *Fcu, body: *BodyIr, local: LocalIdx) -> !VerifyErr ?u32 {
     let slot = body.locals_slice()[local.index()].*;
     return null while not slot.is_param or slot.is_env_param or slot.is_mutable or slot.is_comptime;
     let core = slot.ty.core;
@@ -59,7 +59,7 @@ fn formal(fc: *Fcu<>, body: *BodyIr<>, local: LocalIdx) -> !VerifyErr ?u32 {
 
 -- Only a positive conjunct of requires grants evidence. In particular,
 -- a use in a postcondition or under a negation cannot authorize a call.
-fn collect(body: *BodyIr<>, id: ExprId, out: *Evidence, depth: u32) -> !VerifyErr void {
+fn collect(body: *BodyIr, id: ExprId, out: *Evidence, depth: u32) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
     let view = BodyExprView<.body = body> { id: id }
     view match {
@@ -92,7 +92,7 @@ fn collect(body: *BodyIr<>, id: ExprId, out: *Evidence, depth: u32) -> !VerifyEr
     }
 }
 
-fn declared(body: *BodyIr<>) -> !VerifyErr Evidence {
+fn declared(body: *BodyIr) -> !VerifyErr Evidence {
     var out = Evidence {}
     let pre = body.contracts.requires_exprs.*;
     for i in 0usize..pre.len_usize() {
@@ -101,7 +101,7 @@ fn declared(body: *BodyIr<>) -> !VerifyErr Evidence {
     out
 }
 
-fn interface(fc: *Fcu<>, target: DeclId) -> !VerifyErr Vec<Requirement> {
+fn interface(fc: *Fcu, target: DeclId) -> !VerifyErr Vec<Requirement> {
     var draft = oracle.Draft.seed();
     let encoded = fc.contract_words(target)! {
         _ => return error VerifyErr.CfgMalformed,
@@ -112,7 +112,7 @@ fn interface(fc: *Fcu<>, target: DeclId) -> !VerifyErr Vec<Requirement> {
     draft.required_callbacks
 }
 
-fn demands(fc: *Fcu<>, target: DeclId, oracle: *Oracle) -> !VerifyErr Vec<Requirement> {
+fn demands(fc: *Fcu, target: DeclId, oracle: *Oracle) -> !VerifyErr Vec<Requirement> {
     var out = Vec<Requirement>.new();
     if oracle.indices.get(target) is index? do {
         let draft = oracle.table.get_ref(index).ok_or(VerifyErr.CfgMalformed)!;
@@ -125,7 +125,7 @@ fn demands(fc: *Fcu<>, target: DeclId, oracle: *Oracle) -> !VerifyErr Vec<Requir
     published(fc, target)
 }
 
-fn published(fc: *Fcu<>, target: DeclId) -> !VerifyErr Vec<Requirement> {
+fn published(fc: *Fcu, target: DeclId) -> !VerifyErr Vec<Requirement> {
     var out = Vec<Requirement>.new();
     let cert = fc.certificate(target)! {
         _ => return error VerifyErr.CfgMalformed,
@@ -147,7 +147,7 @@ fn published(fc: *Fcu<>, target: DeclId) -> !VerifyErr Vec<Requirement> {
     out
 }
 
-fn defined(fc: *Fcu<>, target: DeclId) -> bool {
+fn defined(fc: *Fcu, target: DeclId) -> bool {
     let source? = fc.decls.source(target) else { return false; }
     source.owner.item_tag == .fn_def and source.owner.body.is_some()
 }
@@ -170,7 +170,7 @@ pub struct CallbackChecks {
 impl CallbackChecks {
     pub fn new() -> Self = Self {}
 
-    pub fn finish(*self, fc: *Fcu<>) -> #emit_diag !VerifyErr void {
+    pub fn finish(*self, fc: *Fcu) -> #emit_diag !VerifyErr void {
         var failed = false;
         for i in 0usize..self.waiting.len() {
             let item = self.waiting.get(i).unwrap();
@@ -191,7 +191,7 @@ impl CallbackChecks {
                 .returns_only =>
                     (diag_codes.E7306, "cannot prove callback arguments escape only through the result"),
             }
-            let d = CompilerDiag<>.new(code, .error_sev, span, text);
+            let d = CompilerDiag.new(code, .error_sev, span, text);
             emit_diag(d)#;
             failed = true;
         }
@@ -200,8 +200,8 @@ impl CallbackChecks {
 }
 
 fn defer_use(
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     site: ExprId,
     target: DeclId,
     call: ?Call,
@@ -277,12 +277,12 @@ struct ArgumentProofs {
 impl ArgumentProofs {
     -- Capture indices are relative to their owning closure. Resolve each
     -- load once in that region and retain only immutable binding identity.
-    fn capture(*self, body: *BodyIr<>, load: ExprId, source: LocalIdx) {
+    fn capture(*self, body: *BodyIr, load: ExprId, source: LocalIdx) {
         return while body.locals_slice()[source.index()].is_mutable.*;
         let _ = self.captured.insert(load, source);
     }
 
-    fn source(*self, body: *BodyIr<>, actual: ExprId) -> ?LocalIdx {
+    fn source(*self, body: *BodyIr, actual: ExprId) -> ?LocalIdx {
         let view = BodyExprView<.body = body> { id: actual }
         if view is .local_read(local) do {
             return local;
@@ -292,7 +292,7 @@ impl ArgumentProofs {
 
     -- Follow only immutable value identities established by the local
     -- dataflow. No closure evidence is shared across sibling regions.
-    fn initializer(*self, body: *BodyIr<>, value: ExprId) -> ExprId {
+    fn initializer(*self, body: *BodyIr, value: ExprId) -> ExprId {
         var current = value;
         for _ in 0usize..body.expr_count() {
             let local? = self.source(body, current) else { break; }
@@ -308,7 +308,7 @@ impl ArgumentProofs {
     -- incoming path. Once ambiguous, it stays ambiguous.
     fn bind_value(
         *self,
-        body: *BodyIr<>,
+        body: *BodyIr,
         local: LocalIdx,
         source: ExprId,
         component: ?Place,
@@ -331,7 +331,7 @@ impl ArgumentProofs {
         self.value_paths.push(contracts.Binding { local: local, origin: origin });
     }
 
-    fn formal_value(*self, body: *BodyIr<>, value: ExprId) -> !VerifyErr ?Place {
+    fn formal_value(*self, body: *BodyIr, value: ExprId) -> !VerifyErr ?Place {
         let node = BodyExprView<.body = body> { id: self.initializer(body, value) }
         let .local_read(local) = node else { return null; }
         let meta = body.locals_slice()[local.index()].*;
@@ -362,7 +362,7 @@ impl ArgumentProofs {
         null
     }
 
-    fn contains(*self, body: *BodyIr<>, actual: ExprId, .allow_result: bool = false) -> bool {
+    fn contains(*self, body: *BodyIr, actual: ExprId, .allow_result: bool = false) -> bool {
         if self.source(body, actual) is local? do {
             return self.bindings.as_slice().contains(local.ref)
                 or (allow_result and self.result_bindings.as_slice().contains(local.ref));
@@ -371,7 +371,7 @@ impl ArgumentProofs {
             or (allow_result and self.result_literals.as_slice().contains(actual.ref))
     }
 
-    fn bind(*self, body: *BodyIr<>, local: LocalIdx, value: ExprId) {
+    fn bind(*self, body: *BodyIr, local: LocalIdx, value: ExprId) {
         return while body.locals_slice()[local.index()].is_mutable.*;
         let view = BodyExprView<.body = body> { id: value }
         if
@@ -398,8 +398,8 @@ impl ArgumentProofs {
 }
 
 fn proven(
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     actual: ExprId,
     kind: Kind,
     evidence: *Evidence,
@@ -438,8 +438,8 @@ fn unavailable(id: ExprId, local: ?LocalIdx, kind: Kind) -> VerifyErr {
 }
 
 fn require_value(
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     operand: ExprId,
     evidence: *Evidence,
     scoped: *ArgumentProofs,
@@ -473,8 +473,8 @@ fn require_value(
 }
 
 fn check(
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     graph: *Cfg,
     evidence: *Evidence,
     scoped: *ArgumentProofs,

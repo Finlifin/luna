@@ -56,15 +56,15 @@ impl Packet {
 }
 
 struct Lower {
-    fc: *Fcu<>,
-    body: *BodyIr<>,
-    out: *IirUnit<>,
+    fc: *Fcu,
+    body: *BodyIr,
+    out: *IirUnit,
     words: Slice<u32>,
     args: Slice<TypeRef>,
     runtime: RuntimeEnvId,
     carried: ?Slice<TermId>,
     allocation: ?AllocationContract,
-    overlay: ?*ImplOverlay<>,
+    overlay: ?*ImplOverlay,
     remap: Vec<RuntimeAtom>,
     flow: Slice<u32>,
     edges: ?*discovery.Discovered,
@@ -305,8 +305,8 @@ impl Lower {
 }
 
 pub fn lower_body(
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     summary: *FnVerificationSummary,
     words: Slice<u32>,
     key: MonoKey,
@@ -315,10 +315,10 @@ pub fn lower_body(
     .runtime: RuntimeEnvId = RuntimeEnvId.empty,
     .carried: ?Slice<TermId> = null,
     .allocation: ?AllocationContract = null,
-    .overlay: ?*ImplOverlay<> = null,
+    .overlay: ?*ImplOverlay = null,
     .edges: ?*discovery.Discovered = null,
     .verification: ?*pipeline.VerificationSite = null,
-) -> !IirVerifyErr IirUnit<>
+) -> !IirVerifyErr IirUnit
 where
     outcomes
         modify(fc, edges, verification)
@@ -332,7 +332,7 @@ where
     return error IirVerifyErr.DanglingRuntimeEnv while not fc.pool.has_env(runtime);
     let root = body.root.*.ok_or(IirVerifyErr.InvalidControlTarget)!;
     let ty = TypeId.from_term(fc.pool, TermId.ty_unit).unwrap();
-    var ir = IirUnit<>.new(key, physical, ty);
+    var ir = IirUnit.new(key, physical, ty);
     ir.simd_storage = fc.simd_storage();
     ir.root =
         materialize(
@@ -355,16 +355,16 @@ where
 }
 
 fn materialize(
-    ir: *IirUnit<>,
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    ir: *IirUnit,
+    fc: *Fcu,
+    body: *BodyIr,
     summary: *FnVerificationSummary,
     words: Slice<u32>,
     type_args: Slice<TypeRef>,
     runtime: RuntimeEnvId,
     carried: ?Slice<TermId>,
     allocation: ?AllocationContract,
-    overlay: ?*ImplOverlay<>,
+    overlay: ?*ImplOverlay,
     edges: ?*discovery.Discovered,
     root: ExprId,
 ) -> !IirVerifyErr IirInstId {

@@ -24,7 +24,7 @@ test arm64_runtime_preserves_aapcs64_switch_frame {
     let obj = backend.compile_cont_runtime(cfg.ref).unwrap();
     std.panic.assert_eq(obj.get(18usize), 183u8);
     cfg.artifact = .llvm_ir_text;
-    let text = String<>.from_utf8_vec(backend.compile_cont_runtime(cfg.ref).unwrap()).unwrap();
+    let text = String.from_utf8_vec(backend.compile_cont_runtime(cfg.ref).unwrap()).unwrap();
     std
         .panic
         .assert(
@@ -112,7 +112,7 @@ fn run_bounded(install: bool) {
         let obj = std.fmt.format("{}/probe.o", dir.as_str());
         let name = std.fmt.format("{}/probe.so", dir.as_str());
         std.fs.write_slice(obj.as_str(), bytes.as_slice()).unwrap();
-        var cc = Command<>.new("cc");
+        var cc = Command.new("cc");
         let _ = cc.arg("-shared");
         let _ = cc.arg("-Wl,-Bsymbolic");
         let _ = cc.arg(obj.as_str());
@@ -169,7 +169,7 @@ impl BridgeWord {
     fn bytes(self) -> u32 = self'bitvec.as(u32) * Type.size_of(u64).as(u32);
 }
 
-fn forward_callback(program: *Program, ir: *IirUnit<>, name: str, acquire: bool) {
+fn forward_callback(program: *Program, ir: *IirUnit, name: str, acquire: bool) {
     let ptr = LlvmTypeKind.pointer;
     let word = LlvmTypeKind.integer(64u32);
     let ret = if acquire { ptr } else { LlvmTypeKind.unit_type }
@@ -203,11 +203,11 @@ fn scoped_object(backend: *LlvmBackend, original: CodegenConfig) -> Vec<u8> {
 }
 
 fn scoped_module(ctx: *llvm_kit.Context, m: *llvm_kit.Module, original: CodegenConfig) {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let acq = strings.intern("acquire").unwrap();
     let rel = strings.intern("release").unwrap();
     let convention = strings.intern("c").unwrap().raw_u32();
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let provider = pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
     let base = pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32());
 
@@ -291,19 +291,19 @@ fn scoped_module(ctx: *llvm_kit.Context, m: *llvm_kit.Module, original: CodegenC
     u.non_direct_effect_verified = true;
     luna_iir.verify_iir_unit(u.ref, pool.ref).unwrap();
 
-    var units = Vec<IirUnit<>>.new();
+    var units = Vec<IirUnit>.new();
     units.push(u);
     let plan = CguPlan.build(units, cfg, pool.ref);
     let cgu = plan.groups[0usize];
     let ir = cgu.units[0usize];
-    var world = PoolLayoutWorld<>.new(pool.ref);
+    var world = PoolLayoutWorld.new(pool.ref);
     compile_scope(
         Program { ctx: ctx, ir: m, cgu: cgu, pool: pool.ref, cfg: cfg.ref, world: world.ref },
         ir,
     );
 }
 
-fn compile_scope(program: Program, ir: *IirUnit<>) {
+fn compile_scope(program: Program, ir: *IirUnit) {
     forward_callback(program.ref, ir, "acquire", true);
     forward_callback(program.ref, ir, "release", false);
     let ptr = LlvmTypeKind.pointer;

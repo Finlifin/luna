@@ -43,8 +43,8 @@ struct Certified {
 
 fn prepare(
     pt: *PerThread<fc>,
-    body: *BodyIr<>,
-    overlay: *ImplOverlay<>,
+    body: *BodyIr,
+    overlay: *ImplOverlay,
     .private_group: bool = false,
     .assumptions: ?*BodyAssumptions = null,
 ) -> !VerifyErr LocalEvidence where quote fc: *Fcu {
@@ -70,13 +70,13 @@ fn prepare(
 }
 
 fn solve(
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     proof: *LocalEvidence,
     oracle: *Oracle,
     cyclic: bool,
     .checks: ?*callbacks.CallbackChecks = null,
-    .ptc: ?*luna_resolution.PtcSolver<> = null,
+    .ptc: ?*luna_resolution.PtcSolver = null,
 ) -> !VerifyErr Certified {
     let memory =
         analyze(
@@ -146,7 +146,7 @@ fn encoded_facts(
     ExtraSlice.new(start.as(u32), (out.len() - start).as(u32)).ok_or(VerifyErr.CfgMalformed)
 }
 
-fn params(body: *BodyIr<>, facts: Slice<Fact>, unknown_escape: bool) -> Vec<u32> {
+fn params(body: *BodyIr, facts: Slice<Fact>, unknown_escape: bool) -> Vec<u32> {
     var words = Vec<u32>.new();
     let locals = body.locals_slice();
     for i in 0usize..locals.len() {
@@ -180,7 +180,7 @@ fn params(body: *BodyIr<>, facts: Slice<Fact>, unknown_escape: bool) -> Vec<u32>
     words
 }
 
-fn contract_kind(fc: *Fcu<>, id: DeclId) -> u8 {
+fn contract_kind(fc: *Fcu, id: DeclId) -> u8 {
     if fc.decls.source(id) is source? do {
         return 2u8 while source.owner.item_tag == .case_def;
         return 3u8 while source.owner.lexical_parent.is_some() and boundary(fc, id);
@@ -188,12 +188,7 @@ fn contract_kind(fc: *Fcu<>, id: DeclId) -> u8 {
     boundary(fc, id).select(1u8, 0u8)
 }
 
-fn publish(
-    fc: *Fcu<>,
-    body: *BodyIr<>,
-    proof: *LocalEvidence,
-    result: *Certified,
-) -> !VerifyErr VerifyOutput<> {
+fn publish(fc: *Fcu, body: *BodyIr, proof: *LocalEvidence, result: *Certified) -> !VerifyErr VerifyOutput {
     let c = result.certification.*;
     let f = c.flags;
     var header = FnVerificationSummary.new(proof.sig.errors.*, proof.sig.effects.*);
@@ -254,7 +249,7 @@ fn publish(
 
     var roots = Vec<TermId>.new();
     roots.extend_from_slice(proof.cleanup.drop_glue_roots.as_slice());
-    VerifyOutput<> {
+    VerifyOutput {
         summary: sealed,
         effect_members: projections,
         extra_words: words,
@@ -266,17 +261,17 @@ fn publish(
 pub fn verify_fn_unit(
     pt: *PerThread<fc>,
     decl: DeclId,
-    body: *BodyIr<>,
-    overlay: *ImplOverlay<>,
-    .hir: ?*FileHir<> = null,
+    body: *BodyIr,
+    overlay: *ImplOverlay,
+    .hir: ?*FileHir = null,
     .assumptions: ?*BodyAssumptions = null,
-) -> #emit_diag !VerifyErr VerifyOutput<> where quote fc: *Fcu {
+) -> #emit_diag !VerifyErr VerifyOutput where quote fc: *Fcu {
     return error VerifyErr.CfgMalformed while body.owner.* != decl;
     let proof = prepare(pt, body, overlay, .assumptions = assumptions)! {
         e => return error diagnostic(fc, body, e, hir)#,
     }
     var oracle = Oracle {}
-    let ptc: ?*luna_resolution.PtcSolver<> = if assumptions is scope? do { scope.ptc } else { null }
+    let ptc: ?*luna_resolution.PtcSolver = if assumptions is scope? do { scope.ptc } else { null }
     let solved = solve(fc, body, proof.ref, oracle.ref, false, .ptc = ptc)! {
         e => return error diagnostic(fc, body, e, hir, .sig = proof.ref.sig)#,
     }
@@ -286,12 +281,12 @@ pub fn verify_fn_unit(
 }
 
 fn round(
-    fc: *Fcu<>,
-    bodies: Slice<*BodyIr<>>,
+    fc: *Fcu,
+    bodies: Slice<*BodyIr>,
     proofs: *Vec<LocalEvidence>,
     component: *Component,
     oracle: *Oracle,
-    hir: ?*FileHir<>,
+    hir: ?*FileHir,
     assumptions: ?Slice<BodyAssumptions>,
 ) -> #emit_diag !VerifyErr bool {
     var next = Vec<Draft>.new();
@@ -299,8 +294,11 @@ fn round(
         let index = component.members.get(i).unwrap();
         let body = bodies[index].*;
         let proof = proofs.get_ref(index).unwrap();
-        let ptc: ?*luna_resolution
-            .PtcSolver<> = if assumptions is scopes? do { scopes[index].ptc } else { null }
+        let ptc: ?*luna_resolution.PtcSolver = if assumptions is scopes? do {
+            scopes[index].ptc
+        } else {
+            null
+        }
         let result = solve(fc, body, proof, oracle, component.cyclic.*, .ptc = ptc)! {
             e => return error diagnostic(fc, body, e, hir, .sig = proof.sig)#,
         }
@@ -326,12 +324,12 @@ fn round(
 }
 
 fn stabilize(
-    fc: *Fcu<>,
-    bodies: Slice<*BodyIr<>>,
+    fc: *Fcu,
+    bodies: Slice<*BodyIr>,
     proofs: *Vec<LocalEvidence>,
     component: *Component,
     oracle: *Oracle,
-    hir: ?*FileHir<>,
+    hir: ?*FileHir,
     assumptions: ?Slice<BodyAssumptions>,
 ) -> #emit_diag !VerifyErr void {
     for _ in 0u32..MAX_SCC_FIXPOINT_ROUNDS {
@@ -344,12 +342,12 @@ fn stabilize(
 
 pub fn verify_group(
     pt: *PerThread<fc>,
-    bodies: Slice<*BodyIr<>>,
-    overlay: *ImplOverlay<>,
-    .hir: ?*FileHir<> = null,
+    bodies: Slice<*BodyIr>,
+    overlay: *ImplOverlay,
+    .hir: ?*FileHir = null,
     .checks: ?*callbacks.CallbackChecks = null,
     .assumptions: ?Slice<BodyAssumptions> = null,
-) -> #emit_diag !VerifyErr Vec<VerifyOutput<>> where quote fc: *Fcu {
+) -> #emit_diag !VerifyErr Vec<VerifyOutput> where quote fc: *Fcu {
     if assumptions is scopes? do {
         return error VerifyErr.CfgMalformed while scopes.len() != bodies.len();
     }
@@ -396,12 +394,11 @@ pub fn verify_group(
     }
 
     oracle.final_round = true;
-    var outputs = Vec<VerifyOutput<>>.new();
+    var outputs = Vec<VerifyOutput>.new();
     for i in 0usize..bodies.len() {
         let body = bodies[i].*;
         let proof = proofs.get_ref(i).unwrap();
-        let ptc: ?*luna_resolution
-            .PtcSolver<> = if assumptions is scopes? do { scopes[i].ptc } else { null }
+        let ptc: ?*luna_resolution.PtcSolver = if assumptions is scopes? do { scopes[i].ptc } else { null }
         let solved = solve(
             fc,
             body,
@@ -461,7 +458,7 @@ impl EmptyViews {
     }
 }
 
-fn trait_owns_member(fc: *Fcu<>, trait_decl: DeclId, member: DeclId) -> bool {
+fn trait_owns_member(fc: *Fcu, trait_decl: DeclId, member: DeclId) -> bool {
     let meta = fc.metadata(trait_decl)! {
         _ => return false,
     }
@@ -476,7 +473,7 @@ fn trait_owns_member(fc: *Fcu<>, trait_decl: DeclId, member: DeclId) -> bool {
 
 fn trait_method_is_read_only(
     pt: *PerThread<fc>,
-    overlay: *ImplOverlay<>,
+    overlay: *ImplOverlay,
     subject: luna_pool.TypeRef,
     trait_decl: DeclId,
     method_name: luna_base.SymId,
@@ -484,9 +481,9 @@ fn trait_method_is_read_only(
 ) -> !VerifyErr bool where quote fc: *Fcu {
     return false while depth >= 16u32
         or not luna_pool.closed_identity(fc.pool, subject.core, .env = subject.env);
-    var inf = luna_pool.InferenceArena<>.new();
-    var solver = luna_resolution.PtcSolver<>.new();
-    var scratch = luna_body_ir.BodyIrBuilder<>.new(trait_decl);
+    var inf = luna_pool.InferenceArena.new();
+    var solver = luna_resolution.PtcSolver.new();
+    var scratch = luna_body_ir.BodyIrBuilder.new(trait_decl);
     let choice =
         luna_resolution
             .select_trait_impl(
@@ -562,13 +559,13 @@ fn trait_method_is_read_only(
 
 fn empty_override(
     pt: *PerThread<fc>,
-    overlay: *ImplOverlay<>,
+    overlay: *ImplOverlay,
     subject: luna_pool.TypeRef,
     iface: DeclId,
     member: DeclId,
 ) -> !VerifyErr bool where quote fc: *Fcu {
-    var inf = luna_pool.InferenceArena<>.new();
-    var solver = luna_resolution.PtcSolver<>.new();
+    var inf = luna_pool.InferenceArena.new();
+    var solver = luna_resolution.PtcSolver.new();
     let choice =
         luna_resolution
             .select_trait_impl(
@@ -603,8 +600,8 @@ fn empty_override(
 
 fn select_empty_views(
     pt: *PerThread<fc>,
-    body: *BodyIr<>,
-    overlay: *ImplOverlay<>,
+    body: *BodyIr,
+    overlay: *ImplOverlay,
 ) -> !VerifyErr EmptyViews where quote fc: *Fcu {
     var result = EmptyViews {}
     for i in 0usize..body.expr_count() {

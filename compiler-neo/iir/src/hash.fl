@@ -19,7 +19,7 @@ fn dependency(hash: *Blake3Hasher, key: PhysicalCodegenKey) {
     hash.write_bytes(dispatch.as_slice());
 }
 
-fn ty(hash: *Blake3Hasher, pool: *SemanticPool<>, core: TermId, env: RuntimeEnvId) {
+fn ty(hash: *Blake3Hasher, pool: *SemanticPool, core: TermId, env: RuntimeEnvId) {
     hash.write_u64(pool.content_hash(core));
     hash.write_u64(pool.env_len(env).as(u64));
     for i in 0usize..pool.env_len(env) {
@@ -106,7 +106,7 @@ fn role(op: RawIirOp, words: Slice<u32>, j: usize) -> Role {
     }
 }
 
-fn environment_hash(pool: *SemanticPool<>, id: RuntimeEnvId) -> u64 {
+fn environment_hash(pool: *SemanticPool, id: RuntimeEnvId) -> u64 {
     return 0u64 while id.is_empty();
     var h = StableHasher.new();
     for i in 0usize..pool.env_len(id) {
@@ -118,7 +118,7 @@ fn environment_hash(pool: *SemanticPool<>, id: RuntimeEnvId) -> u64 {
     h.finish()
 }
 
-fn stable_term(pool: *SemanticPool<>, raw: u32) -> u64 {
+fn stable_term(pool: *SemanticPool, raw: u32) -> u64 {
     if TermId.from_raw(raw) is id? do {
         return pool.content_hash(id) while pool.contains(id);
     }
@@ -126,7 +126,7 @@ fn stable_term(pool: *SemanticPool<>, raw: u32) -> u64 {
 }
 
 impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
-    pub fn aux_value(*self, pool: *SemanticPool<>, op: RawIirOp, aux: ExtraSlice, index: usize) -> u64 {
+    pub fn aux_value(*self, pool: *SemanticPool, op: RawIirOp, aux: ExtraSlice, index: usize) -> u64 {
         let all = self.extra_slice();
         let words? = all.slice(aux.start_usize(), aux.end_usize()) else { return u64.MAX; }
         let raw? = words.get(index) else { return u64.MAX; }
@@ -141,7 +141,7 @@ impl:hashes IirUnit<.A = A, .allocator = alloc> where A :- Allocator, quote allo
         }
     }
 
-    pub fn refresh_hash(*self, pool: *SemanticPool<>) {
+    pub fn refresh_hash(*self, pool: *SemanticPool) {
         var hash = Blake3Hasher.new();
         hash.write_str("luna.iir.abi.v2");
         dependency(hash.ref, self.physical_key.*);

@@ -107,7 +107,7 @@ fn append_layout(out: *Section, layout: ?TypeLayout) {
     out.word(l.is_zst.select(1u32, 0u32));
 }
 
-fn exports(table: *DeclColumns, strings: *StringPool<>, plan: *TermPlan) -> !FlimgErr Section {
+fn exports(table: *DeclColumns, strings: *StringPool, plan: *TermPlan) -> !FlimgErr Section {
     var swiss = Swiss.new(table.len())!;
     for i in 0usize..table.len() {
         let row = table.meta.get(i).unwrap();
@@ -585,7 +585,7 @@ impl:decl_access MappedFlimg {
 test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
     let path = std.fmt.format("/tmp/luna-modes-{}.flimg", std.process.id());
     let key = do {
-        var upstream = fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+        var upstream = fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
         let name = upstream.ref.strings.intern("entry").unwrap();
         let abi = upstream.ref.strings.intern("system").unwrap();
         let caller = upstream.ref.decls.add(.name = name, .exported = true);
@@ -652,7 +652,7 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
         std.panic.assert(upstream.ref.decls.set_call_attributes(mut_static, c, false));
         upstream.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap()
     }
-    var fc = fcu.Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let _ = fc.ref.strings.intern("different symbol sequence").unwrap();
     fc.mount_upstream_flimg(path.as_str(), key).unwrap();
     let row = fc.metadata(DeclId.new(0u32).unwrap()).unwrap();

@@ -78,7 +78,7 @@ impl TermHandle<EffectDomain> {
 }
 
 test handle_domains_are_checked_and_preserve_niches {
-    var p = SemanticPool<>.new();
+    var p = SemanticPool.new();
     std.panic.assert_eq(Type.size_of(?TypeId), 4usize);
     std.panic.assert_eq(Type.size_of(?ValId), 4usize);
     std.panic.assert_eq(Type.size_of(?ErrorRowId), 4usize);

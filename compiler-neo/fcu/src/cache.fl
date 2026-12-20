@@ -12,7 +12,7 @@ use luna_base.{Blake3Hasher, Digest256, PackageId}
 use std.io.Reader;
 use std.prelude.*;
 
-fn reference(dir: str, key: Digest256) -> String<> {
+fn reference(dir: str, key: Digest256) -> String {
     let bytes = key.bytes;
     let hex = crypto_hash.to_hex(bytes.as_slice());
     std.fmt.format("{}/{}.ref", dir, hex.as_str())
@@ -28,7 +28,7 @@ fn checksum(inputs: Digest256, target: Digest256) -> Digest256 {
     hash.finish_256()
 }
 
-pub fn publish_cache_entry(fc: *Fcu<>, pkg: PackageId, dir: str, inputs: Digest256) -> !FlimgErr Digest256 {
+pub fn publish_cache_entry(fc: *Fcu, pkg: PackageId, dir: str, inputs: Digest256) -> !FlimgErr Digest256 {
     std.fs.create_dir_all(dir)! {
         _ => return error FlimgErr.IoFailed,
     }
@@ -43,7 +43,7 @@ pub fn publish_cache_entry(fc: *Fcu<>, pkg: PackageId, dir: str, inputs: Digest2
     target
 }
 
-pub fn mount_cache_entry(fc: *Fcu<>, dir: str, inputs: Digest256) -> !FlimgErr ?Digest256
+pub fn mount_cache_entry(fc: *Fcu, dir: str, inputs: Digest256) -> !FlimgErr ?Digest256
 where
     outcomes
         modify(fc)
@@ -137,7 +137,7 @@ fn evict(dir: str, inputs: Digest256, target: Digest256) -> !FlimgErr void {
 
 -- A summary query may be the first reader of a failing chunk. Only
 -- evict a target from the checked single-image cache, never an import.
-pub fn evict_mounted_entry(fc: *Fcu<>, dir: str, inputs: Digest256) -> !FlimgErr void {
+pub fn evict_mounted_entry(fc: *Fcu, dir: str, inputs: Digest256) -> !FlimgErr void {
     return error FlimgErr.InvalidRecord while fc.mounted_images.len() != 1usize;
     let target = fc.mounted_images[0usize].header.package_merkle.*;
     evict(dir, inputs, target)
@@ -147,7 +147,7 @@ test cache_requires_the_exact_input_key_and_checked_reference {
     let dir = std.fmt.format("/tmp/neo-cache-{}", std.process.id());
     std.fs.create_dir(dir.as_str()).unwrap();
     let machine = luna_base.TargetSpec.host_x86_64_linux();
-    var first = Fcu<>.new(machine);
+    var first = Fcu.new(machine);
     let id = first.ref.decls.add();
     std
         .panic
@@ -162,7 +162,7 @@ test cache_requires_the_exact_input_key_and_checked_reference {
         );
     let input = Digest256.ZERO;
     let image = publish_cache_entry(first.ref, PackageId.new(0u16).unwrap(), dir.as_str(), input).unwrap();
-    var hot = Fcu<>.new(machine);
+    var hot = Fcu.new(machine);
     std.panic.assert(mount_cache_entry(hot.ref, dir.as_str(), checksum(input, image)).unwrap().is_none());
     std.panic.assert_eq(mount_cache_entry(hot.ref, dir.as_str(), input).unwrap(), image);
     std.panic.assert_eq(hot.signature(id).unwrap().unwrap().term(), luna_pool.TermId.ty_u32);
@@ -170,7 +170,7 @@ test cache_requires_the_exact_input_key_and_checked_reference {
     var bad = std.fs.read_str(path.as_str()).unwrap();
     bad[12usize].* = bad[12usize].*.wrapping_add(1u8);
     publish_image(path.as_str(), bad.ref).unwrap();
-    var rejected = Fcu<>.new(machine);
+    var rejected = Fcu.new(machine);
     std
         .panic
         .assert(mount_cache_entry(rejected.ref, dir.as_str(), input) matches error FlimgErr.InvalidRecord);

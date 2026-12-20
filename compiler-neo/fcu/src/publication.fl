@@ -320,7 +320,7 @@ impl:verified_products DenseDeclTable {
         result
     }
 
-    pub fn publish_verified(*self, pool: *SemanticPool<>, records: Slice<VerificationRecord>) -> bool
+    pub fn publish_verified(*self, pool: *SemanticPool, records: Slice<VerificationRecord>) -> bool
     where
         outcomes
             modify(self)
@@ -440,12 +440,12 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
 }
 
 test private_batch_is_atomic_and_bodies_leave_no_holes {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let table = fc.ref.decls;
     let a = table.add();
     let b = table.add();
-    std.panic.assert(table.set_body(a, BodyIr<>.new(a)));
-    std.panic.assert(table.set_body(b, BodyIr<>.new(b), .transparent = true));
+    std.panic.assert(table.set_body(a, BodyIr.new(a)));
+    std.panic.assert(table.set_body(b, BodyIr.new(b), .transparent = true));
     std.panic.assert(table.discard_body(a));
     std.panic.assert(table.body(a).is_none());
     std.panic.assert_eq(table.body(b).unwrap().view().owner.*, b);
@@ -477,7 +477,7 @@ test private_batch_is_atomic_and_bodies_leave_no_holes {
 }
 
 test view_recipes_do_not_extend_portable_contract_slices {
-    var fc = Fcu<>.new(luna_base.TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let table = fc.ref.decls;
     let a = table.add();
     let b = table.add();

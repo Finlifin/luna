@@ -35,7 +35,7 @@ test body_ir_niches_lazy_env_and_pattern_view {
     std.panic.assert_eq(Type.size_of(BodyFlags), 1usize);
 
     -- Lazy env column stays 0 bytes when all types have EMPTY RuntimeEnvId
-    var col = TypeRefColumn<>.new();
+    var col = TypeRefColumn.new();
     col.push(TypeRef.pure_core(TermId.ty_i32));
     std.panic.assert(not col.has_envs_allocated());
     let env1 = RuntimeEnvId.new(1u32).unwrap();
@@ -45,7 +45,7 @@ test body_ir_niches_lazy_env_and_pattern_view {
     std.panic.assert_eq(col.get(1usize), TypeRef.with_env(TermId.ty_u8, env1));
 
     -- StableVariantPatternView over BodyIr
-    var builder = BodyIrBuilder<>.new(owner());
+    var builder = BodyIrBuilder.new(owner());
     let l0 =
         builder
             .push_local(
@@ -90,13 +90,13 @@ fn implementation() -> BodyWitnessRecord {
 }
 
 test first_open_type_and_backpressure {
-    var col = TypeRefColumn<>.new();
+    var col = TypeRefColumn.new();
     col.push(open_ty());
     std.panic.assert_eq(col.env_bytes(), 4usize);
     std.panic.assert_eq(col.get(0usize), open_ty());
     col.truncate(0usize);
     std.panic.assert(not col.has_envs_allocated());
-    var b = BodyIrBuilder<>.new(owner());
+    var b = BodyIrBuilder.new(owner());
     let e = b.push_expr(RawOp.residual_comptime, 0u64, open_ty());
     std.panic.assert_eq(b.body.ty_of(e), open_ty());
     std.panic.assert_eq(b.body.estimated_bytes(), 25usize);
@@ -117,7 +117,7 @@ test first_open_type_and_backpressure {
 }
 
 test matrix_guard_and_stable_tag {
-    var b = BodyIrBuilder<>.new(owner());
+    var b = BodyIrBuilder.new(owner());
     let one = b.push_expr(RawOp.lit_i64, 1u64, num());
     let two = b.push_expr(RawOp.lit_i64, 2u64, num());
     let cond = b.push_expr(RawOp.lit_bool, 1u64, TypeRef.pure_core(TermId.ty_bool));
@@ -155,7 +155,7 @@ test matrix_guard_and_stable_tag {
 }
 
 test transactions_restore_all_rows {
-    var b = BodyIrBuilder<>.new(owner());
+    var b = BodyIrBuilder.new(owner());
     let value = b.push_expr(RawOp.lit_i64, 42u64, num());
     let start = b.checkpoint();
     let original_size = b.body.estimated_bytes();
@@ -242,8 +242,8 @@ test transactions_restore_all_rows {
 }
 
 test arena_builder_and_view {
-    var arena = ArenaAllocator<>.new();
-    var b = BodyIrBuilder<.A = ArenaAllocator<>, .allocator = arena.ref>.new(owner());
+    var arena = ArenaAllocator.new();
+    var b = BodyIrBuilder<.A = ArenaAllocator, .allocator = arena.ref>.new(owner());
     let first = b.push_expr(RawOp.lit_i64, 12u64, num()).unwrap();
     let second = b.push_expr(RawOp.lit_i64, 9u64, num()).unwrap();
     let add = b.binary(RawOp.int_add, first, second, num()) match {
@@ -261,8 +261,8 @@ test arena_builder_and_view {
         error _ => std.panic.panic("match_expr failed"),
     }
     let body = b.finish(root).unwrap();
-    var pool = SemanticPool<.A = ArenaAllocator<>, .allocator = arena.ref>.try_new().unwrap();
-    var text = String<>.new();
+    var pool = SemanticPool<.A = ArenaAllocator, .allocator = arena.ref>.try_new().unwrap();
+    var text = String.new();
     dump_body_ir(body.ref, pool.ref, text.ref) match {
         _! => {},
         error _ => std.panic.panic("arena dump failed"),
@@ -274,7 +274,7 @@ test arena_builder_and_view {
         error _ => std.panic.panic("arena wire export failed"),
     }
     std.panic.assert_eq(body.word_count(), out.words.len());
-    let view = BodyExprView<.body = body.ref, .A = ArenaAllocator<>, .allocator = arena.ref> { id: add }
+    let view = BodyExprView<.body = body.ref, .A = ArenaAllocator, .allocator = arena.ref> { id: add }
     std
         .panic
         .assert(
@@ -344,7 +344,7 @@ impl BodyWordSink for Words {
 }
 
 test word_layout_and_relocations {
-    var b = BodyIrBuilder<>.new(owner());
+    var b = BodyIrBuilder.new(owner());
     let inputs = [open_ty()];
     let slot =
         b.install_witness(implementation(), inputs.as_slice(), Slice<RuntimeDelivery>.empty()).unwrap();
@@ -371,8 +371,8 @@ test word_layout_and_relocations {
 }
 
 test dump_is_deterministic {
-    var pool = SemanticPool<>.new();
-    var b = BodyIrBuilder<>.new(owner());
+    var pool = SemanticPool.new();
+    var b = BodyIrBuilder.new(owner());
     let i = b.push_expr(RawOp.lit_i64, 12u64, num());
     let j = b.binary(RawOp.int_add, i, i, num()).unwrap();
     let wild = b.push_pattern(RawPatOp.wild, 0u64);
@@ -383,8 +383,8 @@ test dump_is_deterministic {
     let args = [m];
     let root = b.call_witness(slot, args.as_slice(), open_ty()).unwrap();
     let body = b.finish(root).unwrap();
-    var a = String<>.new();
-    var c = String<>.new();
+    var a = String.new();
+    var c = String.new();
     dump_body_ir(body.ref, pool.ref, a.ref) match {
         _! => {},
         error _ => std.panic.panic("first dump failed"),
@@ -403,7 +403,7 @@ test dump_is_deterministic {
 }
 
 test stable_tag_is_remembered_across_different_projection_orders {
-    var b = BodyIrBuilder<>.new(owner());
+    var b = BodyIrBuilder.new(owner());
     let one = b.push_expr(RawOp.lit_i64, 1u64, num());
     let wild = b.push_pattern(RawPatOp.wild, 0u64);
     let yes = b.push_pattern(RawPatOp.lit_inline, pack_sub(0u8, 1u32));
@@ -439,7 +439,7 @@ test stable_tag_is_remembered_across_different_projection_orders {
 }
 
 test typed_packets_validate_ids_and_relocate_cold_references {
-    var b = BodyIrBuilder<>.new(owner());
+    var b = BodyIrBuilder.new(owner());
     let value = b.push_expr(RawOp.lit_i64, 5u64, num());
     let before = b.checkpoint();
     let invalid = [BodyOperand.expr(ExprId.new(9u32).unwrap())];
@@ -502,7 +502,7 @@ test typed_packets_validate_ids_and_relocate_cold_references {
 }
 
 test constructor_payloads_have_disjoint_columns {
-    var b = BodyIrBuilder<>.new(owner());
+    var b = BodyIrBuilder.new(owner());
     let x = b.push_expr(RawOp.lit_i64, 1u64, num());
     let yes = b.push_pattern(RawPatOp.lit_inline, pack_sub(0u8, 1u32));
     let integer = b.push_pattern(RawPatOp.lit_inline, pack_sub(6u8, 7u32));
@@ -555,7 +555,7 @@ test constructor_payloads_have_disjoint_columns {
 }
 
 test distinct_test_domains_never_close_each_other {
-    var b = BodyIrBuilder<>.new(owner());
+    var b = BodyIrBuilder.new(owner());
     let x = b.push_expr(RawOp.lit_i64, 1u64, num());
     let yes = b.push_pattern(RawPatOp.lit_inline, pack_sub(0u8, 1u32));
     let integer = b.push_pattern(RawPatOp.lit_inline, pack_sub(6u8, 0u32));
@@ -579,7 +579,7 @@ test distinct_test_domains_never_close_each_other {
 }
 
 test dispatch_uses_only_remaining_rows_and_follows_hidden_keys {
-    var b = BodyIrBuilder<>.new(owner());
+    var b = BodyIrBuilder.new(owner());
     let x = b.push_expr(RawOp.lit_i64, 1u64, num());
     let yes = b.push_pattern(RawPatOp.lit_inline, pack_sub(0u8, 1u32));
     let no = b.push_pattern(RawPatOp.lit_inline, pack_sub(0u8, 0u32));
@@ -626,7 +626,7 @@ test dispatch_uses_only_remaining_rows_and_follows_hidden_keys {
 }
 
 test symbol_relocations_cover_empty_and_nonempty_body_names {
-    var b = BodyIrBuilder<>.new(owner());
+    var b = BodyIrBuilder.new(owner());
     let name = SymId.new(3u32).unwrap();
     let local = LocalMeta {
         name: name,
@@ -650,7 +650,7 @@ test symbol_relocations_cover_empty_and_nonempty_body_names {
 
 test direct_passing_does_not_require_a_captured_continuation {
     for abi in 0u32..4u32 {
-        var b = BodyIrBuilder<>.new(owner());
+        var b = BodyIrBuilder.new(owner());
         let args =
             [
                 BodyOperand.decl(owner()),
@@ -683,7 +683,7 @@ impl BodyWordSink for ResidentWords {
 }
 
 test hot_and_frozen_views_decode_typed_packets {
-    var b = BodyIrBuilder<>.new(owner());
+    var b = BodyIrBuilder.new(owner());
     let arg =
         b
             .push_local(
@@ -827,7 +827,7 @@ test hot_and_frozen_views_decode_typed_packets {
 }
 
 test view_rejects_invalid_ids_and_truncated_packets {
-    var b = BodyIrBuilder<>.new(owner());
+    var b = BodyIrBuilder.new(owner());
     let x = b.push_expr(RawOp.local, 1u64, num());
     let broken = b.push_expr(RawOp.if_op, pack2(x.raw_u32(), 0u32), num());
     let invalid = b.push_expr(RawOp.int_add, pack2(x.raw_u32(), u32.MAX), num());
@@ -848,8 +848,8 @@ test view_rejects_invalid_ids_and_truncated_packets {
 }
 
 test projections_validate_constant_domains_before_materialization {
-    var p = SemanticPool<>.new();
-    var b = BodyIrBuilder<>.new(owner());
+    var p = SemanticPool.new();
+    var b = BodyIrBuilder.new(owner());
     let type_expr =
         b.push_expr(RawOp.type_value, TermId.ty_i32.raw_u32().as(u64), TypeRef.pure_core(TermId.ty_type));
     let value_expr = b.push_expr(RawOp.comptime_value, TermId.val_int_0.raw_u32().as(u64), num());
@@ -896,7 +896,7 @@ test projections_validate_constant_domains_before_materialization {
 }
 
 test text_gate_tracks_parameter_and_expression_types_across_rollback {
-    var b = BodyIrBuilder<>.new(owner());
+    var b = BodyIrBuilder.new(owner());
     let mark = b.checkpoint();
     let ty = TypeRef.pure_core(TermId.ty_str);
     let _ =
@@ -920,7 +920,7 @@ test text_gate_tracks_parameter_and_expression_types_across_rollback {
 }
 
 test pool_installation_keeps_bridge_references_on_distinct_edges {
-    var b = BodyIrBuilder<>.new(owner());
+    var b = BodyIrBuilder.new(owner());
     let provider = b.push_expr(RawOp.lit_u64, 8u64, num());
     let first = b.push_expr(RawOp.function, 1u64, num());
     let second = b.push_expr(RawOp.function, 2u64, num());
@@ -938,7 +938,7 @@ test pool_installation_keeps_bridge_references_on_distinct_edges {
 
 test metadata_declaration_operands_relocate_and_positional_keys_stay_absent {
     let object = TypeRef.pure_core(TermId.ty_object);
-    var b = BodyIrBuilder<>.new(owner());
+    var b = BodyIrBuilder.new(owner());
     let decl = b.push_expr(RawOp.reflect_unary, pack2(RawOp.DECL_ATTRIBUTES, 41u32), object);
     let row = [BodyOperand.absent, .expr(decl), .symbol(SymId.new(5u32).unwrap()), .expr(decl)];
     let entries = b.packet_expr(RawOp.object, .word(2u32), row.as_slice(), object).unwrap();
@@ -968,7 +968,7 @@ test metadata_declaration_operands_relocate_and_positional_keys_stay_absent {
     std.panic.assert_eq(words[extra].*, u32.MAX);
     std.panic.assert_eq(words[extra + 2usize].*, 40_005u32);
 
-    var invalid = BodyIrBuilder<>.new(owner());
+    var invalid = BodyIrBuilder.new(owner());
     let expr = invalid.push_expr(RawOp.reflect_unary, pack2(RawOp.DECL_ATTRIBUTES, u32.MAX), object);
     let bad = invalid.finish(expr).unwrap();
     let rejected = BodyExprView<.body = bad.ref> { id: expr }
@@ -985,7 +985,7 @@ test metadata_declaration_operands_relocate_and_positional_keys_stay_absent {
 }
 
 test trait_test_relocates_interface_subject_and_arguments {
-    var b = BodyIrBuilder<>.new(owner());
+    var b = BodyIrBuilder.new(owner());
     let iface = DeclId.new(9u32).unwrap();
     let args: Array<BodyOperand, 3> = [.ty(open_ty()), .word(1u32), .term(TermId.ty_bool)];
     let test_id =
@@ -1011,7 +1011,7 @@ test trait_test_relocates_interface_subject_and_arguments {
 }
 
 test reachability_predicates_keep_local_expression_indices {
-    var b = BodyIrBuilder<>.new(owner());
+    var b = BodyIrBuilder.new(owner());
     let boolean = TypeRef.pure_core(TermId.ty_bool);
     let x = b.push_expr(RawOp.lit_i64, 3u64, num());
     let y = b.push_expr(RawOp.lit_i64, 5u64, num());
@@ -1026,7 +1026,7 @@ test reachability_predicates_keep_local_expression_indices {
     var sink = Words { words: Vec<u32>.new() }
     body.write_words(sink.ref).unwrap();
 
-    var malformed = BodyIrBuilder<>.new(owner());
+    var malformed = BodyIrBuilder.new(owner());
     let bad = malformed.push_expr(RawOp.mem_reach_subset, 0u64, boolean);
     let cycle = malformed.finish(bad).unwrap();
     std.panic.assert(cycle.write_words(sink.ref) matches error BodyErr.InvalidWireData);
@@ -1101,7 +1101,7 @@ test compact_index_layouts {
 }
 
 test postcondition_slots_are_checked_rolled_back_and_persisted {
-    var b = BodyIrBuilder<>.new(owner());
+    var b = BodyIrBuilder.new(owner());
     var local = LocalMeta {
         name: SymId.empty,
         ty: num(),
@@ -1141,7 +1141,7 @@ test postcondition_slots_are_checked_rolled_back_and_persisted {
 
 test composed_code_uses_expression_edges_and_rejects_cyclic_wire_operands {
     let any = TypeRef.pure_core(TermId.ty_any);
-    var b = BodyIrBuilder<>.new(owner());
+    var b = BodyIrBuilder.new(owner());
     let arg = LocalMeta {
         name: SymId.empty,
         ty: any,
@@ -1167,7 +1167,7 @@ test composed_code_uses_expression_edges_and_rejects_cyclic_wire_operands {
     body.write_words(sink.ref).unwrap();
 
     for op in [RawOp.code_seq, RawOp.code_branch] {
-        var malformed = BodyIrBuilder<>.new(owner());
+        var malformed = BodyIrBuilder.new(owner());
         let bad = malformed.push_expr(op, 0u64, any);
         let cycle = malformed.finish(bad).unwrap();
         std.panic.assert(cycle.write_words(sink.ref) matches error BodyErr.InvalidWireData);
@@ -1176,7 +1176,7 @@ test composed_code_uses_expression_edges_and_rejects_cyclic_wire_operands {
 
 test repeatable_requires_a_single_preceding_operand_on_the_wire {
     let boolean = TypeRef.pure_core(TermId.ty_bool);
-    var b = BodyIrBuilder<>.new(owner());
+    var b = BodyIrBuilder.new(owner());
     let formal = LocalMeta {
         name: SymId.empty,
         ty: num(),
@@ -1195,7 +1195,7 @@ test repeatable_requires_a_single_preceding_operand_on_the_wire {
 
     var sink = Words { words: Vec<u32>.new() }
     body.write_words(sink.ref).unwrap();
-    var malformed = BodyIrBuilder<>.new(owner());
+    var malformed = BodyIrBuilder.new(owner());
     let child = malformed.push_expr(RawOp.lit_i64, 2u64, num());
     let bad = malformed.push_expr(RawOp.callback_repeatable, pack2(child.raw_u32(), 1u32), boolean);
     let invalid = malformed.finish(bad).unwrap();
@@ -1225,7 +1225,7 @@ test dense_index_hash_matches_its_wire_word {
 
 test dense_index_debug_preserves_domain_name {
     let id = ExprId.new(42u32).unwrap();
-    var out = String<>.new();
+    var out = String.new();
     id.as(builtin.fmt.Debug).write_debug(out.ref).unwrap();
     std.panic.assert_eq(out.as_str(), "ExprId(42)");
 }
@@ -1243,7 +1243,7 @@ test access_requirement_wire_values_are_checked {
 
 test access_packets_keep_the_operand_distinct_from_the_alignment_code {
     let boolean = TypeRef.pure_core(TermId.ty_bool);
-    var b = BodyIrBuilder<>.new(owner());
+    var b = BodyIrBuilder.new(owner());
     let operand = b.push_expr(RawOp.lit_i64, 0u64, num());
     let bound: view_types.AccessRequirement = .alignment(16u32);
     let data = pack2(operand.raw_u32(), bound.code().unwrap());
@@ -1257,7 +1257,7 @@ test access_packets_keep_the_operand_distinct_from_the_alignment_code {
 
     let invalid = [pack2(0u32, 34u32), pack2(1u32, 0u32)];
     for i in 0usize..2usize {
-        var malformed = BodyIrBuilder<>.new(owner());
+        var malformed = BodyIrBuilder.new(owner());
         let _ = malformed.push_expr(RawOp.lit_i64, 0u64, num());
         let bad = malformed.push_expr(RawOp.mem_capability, invalid[i].*, boolean);
         let broken = malformed.finish(bad).unwrap();

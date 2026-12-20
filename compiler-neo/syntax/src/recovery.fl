@@ -20,7 +20,7 @@ where
 {
     fn complain(*self, message: str, .code: DiagCode = diag_codes.E2002) -> !AllocErr void {
         let span = self.site(self.pos.*);
-        var diag = CompilerDiag<>.new(code, .error_sev, span, message);
+        var diag = CompilerDiag.new(code, .error_sev, span, message);
         if code == diag_codes.E2005 {
             diag.try_add_help("Separate the binary operator from both operands with spaces.")!;
         }

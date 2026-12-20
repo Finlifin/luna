@@ -59,7 +59,7 @@ test op_postfix_validation {
 }
 
 test string_pool_default_and_arena {
-    var pool = StringPool<>.new();
+    var pool = StringPool.new();
     std.panic.assert_eq(pool.len(), 1usize);
     let empty_s? = pool.get(SymId.empty) else { std.panic.panic("empty sym missing"); }
     std.panic.assert_eq(empty_s, "");
@@ -79,8 +79,8 @@ test string_pool_default_and_arena {
     std.panic.assert_eq(pool.get(b), "beta");
     std.panic.assert_eq(stable_hash64_str("alpha"), stable_hash64_str("alpha"));
 
-    var arena = ArenaAllocator<>.new();
-    var apool = StringPool<.A = ArenaAllocator<>, .allocator = arena.ref>.new()! {
+    var arena = ArenaAllocator.new();
+    var apool = StringPool<.A = ArenaAllocator, .allocator = arena.ref>.new()! {
         _ => std.panic.panic("arena alloc failed"),
     }
     let s = apool.intern("gamma")! {

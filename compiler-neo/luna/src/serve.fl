@@ -21,7 +21,7 @@ fn commands(tree: *Tree) -> !AllocErr void {
     }
 }
 
-fn dispatch(protocol: ServeProtocol, args: *Arguments, engine: *DriverEngine<>) -> i32 {
+fn dispatch(protocol: ServeProtocol, args: *Arguments, engine: *DriverEngine) -> i32 {
     let mode = protocol match {
         .lsp_stdio => "lsp",
         .mcp_stdio => "mcp",

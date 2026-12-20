@@ -10,7 +10,7 @@ use passes.VerifyErr;
 use places.Place;
 use std.prelude.*;
 
-fn formal(pool: *SemanticPool<>, term: TermId) -> !VerifyErr Place {
+fn formal(pool: *SemanticPool, term: TermId) -> !VerifyErr Place {
     return error VerifyErr.CfgMalformed while not pool.contains(term);
     pool.tag_of(term) match {
         .runtime_global => Place { root: .global, ordinal: pool.data_of(term) },
@@ -25,7 +25,7 @@ fn formal(pool: *SemanticPool<>, term: TermId) -> !VerifyErr Place {
 
 -- Contracts already use the flat receiver substitution. Executable
 -- terms retain their lexical depth until monomorphization.
-fn body_origin(body: *BodyIr<>, pool: *SemanticPool<>, term: TermId) -> !VerifyErr Place {
+fn body_origin(body: *BodyIr, pool: *SemanticPool, term: TermId) -> !VerifyErr Place {
     return error VerifyErr.CfgMalformed while not pool.contains(term);
     if body.impl_frame.* is frame? do {
         if pool.tag_of(term) matches .bound or .bound_large {
@@ -38,8 +38,8 @@ fn body_origin(body: *BodyIr<>, pool: *SemanticPool<>, term: TermId) -> !VerifyE
 }
 
 fn instantiate(
-    body: *BodyIr<>,
-    pool: *SemanticPool<>,
+    body: *BodyIr,
+    pool: *SemanticPool,
     graph: *DependencyGraph,
     id: ExprId,
     p: Place,
@@ -51,8 +51,8 @@ fn instantiate(
 }
 
 fn resolve(
-    body: *BodyIr<>,
-    pool: *SemanticPool<>,
+    body: *BodyIr,
+    pool: *SemanticPool,
     graph: *DependencyGraph,
     id: ExprId,
     p: Place,
@@ -112,9 +112,9 @@ use luna_pool.RuntimeAtom;
 use places.Fact;
 
 test inherited_quote_contract_retains_formal_index_until_witness_substitution {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let owner = DeclId.new(5u32).unwrap();
-    var b = BodyIrBuilder<>.new(owner);
+    var b = BodyIrBuilder.new(owner);
     let bound = pool.try_bound(0u32, 1u32, 2u32).unwrap();
     let ptr = TypeRef.pure_core(TermId.ty_ptr_u8);
     let value = b.push_expr(RawOp.lit_term, bound.raw_u32().as(u64), ptr);
@@ -158,9 +158,9 @@ test inherited_quote_contract_retains_formal_index_until_witness_substitution {
 }
 
 test inherited_quote_preserves_local_storage_and_rejects_unbound_holes {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let owner = DeclId.new(3u32).unwrap();
-    var b = BodyIrBuilder<>.new(owner);
+    var b = BodyIrBuilder.new(owner);
     let local = b.push_local(memory_tests.param(TypeRef.pure_core(TermId.ty_ptr_u8))).unwrap();
     let id = b.local_read(local).unwrap();
     let body = b.finish(id).unwrap();

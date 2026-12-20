@@ -18,15 +18,15 @@ enum LinkForm {
 derive Copy, Clone for LinkForm;
 
 struct Value {
-    key: String<>,
-    binding: String<>,
-    items: Vec<String<>>,
+    key: String,
+    binding: String,
+    items: Vec<String>,
 }
 
 struct Input {
-    argv: ArgvList<> = ArgvList<>.new(),
-    tail: Vec<String<>> = Vec<String<>>.new(),
-    attached: Vec<String<>> = Vec<String<>>.new(),
+    argv: ArgvList = ArgvList.new(),
+    tail: Vec<String> = Vec<String>.new(),
+    attached: Vec<String> = Vec<String>.new(),
     links: Vec<LinkForm> = Vec<LinkForm>.new(),
     json: Vec<bool> = Vec<bool>.new(),
     node: usize = 0usize,
@@ -82,7 +82,7 @@ impl Input {
         false
     }
 
-    fn collect(tree: *Tree, args: *Vec<String<>>) -> !AllocErr Self {
+    fn collect(tree: *Tree, args: *Vec<String>) -> !AllocErr Self {
         var input = Self {}
         var operand = false;
         var literal = false;
@@ -92,7 +92,7 @@ impl Input {
         for i in 1usize..args.len() {
             let token = args[i].as_str();
             if forward {
-                input.tail.push(String<>.from_str(token));
+                input.tail.push(String.from_str(token));
                 continue;
             }
 
@@ -140,11 +140,11 @@ fn negative(text: str) -> bool {
 
 struct Arguments {
     action: CliAction,
-    name: String<>,
+    name: String,
     values: Vec<Value> = Vec<Value>.new(),
-    parsed: ParsedMatches<>,
-    tail: Vec<String<>>,
-    attached: Vec<String<>> = Vec<String<>>.new(),
+    parsed: ParsedMatches,
+    tail: Vec<String>,
+    attached: Vec<String> = Vec<String>.new(),
     links: Vec<LinkForm>,
     json: Vec<bool>,
 }
@@ -195,8 +195,8 @@ impl Arguments {
                 .values
                 .push(
                     Value {
-                        key: String<>.from_str(field.key.as_str()),
-                        binding: String<>.from_str(binding),
+                        key: String.from_str(field.key.as_str()),
+                        binding: String.from_str(binding),
                         items: items,
                     },
                 );
@@ -212,7 +212,7 @@ enum Outcome {
     invalid,
 }
 
-fn parse(tree: *Tree, args: *Vec<String<>>) -> !AllocErr Outcome {
+fn parse(tree: *Tree, args: *Vec<String>) -> !AllocErr Outcome {
     return .help(0usize) while args.len() <= 1usize;
     let input = Input.collect(tree, args)!;
     return .invalid while input.stray_prefix;
@@ -242,7 +242,7 @@ fn parse(tree: *Tree, args: *Vec<String<>>) -> !AllocErr Outcome {
     let command = if route.parent.* == 0usize { id } else { route.parent.* }
     var result = Arguments {
         action: route.action.*,
-        name: String<>.from_str(tree.routes[command].name.as_str()),
+        name: String.from_str(tree.routes[command].name.as_str()),
         parsed: matched,
         tail: input.tail,
         attached: input.attached,

@@ -29,7 +29,7 @@ struct ResourceGraph {
 -- The global root preserves the nominal address for call and quote
 -- substitution. Only the declaration's own bytes and inline fields
 -- inherit constness, never storage behind a pointer read from them.
-fn immutable_storage(fc: ?*luna_fcu.Fcu<>, p: Place) -> bool {
+fn immutable_storage(fc: ?*luna_fcu.Fcu, p: Place) -> bool {
     return true while p.root == .constant;
     return false while p.root != .global or p.indirect != 0u32;
     let unit? = fc else { return false; }
@@ -63,7 +63,7 @@ impl ResourceGraph {
         *self,
         fact: Fact,
         id: ExprId,
-        .fc: ?*luna_fcu.Fcu<> = null,
+        .fc: ?*luna_fcu.Fcu = null,
         .receiver_read: bool = false,
         .projected: bool = false,
         .verified_drop: bool = false,
@@ -175,8 +175,8 @@ impl ResourceGraph {
 
     fn require_access(
         *self,
-        fc: *luna_fcu.Fcu<>,
-        body: *luna_body_ir.BodyIr<>,
+        fc: *luna_fcu.Fcu,
+        body: *luna_body_ir.BodyIr,
         source: Place,
         encoded: Place,
         id: ExprId,
@@ -194,7 +194,7 @@ impl ResourceGraph {
             if cap is .alignment(n) do {
                 if source.depth == 0u32 {
                     let width = fc.target.pointer_bits.*.as(u32) / 8u32;
-                    var world = luna_pool.PoolLayoutWorld<>.new(fc.pool, .pointer_bytes = width);
+                    var world = luna_pool.PoolLayoutWorld.new(fc.pool, .pointer_bytes = width);
                     if purity_stack.layout(fc, world.ref, local.ty.core) is layout? do {
                         return while layout.align >= n;
                     }
@@ -537,8 +537,8 @@ impl DependencyGraph {
         at: ExprId,
         .layout_only: bool = false,
         .resources: ?*ResourceGraph = null,
-        .fc: ?*luna_fcu.Fcu<> = null,
-        .body: ?*luna_body_ir.BodyIr<> = null,
+        .fc: ?*luna_fcu.Fcu = null,
+        .body: ?*luna_body_ir.BodyIr = null,
     ) {
         for i in 0usize..self.edges.len() {
             var link = self.edges.get(i).unwrap();
@@ -576,8 +576,8 @@ impl DependencyGraph {
         fact: Fact,
         at: ExprId,
         resources: *ResourceGraph,
-        .fc: ?*luna_fcu.Fcu<> = null,
-        .body: ?*luna_body_ir.BodyIr<> = null,
+        .fc: ?*luna_fcu.Fcu = null,
+        .body: ?*luna_body_ir.BodyIr = null,
     ) -> !VerifyErr void {
         fact.action match {
             .kill => self.invalidate(fact.place, at, .resources = resources, .fc = fc, .body = body),
@@ -592,7 +592,7 @@ impl DependencyGraph {
     }
 }
 
-fn param_is_open_by_value(fc: *luna_fcu.Fcu<>, body: *luna_body_ir.BodyIr<>, place: Place) -> bool {
+fn param_is_open_by_value(fc: *luna_fcu.Fcu, body: *luna_body_ir.BodyIr, place: Place) -> bool {
     return false while place.depth != 0u32 or place.root != .param;
     let locals = body.locals_slice();
     var ty: ?luna_pool.TermId = null;

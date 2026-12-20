@@ -12,7 +12,7 @@ use luna_body_ir.{BodyIr, BodyIrBuilder, BodyOperand, ExprId, LocalMeta, RawOp, 
 use luna_pool.{SemanticPool, TermId, TypeRef}
 use std.prelude.*;
 
-fn eval(pool: *SemanticPool<>, body: *BodyIr<>, bc: bool, budget: VmBudget) -> !ComptimeErr TermId {
+fn eval(pool: *SemanticPool, body: *BodyIr, bc: bool, budget: VmBudget) -> !ComptimeErr TermId {
     let args = Vec<TermId>.new();
     if bc {
         let code = compile_body_to_bc(body)!;
@@ -27,11 +27,11 @@ fn eval(pool: *SemanticPool<>, body: *BodyIr<>, bc: bool, budget: VmBudget) -> !
     }
 }
 
-fn builder() -> BodyIrBuilder<> = BodyIrBuilder<>.new(DeclId.new(3u32).unwrap());
+fn builder() -> BodyIrBuilder = BodyIrBuilder.new(DeclId.new(3u32).unwrap());
 
 fn ty(t: TermId) -> TypeRef = TypeRef.pure_core(t);
 
-fn binary(op: RawOp, x: u64, y: u64) -> BodyIr<> {
+fn binary(op: RawOp, x: u64, y: u64) -> BodyIr {
     var b = builder();
     let t = ty(TermId.ty_u8);
     let lhs = b.push_expr(RawOp.lit_u64, x, t);
@@ -41,7 +41,7 @@ fn binary(op: RawOp, x: u64, y: u64) -> BodyIr<> {
 }
 
 test scalar_equivalence {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let budget = VmBudget.default_budget();
     let sum = binary(RawOp.int_add, 22u64, 20u64);
     let quotient = binary(RawOp.int_div_trunc, 22u64, 0u64);
@@ -63,7 +63,7 @@ test scalar_equivalence {
 }
 
 test reject_pointer_ops {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let budget = VmBudget.default_budget();
     for i in 99u8..=106u8 {
         var b = builder();
@@ -74,7 +74,7 @@ test reject_pointer_ops {
     }
 }
 
-fn counter(limit: u64) -> BodyIr<> {
+fn counter(limit: u64) -> BodyIr {
     var b = builder();
     let t = ty(TermId.ty_u32);
     let void = ty(TermId.ty_unit);
@@ -112,7 +112,7 @@ fn counter(limit: u64) -> BodyIr<> {
 
 test loop_no_pool_pollution {
     let body = counter(10000u64);
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     var budget = VmBudget.default_budget();
     let old = pool.local_term_count();
     let direct = eval(pool.ref, body.ref, false, budget).unwrap();
@@ -152,7 +152,7 @@ test recursive_call_respects_depth {
     let branches = [BodyOperand.expr(one), BodyOperand.expr(product)];
     let root = b.packet_expr(RawOp.if_op, .expr(base), branches.as_slice(), t).unwrap();
     let body = b.finish(root).unwrap();
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let code = compile_body_to_bc(body.ref).unwrap();
     var budget = VmBudget.default_budget();
     let args = [pool.alloc_term(luna_pool.RawTermTag.val_int, 6u32)];
@@ -187,7 +187,7 @@ test recursive_call_respects_depth {
 }
 
 test bytecode_owns_the_contract_and_literal_data {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let budget = VmBudget.default_budget();
     let code = do {
         var b = builder();
@@ -213,8 +213,8 @@ test bytecode_owns_the_contract_and_literal_data {
 }
 
 fn run_tier0(
-    pool: *SemanticPool<>,
-    body: *BodyIr<>,
+    pool: *SemanticPool,
+    body: *BodyIr,
     input: Slice<TermId>,
     budget: *VmBudget,
 ) -> !ComptimeErr TermId {
@@ -225,8 +225,8 @@ fn run_tier0(
 }
 
 fn run_bytecode(
-    pool: *SemanticPool<>,
-    body: *engine.ComptimeBc<>,
+    pool: *SemanticPool,
+    body: *engine.ComptimeBc,
     input: Slice<TermId>,
     budget: *VmBudget,
 ) -> !ComptimeErr TermId {
@@ -273,7 +273,7 @@ test compact_plan_checks_guards_and_binds_projected_fields {
     let plan = b.compile_match(t, arms.as_slice(), .domains = domain.as_slice()).unwrap();
     let root = b.match_expr(variant, plan, t).unwrap();
     let body = b.finish(root).unwrap();
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let budget = VmBudget.default_budget();
     let out = eval(pool.ref, body.ref, false, budget).unwrap();
     std.panic.assert_eq(out, eval(pool.ref, body.ref, true, budget).unwrap());
@@ -315,7 +315,7 @@ test both_tiers_mutate_closure_environment {
     let items = [init, store, inc];
     let root = b.block(items.as_slice(), inc, t).unwrap();
     let body = b.finish(root).unwrap();
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let budget = VmBudget.default_budget();
     let direct = eval(pool.ref, body.ref, false, budget).unwrap();
     let compiled = eval(pool.ref, body.ref, true, budget).unwrap();
@@ -323,7 +323,7 @@ test both_tiers_mutate_closure_environment {
     std.panic.assert_eq(pool.data_of(direct), 42u32);
 }
 
-fn observe_method(method: *BodyIr<>, req: engine.HostObserveReq) -> engine.HostObserveReply {
+fn observe_method(method: *BodyIr, req: engine.HostObserveReq) -> engine.HostObserveReply {
     std.panic.assert_eq(req, engine.HostObserveReq.ensure_body(method.owner.*));
     .bytecode(compile_body_to_bc(method).unwrap())
 }
@@ -340,7 +340,7 @@ test host_resume_preserves_effect_order_and_self_mutation {
         is_env_param: false,
     }
     let method = do {
-        var b = BodyIrBuilder<>.new(DeclId.new(5u32).unwrap());
+        var b = BodyIrBuilder.new(DeclId.new(5u32).unwrap());
         var meta = mut_local;
         meta.is_param = true;
         let receiver = b.push_local(meta).unwrap();
@@ -366,7 +366,7 @@ test host_resume_preserves_effect_order_and_self_mutation {
     let root = b.block(lines.as_slice(), token, t).unwrap();
     let body = b.finish(root).unwrap();
     let code = compile_body_to_bc(body.ref).unwrap();
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let budget = VmBudget.default_budget();
     let input = Vec<TermId>.new();
     var seq = 0u32;
@@ -388,7 +388,7 @@ test host_resume_preserves_effect_order_and_self_mutation {
     std.panic.assert_eq(seq, 2227u32);
 }
 
-fn wide_product(tyid: TermId) -> BodyIr<> {
+fn wide_product(tyid: TermId) -> BodyIr {
     var b = builder();
     let t = ty(tyid);
     let factor = b.push_expr(RawOp.lit_u64, 0x8000000000000000u64, t);
@@ -398,7 +398,7 @@ fn wide_product(tyid: TermId) -> BodyIr<> {
 }
 
 test precise_numerics_across_both_tiers {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let integer = wide_product(TermId.ty_integer);
     let fixed = wide_product(TermId.ty_u128);
     let bits = do {
@@ -442,7 +442,7 @@ test precise_numerics_across_both_tiers {
 }
 
 test error_rows_dispatch_and_preserve_label_identity {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let label = pool.alloc_term(luna_pool.RawTermTag.nominal_nullary, 17u32);
     let tags = [label];
     let t = ty(TermId.ty_u32);
@@ -494,7 +494,7 @@ test error_rows_dispatch_and_preserve_label_identity {
     }
 }
 
-fn signed_sum(tyid: TermId, x: i64, y: i64) -> BodyIr<> {
+fn signed_sum(tyid: TermId, x: i64, y: i64) -> BodyIr {
     var b = builder();
     let t = ty(tyid);
     let lhs = b.push_expr(RawOp.lit_i64, x'bitvec.as(u64), t);
@@ -504,7 +504,7 @@ fn signed_sum(tyid: TermId, x: i64, y: i64) -> BodyIr<> {
 }
 
 test arbitrary_integer_width_and_sign_are_checked_before_freezing {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let i5 = pool.integer_type(5u16, true).unwrap();
     let u5 = pool.integer_type(5u16, false).unwrap();
     let i191 = pool.integer_type(191u16, true).unwrap();
@@ -538,7 +538,7 @@ test arbitrary_integer_width_and_sign_are_checked_before_freezing {
 }
 
 test bitvectors_have_checked_windows_and_empty_identity {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let empty = ty(pool.alloc_term(luna_pool.RawTermTag.primitive_bitvec, 0u32));
     let byte = ty(TermId.ty_bv8);
     let budget = VmBudget.default_budget();
@@ -578,7 +578,7 @@ test bitvectors_have_checked_windows_and_empty_identity {
 }
 
 test nested_windows_write_the_checked_location {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     var b = builder();
     let t = ty(TermId.ty_i16);
     let unit = ty(TermId.ty_unit);
@@ -627,7 +627,7 @@ test nested_windows_write_the_checked_location {
 }
 
 test assign_index_updates_the_owner_and_checks_bounds {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let budget = VmBudget.default_budget();
     for n in 0u64..2u64 {
         var b = builder();
@@ -672,7 +672,7 @@ test assign_index_updates_the_owner_and_checks_bounds {
 }
 
 test direct_and_bytecode_debit_the_shared_budget_on_success_and_error {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let good = binary(RawOp.int_add, 22u64, 20u64);
     let bad = binary(RawOp.int_div_trunc, 22u64, 0u64);
     let code = compile_body_to_bc(good.ref).unwrap();
@@ -706,7 +706,7 @@ test direct_and_bytecode_debit_the_shared_budget_on_success_and_error {
     std.panic.assert_eq(b.max_steps, 0u64);
 }
 
-fn application_body(op: RawOp, head: DeclId) -> BodyIr<> {
+fn application_body(op: RawOp, head: DeclId) -> BodyIr {
     var b = builder();
     let t = ty(TermId.ty_type);
     let element = b.push_expr(RawOp.type_value, TermId.ty_u32.raw_u32().as(u64), t);
@@ -742,7 +742,7 @@ fn application_body(op: RawOp, head: DeclId) -> BodyIr<> {
 }
 
 test computed_types_retain_the_head_and_ordinary_value_arguments_in_both_tiers {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let budget = VmBudget.default_budget();
     let head = DeclId.new(8u32).unwrap();
     let nominal = application_body(RawOp.nominal_type, head);
@@ -761,7 +761,7 @@ test computed_types_retain_the_head_and_ordinary_value_arguments_in_both_tiers {
 }
 
 test application_rejects_values_masquerading_as_types {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let budget = VmBudget.default_budget();
     let t = ty(TermId.ty_type);
     var b = builder();
@@ -777,9 +777,9 @@ test application_rejects_values_masquerading_as_types {
     }
 }
 
-fn projected_method() -> BodyIr<> {
+fn projected_method() -> BodyIr {
     let t = ty(TermId.ty_u32);
-    var b = BodyIrBuilder<>.new(DeclId.new(5u32).unwrap());
+    var b = BodyIrBuilder.new(DeclId.new(5u32).unwrap());
     let receiver =
         b
             .push_local(
@@ -802,9 +802,9 @@ fn projected_method() -> BodyIr<> {
 }
 
 fn invoke_projection(
-    pool: *SemanticPool<>,
-    body: *BodyIr<>,
-    method: *BodyIr<>,
+    pool: *SemanticPool,
+    body: *BodyIr,
+    method: *BodyIr,
     bc: bool,
     budget: VmBudget,
 ) -> !ComptimeErr TermId {
@@ -863,7 +863,7 @@ test projected_receivers_commit_nested_field_changes_before_the_next_call {
     let stmts = [init, call, call];
     let root = b.block(stmts.as_slice(), member, t).unwrap();
     let body = b.finish(root).unwrap();
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     for j in 0usize..2usize {
         var budget = VmBudget.default_budget();
         let v = invoke_projection(pool.ref, body.ref, method.ref, j != 0usize, budget).unwrap();
@@ -879,7 +879,7 @@ test projected_receivers_commit_nested_field_changes_before_the_next_call {
 }
 
 test both_tiers_compare_payloads_and_freeze_typed_nulls {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let budget = VmBudget.default_budget();
     let ops = [RawOp.lit_str, RawOp.lit_sym, RawOp.lit_f64];
     let types = [TermId.ty_str, TermId.ty_symbol, TermId.ty_f64];
@@ -947,7 +947,7 @@ test destructure_projects_only_selected_alternatives_and_runs_guard_once {
         let stmts = [binding];
         let root = b.block(stmts.as_slice(), read, t).unwrap();
         let body = b.finish(root).unwrap();
-        var pool = SemanticPool<>.new();
+        var pool = SemanticPool.new();
         for i in 0usize..2usize {
             let value = eval(pool.ref, body.ref, i != 0usize, VmBudget.default_budget()).unwrap();
             std.panic.assert_eq(pool.data_of(value), (present == 1u32).select(42u32, 7u32));
@@ -966,7 +966,7 @@ test checked_intrinsics_keep_width_and_wrap_only_when_requested {
             .reverse_bits,
         ];
     let expected = [7u32, 7u32, 247u32, 252u32, 0u32, 127u32];
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     for j in 0usize..operations.len() {
         var b = builder();
         let t = ty(TermId.ty_u8);
@@ -998,7 +998,7 @@ test checked_intrinsics_keep_width_and_wrap_only_when_requested {
 }
 
 test reflected_constructors_materialize_nested_list_parts_in_both_tiers {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let domain = TermId.ty_object;
     let pair = [domain.raw_u32(), u32.MAX, 2u32, TermId.val_int_1.raw_u32(), TermId.val_int_0.raw_u32()];
     let list = pool.intern_checked(luna_pool.RawTermTag.val_nominal, 0u32, pair.as_slice()).unwrap();
@@ -1036,7 +1036,7 @@ test reflected_constructors_materialize_nested_list_parts_in_both_tiers {
 }
 
 test resolved_build_entries_and_named_field_objects_keep_selected_values {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     var b = builder();
     let key = SymId.new(12u32).unwrap();
     let name = b.push_expr(RawOp.lit_sym, key.raw_u32().as(u64), ty(TermId.ty_symbol));
@@ -1076,7 +1076,7 @@ test resolved_build_entries_and_named_field_objects_keep_selected_values {
 }
 
 test signed_bit_view_preserves_width {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let bits = pool.alloc_term(luna_pool.RawTermTag.primitive_bitvec, 8u32);
     var b = builder();
     let n = b.push_expr(RawOp.lit_i64, u64.MAX, ty(TermId.ty_i8));
@@ -1090,7 +1090,7 @@ test signed_bit_view_preserves_width {
 }
 
 test association_preserves_decl_ids_and_ordinary_type_arguments {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let iface = DeclId.new(5u32).unwrap();
     let member = DeclId.new(8u32).unwrap();
     let words = [iface.raw_u32(), member.raw_u32(), TermId.ty_u8.raw_u32(), 1u32, TermId.ty_u16.raw_u32()];
@@ -1125,7 +1125,7 @@ test association_preserves_decl_ids_and_ordinary_type_arguments {
 }
 
 test bit_views_reinterpret_float_negative_zero_and_preserve_twos_complement {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let bits = pool.alloc_term(luna_pool.RawTermTag.primitive_bitvec, 32u32);
     var b = builder();
     let value = b.push_expr(RawOp.lit_f32, 0x80000000u64, ty(TermId.ty_f32));
@@ -1140,7 +1140,7 @@ test bit_views_reinterpret_float_negative_zero_and_preserve_twos_complement {
 }
 
 test postcondition_slots_bind_tail_and_explicit_returns_in_both_tiers {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let t = ty(TermId.ty_u32);
     let expected = pool.alloc_term(luna_pool.RawTermTag.val_int, 17u32);
     let args = [expected];
@@ -1186,7 +1186,7 @@ test postcondition_slots_bind_tail_and_explicit_returns_in_both_tiers {
 }
 
 test reflected_append_handles_empty_and_heterogeneous_products_in_both_tiers {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     var b = builder();
     let empty = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_unit));
     let flag = b.push_expr(RawOp.lit_bool, 1u64, ty(TermId.ty_bool));
@@ -1203,7 +1203,7 @@ test reflected_append_handles_empty_and_heterogeneous_products_in_both_tiers {
     }
 }
 
-fn gradual_body(input: TermId, output: ?TermId, .frozen: ?TermId = null) -> BodyIr<> {
+fn gradual_body(input: TermId, output: ?TermId, .frozen: ?TermId = null) -> BodyIr {
     var b = builder();
     let carrier = if frozen is term? do {
         b.push_expr(RawOp.comptime_value, term.raw_u32().as(u64), ty(TermId.ty_any))
@@ -1223,7 +1223,7 @@ fn gradual_body(input: TermId, output: ?TermId, .frozen: ?TermId = null) -> Body
 }
 
 test gradual_comptime_values_preserve_domain_in_both_tiers_and_across_freezing {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let budget = VmBudget.default_budget();
     for bc in [false, true] {
         let narrow = gradual_body(TermId.ty_u8, null);
@@ -1242,7 +1242,7 @@ test gradual_comptime_values_preserve_domain_in_both_tiers_and_across_freezing {
     }
 }
 
-fn closed_fragment(b: *BodyIrBuilder<>, pool: *SemanticPool<>, value: ExprId, result: TermId) -> ExprId {
+fn closed_fragment(b: *BodyIrBuilder, pool: *SemanticPool, value: ExprId, result: TermId) -> ExprId {
     let words = [result.raw_u32(), 0u32];
     let code = pool.intern(luna_pool.RawTermTag.contextual_code, 0u32, words.as_slice());
     let ports = [BodyOperand.word(0u32)];
@@ -1250,7 +1250,7 @@ fn closed_fragment(b: *BodyIrBuilder<>, pool: *SemanticPool<>, value: ExprId, re
 }
 
 test code_composition_checks_interfaces_without_running_fragment_children_in_both_tiers {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     for mode in 0usize..4usize {
         var b = builder();
         let void = b.push_expr(RawOp.unit, 0u64, ty(TermId.ty_void));
@@ -1288,8 +1288,8 @@ test code_composition_checks_interfaces_without_running_fragment_children_in_bot
 }
 
 fn nested_method_operand(
-    pool: *SemanticPool<>,
-    body: *BodyIr<>,
+    pool: *SemanticPool,
+    body: *BodyIr,
     instance: TermId,
     compiled: bool,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId {
@@ -1306,8 +1306,8 @@ fn nested_method_operand(
 }
 
 fn eval_nested_operand(
-    pool: *SemanticPool<>,
-    body: *BodyIr<>,
+    pool: *SemanticPool,
+    body: *BodyIr,
     instance: TermId,
     compiled: bool,
 ) -> !ComptimeErr TermId {
@@ -1318,7 +1318,7 @@ fn eval_nested_operand(
 }
 
 test nested_method_instance_keeps_both_binder_levels_in_both_tiers {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let types = [TermId.ty_bool, TermId.ty_u32];
     let pair = [3u32, 2u32, types[0usize].*.raw_u32(), types[1usize].*.raw_u32()];
     let instance = pool.intern(.val_fn, 0u32, pair.as_slice());

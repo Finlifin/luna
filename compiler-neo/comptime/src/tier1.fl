@@ -38,7 +38,7 @@ enum Boundary {
 
 fn start(
     vm: *Vm,
-    bc: *ComptimeBc<>,
+    bc: *ComptimeBc,
     args: Slice<ComptimeVal>,
     instance: ?TermId,
     closure: ?ComptimeVal,
@@ -66,14 +66,14 @@ fn start(
 
 fn run(
     vm: *Vm,
-    bc: *ComptimeBc<>,
+    bc: *ComptimeBc,
     args: Slice<ComptimeVal>,
     .instance: ?TermId = null,
     .closure: ?ComptimeVal = null,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
     var current = start(vm, bc, args, instance, closure)!;
     var callers = Vec<Caller>.new();
-    var codes = Vec<ComptimeBc<>>.new();
+    var codes = Vec<ComptimeBc>.new();
 
     while true {
         let boundary = if codes.is_empty() {
@@ -134,7 +134,7 @@ fn run(
     error ComptimeErr.InvalidBody
 }
 
-fn read_instruction(bc: *ComptimeBc<>, cursor: *usize, tail: *Vec<u32>) -> !ComptimeErr Inst {
+fn read_instruction(bc: *ComptimeBc, cursor: *usize, tail: *Vec<u32>) -> !ComptimeErr Inst {
     var pc = cursor.*;
     let header = bc.code.get(pc).unwrap();
     pc += 1usize;
@@ -157,7 +157,7 @@ fn read_instruction(bc: *ComptimeBc<>, cursor: *usize, tail: *Vec<u32>) -> !Comp
 
 fn advance(
     vm: *Vm,
-    bc: *ComptimeBc<>,
+    bc: *ComptimeBc,
     active: *Progress,
 ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr Boundary {
     let f = active.frame.*;

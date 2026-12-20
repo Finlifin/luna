@@ -36,20 +36,20 @@ derive Clone, Copy, Eq, Debug for CliAction;
 struct Route {
     action: CliAction,
     parent: usize,
-    name: String<>,
+    name: String,
     capacity: usize = 0usize,
 }
 
 struct Field {
-    key: String<>,
-    binding: String<>,
+    key: String,
+    binding: String,
     node: usize,
-    long: String<>,
+    long: String,
     short: ?char,
 }
 
 struct Tree {
-    schema: CommandSpec<>,
+    schema: CommandSpec,
     routes: Vec<Route> = Vec<Route>.new(),
     fields: Vec<Field> = Vec<Field>.new(),
 }
@@ -57,9 +57,9 @@ struct Tree {
 impl Tree {
     fn new() -> !AllocErr Self {
         let schema =
-            CommandSpec<>.new("luna", .version = "0.1.0", .about = "Pure-Flurry self-hosting compiler")!;
+            CommandSpec.new("luna", .version = "0.1.0", .about = "Pure-Flurry self-hosting compiler")!;
         var tree = Self { schema: schema }
-        tree.routes.push(Route { action: .group, parent: 0usize, name: String<>.from_str("luna") });
+        tree.routes.push(Route { action: .group, parent: 0usize, name: String.from_str("luna") });
         tree.ref.shared(0usize)!;
         tree.ref.session(0usize)!;
 
@@ -86,7 +86,7 @@ impl Tree {
             self
                 .schema
                 .add_subcommand(name, .about = about, .parent_idx = parent, .subcommand_required = group)!;
-        self.routes.push(Route { action: action, parent: parent, name: String<>.from_str(name) });
+        self.routes.push(Route { action: action, parent: parent, name: String.from_str(name) });
         node
     }
 
@@ -97,13 +97,13 @@ impl Tree {
     fn argument(*self, node: usize, key: str, arg: ArgSpec) -> !AllocErr void {
         self.schema.add_arg_to(node, arg)!;
         let d = arg.descriptor();
-        let long = if d.long_name is name? do { std.fmt.format("--{}", name) } else { String<>.new() }
+        let long = if d.long_name is name? do { std.fmt.format("--{}", name) } else { String.new() }
         self
             .fields
             .push(
                 Field {
-                    key: String<>.from_str(key),
-                    binding: String<>.from_str(arg.id()),
+                    key: String.from_str(key),
+                    binding: String.from_str(arg.id()),
                     node: node,
                     long: long,
                     short: d.short_name,
@@ -125,7 +125,7 @@ impl Tree {
         -- ParsedMatches chooses the innermost binding. Give repeatable
         -- options a per-node id so a child cannot hide earlier values.
         let id = key.unwrap_or(name);
-        let binding = if many { std.fmt.format("{}@{}", id, node) } else { String<>.from_str(id) }
+        let binding = if many { std.fmt.format("{}@{}", id, node) } else { String.from_str(id) }
         let long: ?str = if short_only { null } else { name }
         let arg =
             ArgSpec
@@ -189,7 +189,7 @@ impl Tree {
         self.flag(node, "workspace", "Select all workspace members")
     }
 
-    fn help(*self, node: usize) -> !AllocErr String<> {
+    fn help(*self, node: usize) -> !AllocErr String {
         render_help_string(self.schema, .node_idx = node)
     }
 }

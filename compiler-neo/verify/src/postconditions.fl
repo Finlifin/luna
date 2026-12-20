@@ -26,7 +26,7 @@ impl Value {
 
     -- Physical paths stay in their defining module. The exported
     -- observation can only name an independently public spec member.
-    fn visible(self, fc: *Fcu<>) -> bool {
+    fn visible(self, fc: *Fcu) -> bool {
         let p? = self.origin else { return true; }
         return false while p.depth != 0u32;
         let member? = p.projection else { return true; }
@@ -107,7 +107,7 @@ impl Rule {
     }
 }
 
-fn present(body: *BodyIr<>, pat: PatId) -> bool {
+fn present(body: *BodyIr, pat: PatId) -> bool {
     let node = pattern_tree.Node.read(body, pat)! {
         _ => return false,
     }
@@ -126,13 +126,13 @@ fn present(body: *BodyIr<>, pat: PatId) -> bool {
     body.pat_op(sub) == .wild
 }
 
-fn is_result(body: *BodyIr<>, id: ExprId, result: LocalIdx) -> bool {
+fn is_result(body: *BodyIr, id: ExprId, result: LocalIdx) -> bool {
     let v = BodyExprView<.body = body> { id: id }
     let .local_read(slot) = v else { return false; }
     result == slot
 }
 
-fn present_test(body: *BodyIr<>, id: ExprId, result: LocalIdx) -> bool {
+fn present_test(body: *BodyIr, id: ExprId, result: LocalIdx) -> bool {
     let v = BodyExprView<.body = body> { id: id }
     let .control_flow(.select_arm { scrutinee, plan, ... }) = v else { return false; }
     return false while not is_result(body, scrutinee, result);
@@ -151,8 +151,8 @@ fn present_test(body: *BodyIr<>, id: ExprId, result: LocalIdx) -> bool {
 }
 
 struct Context {
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     methods: Slice<DeclId>,
 }
 
@@ -332,7 +332,7 @@ impl Context {
     }
 }
 
-fn outer_exit(graph: *cfg.Cfg, body: *BodyIr<>, id: ExprId) -> bool {
+fn outer_exit(graph: *cfg.Cfg, body: *BodyIr, id: ExprId) -> bool {
     var child = id;
     while graph.parent(child) is parent? do {
         let view = BodyExprView<.body = body> { id: parent }
@@ -348,7 +348,7 @@ fn outer_exit(graph: *cfg.Cfg, body: *BodyIr<>, id: ExprId) -> bool {
 
 -- A returned tag cannot certify an earlier observation if evaluating
 -- its payload might have changed that observation.
-fn transparent(fc: *Fcu<>, body: *BodyIr<>, graph: *cfg.Cfg) -> bool {
+fn transparent(fc: *Fcu, body: *BodyIr, graph: *cfg.Cfg) -> bool {
     -- An implicit destructor may run after computing the tail value.
     -- Unknown drops cannot preserve a relation to the exit state.
     let locals = body.locals_slice();
@@ -389,11 +389,11 @@ fn transparent(fc: *Fcu<>, body: *BodyIr<>, graph: *cfg.Cfg) -> bool {
 }
 
 pub fn prove_exit(
-    fc: *Fcu<>,
-    body: *BodyIr<>,
-    symbolic: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
+    symbolic: *BodyIr,
     methods: Slice<DeclId>,
-    hir: *luna_hir.FileHir<>,
+    hir: *luna_hir.FileHir,
 ) -> #emit_diag !VerifyErr ?Vec<u32>
 where
     outcomes
@@ -428,7 +428,7 @@ where
 
 -- A tag observation may exclude the first outcome only on its actual
 -- failure path. The tested invocation must observe the entry state.
-fn rejected_guard(fc: *Fcu<>, body: *BodyIr<>, graph: *cfg.Cfg) -> ?ExprId {
+fn rejected_guard(fc: *Fcu, body: *BodyIr, graph: *cfg.Cfg) -> ?ExprId {
     let branch = outcome_cases.split(body)?;
     let root = BodyExprView<.body = body> { id: body.root.*? }
     let .control_flow(.block { statements, ... }) = root else { return null; }

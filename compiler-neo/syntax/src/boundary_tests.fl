@@ -6,17 +6,17 @@ use source_map.SourceMap;
 use std.prelude.*;
 use tests.{parse, scan}
 
-fn render(source: str) -> String<> {
-    var map = SourceMap<>.new();
+fn render(source: str) -> String {
+    var map = SourceMap.new();
     let file = map.add("boundary.fl", source)! {
         _ => std.panic.panic("source"),
     }
-    var pool = StringPool<>.new();
+    var pool = StringPool.new();
     var tokens = scan<map.ref, file>(pool.ref)! {
         _ => std.panic.panic("tokens"),
     }
     let tree = parse(tokens.ref, pool.ref);
-    var text = String<>.new();
+    var text = String.new();
     dump_ast_sexpr(tree.ref, tokens.ref, pool.ref, text.ref)! {
         _ => std.panic.panic("dump"),
     }
@@ -74,14 +74,14 @@ test postfix_belongs_to_the_whole_conditional {
 }
 
 test reparse_rechecks_the_first_token_after_an_item {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let old = map.add("if.fl", "if cond { 1 }\nfn g() {}")! {
         _ => std.panic.panic("old"),
     }
     let file = map.add("if.fl", "if cond { 1 }\nelse { 2 }")! {
         _ => std.panic.panic("new"),
     }
-    var pool = StringPool<>.new();
+    var pool = StringPool.new();
     var before = scan<map.ref, old>(pool.ref)! {
         _ => std.panic.panic("before"),
     }

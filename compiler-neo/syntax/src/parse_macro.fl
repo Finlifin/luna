@@ -67,7 +67,7 @@ where
     }
 
     fn invalid_capture(*self, definition: usize, message: str) -> !AllocErr void {
-        var diag = CompilerDiag<>.new(diag_codes.E3003, .error_sev, self.site(self.pos.*), message);
+        var diag = CompilerDiag.new(diag_codes.E3003, .error_sev, self.site(self.pos.*), message);
         diag.try_add_label(self.site(definition), "template defined here")!;
         diag.try_add_help("Check the argument count and delimiter against the template definition.")!;
         self.issues.try_push(diag)
@@ -77,7 +77,7 @@ where
         let key? = name else { return; }
         let (shape, definition)? = self.templates.get(key) else {
             let site = self.site(self.pos.* - 1usize);
-            var diag = CompilerDiag<>.new(diag_codes.E3004, .error_sev, site, "unknown template macro");
+            var diag = CompilerDiag.new(diag_codes.E3004, .error_sev, site, "unknown template macro");
             diag.try_add_help("Define this template before calling it with '$'.")!;
             self.issues.try_push(diag)!;
 
@@ -211,7 +211,7 @@ where
         let start = cp.first_token.index();
         let here = self.site(self.pos.*);
         var diag =
-            CompilerDiag<>.new(diag_codes.E1004, .error_sev, here, "unterminated macro content delimiter");
+            CompilerDiag.new(diag_codes.E1004, .error_sev, here, "unterminated macro content delimiter");
         diag.try_add_label(self.region(start, start + 1usize), "token buffer starts here")!;
         diag.try_add_help("Close the token buffer with two adjacent braces '}}'.")!;
         diag.try_add_suggestion(here, "}}", "close the token buffer", .applicability = "maybe-incorrect")!;
@@ -283,7 +283,7 @@ where
                 (diag_codes.E3011, "mismatched macro input delimiter")
             }
 
-            var diag = CompilerDiag<>.new(code, .error_sev, self.site(self.pos.*), message);
+            var diag = CompilerDiag.new(code, .error_sev, self.site(self.pos.*), message);
             diag.try_add_label(open, "macro delimiter opened here")!;
             let text = close match {
                 .punct_rparen => ")",

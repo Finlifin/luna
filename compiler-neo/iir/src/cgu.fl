@@ -12,10 +12,10 @@ use std.prelude.*;
 use unit.IirUnit;
 
 pub struct CguPlan {
-    pub groups: Vec<CguUnit<>>,
+    pub groups: Vec<CguUnit>,
 }
 
-fn atomic_kind(unit: *IirUnit<>) -> CguKind {
+fn atomic_kind(unit: *IirUnit) -> CguKind {
     .atomic_unit {
         pkg: unit.owner_pkg.*,
         module: unit.owner_module.*,
@@ -24,7 +24,7 @@ fn atomic_kind(unit: *IirUnit<>) -> CguKind {
     }
 }
 
-pub fn compare_units(a: *IirUnit<>, b: *IirUnit<>) -> Order
+pub fn compare_units(a: *IirUnit, b: *IirUnit) -> Order
 where
     outcomes read(a, b) and read(.heap, .external) and write(.heap, .external) and system(),
 {
@@ -51,9 +51,9 @@ where
 }
 
 pub fn compute_cgu_digest(
-    group: *CguUnit<>,
+    group: *CguUnit,
     cfg: CodegenConfig,
-    pool: *luna_pool.SemanticPool<>,
+    pool: *luna_pool.SemanticPool,
     backend: Digest128,
 ) -> Digest256
 where
@@ -160,20 +160,20 @@ where
     hash.finish_256()
 }
 
-fn empty(key: CguKind) -> CguUnit<> {
-    CguUnit<> {
+fn empty(key: CguKind) -> CguUnit {
+    CguUnit {
         kind: key,
         cache_key: Digest256.ZERO,
         uses_capturing_continuations: false,
-        units: Vec<IirUnit<>>.new(),
+        units: Vec<IirUnit>.new(),
     }
 }
 
 impl CguPlan {
     pub fn build(
-        units: Vec<IirUnit<>>,
+        units: Vec<IirUnit>,
         cfg: CodegenConfig,
-        pool: *luna_pool.SemanticPool<>,
+        pool: *luna_pool.SemanticPool,
         .backend: Digest128 = Digest128.ZERO,
         .single_module: bool = false,
     ) -> &units Self
@@ -186,7 +186,7 @@ impl CguPlan {
     {
         var sorted = units;
         sorted.as_slice().sort_unstable_by(|a, b| compare_units(b, a));
-        var groups = Vec<CguUnit<>>.new();
+        var groups = Vec<CguUnit>.new();
         var continuation = false;
         var prev_key: ?keys.PhysicalCodegenKey = null;
 

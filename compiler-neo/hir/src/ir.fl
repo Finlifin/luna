@@ -423,7 +423,7 @@ where
         }
     }
 
-    pub fn closest_name(*self, node: HirNodeId, pool: *luna_base.StringPool<>) -> ?SymId {
+    pub fn closest_name(*self, node: HirNodeId, pool: *luna_base.StringPool) -> ?SymId {
         let name = self.node(node)?.name?;
         let query = pool.get(name)?;
         var scope = self.module.*;

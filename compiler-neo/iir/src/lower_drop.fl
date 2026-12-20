@@ -46,7 +46,7 @@ impl Batch {
     }
 }
 
-fn drop_member(fc: *Fcu<>, owner: TypeRef, index: u32) -> ?TypeRef {
+fn drop_member(fc: *Fcu, owner: TypeRef, index: u32) -> ?TypeRef {
     let pool = fc.pool;
     let tag = pool.tag_of(owner.core);
     let raw = when {
@@ -105,12 +105,12 @@ impl:drops Lower {
             return self.classify<fc>(actual, registered);
         }
 
-        var world = ImplOverlay<>.new();
+        var world = ImplOverlay.new();
         world.use_standalone_primitives();
         self.classify<fc>(actual, world.ref)
     }
 
-    fn classify(*self, actual: TypeRef, world: *ImplOverlay<>) -> !IirVerifyErr Batch where quote fc: *Fcu {
+    fn classify(*self, actual: TypeRef, world: *ImplOverlay) -> !IirVerifyErr Batch where quote fc: *Fcu {
         var pt = PerThread<fc>.new(0u8);
         let shape = luna_verify.concrete_cleanup(pt.ref, world, actual)! {
             _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
@@ -132,13 +132,13 @@ impl:drops Lower {
     fn select_drop(
         *self,
         actual: TypeRef,
-        world: *ImplOverlay<>,
+        world: *ImplOverlay,
     ) -> !IirVerifyErr Evidence where quote fc: *Fcu {
         var pt = PerThread<fc>.new(0u8);
-        var inf = InferenceArena<>.new();
-        var ptc = PtcSolver<>.new();
+        var inf = InferenceArena.new();
+        var ptc = PtcSolver.new();
         let iface = world.lookup(.resource(.drop)).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;
-        var witness = BodyIrBuilder<>.new(self.body.*.owner.*);
+        var witness = BodyIrBuilder.new(self.body.*.owner.*);
         var delivery = Vec<RuntimeDelivery>.new();
         let n = fc.pool.env_len(actual.env);
 

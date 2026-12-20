@@ -22,7 +22,7 @@ pure fn clipped(value: u64, width: u32) -> u64 {
     builtin.math.bit_and(value, 1u64.wrapping_shl(width) - 1u64)
 }
 
-fn logical_width(pool: *SemanticPool<>, ty: TermId) -> ?u32 {
+fn logical_width(pool: *SemanticPool, ty: TermId) -> ?u32 {
     return 1u32 while ty == TermId.ty_bool;
     return pool.data_of(ty) while pool.tag_of(ty) == RawTermTag.primitive_bitvec;
     pool.integer_shape(ty)?.width.as(u32)
@@ -90,7 +90,7 @@ fn only_handler(
 
 pub fn evaluate(
     unit: *IirUnit<.A = A, .allocator = alloc>,
-    pool: *SemanticPool<>,
+    pool: *SemanticPool,
     id: IirInstId,
     .fuel: usize = 256usize,
 ) -> ?KnownBits where A :- Allocator, quote alloc: lift *A {

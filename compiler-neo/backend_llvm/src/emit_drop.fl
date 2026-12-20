@@ -48,7 +48,7 @@ struct CleanupFrame {
 derive Clone, Copy for CleanupFrame;
 
 struct DropTracker {
-    unit: *luna_iir.IirUnit<>,
+    unit: *luna_iir.IirUnit,
     cells: Vec<DropCell> = Vec<DropCell>.new(),
     frames: Vec<CleanupFrame> = Vec<CleanupFrame>.new(),
 }
@@ -665,7 +665,7 @@ use luna_pool.{RuntimeEnvId, SemanticPool, TypeId, TypeRef}
 -- Re-running either the unwind-only site or the normal site changes
 -- the observable process exit status.
 test cleanup_calls_selected_method_once_with_runtime_dependency {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     var u = emit_data.test_unit(pool.ref);
     let e = RuntimeEnvId.empty;
     let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
@@ -707,12 +707,12 @@ test cleanup_calls_selected_method_once_with_runtime_dependency {
 }
 
 fn exercise_cleanup(
-    pool: *SemanticPool<>,
-    u: IirUnit<>,
+    pool: *SemanticPool,
+    u: IirUnit,
     method: PhysicalCodegenKey,
     .info: ?*luna_iir.CodegenInfo = null,
 ) {
-    var units = Vec<IirUnit<>>.new();
+    var units = Vec<IirUnit>.new();
     units.push(u);
     let backend = LlvmBackend.open().unwrap();
     var cfg = tests.config(0u8, .native_object);
@@ -746,7 +746,7 @@ use luna_base.{Digest256, StringPool, SymId}
 use luna_iir.{CodegenDecl, CodegenInfo}
 
 test only_the_active_variant_drops_each_nested_array_element_once {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var metadata = CodegenInfo {
         strings: strings.ref,
         declarations: Vec<CodegenDecl>.new(),
@@ -775,7 +775,7 @@ test only_the_active_variant_drops_each_nested_array_element_once {
                 value: null,
             },
         );
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let dims = [TermId.ty_u32, pool.alloc_term(RawTermTag.val_int, 2u32)];
     let array_core =
         pool.application(RawTermTag.normal_form_type, DeclId.new(0u32).unwrap(), dims.as_slice());

@@ -48,12 +48,12 @@ fn dispatch(args: *Arguments) -> i32 {
         let opts? = common.options(args) else { return usage(); }
         return usage() while opts.format != .json or not args.json.is_empty();
 
-        var server = DriverEngine<>.new(opts);
+        var server = DriverEngine.new(opts);
         return serve.dispatch(protocol, args, server.ref);
     }
 
     let plan? = common.request(args) else { return usage(); }
-    var engine = DriverEngine<>.new(plan.opts);
+    var engine = DriverEngine.new(plan.opts);
     return usage() while not common.overlays(args, engine.ref);
 
     if plan.command == .demangle_cmd {
@@ -93,7 +93,7 @@ fn dispatch(args: *Arguments) -> i32 {
     common.show(result, plan.opts, args.name.as_str(), started, .payload_envelope = envelope)
 }
 
-fn execute(args: *Arguments, plan: *Request, engine: *DriverEngine<>) -> !DriverErr DriverResponse<> {
+fn execute(args: *Arguments, plan: *Request, engine: *DriverEngine) -> !DriverErr DriverResponse {
     var req = plan.req.*;
     let cmd = plan.command.*;
     if cmd matches .format_cmd or .dump_cmd(.ast) or .dump_cmd(.hir) {

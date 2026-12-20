@@ -17,7 +17,7 @@ fn is_wide(v: ComptimeVal) -> bool {
     kind == 5u8 or kind == 6u8 or kind == 8u8 or kind == 19u8
 }
 
-fn low(n: *BigInt<>) -> u64 = (n.magnitude_word(1usize)'bitvec ++ n.magnitude_word(0usize)'bitvec).as(u64);
+fn low(n: *BigInt) -> u64 = (n.magnitude_word(1usize)'bitvec ++ n.magnitude_word(0usize)'bitvec).as(u64);
 
 impl:wide Vm {
     fn extended(*self, ty: TermId) -> bool {
@@ -36,14 +36,14 @@ impl:wide Vm {
         self.store_number(num.ref, ty)
     }
 
-    fn big(*self, v: ComptimeVal) -> !ComptimeErr BigInt<> {
+    fn big(*self, v: ComptimeVal) -> !ComptimeErr BigInt {
         if self.arena.int_value(v) is i? do {
             if i < 0i128 {
-                return BigInt<>.from_i64(i.as(i64))! {
+                return BigInt.from_i64(i.as(i64))! {
                     _ => return error ComptimeErr.AllocationFailed,
                 }
             }
-            return BigInt<>.from_u64(i.as(u64))! {
+            return BigInt.from_u64(i.as(u64))! {
                 _ => return error ComptimeErr.AllocationFailed,
             }
         }
@@ -53,7 +53,7 @@ impl:wide Vm {
         for j in 0usize..r.width {
             words.push(self.arena.data.get(r.words + j).unwrap());
         }
-        BigInt<>
+        BigInt
             .from_words(
                 words.as_slice(),
                 .negative = r.kind != ArenaObjKind.BIT_VEC and r.aux >= 0x80000000u32,
@@ -64,7 +64,7 @@ impl:wide Vm {
 
     fn store_words(
         *self,
-        n: *BigInt<>,
+        n: *BigInt,
         kind: ArenaObjKind,
         ty: TermId,
         header: u32,
@@ -78,19 +78,19 @@ impl:wide Vm {
         v
     }
 
-    fn bits(*self, n: *BigInt<>, ty: TermId, width: usize) -> !ComptimeErr ComptimeVal {
+    fn bits(*self, n: *BigInt, ty: TermId, width: usize) -> !ComptimeErr ComptimeVal {
         return error ComptimeErr.InvalidValue while width > u32.MAX.as(usize);
         return self.arena.allocate(ArenaObjKind.BIT_VEC, ty, 0u32, 0usize, 0usize) while width == 0usize;
         let len = (width + 31usize) / 32usize;
         return error ComptimeErr.ArenaBudgetExhausted while len
             > (self.arena.limit.* - self.arena.live_bytes.*) / 4usize;
-        let bits = APInt<>.from_int(width, n)! {
+        let bits = APInt.from_int(width, n)! {
             _ => return error ComptimeErr.IntegerOverflow,
         }
         self.store_words(bits.unsigned(), ArenaObjKind.BIT_VEC, ty, width.as(u32), len)
     }
 
-    fn store_number(*self, n: *BigInt<>, ty: TermId) -> !ComptimeErr ComptimeVal {
+    fn store_number(*self, n: *BigInt, ty: TermId) -> !ComptimeErr ComptimeVal {
         if self.pool.*.tag_of(ty) == RawTermTag.primitive_bitvec {
             return self.bits(n, ty, self.pool.*.data_of(ty).as(usize));
         }
@@ -105,7 +105,7 @@ impl:wide Vm {
 
             if shape.signed and len == width {
                 return error ComptimeErr.IntegerOverflow while not neg;
-                let fixed = APInt<>.from_int(width, n)! {
+                let fixed = APInt.from_int(width, n)! {
                     _ => return error ComptimeErr.IntegerOverflow,
                 }
 

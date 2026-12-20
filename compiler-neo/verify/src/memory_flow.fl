@@ -17,7 +17,7 @@ use std.prelude.*;
 -- A reachability annotation describes storage origins. Strip only that
 -- wrapper when classifying an argument; retain the original expression
 -- and all its graph edges when relocating a call.
-fn argument_carrier(pool: *luna_pool.SemanticPool<>, core: TermId) -> !VerifyErr TermId {
+fn argument_carrier(pool: *luna_pool.SemanticPool, core: TermId) -> !VerifyErr TermId {
     var t = core;
     for _ in 0usize..128usize {
         return t while pool.tag_of(t) != RawTermTag.refinement

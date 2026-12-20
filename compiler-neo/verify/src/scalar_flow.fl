@@ -59,7 +59,7 @@ impl Fact {
     fn within(self, limit: Self) -> bool = self.lo >= limit.lo and self.hi <= limit.hi;
 }
 
-fn limits(pool: *SemanticPool<>, core: TermId) -> ?Fact {
+fn limits(pool: *SemanticPool, core: TermId) -> ?Fact {
     return Fact { lo: 0i128, hi: 1i128 } while core == TermId.ty_bool;
     let shape = pool.integer_shape(core)?;
     return null while shape.width > 128u16 or (not shape.signed and shape.width == 128u16);
@@ -86,7 +86,7 @@ struct Analysis {
     history: Vec<Binding>,
     safe: Vec<bool>,
     invalid: Vec<bool>,
-    work: Worklist<>,
+    work: Worklist,
 }
 
 fn multiply(a: Fact, b: Fact) -> ?Fact {
@@ -189,7 +189,7 @@ fn restrict(a: Fact, op: RawOp, v: i128, yes: bool) -> ?Fact {
     result
 }
 
-fn discriminant(body: *BodyIr<>, ordinal: u32) -> ?u32 {
+fn discriminant(body: *BodyIr, ordinal: u32) -> ?u32 {
     let arms = body.arms_slice();
     return null while ordinal.as(usize) >= arms.len();
     let pat = arms[ordinal.as(usize)].pattern.*;
@@ -220,7 +220,7 @@ impl Analysis {
         self.history.len() - 1usize
     }
 
-    fn on_edge(*self, body: *BodyIr<>, id: ExprId, kind: EdgeKind, frame: usize) -> ?usize {
+    fn on_edge(*self, body: *BodyIr, id: ExprId, kind: EdgeKind, frame: usize) -> ?usize {
         -- Only the success edge leaves a synchronous check. Refine
         -- subsequent facts exactly as for the true edge of a branch.
         if kind == EdgeKind.normal and body.op_of(id) == RawOp.predicate_op {
@@ -272,8 +272,8 @@ impl Analysis {
 
     fn numeric(
         *self,
-        pool: *SemanticPool<>,
-        body: *BodyIr<>,
+        pool: *SemanticPool,
+        body: *BodyIr,
         id: ExprId,
         op: RawOp,
         left: ExprId,
@@ -356,7 +356,7 @@ impl Analysis {
         range
     }
 
-    fn step(*self, pool: *SemanticPool<>, body: *BodyIr<>, id: ExprId) -> usize {
+    fn step(*self, pool: *SemanticPool, body: *BodyIr, id: ExprId) -> usize {
         let i = id.index();
         var frame = self.frames[i].*;
         let range = limits(pool, body.ty_of(id).unwrap().core).unwrap_or(Fact {});
@@ -425,7 +425,7 @@ impl Analysis {
     }
 }
 
-pub fn verify_scalar_flow(pool: *SemanticPool<>, body: *BodyIr<>, graph: *Cfg) -> !VerifyErr ScalarFlow {
+pub fn verify_scalar_flow(pool: *SemanticPool, body: *BodyIr, graph: *Cfg) -> !VerifyErr ScalarFlow {
     let n = body.expr_count();
     var a = Analysis {
         frames: Vec<usize>.new(),
@@ -433,7 +433,7 @@ pub fn verify_scalar_flow(pool: *SemanticPool<>, body: *BodyIr<>, graph: *Cfg) -
         history: Vec<Binding>.new(),
         safe: Vec<bool>.new(),
         invalid: Vec<bool>.new(),
-        work: Worklist<>.new(n),
+        work: Worklist.new(n),
     }
 
     for i in 0usize..n {
@@ -531,7 +531,7 @@ pub fn verify_scalar_flow(pool: *SemanticPool<>, body: *BodyIr<>, graph: *Cfg) -
 }
 
 test flow_nonzero_requires_dominating_true_branch {
-    var b = BodyIrBuilder<>.new(DeclId.new(0u32).unwrap());
+    var b = BodyIrBuilder.new(DeclId.new(0u32).unwrap());
     let ty = TypeRef.pure_core(TermId.ty_u32);
     let p =
         b
@@ -559,7 +559,7 @@ test flow_nonzero_requires_dominating_true_branch {
     let root = b.binary(RawOp.int_div_trunc, branch, z, ty).unwrap();
     let body = b.finish(root).unwrap();
     let graph = build_cfg(body.ref).unwrap();
-    let pool = SemanticPool<>.new();
+    let pool = SemanticPool.new();
     let flow = verify_scalar_flow(pool.ref, body.ref, graph.ref).unwrap();
     std.panic.assert(flow.proven(div));
     std.panic.assert(not flow.proven(root));
@@ -568,7 +568,7 @@ test flow_nonzero_requires_dominating_true_branch {
 test flow_rejects_overflow_divide_by_zero_and_bit_index {
     let operations = [RawOp.int_add, RawOp.int_div_trunc, RawOp.bit_index];
     for i in 0usize..operations.len() {
-        var b = BodyIrBuilder<>.new(DeclId.new(1u32).unwrap());
+        var b = BodyIrBuilder.new(DeclId.new(1u32).unwrap());
         let ty = TypeRef.pure_core(TermId.ty_u8);
         let lhs = if i == 2usize { TypeRef.pure_core(TermId.ty_bv8) } else { ty }
         let x = b.push_expr(RawOp.lit_u64, 255u64, lhs);
@@ -576,7 +576,7 @@ test flow_rejects_overflow_divide_by_zero_and_bit_index {
         let root = b.binary(operations[i].*, x, y, ty).unwrap();
         let body = b.finish(root).unwrap();
         let graph = build_cfg(body.ref).unwrap();
-        let pool = SemanticPool<>.new();
+        let pool = SemanticPool.new();
         let rejected = verify_scalar_flow(pool.ref, body.ref, graph.ref) match {
             error VerifyErr.InvalidArithmetic(id) => id == root,
             _ => false,
@@ -587,7 +587,7 @@ test flow_rejects_overflow_divide_by_zero_and_bit_index {
 
 test flow_follows_only_possible_discriminants {
     let decl = DeclId.new(1u32).unwrap();
-    var b = BodyIrBuilder<>.new(decl);
+    var b = BodyIrBuilder.new(decl);
     let ty = TypeRef.pure_core(TermId.ty_i32);
     let value = b.push_expr(RawOp.variant_unit, luna_body_ir.pack2(decl.raw_u32(), 0u32), ty);
     let a = b.variant_pattern(decl, 0u32, Slice<PatId>.empty()).unwrap();
@@ -603,7 +603,7 @@ test flow_follows_only_possible_discriminants {
     let plan = b.compile_match(ty, arms.as_slice(), .domains = variants.as_slice()).unwrap();
     let root = b.match_expr(value, plan, ty).unwrap();
     let body = b.finish(root).unwrap();
-    let pool = SemanticPool<>.new();
+    let pool = SemanticPool.new();
     let graph = build_cfg(body.ref).unwrap();
     let proof = verify_scalar_flow(pool.ref, body.ref, graph.ref).unwrap();
     std.panic.assert(proof.proven(add));
@@ -612,7 +612,7 @@ test flow_follows_only_possible_discriminants {
 
 test assertion_requires_proof_and_dynamic_checks_refine_their_successor {
     for with_guard in 0usize..2usize {
-        var b = BodyIrBuilder<>.new(DeclId.new(0u32).unwrap());
+        var b = BodyIrBuilder.new(DeclId.new(0u32).unwrap());
         let boolean = TypeRef.pure_core(TermId.ty_bool);
         let void = TypeRef.pure_core(TermId.ty_void);
         let p =
@@ -648,7 +648,7 @@ test assertion_requires_proof_and_dynamic_checks_refine_their_successor {
         let root = b.block(mut_stmts.as_slice(), check, void).unwrap();
         let body = b.finish(root).unwrap();
         let g = build_cfg(body.ref).unwrap();
-        let pool = SemanticPool<>.new();
+        let pool = SemanticPool.new();
         let analysis = verify_scalar_flow(pool.ref, body.ref, g.ref);
         if with_guard != 0usize {
             let flow = analysis.unwrap();

@@ -514,7 +514,7 @@ fn lower_type_op(inst: Inst, op: RawOp, t: luna_body_ir.TypeExpr) -> !ComptimeEr
 }
 
 test predicate_gate_runs_at_the_statement_in_both_vm_tiers {
-    var pool = luna_pool.SemanticPool<>.new();
+    var pool = luna_pool.SemanticPool.new();
     for pass in 0usize..2usize {
         var b = execution_tests.builder();
         let condition =
@@ -543,7 +543,7 @@ test predicate_gate_runs_at_the_statement_in_both_vm_tiers {
 test enum_variant_index_keeps_pointer_observation_out_of_both_vm_tiers {
     use luna_body_ir.BodyOperand;
     use luna_pool.TermId;
-    var pool = luna_pool.SemanticPool<>.new();
+    var pool = luna_pool.SemanticPool.new();
     for address in [false, true] {
         var b = execution_tests.builder();
         let decl = luna_base.DeclId.new(7u32).unwrap();

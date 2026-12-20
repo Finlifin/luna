@@ -41,7 +41,7 @@ derive Clone, Copy for Loop;
 struct Walk where A :- Allocator, quote a: lift *A {
     body: *BodyIr<.A = A, .allocator = a>,
     vm: ?*Vm,
-    bc: *ComptimeBc<>,
+    bc: *ComptimeBc,
     frame: Frame,
     flow: u8 = 0u8,
     result_local: ?luna_body_ir.LocalIdx = null,
@@ -65,7 +65,7 @@ struct Walk where A :- Allocator, quote a: lift *A {
 fn run(
     vm: ?*Vm,
     body: *BodyIr<.A = A, .allocator = a>,
-    bc: *ComptimeBc<>,
+    bc: *ComptimeBc,
     args: Slice<ComptimeVal>,
     .expression: ?ExprId = null,
     .instance: ?TermId = null,

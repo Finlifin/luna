@@ -282,7 +282,7 @@ use luna_iir.RawIirOp;
 use luna_pool.{RuntimeEnvId, SemanticPool, TypeId}
 
 test success_payload_survives_row_injection {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     var unit = emit_data.test_unit(pool.ref);
     let labels = [TermId.ty_bool];
     let row = pool.error_result(unit.return_ty.term(), labels.as_slice());

@@ -35,8 +35,8 @@ struct Analysis {
 
     impl use memory_flow.origins;
 
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     oracle: *Oracle,
     output: MemoryEffects,
     root: ExprId,
@@ -46,10 +46,10 @@ struct Analysis {
     captures: ExtraSlice = ExtraSlice.EMPTY,
     escaping_exit: bool = false,
     empty_views: ?*pipeline.EmptyViews = null,
-    ptc: ?*luna_resolution.PtcSolver<> = null,
+    ptc: ?*luna_resolution.PtcSolver = null,
 }
 
-fn borrowed(pool: *SemanticPool<>, ty: TermId) -> bool {
+fn borrowed(pool: *SemanticPool, ty: TermId) -> bool {
     var t = ty;
     for _ in 0usize..64usize {
         let tag = pool.tag_of(t);
@@ -68,7 +68,7 @@ fn borrowed(pool: *SemanticPool<>, ty: TermId) -> bool {
     true
 }
 
-fn proven_scalar(pool: *SemanticPool<>, ty: TermId, ptc: ?*luna_resolution.PtcSolver<>) -> bool {
+fn proven_scalar(pool: *SemanticPool, ty: TermId, ptc: ?*luna_resolution.PtcSolver) -> bool {
     let solver? = ptc else { return false; }
     return false while not element_origins.open_parameter(pool, ty);
 
@@ -79,10 +79,10 @@ fn proven_scalar(pool: *SemanticPool<>, ty: TermId, ptc: ?*luna_resolution.PtcSo
 -- A parameter may carry a borrow through any number of owned fields.
 -- Retain its root until the actual projection chooses a field.
 fn carries_view(
-    fc: *Fcu<>,
+    fc: *Fcu,
     ty: luna_pool.TypeRef,
     depth: u32,
-    .ptc: ?*luna_resolution.PtcSolver<> = null,
+    .ptc: ?*luna_resolution.PtcSolver = null,
 ) -> bool
 where
     outcomes
@@ -176,7 +176,7 @@ fn returned(ctx: *Analysis, graph: *DependencyGraph, value: ExprId, at: ExprId) 
     }
 }
 
-fn field_index(body: *BodyIr<>, id: ExprId) -> ?u32 {
+fn field_index(body: *BodyIr, id: ExprId) -> ?u32 {
     let v = BodyExprView<.body = body> { id: id }
     v match {
         .constant(.unsigned(n)) if n <= u32.MAX.as(u64) => n.as(u32),
@@ -188,7 +188,7 @@ fn field_index(body: *BodyIr<>, id: ExprId) -> ?u32 {
 -- Field pointers preserve the value receiver's storage. A pointer
 -- loaded from that storage has a different target, even if the two
 -- values share a dependency origin in the memory graph.
-fn direct_receiver(body: *BodyIr<>, pointer: ExprId) -> bool {
+fn direct_receiver(body: *BodyIr, pointer: ExprId) -> bool {
     var id = pointer;
     for _ in 0usize..body.expr_count() {
         let v = BodyExprView<.body = body> { id: id }
@@ -210,7 +210,7 @@ fn direct_receiver(body: *BodyIr<>, pointer: ExprId) -> bool {
 -- Loads, scalar arithmetic and control flow do not invalidate the
 -- entry snapshot. Calls are checked against their separate declaration
 -- contracts in invoke. Everything else is conservative.
-fn preserves_entry(body: *BodyIr<>, id: ExprId) -> bool {
+fn preserves_entry(body: *BodyIr, id: ExprId) -> bool {
     let view = BodyExprView<.body = body> { id: id }
     view match {
         .constant(_)
@@ -1442,7 +1442,7 @@ impl FlowTable {
         state.copy()
     }
 
-    fn dispatch(*self, work: *Worklist<>, edges: Slice<cfg.Edge>, state: DependencyGraph) {
+    fn dispatch(*self, work: *Worklist, edges: Slice<cfg.Edge>, state: DependencyGraph) {
         if edges.len() == 1usize {
             let next = edges[0usize].to.*.index();
             if self.degree.get(next).unwrap() == 1u8 {
@@ -1472,7 +1472,7 @@ fn run_region(
     paths: Slice<u32>,
     region: Region,
     table: *FlowTable,
-    work: *Worklist<>,
+    work: *Worklist,
     .projected_drops: Slice<Fact> = Slice<Fact>.empty(),
 ) -> !VerifyErr void {
     let body = ctx.body.*;
@@ -1543,8 +1543,8 @@ fn run_region(
 }
 
 fn analyze(
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     cfg: *Cfg,
     oracle: *Oracle,
     sites: Slice<CleanupSite>,
@@ -1553,7 +1553,7 @@ fn analyze(
     .projected_drops: Slice<Fact> = Slice<Fact>.empty(),
     .drop_calls: ?*drop_effects.DropCalls = null,
     .empty_views: ?*pipeline.EmptyViews = null,
-    .ptc: ?*luna_resolution.PtcSolver<> = null,
+    .ptc: ?*luna_resolution.PtcSolver = null,
     .clone_trait: ?DeclId = null,
 ) -> !VerifyErr MemoryEffects {
     let bounds = declared(body, .pool = fc.pool)!;
@@ -1622,7 +1622,7 @@ fn analyze(
     }
 
     var table = FlowTable.new(cfg, count, sites)!;
-    var work = Worklist<>.new(count);
+    var work = Worklist.new(count);
     for _ in 0usize..count {
         ctx.output.callsite_behaviors.push(0u32);
     }
@@ -1719,8 +1719,8 @@ fn analyze(
 }
 
 pub fn verify_memory_effects(
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     cfg: *Cfg,
     sites: Slice<CleanupSite>,
 ) -> !VerifyErr MemoryEffects {
@@ -1737,7 +1737,7 @@ impl MemoryEffects {
 
 -- Only a handler's asynchronous arms run concurrently. The protected
 -- computation and synchronous arms retain their normal access rules.
-fn async_boundary(body: *BodyIr<>, cfg: *Cfg, id: ExprId) -> !VerifyErr ?ExprId {
+fn async_boundary(body: *BodyIr, cfg: *Cfg, id: ExprId) -> !VerifyErr ?ExprId {
     var child = id;
     let words = body.extra_slice();
     while cfg.parent(child) is parent? do {

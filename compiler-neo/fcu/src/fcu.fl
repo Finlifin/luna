@@ -39,7 +39,7 @@ where
 
     impl use ready.enqueue;
 
-    pub strings: StringPool<>,
+    pub strings: StringPool,
     pub decls: DenseDeclTable,
     pub impl_index: FrozenImplIndex,
 
@@ -50,7 +50,7 @@ where
     pub pool: SemanticPool<.A = A, .allocator = allocator>,
     mounted_images: Vec<MappedFlimg, .A = A, .allocator = allocator>,
     diag_lock: Mutex<u8>,
-    diags: Vec<CompilerDiag<>>,
+    diags: Vec<CompilerDiag>,
 
     impl use engine.epoch_queries;
     impl use images.image_access;
@@ -70,13 +70,13 @@ where
             deps: DepGraph.new(),
             wait_graph: WaitGraph.new(),
             scheduler: Scheduler.new(),
-            strings: StringPool<>.new(),
+            strings: StringPool.new(),
             decls: DenseDeclTable.new(),
             impl_index: FrozenImplIndex.new(),
             pool: pool,
             mounted_images: Vec<MappedFlimg, .A = A, .allocator = alloc>.new(),
             diag_lock: Mutex<u8>.new(0u8),
-            diags: Vec<CompilerDiag<>>.new(),
+            diags: Vec<CompilerDiag>.new(),
         }
     }
 

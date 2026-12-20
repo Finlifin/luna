@@ -71,7 +71,7 @@ impl:scan Cursor {
 
                 let (code, msg) = fault.describe();
                 let span = DiagSpan.new(file, start.as(u32), (self.pos.* - start).as(u32));
-                var diag = CompilerDiag<>.new(code, .error_sev, span, msg);
+                var diag = CompilerDiag.new(code, .error_sev, span, msg);
                 deliver_alloc<DefaultAllocator.default>(diag.try_add_help(fault.help()));
 
                 if fault.delimiter() is closer? do {

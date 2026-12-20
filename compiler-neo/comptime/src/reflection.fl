@@ -498,7 +498,7 @@ impl:reflection Vm {
         let pool = self.pool.*;
         let descriptor = if structure { self.structure_packet(value)! } else { value }
         let frozen = self.arena.freeze_to_term(pool, descriptor, row.ty)!;
-        var world = PoolTypeIdWorld<>.new(pool);
+        var world = PoolTypeIdWorld.new(pool);
         let hash = world.abi_type_id(TypeRef.pure_core(frozen))! {
             _ => return error ComptimeErr.InvalidValue,
         }
@@ -535,8 +535,8 @@ impl:reflection Vm {
 }
 
 fn staged_query(
-    pool: *luna_pool.SemanticPool<>,
-    body: *luna_body_ir.BodyIr<>,
+    pool: *luna_pool.SemanticPool,
+    body: *luna_body_ir.BodyIr,
     table: *synth.StagedSynthDefs,
     budget: VmBudget,
 ) -> !ComptimeErr TermId {
@@ -552,7 +552,7 @@ fn staged_query(
 
 test staged_field_metadata_is_visible_inside_a_generator {
     var table = synth.StagedSynthDefs.new();
-    var pool = luna_pool.SemanticPool<>.new();
+    var pool = luna_pool.SemanticPool.new();
     var b = execution_tests.builder();
     let t = TypeRef.pure_core(TermId.ty_type);
     let sym = SymId.new(5u32).unwrap();

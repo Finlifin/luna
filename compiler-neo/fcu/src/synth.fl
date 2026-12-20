@@ -61,13 +61,13 @@ pub struct Structure {
     pub byte_packed: bool,
 }
 
-fn entry(pool: *SemanticPool<>, term: TermId, pos: usize) -> ?TermId {
+fn entry(pool: *SemanticPool, term: TermId, pos: usize) -> ?TermId {
     let child = TermId.from_raw(pool.extra_word(term, pos + 3usize)?)?;
     return null while not pool.contains(child);
     child
 }
 
-fn count(pool: *SemanticPool<>, term: TermId) -> ?usize {
+fn count(pool: *SemanticPool, term: TermId) -> ?usize {
     return null while not pool.contains(term)
         or pool.tag_of(term) != RawTermTag.val_nominal
         or pool.extra_word(term, 1usize) != u32.MAX;
@@ -76,7 +76,7 @@ fn count(pool: *SemanticPool<>, term: TermId) -> ?usize {
     n
 }
 
-fn symbol(pool: *SemanticPool<>, term: TermId) -> ?SymId {
+fn symbol(pool: *SemanticPool, term: TermId) -> ?SymId {
     return null while pool.tag_of(term) != RawTermTag.val_symbol;
     let name = SymId.new(pool.data_of(term))?;
     return null while name == SymId.empty;
@@ -86,7 +86,7 @@ fn symbol(pool: *SemanticPool<>, term: TermId) -> ?SymId {
 impl SynthDefinition {
     -- The frozen constructor is an ordinary positional value. Validate
     -- the complete descriptor before exposing any field to the FCU.
-    pub fn structure(self, pool: *SemanticPool<>) -> ?Structure {
+    pub fn structure(self, pool: *SemanticPool) -> ?Structure {
         let packet = self.packet?;
         return null while self.key.kind != .structure or count(pool, packet) != 5usize;
         let name = symbol(pool, entry(pool, packet, 0usize)?)?;
@@ -217,7 +217,7 @@ where
 fn freeze(
     cols: *DeclColumns,
     id: DeclId,
-    body: BodyIr<>,
+    body: BodyIr,
     keys: Slice<SynthDefinition>,
     transparent: bool,
 ) -> bool
@@ -237,7 +237,7 @@ where
 
 fn materialize(
     cols: *DeclColumns,
-    pool: *SemanticPool<>,
+    pool: *SemanticPool,
     keys: Slice<SynthDefinition>,
     owner: DeclId,
     key: SynthDeclKey,
@@ -350,7 +350,7 @@ impl:synth_products DenseDeclTable {
 
     pub fn publish_structure(
         *self,
-        pool: *SemanticPool<>,
+        pool: *SemanticPool,
         keys: Slice<SynthDefinition>,
         index: usize,
         .layout: ?luna_pool.TypeLayout = null,
@@ -384,7 +384,7 @@ impl:synth_products DenseDeclTable {
     pub fn set_frozen_body(
         *self,
         id: DeclId,
-        body: BodyIr<>,
+        body: BodyIr,
         keys: Slice<SynthDeclKey>,
         .transparent: bool = false,
     ) -> bool
@@ -404,7 +404,7 @@ impl:synth_products DenseDeclTable {
     pub fn set_frozen_definitions(
         *self,
         id: DeclId,
-        body: BodyIr<>,
+        body: BodyIr,
         keys: Slice<SynthDefinition>,
         .transparent: bool = false,
     ) -> bool
@@ -489,7 +489,7 @@ impl:read_synth MappedFlimg {
 test synth_conflicts_do_not_publish_partial_keys_or_a_body {
     let path = std.fmt.format("/tmp/luna-synth-{}.flimg", std.process.id());
     let target = luna_base.TargetSpec.host_x86_64_linux();
-    var fc = fcu.Fcu<>.new(target);
+    var fc = fcu.Fcu.new(target);
     let d = fc.ref.decls.add();
     let k = SynthDeclKey {
         owner_unit_id: d.raw_u32(),
@@ -504,11 +504,11 @@ test synth_conflicts_do_not_publish_partial_keys_or_a_body {
     let first = [k, k];
     let bad = [earlier, conflicting];
     std.panic.assert(fc.ref.decls.publish_synth(first.as_slice()));
-    std.panic.assert(not fc.ref.decls.set_frozen_body(d, BodyIr<>.new(d), bad.as_slice()));
+    std.panic.assert(not fc.ref.decls.set_frozen_body(d, BodyIr.new(d), bad.as_slice()));
     std.panic.assert(fc.ref.decls.body(d).is_none());
     std.panic.assert_eq(fc.ref.decls.synth_count(), 1usize);
     let good = [earlier, k];
-    var build = luna_body_ir.BodyIrBuilder<>.new(d);
+    var build = luna_body_ir.BodyIrBuilder.new(d);
     let root =
         build
             .push_expr(
@@ -526,7 +526,7 @@ test synth_conflicts_do_not_publish_partial_keys_or_a_body {
         );
     std.panic.assert_eq(fc.ref.decls.synth_key(0usize), earlier);
     let id = fc.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap();
-    var hot = fcu.Fcu<>.new(target);
+    var hot = fcu.Fcu.new(target);
     hot.mount_upstream_flimg(path.as_str(), id).unwrap();
     let image = hot.image(128u8).unwrap();
     std.panic.assert_eq(image.synth_count().unwrap(), 2usize);
@@ -538,7 +538,7 @@ test synth_conflicts_do_not_publish_partial_keys_or_a_body {
 test synth_packet_follows_relocated_fields_and_rejects_conflicting_replay {
     let path = std.fmt.format("/tmp/luna-synth-field-{}.flimg", std.process.id());
     let target = luna_base.TargetSpec.host_x86_64_linux();
-    var fc = fcu.Fcu<>.new(target);
+    var fc = fcu.Fcu.new(target);
     let d = fc.ref.decls.add();
     let name = fc.ref.strings.intern("size").unwrap();
     let words = [1u32, name.raw_u32(), TermId.ty_u64.raw_u32()];
@@ -557,7 +557,7 @@ test synth_packet_follows_relocated_fields_and_rejects_conflicting_replay {
     std.panic.assert_eq(fc.ref.decls.synth_count(), 1usize);
     std.panic.assert_eq(fc.ref.decls.synth_definition(0usize).unwrap().packet.unwrap(), packet);
     let digest = fc.export_flimg(luna_base.PackageId.new(0u16).unwrap(), path.as_str()).unwrap();
-    var client = fcu.Fcu<>.new(target);
+    var client = fcu.Fcu.new(target);
     let _ = client.ref.strings.intern("shift symbols").unwrap();
     client.mount_upstream_flimg(path.as_str(), digest).unwrap();
     let image = client.image(128u8).unwrap();

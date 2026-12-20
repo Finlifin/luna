@@ -15,7 +15,7 @@ use std.prelude.*;
 use tests.{app, id, ty, witness}
 
 test concrete_impl_is_visible_through_assumed_type_equalities {
-    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let p = unit.ref.pool;
     let rigid = p.alloc_term(RawTermTag.rigid_type, 3u32);
     let target = [1u32, 2u32, rigid.raw_u32(), 0u32];
@@ -73,9 +73,9 @@ test concrete_impl_is_visible_through_assumed_type_equalities {
         );
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);
-    var overlay = ImplOverlay<>.new();
-    var inf = InferenceArena<>.new();
-    var ptc = PtcSolver<>.new();
+    var overlay = ImplOverlay.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
     let empty = Vec<TypeRef>.new();
     for i in 0usize..abstract_types.as_slice().len() {
         let value = abstract_types[i].*;
@@ -124,7 +124,7 @@ test concrete_impl_is_visible_through_assumed_type_equalities {
 }
 
 test pending_match_respects_rigid_sibling_equality {
-    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let p = unit.ref.pool;
     let rigid = p.alloc_term(RawTermTag.rigid_type, 3u32);
     let t = p.try_bound(0u32, 0u32, 0u32).unwrap();
@@ -150,9 +150,9 @@ test pending_match_respects_rigid_sibling_equality {
         );
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);
-    var overlay = ImplOverlay<>.new();
-    var inf = InferenceArena<>.new();
-    var ptc = PtcSolver<>.new();
+    var overlay = ImplOverlay.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
     let empty = Vec<TypeRef>.new();
     let meta = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
     let term = inf.try_intern_term(.meta(meta)).unwrap();
@@ -174,7 +174,7 @@ test pending_match_respects_rigid_sibling_equality {
 }
 
 test sibling_runtime_holes_do_not_pollute_ptc_comparisons {
-    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let p = unit.ref.pool;
     let rigid = p.alloc_term(RawTermTag.rigid_type, 3u32);
     let t = p.try_bound(0u32, 0u32, 2u32).unwrap();
@@ -201,9 +201,9 @@ test sibling_runtime_holes_do_not_pollute_ptc_comparisons {
         );
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);
-    var overlay = ImplOverlay<>.new();
-    var inf = InferenceArena<>.new();
-    var ptc = PtcSolver<>.new();
+    var overlay = ImplOverlay.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
     let empty = Vec<TypeRef>.new();
     let origins = [RuntimeAtom.local_slot(2u32)];
     let subject = TypeRef.with_env(actual, p.intern_env(origins.as_slice()));
@@ -237,13 +237,13 @@ test sibling_runtime_holes_do_not_pollute_ptc_comparisons {
 }
 
 test protocol_entry_points_share_the_callers_proof_scope {
-    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let p = unit.ref.pool;
     let rigid = p.alloc_term(RawTermTag.rigid_type, 3u32);
     var pt = PerThread<unit.ref>.new(0u8);
-    var overlay = ImplOverlay<>.new();
-    var inf = InferenceArena<>.new();
-    var ptc = PtcSolver<>.new();
+    var overlay = ImplOverlay.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
     bind(overlay.ref, .pattern(.variant_view), id(5u32), ty(TermId.ty_i32));
     bind(overlay.ref, .stable(.variant_view), id(6u32), ty(TermId.ty_i32));
     bind(overlay.ref, .capability(.await_cap), id(7u32), ty(TermId.ty_i32));
@@ -299,7 +299,7 @@ test protocol_entry_points_share_the_callers_proof_scope {
 }
 
 test resource_classification_preserves_opaque_and_captured_obligations {
-    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let decls = unit.ref.decls;
     let file = decls.add();
     let op = decls.add();
@@ -329,9 +329,9 @@ test resource_classification_preserves_opaque_and_captured_obligations {
     let args = [joined];
     let tuple = p.application(RawTermTag.normal_form_type, product, args.as_slice());
     var pt = PerThread<unit.ref>.new(0u8);
-    var overlay = ImplOverlay<>.new();
-    var inf = InferenceArena<>.new();
-    var ptc = PtcSolver<>.new();
+    var overlay = ImplOverlay.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
     let track = overlay.checkpoint();
     bind(overlay.ref, .resource(.linear), id(33u32), ty(token));
     let carriers = [nf, closure, tuple];
@@ -355,7 +355,7 @@ test resource_classification_preserves_opaque_and_captured_obligations {
 }
 
 test inherent_heads_match_structurally_and_rollback_rejected_requirements {
-    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let p = unit.ref.pool;
     let t = p.try_bound(0u32, 0u32, 0u32).unwrap();
     let subject = app(p, t);
@@ -375,9 +375,9 @@ test inherent_heads_match_structurally_and_rollback_rejected_requirements {
     std.panic.assert(index.add_for(p, row));
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);
-    var world = ImplOverlay<>.new();
-    var inf = InferenceArena<>.new();
-    var ptc = PtcSolver<>.new();
+    var world = ImplOverlay.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
     let mark = inf.checkpoint();
     let rejected = solver.match_inherent(pt.ref, no, row, .runtime_phase, world.ref, inf.ref, ptc.ref);
     std.panic.assert(rejected matches .rejected);
@@ -396,7 +396,7 @@ test inherent_heads_match_structurally_and_rollback_rejected_requirements {
 }
 
 test rigid_resource_queries_preserve_pending_equality_and_avoid_unrelated_constructor_trials {
-    var unit = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let pool = unit.ref.pool;
     let rigid = pool.alloc_term(RawTermTag.rigid_type, 1u32);
     let iface = id(101u32);
@@ -437,9 +437,9 @@ test rigid_resource_queries_preserve_pending_equality_and_avoid_unrelated_constr
     }
     unit.ref.impl_index.* = index.freeze();
     var pt = PerThread<unit.ref>.new(0u8);
-    var overlay = ImplOverlay<>.new();
-    var inf = InferenceArena<>.new();
-    var ptc = PtcSolver<>.new();
+    var overlay = ImplOverlay.new();
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
     let empty = Vec<TypeRef>.new();
     let answer =
         select_trait_impl(

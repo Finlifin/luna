@@ -30,9 +30,9 @@ struct Frame {
 derive Clone, Copy for Frame;
 
 struct Vm {
-    pool: *SemanticPool<>,
-    arena: ComptimeArena<>,
-    slots: ComptimeSlots<>,
+    pool: *SemanticPool,
+    arena: ComptimeArena,
+    slots: ComptimeSlots,
     budget: VmBudget,
     regs: Vec<ComptimeVal>,
     depth: u32 = 0u32,
@@ -69,16 +69,16 @@ struct Vm {
 }
 
 impl Vm {
-    fn new(pool: *SemanticPool<>, budget: VmBudget, .workspace: ?*memo.ComptimeMemo = null) -> Self {
+    fn new(pool: *SemanticPool, budget: VmBudget, .workspace: ?*memo.ComptimeMemo = null) -> Self {
         let arena = if workspace is cache? do {
             cache.acquire(budget.max_arena_bytes)
         } else {
-            ComptimeArena<>.new(.limit = budget.max_arena_bytes)
+            ComptimeArena.new(.limit = budget.max_arena_bytes)
         }
         Self {
             pool: pool,
             arena: arena,
-            slots: ComptimeSlots<>.new(),
+            slots: ComptimeSlots.new(),
             budget: budget,
             regs: Vec<ComptimeVal>.new(),
             staged: Vec<reflection.Staged>.new(),
@@ -467,7 +467,7 @@ impl Vm {
         *self,
         id: DeclId,
         .instance: ?TermId = null,
-    ) -> #comptime_host_observe !ComptimeErr ComptimeBc<> {
+    ) -> #comptime_host_observe !ComptimeErr ComptimeBc {
         let request: HostObserveReq = if instance is term? do {
             .ensure_instance { declaration: id, instance: term }
         } else {

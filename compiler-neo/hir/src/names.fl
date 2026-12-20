@@ -161,7 +161,7 @@ where
 
             let text = self.strings.*.get(name).unwrap_or("");
             let message = std.fmt.format("duplicate binding '{}'", text);
-            var d = CompilerDiag<>.new(diag_codes.E5011, .error_sev, site, message.as_str());
+            var d = CompilerDiag.new(diag_codes.E5011, .error_sev, site, message.as_str());
             d.try_add_label(site, "redefined here", .is_primary = true)!;
             d.try_add_label(local.site, "first binding here")!;
             d
@@ -327,7 +327,7 @@ where
 }
 
 test storage_does_not_consume_local_slots_or_capture_parameters {
-    var strings = luna_base.StringPool<>.new();
+    var strings = luna_base.StringPool.new();
     let hir =
         regression
             .build(

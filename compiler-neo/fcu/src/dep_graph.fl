@@ -79,7 +79,7 @@ pub struct DepGraph {
 pub struct FrozenDeps {
     pub callers: Vec<AnalUnit>,
     pub inputs: Vec<Dependee>,
-    pub csr: Csr<>,
+    pub csr: Csr,
     pub digests: Vec<Digest128>,
 }
 

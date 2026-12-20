@@ -311,11 +311,11 @@ where
 }
 
 test published_text_preserves_existing_views_and_dense_identity {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let first = strings.intern("source").unwrap();
     let made = strings.intern_generated("generated").unwrap();
     for i in 0u32..256u32 {
-        var name = String<>.from_str("symbol");
+        var name = String.from_str("symbol");
         name.push_char(char.from_u32(128u32 + i).unwrap());
         let id = strings.intern_generated(name.as_str()).unwrap();
         std.panic.assert_eq(id.raw_u32(), i + 3u32);

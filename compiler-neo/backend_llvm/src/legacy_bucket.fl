@@ -14,7 +14,7 @@ use std.prelude.*;
 
 const LLVM_LEGACY_BUCKET_STRIDE: usize = 256usize;
 
-fn legacy_bucket_kind(unit: *IirUnit<>) -> CguKind {
+fn legacy_bucket_kind(unit: *IirUnit) -> CguKind {
     let link = unit.link_attrs.*;
     let shard = (unit.key.decl.*.index() / LLVM_LEGACY_BUCKET_STRIDE % 65536usize).as(u16);
     if link.is_test {
@@ -23,24 +23,24 @@ fn legacy_bucket_kind(unit: *IirUnit<>) -> CguKind {
     .library_module { pkg: unit.owner_pkg.*, module: unit.owner_module.*, shard: shard }
 }
 
-fn empty_bucket(key: CguKind) -> CguUnit<> {
-    CguUnit<> {
+fn empty_bucket(key: CguKind) -> CguUnit {
+    CguUnit {
         kind: key,
         cache_key: Digest256.ZERO,
         uses_capturing_continuations: false,
-        units: Vec<IirUnit<>>.new(),
+        units: Vec<IirUnit>.new(),
     }
 }
 
 fn pack_sorted_units(
-    units: Vec<IirUnit<>>,
+    units: Vec<IirUnit>,
     cfg: CodegenConfig,
-    pool: *SemanticPool<>,
+    pool: *SemanticPool,
     backend: Digest128,
     single_module: bool,
 ) -> CguPlan {
     var sorted = units;
-    var groups = Vec<CguUnit<>>.new();
+    var groups = Vec<CguUnit>.new();
     var continuation = false;
 
     while not sorted.is_empty() {
@@ -80,9 +80,9 @@ fn pack_sorted_units(
     oracle, deduplicating by `PhysicalCodegenKey` in deterministic discovery-independent order.
 -}
 pub fn bucket_for_llvm(
-    units: Vec<IirUnit<>>,
+    units: Vec<IirUnit>,
     cfg: CodegenConfig,
-    pool: *SemanticPool<>,
+    pool: *SemanticPool,
     .backend: Digest128 = Digest128.ZERO,
     .single_module: bool = false,
 ) -> &units CguPlan
@@ -98,21 +98,21 @@ where
     pack_sorted_units(sorted, cfg, pool, backend, single_module)
 }
 
-fn reverse_units(units: Vec<IirUnit<>>) -> Vec<IirUnit<>> {
+fn reverse_units(units: Vec<IirUnit>) -> Vec<IirUnit> {
     var src = units;
-    var out = Vec<IirUnit<>>.with_capacity(src.len());
+    var out = Vec<IirUnit>.with_capacity(src.len());
     while not src.is_empty() {
         out.push(src.pop().unwrap());
     }
     out
 }
 
-fn merge_unit_runs_asc(lhs: Vec<IirUnit<>>, rhs: Vec<IirUnit<>>) -> Vec<IirUnit<>> {
+fn merge_unit_runs_asc(lhs: Vec<IirUnit>, rhs: Vec<IirUnit>) -> Vec<IirUnit> {
     -- `lhs` and `rhs` are stored ascending (largest at tail) so popping the larger tail
     -- yields a descending sequence; reversing once restores ascending order.
     var a = lhs;
     var b = rhs;
-    var desc = Vec<IirUnit<>>.with_capacity(a.len() + b.len());
+    var desc = Vec<IirUnit>.with_capacity(a.len() + b.len());
     while not a.is_empty() and not b.is_empty() {
         let take_a = compare_units(a[a.len() - 1usize], b[b.len() - 1usize]) != .less;
         if take_a {
@@ -136,7 +136,7 @@ fn merge_unit_runs_asc(lhs: Vec<IirUnit<>>, rhs: Vec<IirUnit<>>) -> Vec<IirUnit<
 pub fn re_bucket_atomic_plan(
     atomic_plan: CguPlan,
     cfg: CodegenConfig,
-    pool: *SemanticPool<>,
+    pool: *SemanticPool,
     .backend: Digest128 = Digest128.ZERO,
     .single_module: bool = false,
 ) -> &atomic_plan CguPlan
@@ -147,18 +147,18 @@ where
             and kill(atomic_plan.groups.buffer(), .heap, .external)
             and system(),
 {
-    var runs = Vec<Vec<IirUnit<>>>.new();
+    var runs = Vec<Vec<IirUnit>>.new();
     var src = atomic_plan.groups;
     while not src.is_empty() {
         var g = src.pop().unwrap();
         while not g.units.is_empty() {
-            var singleton = Vec<IirUnit<>>.with_capacity(1usize);
+            var singleton = Vec<IirUnit>.with_capacity(1usize);
             singleton.push(g.units.pop().unwrap());
             runs.push(singleton);
         }
     }
     while runs.len() > 1usize {
-        var next = Vec<Vec<IirUnit<>>>.with_capacity((runs.len() + 1usize) / 2usize);
+        var next = Vec<Vec<IirUnit>>.with_capacity((runs.len() + 1usize) / 2usize);
         while runs.len() >= 2usize {
             let rhs = runs.pop().unwrap();
             let lhs = runs.pop().unwrap();
@@ -170,7 +170,7 @@ where
         runs = next;
     }
     let sorted = if runs.is_empty() {
-        Vec<IirUnit<>>.new()
+        Vec<IirUnit>.new()
     } else {
         -- `pack_sorted_units` pops smallest-first from the tail, so reverse ascending -> descending.
         reverse_units(runs.pop().unwrap())
@@ -179,7 +179,7 @@ where
 }
 
 test legacy_llvm_bucketing_coalesces_256_decl_shards_deterministically {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
     let cfg = CodegenConfig {
         target: TargetSpec.host_x86_64_linux(),
@@ -191,15 +191,15 @@ test legacy_llvm_bucketing_coalesces_256_decl_shards_deterministically {
     }
 
     let order = [1u32, 2u32, 257u32, 2u32, 300u32, 3u32];
-    var fwd_units = Vec<IirUnit<>>.new();
-    var rev_units = Vec<IirUnit<>>.new();
+    var fwd_units = Vec<IirUnit>.new();
+    var rev_units = Vec<IirUnit>.new();
 
     for pass in 0usize..2usize {
         for i in 0usize..6usize {
             let raw = order[if pass == 0usize { i } else { 5usize - i }].*;
             let id = DeclId.new(raw).unwrap();
             var unit =
-                IirUnit<>
+                IirUnit
                     .new(
                         luna_iir.MonoKey {
                             decl: id,

@@ -93,11 +93,11 @@ impl MetaSession {
             .fetch_update(.relaxed, .relaxed, |id| id.checked_add(1u64))
             .expect("meta session identity space exhausted");
 
-    pub fn pipeline(pool: *SemanticPool<>, function: FrozenFunction) -> Self {
+    pub fn pipeline(pool: *SemanticPool, function: FrozenFunction) -> Self {
         Self { serial: Self.fresh(), pool: pool.session_id(), function: function }
     }
 
-    pub fn pattern(pool: *SemanticPool<>, .product: ?DeclId = null) -> Self {
+    pub fn pattern(pool: *SemanticPool, .product: ?DeclId = null) -> Self {
         Self { serial: Self.fresh(), pool: pool.session_id(), product: product }
     }
 
@@ -214,7 +214,7 @@ impl MetaSession {
         self.append(.substitution { source: expr, port: name, binding: binding }, value, missing - 1usize)
     }
 
-    fn project(*self, pool: *SemanticPool<>, binding: u32, index: usize) -> !ComptimeErr u32 {
+    fn project(*self, pool: *SemanticPool, binding: u32, index: usize) -> !ComptimeErr u32 {
         let t = self.binding(binding).ok_or(ComptimeErr.InvalidQuote)!;
         let head = self.product.*.ok_or(ComptimeErr.InvalidQuote)!;
         return error ComptimeErr.InvalidQuote while pool.tag_of(t.core) != RawTermTag.normal_form_type
@@ -234,7 +234,7 @@ impl MetaSession {
 
     fn prepare(
         *self,
-        pool: *SemanticPool<>,
+        pool: *SemanticPool,
         expr: u32,
         test_only: bool,
         optional: bool,

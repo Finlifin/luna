@@ -131,7 +131,7 @@ impl Place {
 
     const EXTERNAL: Self = Self { root: .external, ordinal: 0u32 }
 
-    fn local(body: *BodyIr<>, idx: LocalIdx) -> !VerifyErr Self {
+    fn local(body: *BodyIr, idx: LocalIdx) -> !VerifyErr Self {
         let locals = body.locals_slice();
         return error VerifyErr.CfgMalformed while idx.index() >= locals.len();
         if locals[idx.index()].is_env_param.* {

@@ -90,7 +90,7 @@ struct Snapshot {
 }
 
 fn analyze(text: str, layout: bool) -> !FormatErr Snapshot {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("input.fl", text);
     var result = analyze_snapshot<map.ref, file>(layout)!;
     if layout {
@@ -100,7 +100,7 @@ fn analyze(text: str, layout: bool) -> !FormatErr Snapshot {
 }
 
 fn analyze_snapshot(layout: bool) -> !FormatErr Snapshot where quote map: *SourceMap, quote file: FileId {
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var failed = false;
     let lexed = tokenize_file<map, file>(strings.ref)# {
         emit_diag(d) => {

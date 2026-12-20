@@ -193,7 +193,7 @@ pub struct CodegenInfo {
     pub option_cases: Vec<CodegenOptionCase> = Vec<CodegenOptionCase>.new(),
     pub methods: Vec<CodegenMethod> = Vec<CodegenMethod>.new(),
     pub intrinsics: Vec<CodegenIntrinsic> = Vec<CodegenIntrinsic>.new(),
-    pub strings: *StringPool<>,
+    pub strings: *StringPool,
     pub declarations: Vec<CodegenDecl>,
     pub fields: Vec<TermId>,
     pub digest: Digest256,
@@ -234,8 +234,8 @@ pub trait CodegenBackend {
 
     fn compile_cgu(
         *self,
-        cgu: *CguUnit<>,
-        pool: *SemanticPool<>,
+        cgu: *CguUnit,
+        pool: *SemanticPool,
         cfg: *CodegenConfig,
     ) -> !Self.as(CodegenBackend).Err Vec<u8>;
 
@@ -246,7 +246,7 @@ use opt_bitvec.fold_bitvec;
 use opt_inline_effects.inline_effects;
 use opt_scan.mark_byte_scans;
 
-pub fn run_iir_opt_passes(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool<>, opt_level: u8)
+pub fn run_iir_opt_passes(unit: *IirUnit<.A = A, .allocator = alloc>, pool: *SemanticPool, opt_level: u8)
 where
     A :- Allocator,
     quote alloc: lift *A,

@@ -22,7 +22,7 @@ struct Call {
 
 derive Clone, Copy, Eq, Debug for Call;
 
-fn target(body: *BodyIr<>, expr: ExprId) -> ?DeclId {
+fn target(body: *BodyIr, expr: ExprId) -> ?DeclId {
     let v = BodyExprView<.body = body> { id: expr }
     v match {
         .constant(.function(d)) or .call(.function { decl: d, arguments: _ }) => d,
@@ -33,7 +33,7 @@ fn target(body: *BodyIr<>, expr: ExprId) -> ?DeclId {
     }
 }
 
-fn runtime_for(body: *BodyIr<>, expr: ExprId) -> luna_pool.RuntimeEnvId {
+fn runtime_for(body: *BodyIr, expr: ExprId) -> luna_pool.RuntimeEnvId {
     let v = BodyExprView<.body = body> { id: expr }
     v match {
         .call(.function { decl: _, arguments }) => arguments.runtime,
@@ -42,8 +42,8 @@ fn runtime_for(body: *BodyIr<>, expr: ExprId) -> luna_pool.RuntimeEnvId {
 }
 
 fn witness_is_ground(
-    pool: *luna_pool.SemanticPool<>,
-    body: *BodyIr<>,
+    pool: *luna_pool.SemanticPool,
+    body: *BodyIr,
     record: luna_body_ir.BodyWitnessRecord,
 ) -> bool {
     return false while not luna_pool.closed_identity(pool, record.subject.core, .env = record.subject.env);
@@ -58,7 +58,7 @@ fn witness_is_ground(
     true
 }
 
-fn ground_impl_callee(fc: *luna_fcu.Fcu<>, body: *BodyIr<>, site: Call) -> ?DeclId {
+fn ground_impl_callee(fc: *luna_fcu.Fcu, body: *BodyIr, site: Call) -> ?DeclId {
     let slot = site.witness?;
     let record = body.witness_of(slot)?;
     let impl_decl = record.kind match {
@@ -89,7 +89,7 @@ fn ground_impl_callee(fc: *luna_fcu.Fcu<>, body: *BodyIr<>, site: Call) -> ?Decl
 }
 
 impl Call {
-    fn read(body: *BodyIr<>, id: ExprId) -> !VerifyErr ?Self {
+    fn read(body: *BodyIr, id: ExprId) -> !VerifyErr ?Self {
         let v = BodyExprView<.body = body> { id: id }
         v match {
             .call(
@@ -145,7 +145,7 @@ impl Call {
         }
     }
 
-    fn instance_args(self, body: *BodyIr<>) -> !VerifyErr luna_body_ir.InstanceArgs {
+    fn instance_args(self, body: *BodyIr) -> !VerifyErr luna_body_ir.InstanceArgs {
         if self.witness is slot? do {
             let record = body.witness_of(slot).ok_or(VerifyErr.MissingWitness)!;
             return luna_body_ir.InstanceArgs { types: record.impl_subst, runtime: record.subject.env }
@@ -161,7 +161,7 @@ impl Call {
         self.arguments.len_usize() / self.indexed.select(2usize, 1usize)
             + self.receiver.is_some().select(1usize, 0usize);
 
-    fn argument(self, body: *BodyIr<>, ordinal: usize) -> !VerifyErr ExprId {
+    fn argument(self, body: *BodyIr, ordinal: usize) -> !VerifyErr ExprId {
         var index = ordinal;
         if self.receiver is r? do {
             return r while index == 0usize;
@@ -186,7 +186,7 @@ use luna_pool.{TermId, TypeRef}
 
 test dynamic_arguments_are_numbered_after_the_receiver {
     let owner = DeclId.new(0u32).unwrap();
-    var b = BodyIrBuilder<>.new(owner);
+    var b = BodyIrBuilder.new(owner);
     let t = TypeRef.pure_core(TermId.ty_u32);
     let recv = b.push_expr(RawOp.lit_u64, 17u64, t);
     let first = b.push_expr(RawOp.lit_u64, 3u64, t);

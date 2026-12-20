@@ -133,13 +133,13 @@ derive Clone, Copy, Eq, Debug for HostObserveReq;
 
 pub enum HostObserveReply {
     enum_layout { repr: luna_pool.EnumRepr, members: Vec<TermId> },
-    text(String<>),
+    text(String),
     symbol(SymId),
     ready(ComptimeVal),
     items(Vec<ComptimeVal>),
     groups(Vec<Vec<ComptimeVal>>),
-    bytecode(ComptimeBc<>),
-    observed_body { code: ComptimeBc<>, header: Digest128, body: Digest128 },
+    bytecode(ComptimeBc),
+    observed_body { code: ComptimeBc, header: Digest128, body: Digest128 },
     rejected(ComptimeErr),
     failed(DiagCode),
 }
@@ -170,7 +170,7 @@ fn values(args: Slice<TermId>) -> Vec<ComptimeVal> {
 }
 
 pub fn eval_tier0(
-    pool: *SemanticPool<>,
+    pool: *SemanticPool,
     body: *BodyIr<.A = A, .allocator = a>,
     args: Slice<TermId>,
     budget: *VmBudget,
@@ -196,8 +196,8 @@ pub fn eval_tier0(
 }
 
 pub fn eval_bytecode(
-    pool: *SemanticPool<>,
-    bc: *ComptimeBc<>,
+    pool: *SemanticPool,
+    bc: *ComptimeBc,
     args: Slice<TermId>,
     budget: *VmBudget,
     .workspace: ?*memo.ComptimeMemo = null,
@@ -214,7 +214,7 @@ pub fn eval_bytecode(
 }
 
 pub fn eval_body_comptime(
-    pool: *SemanticPool<>,
+    pool: *SemanticPool,
     body: *BodyIr<.A = A, .allocator = a>,
     args: Slice<TermId>,
     budget: *VmBudget,
@@ -251,7 +251,7 @@ pub fn eval_body_comptime(
 
 pub fn compile_body_to_bc(
     body: *BodyIr<.A = A, .allocator = a>,
-) -> !ComptimeErr ComptimeBc<> where A :- Allocator, quote a: lift *A {
+) -> !ComptimeErr ComptimeBc where A :- Allocator, quote a: lift *A {
     var code = bytecode.create(body.owner.*);
     let args = Vec<ComptimeVal>.new();
     let _ =

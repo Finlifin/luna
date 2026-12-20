@@ -40,7 +40,7 @@ fn ptr_attrs(pointer: bool, contract: ?u32) -> PointerParamAttrs {
     }
 }
 
-fn first(pool: *SemanticPool<>, term: TermId) -> !IirVerifyErr TermId {
+fn first(pool: *SemanticPool, term: TermId) -> !IirVerifyErr TermId {
     let raw = pool.extra_word(term, 0usize).ok_or(IirVerifyErr.MalformedTypeRef)!;
     TermId.from_raw(raw).ok_or(IirVerifyErr.MalformedTypeRef)
 }

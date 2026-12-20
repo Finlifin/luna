@@ -357,7 +357,7 @@ where
     -- depths. Both replay and lowering must discharge them in this order.
     pub fn instance_type(
         *self,
-        pool: *luna_pool.SemanticPool<>,
+        pool: *luna_pool.SemanticPool,
         ty: TypeRef,
         args: Slice<TypeRef>,
         .receiver: ?Tuple<DeclId, TypeRef> = null,

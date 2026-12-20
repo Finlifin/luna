@@ -25,7 +25,7 @@ struct Resolved {
 
 derive Clone, Copy for Resolved;
 
-fn item(pool: *SemanticPool<>, core: TermId, index: usize) -> !IirVerifyErr TermId {
+fn item(pool: *SemanticPool, core: TermId, index: usize) -> !IirVerifyErr TermId {
     let raw = pool.extra_word(core, index).ok_or(IirVerifyErr.MalformedTypeRef)!;
     let t = TermId.from_raw(raw).ok_or(IirVerifyErr.MalformedTypeRef)!;
     return error IirVerifyErr.MalformedTypeRef while not pool.contains(t);
@@ -33,7 +33,7 @@ fn item(pool: *SemanticPool<>, core: TermId, index: usize) -> !IirVerifyErr Term
 }
 
 impl AllocationContract {
-    fn defaulted(self, pool: *SemanticPool<>, recipe: TermId, env: RuntimeEnvId) -> !IirVerifyErr bool {
+    fn defaulted(self, pool: *SemanticPool, recipe: TermId, env: RuntimeEnvId) -> !IirVerifyErr bool {
         return error IirVerifyErr.PendingComptimeType while pool.tag_of(recipe) != RawTermTag.comptime_call
             or pool.extra_word(recipe, 0usize) != self.decider.raw_u32()
             or pool.extra_word(recipe, 2usize) != 0u32
@@ -50,7 +50,7 @@ impl AllocationContract {
         atom.kind == .global_singleton and atom.payload_a == self.default_allocator.raw_u32()
     }
 
-    fn resolve(self, pool: *SemanticPool<>, ty: TypeRef) -> !IirVerifyErr Resolved {
+    fn resolve(self, pool: *SemanticPool, ty: TypeRef) -> !IirVerifyErr Resolved {
         let outer = pool.tag_of(ty.core);
         let row = outer == RawTermTag.error_row;
         return Resolved {
@@ -131,7 +131,7 @@ impl AllocationContract {
 -- an argument of the current monomorphization. Checked callback
 -- guarantees likewise leave the callable ABI unchanged. Preserve
 -- ordinary type refinements through substitution.
-fn value_core(pool: *SemanticPool<>, term: TermId) -> !IirVerifyErr TermId {
+fn value_core(pool: *SemanticPool, term: TermId) -> !IirVerifyErr TermId {
     var core = term;
     for _ in 0usize..128usize {
         core = pool.callback_base(core);
@@ -144,7 +144,7 @@ fn value_core(pool: *SemanticPool<>, term: TermId) -> !IirVerifyErr TermId {
 }
 
 test runtime_carriers_discard_only_verified_reach_paths {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let pointer = pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
     let optional = pool.alloc_term(RawTermTag.optional, pointer.raw_u32());
     let test_words = [optional.raw_u32(), TermId.val_true.raw_u32()];

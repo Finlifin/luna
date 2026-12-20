@@ -262,7 +262,7 @@ impl:wire_tags BodyIr<.A = A, .allocator = alloc> where A :- Allocator, quote al
 }
 
 test anonymous_pattern_fields_and_decision_paths_are_ordinals {
-    var b = builder.BodyIrBuilder<>.new(tests.owner());
+    var b = builder.BodyIrBuilder.new(tests.owner());
     let lit = b.push_pattern(RawPatOp.lit_inline, builder.pack_sub(0u8, 1u32));
     let fields = [lit];
     let record = b.record_pattern(null, fields.as_slice()).unwrap();

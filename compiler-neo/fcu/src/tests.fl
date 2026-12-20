@@ -19,7 +19,7 @@ test fcu_pod_layouts_and_linear_guards {
     std.panic.assert_eq(desc.offset, 4096u64);
     std.panic.assert_eq(desc.entry_count, 128u64);
 
-    let fcu = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fcu = Fcu.new(TargetSpec.host_x86_64_linux());
     let pt = PerThread<fcu.ref>.new(0u8);
     std.panic.assert_eq(pt.tid, 0u8);
     let guard = InFlightGuard<fcu.ref>.begin(AnalUnit.new(2u16, 7u32), 1u8)! {
@@ -39,7 +39,7 @@ use slot.QueryErr;
 use verify_summary.SummaryErr;
 
 test guard_refuses_conflicting_claims {
-    let fcu = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fcu = Fcu.new(TargetSpec.host_x86_64_linux());
     let unit = AnalUnit.of(.fn_body, 2u32);
     let guard = InFlightGuard<fcu.ref>.begin(unit, 1u8)! {
         _ => std.panic.panic("first claim"),
@@ -56,7 +56,7 @@ test guard_refuses_conflicting_claims {
 }
 
 test distinct_rows_and_summary_slices {
-    let fcu = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    let fcu = Fcu.new(TargetSpec.host_x86_64_linux());
     let values = [2u32, 3u32, 2u32, 3u32];
     let rows = values.as_slice();
     std.panic.assert(luna_pool.ErrorRowId.from_term(fcu.ref.pool, TermId.val_empty_effect_row).is_none());
@@ -81,7 +81,7 @@ fn publish_declarations(dir: str) -> !FlimgErr void {
     let target = TargetSpec.host_x86_64_linux();
     let caller = AnalUnit.of(.fn_body, 1u32);
     let key = do {
-        var original = Fcu<>.new(target);
+        var original = Fcu.new(target);
         let name = original.ref.strings.intern("Payload")! {
             _ => return error FlimgErr.InvalidRecord,
         }
@@ -126,7 +126,7 @@ fn publish_declarations(dir: str) -> !FlimgErr void {
     }
 
     let path = flimg_path(dir, key);
-    var current = Fcu<>.new(target);
+    var current = Fcu.new(target);
     std
         .panic
         .assert(
@@ -251,9 +251,9 @@ test repeated_impl_rows_preserve_bucket_order {
 test arena_backed_mounted_pool {
     let path = std.fmt.format("/tmp/luna-arena-{}.flimg", std.process.id());
     let target = TargetSpec.host_x86_64_linux();
-    var arena = ArenaAllocator<>.new();
+    var arena = ArenaAllocator.new();
     let digest = do {
-        var producer = Fcu<.A = ArenaAllocator<>, .allocator = arena.ref>.new(target).unwrap();
+        var producer = Fcu<.A = ArenaAllocator, .allocator = arena.ref>.new(target).unwrap();
         let decl = producer.ref.decls.add();
         std
             .panic
@@ -268,7 +268,7 @@ test arena_backed_mounted_pool {
             );
         producer.export_flimg(PackageId.new(1u16).unwrap(), path.as_str()).unwrap()
     }
-    var consumer = Fcu<.A = ArenaAllocator<>, .allocator = arena.ref>.new(target).unwrap();
+    var consumer = Fcu<.A = ArenaAllocator, .allocator = arena.ref>.new(target).unwrap();
     consumer.mount_upstream_flimg(path.as_str(), digest)! {
         _ => std.panic.panic("mount arena"),
     }

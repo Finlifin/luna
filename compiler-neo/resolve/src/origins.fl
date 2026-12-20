@@ -71,7 +71,7 @@ fn original(
     current
 }
 
-pub fn restore_expansion_diagnostics(diags: *Vec<CompilerDiag<>>, records: Slice<ExpansionRecord>)
+pub fn restore_expansion_diagnostics(diags: *Vec<CompilerDiag>, records: Slice<ExpansionRecord>)
 where
     outcomes
         modify(diags)

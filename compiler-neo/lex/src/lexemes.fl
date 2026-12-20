@@ -13,11 +13,11 @@ use token.{TokenId, TokenKind, token_symbol_name}
 typealias K = TokenKind;
 
 fn check_kinds(source: str, expected: Array<TokenKind, N>) where N: usize {
-    var map = SourceMap<>.new();
+    var map = SourceMap.new();
     let file = map.add("lexemes.fl", source)! {
         _ => std.panic.panic("source"),
     }
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     let tokens = read_tokens<map.ref, file>(strings.ref)! {
         _ => std.panic.panic("lex"),
     }

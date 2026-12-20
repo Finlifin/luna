@@ -205,8 +205,8 @@ test borrowed_dynamic_view_passes_the_original_address {
 
 fn check_receiver(pointer_value: bool, borrow: bool) {
     let view = borrow and not pointer_value;
-    var pool = SemanticPool<>.new();
-    var strings = StringPool<>.new();
+    var pool = SemanticPool.new();
+    var strings = StringPool.new();
     var info = CodegenInfo {
         strings: strings.ref,
         declarations: Vec<CodegenDecl>.new(),
@@ -288,14 +288,14 @@ fn check_receiver(pointer_value: bool, borrow: bool) {
 
     let call = u.encode(args.as_slice(), method.as_slice());
     u.root = u.append(RawIirOp.dyn_call, call, u.return_ty, env, span);
-    var units = Vec<IirUnit<>>.new();
+    var units = Vec<IirUnit>.new();
     units.push(u);
     let backend = LlvmBackend.open().unwrap();
     var cfg = tests.config(0u8, .native_object);
     cfg.info = info.ref;
 
     let plan = CguPlan.build(units, cfg, pool.ref);
-    var world = PoolLayoutWorld<>.new(pool.ref);
+    var world = PoolLayoutWorld.new(pool.ref);
     for j in 0u8..2u8 {
         cfg.opt_level = j * 2u8;
         let api = backend.api().unwrap();

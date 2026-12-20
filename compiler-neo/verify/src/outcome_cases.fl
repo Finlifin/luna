@@ -13,7 +13,7 @@ use std.prelude.*;
 
 -- Only addresses of inline fields preserve a formal's storage.
 -- Loading a pointer out of that storage introduces another origin.
-fn formal_path(body: *BodyIr<>, id: ExprId, depth: u32) -> ?Place {
+fn formal_path(body: *BodyIr, id: ExprId, depth: u32) -> ?Place {
     return null while depth > Place.MAX_DEPTH;
     let view = BodyExprView<.body = body> { id: id }
     view match {
@@ -36,7 +36,7 @@ fn formal_path(body: *BodyIr<>, id: ExprId, depth: u32) -> ?Place {
     }
 }
 
-fn projection(body: *BodyIr<>, id: ExprId) -> ?Place {
+fn projection(body: *BodyIr, id: ExprId) -> ?Place {
     let load = BodyExprView<.body = body> { id: id }
     let .memory(.unary { op: .read_ptr, value }) = load else { return null; }
     let path = formal_path(body, value, 0u32)?;
@@ -52,7 +52,7 @@ struct Snapshots {
     changed: Vec<bool> = Vec<bool>.new(),
 }
 
-fn observing(body: *BodyIr<>, id: ExprId, fc: ?*Fcu<>) -> bool {
+fn observing(body: *BodyIr, id: ExprId, fc: ?*Fcu) -> bool {
     return true while body.op_of(id) == RawOp.address_of;
     return false while not memory_effects.preserves_entry(body, id);
     let resolved = calls.Call.read(body, id)! {
@@ -68,7 +68,7 @@ fn observing(body: *BodyIr<>, id: ExprId, fc: ?*Fcu<>) -> bool {
     memory_effects.read_only_contract(draft.ref)
 }
 
-fn changed_reads(body: *BodyIr<>, graph: *Cfg, fc: ?*Fcu<>) -> Vec<bool> {
+fn changed_reads(body: *BodyIr, graph: *Cfg, fc: ?*Fcu) -> Vec<bool> {
     var changed = Vec<bool>.new();
     return changed while not body.ops_slice().contains(RawOp.address_of.ref);
     var seen = Vec<u64>.new();
@@ -131,7 +131,7 @@ fn changed_reads(body: *BodyIr<>, graph: *Cfg, fc: ?*Fcu<>) -> Vec<bool> {
     changed
 }
 
-fn snapshots(body: *BodyIr<>, graph: *Cfg, fc: ?*Fcu<>) -> Snapshots {
+fn snapshots(body: *BodyIr, graph: *Cfg, fc: ?*Fcu) -> Snapshots {
     var saved = Snapshots { changed: changed_reads(body, graph, fc) }
     for _ in 0usize..body.locals_slice().len() {
         saved.fields.push(null);
@@ -191,7 +191,7 @@ derive Clone, Copy, Eq for Operand;
 -- Only use abstract observations in structural contract comparison.
 -- The publishing side authenticates eligible declarations in the HIR.
 -- The applying side must match the exact published identity and place.
-fn observed(body: *BodyIr<>, id: ExprId, encoding: *Encoding) -> ?Place {
+fn observed(body: *BodyIr, id: ExprId, encoding: *Encoding) -> ?Place {
     let checked = calls.Call.read(body, id)! {
         _ => return null,
     }
@@ -217,7 +217,7 @@ fn observed(body: *BodyIr<>, id: ExprId, encoding: *Encoding) -> ?Place {
     path
 }
 
-fn operand(body: *BodyIr<>, id: ExprId, saved: ?*Snapshots, depth: u32, encoding: ?*Encoding) -> ?Operand {
+fn operand(body: *BodyIr, id: ExprId, saved: ?*Snapshots, depth: u32, encoding: ?*Encoding) -> ?Operand {
     let v = BodyExprView<.body = body> { id: id }
     return null while depth >= 4u32;
     v match {
@@ -326,7 +326,7 @@ impl Predicate {
 }
 
 fn relation(
-    body: *BodyIr<>,
+    body: *BodyIr,
     id: ExprId,
     depth: u32,
     .saved: ?*Snapshots = null,
@@ -365,9 +365,9 @@ fn relation(
 -- Supplying the pool for this purpose must not authorize spec calls or
 -- synthesize bounds from arbitrary conditional expressions.
 fn local_relation(
-    body: *BodyIr<>,
+    body: *BodyIr,
     id: ExprId,
-    pool: ?*luna_pool.SemanticPool<>,
+    pool: ?*luna_pool.SemanticPool,
     .saved: ?*Snapshots = null,
 ) -> ?Predicate {
     let source? = pool else { return relation(body, id, 0u32, .saved = saved); }
@@ -376,12 +376,12 @@ fn local_relation(
 }
 
 fn assume(
-    body: *BodyIr<>,
+    body: *BodyIr,
     id: ExprId,
     yes: bool,
     facts: *Vec<Predicate>,
     depth: u32,
-    pool: ?*luna_pool.SemanticPool<>,
+    pool: ?*luna_pool.SemanticPool,
     .saved: ?*Snapshots = null,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 64u32 or facts.len() >= 65536usize;
@@ -398,11 +398,11 @@ fn assume(
 }
 
 fn truth(
-    body: *BodyIr<>,
+    body: *BodyIr,
     id: ExprId,
     facts: Slice<Predicate>,
     depth: u32,
-    pool: ?*luna_pool.SemanticPool<>,
+    pool: ?*luna_pool.SemanticPool,
 ) -> ?bool {
     return null while depth >= 64u32;
     let v = BodyExprView<.body = body> { id: id }
@@ -422,7 +422,7 @@ fn truth(
 
 -- Discriminants use the same ordinals as the projection recipe. An
 -- unknown pattern cannot exclude an alternative.
-fn arm_tag(body: *BodyIr<>, id: luna_body_ir.PatId) -> !VerifyErr ?u32 {
+fn arm_tag(body: *BodyIr, id: luna_body_ir.PatId) -> !VerifyErr ?u32 {
     let node = pattern_tree.Node.read(body, id)!;
     node.op match {
         .optional_present => 1u32,
@@ -449,12 +449,12 @@ struct Entry {
     bindings: Vec<contracts.Binding> = Vec<contracts.Binding>.new(),
     choices: Vec<Place> = Vec<Place>.new(),
     saved: Snapshots = Snapshots {},
-    pool: ?*luna_pool.SemanticPool<> = null,
+    pool: ?*luna_pool.SemanticPool = null,
     facts: Vec<Predicate> = Vec<Predicate>.new(),
 }
 
 impl Entry {
-    fn new(body: *BodyIr<>, .pool: ?*luna_pool.SemanticPool<> = null) -> !VerifyErr Self {
+    fn new(body: *BodyIr, .pool: ?*luna_pool.SemanticPool = null) -> !VerifyErr Self {
         var entry = Self { pool: pool }
         let pre = body.contracts.requires_exprs.*;
         for i in 0usize..pre.len_usize() {
@@ -467,7 +467,7 @@ impl Entry {
     -- discriminant. A match on a later load or mutable local does not.
     fn choose(
         *self,
-        body: *BodyIr<>,
+        body: *BodyIr,
         source: ExprId,
         index: luna_body_ir.MatchPlanIdx,
         child: ExprId,
@@ -509,7 +509,7 @@ impl Entry {
     -- snapshots saved before any possible mutation of their storage.
     fn prior_branches(
         *self,
-        body: *BodyIr<>,
+        body: *BodyIr,
         statements: luna_base.ExtraSlice,
         child: ExprId,
     ) -> !VerifyErr void {
@@ -528,7 +528,7 @@ impl Entry {
         }
     }
 
-    fn at_site(*self, body: *BodyIr<>, graph: *Cfg, id: ExprId) -> !VerifyErr void {
+    fn at_site(*self, body: *BodyIr, graph: *Cfg, id: ExprId) -> !VerifyErr void {
         self.in_fallback.* = self.excluded_at.* == id;
         self.choices.clear();
         var arms = Vec<ExprId>.new();
@@ -571,7 +571,7 @@ impl Entry {
 
     fn append(
         *self,
-        body: *BodyIr<>,
+        body: *BodyIr,
         id: ExprId,
         out: *Vec<Fact>,
         depth: u32,
@@ -614,8 +614,8 @@ impl Entry {
 }
 
 fn collect(
-    pool: ?*luna_pool.SemanticPool<>,
-    body: *BodyIr<>,
+    pool: ?*luna_pool.SemanticPool,
+    body: *BodyIr,
     id: ExprId,
     out: *Vec<Fact>,
     depth: u32,
@@ -633,8 +633,8 @@ fn intersection(a: Place, b: Place) -> ?Place {
 -- A caller must account for every possible effect. To allow an operation
 -- in the implementation we must prove that every applicable case permits it.
 fn alternative(
-    pool: ?*luna_pool.SemanticPool<>,
-    body: *BodyIr<>,
+    pool: ?*luna_pool.SemanticPool,
+    body: *BodyIr,
     id: ExprId,
     out: *Vec<Fact>,
     depth: u32,
@@ -694,7 +694,7 @@ struct Split {
 
 derive Clone, Copy for Split;
 
-fn split(body: *BodyIr<>) -> ?Split {
+fn split(body: *BodyIr) -> ?Split {
     let list = body.contracts.outcomes_exprs.*;
     return null while list.len != 1u32;
     let root = contracts.extra_expr(body, list, 0usize)! {
@@ -739,14 +739,14 @@ struct Encoding {
     choices: bool = true,
     methods: Slice<luna_base.DeclId> = Slice<luna_base.DeclId>.empty(),
     external: bool = false,
-    pool: *luna_pool.SemanticPool<>,
+    pool: *luna_pool.SemanticPool,
     inputs: Slice<Place> = Slice<Place>.empty(),
     call: ?calls.Call = null,
     facts: Slice<Predicate> = Slice<Predicate>.empty(),
 }
 
 impl Encoding {
-    fn layout_parameter(*self, body: *BodyIr<>, ty: TypeRef) -> ?u32 {
+    fn layout_parameter(*self, body: *BodyIr, ty: TypeRef) -> ?u32 {
         if self.call.* is site? do {
             let args = site.instance_args(body)! {
                 _ => return null,
@@ -764,7 +764,7 @@ impl Encoding {
     }
 }
 
-fn encode_operand(body: *BodyIr<>, value: Operand, encoding: *Encoding, out: *Vec<u32>) -> bool {
+fn encode_operand(body: *BodyIr, value: Operand, encoding: *Encoding, out: *Vec<u32>) -> bool {
     let inputs = encoding.inputs.*;
     value match {
         .param(slot) => {
@@ -828,7 +828,7 @@ struct Limit {
     ceiling: ExprId,
 }
 
-fn tail_value(body: *BodyIr<>, id: ExprId) -> ?ExprId {
+fn tail_value(body: *BodyIr, id: ExprId) -> ?ExprId {
     let value = BodyExprView<.body = body> { id: id }
     if value is .control_flow(.block { statements, result, ... }) do {
         return null while not statements.is_empty();
@@ -837,7 +837,7 @@ fn tail_value(body: *BodyIr<>, id: ExprId) -> ?ExprId {
     id
 }
 
-fn immutable_value(body: *BodyIr<>, id: ExprId, bindings: luna_base.ExtraSlice) -> ?ExprId {
+fn immutable_value(body: *BodyIr, id: ExprId, bindings: luna_base.ExtraSlice) -> ?ExprId {
     let value = BodyExprView<.body = body> { id: id }
     let .local_read(slot) = value else { return id; }
     let row = body.locals_slice().get(slot.index())?;
@@ -854,7 +854,7 @@ fn immutable_value(body: *BodyIr<>, id: ExprId, bindings: luna_base.ExtraSlice) 
     null
 }
 
-fn lower_limit(body: *BodyIr<>, id: ExprId, encoding: *Encoding) -> ?Limit {
+fn lower_limit(body: *BodyIr, id: ExprId, encoding: *Encoding) -> ?Limit {
     return null while body.ty_of(id)?.core != TermId.ty_usize;
     var bindings = luna_base.ExtraSlice.EMPTY;
     var select = id;
@@ -892,7 +892,7 @@ fn lower_limit(body: *BodyIr<>, id: ExprId, encoding: *Encoding) -> ?Limit {
     Limit { exception: exception, source: base, ceiling: limit }
 }
 
-fn encode_limit(body: *BodyIr<>, id: ExprId, outer: *Encoding, out: *Vec<u32>) -> bool {
+fn encode_limit(body: *BodyIr, id: ExprId, outer: *Encoding, out: *Vec<u32>) -> bool {
     return false while not outer.choices.* or outer.external.*;
     let context = Encoding {
         choices: false,
@@ -923,7 +923,7 @@ fn encode_limit(body: *BodyIr<>, id: ExprId, outer: *Encoding, out: *Vec<u32>) -
     true
 }
 
-fn encode_condition(body: *BodyIr<>, id: ExprId, out: *Vec<u32>, depth: u32, encoding: *Encoding) -> bool {
+fn encode_condition(body: *BodyIr, id: ExprId, out: *Vec<u32>, depth: u32, encoding: *Encoding) -> bool {
     return false while depth >= 64u32 or out.len() >= 4096usize;
     let view = BodyExprView<.body = body> { id: id }
     if view is .arithmetic(.binary { op, left, right }) do {
@@ -955,10 +955,10 @@ fn encode_condition(body: *BodyIr<>, id: ExprId, out: *Vec<u32>, depth: u32, enc
 -- end of true facts. The portable summary remains their conservative
 -- union and never receives this directory or any local declaration ID.
 pub fn conditional_effects(
-    pool: *luna_pool.SemanticPool<>,
-    body: *BodyIr<>,
+    pool: *luna_pool.SemanticPool,
+    body: *BodyIr,
     methods: Slice<luna_base.DeclId>,
-    symbolic: ?*BodyIr<>,
+    symbolic: ?*BodyIr,
 ) -> !VerifyErr Vec<u32> {
     var out = Vec<u32>.new();
     let branches? = split(body) else { return out; }
@@ -1017,7 +1017,7 @@ struct Recipe {
 }
 
 impl Recipe {
-    fn same(*self, body: *BodyIr<>, id: ExprId, encoding: *Encoding) -> bool {
+    fn same(*self, body: *BodyIr, id: ExprId, encoding: *Encoding) -> bool {
         var out = Vec<u32>.new();
         let expected = self.words.*;
         return false while not encode_condition(body, id, out.ref, 0u32, encoding)
@@ -1031,7 +1031,7 @@ impl Recipe {
     -- For M = if P or X > Y { Y } else { X }, not P implies M <= X.
     -- Thus L < M implies (P and L < MAX) or L < X. Likewise, a
     -- subtraction may be widened only after L <= M has been proved.
-    fn upper_bound(*self, body: *BodyIr<>, id: ExprId, encoding: *Encoding) -> bool {
+    fn upper_bound(*self, body: *BodyIr, id: ExprId, encoding: *Encoding) -> bool {
         let root = BodyExprView<.body = body> { id: id }
         let .arithmetic(.binary { op, left, right }) = root else { return false; }
         var lhs = left;
@@ -1106,7 +1106,7 @@ impl Recipe {
 
     -- A conjunction implies each of its conjuncts. A disjunction
     -- implies neither operand unless the path excludes the other.
-    fn implied(*self, body: *BodyIr<>, id: ExprId, encoding: *Encoding, depth: u32) -> bool {
+    fn implied(*self, body: *BodyIr, id: ExprId, encoding: *Encoding, depth: u32) -> bool {
         return false while depth >= 64u32 or self.fuel.* == 0u32;
         self.fuel.* -= 1u32;
         if depth != 0u32 {
@@ -1140,7 +1140,7 @@ impl Recipe {
 -- Calls and stores invalidate observations of memory, including
 -- spec projections on otherwise immutable pointers. Only value
 -- parameters whose slots were never exposed can still be compared.
-fn stable_condition(body: *BodyIr<>, id: ExprId, depth: u32) -> bool {
+fn stable_condition(body: *BodyIr, id: ExprId, depth: u32) -> bool {
     return false while depth >= 64u32;
     let v = BodyExprView<.body = body> { id: id }
     if v is .arithmetic(.binary { op, left, right }) do {
@@ -1158,8 +1158,8 @@ fn stable_condition(body: *BodyIr<>, id: ExprId, depth: u32) -> bool {
 -- immutable formals used by the condition. A computed actual cannot
 -- prove any field or scalar equality but may be unused by the guard.
 fn forwarding(
-    fc: *Fcu<>,
-    body: *BodyIr<>,
+    fc: *Fcu,
+    body: *BodyIr,
     site: calls.Call,
     facts: Slice<Predicate>,
     at_entry: bool,
@@ -1245,11 +1245,11 @@ struct Bounds {
 impl Bounds {
     fn prepare(
         *self,
-        body: *BodyIr<>,
+        body: *BodyIr,
         graph: *Cfg,
         declared: Slice<Fact>,
-        .fc: ?*Fcu<> = null,
-        .pool: ?*luna_pool.SemanticPool<> = null,
+        .fc: ?*Fcu = null,
+        .pool: ?*luna_pool.SemanticPool = null,
     ) -> !VerifyErr void {
         let list = body.contracts.outcomes_exprs.*;
         for i in 0usize..list.len_usize() {
@@ -1269,7 +1269,7 @@ impl Bounds {
 
     fn install(
         *self,
-        body: *BodyIr<>,
+        body: *BodyIr,
         graph: *Cfg,
         site: ExprId,
         out: *Vec<Fact>,
@@ -1309,9 +1309,9 @@ use luna_pool.{RawTermTag, TypeRef}
 use passes.CleanupSite;
 
 fn conditional_write(when_true: ?bool, required: ?bool) -> !VerifyErr void {
-    var fc = Fcu<>.new(TargetSpec.host_x86_64_linux());
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let decl = fc.ref.decls.add();
-    var b = BodyIrBuilder<>.new(decl);
+    var b = BodyIrBuilder.new(decl);
     let ptr = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32()));
     let bit = TypeRef.pure_core(TermId.ty_bool);
     let effects = TypeRef.pure_core(TermId.ty_memory_effect);

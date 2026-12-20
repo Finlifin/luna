@@ -94,7 +94,7 @@ impl:workspace_graph Graph {
     fn workspace(
         *self,
         root: SymId,
-        ws: UmbrellaManifest<>,
+        ws: UmbrellaManifest,
         has_root: bool,
     ) -> !ManifestErr OrderedSet<SymId> {
         self.umbrella.* = root;

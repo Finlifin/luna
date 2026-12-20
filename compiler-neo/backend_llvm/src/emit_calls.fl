@@ -51,7 +51,7 @@ impl:calls Writer {
         let key = u.callee_for(id);
 
         var conv = luna_iir.CallConv.c_abi;
-        var name = String<>.new();
+        var name = String.new();
         var link = module.decl(c.target);
         if key is k? do {
             name = module.symbol(k);
@@ -291,7 +291,7 @@ impl:references FnCtx {
         let key = u.callee_for(id);
         let conv = if key is k? do { m.link(k).call_conv } else { m.import_convention(decl) }
 
-        let name = if key is k? do { m.symbol(k) } else { String<>.from_str(m.name(decl)) }
+        let name = if key is k? do { m.symbol(k) } else { String.from_str(m.name(decl)) }
         let ret = m.child(sig, 0usize)!;
         let k = m.kind(ret)!;
         let count = m.pool.*.extra_word(sig, 1usize).ok_or(LlvmBackendErr.VerificationFailed)!;

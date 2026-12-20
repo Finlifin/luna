@@ -82,8 +82,8 @@ impl LlvmBackend {
     fn compile(
         *self,
         cfg: *CodegenConfig,
-        .cgu: ?*CguUnit<> = null,
-        .pool: ?*SemanticPool<> = null,
+        .cgu: ?*CguUnit = null,
+        .pool: ?*SemanticPool = null,
         .runtime: bool = false,
     ) -> !LlvmBackendErr Vec<u8> {
         let api = self.api()!;
@@ -141,8 +141,8 @@ impl CodegenBackend for LlvmBackend {
 
     fn compile_cgu(
         *self,
-        cgu: *CguUnit<>,
-        pool: *SemanticPool<>,
+        cgu: *CguUnit,
+        pool: *SemanticPool,
         cfg: *CodegenConfig,
     ) -> !LlvmBackendErr Vec<u8> {
         return self.compile_cont_runtime(cfg) while cgu.kind.* == .continuation_runtime;

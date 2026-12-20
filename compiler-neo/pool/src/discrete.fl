@@ -319,7 +319,7 @@ fn put(words: *Vec<u32>, value: u128, count: usize) {
 }
 
 impl EncodingTable {
-    pub fn freeze(*self, pool: *SemanticPool<>, base: TermId) -> ?EnumRepr {
+    pub fn freeze(*self, pool: *SemanticPool, base: TermId) -> ?EnumRepr {
         let width = self.width.*;
         let count = limbs(width);
         var has_range = false;
@@ -560,7 +560,7 @@ impl CaptureFields {
     }
 }
 
-fn bit_value(pool: *SemanticPool<>, term: TermId) -> ?Tuple<u128, u32> {
+fn bit_value(pool: *SemanticPool, term: TermId) -> ?Tuple<u128, u32> {
     return null while not pool.contains(term) or pool.tag_of(term) != .val_bitvec;
     let width = pool.extra_word(term, 0usize)?;
     return null while width == 0u32 or width > 128u32;
@@ -569,7 +569,7 @@ fn bit_value(pool: *SemanticPool<>, term: TermId) -> ?Tuple<u128, u32> {
     (value, width)
 }
 
-fn int_or_bit_value(pool: *SemanticPool<>, term: TermId, expected_width: u32) -> ?u128 {
+fn int_or_bit_value(pool: *SemanticPool, term: TermId, expected_width: u32) -> ?u128 {
     return null while not pool.contains(term) or expected_width == 0u32 or expected_width > 128u32;
     let limit = low_bits(expected_width);
     pool.tag_of(term) match {
@@ -603,7 +603,7 @@ impl EnumRepr {
     -- Rebuild the representation once for both static initializers
     -- and function-local constants. The trailer cannot change the tag
     -- or override the initializer for any declared field.
-    pub fn frozen_word(self, pool: *SemanticPool<>, term: TermId) -> ?u128 {
+    pub fn frozen_word(self, pool: *SemanticPool, term: TermId) -> ?u128 {
         return null while not pool.contains(term) or pool.tag_of(term) != .val_nominal;
         let index = pool.extra_word(term, 1usize)?;
         let count = pool.extra_word(term, 2usize)?.as(usize);
@@ -638,7 +638,7 @@ impl EnumRepr {
 }
 
 test frozen_discrete_residue_cannot_overwrite_declared_bits {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     var table = EncodingTable.new(8u32).unwrap();
     std.panic.assert(table.append(BitEncoding { mask: 128u128, value: 128u128, captures: 63u128 }));
     let repr = table.freeze(pool.ref, TermId.ty_u8).unwrap();
@@ -678,7 +678,7 @@ test discrete_range_encodings_check_overlaps_cardinality_and_roundtrip {
     std.panic.assert(cube_high.overlaps(BitEncoding.range(8u32, 8u128, 12u128).unwrap()));
 
     -- Exhaustive fixed + range on u8, and non-exhaustive SymId-like 32-bit range.
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     var full = EncodingTable.new(8u32).unwrap();
     std.panic.assert(full.append(BitEncoding.fixed(8u32, 0u128).unwrap()));
     std.panic.assert(not full.append(BitEncoding.range(8u32, 0u128, 10u128).unwrap()));

@@ -17,7 +17,7 @@ pub enum DeriveErr {
 derive Clone, Copy, Eq, Debug for DeriveErr;
 
 struct Expansion {
-    out: FileHir<>,
+    out: FileHir,
     next: u32,
     span: ItemRelSpan,
     seed: Digest128,
@@ -107,13 +107,7 @@ impl Expansion {
         e
     }
 
-    fn copy_node(
-        *self,
-        src: *FileHir<>,
-        id: HirNodeId,
-        parent: DeclId,
-        depth: u32,
-    ) -> !DeriveErr HirNodeId {
+    fn copy_node(*self, src: *FileHir, id: HirNodeId, parent: DeclId, depth: u32) -> !DeriveErr HirNodeId {
         return error DeriveErr.LimitExceeded while depth >= 256u32;
         var node = src.node(id).ok_or(DeriveErr.InvalidTemplate)!;
         var children = Vec<HirNodeId>.new();
@@ -209,12 +203,7 @@ pub struct Derivation {
 derive Clone, Copy for Derivation;
 
 impl Derivation {
-    pub fn instantiate(
-        self,
-        site: *FileHir<>,
-        strategy_source: *FileHir<>,
-        start: u32,
-    ) -> !DeriveErr FileHir<> {
+    pub fn instantiate(self, site: *FileHir, strategy_source: *FileHir, start: u32) -> !DeriveErr FileHir {
         let origin = site.diag_span(self.trait_head).ok_or(DeriveErr.InvalidTemplate)!;
         let span = ItemRelSpan.direct(origin.start, origin.len).ok_or(DeriveErr.InvalidTemplate)!;
         var owner = self.application;
@@ -222,7 +211,7 @@ impl Derivation {
             or self.strategy.item_tag != .deriver_def;
         let strategy_hash = combine(self.strategy.header_hash, self.strategy.body_hash, self.ordinal);
         var instance = Expansion {
-            out: FileHir<>.new(site.pkg.*, site.file.*, owner.module),
+            out: FileHir.new(site.pkg.*, site.file.*, owner.module),
             next: start,
             span: span,
             seed: combine(owner.header_hash, strategy_hash, self.ordinal),
@@ -315,7 +304,7 @@ impl Derivation {
 }
 
 test derive_instantiation_relocates_owners_and_typed_edges {
-    var strings = luna_base.StringPool<>.new();
+    var strings = luna_base.StringPool.new();
     let file =
         regression
             .build(

@@ -21,7 +21,7 @@ use sources.PackageSources;
 use std.prelude.*;
 use vfs_kit.Vfs;
 
-fn sym(pool: *StringPool<>, text: str) -> SymId {
+fn sym(pool: *StringPool, text: str) -> SymId {
     pool.intern(text)! {
         _ => std.panic.panic("symbol"),
     }
@@ -29,34 +29,34 @@ fn sym(pool: *StringPool<>, text: str) -> SymId {
 
 fn build(
     packages: Slice<PackageSources>,
-    sources: *SourceMap<>,
-    strings: *StringPool<>,
-) -> !ResolveErr PackageSetBase<> {
+    sources: *SourceMap,
+    strings: *StringPool,
+) -> !ResolveErr PackageSetBase {
     build_package_set_base(packages, sources, strings)# {
         emit_diag(_) => {},
     }
 }
 
 fn build_hot(
-    base: *PackageSetBase<>,
+    base: *PackageSetBase,
     packages: Slice<PackageSources>,
-    sources: *SourceMap<>,
-    strings: *StringPool<>,
-) -> !ResolveErr ResolvedPackageSet<> {
+    sources: *SourceMap,
+    strings: *StringPool,
+) -> !ResolveErr ResolvedPackageSet {
     extend_package_set(base, packages, sources, strings)# {
         emit_diag(_) => {},
     }
 }
 
-fn child(tree: *ModuleTree<>, parent: ModuleId, name: SymId) -> ModuleId {
+fn child(tree: *ModuleTree, parent: ModuleId, name: SymId) -> ModuleId {
     let .module_ref(module) = tree.local(parent, name).unwrap().target else { std.panic.panic("child"); }
     module
 }
 
 test modules_use_vfs_and_exact_negative_dependencies {
-    var sources = SourceMap<>.new();
-    var strings = StringPool<>.new();
-    var fs = Vfs<>.new();
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
+    var fs = Vfs.new();
     let paths = ["src/api/user.fl", "src/lib.fl", "src/api/mod.fl", "src/api/provider.fl"];
     let files =
         [
@@ -117,8 +117,8 @@ test modules_use_vfs_and_exact_negative_dependencies {
 }
 
 test forbid_public_glob {
-    var sources = SourceMap<>.new();
-    var strings = StringPool<>.new();
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
     let entry = sources.add("lib.fl", "pub mod api {} pub use api.*;");
     let packages = [PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "app"), entry)];
     std
@@ -129,8 +129,8 @@ test forbid_public_glob {
 }
 
 test implicit_preludes_skip_self_and_std {
-    var sources = SourceMap<>.new();
-    var strings = StringPool<>.new();
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
     let names = ["attrs", "verification", "builtin", "meta", "build", "std"];
     let fields = ["a", "b", "c", "d", "e", "f"];
     var inputs = Vec<PackageSources>.new();
@@ -172,8 +172,8 @@ test implicit_preludes_skip_self_and_std {
 }
 
 test hot_extension_preserves_decl_and_scope_ids {
-    var sources = SourceMap<>.new();
-    var strings = StringPool<>.new();
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
     let upstream = PackageId.new(0u16).unwrap();
     let app = PackageId.new(1u16).unwrap();
     let up = sources.add("dep/lib.fl", "pub const value = 1; pub mod nested { pub const field = 2; }");
@@ -221,8 +221,8 @@ test hot_extension_preserves_decl_and_scope_ids {
 }
 
 test expand_before_registering_items {
-    var sources = SourceMap<>.new();
-    var strings = StringPool<>.new();
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
     let content =
         "define one 1 { pub const \$0 = 1; } \$one generated const text = "
         "@builtin.include_str(\"package.fl\");";
@@ -245,8 +245,8 @@ test expand_before_registering_items {
 }
 
 test expanded_public_glob_is_still_forbidden {
-    var sources = SourceMap<>.new();
-    var strings = StringPool<>.new();
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
     let file = sources.add("lib.fl", "define exports 1 { pub use \$0.*; } pub mod api {} \$exports api");
     let inputs = [PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "demo"), file)];
     std
@@ -263,19 +263,19 @@ use source_map.FileId;
 
 fn single_file(
     ast: *AstTree<map, file>,
-    strings: *StringPool<>,
+    strings: *StringPool,
     pkg: PackageId,
     name: SymId,
     code: *u16,
-) -> !ResolveErr ResolvedPackageSet<> where quote map: *SourceMap, quote file: FileId {
+) -> !ResolveErr ResolvedPackageSet where quote map: *SourceMap, quote file: FileId {
     resolve_file(ast, strings, pkg, name)# {
         emit_diag(d) => code.* = d.code.number,
     }
 }
 
 test package_requires_the_declared_module_and_parent {
-    var sources = SourceMap<>.new();
-    var strings = StringPool<>.new();
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
     let pkg = PackageId.new(0u16).unwrap();
     let name = sym(strings.ref, "example");
     let file = sources.add("lib.fl", "pub mod absent;");
@@ -293,8 +293,8 @@ test package_requires_the_declared_module_and_parent {
 }
 
 test single_file_recovers_missing_imports {
-    var sources = SourceMap<>.new();
-    var strings = StringPool<>.new();
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
     let pkg = PackageId.new(0u16).unwrap();
     let name = sym(strings.ref, "example");
     let file =
@@ -331,8 +331,8 @@ test single_file_recovers_missing_imports {
 }
 
 test visibility_and_glob_identity {
-    var sources = SourceMap<>.new();
-    var strings = StringPool<>.new();
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
     let pkg = PackageId.new(0u16).unwrap();
     let name = sym(strings.ref, "test_pkg");
     let source =
@@ -372,8 +372,8 @@ test visibility_and_glob_identity {
 }
 
 test malformed_file_stops_package_assembly {
-    var sources = SourceMap<>.new();
-    var strings = StringPool<>.new();
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
     let file = sources.add("lib.fl", "pub fn broken( {");
     let inputs = [PackageSources.new(PackageId.new(0u16).unwrap(), sym(strings.ref, "demo"), file)];
     std
@@ -382,8 +382,8 @@ test malformed_file_stops_package_assembly {
 }
 
 test nested_items_have_distinct_owners_without_extra_bindings {
-    var sources = SourceMap<>.new();
-    var strings = StringPool<>.new();
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
     let pkg = PackageId.new(0u16).unwrap();
     let name = sym(strings.ref, "example");
     let input =
@@ -453,8 +453,8 @@ test nested_items_have_distinct_owners_without_extra_bindings {
 }
 
 test aliases_and_item_order_never_replace_the_original_path {
-    var sources = SourceMap<>.new();
-    var strings = StringPool<>.new();
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
     let pkg = PackageId.new(0u16).unwrap();
     let name = sym(strings.ref, "pkg");
     let before = sources.add("lib.fl", "mod api { pub const entry = 1; } pub use api.entry as old_name;");
@@ -481,8 +481,8 @@ test aliases_and_item_order_never_replace_the_original_path {
 }
 
 test qualified_access_does_not_export_globs_or_enclosing_names {
-    var sources = SourceMap<>.new();
-    var strings = StringPool<>.new();
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
     let pkg = PackageId.new(0u16).unwrap();
     let file =
         sources
@@ -517,8 +517,8 @@ test qualified_access_does_not_export_globs_or_enclosing_names {
 }
 
 test hidden_glob_target_subscribes_to_visibility_changes {
-    var map = SourceMap<>.new();
-    var pool = StringPool<>.new();
+    var map = SourceMap.new();
+    var pool = StringPool.new();
     let pkg = PackageId.new(0u16).unwrap();
     let file = map.add("lib.fl", "mod api { private const value = 1; } use api.*;");
     let inputs = [PackageSources.new(pkg, sym(pool.ref, "pkg"), file)];
@@ -536,8 +536,8 @@ test hidden_glob_target_subscribes_to_visibility_changes {
 }
 
 test nested_templates_resolve_in_the_original_definition_scope {
-    var map = SourceMap<>.new();
-    var pool = StringPool<>.new();
+    var map = SourceMap.new();
+    var pool = StringPool.new();
     let pkg = PackageId.new(0u16).unwrap();
     let text =
         "define a(x) { (\$x + 1) } define b(x) { \$a(\$x) } const answer = \$b(41); "
@@ -554,8 +554,8 @@ test nested_templates_resolve_in_the_original_definition_scope {
 }
 
 test nested_fixed_and_repeated_templates {
-    var map = SourceMap<>.new();
-    var pool = StringPool<>.new();
+    var map = SourceMap.new();
+    var pool = StringPool.new();
     let pkg = PackageId.new(0u16).unwrap();
     let text =
         "define single 1 { pub const \$0 = 1; } define many 1 ... { pub const \$0 = 2; } "
@@ -592,9 +592,9 @@ test real_attrs_package_links_across_files {
             "library/attrs/staging/phase.fl",
             "library/attrs/version/mod.fl",
         ];
-    var map = SourceMap<>.new();
-    var pool = StringPool<>.new();
-    let fs = Vfs<>.new();
+    var map = SourceMap.new();
+    var pool = StringPool.new();
+    let fs = Vfs.new();
     let snap = fs.snapshot(paths.as_slice())! {
         _ => std.panic.panic("snapshot"),
     }
@@ -624,8 +624,8 @@ test real_attrs_package_links_across_files {
 }
 
 test own_package_is_a_qualified_anchor_when_no_lexical_binding_shadows_it {
-    var map = SourceMap<>.new();
-    var pool = StringPool<>.new();
+    var map = SourceMap.new();
+    var pool = StringPool.new();
     let file =
         map
             .add(
@@ -648,8 +648,8 @@ test own_package_is_a_qualified_anchor_when_no_lexical_binding_shadows_it {
 }
 
 test local_module_shadows_implicit_package_without_changing_qualified_exports {
-    var sources = SourceMap<>.new();
-    var strings = StringPool<>.new();
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
     let dep = PackageId.new(0u16).unwrap();
     let app = PackageId.new(1u16).unwrap();
     let up = sources.add("up/lib.fl", "pub const remote = 1;");
@@ -675,8 +675,8 @@ test local_module_shadows_implicit_package_without_changing_qualified_exports {
 }
 
 test inherited_prelude_does_not_hide_a_module_at_the_package_root {
-    var sources = SourceMap<>.new();
-    var strings = StringPool<>.new();
+    var sources = SourceMap.new();
+    var strings = StringPool.new();
     let dep = PackageId.new(0u16).unwrap();
     let app = PackageId.new(1u16).unwrap();
     let up = sources.add("dep/lib.fl", "pub mod prelude { pub const codec = 5; }");
@@ -695,16 +695,16 @@ use luna_base.{CompilerDiag, DiagSpan, diag_codes}
 use macros.MacroBudget;
 use origins.restore_expansion_diagnostics;
 
-fn record_diag(diags: *Vec<CompilerDiag<>>, diag: CompilerDiag<>) {
+fn record_diag(diags: *Vec<CompilerDiag>, diag: CompilerDiag) {
     diags.push(diag);
 }
 
-fn diagnostics_for(text: str, .limits: MacroBudget = MacroBudget {}) -> Vec<CompilerDiag<>> {
-    var map = SourceMap<>.new();
-    var pool = StringPool<>.new();
+fn diagnostics_for(text: str, .limits: MacroBudget = MacroBudget {}) -> Vec<CompilerDiag> {
+    var map = SourceMap.new();
+    var pool = StringPool.new();
     let entry = map.add("compiler-neo/resolve/diagnostics.fl", text);
     let packages = [PackageSources.new(PackageId.new(0u16).unwrap(), sym(pool.ref, "app"), entry)];
-    var diags = Vec<CompilerDiag<>>.new();
+    var diags = Vec<CompilerDiag>.new();
     let _ = build_package_set_base(packages.as_slice(), map.ref, pool.ref, .macro_limits = limits)# {
         emit_diag(d) => record_diag(diags.ref, d),
     }
@@ -740,8 +740,8 @@ test import_diagnostics_cover_spelling_conflicts_and_cycles {
 }
 
 test visibility_recovery_keeps_the_original_target_local {
-    var sources = SourceMap<>.new();
-    var pool = StringPool<>.new();
+    var sources = SourceMap.new();
+    var pool = StringPool.new();
     let app = PackageId.new(0u16).unwrap();
     let file =
         sources
@@ -750,7 +750,7 @@ test visibility_recovery_keeps_the_original_target_local {
                 "mod api { private fn hidden() {} } use api.hidden as local; fn main() { local(); }",
             );
     let packages = [PackageSources.new(app, sym(pool.ref, "app"), file)];
-    var diags = Vec<CompilerDiag<>>.new();
+    var diags = Vec<CompilerDiag>.new();
     let result = build_package_set_base(packages.as_slice(), sources.ref, pool.ref)# {
         emit_diag(d) => record_diag(diags.ref, d),
     }
@@ -768,8 +768,8 @@ test visibility_recovery_keeps_the_original_target_local {
 }
 
 test package_boundary_and_missing_dependency_are_distinct {
-    var sources = SourceMap<>.new();
-    var pool = StringPool<>.new();
+    var sources = SourceMap.new();
+    var pool = StringPool.new();
     let app = PackageId.new(1u16).unwrap();
     let dep = PackageId.new(0u16).unwrap();
     let root = sym(pool.ref, "app");
@@ -779,7 +779,7 @@ test package_boundary_and_missing_dependency_are_distinct {
     var consumer = PackageSources.new(app, root, user);
     consumer.add_dependency(alias, dep);
     let packages = [PackageSources.new(dep, alias, entry), consumer];
-    var diags = Vec<CompilerDiag<>>.new();
+    var diags = Vec<CompilerDiag>.new();
     let _ = build_package_set_base(packages.as_slice(), sources.ref, pool.ref)# {
         emit_diag(d) => record_diag(diags.ref, d),
     }
@@ -836,8 +836,8 @@ test imported_macro_diagnostics_and_inclusion {
 }
 
 test macro_diagnostics_restore_spans_and_keep_only_source_edits {
-    var sources = SourceMap<>.new();
-    var pool = StringPool<>.new();
+    var sources = SourceMap.new();
+    var pool = StringPool.new();
     let content =
         "define one(x) { pub const \$x = 1; } define forward(x) { \$one(\$x) } \$forward(created); "
         "const last = 7;";
@@ -851,10 +851,10 @@ test macro_diagnostics_restore_spans_and_keep_only_source_edits {
     let inside = records[1usize].output.start.* + 1u32;
     let after = len - "last = 7;".len().as(u32);
     let positions = [7u32, inside, after];
-    var diags = Vec<CompilerDiag<>>.new();
+    var diags = Vec<CompilerDiag>.new();
     for pos in positions {
         let site = DiagSpan.new(expanded, pos, 2u32);
-        var diag = CompilerDiag<>.new(diag_codes.E4005, .error_sev, site, "unresolved name");
+        var diag = CompilerDiag.new(diag_codes.E4005, .error_sev, site, "unresolved name");
         diag.try_add_suggestion(site, "xx", "use the correct spelling").unwrap();
         diags.push(diag);
     }
@@ -915,9 +915,9 @@ fn construct(
     .cycle: bool = false,
     .dependency: ?str = "tools",
     .ast: bool = false,
-) -> Vec<CompilerDiag<>> {
-    var map = SourceMap<>.new();
-    var pool = StringPool<>.new();
+) -> Vec<CompilerDiag> {
+    var map = SourceMap.new();
+    var pool = StringPool.new();
     let caller = map.add("app/lib.fl", input);
     let declaration = map.add("provider/scripts/lib.fl", grammar);
     let app = PackageId.new(0u16).unwrap();
@@ -970,7 +970,7 @@ fn construct(
         registry.add_dependency(extra, provider).unwrap();
     }
 
-    var diags = Vec<CompilerDiag<>>.new();
+    var diags = Vec<CompilerDiag>.new();
     let result = build_package_set_base(inputs.as_slice(), map.ref, pool.ref, .macro_registry = registry)# {
         emit_diag(d) => record_diag(diags.ref, d),
     }
@@ -1028,9 +1028,9 @@ test raw_source_macros_use_qualified_names_aliases_and_globs {
 }
 
 test retained_asts_match_expanded_files_and_validate_identity {
-    var map = SourceMap<>.new();
-    var other_map = SourceMap<>.new();
-    var pool = StringPool<>.new();
+    var map = SourceMap.new();
+    var other_map = SourceMap.new();
+    var pool = StringPool.new();
     let entry_raw = map.add("src/lib.fl", "pub use helper.msg; pub fn root() -> str { msg }");
     let helper_raw = map.add("src/helper.fl", "pub const msg = @builtin.str.raw { hello };");
     let _ = other_map.add("src/lib.fl", "");
@@ -1041,7 +1041,7 @@ test retained_asts_match_expanded_files_and_validate_identity {
     var inputs = Vec<PackageSources>.new();
     inputs.push(src);
 
-    var diags = Vec<CompilerDiag<>>.new();
+    var diags = Vec<CompilerDiag>.new();
     let attempt = build_package_set_base_with_asts(inputs.as_slice(), map.ref, pool.ref)# {
         emit_diag(d) => record_diag(diags.ref, d),
     }

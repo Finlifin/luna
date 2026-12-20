@@ -73,7 +73,7 @@ impl CodeWitness {
     -- After expression substitution the fragment owns fresh locals and
     -- contains the captured constants. Only the declared runtime ports
     -- survive. Keep their original names and check every relocated type.
-    pub fn relocated(*self, body: *BodyIr<>, ports: Vec<CodePort>) -> !ComptimeErr CodeWitness {
+    pub fn relocated(*self, body: *BodyIr, ports: Vec<CodePort>) -> !ComptimeErr CodeWitness {
         let root? = body.root.* else { return error ComptimeErr.InvalidQuote; }
         return error ComptimeErr.InvalidQuote while self.is_pattern.*
             or body.ty_of(root) != TypeRef.pure_core(self.result.*)
@@ -133,7 +133,7 @@ impl CodeWitness {
         null
     }
 
-    pub fn bind(*self, body: *BodyIr<>, ports: Slice<CodePort>, base: u32) -> !ComptimeErr SplicePlan {
+    pub fn bind(*self, body: *BodyIr, ports: Slice<CodePort>, base: u32) -> !ComptimeErr SplicePlan {
         let locals = body.locals_slice();
         return error ComptimeErr.InvalidQuote while self.form.* != .fragment
             or ports.len() != self.ports.len()
@@ -204,18 +204,18 @@ impl:quotes Walk<A, a> where A :- Allocator, quote a: lift *A {
     }
 }
 
-fn optional_of(pool: *SemanticPool<>, outer: TermId, inner: TermId) -> bool =
+fn optional_of(pool: *SemanticPool, outer: TermId, inner: TermId) -> bool =
     pool.tag_of(outer) == RawTermTag.optional and pool.data_of(outer) == inner.raw_u32();
 
 -- The actual result, including the evidence of a gradual quote, controls
 -- composition. A bare Any is no proof that a condition will be boolean.
-fn joined(pool: *SemanticPool<>, yes: TermId, no: TermId) -> !ComptimeErr TermId {
+fn joined(pool: *SemanticPool, yes: TermId, no: TermId) -> !ComptimeErr TermId {
     return yes while yes == no or no == TermId.ty_noreturn or optional_of(pool, yes, no);
     return no while yes == TermId.ty_noreturn or optional_of(pool, no, yes);
     error ComptimeErr.InvalidQuote
 }
 
-fn composition(pool: *SemanticPool<>, children: Vec<CodeWitness>) -> !ComptimeErr CodeWitness {
+fn composition(pool: *SemanticPool, children: Vec<CodeWitness>) -> !ComptimeErr CodeWitness {
     let count = children.len();
     return error ComptimeErr.InvalidQuote while count != 2usize and count != 3usize;
     var ports = Vec<CodePort>.new();
@@ -535,8 +535,8 @@ impl:code Vm {
 }
 
 pub fn eval_code(
-    pool: *SemanticPool<>,
-    body: *BodyIr<>,
+    pool: *SemanticPool,
+    body: *BodyIr,
     args: Slice<TermId>,
     budget: *VmBudget,
     .root: ?ExprId = null,
@@ -563,7 +563,7 @@ pub fn eval_code(
 }
 
 test syntax_witness_validates_ports_without_evaluating_the_quoted_body {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let name = SymId.new(19u32).unwrap();
     let ty = TypeRef.pure_core(TermId.ty_u32);
     let budget = VmBudget.default_budget();
@@ -625,7 +625,7 @@ test syntax_witness_validates_ports_without_evaluating_the_quoted_body {
     }
 }
 
-fn read_code(pool: *SemanticPool<>, ir: *BodyIr<>, budget: VmBudget) -> !ComptimeErr CodeWitness {
+fn read_code(pool: *SemanticPool, ir: *BodyIr, budget: VmBudget) -> !ComptimeErr CodeWitness {
     let args = Vec<TermId>.new();
     var cap = budget;
     eval_code(pool, ir, args.as_slice(), cap.ref)# {
@@ -635,7 +635,7 @@ fn read_code(pool: *SemanticPool<>, ir: *BodyIr<>, budget: VmBudget) -> !Comptim
 }
 
 test generator_snapshots_freeze_when_quoting_and_never_become_ports {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let ty = TypeRef.pure_core(TermId.ty_bool);
     let words = [ty.core.raw_u32(), 0u32];
     let code = TypeRef.pure_core(pool.intern(RawTermTag.contextual_code, 0u32, words.as_slice()));

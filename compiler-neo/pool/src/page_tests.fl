@@ -13,8 +13,8 @@ use term_ids.{RawTermTag, TermId}
 use tests.symbol_image;
 
 test paged_lane_allocates_only_active_storage_and_keeps_payloads_whole {
-    var arena = ArenaAllocator<>.new();
-    var pool = SemanticPool<.A = ArenaAllocator<>, .allocator = arena.ref>.new().unwrap();
+    var arena = ArenaAllocator.new();
+    var pool = SemanticPool<.A = ArenaAllocator, .allocator = arena.ref>.new().unwrap();
     for i in 0usize..128usize {
         let lane = pool.lanes.get_ref(i).unwrap();
         std.panic.assert_eq(lane.rows.table.capacity(), 0usize);
@@ -54,7 +54,7 @@ test paged_lane_allocates_only_active_storage_and_keeps_payloads_whole {
 }
 
 struct LaneJob {
-    target: *SemanticPool<>,
+    target: *SemanticPool,
     group: u32,
 }
 
@@ -81,7 +81,7 @@ impl Task for LaneJob {
 }
 
 test readers_observe_complete_rows_during_shared_lane_growth {
-    var pool = SemanticPool<>.new();
+    var pool = SemanticPool.new();
     let target = pool.ref;
     var threads = ThreadPool<LaneJob>.new(4usize)! {
         _ => std.panic.panic("workers"),
@@ -103,7 +103,7 @@ test readers_observe_complete_rows_during_shared_lane_growth {
 }
 
 struct MountJob {
-    target: *SemanticPool<>,
+    target: *SemanticPool,
     lane: u8,
 }
 
@@ -160,7 +160,7 @@ impl Task for MountJob {
 
 test mounting_sibling_lanes_and_interning_choose_one_identity {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-        var pool = SemanticPool<>.new();
+        var pool = SemanticPool.new();
         let target = pool.ref;
         var threads = ThreadPool<MountJob>.new(4usize)! {
             _ => std.panic.panic("workers"),

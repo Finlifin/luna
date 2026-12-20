@@ -49,9 +49,9 @@ fn delimiter(stack: *Vec<TokenKind>, kind: TokenKind) -> !MacroErr void {
 }
 
 fn pieces(source: str, check_items: bool) -> !MacroErr Vec<Piece> {
-    var sources = SourceMap<>.new();
+    var sources = SourceMap.new();
     let file = sources.add("<template>", source);
-    var strings = StringPool<>.new();
+    var strings = StringPool.new();
     var errors = false;
     var stream = scan<sources.ref, file>(strings.ref, errors.ref)! {
         _ => return error MacroErr.InvalidMacroArgument,
