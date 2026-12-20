@@ -1,5 +1,5 @@
 use bindings.NewtypeRepresentation;
-use builtin.mem.{ManuallyDrop, ptr_cast, read_unaligned}
+use builtin.mem.{ManuallyDrop, read_unaligned}
 use builtin.{Eq, Symbol, Type, bool, usize}
 use enums as enums;
 use reflection.structure.{enum_variant_field_types, struct_field_names}
@@ -11,21 +11,21 @@ where
     requires Type.predicates.is_struct(Self) or Type.predicates.is_enum(Self) or Type.predicates.is_newtype(Self),
 {
     spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
-        inline if Type.predicates.is_newtype(Self) {
-            const inner = NewtypeRepresentation(Self);
-            read(self) and read(other) and inner.as(Eq).eq_effect(spec_ptr_cast<Self, inner>(self), spec_ptr_cast<Self, inner>(other))
-        } else {
-            inline if Type.predicates.is_struct(Self) {
-                const names = struct_field_names(Self);
-                var acc: MemoryEffect = read(self) and read(other);
-                inline for i in 0..names.len() {
-                    const sym: Symbol = names[i];
-                    inline if Type.predicates.has_field(Self, sym) {
-                        const fty = structs.FieldType(Self, sym);
-                        acc = acc and fty.as(Eq).eq_effect(structs.field_ptr(self, sym), structs.field_ptr(other, sym));
-                    }
+        inline if Type.predicates.is_struct(Self) {
+            const names = struct_field_names(Self);
+            var acc: MemoryEffect = read(self) and read(other);
+            inline for i in 0..names.len() {
+                const sym: Symbol = names[i];
+                inline if Type.predicates.has_field(Self, sym) {
+                    const fty = structs.FieldType(Self, sym);
+                    acc = acc and fty.as(Eq).eq_effect(structs.field_ptr(self, sym), structs.field_ptr(other, sym));
                 }
-                acc
+            }
+            acc
+        } else {
+            inline if Type.predicates.is_newtype(Self) {
+                const inner = NewtypeRepresentation(Self);
+                read(self) and read(other) and inner.as(Eq).eq_effect(unsafe { self.cast_ptr(inner) }, unsafe { other.cast_ptr(inner) })
             } else {
                 const vf_types = enum_variant_field_types(Self);
                 var acc: MemoryEffect = read(self) and read(other);
@@ -57,34 +57,34 @@ where
     }
 
     fn eq(*self, other: *Self) -> bool {
-        inline if Type.predicates.is_newtype(Self) {
-            const inner = NewtypeRepresentation(Self);
-            let lhs = unsafe { ptr_cast(self, inner) }
-            let rhs = unsafe { ptr_cast(other, inner) }
-            lhs.as(Eq).eq(rhs)
-        } else {
-            inline if Type.predicates.is_struct(Self) {
-                const names = struct_field_names(Self);
-                inline for i in 0..names.len() {
-                    const sym: Symbol = names[i];
-                    inline if Type.predicates.has_field(Self, sym) {
-                        const fty = structs.FieldType(Self, sym);
-                        inline if Type.align_of(fty) > Type.align_of(Self) {
-                            let lhs_md = ManuallyDrop<fty>.new(unsafe { read_unaligned(structs.field_ptr(self, sym)) });
-                            let rhs_md = ManuallyDrop<fty>.new(unsafe { read_unaligned(structs.field_ptr(other, sym)) });
-                            if not unsafe { lhs_md.as_ptr() }.as(Eq).eq(unsafe { rhs_md.as_ptr() }) {
-                                return false;
-                            }
-                        } else {
-                            let lhs = structs.field_ptr(self, sym);
-                            let rhs = structs.field_ptr(other, sym);
-                            if not lhs.as(Eq).eq(rhs) {
-                                return false;
-                            }
+        inline if Type.predicates.is_struct(Self) {
+            const names = struct_field_names(Self);
+            inline for i in 0..names.len() {
+                const sym: Symbol = names[i];
+                inline if Type.predicates.has_field(Self, sym) {
+                    const fty = structs.FieldType(Self, sym);
+                    inline if Type.align_of(fty) > Type.align_of(Self) {
+                        let lhs_md = ManuallyDrop<fty>.new(unsafe { read_unaligned(structs.field_ptr(self, sym)) });
+                        let rhs_md = ManuallyDrop<fty>.new(unsafe { read_unaligned(structs.field_ptr(other, sym)) });
+                        if not unsafe { lhs_md.as_ptr() }.as(Eq).eq(unsafe { rhs_md.as_ptr() }) {
+                            return false;
+                        }
+                    } else {
+                        let lhs = structs.field_ptr(self, sym);
+                        let rhs = structs.field_ptr(other, sym);
+                        if not lhs.as(Eq).eq(rhs) {
+                            return false;
                         }
                     }
                 }
-                true
+            }
+            true
+        } else {
+            inline if Type.predicates.is_newtype(Self) {
+                const inner = NewtypeRepresentation(Self);
+                let lhs = unsafe { self.cast_ptr(inner) }
+                let rhs = unsafe { other.cast_ptr(inner) }
+                lhs.as(Eq).eq(rhs)
             } else {
                 const vf_types = enum_variant_field_types(Self);
                 let lv = enums.enum_variant_index(self);
